@@ -1006,6 +1006,8 @@ pub mod sphinx_lore_consumer_v1;
 pub mod sphinx_lore_public_v1;
 pub mod standard_legends_v1;
 pub mod state;
+/// Deterministic bound on engine work between two decisions (T17).
+pub mod step_bound_v1;
 #[cfg(test)]
 mod store_v2_resume_walk_timing_harness_v1;
 /// Frozen committed-source-tree capture for science workload preflight and

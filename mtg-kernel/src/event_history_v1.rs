@@ -1127,6 +1127,11 @@ pub struct EventHistoryV1 {
     stale: bool,
     chain: ChainV2,
     prefix: PrefixSlotV1,
+    /// Internal engine steps since the current decision-driver call began
+    /// (`step_bound_v1`): committed events plus advance-loop passes. Not
+    /// serialized, hashed, compared or printed; copied by a clone, zero after
+    /// deserialization.
+    steps_since_decision_v1: u64,
 }
 
 fn event_kind_index_v2(event: &CommittedEvent) -> usize {
@@ -1313,6 +1318,7 @@ impl EventHistoryV1 {
             stale: false,
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
+            steps_since_decision_v1: 0,
         }
     }
 
@@ -1435,6 +1441,7 @@ impl EventHistoryV1 {
         self.settle();
         self.counts[event.kind_v1() as usize] += 1;
         self.events.push(event);
+        self.note_step_v1();
     }
 
     pub fn insert(&mut self, index: usize, event: CommittedEvent) {
@@ -1447,6 +1454,25 @@ impl EventHistoryV1 {
         self.events.as_mut_vec().insert(index, event);
         self.events.repack();
         self.counts[kind as usize] += 1;
+        self.note_step_v1();
+    }
+
+    /// Counts one internal engine step and returns the steps so far in the
+    /// current driver call (`step_bound_v1`).
+    #[inline]
+    pub(crate) fn note_step_v1(&mut self) -> u64 {
+        self.steps_since_decision_v1 = self.steps_since_decision_v1.saturating_add(1);
+        self.steps_since_decision_v1
+    }
+
+    #[inline]
+    pub(crate) fn steps_since_decision_v1(&self) -> u64 {
+        self.steps_since_decision_v1
+    }
+
+    #[inline]
+    pub(crate) fn reset_steps_v1(&mut self) {
+        self.steps_since_decision_v1 = 0;
     }
 
     pub fn remove(&mut self, index: usize) -> CommittedEvent {
@@ -1504,6 +1530,7 @@ impl EventHistoryV1 {
             stale: false,
             chain: self.chain.clone(),
             prefix: self.prefix.clone(),
+            steps_since_decision_v1: self.steps_since_decision_v1,
         };
         prefix.chain.keep(len);
         prefix.prefix.keep(len);
@@ -1692,6 +1719,7 @@ impl From<Vec<CommittedEvent>> for EventHistoryV1 {
             stale: false,
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
+            steps_since_decision_v1: 0,
         }
     }
 }

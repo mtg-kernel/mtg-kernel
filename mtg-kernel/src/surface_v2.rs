@@ -1124,8 +1124,12 @@ impl HarnessSurfaceV2 {
     /// the final fall-through) and duplicating a log call at each one would
     /// be exactly the kind of easy-to-miss-one-spot instrumentation this
     /// investigation doesn't want.
+    ///
+    /// One call is one decision-driver call: the engine work of every pass of
+    /// the loop below, including decisions this surface answers itself, is
+    /// bounded together by `step_bound_v1`.
     pub fn next_decision(&mut self, state: &mut GameState) -> SurfaceDecision {
-        let sd = self.next_decision_inner(state);
+        let sd = crate::step_bound_v1::drive(state, |state| self.next_decision_inner(state));
         if self.debug_surface_walk {
             eprintln!(
                 "SURFACE_WALK SURFACED {sd:?} {}",
@@ -1149,7 +1153,7 @@ impl HarnessSurfaceV2 {
             }
 
             let before = self.suppression_state_hash(state);
-            let decision = engine::advance_until_decision(state);
+            let decision = engine::advance_until_decision_in_driver_v1(state);
             if self.debug_surface_walk {
                 eprintln!(
                     "SURFACE_WALK RAW_DECISION {} {}",
