@@ -7433,6 +7433,34 @@ pub fn policy_legal_action_candidates_v5(
     surface: &PolicySurfaceV5,
     state: &GameState,
 ) -> Result<Vec<PolicyLegalActionCandidateV5>> {
+    legal_action_records_v5(feasible_core_policy_action_candidates_v5(
+        decision, surface, state,
+    )?)
+}
+
+/// [`policy_legal_action_candidates_v5`] in the canonical effect-row form
+/// ([`canonical_effect_rows_v1`]), the form the fast session's V3 menu
+/// offers. Used by the opt-in Limited schema 6 only.
+pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
+    decision: &PolicyDecisionV5,
+    surface: &PolicySurfaceV5,
+    state: &GameState,
+) -> Result<Vec<PolicyLegalActionCandidateV5>> {
+    let mut core = feasible_core_policy_action_candidates_v5(decision, surface, state)?;
+    let actor = decision
+        .actor(state)
+        .ok_or_else(|| RlContractError("canonical effect rows need an acting player".into()))?;
+    let extension = policy_observation_extensions_v6(state, actor)?;
+    canonical_effect_rows_v1(&mut core, &extension)
+        .map_err(|error| RlContractError(format!("canonical effect rows: {error:?}")))?;
+    legal_action_records_v5(core)
+}
+
+fn feasible_core_policy_action_candidates_v5(
+    decision: &PolicyDecisionV5,
+    surface: &PolicySurfaceV5,
+    state: &GameState,
+) -> Result<Vec<CorePolicyActionCandidateV1>> {
     let mut core = core_policy_action_candidates_v5(decision, state)?;
     if !matches!(decision, PolicyDecisionV5::Surface(_)) {
         let feasible = surface
@@ -7446,7 +7474,7 @@ pub fn policy_legal_action_candidates_v5(
             PolicyActionV5::Surface(_) => true,
         });
     }
-    legal_action_records_v5(core)
+    Ok(core)
 }
 
 fn legal_action_records_v5(
@@ -10741,6 +10769,83 @@ pub(crate) fn positionless_library_candidate_order(
             "library candidate changed semantic family".into(),
         )),
     }
+}
+
+/// Why [`canonical_effect_rows_v1`] refused a menu. Each caller maps these to
+/// its own error vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CanonicalEffectRowsErrorV1 {
+    /// A pending-effect row names a source other than the resolving one.
+    SourceMismatch,
+    /// A decision-local library search offers a row outside its two families.
+    NonLibraryRow,
+    /// A library row's card is not in the positionless visible search list.
+    HiddenLibraryRow,
+}
+
+fn effect_source_mut_v1(semantic: &mut ActionSemanticV1) -> Option<&mut CardStableRefV1> {
+    match semantic {
+        ActionSemanticV1::ChooseEffectOption { source, .. }
+        | ActionSemanticV1::ChooseEffectTarget { source, .. }
+        | ActionSemanticV1::FinishEffectSelection { source, .. }
+        | ActionSemanticV1::ChooseEffectColor { source, .. }
+        | ActionSemanticV1::ChooseEffectNumber { source, .. }
+        | ActionSemanticV1::ChooseEffectBoolean { source, .. } => Some(source),
+        _ => None,
+    }
+}
+
+/// The canonical effect-row form (the fast session's V3 normalization, shared
+/// with the opt-in Limited schema 6). A pending effect's rows name its source
+/// as the resolving stack record captured it (`HistoricalSourceContextV6::
+/// PendingEffect`), not a later incarnation after a zone change. A
+/// decision-local library search orders its rows by the positionless visible
+/// card list (card, owner, controller, selected prefix, arena id) with
+/// `FinishEffectSelection` last, never by hidden library position. On error
+/// `candidates` is left unchanged.
+pub(crate) fn canonical_effect_rows_v1(
+    candidates: &mut Vec<CorePolicyActionCandidateV1>,
+    extension: &PolicyObservationExtensionsV6,
+) -> std::result::Result<(), CanonicalEffectRowsErrorV1> {
+    let mut normalized = candidates.clone();
+    if let Some(historical) = extension
+        .historical_public_sources
+        .iter()
+        .find(|row| row.context == HistoricalSourceContextV6::PendingEffect)
+    {
+        for candidate in normalized.iter_mut() {
+            if let Some(source) = effect_source_mut_v1(&mut candidate.semantic) {
+                if source.arena_id != historical.source.arena_id {
+                    return Err(CanonicalEffectRowsErrorV1::SourceMismatch);
+                }
+                *source = historical.source.clone();
+            }
+        }
+    }
+    if let Some(search) = &extension.decision_local_library {
+        let mut ordered = Vec::with_capacity(normalized.len());
+        for candidate in normalized.drain(..) {
+            if !matches!(
+                candidate.semantic,
+                ActionSemanticV1::ChooseEffectTarget {
+                    target: TargetRefV1::Object { .. },
+                    ..
+                } | ActionSemanticV1::FinishEffectSelection { .. }
+            ) {
+                return Err(CanonicalEffectRowsErrorV1::NonLibraryRow);
+            }
+            let order = positionless_library_candidate_order(&candidate.semantic, search)
+                .map_err(|_| CanonicalEffectRowsErrorV1::HiddenLibraryRow)?;
+            ordered.push((order, candidate));
+        }
+        ordered.sort_by_key(|(order, _)| *order);
+        normalized = ordered
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect();
+    }
+    *candidates = normalized;
+    Ok(())
 }
 
 /// Typed projection of a pending noncast copy menu. The native Vial opening

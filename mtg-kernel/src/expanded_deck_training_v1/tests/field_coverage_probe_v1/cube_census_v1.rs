@@ -979,7 +979,8 @@ fn card_names(ids: &[u16]) -> Vec<&'static str> {
 fn cube_json_limited_fast_engine_windows_parity_v1() {
     use crate::ids::PlayerId;
     use crate::limited_session_v1::{
-        LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedReplyV1, LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+        LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedReplyV1,
+        LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
     };
     use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
     use crate::rl::PlayerSeatV1;
@@ -1085,9 +1086,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
             let mut rows: Vec<(&'static str, u32)> = Vec::new();
             for (id, name) in mainboards[seat].iter().zip(card_names(&mainboards[seat])) {
                 match rows.last_mut() {
-                    Some((last, count))
-                        if crate::card_def::card_id_by_name(last) == Some(*id) =>
-                    {
+                    Some((last, count)) if crate::card_def::card_id_by_name(last) == Some(*id) => {
                         *count += 1
                     }
                     _ => rows.push((name, 1)),
@@ -1104,7 +1103,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
         let episode_id = seed;
         let reset = json!({
             "request_type": "reset",
-            "schema_version": LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+            "schema_version": LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
             "request_id": "reset",
             "episode_id": episode_id,
             "env_seed": seed,
@@ -1116,7 +1115,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
                 {"cards": deck_rows(1)},
             ],
         });
-        let mut json = LimitedJsonlServerV1::new_with_public_shroud_v1();
+        let mut json = LimitedJsonlServerV1::new_with_canonical_effect_rows_v1();
         let response = json.handle_line(&reset.to_string());
         let mut reply = match parse_reply(&response) {
             Ok(reply) => reply,
@@ -1356,7 +1355,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
             }
             let step_request = json!({
                 "request_type": "step",
-                "schema_version": LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                "schema_version": LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
                 "request_id": format!("step-{}", json_decision.step),
                 "episode_id": episode_id,
                 "expected_step": json_decision.step,

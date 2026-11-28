@@ -202,18 +202,6 @@ fn extensions(
     })
 }
 
-fn effect_source_mut(semantic: &mut ActionSemanticV1) -> Option<&mut CardStableRefV1> {
-    match semantic {
-        ActionSemanticV1::ChooseEffectOption { source, .. }
-        | ActionSemanticV1::ChooseEffectTarget { source, .. }
-        | ActionSemanticV1::FinishEffectSelection { source, .. }
-        | ActionSemanticV1::ChooseEffectColor { source, .. }
-        | ActionSemanticV1::ChooseEffectNumber { source, .. }
-        | ActionSemanticV1::ChooseEffectBoolean { source, .. } => Some(source),
-        _ => None,
-    }
-}
-
 /// `pub(super)`, not private: `flat_action_v4.rs` reuses this unmodified to
 /// re-derive the same decision-local-library canonical reordering its own
 /// `current.candidates` must already satisfy (see that module's
@@ -225,46 +213,17 @@ pub(super) fn normalize_candidates(
     session: &FastActorSessionV1,
     origin: &PolicyDecisionV5,
 ) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    use crate::rl::CanonicalEffectRowsErrorV1 as RowsError;
     let state = &session.state;
     let mut normalized = candidates.clone();
-    if let Some(historical) = extension
-        .historical_public_sources
-        .iter()
-        .find(|row| row.context == HistoricalSourceContextV6::PendingEffect)
-    {
-        for candidate in normalized.iter_mut() {
-            if let Some(source) = effect_source_mut(&mut candidate.semantic) {
-                if source.arena_id != historical.source.arena_id {
-                    return Err(FlatActionDecisionSliceErrorV1::InvalidActionReference);
-                }
-                *source = historical.source.clone();
-            }
-        }
-    }
-    if let Some(search) = &extension.decision_local_library {
-        let mut ordered = Vec::with_capacity(normalized.len());
-        for candidate in normalized.drain(..) {
-            // Preserve the frozen error distinction as well as ordering.
-            if !matches!(
-                candidate.semantic,
-                ActionSemanticV1::ChooseEffectTarget {
-                    target: TargetRefV1::Object { .. },
-                    ..
-                } | ActionSemanticV1::FinishEffectSelection { .. }
-            ) {
-                return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation);
-            }
-            let order =
-                crate::rl::positionless_library_candidate_order(&candidate.semantic, search)
-                    .map_err(|_| FlatActionDecisionSliceErrorV1::HiddenActionReference)?;
-            ordered.push((order, candidate));
-        }
-        ordered.sort_by_key(|(order, _)| *order);
-        normalized = ordered
-            .into_iter()
-            .map(|(_, candidate)| candidate)
-            .collect();
-    }
+    // Preserve the frozen error distinction as well as ordering.
+    crate::rl::canonical_effect_rows_v1(&mut normalized, extension).map_err(
+        |error| match error {
+            RowsError::SourceMismatch => FlatActionDecisionSliceErrorV1::InvalidActionReference,
+            RowsError::NonLibraryRow => FlatActionDecisionSliceErrorV1::InvalidDecisionRelation,
+            RowsError::HiddenLibraryRow => FlatActionDecisionSliceErrorV1::HiddenActionReference,
+        },
+    )?;
     // V5's original pair remains the private origin contract. V3 must not
     // offer an exclusion that makes the eventual declaration illegal. Apply
     // the engine's requirement at this creature's own prefix, before scoring.
@@ -1637,6 +1596,135 @@ mod tests {
             matches!(&pending.choice, Some(crate::effect::PendingEffectChoice::SelectTargets { selected, .. })
                 if selected.iter().any(|target| target.target == crate::state::Target::Object(chosen))));
         assert!(selection_pending || session.state.players[0].hand.contains(&chosen));
+    }
+
+    /// The JSON session's offered rows and the session itself, in the
+    /// schema 5 engine form or the schema 6 canonical form.
+    fn limited_rows(
+        fast: &FastActorSessionV1,
+        canonical: bool,
+    ) -> (RlEpisodeSessionV1, Vec<ActionSemanticV1>) {
+        let session =
+            RlEpisodeSessionV1::from_fast_session_with_effect_rows_for_test(fast, canonical);
+        let RlSessionResponseV1::Decision(decision) = session.current_response() else {
+            panic!("fixture must have an active JSON decision");
+        };
+        let rows = decision
+            .legal_actions
+            .iter()
+            .map(|action| action.semantic.clone())
+            .collect();
+        (session, rows)
+    }
+
+    fn pending_effect_source(fast: &FastActorSessionV1) -> CardStableRefV1 {
+        crate::rl::policy_observation_extensions_v6(
+            &fast.state,
+            fast.current.as_ref().unwrap().actor,
+        )
+        .unwrap()
+        .historical_public_sources
+        .into_iter()
+        .find(|row| row.context == HistoricalSourceContextV6::PendingEffect)
+        .unwrap()
+        .source
+    }
+
+    fn effect_sources(rows: &[ActionSemanticV1]) -> Vec<CardStableRefV1> {
+        rows.iter()
+            .filter_map(|row| match row {
+                ActionSemanticV1::ChooseEffectOption { source, .. }
+                | ActionSemanticV1::ChooseEffectTarget { source, .. }
+                | ActionSemanticV1::FinishEffectSelection { source, .. } => Some(source.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn limited_canonical_effect_rows_match_v3_and_hide_library_position() {
+        let base =
+            FastActorSessionV1::from_v3_fixture_state(forest_search_state(false, "Lightning Bolt"));
+        let permuted =
+            FastActorSessionV1::from_v3_fixture_state(forest_search_state(true, "Lightning Bolt"));
+        let (_, base_engine) = limited_rows(&base, false);
+        let (_, permuted_engine) = limited_rows(&permuted, false);
+        let (_, base_canonical) = limited_rows(&base, true);
+        let (_, permuted_canonical) = limited_rows(&permuted, true);
+        // Schema 5's engine order follows hidden library position among
+        // same-name copies; the canonical order does not.
+        assert_ne!(base_engine, permuted_engine);
+        assert_eq!(base_canonical, permuted_canonical);
+        // Row for row the fast session's V3 menu.
+        assert_eq!(
+            base_canonical,
+            base.diagnostic_current_action_semantics().unwrap()
+        );
+        assert_eq!(
+            permuted_canonical,
+            permuted.diagnostic_current_action_semantics().unwrap()
+        );
+        // Generous Ent cycled from Hand: the canonical source is the frozen
+        // Hand object; schema 5 names its later Graveyard incarnation.
+        let frozen = pending_effect_source(&base);
+        assert_eq!(frozen.zone, Zone::Hand);
+        let canonical_sources = effect_sources(&base_canonical);
+        assert!(!canonical_sources.is_empty());
+        assert!(canonical_sources.iter().all(|source| *source == frozen));
+        assert!(effect_sources(&base_engine)
+            .iter()
+            .all(|source| source.arena_id == frozen.arena_id && *source != frozen));
+
+        // Each canonical row still executes its own card.
+        let (_, rows) = limited_rows(&base, true);
+        for (index, row) in rows.iter().enumerate() {
+            let ActionSemanticV1::ChooseEffectTarget {
+                target: TargetRefV1::Object { object },
+                ..
+            } = row
+            else {
+                continue;
+            };
+            let (mut session, _) = limited_rows(&base, true);
+            let RlSessionResponseV1::Decision(decision) = session.current_response() else {
+                unreachable!()
+            };
+            let chosen = crate::ids::ObjectId(object.arena_id);
+            session
+                .step(
+                    decision.episode_id,
+                    decision.step,
+                    index as u32,
+                    &decision.legal_actions[index].stable_id,
+                )
+                .unwrap();
+            let selected = session.state.engine.pending_effect.as_ref().is_some_and(|pending| {
+                matches!(&pending.choice, Some(crate::effect::PendingEffectChoice::SelectTargets { selected, .. })
+                    if selected.iter().any(|target| target.target == crate::state::Target::Object(chosen)))
+            });
+            assert!(selected || session.state.players[0].hand.contains(&chosen));
+        }
+    }
+
+    #[test]
+    fn limited_canonical_effect_rows_name_the_frozen_source_after_a_zone_change() {
+        let (state, map) = map_choice_state();
+        let fast = FastActorSessionV1::from_v3_fixture_state(state);
+        let frozen = pending_effect_source(&fast);
+        assert_eq!(frozen.arena_id, map.0);
+        let (_, engine) = limited_rows(&fast, false);
+        let (_, canonical) = limited_rows(&fast, true);
+        assert_ne!(engine, canonical);
+        assert!(effect_sources(&engine)
+            .iter()
+            .all(|source| *source != frozen));
+        assert!(effect_sources(&canonical)
+            .iter()
+            .all(|source| *source == frozen));
+        assert_eq!(
+            canonical,
+            fast.diagnostic_current_action_semantics().unwrap()
+        );
     }
 
     #[test]

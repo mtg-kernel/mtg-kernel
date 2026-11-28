@@ -66,6 +66,15 @@ with `--london-mulligans-v1`. Its replies identify `mulligan_rules: london_v1`,
 `combat_rules: foundations_v1` and `priority_mode: engine_windows_v1`.
 Schema 5 (`--public-shroud-v1`, `observation_rules: public_shroud_v1`) is
 schema 4 under the [public shroud contract](limited_public_shroud_v1.md).
+Schema 6 (`--canonical-effect-rows-v1`, `effect_rows: canonical_v1`) is
+schema 5 with effect rows in the fast session's canonical form, so a JSON
+client and the in-process trainer see the same menu row for row. A pending
+effect's rows name its source as the resolving stack record captured it, not a
+later incarnation after the source changed zones (rule 400.7). A library
+search offers its cards in the positionless visible order (card, owner,
+controller, selected prefix, object id) with finishing last, so row order
+never reveals where same-name copies sit in the hidden library. Schemas 1 to
+5 are unchanged.
 
 The schema-4 opening menu contains `choose_london_mulligan` actions with
 `mulligan: false` (keep) and `mulligan: true`. Both announcements precede each
