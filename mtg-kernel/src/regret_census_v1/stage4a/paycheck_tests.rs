@@ -311,26 +311,37 @@ fn payment_switch_rows_traces_manipulation_and_matched_prefix() {
             deck_index("Affinity"),
         ];
         let null_deck = deck_index("Burn");
+        // London where the process CPU clock exists (Windows, Linux), else
+        // keep-seven: the payment switch code is the same in both.
+        let london = super::process_cpu::seconds().is_ok().then_some(LONDON);
+        eprintln!(
+            "opening: {}",
+            if london.is_some() {
+                "london-v1"
+            } else {
+                "keep-seven"
+            }
+        );
         let mut diverged = 0;
         let mut checked = 0;
         for (n, &own) in focal_decks.iter().chain([&null_deck]).enumerate() {
             for seat in [0u8, 1] {
                 for seed in [1u64, 2, 3] {
                     let other = (own + 1 + n) % RUNTIME_DECKS.len();
-                    let (policy, sh, src) = fixture(own, other, seat, 1000 * own as u64 + seed);
+                    let (policy, mut sh, src) = fixture(own, other, seat, 1000 * own as u64 + seed);
+                    let policy = if london.is_some() {
+                        policy
+                    } else {
+                        let p = FrozenPlayPolicyV1::training_fixture_v3();
+                        sh.opponents = vec![p.fork_for_collection_v3().unwrap()];
+                        p
+                    };
                     let binding = "paycheck-fixture";
-                    let base = budget_plain_case_opening(&sh, &policy, &src, binding, Some(LONDON))
-                        .unwrap();
+                    let base =
+                        budget_plain_case_opening(&sh, &policy, &src, binding, london).unwrap();
                     let run = |switch: PaymentSwitch| {
-                        budget_plain_case_payment(
-                            &sh,
-                            &policy,
-                            &src,
-                            binding,
-                            Some(LONDON),
-                            Some(switch),
-                        )
-                        .unwrap()
+                        budget_plain_case_payment(&sh, &policy, &src, binding, london, Some(switch))
+                            .unwrap()
                     };
                     let strip = |row: Value| without(row, &["wall", "cpu", "payment_order"]);
                     // Trace only: rows unchanged apart from wall and cpu.
