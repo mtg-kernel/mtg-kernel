@@ -1809,7 +1809,7 @@ mod tests {
         Vec<FlatActionCoreV1>,
         Vec<FlatActionRefV2>,
         Vec<FlatActionObjectV2>,
-        u64,
+        [u8; 16],
     ) {
         let mut actions = vec![FlatActionCoreV1::default(); 128];
         let mut refs = vec![FlatActionRefV2::default(); 256];

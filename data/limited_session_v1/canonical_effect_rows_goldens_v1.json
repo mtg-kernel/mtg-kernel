@@ -1,1 +1,563 @@
-[]
+[
+  {
+    "fixture": "forest_search",
+    "schema_5_legal_actions": [
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 0,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          },
+          "target": {
+            "object": {
+              "arena_id": 1,
+              "card_db_id": 39,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:2c1131a378016324"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 1,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          },
+          "target": {
+            "object": {
+              "arena_id": 4,
+              "card_db_id": 39,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:5a8daf60c8dbfe27"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 2,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          },
+          "target": {
+            "object": {
+              "arena_id": 3,
+              "card_db_id": 108,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:c09b3293fcb302e1"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 3,
+        "semantic": {
+          "action_kind": "finish_effect_selection",
+          "actor": "p0",
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          }
+        },
+        "stable_id": "legal-action-v5:9babb6a7fc6dae5d"
+      }
+    ],
+    "schema_6_legal_actions": [
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 0,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Hand",
+            "zone_change_count": 0
+          },
+          "target": {
+            "object": {
+              "arena_id": 1,
+              "card_db_id": 39,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:3f970e7a0c091d7d"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 1,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Hand",
+            "zone_change_count": 0
+          },
+          "target": {
+            "object": {
+              "arena_id": 4,
+              "card_db_id": 39,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:a87f123cd4fe0f72"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 2,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Hand",
+            "zone_change_count": 0
+          },
+          "target": {
+            "object": {
+              "arena_id": 3,
+              "card_db_id": 108,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:f14cdc9b33ec643a"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 3,
+        "semantic": {
+          "action_kind": "finish_effect_selection",
+          "actor": "p0",
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Hand",
+            "zone_change_count": 0
+          }
+        },
+        "stable_id": "legal-action-v5:f25e65680b7e126a"
+      }
+    ]
+  },
+  {
+    "fixture": "forest_search_reversed_library",
+    "schema_5_legal_actions": [
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 0,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          },
+          "target": {
+            "object": {
+              "arena_id": 4,
+              "card_db_id": 39,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:5a8daf60c8dbfe27"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 1,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          },
+          "target": {
+            "object": {
+              "arena_id": 1,
+              "card_db_id": 39,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:2c1131a378016324"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 2,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          },
+          "target": {
+            "object": {
+              "arena_id": 3,
+              "card_db_id": 108,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:c09b3293fcb302e1"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 3,
+        "semantic": {
+          "action_kind": "finish_effect_selection",
+          "actor": "p0",
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          }
+        },
+        "stable_id": "legal-action-v5:9babb6a7fc6dae5d"
+      }
+    ],
+    "schema_6_legal_actions": [
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 0,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Hand",
+            "zone_change_count": 0
+          },
+          "target": {
+            "object": {
+              "arena_id": 1,
+              "card_db_id": 39,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:3f970e7a0c091d7d"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 1,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Hand",
+            "zone_change_count": 0
+          },
+          "target": {
+            "object": {
+              "arena_id": 4,
+              "card_db_id": 39,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:a87f123cd4fe0f72"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 2,
+        "semantic": {
+          "action_kind": "choose_effect_target",
+          "actor": "p0",
+          "max_targets": 1,
+          "min_targets": 0,
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Hand",
+            "zone_change_count": 0
+          },
+          "target": {
+            "object": {
+              "arena_id": 3,
+              "card_db_id": 108,
+              "controller": "p0",
+              "owner": "p0",
+              "zone": "Library",
+              "zone_change_count": 0
+            },
+            "target_kind": "object"
+          }
+        },
+        "stable_id": "legal-action-v5:f14cdc9b33ec643a"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 3,
+        "semantic": {
+          "action_kind": "finish_effect_selection",
+          "actor": "p0",
+          "selected_count": 0,
+          "source": {
+            "arena_id": 0,
+            "card_db_id": 42,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Hand",
+            "zone_change_count": 0
+          }
+        },
+        "stable_id": "legal-action-v5:f25e65680b7e126a"
+      }
+    ]
+  },
+  {
+    "fixture": "map_choice_ceased_source",
+    "schema_5_legal_actions": [
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 0,
+        "semantic": {
+          "action_kind": "choose_effect_option",
+          "actor": "p0",
+          "option_count": 2,
+          "option_index": 0,
+          "source": {
+            "arena_id": 1,
+            "card_db_id": 147,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          }
+        },
+        "stable_id": "legal-action-v5:a35102cbcf26056b"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 1,
+        "semantic": {
+          "action_kind": "choose_effect_option",
+          "actor": "p0",
+          "option_count": 2,
+          "option_index": 1,
+          "source": {
+            "arena_id": 1,
+            "card_db_id": 147,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Graveyard",
+            "zone_change_count": 1
+          }
+        },
+        "stable_id": "legal-action-v5:3f5c41798dd6658c"
+      }
+    ],
+    "schema_6_legal_actions": [
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 0,
+        "semantic": {
+          "action_kind": "choose_effect_option",
+          "actor": "p0",
+          "option_count": 2,
+          "option_index": 0,
+          "source": {
+            "arena_id": 1,
+            "card_db_id": 147,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Battlefield",
+            "zone_change_count": 0
+          }
+        },
+        "stable_id": "legal-action-v5:9d5ebde9414ca6a1"
+      },
+      {
+        "display_text": null,
+        "schema_version": 5,
+        "selected_index": 1,
+        "semantic": {
+          "action_kind": "choose_effect_option",
+          "actor": "p0",
+          "option_count": 2,
+          "option_index": 1,
+          "source": {
+            "arena_id": 1,
+            "card_db_id": 147,
+            "controller": "p0",
+            "owner": "p0",
+            "zone": "Battlefield",
+            "zone_change_count": 0
+          }
+        },
+        "stable_id": "legal-action-v5:ef8e04b1f6df1752"
+      }
+    ]
+  }
+]
