@@ -8442,6 +8442,12 @@ impl FastActorSessionV1 {
         self.state.payment_scratch_v1.trace = Some(Vec::new());
     }
 
+    /// Also keep the full diagnostic state serializations in each payment
+    /// record (the first-difference replay only).
+    pub(crate) fn enable_payment_state_capture_v1(&mut self) {
+        self.state.payment_scratch_v1.capture_states = true;
+    }
+
     /// The payments recorded since the last call (empty when not tracing).
     pub(crate) fn take_payment_trace_v1(
         &mut self,

@@ -68,6 +68,13 @@ pub struct PaymentTraceRecordV1 {
     pub post_untapped: Vec<TracedSourceV1>,
     pub pre_state_hash: String,
     pub post_state_hash: String,
+    /// The full diagnostic state serializations behind the two hashes, only
+    /// when state capture is on (the first-difference replay, declaration
+    /// section 7 check 2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_state: Option<String>,
 }
 
 /// Per-state scratch: the per-seat order and an optional trace buffer. Not
@@ -76,6 +83,8 @@ pub struct PaymentTraceRecordV1 {
 pub struct PaymentScratchV1 {
     pub(crate) order: [PaymentOrderV1; 2],
     pub(crate) trace: Option<Vec<PaymentTraceRecordV1>>,
+    /// Also keep the full diagnostic serializations (replay only).
+    pub(crate) capture_states: bool,
 }
 
 impl PartialEq for PaymentScratchV1 {
@@ -104,11 +113,19 @@ fn traced(state: &GameState, id: ObjectId, choices: &[ManaColor]) -> TracedSourc
     }
 }
 
+fn captured(state: &GameState) -> Option<String> {
+    state.payment_scratch_v1.capture_states.then(|| {
+        String::from_utf8(state.diagnostic_state_serialization_v1())
+            .expect("the diagnostic serialization is JSON")
+    })
+}
+
 /// What `before_payment` captured, consumed by `after_payment`.
 pub(crate) struct PendingTraceV1 {
     kind: &'static str,
     pre_sources: Vec<TracedSourceV1>,
     pre_state_hash: String,
+    pre_state: Option<String>,
 }
 
 /// Captures the pre-payment record when tracing is on (None otherwise).
@@ -129,6 +146,7 @@ pub(crate) fn before_payment(state: &GameState, player: PlayerId) -> Option<Pend
         kind,
         pre_sources,
         pre_state_hash: format!("{:016x}", state.diagnostic_state_hash()),
+        pre_state: captured(state),
     })
 }
 
@@ -172,6 +190,8 @@ pub(crate) fn after_payment(
         post_untapped,
         pre_state_hash: pending.pre_state_hash,
         post_state_hash: format!("{:016x}", state.diagnostic_state_hash()),
+        pre_state: pending.pre_state,
+        post_state: captured(state),
     };
     if let Some(trace) = state.payment_scratch_v1.trace.as_mut() {
         trace.push(record);

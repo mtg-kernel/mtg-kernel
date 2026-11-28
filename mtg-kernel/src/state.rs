@@ -4767,6 +4767,12 @@ impl GameState {
         fnv1a64(&diagnostic_state_hash_bytes(self))
     }
 
+    /// The exact bytes `diagnostic_state_hash` hashes, for the payment
+    /// measurement's first-difference replay (`payment_order_v1`).
+    pub(crate) fn diagnostic_state_serialization_v1(&self) -> Vec<u8> {
+        diagnostic_state_hash_bytes(self)
+    }
+
     /// FNV-1a-64 over the game randomness state's JSON, for the payment
     /// trace's per-decision game RNG commitment (`payment_order_v1`).
     pub(crate) fn randomness_commitment_v1(&self) -> u64 {

@@ -523,3 +523,293 @@ fn paycheck_audit_payability_and_sources() {
         assert_eq!(can_pay_mismatch, 0);
     });
 }
+
+/// Writes C and L rows and traces for fixture games (keep-seven unless
+/// PAYCHECK_FIXTURE_LONDON=1, which needs a process CPU clock), plus the bank
+/// spec, for the first-difference checker. PAYCHECK_FIXTURE_OUT=<dir>.
+#[test]
+#[ignore = "writes fixture pair files; needs PAYCHECK_FIXTURE_OUT"]
+fn paycheck_fixture_pair_files() {
+    on_big_stack(|| {
+        let dir = std::path::PathBuf::from(std::env::var("PAYCHECK_FIXTURE_OUT").unwrap());
+        let london =
+            (std::env::var("PAYCHECK_FIXTURE_LONDON").as_deref() == Ok("1")).then_some(LONDON);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files: [Vec<String>; 4] = Default::default();
+        let mut spec = None;
+        for prefix in ["Wildfire", "CawGates", "Affinity", "Burn"] {
+            let own = deck_index(prefix);
+            for seat in [0u8, 1] {
+                for seed in [11u64, 12, 13, 14] {
+                    let other = (own + 2 + seed as usize) % RUNTIME_DECKS.len();
+                    let (policy, sh, src) = fixture(own, other, seat, 1000 * own as u64 + seed);
+                    let policy = if london.is_some() {
+                        policy
+                    } else {
+                        FrozenPlayPolicyV1::training_fixture_v3()
+                    };
+                    let mut sh = sh;
+                    if london.is_none() {
+                        sh.opponents = vec![policy.fork_for_collection_v3().unwrap()];
+                    }
+                    let mut order = [Battlefield; 2];
+                    order[usize::from(seat)] = LeastFlexible;
+                    for (arm, order) in [(0usize, [Battlefield; 2]), (1, order)] {
+                        let (row, trace) = budget_plain_case_payment(
+                            &sh,
+                            &policy,
+                            &src,
+                            "paycheck-fixture",
+                            london,
+                            Some(PaymentSwitch {
+                                order: Some(order),
+                                trace: true,
+                            }),
+                        )
+                        .unwrap();
+                        files[arm].push(row.to_string());
+                        files[2 + arm].extend(trace);
+                    }
+                    spec.get_or_insert(sh.spec.clone());
+                }
+            }
+        }
+        for (name, lines) in [
+            "rows-C.jsonl",
+            "rows-L.jsonl",
+            "trace-C.jsonl",
+            "trace-L.jsonl",
+        ]
+        .iter()
+        .zip(&files)
+        {
+            std::fs::write(dir.join(name), lines.join("\n") + "\n").unwrap();
+        }
+        std::fs::write(
+            dir.join("bank.json"),
+            serde_json::to_vec(&spec.unwrap()).unwrap(),
+        )
+        .unwrap();
+    });
+}
+
+/// JSON paths where two values differ (objects by key, arrays by index).
+fn json_diff(a: &Value, b: &Value, path: &mut String, out: &mut Vec<String>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for k in x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))) {
+                let n = path.len();
+                path.push('.');
+                path.push_str(k);
+                json_diff(
+                    x.get(k).unwrap_or(&Value::Null),
+                    y.get(k).unwrap_or(&Value::Null),
+                    path,
+                    out,
+                );
+                path.truncate(n);
+            }
+        }
+        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+            for (i, (p, q)) in x.iter().zip(y).enumerate() {
+                let n = path.len();
+                path.push_str(&format!("[{i}]"));
+                json_diff(p, q, path, out);
+                path.truncate(n);
+            }
+        }
+        _ if a != b => out.push(path.clone()),
+        _ => {}
+    }
+}
+
+/// Declaration section 7 check 2, every pair: matched prefix on the traces,
+/// then a deterministic replay of both arms' recorded actions to the first
+/// differing focal payment with full state capture. The replayed hashes must
+/// equal the traced ones, the pre-payment states must be byte-identical, and
+/// the post-payment difference is reported path by path, split into paths in
+/// the differently tapped sources' object records or in event and payment
+/// history, and anything else (which fails). Inputs: PAYCHECK_FD_DIR with
+/// rows-C.jsonl, rows-L.jsonl, trace-C.jsonl, trace-L.jsonl and bank.json;
+/// writes first-difference.json there.
+#[test]
+#[ignore = "first-difference replay; needs PAYCHECK_FD_DIR"]
+fn paycheck_first_difference_states() {
+    use std::collections::BTreeMap;
+    on_big_stack(|| {
+        let dir = std::path::PathBuf::from(std::env::var("PAYCHECK_FD_DIR").unwrap());
+        let read_lines = |name: &str| -> Vec<String> {
+            std::fs::read_to_string(dir.join(name))
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let spec: super::bank::BankSpec =
+            serde_json::from_slice(&std::fs::read(dir.join("bank.json")).unwrap()).unwrap();
+        let by_case = |lines: Vec<String>| {
+            let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for l in lines {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                m.entry(v["case"].as_str().unwrap().to_owned())
+                    .or_default()
+                    .push(l);
+            }
+            m
+        };
+        let rows_l: BTreeMap<String, Value> = read_lines("rows-L.jsonl")
+            .into_iter()
+            .map(|l| {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                (v["id"].as_str().unwrap().to_owned(), v)
+            })
+            .collect();
+        let (trace_c, trace_l) = (
+            by_case(read_lines("trace-C.jsonl")),
+            by_case(read_lines("trace-L.jsonl")),
+        );
+        let mut cases = Vec::new();
+        let (mut failures, mut diverged, mut identical) = (0u64, 0u64, 0u64);
+        for line in read_lines("rows-C.jsonl") {
+            let row_c: Value = serde_json::from_str(&line).unwrap();
+            let id = row_c["id"].as_str().unwrap().to_owned();
+            let row_l = &rows_l[&id];
+            let focal = row_c["seat"].as_u64().unwrap() as u8;
+            let empty = Vec::new();
+            let (tc, tl) = (
+                trace_c.get(&id).unwrap_or(&empty),
+                trace_l.get(&id).unwrap_or(&empty),
+            );
+            let mut record = json!({"case": id});
+            let outcome = (|| -> Result<Value, String> {
+                let Some(step) = matched_prefix(tc, tl, focal)? else {
+                    let strip = |r: &Value| without(r.clone(), &["wall", "cpu", "payment_order"]);
+                    if strip(&row_c) != strip(row_l) {
+                        return Err("traces identical but rows differ".into());
+                    }
+                    return Ok(json!({"status": "identical"}));
+                };
+                // Replay each arm to that step with state capture.
+                let replay = |row: &Value| -> Result<
+                    Vec<crate::payment_order_v1::PaymentTraceRecordV1>,
+                    String,
+                > {
+                    let seeds = row["live_policy_seeds"].as_array().ok_or("seeds")?;
+                    let src = SourceSpec {
+                        id: id.clone(),
+                        own: row["own"].as_u64().unwrap() as usize,
+                        other: row["other"].as_u64().unwrap() as usize,
+                        seat: focal,
+                        opp: row["opp"].as_str().unwrap_or("SELF").into(),
+                        seed: row["seed"].as_u64().unwrap(),
+                        starting_player: row["starting_player"].as_u64().unwrap() as u8,
+                        source_policy_seeds: [0, 0],
+                        anchor_draw: 0,
+                        guide_policy_seeds: [
+                            seeds[0].as_u64().unwrap(),
+                            seeds[1].as_u64().unwrap(),
+                        ],
+                        search_root: String::new(),
+                    };
+                    let london = (row["opening"] == "london-v1").then_some(LONDON);
+                    let mut s = opening_session(&spec, &src, london)?;
+                    let order: [crate::payment_order_v1::PaymentOrderV1; 2] =
+                        serde_json::from_value(row["payment_order"].clone()).unwrap_or_default();
+                    s.set_payment_order_v1(order);
+                    s.enable_payment_trace_v1();
+                    s.enable_payment_state_capture_v1();
+                    let actions = row["game"]["actions"].as_array().ok_or("actions")?;
+                    for (i, a) in actions.iter().enumerate().take(step as usize + 1) {
+                        let d = decision(&s).ok_or("terminal before the step")?;
+                        let _ = s.take_payment_trace_v1();
+                        s.step(d.episode_id, d.step, a.as_u64().unwrap() as u32)
+                            .map_err(|e| format!("replay step {i}: {e:?}"))?;
+                    }
+                    Ok(s.take_payment_trace_v1()
+                        .into_iter()
+                        .filter(|p| p.payer == focal)
+                        .collect())
+                };
+                let (pc, pl) = (replay(&row_c)?, replay(row_l)?);
+                let k = pc
+                    .iter()
+                    .zip(&pl)
+                    .position(|(a, b)| a.taps != b.taps)
+                    .ok_or("replay found no differing focal payment at the step")?;
+                let (a, b) = (&pc[k], &pl[k]);
+                // The replay reproduces the traced hashes.
+                let traced = |lines: &[String]| -> Vec<(String, String)> {
+                    lines
+                        .iter()
+                        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                        .filter(|v| {
+                            v["kind"] == "payment"
+                                && v["step"] == json!(step)
+                                && v["payment"]["payer"] == json!(focal)
+                        })
+                        .map(|v| {
+                            (
+                                v["payment"]["pre_state_hash"].as_str().unwrap().to_owned(),
+                                v["payment"]["post_state_hash"].as_str().unwrap().to_owned(),
+                            )
+                        })
+                        .collect()
+                };
+                let (hc, hl) = (traced(tc), traced(tl));
+                if hc.get(k) != Some(&(a.pre_state_hash.clone(), a.post_state_hash.clone()))
+                    || hl.get(k) != Some(&(b.pre_state_hash.clone(), b.post_state_hash.clone()))
+                {
+                    return Err("replayed payment hashes differ from the trace".into());
+                }
+                let (pre_a, pre_b) = (a.pre_state.as_ref().unwrap(), b.pre_state.as_ref().unwrap());
+                if pre_a != pre_b {
+                    return Err("pre-payment states differ".into());
+                }
+                let parse = |x: &String| serde_json::from_str::<Value>(x).unwrap();
+                let mut paths = Vec::new();
+                json_diff(
+                    &parse(a.post_state.as_ref().unwrap()),
+                    &parse(b.post_state.as_ref().unwrap()),
+                    &mut String::new(),
+                    &mut paths,
+                );
+                // Sources tapped by exactly one arm.
+                let ta: Vec<u32> = a.taps.iter().map(|t| t.0).collect();
+                let tb: Vec<u32> = b.taps.iter().map(|t| t.0).collect();
+                let swapped: Vec<u32> = ta
+                    .iter()
+                    .chain(&tb)
+                    .copied()
+                    .filter(|x| !(ta.contains(x) && tb.contains(x)))
+                    .collect();
+                Ok(json!({"status":"diverged","step":step,"payment_index":k,
+                    "taps_C":a.taps,"taps_L":b.taps,"swapped_sources":swapped,
+                    "post_diff_paths":paths}))
+            })();
+            match outcome {
+                Ok(v) => {
+                    if v["status"] == "identical" {
+                        identical += 1;
+                    } else {
+                        diverged += 1;
+                    }
+                    record["result"] = v;
+                }
+                Err(e) => {
+                    failures += 1;
+                    record["error"] = json!(e);
+                }
+            }
+            cases.push(record);
+        }
+        let report = json!({"pairs": cases.len(), "identical": identical, "diverged": diverged,
+            "failures": failures, "cases": cases});
+        std::fs::write(
+            dir.join("first-difference.json"),
+            serde_json::to_vec_pretty(&report).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(failures, 0, "see first-difference.json");
+    });
+}
