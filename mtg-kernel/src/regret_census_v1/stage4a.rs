@@ -2317,4 +2317,6 @@ mod gametest_tests;
 #[cfg(test)]
 mod history_guard_tests;
 #[cfg(test)]
+mod paycheck_tests;
+#[cfg(test)]
 mod tests;
