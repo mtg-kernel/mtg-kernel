@@ -2713,6 +2713,10 @@ pub struct GameState {
     pub observation_journal: ObservationJournalV1,
     #[serde(skip)]
     pub(crate) reveal_meaning_v3: crate::reveal_meaning_v3::RevealJournalV3,
+    /// Opt-in per-seat payment order and payment trace for one declared
+    /// measurement (`payment_order_v1`). Not serialized, hashed or compared.
+    #[serde(skip)]
+    pub(crate) payment_scratch_v1: crate::payment_order_v1::PaymentScratchV1,
     /// Compact public name ledger carried only in reveal-v4 search worlds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reveal_knowledge_v4: Option<[RevealKnowledgeV3; 2]>,
@@ -3309,6 +3313,7 @@ impl GameState {
             hand_knowledge_by_name_v2: false,
             public_shroud_v1: false,
             observation_journal: ObservationJournalV1::default(),
+            payment_scratch_v1: Default::default(),
             reveal_meaning_v3: Default::default(),
             reveal_knowledge_v4: None,
             sampled_history_v1: Default::default(),
@@ -4760,6 +4765,12 @@ impl GameState {
     /// versioned artifact contract.
     pub fn diagnostic_state_hash(&self) -> u64 {
         fnv1a64(&diagnostic_state_hash_bytes(self))
+    }
+
+    /// FNV-1a-64 over the game randomness state's JSON, for the payment
+    /// trace's per-decision game RNG commitment (`payment_order_v1`).
+    pub(crate) fn randomness_commitment_v1(&self) -> u64 {
+        fnv1a64(&serde_json::to_vec(&self.randomness).expect("game randomness serializes"))
     }
 
     /// The exact frozen algorithm identity of `diagnostic_state_hash` for

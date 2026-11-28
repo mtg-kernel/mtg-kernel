@@ -8429,6 +8429,31 @@ impl FastActorSessionV1 {
         self.state.diagnostic_state_hash()
     }
 
+    /// Opt-in per-seat automatic-payment order (`payment_order_v1`).
+    pub(crate) fn set_payment_order_v1(
+        &mut self,
+        order: [crate::payment_order_v1::PaymentOrderV1; 2],
+    ) {
+        self.state.payment_scratch_v1.order = order;
+    }
+
+    /// Starts recording committed automatic payments (`payment_order_v1`).
+    pub(crate) fn enable_payment_trace_v1(&mut self) {
+        self.state.payment_scratch_v1.trace = Some(Vec::new());
+    }
+
+    /// The payments recorded since the last call (empty when not tracing).
+    pub(crate) fn take_payment_trace_v1(
+        &mut self,
+    ) -> Vec<crate::payment_order_v1::PaymentTraceRecordV1> {
+        self.state
+            .payment_scratch_v1
+            .trace
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Read-only access to the underlying game state, for the `GameSummaryV1`
     /// extractor (design section 3, W3), which needs `state.turn` and
     /// `state.engine.event_history` directly. Deliberately `&GameState`,

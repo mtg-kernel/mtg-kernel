@@ -35084,6 +35084,14 @@ fn pay_spell_plan_wide_v59(
 /// newly tapped source's own mana plus every unit drawn from the pool), so a
 /// spell can record "the amount of mana spent to cast" it.
 pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u16 {
+    // Opt-in payment trace (`payment_order_v1`); None unless tracing.
+    let trace = crate::payment_order_v1::before_payment(state, player);
+    let spent = pay_plan_untraced(state, player, plan);
+    crate::payment_order_v1::after_payment(state, player, plan, trace);
+    spent
+}
+
+fn pay_plan_untraced(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u16 {
     crate::standard_cards_v1::remember_payment_sources(state, player, plan);
     for &(id, color) in &plan.taps {
         event::propose_and_commit(state, ProposedEvent::tap(id));

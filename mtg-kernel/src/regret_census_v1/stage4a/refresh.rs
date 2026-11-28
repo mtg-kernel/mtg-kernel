@@ -1280,6 +1280,31 @@ pub(super) fn budget_plain_case_opening(
     binding: &str,
     london: Option<LondonOpening>,
 ) -> Result<Value, String> {
+    budget_plain_case_payment(sh, policy, src, binding, london, None).map(|(row, _)| row)
+}
+
+/// The payment measurement's switches (`S4A_PAYMENT_ORDER`, per physical
+/// seat, and `S4A_PAYMENT_TRACE`; collab LANES/payment-20261128).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PaymentSwitch {
+    /// None leaves both seats on `battlefield-v1` and adds no row field.
+    pub(super) order: Option<[crate::payment_order_v1::PaymentOrderV1; 2]>,
+    /// Record the decision and payment trace (sidecar lines, never rows).
+    pub(super) trace: bool,
+}
+
+/// [`budget_plain_case_opening`] with the payment switches (None is that
+/// function exactly). Returns the row and, when tracing, the sidecar lines:
+/// one `decision` record per decision of either seat and one `payment`
+/// record per automatic payment committed while applying it.
+pub(super) fn budget_plain_case_payment(
+    sh: &BankShared,
+    policy: &FrozenPlayPolicyV1,
+    src: &SourceSpec,
+    binding: &str,
+    london: Option<LondonOpening>,
+    payment: Option<PaymentSwitch>,
+) -> Result<(Value, Vec<String>), String> {
     let cpu = london.map(|_| super::process_cpu::seconds()).transpose()?;
     let started = Instant::now();
     let opp = sh
@@ -1294,12 +1319,45 @@ pub(super) fn budget_plain_case_opening(
     let focal = PlayerId(src.seat);
     let opening = opening_session(&sh.spec, src, london)?;
     let mut s = opening.clone();
+    let switch = payment.unwrap_or_default();
+    if let Some(order) = switch.order {
+        s.set_payment_order_v1(order);
+    }
+    if switch.trace {
+        s.enable_payment_trace_v1();
+    }
+    let trace_arm = {
+        let order = switch.order.unwrap_or_default();
+        format!("{},{}", order[0].label(), order[1].label())
+    };
+    let mut trace_lines = Vec::new();
     let defs = spy_defs();
     let mut suffix = super::labels::Suffix::new(true);
     let mut meter = Meter::new(u64::MAX);
     let mut counters = Counters::default();
     let (mut actions, mut decisions) = (Vec::new(), Vec::new());
     while let Some(d) = decision(&s) {
+        // Trace (payment measurement): the decision's identity and both
+        // seats' policy RNG positions before this decision's draw.
+        let traced = if switch.trace {
+            let (obs, menu) = super::decision_replay_key(&s, d)?;
+            let rng = |seat: u8| {
+                if PlayerId(seat) == focal {
+                    live_focal.ordinary_sampling_commitment_v1()
+                } else {
+                    live_opp.ordinary_sampling_commitment_v1()
+                }
+            };
+            Some(
+                json!({"kind":"decision","case":src.id,"arm":trace_arm,"step":d.step,
+                "physical_decision_id":d.physical_decision_id,"substep":d.substep_index,
+                "acting":acting(&d).0,"k":d.legal_action_count,"obs_hash":obs,"menu_hash":menu,
+                "policy_rng":[rng(0), rng(1)],
+                "game_rng":format!("{:016x}", s.game_state().randomness_commitment_v1())}),
+            )
+        } else {
+            None
+        };
         let a = if acting(&d) == focal {
             act_plain(&mut live_focal, &s, &d, &mut counters)?
         } else {
@@ -1332,6 +1390,17 @@ pub(super) fn budget_plain_case_opening(
         }
         actions.push(a);
         apply(&mut s, &d, a, &mut meter, focal, Some(&mut suffix), &defs).map_err(err)?;
+        if let Some(mut record) = traced {
+            record["action"] = json!(a);
+            trace_lines.push(record.to_string());
+            for payment in s.take_payment_trace_v1() {
+                trace_lines.push(
+                    json!({"kind":"payment","case":src.id,"arm":trace_arm,"step":d.step,
+                        "payment":payment})
+                    .to_string(),
+                );
+            }
+        }
     }
     let end = outcome(&s, focal);
     let valid = end.is_some_and(|e| e != "nonnatural");
@@ -1353,10 +1422,13 @@ pub(super) fn budget_plain_case_opening(
             row["game"]["opening_record"] = json!(record);
         }
     }
+    if let Some(order) = switch.order {
+        row["payment_order"] = json!(order);
+    }
     if let Some(cpu0) = cpu {
         row["cpu"] = json!(super::process_cpu::seconds()? - cpu0);
     }
-    Ok(row)
+    Ok((row, trace_lines))
 }
 
 /// Replay check of one recorded budget game (analysis only): rebuilds the

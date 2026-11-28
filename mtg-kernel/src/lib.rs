@@ -588,6 +588,7 @@ pub mod limited_rules_only_v1;
 pub mod limited_session_v1;
 pub mod london_mulligan_v1;
 pub mod mana;
+pub mod payment_order_v1;
 // Model-guided searcher authority record SCHEMA ONLY (design item 4,
 // `CLAUDE-MODEL-GUIDED-SEARCHER-DESIGN-V1.md` Section 1.4 / 5.3). No
 // dispatch, no science-loop or scorer-bridge wiring; that is item 6, its own

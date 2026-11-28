@@ -1527,6 +1527,12 @@ fn run_bank_mode(cfg: &CensusConfigV1, policy: &FrozenPlayPolicyV1) -> Result<()
             std::env::var(WINDOWS_ENV),
         )?;
         require_london_identity(london, policy, &sh.opponents)?;
+        let (payment, trace_path) = parse_payment(
+            std::env::var(PAYMENT_ORDER_ENV),
+            std::env::var(PAYMENT_TRACE_ENV),
+            plain && !replay,
+        )?;
+        let trace_lines = std::sync::Mutex::new(Vec::<String>::new());
         let max_searches = parse_max_searches(std::env::var(MAX_SEARCHES_ENV))?;
         let replay_actions = budget_replay_path(
             plain,
@@ -1589,6 +1595,16 @@ fn run_bank_mode(cfg: &CensusConfigV1, policy: &FrozenPlayPolicyV1) -> Result<()
                             );
                         }
                         if plain {
+                            if payment.is_some() {
+                                let (row, lines) = refresh::budget_plain_case_payment(
+                                    &sh, policy, src, &binding, london, payment,
+                                )?;
+                                trace_lines
+                                    .lock()
+                                    .map_err(|_| "payment trace lock poisoned")?
+                                    .extend(lines);
+                                return Ok(row);
+                            }
                             return refresh::budget_plain_case_opening(
                                 &sh, policy, src, &binding, london,
                             );
@@ -1637,6 +1653,20 @@ fn run_bank_mode(cfg: &CensusConfigV1, policy: &FrozenPlayPolicyV1) -> Result<()
                 "{row}
 "
             ));
+        }
+        // The payment trace sidecar, written whole (temporary file, then
+        // rename) before the rows, so no partial trace is ever read.
+        if let Some(path) = &trace_path {
+            let lines = trace_lines
+                .into_inner()
+                .map_err(|_| "payment trace lock poisoned")?;
+            let mut body = lines.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            let tmp = format!("{path}.tmp");
+            std::fs::write(&tmp, body).map_err(|e| format!("{tmp}: {e}"))?;
+            std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))?;
         }
         return std::fs::write(&cfg.out, out).map_err(|e| e.to_string());
     }
@@ -1849,13 +1879,57 @@ const MULLIGAN_ENV: &str = "S4A_MULLIGAN";
 const WINDOWS_ENV: &str = "S4A_PRIORITY_WINDOWS";
 const MAX_SEARCHES_ENV: &str = "S4A_MAX_SEARCHES";
 const REPLAY_ACTIONS_ENV: &str = "BUDGET_REPLAY_ACTIONS";
-const GAME_TEST_ENVS: [&str; 5] = [
+/// The payment measurement's switches (collab LANES/payment-20261128,
+/// DECLARATION.md section 3), `BUDGET_ARM=plain-v1` only.
+const PAYMENT_ORDER_ENV: &str = "S4A_PAYMENT_ORDER";
+const PAYMENT_TRACE_ENV: &str = "S4A_PAYMENT_TRACE";
+const GAME_TEST_ENVS: [&str; 7] = [
     OPENING_ENV,
     MULLIGAN_ENV,
     WINDOWS_ENV,
     MAX_SEARCHES_ENV,
     REPLAY_ACTIONS_ENV,
+    PAYMENT_ORDER_ENV,
+    PAYMENT_TRACE_ENV,
 ];
+
+/// Strict parsing of `S4A_PAYMENT_ORDER=<seat0>,<seat1>` (each
+/// `battlefield-v1` or `least-flexible-v1`) and `S4A_PAYMENT_TRACE=<path>`.
+/// Both unset is None. Either set is refused with any arm but `plain-v1`.
+fn parse_payment(
+    order: Result<String, std::env::VarError>,
+    trace: Result<String, std::env::VarError>,
+    plain_v1: bool,
+) -> Result<(Option<refresh::PaymentSwitch>, Option<String>), String> {
+    use std::env::VarError::NotPresent;
+    let order = match order {
+        Err(NotPresent) => None,
+        Ok(v) => Some(per_seat::<crate::payment_order_v1::PaymentOrderV1>(
+            PAYMENT_ORDER_ENV,
+            &v,
+        )?),
+        Err(e) => return Err(format!("invalid {PAYMENT_ORDER_ENV}: {e}")),
+    };
+    let trace = match trace {
+        Err(NotPresent) => None,
+        Ok(v) if !v.is_empty() => Some(v),
+        Ok(_) => return Err(format!("{PAYMENT_TRACE_ENV} must be a path")),
+        Err(e) => return Err(format!("invalid {PAYMENT_TRACE_ENV}: {e}")),
+    };
+    if order.is_none() && trace.is_none() {
+        return Ok((None, None));
+    }
+    if !plain_v1 {
+        return Err(format!(
+            "{PAYMENT_ORDER_ENV} and {PAYMENT_TRACE_ENV} require BUDGET_ARM=plain-v1"
+        ));
+    }
+    let switch = refresh::PaymentSwitch {
+        order,
+        trace: trace.is_some(),
+    };
+    Ok((Some(switch), trace))
+}
 
 fn validate_game_test_mode(mode: &str, set: impl Fn(&str) -> bool) -> Result<(), String> {
     match GAME_TEST_ENVS.iter().find(|name| set(name)) {

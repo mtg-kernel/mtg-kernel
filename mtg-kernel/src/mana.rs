@@ -1392,6 +1392,10 @@ fn gather_sources_for_spell_restrictions_v1(
             source.yield_per_tap = 1;
         }
     }
+    // Opt-in declared measurement order (`payment_order_v1`); off by default.
+    if crate::payment_order_v1::least_flexible(state, player) {
+        crate::payment_order_v1::sort_least_flexible(&mut sources);
+    }
     sources
 }
 
