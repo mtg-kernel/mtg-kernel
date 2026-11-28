@@ -521,7 +521,10 @@ fn pass_b(
         Err(CollectEpisodeErrorV1::NonNatural(terminal)) => {
             json!({"class": "non_natural", "terminal": terminal_json(&terminal)})
         }
-        Err(CollectEpisodeErrorV1::Other(error)) => {
+        Err(
+            error @ (CollectEpisodeErrorV1::Other(_) | CollectEpisodeErrorV1::EncoderRefusal(_)),
+        ) => {
+            let error = error.to_string();
             json!({"class": "other", "error_prefix": error_prefix(&error), "error": error})
         }
     }

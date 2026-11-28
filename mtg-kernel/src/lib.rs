@@ -311,6 +311,8 @@ pub mod divine_public_v44;
 mod drakuseth_damage_source_v76;
 pub mod effect;
 pub mod employment_public_v1;
+/// T15 typed V4 encoder-refusal kinds and M3 retry eligibility.
+pub mod encoder_refusal_kind_v1;
 pub mod engine;
 pub mod engine_identity_v1;
 mod equipment_damage_source_v4;

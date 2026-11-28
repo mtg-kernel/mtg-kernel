@@ -170,6 +170,7 @@ fn london_60_game_update_receipt_v1(
         ex1: None,
         record_envelope: RecordEnvelopeV1::default(),
         trajectory_format: crate::expanded_deck_training_v1::TrajectoryRecordFormatV1::Json,
+        encoder_refusal_voids: None,
         output_directory: root.join("collect"),
     })
     .unwrap_or_else(|error| panic!("{label}: collection failed: {error}"));

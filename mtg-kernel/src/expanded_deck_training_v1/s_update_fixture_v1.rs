@@ -627,6 +627,7 @@ pub fn generate_v1(options: &FixtureOptionsV1, out: &Path) -> Result<FixtureMani
             ex1: None,
             record_envelope: RecordEnvelopeV1::default(),
             trajectory_format: Default::default(),
+            encoder_refusal_voids: None,
             output_directory: directory.join("collect"),
         })?;
         let trajectories: Vec<PinnedFileV1> =

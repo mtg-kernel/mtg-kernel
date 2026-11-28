@@ -100,9 +100,13 @@ pub(crate) enum SelectionErrorV1 {
 }
 
 impl SelectionErrorV1 {
-    pub(crate) fn encoder_refusal_kind(&self) -> Option<String> {
+    /// The stable kind string (`encoder_refusal_kind_v1`) of a typed V4
+    /// encoder refusal; `None` for every other selection failure.
+    pub(crate) fn encoder_refusal_kind(&self) -> Option<&'static str> {
         match self {
-            Self::Encoding { error, .. } => Some(format!("{error:?}")),
+            Self::Encoding { error, .. } => Some(
+                crate::encoder_refusal_kind_v1::encoder_refusal_kind_v1(error),
+            ),
             Self::Other(_) => None,
         }
     }
@@ -4730,12 +4734,27 @@ mod tests {
                 "ObservationContract",
                 "Action(UnsupportedActionSemantic)",
             ),
+            (
+                FlatDecisionErrorV2::Action(
+                    crate::rl_session::FlatActionDecisionSliceErrorV1::UnsupportedLegalAction,
+                ),
+                "Action(InvalidActionRange)",
+                "Action(UnsupportedLegalAction)",
+            ),
+            (
+                FlatDecisionErrorV2::InsufficientObjectCapacity {
+                    required: 9,
+                    available: 8,
+                },
+                "UnsupportedVisibleObservation",
+                "InsufficientObjectCapacity",
+            ),
         ] {
             let error = SelectionErrorV1::Encoding {
                 error,
                 text: text.to_owned(),
             };
-            assert_eq!(error.encoder_refusal_kind().as_deref(), Some(expected));
+            assert_eq!(error.encoder_refusal_kind(), Some(expected));
         }
         let other = SelectionErrorV1::Other("UnsupportedVisibleObservation".to_owned());
         assert_eq!(other.encoder_refusal_kind(), None);

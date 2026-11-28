@@ -1385,6 +1385,19 @@ fn validate_collection_episodes_bounded_v1(
         trajectories.len() == episodes.len(),
         "collection episode count differs",
     )?;
+    // T15 voids are produced only by a collect_parallel command that carries
+    // `encoder_refusal_voids`, which this driver never issues yet; their
+    // ledger needs the union verifier, never the non-natural one alone.
+    check(
+        [
+            "encoder_refusal_void_ledger",
+            "encoder_refusal_attempts",
+            "encoder_refusal_voids",
+        ]
+        .iter()
+        .all(|key| document.get(*key).is_none()),
+        "collection carries encoder refusal void metadata the run did not declare",
+    )?;
     let seed_overrides = match document.get("non_natural_ledger") {
         None | Some(Value::Null) => vec![None; episodes.len()],
         Some(pin) => {
@@ -1826,6 +1839,7 @@ fn collection_command(
             ex1,
             record_envelope: config.record_envelope,
             trajectory_format: config.trajectory_format,
+            encoder_refusal_voids: None,
             output_directory,
         }
     }
@@ -4127,6 +4141,21 @@ mod tests {
             .unwrap_err(),
             "collection episode assignment differs"
         );
+        // T15: void metadata the run did not declare is refused, even with an
+        // empty void ledger.
+        for key in [
+            "encoder_refusal_void_ledger",
+            "encoder_refusal_attempts",
+            "encoder_refusal_voids",
+        ] {
+            let mut document = collection(&scheduled_trajectory, None);
+            document[key] = json!(0);
+            assert_eq!(
+                validate_collection_episodes(&document, &episodes).unwrap_err(),
+                "collection carries encoder refusal void metadata the run did not declare",
+                "{key}"
+            );
+        }
     }
 
     #[test]

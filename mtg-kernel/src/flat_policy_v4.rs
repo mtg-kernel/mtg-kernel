@@ -272,6 +272,71 @@ mod tests {
         }
     }
 
+    /// Mox Diamond resolving for P0, stopped at its entry choice. With no
+    /// land card in hand the only legal answer is "put it into the
+    /// graveyard": `ChooseEffectOption` with one option.
+    #[cfg(feature = "eternal-fixtures")]
+    fn mox_diamond_entry_choice_v1(land_in_hand: bool) -> (FastActorSessionV1, u16) {
+        use crate::engine::{self, Action, Decision};
+        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::state::Zone;
+
+        let mut state = ready_state();
+        let mox = put(&mut state, PlayerId::P0, "Mox Diamond", Zone::Hand);
+        if land_in_hand {
+            put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
+        }
+        engine::step(&mut state, Action::CastSpell(mox)).unwrap();
+        let option_count = loop {
+            match engine::advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                    engine::step(&mut state, Action::Pass).unwrap();
+                }
+                Decision::ChooseEffectOption {
+                    player,
+                    source,
+                    option_count,
+                } => {
+                    assert_eq!((player, source), (PlayerId::P0, mox));
+                    break option_count;
+                }
+                other => panic!("unexpected decision before the entry choice: {other:?}"),
+            }
+        };
+        (
+            FastActorSessionV1::from_v3_fixture_state(state),
+            option_count,
+        )
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn v4_mox_diamond_single_option_entry_choice_is_unsupported_legal_action() {
+        use crate::rl_session::FlatActionDecisionSliceErrorV1;
+
+        let (session, option_count) = mox_diamond_entry_choice_v1(false);
+        assert_eq!(option_count, 1);
+        let FastActorResponseV1::Decision(decision) = session.current_response() else {
+            panic!("expected the entry choice");
+        };
+        assert_eq!(decision.legal_action_count, 1);
+        let refusal = OwnedScoringV4::default().encode(&session).map(|_| ());
+        assert_eq!(
+            refusal,
+            Err(FlatDecisionErrorV2::Action(
+                FlatActionDecisionSliceErrorV1::UnsupportedLegalAction
+            ))
+        );
+        assert_eq!(
+            crate::encoder_refusal_kind_v1::encoder_refusal_kind_v1(&refusal.unwrap_err()),
+            "Action(UnsupportedLegalAction)"
+        );
+        // The same choice with a land card to discard has a row.
+        let (session, option_count) = mox_diamond_entry_choice_v1(true);
+        assert_eq!(option_count, 2);
+        assert!(OwnedScoringV4::default().encode(&session).is_ok());
+    }
+
     fn stack_fixture_v1(actor: PlayerId, hidden_variant: bool) -> FastActorSessionV1 {
         use crate::engine::{self, Action, Decision};
         use crate::mana::ManaColor;

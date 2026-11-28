@@ -58,8 +58,8 @@ use crate::rl_session::pauper_london_v1::{
     PauperMulliganModeV1, PauperOpeningRecordV1, PauperOpeningV1,
 };
 use crate::rl_session::{
-    explicit_deck_hash_v1, FastActorResponseV1, FastActorSessionV1, RlSessionTerminalV1,
-    RL_SESSION_SCHEMA_VERSION,
+    explicit_deck_hash_v1, FastActorDecisionV1, FastActorResponseV1, FastActorSessionV1,
+    RlSessionTerminalV1, RL_SESSION_SCHEMA_VERSION,
 };
 use crate::sideboard::{DeckConfigurationV1, RegisteredDeckV1};
 use crate::sideboard_play_policy_v1::registry_evolution_v1::{
@@ -68,7 +68,7 @@ use crate::sideboard_play_policy_v1::registry_evolution_v1::{
 };
 use crate::sideboard_play_policy_v1::{
     FreshLineageGenerationV1, FrozenPlayObservationTransferV3, FrozenPlayPolicyImportV1,
-    FrozenPlayPolicyV1, PlayModelIdentityV1, PlayPolicyOriginV1,
+    FrozenPlayPolicyV1, PlayModelIdentityV1, PlayPolicyOriginV1, SelectionErrorV1,
 };
 use crate::state::SplitMix64;
 use crate::training_math_v1::TrainingMathV1;
@@ -91,8 +91,13 @@ const FRESH_CHECKPOINT_SCHEMA: &str = "mtg-kernel-expanded-deck-fresh-checkpoint
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BATCH_BYTES: u64 = 512 * 1024 * 1024;
 
+mod encoder_refusal_voids_v1;
 #[cfg(test)]
 mod engine_ceiling_probe_v1;
+pub use encoder_refusal_voids_v1::{
+    voided_retry_seed_overrides_v1, EncoderRefusalVoidContextV1, EncoderRefusalVoidsCommandV1,
+    EncoderRefusalVoidsV1,
+};
 mod phase1_parallel_collection;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub mod public_features;
@@ -3738,6 +3743,9 @@ const NON_NATURAL_ERROR_TEXT_V1: &str =
 #[derive(Debug)]
 enum CollectEpisodeErrorV1 {
     NonNatural(Box<RlSessionTerminalV1>),
+    /// A typed V4 encoder refusal (T15). Produced only when the caller asks
+    /// for typed refusals (`encoder_refusal_voids`); its text is today's.
+    EncoderRefusal(Box<encoder_refusal_voids_v1::EncoderRefusalV1>),
     Other(String),
 }
 
@@ -3745,6 +3753,7 @@ impl std::fmt::Display for CollectEpisodeErrorV1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CollectEpisodeErrorV1::NonNatural(_) => f.write_str(NON_NATURAL_ERROR_TEXT_V1),
+            CollectEpisodeErrorV1::EncoderRefusal(refusal) => f.write_str(&refusal.text),
             CollectEpisodeErrorV1::Other(message) => f.write_str(message),
         }
     }
@@ -3938,9 +3947,12 @@ fn collect_episode_hooked_v1(
     episode: &ExpandedEpisodeV1,
     hook: Option<&mut ex1_collect_v1::Ex1EpisodeHookV1>,
 ) -> Result<ExpandedTrajectoryV1, CollectEpisodeErrorV1> {
-    collect_episode_hooked_with_options_v1(policy, learner, opponent, episode, hook, false)
+    collect_episode_hooked_with_options_v1(policy, learner, opponent, episode, hook, false, false)
 }
 
+/// `typed_refusals` (T15, only under `encoder_refusal_voids`) returns a V4
+/// encoder refusal as `CollectEpisodeErrorV1::EncoderRefusal` with its
+/// attribution instead of as `Other`; the text is the same.
 fn collect_episode_hooked_with_options_v1(
     policy: &mut FrozenPlayPolicyV1,
     learner: &ExpandedSeatBehaviorV1,
@@ -3948,6 +3960,7 @@ fn collect_episode_hooked_with_options_v1(
     episode: &ExpandedEpisodeV1,
     mut hook: Option<&mut ex1_collect_v1::Ex1EpisodeHookV1>,
     omit_opponent_tensors: bool,
+    typed_refusals: bool,
 ) -> Result<ExpandedTrajectoryV1, CollectEpisodeErrorV1> {
     let configs = episode.configurations()?;
     ensure(
@@ -4006,6 +4019,9 @@ fn collect_episode_hooked_with_options_v1(
     }
     let mut decisions = Vec::new();
     let mut search_played = Vec::new();
+    // T15 attribution, kept only with typed refusals: the last submitted
+    // action's source card and seat.
+    let mut last_action: Option<(Option<u16>, u8)> = None;
     loop {
         match session.current_response() {
             FastActorResponseV1::Terminal(terminal) => {
@@ -4067,40 +4083,70 @@ fn collect_episode_hooked_with_options_v1(
                 };
                 let record_tensor =
                     !(omit_opponent_tensors && seat(d.acting_player) != episode.learner_seat);
-                let (selected, scores, tensor_bits) = if acting.feature_identity_v1().generation
-                    == FreshLineageGenerationV1::V4
-                {
-                    let (selected, scores, tensor) = acting.select_with_training_tensor_offset_v4(
-                        &session,
-                        episode
+                let (selected, scores, tensor_bits) =
+                    if acting.feature_identity_v1().generation == FreshLineageGenerationV1::V4 {
+                        let offset = episode
                             .london_keep_offset
                             .map(london_keep_offset_v1::LondonKeepOffsetV1::resolve_v1)
-                            .transpose()?,
-                    )?;
-                    // FlatV8 rows also record their pairing relation.
-                    let bits = if !record_tensor {
-                        TensorBitsV1::empty_v1()
-                    } else if acting.feature_identity_v1().feature_contract_digest
-                        == crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8
-                    {
-                        TensorBitsV1::from_tensor_v8(
-                            &tensor.common,
-                            acting.last_scored_pairing_v8()?,
-                        )
+                            .transpose()?;
+                        let (selected, scores, tensor) = if typed_refusals {
+                            let injected =
+                                encoder_refusal_voids_v1::injected_refusal_v1(episode.seed, d.step);
+                            let selection = match injected {
+                                Some(error) => Err(SelectionErrorV1::Encoding {
+                                    text: format!(
+                                        "V4 actor-visible encoding: {error:?}; decision={d:?}"
+                                    ),
+                                    error,
+                                }),
+                                None => acting
+                                    .select_with_training_tensor_offset_typed_v4(&session, offset),
+                            };
+                            match selection {
+                                Ok(selected) => selected,
+                                Err(refusal @ SelectionErrorV1::Encoding { .. }) => {
+                                    return Err(CollectEpisodeErrorV1::EncoderRefusal(Box::new(
+                                        encoder_refusal_record_v1(
+                                            &session,
+                                            &d,
+                                            episode.learner_seat,
+                                            refusal,
+                                            decisions.len() as u64,
+                                            last_action,
+                                        ),
+                                    )));
+                                }
+                                Err(SelectionErrorV1::Other(text)) => {
+                                    return Err(CollectEpisodeErrorV1::Other(text))
+                                }
+                            }
+                        } else {
+                            acting.select_with_training_tensor_offset_v4(&session, offset)?
+                        };
+                        // FlatV8 rows also record their pairing relation.
+                        let bits = if !record_tensor {
+                            TensorBitsV1::empty_v1()
+                        } else if acting.feature_identity_v1().feature_contract_digest
+                            == crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8
+                        {
+                            TensorBitsV1::from_tensor_v8(
+                                &tensor.common,
+                                acting.last_scored_pairing_v8()?,
+                            )
+                        } else {
+                            TensorBitsV1::from_tensor(&tensor.common)
+                        };
+                        (selected, scores, bits)
                     } else {
-                        TensorBitsV1::from_tensor(&tensor.common)
+                        let (selected, scores, tensor) =
+                            acting.select_with_training_tensor_v3(&session)?;
+                        let bits = if !record_tensor {
+                            TensorBitsV1::empty_v1()
+                        } else {
+                            TensorBitsV1::from_tensor(&tensor.common)
+                        };
+                        (selected, scores, bits)
                     };
-                    (selected, scores, bits)
-                } else {
-                    let (selected, scores, tensor) =
-                        acting.select_with_training_tensor_v3(&session)?;
-                    let bits = if !record_tensor {
-                        TensorBitsV1::empty_v1()
-                    } else {
-                        TensorBitsV1::from_tensor(&tensor.common)
-                    };
-                    (selected, scores, bits)
-                };
                 let logits = bits(&scores.logits);
                 let played = match (hook.as_deref_mut(), pending) {
                     (Some(hook), Some(pending)) => {
@@ -4129,10 +4175,63 @@ fn collect_episode_hooked_with_options_v1(
                         .or_else(|| decision_sampler_identity_v1(scores.logits.len()))
                         .map(str::to_owned),
                 };
+                if typed_refusals {
+                    last_action = Some((
+                        session.current_action_source_card_v1(selected),
+                        seat(d.acting_player),
+                    ));
+                }
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
                 decisions.push(record);
             }
         }
+    }
+}
+
+/// The attribution of a typed V4 encoder refusal at decision `d`, computed
+/// only after the refusal and only from typed values.
+fn encoder_refusal_record_v1(
+    session: &FastActorSessionV1,
+    d: &FastActorDecisionV1,
+    learner_seat: u8,
+    refusal: SelectionErrorV1,
+    submitted_actions: u64,
+    last_action: Option<(Option<u16>, u8)>,
+) -> encoder_refusal_voids_v1::EncoderRefusalV1 {
+    let kind = refusal
+        .encoder_refusal_kind()
+        .unwrap_or_default()
+        .to_owned();
+    let (eligible, text) = match refusal {
+        SelectionErrorV1::Encoding { error, text } => (
+            crate::encoder_refusal_kind_v1::is_retry_eligible_encoder_refusal_v1(&error),
+            text,
+        ),
+        SelectionErrorV1::Other(text) => (false, text),
+    };
+    let acting_seat = seat(d.acting_player);
+    encoder_refusal_voids_v1::EncoderRefusalV1 {
+        kind,
+        eligible,
+        text,
+        step: d.step,
+        physical_decision_id: d.physical_decision_id,
+        substep_index: d.substep_index,
+        decision_kind: format!("{:?}", d.decision_kind),
+        acting_seat,
+        acting_is_learner: acting_seat == learner_seat,
+        submitted_actions,
+        last_action_source: last_action
+            .and_then(|(source, _)| source)
+            .and_then(encoder_refusal_voids_v1::card_name_v1),
+        last_acting_seat: last_action.map(|(_, seat)| seat),
+        menu_cards: session
+            .current_action_source_cards_v1()
+            .into_iter()
+            .filter_map(encoder_refusal_voids_v1::card_name_v1)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -4439,6 +4538,7 @@ fn collect_episode_tolerant_with_options_v1(
             &attempt_episode,
             hook.as_mut(),
             omit_opponent_tensors,
+            false,
         );
         let outcome = match outcome {
             Ok(trajectory) if seed_is_forced_non_natural_for_test_v1(attempt_episode.seed) => Err(
@@ -4482,6 +4582,139 @@ fn collect_episode_tolerant_with_options_v1(
             }
             Err(error) => return Err((error.to_string(), ledger)),
         }
+    }
+    unreachable!("the loop above always returns by the NON_NATURAL_RETRY_LIMIT'th attempt")
+}
+
+/// One slot under `encoder_refusal_voids` (T15). Attempt numbering, seeds
+/// and `NON_NATURAL_RETRY_LIMIT` are shared with the non-natural path: a
+/// listed eligible refusal voids the attempt and retries on the same chain,
+/// a non-natural terminal follows `max_non_natural_episode_fraction` as
+/// today, and a third failed attempt of either cause is fatal. Any other
+/// refusal, and every other error, is fatal at once. After a refused attempt
+/// the learner and the acting opponent are re-forked, so a voided attempt
+/// leaves no inference state behind. EX1 is refused by the command.
+#[allow(clippy::too_many_arguments)]
+fn collect_slot_voiding_v1(
+    policy: &mut FrozenPlayPolicyV1,
+    learner: &ExpandedSeatBehaviorV1,
+    mut opponent: Option<&mut LoadedOpponentV1>,
+    episode: &ExpandedEpisodeV1,
+    slot: usize,
+    max_non_natural_episode_fraction: f32,
+    voids: &EncoderRefusalVoidsV1,
+    omit_opponent_tensors: bool,
+) -> encoder_refusal_voids_v1::VoidingSlotV1 {
+    use encoder_refusal_voids_v1::{
+        void_entry_v1, CollectionStopReasonV1 as Reason, SlotFailureV1, VoidOutcomeV1,
+        VoidingSlotV1,
+    };
+    let mut out = VoidingSlotV1 {
+        result: Err(SlotFailureV1 {
+            reason: Reason::OtherFatal,
+            text: String::new(),
+        }),
+        non_natural: Vec::new(),
+        voids: Vec::new(),
+    };
+    let fail = |reason, text: String| Err(SlotFailureV1 { reason, text });
+    let mut attempt_episode = episode.clone();
+    for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
+        encoder_refusal_voids_v1::panic_if_injected_v1(attempt_episode.seed);
+        let outcome = collect_episode_hooked_with_options_v1(
+            policy,
+            learner,
+            opponent.as_deref_mut(),
+            &attempt_episode,
+            None,
+            omit_opponent_tensors,
+            true,
+        );
+        let outcome = match outcome {
+            Ok(trajectory) if seed_is_forced_non_natural_for_test_v1(attempt_episode.seed) => Err(
+                CollectEpisodeErrorV1::NonNatural(Box::new(trajectory.terminal.clone())),
+            ),
+            other => other,
+        };
+        let last = attempt == NON_NATURAL_RETRY_LIMIT;
+        match outcome {
+            Ok(trajectory) => {
+                out.result = Ok((trajectory, None));
+                return out;
+            }
+            Err(CollectEpisodeErrorV1::NonNatural(terminal))
+                if max_non_natural_episode_fraction > 0.0 =>
+            {
+                out.non_natural.push(NonNaturalLedgerEntryV1 {
+                    slot,
+                    attempt,
+                    episode_id: attempt_episode.id.clone(),
+                    seed: attempt_episode.seed,
+                    decks: [
+                        attempt_episode.selected[0].label.clone(),
+                        attempt_episode.selected[1].label.clone(),
+                    ],
+                    starting_player: attempt_episode.starting_player,
+                    terminal_classification: terminal.terminal_classification,
+                    terminal_reason: terminal.terminal_reason,
+                    error_text: NON_NATURAL_ERROR_TEXT_V1.to_string(),
+                    step: terminal.policy_step_count,
+                });
+                if last {
+                    out.result = fail(
+                        Reason::RetryExhausted,
+                        NON_NATURAL_ERROR_TEXT_V1.to_string(),
+                    );
+                    return out;
+                }
+            }
+            Err(CollectEpisodeErrorV1::EncoderRefusal(refusal)) => {
+                let listed = refusal.eligible && voids.lists_kind_v1(&refusal.kind);
+                let (outcome, reason) = match (listed, last) {
+                    (true, false) => (VoidOutcomeV1::Retried, None),
+                    (true, true) => (VoidOutcomeV1::Exhausted, Some(Reason::RetryExhausted)),
+                    (false, _) => (VoidOutcomeV1::Fatal, Some(Reason::FatalRefusal)),
+                };
+                let text = refusal.text.clone();
+                match void_entry_v1(
+                    episode,
+                    slot,
+                    attempt,
+                    attempt_episode.seed,
+                    outcome,
+                    *refusal,
+                ) {
+                    Ok(entry) => out.voids.push(entry),
+                    Err(error) => {
+                        out.result = fail(Reason::OtherFatal, error);
+                        return out;
+                    }
+                }
+                if let Some(reason) = reason {
+                    out.result = fail(reason, text);
+                    return out;
+                }
+                let reforked = policy.fork_for_collection_v3().and_then(|fork| {
+                    *policy = fork;
+                    match opponent.as_deref_mut() {
+                        Some(other) => {
+                            other.policy = other.policy.fork_for_collection_v3()?;
+                            Ok(())
+                        }
+                        None => Ok(()),
+                    }
+                });
+                if let Err(error) = reforked {
+                    out.result = fail(Reason::OtherFatal, error);
+                    return out;
+                }
+            }
+            Err(error) => {
+                out.result = fail(Reason::OtherFatal, error.to_string());
+                return out;
+            }
+        }
+        attempt_episode.seed = derived_retry_seed_v1(&episode.id, episode.seed, attempt);
     }
     unreachable!("the loop above always returns by the NON_NATURAL_RETRY_LIMIT'th attempt")
 }
@@ -5140,6 +5373,11 @@ pub enum ExpandedTrainingCommandV1 {
         /// omitted for the default (`json`), preserving existing command bytes.
         #[serde(default, skip_serializing_if = "TrajectoryRecordFormatV1::is_json")]
         trajectory_format: TrajectoryRecordFormatV1,
+        /// T15: opt-in voiding of typed encoder refusals
+        /// (`encoder_refusal_voids_v1`); omitted when absent, so every
+        /// existing command keeps its bytes and behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoder_refusal_voids: Option<EncoderRefusalVoidsCommandV1>,
         output_directory: PathBuf,
     },
     Update {
@@ -5758,6 +5996,7 @@ fn execute_command_v1(
             ex1,
             record_envelope,
             trajectory_format,
+            encoder_refusal_voids,
             output_directory,
         } => phase1_parallel_collection::collect_parallel_v1(
             source,
@@ -5769,6 +6008,7 @@ fn execute_command_v1(
             ex1,
             record_envelope,
             trajectory_format,
+            encoder_refusal_voids,
             output_directory,
             carried_collect,
         )
