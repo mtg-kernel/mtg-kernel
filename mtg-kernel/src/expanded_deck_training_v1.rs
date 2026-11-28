@@ -2972,7 +2972,13 @@ fn load_update_identity_from_source_bytes_v1(
     inputs: &CheckpointInputExpectationV1<'_>,
 ) -> Result<loaded_source_cache_v1::IdentityAndSectionV1, String> {
     check_net8_learner_source_v1(source)?;
-    let loaded = if flat_v8_requested_v1(source)? {
+    let loaded = if flat_v9_requested_v1(source)? {
+        let pin = source
+            .checkpoint
+            .as_ref()
+            .ok_or("a FlatV9 source requires its V9 checkpoint")?;
+        load_flat_v9_uncached_v1(source, pin, bytes, Some(inputs))?
+    } else if flat_v8_requested_v1(source)? {
         let pin = source
             .checkpoint
             .as_ref()
