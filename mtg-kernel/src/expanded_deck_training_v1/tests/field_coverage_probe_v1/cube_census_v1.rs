@@ -995,6 +995,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
         text.chars().take(300).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn divergence(
         index: usize,
         seed: u64,
@@ -1018,6 +1019,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stopped(
         index: usize,
         seed: u64,
@@ -1414,7 +1416,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
     };
     let games = env_usize("MTG_KERNEL_CUBE_PARITY_GAMES", 4);
     assert!(
-        games > 0 && games % 2 == 0,
+        games > 0 && games.is_multiple_of(2),
         "MTG_KERNEL_CUBE_PARITY_GAMES must be a positive even count"
     );
     let first_seed =

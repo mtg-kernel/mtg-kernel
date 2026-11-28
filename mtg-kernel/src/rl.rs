@@ -7438,9 +7438,10 @@ pub fn policy_legal_action_candidates_v5(
     )?)
 }
 
-/// [`policy_legal_action_candidates_v5`] in the canonical effect-row form
-/// ([`canonical_effect_rows_v1`]): exactly the menu the fast session's CubeV1
-/// (V3) preparation offers. Where that preparation refuses the state (its
+/// [`policy_legal_action_candidates_v5`] with its effect rows in the canonical
+/// form ([`canonical_effect_rows_v1`]) that the fast session's CubeV1 (V3)
+/// preparation gives them. Only effect rows change: combat-scan filtering and
+/// trigger ordering stay as in schema 5. Where that preparation refuses the state (its
 /// observation extension or the normalization fails), the fast session keeps
 /// the engine rows and its encoder records a typed refusal, so these rows stay
 /// in the engine form too. Used by the opt-in Limited schema 6 only.
@@ -10826,6 +10827,13 @@ pub(crate) fn canonical_effect_rows_v1(
     candidates: &mut Vec<CorePolicyActionCandidateV1>,
     extension: &PolicyObservationExtensionsV6,
 ) -> std::result::Result<(), CanonicalEffectRowsErrorV1> {
+    let pending_source = extension
+        .historical_public_sources
+        .iter()
+        .any(|row| row.context == HistoricalSourceContextV6::PendingEffect);
+    if !pending_source && extension.decision_local_library.is_none() {
+        return Ok(());
+    }
     let mut normalized = candidates.clone();
     if let Some(historical) = extension
         .historical_public_sources

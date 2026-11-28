@@ -1950,6 +1950,8 @@ mod tests {
         // visible world.
         assert_ne!(canonical_ids(3), canonical_ids(0));
         assert_ne!(engine_ids(3), engine_ids(0));
+        assert_ne!(canonical_ids(4), canonical_ids(0));
+        assert_ne!(engine_ids(4), engine_ids(0));
     }
 
     #[test]
