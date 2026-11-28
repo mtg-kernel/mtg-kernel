@@ -1,5 +1,36 @@
 //! Training admission, checkpoint state and offline import/export tools.
+//!
+//! Arm E trains two learners: the ordinary net-8 (33 tensors) and the FlatV9
+//! net (`native_policy_value_net_v1::v9_cube_v1`, 37 tensors), each with the
+//! projection P beside them (34 and 38 tensors in all, M3 amendment 1). The
+//! V8 inclusion net (also 37 tensors) is not admitted. A FlatV9 genesis
+//! (`v8_inclusion_conversion_v1`, then `flat_v9_conversion_v1`) gets its
+//! zero P from the `attach` tool mode.
 use super::*;
+
+/// Tensor count of the ordinary net-8 learner.
+pub(crate) const ORDINARY_TENSORS_V1: usize = 33;
+/// Tensor count of the FlatV9 learner (the V8 inclusion net's 37, widened).
+pub(crate) const FLAT_V9_TENSORS_V1: usize = 37;
+
+/// Whether arm E trains `model`: the ordinary net-8 or the FlatV9 net.
+pub(crate) fn admitted_learner_v1(model: &NativePolicyValueNetV1) -> bool {
+    let tensors = model.parameter_snapshot_v1().len();
+    if model.is_v9_cube_v1() {
+        tensors == FLAT_V9_TENSORS_V1
+    } else {
+        tensors == ORDINARY_TENSORS_V1 && !model.is_v8_inclusion_v1()
+    }
+}
+
+/// The tensor count arm E expects for a source's checkpoints.
+fn expected_tensors_v1(source: &ExpandedModelSourceV1) -> Result<usize, String> {
+    Ok(if flat_v9_requested_v1(source)? {
+        FLAT_V9_TENSORS_V1
+    } else {
+        ORDINARY_TENSORS_V1
+    })
+}
 
 pub(crate) fn validate_update_v1(
     config: Option<&CardSemanticsConfigV1>,
@@ -13,7 +44,6 @@ pub(crate) fn validate_update_v1(
             source.s_learner.is_none()
                 && source.w_learner.is_none()
                 && !flat_v8_requested_v1(source)?
-                && !flat_v9_requested_v1(source)?
                 && matches!(backend, ExpandedUpdateBackendV1::Cpu)
                 && matches!(loss, ExpandedLossSelectionV1::GaeAdvantageValueV1 { .. })
                 && !auxiliary,
@@ -56,7 +86,7 @@ fn bind_training_v1(
     match (&mut state, saved) {
         (Some(state), Some(saved)) => state.restore_v1(saved)?,
         (None, Some(_)) => return Err("card semantics checkpoint requires card_semantics config (export for flag-off training)".into()),
-        (Some(_), None) if checkpoint => return Err("card semantics checkpoint section missing; use fork-import".into()),
+        (Some(_), None) if checkpoint => return Err("card semantics checkpoint section missing; use fork-import (net-8) or attach (FlatV9)".into()),
         _ => {}
     }
     Ok(state)
@@ -75,6 +105,13 @@ enum ToolV1 {
         source: ExpandedModelSourceV1,
         initial_source: ExpandedModelSourceV1,
         tokens: Vec<usize>,
+        card_semantics: CardSemanticsConfigV1,
+        output_directory: PathBuf,
+    },
+    /// Switches arm E on for a FlatV9 checkpoint (M2 T8b): the same tensors,
+    /// moments and Adam step with a zero P section beside them.
+    Attach {
+        source: ExpandedModelSourceV1,
         card_semantics: CardSemanticsConfigV1,
         output_directory: PathBuf,
     },
@@ -226,7 +263,80 @@ pub fn tool_json_v1(text: &str) -> Result<Value, String> {
                 json!({"flag_off":off, "card_semantics":on, "tensors_and_moments_identical":identical}),
             )
         }
+        ToolV1::Attach {
+            source,
+            card_semantics,
+            output_directory,
+        } => attach_v1(&source, &card_semantics, &output_directory),
     }
+}
+
+/// The `attach` mode: a FlatV9 checkpoint with no optional training section
+/// gains a zero P section. Every tensor, both moment arrays, the Adam step
+/// and the gauge anchor are kept; only the state digest changes (it then
+/// covers the section). The output is read back through the normal loader
+/// with the configuration.
+fn attach_v1(
+    source: &ExpandedModelSourceV1,
+    card_semantics: &CardSemanticsConfigV1,
+    output_directory: &Path,
+) -> Result<Value, String> {
+    let pin = source
+        .checkpoint
+        .as_ref()
+        .ok_or("attach requires checkpoint")?;
+    ensure(
+        source.s_learner.is_none() && source.w_learner.is_none() && flat_v9_requested_v1(source)?,
+        "attach requires a FlatV9 source",
+    )?;
+    let admission: ForkAdmissionV1 = read_checkpoint_metadata_v1(pin)?;
+    admission.validate_v1()?;
+    let saved = read_checkpoint_v1(pin)?;
+    ensure(
+        saved.card_semantics.is_none()
+            && saved.archive_distillation.is_none()
+            && saved.e_supported.is_none()
+            && saved.soft_q.is_none()
+            && saved.search_targets.is_none()
+            && saved.ex1.is_none()
+            && saved.exploration.is_none()
+            && saved.registry_transfer.is_none()
+            && saved.input_contract.is_none()
+            && saved.parameters.len() == FLAT_V9_TENSORS_V1,
+        "attach requires a FlatV9 checkpoint without optional training sections",
+    )?;
+    let (policy, state, transfer) = initialize_with_transfer_context(source)?;
+    ensure(
+        transfer.is_none()
+            && policy.input_contract_v1().is_none()
+            && state.model_v1().is_v9_cube_v1()
+            && admitted_learner_v1(state.model_v1()),
+        "attach requires a FlatV9 learner without registry transfer or input contract",
+    )?;
+    let semantics = card_semantics.load_v1()?;
+    let tensor_hash = state.state_sha256_v1().map_err(err)?;
+    ensure(
+        hex(&tensor_hash) == saved.state_sha256,
+        "attach source state digest differs",
+    )?;
+    let mut enabled = saved.clone();
+    enabled.card_semantics = Some(semantics.section_v1());
+    enabled.state_sha256 = checkpoint_hash_v1(&tensor_hash, enabled.card_semantics.as_ref())?;
+    ensure(
+        !output_directory.exists(),
+        "output directory already exists",
+    )?;
+    fs::create_dir(output_directory).map_err(err)?;
+    let on = publish_json(output_directory, "card_semantics.json", &enabled)?;
+    let back = readback_v1(source, &on, Some(card_semantics))?;
+    ensure(
+        same_tensors_v1(&saved, &back) && back.card_semantics == enabled.card_semantics,
+        "attach readback differs",
+    )?;
+    Ok(
+        json!({"card_semantics":on, "binding": semantics.binding_v1(),
+        "state_sha256": enabled.state_sha256, "tensors_and_moments_identical": true}),
+    )
 }
 
 #[derive(Deserialize)]
@@ -282,8 +392,8 @@ fn admit_fork_v1(saved: &ExpandedCheckpointV1) -> Result<(), String> {
 }
 
 fn same_tensors_v1(a: &ExpandedCheckpointV1, b: &ExpandedCheckpointV1) -> bool {
-    a.parameters.len() == 33
-        && b.parameters.len() == 33
+    matches!(a.parameters.len(), ORDINARY_TENSORS_V1 | FLAT_V9_TENSORS_V1)
+        && a.parameters.len() == b.parameters.len()
         && a.parameters == b.parameters
         && a.first_moments == b.first_moments
         && a.second_moments == b.second_moments
@@ -319,7 +429,7 @@ fn readback_v1(
         .map(ParameterBitsV1::from_native)
         .collect();
     ensure(
-        parameters.len() == 33
+        parameters.len() == expected_tensors_v1(source)?
             && parameters == saved.parameters
             && first == saved.first_moments
             && second == saved.second_moments
@@ -345,7 +455,7 @@ pub(crate) fn admit_run_initial_v1(
         ensure(
             !transfer
                 && policy.input_contract_v1().is_none()
-                && state.model_v1().parameter_snapshot_v1().len() == 33,
+                && admitted_learner_v1(state.model_v1()),
             "card semantics requires an ordinary 33-tensor learner",
         )?;
     }
@@ -1256,6 +1366,131 @@ mod tests {
             initialize(&source).unwrap();
             assert_eq!(take_checkpoint_metadata_reads_for_test_v1(), 0);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// T6's FlatV9 genesis chain from the fixture's V4 checkpoint: the V4,
+    /// FlatV8 and FlatV9 sources.
+    fn v9_genesis_v1(root: &Path, initial: &ExpandedModelSourceV1) -> [ExpandedModelSourceV1; 3] {
+        let transfer = |contract: &str, encoding: &str| FrozenPlayObservationTransferV3 {
+            expected_feature_contract_digest: contract.into(),
+            expected_feature_encoding_digest: encoding.into(),
+        };
+        let v4 = fixture_plain_checkpoint_v1(root, initial);
+        let v8 = super::super::v8_inclusion_conversion_v1::write_v8_checkpoint_v1(
+            &v4,
+            &root.join("v8").join("checkpoint.json"),
+            0x0009_00E1,
+        )
+        .unwrap();
+        let v9 = super::super::flat_v9_conversion_v1::write_v9_checkpoint_v1(
+            &v8.pin,
+            &root.join("v9").join("checkpoint.json"),
+        )
+        .unwrap();
+        [
+            ExpandedModelSourceV1 {
+                checkpoint: Some(v4),
+                ..initial.clone()
+            },
+            ExpandedModelSourceV1 {
+                feature_transfer: transfer(
+                    crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8,
+                    crate::native_flat_tensorizer_v8::FEATURE_ENCODING_DIGEST_V8,
+                ),
+                checkpoint: Some(v8.pin),
+                ..initial.clone()
+            },
+            ExpandedModelSourceV1 {
+                feature_transfer: transfer(
+                    crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
+                    crate::native_flat_tensorizer_v9::FEATURE_ENCODING_DIGEST_V9,
+                ),
+                checkpoint: Some(v9.pin),
+                ..initial.clone()
+            },
+        ]
+    }
+
+    fn attach_json_v1(
+        source: &ExpandedModelSourceV1,
+        config: &CardSemanticsConfigV1,
+        output: &Path,
+    ) -> Result<Value, String> {
+        tool_json_v1(
+            &json!({"mode":"attach", "source":source, "card_semantics":config,
+                "output_directory":output})
+            .to_string(),
+        )
+    }
+
+    /// M2 T8b: `attach` gives a FlatV9 genesis a zero P beside its 37
+    /// tensors; the run admission then binds it, export gives the genesis
+    /// back, and every other source or a second attach is refused.
+    #[test]
+    fn attach_switches_arm_e_on_for_a_flat_v9_genesis() {
+        let (root, initial, config, _) = fixture_files_v1("attach-v9");
+        let [v4, v8, v9] = v9_genesis_v1(&root, &initial);
+        let error = load_run_initial_v1(
+            &v9,
+            TrainingMathV1::PlatformLibm,
+            &mut Some(config.load_v1().unwrap()),
+        )
+        .unwrap_err();
+        assert!(error.contains("attach"), "{error}");
+
+        let attached = attach_json_v1(&v9, &config, &root.join("attached")).unwrap();
+        assert_eq!(attached["binding"], config.load_v1().unwrap().binding_v1());
+        let pin: PinnedFileV1 = serde_json::from_value(attached["card_semantics"].clone()).unwrap();
+        let original = read_checkpoint_v1(v9.checkpoint.as_ref().unwrap()).unwrap();
+        let saved = read_checkpoint_v1(&pin).unwrap();
+        assert_eq!(saved.parameters.len(), FLAT_V9_TENSORS_V1);
+        assert!(same_tensors_v1(&saved, &original));
+        assert_eq!(
+            saved.scorer_bias_anchor_bits,
+            original.scorer_bias_anchor_bits
+        );
+        assert_eq!(
+            saved.feature_contract_digest,
+            original.feature_contract_digest
+        );
+        assert_ne!(saved.state_sha256, original.state_sha256);
+        assert_eq!(attached["state_sha256"], saved.state_sha256);
+        let section = saved.card_semantics.clone().unwrap();
+        assert_eq!(section.p_step, 0);
+        assert!(section.weight.iter().all(|&b| b == 0));
+        assert!(section.first_moments.iter().all(|&b| b == 0));
+        assert!(section.second_moments.iter().all(|&b| b == 0));
+
+        let on = ExpandedModelSourceV1 {
+            checkpoint: Some(pin),
+            ..v9.clone()
+        };
+        let mut semantics = Some(config.load_v1().unwrap());
+        load_run_initial_v1(&on, TrainingMathV1::PlatformLibm, &mut semantics).unwrap();
+        assert_eq!(semantics.unwrap().section_v1(), section);
+        // A flag-off load of the attached checkpoint is refused, as for net-8.
+        assert!(load_run_initial_v1(&on, TrainingMathV1::PlatformLibm, &mut None).is_err());
+
+        let exported = tool_json_v1(
+            &json!({"mode":"export", "source":on, "output_directory":root.join("export")})
+                .to_string(),
+        )
+        .unwrap();
+        let back = read_checkpoint_v1(
+            &serde_json::from_value::<PinnedFileV1>(exported["checkpoint"].clone()).unwrap(),
+        )
+        .unwrap();
+        assert!(back.card_semantics.is_none());
+        assert_eq!(back.state_sha256, original.state_sha256);
+        assert!(same_tensors_v1(&back, &original));
+
+        for (label, source) in [("twice", &on), ("v4", &v4), ("v8", &v8)] {
+            let output = root.join(format!("refused-{label}"));
+            assert!(attach_json_v1(source, &config, &output).is_err(), "{label}");
+            assert!(!output.exists(), "{label}");
+        }
+        assert!(attach_json_v1(&v9, &config, &root.join("attached")).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }
