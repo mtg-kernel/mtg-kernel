@@ -4698,20 +4698,16 @@ mod tests {
             FastActorResponseV1::Terminal(_)
         ));
         let mut policy = FrozenPlayPolicyV1::training_fixture_v4();
-        let error = policy
-            .select_with_training_tensor_offset_typed_v4(&session, None)
-            .err()
-            .expect("terminal selection must fail");
+        let Err(error) = policy.select_with_training_tensor_offset_typed_v4(&session, None) else {
+            panic!("terminal selection must fail");
+        };
         assert!(matches!(&error, SelectionErrorV1::Other(_)));
         assert_eq!(error.encoder_refusal_kind(), None);
         assert_eq!(String::from(error), "cannot collect a terminal decision");
-        assert_eq!(
-            policy
-                .select_with_training_tensor_offset_v4(&session, None)
-                .err()
-                .expect("terminal selection must fail"),
-            "cannot collect a terminal decision",
-        );
+        let Err(text) = policy.select_with_training_tensor_offset_v4(&session, None) else {
+            panic!("terminal selection must fail");
+        };
+        assert_eq!(text, "cannot collect a terminal decision");
     }
 
     #[test]
