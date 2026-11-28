@@ -1123,7 +1123,7 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
                 return stopped(index, seed, starting_seat, "error", 0, None, "json", error)
             }
         };
-        let mut fast = match FastActorSessionV1::reset_pauper_london_windows_deck_format_v1(
+        let mut fast = match FastActorSessionV1::reset_cube_pauper_london_windows_deck_format_v1(
             episode_id,
             seed,
             LIMIT,

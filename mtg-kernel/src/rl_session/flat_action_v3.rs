@@ -1706,6 +1706,252 @@ mod tests {
         }
     }
 
+    /// Wire legal actions (stable ids and semantics) of Limited schema 5 and
+    /// schema 6 at a library search (two library orders) and a Map choice
+    /// whose source has ceased. Regenerate by setting
+    /// `MTG_KERNEL_LIMITED_EFFECT_ROWS_GOLDEN_OUT` to a path and reviewing it.
+    #[test]
+    fn limited_effect_row_goldens_pin_schema_6_and_keep_schema_5() {
+        let fixtures = [
+            (
+                "forest_search",
+                forest_search_state(false, "Lightning Bolt"),
+            ),
+            (
+                "forest_search_reversed_library",
+                forest_search_state(true, "Lightning Bolt"),
+            ),
+            ("map_choice_ceased_source", map_choice_state().0),
+        ];
+        let actual = serde_json::Value::Array(
+            fixtures
+                .into_iter()
+                .map(|(name, state)| {
+                    let fast = FastActorSessionV1::from_v3_fixture_state(state);
+                    let wire = |canonical: bool| {
+                        let session =
+                            RlEpisodeSessionV1::from_fast_session_with_effect_rows_for_test(
+                                &fast, canonical,
+                            );
+                        let RlSessionResponseV1::Decision(decision) = session.current_response()
+                        else {
+                            panic!("fixture must have an active JSON decision");
+                        };
+                        serde_json::to_value(&decision.legal_actions).unwrap()
+                    };
+                    serde_json::json!({
+                        "fixture": name,
+                        "schema_5_legal_actions": wire(false),
+                        "schema_6_legal_actions": wire(true),
+                    })
+                })
+                .collect(),
+        );
+        let rendered = serde_json::to_string_pretty(&actual).unwrap() + "\n";
+        if let Ok(path) = std::env::var("MTG_KERNEL_LIMITED_EFFECT_ROWS_GOLDEN_OUT") {
+            std::fs::write(path, &rendered).unwrap();
+        }
+        let golden: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../data/limited_session_v1/canonical_effect_rows_goldens_v1.json"
+        ))
+        .unwrap();
+        assert_eq!(actual, golden, "actual:\n{rendered}");
+    }
+
+    /// A Generous Ent forestcycling search over two Forests, Snow-Covered
+    /// Forest and an unmatched Lightning Bolt. Three hidden opponent library
+    /// cards are allocated before the searched cards when `shift_ids` (shifting
+    /// their object ids) and after them otherwise; the searched cards are created in
+    /// `allocation` order (as the deal creates them in shuffled order), and
+    /// `library` then lists, top first, which allocated card sits where.
+    fn search_world(shift_ids: bool, allocation: [&str; 4], library: [usize; 4]) -> GameState {
+        use crate::engine::{self, Action, Decision};
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state};
+        let mut state = ready_state();
+        let fillers = |state: &mut GameState| {
+            for _ in 0..3 {
+                put(state, PlayerId::P1, "Lightning Bolt", Zone::Library);
+            }
+        };
+        if shift_ids {
+            fillers(&mut state);
+        }
+        let source = put(&mut state, PlayerId::P0, "Generous Ent", Zone::Hand);
+        let ids = allocation.map(|name| put(&mut state, PlayerId::P0, name, Zone::Library));
+        if !shift_ids {
+            fillers(&mut state);
+        }
+        let others: Vec<_> = state.players[0]
+            .library
+            .iter()
+            .copied()
+            .filter(|id| !ids.contains(id))
+            .collect();
+        state.players[0].library = library.iter().map(|&index| ids[index]).collect();
+        state.players[0].library.extend(others);
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        for _ in 0..16 {
+            match engine::advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::ChooseEffectTargets { .. } => return state,
+                other => panic!("expected forest search, got {other:?}"),
+            }
+        }
+        panic!("forest search did not suspend");
+    }
+
+    /// The policy-visible V3 tensors: active action, reference and object rows.
+    fn visible_tensors(
+        session: &FastActorSessionV1,
+    ) -> (
+        Vec<FlatActionCoreV1>,
+        Vec<FlatActionRefV2>,
+        Vec<FlatActionObjectV2>,
+        u64,
+    ) {
+        let mut actions = vec![FlatActionCoreV1::default(); 128];
+        let mut refs = vec![FlatActionRefV2::default(); 256];
+        let mut objects = vec![FlatActionObjectV2::default(); 128];
+        let result = session
+            .encode_current_flat_action_slice_v3(
+                expected(session),
+                &mut FlatActionDecisionSliceBuffersV2 {
+                    actions: &mut actions,
+                    refs: &mut refs,
+                    objects: &mut objects,
+                },
+            )
+            .unwrap();
+        actions.truncate(result.active_action_count as usize);
+        refs.truncate(result.active_ref_count as usize);
+        objects.truncate(usize::from(result.active_object_count));
+        (
+            actions,
+            refs,
+            objects,
+            result.binding.0.candidate_order_commitment,
+        )
+    }
+
+    /// For each library row in menu order: (card name, library position of
+    /// the bound object, its object id) from the executable policy action.
+    fn row_bindings(session: &FastActorSessionV1) -> Vec<(&'static str, usize, u32)> {
+        session
+            .current
+            .as_ref()
+            .unwrap()
+            .candidates
+            .iter()
+            .filter_map(|candidate| match &candidate.semantic {
+                ActionSemanticV1::ChooseEffectTarget {
+                    target: TargetRefV1::Object { object },
+                    ..
+                } => {
+                    let id = crate::ids::ObjectId(object.arena_id);
+                    let position = session.state.players[0]
+                        .library
+                        .iter()
+                        .position(|card| *card == id)
+                        .unwrap();
+                    let name = crate::card_def::CARD_DEFS
+                        [usize::from(session.state.objects.get(id).card_def)]
+                    .name;
+                    Some((name, position, id.0))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn json_row_ids(rows: &[ActionSemanticV1]) -> Vec<u32> {
+        rows.iter()
+            .filter_map(|row| match row {
+                ActionSemanticV1::ChooseEffectTarget {
+                    target: TargetRefV1::Object { object },
+                    ..
+                } => Some(object.arena_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// DECISIONS-2 code read, paired worlds with the same visible facts.
+    /// The V3 tensors are identical in every world. The fast menu's raw
+    /// binding order (and so schema 6's) is keyed by visible card class then
+    /// object id: it never follows the current library order, but object ids
+    /// are allocated in deal order, so among duplicate copies it follows
+    /// allocation. Schema 5 follows the current library position.
+    #[test]
+    fn library_row_order_paired_worlds_separate_visible_rows_from_bindings() {
+        const ALLOCATION: [&str; 4] = ["Forest", "Lightning Bolt", "Snow-Covered Forest", "Forest"];
+        let worlds = [
+            ("base", search_world(false, ALLOCATION, [0, 1, 2, 3])),
+            // Same objects, library order reversed.
+            ("reversed", search_world(false, ALLOCATION, [3, 2, 1, 0])),
+            // Same objects, only the two Forest copies trade places.
+            (
+                "copies_swapped",
+                search_world(false, ALLOCATION, [3, 1, 2, 0]),
+            ),
+            // Every object id shifted by earlier allocations.
+            ("ids_shifted", search_world(true, ALLOCATION, [0, 1, 2, 3])),
+            // Snow-Covered Forest allocated first, same visible library.
+            (
+                "allocation_reordered",
+                search_world(
+                    false,
+                    ["Snow-Covered Forest", "Forest", "Lightning Bolt", "Forest"],
+                    [1, 2, 0, 3],
+                ),
+            ),
+        ]
+        .map(|(name, state)| (name, FastActorSessionV1::from_v3_fixture_state(state)));
+        let (_, base_fast) = &worlds[0];
+        let base_tensors = visible_tensors(base_fast);
+        for (name, fast) in &worlds {
+            // 1. Policy-visible V3 rows and tensors: identical in every world.
+            assert_eq!(visible_tensors(fast), base_tensors, "{name}");
+            // 2. Schema 6 publishes exactly the fast menu.
+            let (_, canonical) = limited_rows(fast, true);
+            assert_eq!(
+                canonical,
+                fast.diagnostic_current_action_semantics().unwrap(),
+                "{name}"
+            );
+        }
+        let bindings = |index: usize| row_bindings(&worlds[index].1);
+        let engine_ids = |index: usize| json_row_ids(&limited_rows(&worlds[index].1, false).1);
+        let canonical_ids = |index: usize| json_row_ids(&limited_rows(&worlds[index].1, true).1);
+        // 3. Raw binding order ignores the current library order: the same
+        // object ids in the same rows whether the library is reversed or the
+        // copies trade places, so the row-to-position map changes instead.
+        assert_eq!(bindings(0)[0].0, "Forest");
+        assert_eq!(bindings(0)[1].0, "Forest");
+        let ids = |rows: Vec<(&str, usize, u32)>| rows.iter().map(|row| row.2).collect::<Vec<_>>();
+        let positions =
+            |rows: Vec<(&str, usize, u32)>| rows.iter().map(|row| row.1).collect::<Vec<_>>();
+        assert_eq!(ids(bindings(1)), ids(bindings(0)));
+        assert_eq!(ids(bindings(2)), ids(bindings(0)));
+        assert_eq!(positions(bindings(0))[..2], [0, 3]);
+        assert_eq!(positions(bindings(2))[..2], [3, 0]);
+        // Among duplicate copies the first row is the earlier-allocated one,
+        // which in a real game is the copy dealt nearer the top: position
+        // correlation through allocation only, never through a reorder.
+        assert!(bindings(0)[0].2 < bindings(0)[1].2);
+        // 4. Published JSON rows. Schema 6's ids are the fast ids, unchanged
+        // by any reorder; schema 5's row order follows library position.
+        assert_eq!(canonical_ids(1), canonical_ids(0));
+        assert_eq!(canonical_ids(2), canonical_ids(0));
+        assert_ne!(engine_ids(2), engine_ids(0));
+        // Object ids themselves are published in both schemas, so a shifted
+        // or reordered allocation publishes different ids for the same
+        // visible world.
+        assert_ne!(canonical_ids(3), canonical_ids(0));
+        assert_ne!(engine_ids(3), engine_ids(0));
+    }
+
     #[test]
     fn limited_canonical_effect_rows_name_the_frozen_source_after_a_zone_change() {
         let (state, map) = map_choice_state();

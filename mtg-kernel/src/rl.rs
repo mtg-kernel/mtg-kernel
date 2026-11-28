@@ -7458,7 +7458,10 @@ pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
     let actor = decision
         .actor(state)
         .ok_or_else(|| RlContractError("canonical effect rows need an acting player".into()))?;
-    let extension = policy_observation_extensions_v6(state, actor)?;
+    // The Cube trainer's extension authority (the fast session's CubeV1
+    // menu): the same historical source and positionless library list as
+    // the V6 extension wherever both accept the state.
+    let extension = policy_observation_extensions_cube_v1(state, actor)?;
     canonical_effect_rows_v1(&mut core, &extension)
         .map_err(|error| RlContractError(format!("canonical effect rows: {error:?}")))?;
     legal_action_records_v5(core)
