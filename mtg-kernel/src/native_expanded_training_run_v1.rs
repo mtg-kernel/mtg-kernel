@@ -4777,6 +4777,93 @@ mod tests {
         }
     }
 
+    /// FlatV9 (M2 task T6) through the production run: the FlatV8 path's
+    /// conversion chain continues to FlatV9 (`flat_v9_conversion_v1`), and a
+    /// FlatV9 run on `flat_v9` episodes, London openings included, collects,
+    /// updates, saves, pauses and resumes with every checkpoint under the
+    /// FlatV9 identity, one Adam step per update.
+    #[test]
+    fn flat_v9_run_collects_updates_saves_and_resumes() {
+        use crate::native_flat_tensorizer_v7::{
+            FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7,
+        };
+        use crate::native_flat_tensorizer_v9::{
+            FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
+        };
+        use crate::rl_session::pauper_london_v1::{PauperMulliganModeV1, PauperOpeningV1};
+        let gae = ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+            gamma: 1.0,
+            lambda: 0.9,
+            entropy_coefficient: 0.0,
+            pregame_advantage: crate::expanded_deck_training_v1::PregameAdvantageV1::default(),
+        };
+        let transfer = |contract: &str, encoding: &str| {
+            crate::sideboard_play_policy_v1::FrozenPlayObservationTransferV3 {
+                expected_feature_contract_digest: contract.into(),
+                expected_feature_encoding_digest: encoding.into(),
+            }
+        };
+        // A FlatV7 parent checkpoint, as the FlatV8 test makes one.
+        let (_v7_root, mut v7) =
+            real_two_iteration_config_v1("flat-v9-parent", gae, ExpandedUpdateBackendV1::Cpu);
+        v7.initial_source.feature_transfer =
+            transfer(FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7);
+        v7.validate_v1().unwrap();
+        let parent = run_native_expanded_training_v1(&v7, Some(1)).unwrap();
+        let first = iteration_checkpoint_v1(&parent, 0);
+        let (_, _, first_step) = checkpoint_identity_v1(&first);
+        let v8 =
+            crate::expanded_deck_training_v1::v8_inclusion_conversion_v1::write_v8_checkpoint_v1(
+                &first,
+                &v7.output_directory.join("v8-start.json"),
+                0x0009_0000_0000_0008,
+            )
+            .unwrap();
+        let v9 = crate::expanded_deck_training_v1::flat_v9_conversion_v1::write_v9_checkpoint_v1(
+            &v8.pin,
+            &v7.output_directory.join("v9-start.json"),
+        )
+        .unwrap();
+        let (_v9_root, mut run) =
+            real_two_iteration_config_v1("flat-v9", gae, ExpandedUpdateBackendV1::Cpu);
+        run.initial_source = ExpandedModelSourceV1 {
+            play_import: v7.initial_source.play_import.clone(),
+            feature_transfer: transfer(FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9),
+            checkpoint: Some(v9.pin.clone()),
+            s_learner: None,
+            w_learner: None,
+        };
+        for iteration in &mut run.iterations {
+            for planned in &mut iteration.episodes {
+                planned.episode.flat_v9 = true;
+            }
+        }
+        let episode = &mut run.iterations[1].episodes[0].episode;
+        episode.opening = Some(PauperOpeningV1::LondonV1);
+        episode.mulligan_modes =
+            Some([PauperMulliganModeV1::Learned, PauperMulliganModeV1::Learned]);
+        run.collection_workers = 2;
+        run.preparation_workers = 2;
+        run.update_backward_execution = UpdateBackwardExecutionV1::FixedPartition4;
+        run.validate_v1().unwrap();
+        run_native_expanded_training_v1(&run, Some(1)).unwrap();
+        let result = run_native_expanded_training_v1(&run, None).unwrap();
+        let manifest: Value = read_json(&run.output_directory.join("run.json"), SMALL_CAP).unwrap();
+        assert_eq!(
+            manifest["feature_contract_digest"],
+            FEATURE_CONTRACT_DIGEST_V9
+        );
+        for (index, step) in [(0, first_step + 1), (1, first_step + 2)] {
+            let (contract, encoding, adam_step) =
+                checkpoint_identity_v1(&iteration_checkpoint_v1(&result, index));
+            assert_eq!(
+                (contract.as_str(), encoding.as_str()),
+                (FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9)
+            );
+            assert_eq!(adam_step, step);
+        }
+    }
+
     /// A two-iteration FlatV7 run whose every episode has a London opening
     /// and carries `offset`, under `loss`.
     fn london_v7_config_v1(
