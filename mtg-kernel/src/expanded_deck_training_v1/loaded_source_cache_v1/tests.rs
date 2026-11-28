@@ -905,7 +905,10 @@ fn a_flat_v8_checkpoint_converts_to_a_loadable_flat_v9_genesis() {
         policy.feature_identity_v1(),
         crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V9
     );
-    assert_eq!(state.adam_step, written.parent.adam_step);
+    assert_eq!(
+        state.snapshot_v1().unwrap().adam_step,
+        written.parent.adam_step
+    );
     assert_eq!(
         hex(&state.state_sha256_v1().unwrap()),
         written.provenance.child_state_sha256
