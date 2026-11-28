@@ -370,12 +370,6 @@ pub(crate) fn voided_slots_v1(voids: &[EncoderRefusalVoidEntryV1]) -> BTreeSet<u
         .collect()
 }
 
-#[derive(Default, Serialize)]
-struct RateV1 {
-    voided_slots: u64,
-    scheduled_slots: u64,
-}
-
 /// Kind-, card- and seat-conditioned void counts with their denominators,
 /// and the deduplicated union of voided and non-natural slots. Every rate
 /// counts slots: `voided_slots` over `scheduled_slots`. A card's denominator

@@ -477,7 +477,12 @@ fn eligible_refusal_is_voided_retried_and_worker_invariant() {
             2
         );
         // The first-decision refusal has no charged card.
-        assert!(summary["by_charged_card"]["(none)"]["voided_slots"].as_u64().unwrap() >= 1);
+        assert!(
+            summary["by_charged_card"]["(none)"]["voided_slots"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
         assert_eq!(summary["by_charged_card"]["(none)"]["scheduled_slots"], 4);
         let deck_cards = summary["by_deck_card"].as_object().unwrap();
         assert!(!deck_cards.is_empty());

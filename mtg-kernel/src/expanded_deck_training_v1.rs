@@ -4713,13 +4713,16 @@ fn collect_slot_voiding_v1(
                     outcome,
                     *refusal,
                 );
-                let reforked = refork(policy, opponent.as_deref_mut());
-                match (entry, reforked) {
-                    (Ok(entry), Ok(())) => out.voids.push(entry),
-                    (Err(error), _) | (_, Err(error)) => {
+                match entry {
+                    Ok(entry) => out.voids.push(entry),
+                    Err(error) => {
                         out.result = fail(Reason::OtherFatal, error);
                         return out;
                     }
+                }
+                if let Err(error) = refork(policy, opponent.as_deref_mut()) {
+                    out.result = fail(Reason::OtherFatal, format!("{text}; {error}"));
+                    return out;
                 }
                 if let Some(reason) = reason {
                     out.result = fail(reason, text);
