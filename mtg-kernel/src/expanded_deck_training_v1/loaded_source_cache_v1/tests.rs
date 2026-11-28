@@ -872,3 +872,53 @@ fn streaming_pin_checks_verify_multi_chunk_files_without_changing_errors() {
         }
     }
 }
+
+/// FlatV9 genesis (M2 task T6): a V4 checkpoint converts to FlatV8 and then
+/// to FlatV9, which loads under a FlatV9 source with the FlatV9 identity and
+/// the parent's Adam step; a second conversion to the same path, a FlatV9
+/// parent and a non-FlatV8 parent are refused.
+#[test]
+fn a_flat_v8_checkpoint_converts_to_a_loadable_flat_v9_genesis() {
+    use crate::expanded_deck_training_v1::flat_v9_conversion_v1::write_v9_checkpoint_v1;
+    use crate::native_flat_tensorizer_v9::{
+        FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
+    };
+    let root = temp_root("flat-v9-genesis");
+    let (v8_source, _) = flat_sources_v1(&root).into_iter().next().unwrap();
+    let v8_pin = v8_source.checkpoint.clone().unwrap();
+    let output = root.join("v9").join("checkpoint.json");
+    let written = write_v9_checkpoint_v1(&v8_pin, &output).unwrap();
+    assert!(
+        write_v9_checkpoint_v1(&v8_pin, &output).is_err(),
+        "no overwrite"
+    );
+    let v9_source = ExpandedModelSourceV1 {
+        feature_transfer: FrozenPlayObservationTransferV3 {
+            expected_feature_contract_digest: FEATURE_CONTRACT_DIGEST_V9.into(),
+            expected_feature_encoding_digest: FEATURE_ENCODING_DIGEST_V9.into(),
+        },
+        checkpoint: Some(written.pin.clone()),
+        ..v8_source.clone()
+    };
+    let (policy, state) = initialize(&v9_source).unwrap();
+    assert_eq!(
+        policy.feature_identity_v1(),
+        crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V9
+    );
+    assert_eq!(state.adam_step, written.parent.adam_step);
+    assert_eq!(
+        hex(&state.state_sha256_v1().unwrap()),
+        written.provenance.child_state_sha256
+    );
+    // Only a FlatV8 parent converts.
+    assert!(write_v9_checkpoint_v1(&written.pin, &root.join("v9b").join("c.json")).is_err());
+    let v4_pin = flat_sources_v1(&temp_root("flat-v9-genesis-v4"))
+        .into_iter()
+        .nth(1)
+        .unwrap()
+        .0
+        .checkpoint
+        .unwrap();
+    assert!(write_v9_checkpoint_v1(&v4_pin, &root.join("v9c").join("c.json")).is_err());
+    let _ = fs::remove_dir_all(root);
+}

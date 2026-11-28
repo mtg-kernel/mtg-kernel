@@ -148,6 +148,7 @@ pub mod trajectory_container_v1;
 pub use trajectory_container_v1::TrajectoryRecordFormatV1;
 mod trajectory_parse_ahead_v1;
 pub mod v8_inclusion_conversion_v1;
+pub mod flat_v9_conversion_v1;
 pub(crate) mod verified_bytes_cache_v1;
 pub mod weights_snapshot_v1;
 pub use crate::native_policy_train_step_v1::card_projection_e1::CardSemanticsConfigV1;
