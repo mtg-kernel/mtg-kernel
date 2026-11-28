@@ -4002,15 +4002,17 @@ pub(crate) fn require_opening_feature_identity_v1(
 pub(crate) fn require_london_feature_identity_v1(
     seats: &[Option<&FrozenPlayPolicyV1>],
 ) -> Result<(), String> {
-    // FlatV8 is built on FlatV7 and keeps its pregame rows.
+    // FlatV8 is built on FlatV7 and keeps its pregame rows, as FlatV9 keeps
+    // FlatV8's.
     for policy in seats.iter().flatten() {
         ensure(
             [
                 crate::native_flat_tensorizer_v7::FEATURE_CONTRACT_DIGEST_V7,
                 crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8,
+                crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
             ]
             .contains(&policy.feature_identity_v1().feature_contract_digest),
-            "london-v1 requires the FlatV7 (or FlatV8) feature identity on every seat",
+            "london-v1 requires the FlatV7, FlatV8 or FlatV9 feature identity on every seat",
         )?;
     }
     Ok(())
