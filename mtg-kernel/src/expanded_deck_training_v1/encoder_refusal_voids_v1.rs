@@ -37,6 +37,8 @@ pub(crate) const ENCODER_REFUSAL_VOID_LEDGER_SCHEMA_V1: &str =
 pub(crate) const ENCODER_REFUSAL_VOID_LEDGER_FILE_V1: &str = "encoder-refusal-voids.json";
 pub(crate) const COLLECTION_STOP_SCHEMA_V1: &str = "mtg-kernel-collection-stop/v1";
 pub(crate) const COLLECTION_STOP_FILE_V1: &str = "collection-stop.json";
+/// Bound on a run's scheduled slots, so cumulative counts never overflow.
+const MAX_RUN_SLOTS_V1: u64 = 1 << 48;
 
 /// The run's declared void policy. Numbers are configuration; M3 freezes them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -119,6 +121,10 @@ impl EncoderRefusalVoidContextV1 {
         ensure(
             self.prior_voided_slots <= self.prior_scheduled_slots,
             "encoder_refusal_voids.context has more voided than scheduled slots",
+        )?;
+        ensure(
+            self.prior_scheduled_slots <= MAX_RUN_SLOTS_V1,
+            "encoder_refusal_voids.context.prior_scheduled_slots is out of range",
         )?;
         ensure(
             (self.iteration == 0) == (self.prior_scheduled_slots == 0),
@@ -219,9 +225,20 @@ pub(crate) struct SlotFailureV1 {
 /// One slot's collection under the void policy: a trajectory or a fatal
 /// outcome, and every failed attempt's ledger entries.
 pub(crate) struct VoidingSlotV1 {
-    pub result: Result<(ExpandedTrajectoryV1, Option<Value>), SlotFailureV1>,
+    pub result: Result<ExpandedTrajectoryV1, SlotFailureV1>,
     pub non_natural: Vec<NonNaturalLedgerEntryV1>,
     pub voids: Vec<EncoderRefusalVoidEntryV1>,
+    /// An attempt panicked: the worker's policies must be replaced.
+    pub panicked: bool,
+}
+
+/// The text of a caught panic payload.
+pub(crate) fn panic_message_v1(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".to_owned())
 }
 
 pub(crate) fn void_entry_v1(
@@ -283,7 +300,7 @@ pub(crate) fn collection_stop_v1(
     }
     let config = &command.config;
     let context = &command.context;
-    let voided: BTreeSet<usize> = voids.iter().map(|entry| entry.slot).collect();
+    let voided = voided_slots_v1(voids);
     let halted: BTreeSet<usize> = non_natural.iter().map(|entry| entry.slot).collect();
     let union = voided.union(&halted).count();
     if max_non_natural_episode_fraction > 0.0 {
@@ -320,8 +337,12 @@ pub(crate) fn collection_stop_v1(
             ),
         ));
     }
-    let run_scheduled = context.prior_scheduled_slots + scheduled_slots as u64;
-    let run_voided = context.prior_voided_slots + voided.len() as u64;
+    let run_scheduled = context
+        .prior_scheduled_slots
+        .saturating_add(scheduled_slots as u64);
+    let run_voided = context
+        .prior_voided_slots
+        .saturating_add(voided.len() as u64);
     if run_scheduled >= config.min_run_slots_for_fraction {
         let fraction = run_voided as f64 / run_scheduled as f64;
         if fraction > config.max_run_void_fraction {
@@ -339,6 +360,16 @@ pub(crate) fn collection_stop_v1(
     None
 }
 
+/// Slots with an attempt voided under an eligible, listed kind (`retried` or
+/// `exhausted`); a `fatal` refusal stops the slot without voiding it.
+pub(crate) fn voided_slots_v1(voids: &[EncoderRefusalVoidEntryV1]) -> BTreeSet<usize> {
+    voids
+        .iter()
+        .filter(|entry| entry.outcome != VoidOutcomeV1::Fatal)
+        .map(|entry| entry.slot)
+        .collect()
+}
+
 #[derive(Default, Serialize)]
 struct RateV1 {
     voided_slots: u64,
@@ -346,57 +377,72 @@ struct RateV1 {
 }
 
 /// Kind-, card- and seat-conditioned void counts with their denominators,
-/// and the deduplicated union of voided and non-natural slots.
+/// and the deduplicated union of voided and non-natural slots. Every rate
+/// counts slots: `voided_slots` over `scheduled_slots`. A card's denominator
+/// is the scheduled slots whose two decks contain it; a charged card no deck
+/// contains (a token) and the no-source bucket `(none)` use every scheduled
+/// slot.
 pub(crate) fn void_summary_v1(
     command: &EncoderRefusalVoidsCommandV1,
     episodes: &[ExpandedEpisodeV1],
     voids: &[EncoderRefusalVoidEntryV1],
     non_natural: &[NonNaturalLedgerEntryV1],
 ) -> Result<Value, String> {
-    let voided: BTreeSet<usize> = voids.iter().map(|entry| entry.slot).collect();
+    let voided = voided_slots_v1(voids);
     let halted: BTreeSet<usize> = non_natural.iter().map(|entry| entry.slot).collect();
     let union: BTreeSet<usize> = voided.union(&halted).copied().collect();
-    let mut by_kind: BTreeMap<&str, (u64, BTreeSet<usize>)> = BTreeMap::new();
-    for entry in voids {
-        let row = by_kind.entry(entry.refusal.kind.as_str()).or_default();
-        row.0 += 1;
-        row.1.insert(entry.slot);
-    }
-    let by_kind: BTreeMap<&str, Value> = by_kind
-        .into_iter()
-        .map(|(kind, (attempts, slots))| {
-            (
-                kind,
-                json!({"attempts": attempts, "voided_slots": slots.len()}),
-            )
-        })
-        .collect();
     let scheduled = episodes.len() as u64;
-    let mut by_role: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    let rates = |groups: BTreeMap<String, BTreeSet<usize>>,
+                 denominator: &dyn Fn(&str) -> u64|
+     -> BTreeMap<String, Value> {
+        groups
+            .into_iter()
+            .map(|(key, slots)| {
+                let rate = json!({
+                    "voided_slots": slots.len(),
+                    "scheduled_slots": denominator(&key),
+                });
+                (key, rate)
+            })
+            .collect()
+    };
+    let mut kinds: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut kind_attempts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut roles: BTreeMap<String, BTreeSet<usize>> = ["learner", "opponent"]
+        .into_iter()
+        .map(|role| (role.to_owned(), BTreeSet::new()))
+        .collect();
+    let mut seats: BTreeMap<String, BTreeSet<usize>> = ["0", "1"]
+        .into_iter()
+        .map(|seat| (seat.to_owned(), BTreeSet::new()))
+        .collect();
     let mut charged: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-    for entry in voids {
-        let role = if entry.refusal.acting_is_learner {
+    for entry in voids
+        .iter()
+        .filter(|entry| entry.outcome != VoidOutcomeV1::Fatal)
+    {
+        let refusal = &entry.refusal;
+        kinds
+            .entry(refusal.kind.clone())
+            .or_default()
+            .insert(entry.slot);
+        *kind_attempts.entry(refusal.kind.clone()).or_default() += 1;
+        let role = if refusal.acting_is_learner {
             "learner"
         } else {
             "opponent"
         };
-        by_role.entry(role).or_default().insert(entry.slot);
-        if let Some(card) = &entry.refusal.last_action_source {
-            charged.entry(card.clone()).or_default().insert(entry.slot);
-        }
+        roles.entry(role.to_owned()).or_default().insert(entry.slot);
+        seats
+            .entry(refusal.acting_seat.to_string())
+            .or_default()
+            .insert(entry.slot);
+        let card = refusal
+            .last_action_source
+            .clone()
+            .unwrap_or_else(|| "(none)".to_owned());
+        charged.entry(card).or_default().insert(entry.slot);
     }
-    let by_acting_role: BTreeMap<&str, RateV1> = ["learner", "opponent"]
-        .into_iter()
-        .map(|role| {
-            (
-                role,
-                RateV1 {
-                    voided_slots: by_role.get(role).map_or(0, |s| s.len() as u64),
-                    scheduled_slots: scheduled,
-                },
-            )
-        })
-        .collect();
     // Card denominators: scheduled slots whose two decks contain the card.
     let mut deck_cards: Vec<BTreeSet<String>> = Vec::with_capacity(episodes.len());
     for episode in episodes {
@@ -411,28 +457,16 @@ pub(crate) fn void_summary_v1(
         deck_cards.push(cards);
     }
     let slots_with = |card: &str| deck_cards.iter().filter(|c| c.contains(card)).count() as u64;
-    let mut by_deck_card: BTreeMap<String, RateV1> = BTreeMap::new();
+    let mut in_deck: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for &slot in &voided {
         for card in &deck_cards[slot] {
-            by_deck_card.entry(card.clone()).or_default().voided_slots += 1;
+            in_deck.entry(card.clone()).or_default().insert(slot);
         }
     }
-    for (card, rate) in &mut by_deck_card {
-        rate.scheduled_slots = slots_with(card);
+    let mut by_kind = rates(kinds, &|_| scheduled);
+    for (kind, value) in &mut by_kind {
+        value["attempts"] = json!(kind_attempts[kind]);
     }
-    let by_charged_card: BTreeMap<String, RateV1> = charged
-        .into_iter()
-        .map(|(card, slots)| {
-            let scheduled_slots = slots_with(&card);
-            (
-                card,
-                RateV1 {
-                    voided_slots: slots.len() as u64,
-                    scheduled_slots,
-                },
-            )
-        })
-        .collect();
     let context = &command.context;
     Ok(json!({
         "scheduled_slots": scheduled,
@@ -442,13 +476,17 @@ pub(crate) fn void_summary_v1(
         "cumulative": {
             "prior_voided_slots": context.prior_voided_slots,
             "prior_scheduled_slots": context.prior_scheduled_slots,
-            "voided_slots": context.prior_voided_slots + voided.len() as u64,
-            "scheduled_slots": context.prior_scheduled_slots + scheduled,
+            "voided_slots": context.prior_voided_slots.saturating_add(voided.len() as u64),
+            "scheduled_slots": context.prior_scheduled_slots.saturating_add(scheduled),
         },
         "by_kind": by_kind,
-        "by_acting_role": by_acting_role,
-        "by_deck_card": by_deck_card,
-        "by_charged_card": by_charged_card,
+        "by_acting_role": rates(roles, &|_| scheduled),
+        "by_acting_seat": rates(seats, &|_| scheduled),
+        "by_deck_card": rates(in_deck, &slots_with),
+        "by_charged_card": rates(charged, &|card| match slots_with(card) {
+            0 => scheduled,
+            slots => slots,
+        }),
     }))
 }
 
@@ -466,7 +504,8 @@ pub(crate) fn publish_stop_v1(
     void_ledger: &PinnedFileV1,
     non_natural_ledger: Option<&PinnedFileV1>,
 ) -> String {
-    let voided: BTreeSet<usize> = voids.iter().map(|entry| entry.slot).collect();
+    let voided = voided_slots_v1(voids);
+    let refused: BTreeSet<usize> = voids.iter().map(|entry| entry.slot).collect();
     let halted: BTreeSet<usize> = non_natural.iter().map(|entry| entry.slot).collect();
     let union: BTreeSet<usize> = voided.union(&halted).copied().collect();
     let record = json!({
@@ -479,9 +518,10 @@ pub(crate) fn publish_stop_v1(
         "counts": {
             "scheduled_slots": scheduled_slots,
             "voided_slots": voided,
+            "refused_slots": refused,
             "non_natural_slots": halted,
             "retry_affected_union_slots": union,
-            "void_attempts": voids.len(),
+            "refusal_attempts": voids.len(),
             "non_natural_attempts": non_natural.len(),
             "prior_voided_slots": command.context.prior_voided_slots,
             "prior_scheduled_slots": command.context.prior_scheduled_slots,
@@ -508,6 +548,18 @@ pub fn voided_retry_seed_overrides_v1(
     eligible_kinds: &[String],
     episodes: &[ExpandedEpisodeV1],
 ) -> Result<Vec<Option<u64>>, String> {
+    ensure(
+        !eligible_kinds.is_empty()
+            && eligible_kinds.windows(2).all(|pair| pair[0] < pair[1])
+            && eligible_kinds
+                .iter()
+                .all(|kind| RETRY_ELIGIBLE_ENCODER_REFUSAL_KINDS_V1.contains(&kind.as_str())),
+        "the run's eligible encoder refusal kinds are not a sorted subset of the ruled kinds",
+    )?;
+    ensure(
+        episodes.iter().all(|episode| episode.reset.is_none()),
+        "a voided collection cannot hold reset episodes",
+    )?;
     let bytes = read_pinned_bytes(void_pin)?;
     let ledger: EncoderRefusalVoidLedgerV1 = serde_json::from_slice(&bytes).map_err(err)?;
     ensure(
@@ -553,9 +605,8 @@ pub fn voided_retry_seed_overrides_v1(
         )?;
         ensure(
             entry.refusal.eligible
-                && eligible_kinds
-                    .iter()
-                    .any(|kind| *kind == entry.refusal.kind),
+                && RETRY_ELIGIBLE_ENCODER_REFUSAL_KINDS_V1.contains(&entry.refusal.kind.as_str())
+                && eligible_kinds.contains(&entry.refusal.kind),
             "encoder refusal void kind is not listed by the run",
         )?;
         ensure(

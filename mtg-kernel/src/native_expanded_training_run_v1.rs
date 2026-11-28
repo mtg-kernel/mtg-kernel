@@ -1393,6 +1393,7 @@ fn validate_collection_episodes_bounded_v1(
             "encoder_refusal_void_ledger",
             "encoder_refusal_attempts",
             "encoder_refusal_voids",
+            "encoder_refusal_void_summary",
         ]
         .iter()
         .all(|key| document.get(*key).is_none()),
@@ -4147,6 +4148,7 @@ mod tests {
             "encoder_refusal_void_ledger",
             "encoder_refusal_attempts",
             "encoder_refusal_voids",
+            "encoder_refusal_void_summary",
         ] {
             let mut document = collection(&scheduled_trajectory, None);
             document[key] = json!(0);

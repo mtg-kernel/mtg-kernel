@@ -95,6 +95,7 @@ fn fixture_v1(label: &str, base_seed: u64, count: u64) -> FixtureV1 {
             priority_windows: None,
             london_keep_offset: None,
             deck_format: None,
+            cube_flat_action_contract: false,
         })
         .collect();
     FixtureV1 {
@@ -270,6 +271,12 @@ fn void_config_validates_kinds_fractions_and_context() {
     assert!(command.validate_v1().is_err());
     command.context.prior_voided_slots = 1;
     assert!(command.validate_v1().is_ok());
+    command.context.prior_scheduled_slots = u64::MAX;
+    assert!(
+        command.validate_v1().is_err(),
+        "cumulative counts stay bounded"
+    );
+    command.context.prior_scheduled_slots = 32;
     command.context.run_config_sha256 = "AB".repeat(32);
     assert!(command.validate_v1().is_err());
 }
@@ -459,6 +466,19 @@ fn eligible_refusal_is_voided_retried_and_worker_invariant() {
             1
         );
         assert_eq!(summary["by_acting_role"]["learner"]["scheduled_slots"], 4);
+        assert_eq!(
+            summary["by_kind"]["UnsupportedVisibleObservation"]["scheduled_slots"],
+            4
+        );
+        let seats = &summary["by_acting_seat"];
+        assert_eq!(
+            seats["0"]["voided_slots"].as_u64().unwrap()
+                + seats["1"]["voided_slots"].as_u64().unwrap(),
+            2
+        );
+        // The first-decision refusal has no charged card.
+        assert!(summary["by_charged_card"]["(none)"]["voided_slots"].as_u64().unwrap() >= 1);
+        assert_eq!(summary["by_charged_card"]["(none)"]["scheduled_slots"], 4);
         let deck_cards = summary["by_deck_card"].as_object().unwrap();
         assert!(!deck_cards.is_empty());
         for rate in deck_cards.values() {
@@ -615,7 +635,7 @@ fn mixed_non_natural_and_refusal_share_one_attempt_chain() {
 /// episodes are byte-equal at 2, 3 and 4 workers.
 #[test]
 fn exhaustion_fatal_kind_and_panic_stop_deterministically() {
-    let fixture = fixture_v1("t15-stop", 2_026_112_830, 5);
+    let fixture = fixture_v1("t15-stop", 2_026_112_830, 6);
     let exhausted = fixture.episodes[1].clone();
     inject_refusal_for_test_v1(exhausted.seed, 1, UVO);
     for retry in 1..=2 {
@@ -631,6 +651,11 @@ fn exhaustion_fatal_kind_and_panic_stop_deterministically() {
         FlatDecisionErrorV2::Action(FlatActionDecisionSliceErrorV1::CorruptCurrentBinding),
     );
     inject_panic_for_test_v1(fixture.episodes[3].seed);
+    // Slot 4 is voided at attempt 1 and panics at attempt 2: its first entry
+    // is kept.
+    let later_panic = fixture.episodes[4].clone();
+    inject_refusal_for_test_v1(later_panic.seed, 2, UVO);
+    inject_panic_for_test_v1(derived_retry_seed_v1(&later_panic.id, later_panic.seed, 1));
     let mut artifacts = Vec::new();
     for workers in [2, 3, 4] {
         let name = format!("w{workers}");
@@ -654,7 +679,10 @@ fn exhaustion_fatal_kind_and_panic_stop_deterministically() {
         assert_eq!(stop["reason"], "retry_exhausted");
         assert_eq!(stop["failing_slot"], 1);
         // The slots after the failing ones still ran.
-        assert!(directory.join("episode-0004.json").exists());
+        assert!(directory.join("episode-0005.json").exists());
+        assert!(!directory.join("episode-0004.json").exists());
+        assert_eq!(stop["counts"]["voided_slots"], json!([1, 4]));
+        assert_eq!(stop["counts"]["refused_slots"], json!([1, 2, 4]));
         assert!(directory.join("episode-0000.json").exists());
         artifacts.push(deterministic_artifacts_v1(&directory));
     }
@@ -695,6 +723,12 @@ fn exhaustion_fatal_kind_and_panic_stop_deterministically() {
                 "Action(UnsupportedLegalAction)"
             ),
             (2, 1, VoidOutcomeV1::Fatal, "Action(CorruptCurrentBinding)"),
+            (
+                4,
+                1,
+                VoidOutcomeV1::Retried,
+                "UnsupportedVisibleObservation"
+            ),
         ]
     );
     assert!(!ledger.entries[3].refusal.eligible);
@@ -768,6 +802,43 @@ fn per_update_cap_stops_after_the_ledgers() {
     assert_eq!(stop["reason"], "per_update_cap");
     assert_eq!(stop["counts"]["voided_slots"], json!([0, 2]));
     assert_eq!(stop["run_config_sha256"], "ab".repeat(32));
+
+    // The same batch within the per-update caps crosses the run fraction:
+    // 2 voided of 103 scheduled is above 0.01 once 100 slots are past.
+    let mut run = command_v1(&RETRY_ELIGIBLE_ENCODER_REFUSAL_KINDS_V1, 4, 4);
+    run.config.max_run_void_fraction = 0.01;
+    run.config.min_run_slots_for_fraction = 100;
+    run.context.iteration = 1;
+    run.context.prior_scheduled_slots = 100;
+    let error = collect_v1(
+        &fixture,
+        fixture.episodes.clone(),
+        2,
+        0.25,
+        Some(run.clone()),
+        "run-capped",
+    )
+    .unwrap_err();
+    assert!(error.contains("max_run_void_fraction 0.01"), "{error}");
+    let stop: Value = read_json_v1(
+        &fixture
+            .root
+            .join("run-capped")
+            .join(COLLECTION_STOP_FILE_V1),
+    );
+    assert_eq!(stop["reason"], "run_cap");
+    assert!(!fixture.root.join("run-capped/collection.json").exists());
+    // Below the declared minimum the run fraction is not checked.
+    run.config.min_run_slots_for_fraction = 104;
+    collect_v1(
+        &fixture,
+        fixture.episodes.clone(),
+        2,
+        0.25,
+        Some(run),
+        "below-minimum",
+    )
+    .unwrap();
 }
 
 /// A process killed between the ledgers and the final record leaves the
@@ -901,7 +972,17 @@ fn union_verifier_refuses_inconsistent_ledgers() {
     assert!(check("fatal", vec![fatal]).is_err());
     let mut unlisted = entry(1, 1);
     unlisted.refusal.kind = "ObservationContract".into();
-    assert!(check("unlisted", vec![unlisted]).is_err());
+    assert!(check("unlisted", vec![unlisted.clone()]).is_err());
+    // A ruled-fatal kind is refused even when the caller lists it.
+    let (pin, _) = write_void_ledger_v1(&fixture, "listed-fatal", vec![unlisted]);
+    assert!(voided_retry_seed_overrides_v1(
+        &pin,
+        1,
+        None,
+        &["ObservationContract".to_owned()],
+        &episodes
+    )
+    .is_err());
     let mut other_deck = entry(1, 1);
     other_deck.configuration_sha256[0] = "1".repeat(64);
     assert!(check("deck", vec![other_deck]).is_err());

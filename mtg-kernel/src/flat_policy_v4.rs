@@ -258,16 +258,17 @@ mod tests {
 
     #[test]
     fn v4_public_oil_and_net_counters_remain_observation_contract_faults() {
-        for (oil, net) in [(1, 0), (0, 1)] {
+        for (oil, net, charge) in [(1, 0, 0), (0, 1, 0), (1, 0, 1), (0, 1, 1)] {
             let (mut state, card) = public_counter_state_v1();
             let counters = &mut state.objects.get_mut(card).counters;
             counters.oil = oil;
             counters.net = net;
+            counters.charge = charge;
             let session = FastActorSessionV1::from_v3_fixture_state(state);
             assert_eq!(
                 OwnedScoringV4::default().encode(&session).map(|_| ()),
                 Err(FlatDecisionErrorV2::ObservationContract),
-                "oil={oil} net={net}"
+                "oil={oil} net={net} charge={charge}"
             );
         }
     }

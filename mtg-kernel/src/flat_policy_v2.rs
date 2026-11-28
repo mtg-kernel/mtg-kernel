@@ -1745,12 +1745,13 @@ impl FlatDecisionEncoderV2 {
         ordinal: u32,
         current_turn: u32,
     ) -> Result<u32, FlatDecisionErrorV2> {
-        if card.counters.charge != 0 {
-            return Err(FlatDecisionErrorV2::UnsupportedVisibleObservation);
-        }
-        // Oil and net counters are candidates for the same typed kind later.
+        // Oil and net counters stay fatal, and are checked first so a card that
+        // also carries charge counters is never retried.
         if card.counters.oil != 0 || card.counters.net != 0 {
             return Err(FlatDecisionErrorV2::ObservationContract);
+        }
+        if card.counters.charge != 0 {
+            return Err(FlatDecisionErrorV2::UnsupportedVisibleObservation);
         }
         let index = self.add_stable(
             &card.stable,

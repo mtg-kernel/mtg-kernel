@@ -1615,9 +1615,12 @@ where
             check_actor(*actor)?;
             // A single-option choice (Mox Diamond's entry with no land card
             // in hand offers only "put it into the graveyard") is a legal
-            // decision the flat encoding has no row for. An empty or
-            // out-of-range option stays a fatal range fault.
+            // decision the flat encoding has no row for. Its source is still
+            // validated first, so a stale or hidden source keeps its own
+            // fatal reference error. An empty or out-of-range option stays a
+            // fatal range fault.
             if *option_count == 1 && *option_index == 0 {
+                push_ref(FlatActionRefRoleV1::Source, 0, 0, source)?;
                 return Err(FlatActionDecisionSliceErrorV1::UnsupportedLegalAction);
             }
             if *option_count < 2 || *option_index >= *option_count {
@@ -19444,6 +19447,45 @@ mod tests {
         let encoded = core(1, 2).unwrap();
         assert_eq!(encoded.kind, FlatActionKindV1::ChooseEffectOption);
         assert_eq!((encoded.option_index, encoded.option_count), (1, 2));
+        // The source is validated before the coverage gap is reported: a bad
+        // source keeps its own fatal reference error.
+        for fault in [
+            FlatActionDecisionSliceErrorV1::HiddenActionReference,
+            FlatActionDecisionSliceErrorV1::InvalidActionReference,
+        ] {
+            assert_eq!(
+                flat_action_core_and_refs_v1(
+                    &ActionSemanticV1::ChooseEffectOption {
+                        actor,
+                        source: source.clone(),
+                        option_index: 0,
+                        option_count: 1,
+                    },
+                    actor,
+                    0,
+                    |_, _, _, _| Err(fault),
+                )
+                .map(|_| ()),
+                Err(fault)
+            );
+        }
+        // A wrong actor stays an actor fault.
+        let other: PlayerSeatV1 = actor_id.opponent().into();
+        assert_eq!(
+            flat_action_core_and_refs_v1(
+                &ActionSemanticV1::ChooseEffectOption {
+                    actor: other,
+                    source: source.clone(),
+                    option_index: 0,
+                    option_count: 1,
+                },
+                actor,
+                0,
+                |_, _, _, _| Ok(()),
+            )
+            .map(|_| ()),
+            Err(FlatActionDecisionSliceErrorV1::ActingPlayerMismatch)
+        );
     }
 
     #[test]

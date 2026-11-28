@@ -462,6 +462,12 @@ pub(super) fn collect_parallel_v1(
     Ok(result)
 }
 
+/// A voiding worker: its collector and a pristine fork to recover from.
+struct VoidingCollectorV1 {
+    collector: CollectorV1,
+    pristine: FrozenPlayPolicyV1,
+}
+
 /// Everything `collect_parallel_v1` prepared, for the T15 voiding path.
 struct VoidingRunV1<'a> {
     source: &'a ExpandedModelSourceV1,
@@ -522,10 +528,20 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
     let non_natural: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
     let void_entries = Mutex::new(Vec::new());
     let failures: Mutex<BTreeMap<usize, SlotFailureV1>> = Mutex::new(BTreeMap::new());
+    // Each worker keeps a pristine fork to replace its policies after a panic.
+    let workers_state = contexts
+        .into_iter()
+        .map(|collector| {
+            Ok(VoidingCollectorV1 {
+                pristine: collector.policy.fork_for_collection_v3()?,
+                collector,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let collection_result = ordered_parallel_jobs_scheduled_v1(
-        contexts,
+        workers_state,
         schedule,
-        |collector: &mut CollectorV1, index| {
+        |worker: &mut VoidingCollectorV1, index| {
             let episode = &episodes[index];
             eprintln!(
                 "collect parallel episode {}/{} {}",
@@ -533,6 +549,11 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                 episodes.len(),
                 episode.id
             );
+            let fatal = |text: String| SlotFailureV1 {
+                reason: CollectionStopReasonV1::OtherFatal,
+                text,
+            };
+            let collector = &mut worker.collector;
             let played = catch_unwind(AssertUnwindSafe(|| -> Result<VoidingSlotV1, String> {
                 if episode.opponent.as_ref() == Some(source)
                     && !collector.opponent_cache.contains(source)
@@ -561,31 +582,40 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     trajectory_format.omits_opponent_tensors(),
                 ))
             }));
-            let failed = |text: String| VoidingSlotV1 {
-                result: Err(SlotFailureV1 {
-                    reason: CollectionStopReasonV1::OtherFatal,
-                    text,
-                }),
-                non_natural: Vec::new(),
-                voids: Vec::new(),
-            };
-            let slot = match played {
+            let mut slot = match played {
                 Ok(Ok(slot)) => slot,
-                Ok(Err(error)) => failed(error),
-                Err(payload) => {
-                    let message = payload
-                        .downcast_ref::<&str>()
-                        .map(|text| (*text).to_owned())
-                        .or_else(|| payload.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "panic".to_owned());
-                    // The worker continues on a fresh fork and cache.
-                    collector.policy = collector.policy.fork_for_collection_v3()?;
-                    collector.opponent_cache =
-                        OpponentCacheV1::for_collection(verified_sources.to_vec())
-                            .with_training_math_v1(training_math);
-                    failed(format!("episode {index}: worker panicked: {message}"))
-                }
+                Ok(Err(error)) => VoidingSlotV1 {
+                    result: Err(fatal(error)),
+                    non_natural: Vec::new(),
+                    voids: Vec::new(),
+                    panicked: false,
+                },
+                Err(payload) => VoidingSlotV1 {
+                    result: Err(fatal(format!(
+                        "episode {index}: worker panicked: {}",
+                        super::encoder_refusal_voids_v1::panic_message_v1(payload.as_ref())
+                    ))),
+                    non_natural: Vec::new(),
+                    voids: Vec::new(),
+                    panicked: true,
+                },
             };
+            if slot.panicked {
+                // The worker continues from its pristine fork and a new cache.
+                match worker.pristine.fork_for_collection_v3() {
+                    Ok(policy) => worker.collector.policy = policy,
+                    Err(error) => {
+                        let text = match &slot.result {
+                            Err(failure) => format!("{}; {error}", failure.text),
+                            Ok(_) => error,
+                        };
+                        slot.result = Err(fatal(text));
+                    }
+                }
+                worker.collector.opponent_cache =
+                    OpponentCacheV1::for_collection(verified_sources.to_vec())
+                        .with_training_math_v1(training_math);
+            }
             non_natural
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -594,26 +624,33 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(slot.voids);
-            let trajectory = match slot.result {
-                Ok((trajectory, _)) => trajectory,
+            // Every outcome, publication included, is a value: a job never
+            // cancels its siblings, so the stop does not depend on scheduling.
+            let published = slot.result.and_then(|trajectory| {
+                let name = format!("episode-{index:04}.json");
+                let publish = || -> Result<PinnedFileV1, String> {
+                    let raw_bytes = if trajectory_format.is_binary() {
+                        super::trajectory_container_v1::encode_v1(&trajectory, trajectory_format)?
+                    } else {
+                        serialize_json_v1(&name, &trajectory)?
+                    };
+                    let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
+                    let pin = publish_json_shared_v1(output_directory, &name, &bytes)?;
+                    trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
+                    Ok(pin)
+                };
+                publish().map_err(fatal)
+            });
+            match published {
+                Ok(pin) => Ok(Some(pin)),
                 Err(failure) => {
                     failures
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(index, failure);
-                    return Ok(None);
+                    Ok(None)
                 }
-            };
-            let name = format!("episode-{index:04}.json");
-            let raw_bytes = if trajectory_format.is_binary() {
-                super::trajectory_container_v1::encode_v1(&trajectory, trajectory_format)?
-            } else {
-                serialize_json_v1(&name, &trajectory)?
-            };
-            let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
-            let pin = publish_json_shared_v1(output_directory, &name, &bytes)?;
-            trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
-            Ok(Some(pin))
+            }
         },
         trajectory_parse_ahead_v1::start_helper_v1,
     );

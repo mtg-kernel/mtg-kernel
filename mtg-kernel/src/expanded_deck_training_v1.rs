@@ -4591,9 +4591,12 @@ fn collect_episode_tolerant_with_options_v1(
 /// listed eligible refusal voids the attempt and retries on the same chain,
 /// a non-natural terminal follows `max_non_natural_episode_fraction` as
 /// today, and a third failed attempt of either cause is fatal. Any other
-/// refusal, and every other error, is fatal at once. After a refused attempt
-/// the learner and the acting opponent are re-forked, so a voided attempt
-/// leaves no inference state behind. EX1 is refused by the command.
+/// refusal, and every other error, is fatal at once. After any attempt that
+/// did not end in a terminal, the learner and the acting opponent are
+/// re-forked, so no inference state carries forward. A panic inside an
+/// attempt is that slot's fatal outcome; the entries of earlier attempts are
+/// kept and the caller replaces the worker's policies. EX1 is refused by the
+/// command.
 #[allow(clippy::too_many_arguments)]
 fn collect_slot_voiding_v1(
     policy: &mut FrozenPlayPolicyV1,
@@ -4606,8 +4609,8 @@ fn collect_slot_voiding_v1(
     omit_opponent_tensors: bool,
 ) -> encoder_refusal_voids_v1::VoidingSlotV1 {
     use encoder_refusal_voids_v1::{
-        void_entry_v1, CollectionStopReasonV1 as Reason, SlotFailureV1, VoidOutcomeV1,
-        VoidingSlotV1,
+        panic_message_v1, void_entry_v1, CollectionStopReasonV1 as Reason, SlotFailureV1,
+        VoidOutcomeV1, VoidingSlotV1,
     };
     let mut out = VoidingSlotV1 {
         result: Err(SlotFailureV1 {
@@ -4616,20 +4619,46 @@ fn collect_slot_voiding_v1(
         }),
         non_natural: Vec::new(),
         voids: Vec::new(),
+        panicked: false,
     };
     let fail = |reason, text: String| Err(SlotFailureV1 { reason, text });
+    let refork = |policy: &mut FrozenPlayPolicyV1,
+                  opponent: Option<&mut LoadedOpponentV1>|
+     -> Result<(), String> {
+        *policy = policy.fork_for_collection_v3()?;
+        if let Some(other) = opponent {
+            other.policy = other.policy.fork_for_collection_v3()?;
+        }
+        Ok(())
+    };
     let mut attempt_episode = episode.clone();
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
-        encoder_refusal_voids_v1::panic_if_injected_v1(attempt_episode.seed);
-        let outcome = collect_episode_hooked_with_options_v1(
-            policy,
-            learner,
-            opponent.as_deref_mut(),
-            &attempt_episode,
-            None,
-            omit_opponent_tensors,
-            true,
-        );
+        let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            encoder_refusal_voids_v1::panic_if_injected_v1(attempt_episode.seed);
+            collect_episode_hooked_with_options_v1(
+                policy,
+                learner,
+                opponent.as_deref_mut(),
+                &attempt_episode,
+                None,
+                omit_opponent_tensors,
+                true,
+            )
+        }));
+        let outcome = match played {
+            Ok(outcome) => outcome,
+            Err(payload) => {
+                out.panicked = true;
+                out.result = fail(
+                    Reason::OtherFatal,
+                    format!(
+                        "episode {slot}: worker panicked: {}",
+                        panic_message_v1(payload.as_ref())
+                    ),
+                );
+                return out;
+            }
+        };
         let outcome = match outcome {
             Ok(trajectory) if seed_is_forced_non_natural_for_test_v1(attempt_episode.seed) => Err(
                 CollectEpisodeErrorV1::NonNatural(Box::new(trajectory.terminal.clone())),
@@ -4639,7 +4668,7 @@ fn collect_slot_voiding_v1(
         let last = attempt == NON_NATURAL_RETRY_LIMIT;
         match outcome {
             Ok(trajectory) => {
-                out.result = Ok((trajectory, None));
+                out.result = Ok(trajectory);
                 return out;
             }
             Err(CollectEpisodeErrorV1::NonNatural(terminal))
@@ -4676,16 +4705,18 @@ fn collect_slot_voiding_v1(
                     (false, _) => (VoidOutcomeV1::Fatal, Some(Reason::FatalRefusal)),
                 };
                 let text = refusal.text.clone();
-                match void_entry_v1(
+                let entry = void_entry_v1(
                     episode,
                     slot,
                     attempt,
                     attempt_episode.seed,
                     outcome,
                     *refusal,
-                ) {
-                    Ok(entry) => out.voids.push(entry),
-                    Err(error) => {
+                );
+                let reforked = refork(policy, opponent.as_deref_mut());
+                match (entry, reforked) {
+                    (Ok(entry), Ok(())) => out.voids.push(entry),
+                    (Err(error), _) | (_, Err(error)) => {
                         out.result = fail(Reason::OtherFatal, error);
                         return out;
                     }
@@ -4694,23 +4725,13 @@ fn collect_slot_voiding_v1(
                     out.result = fail(reason, text);
                     return out;
                 }
-                let reforked = policy.fork_for_collection_v3().and_then(|fork| {
-                    *policy = fork;
-                    match opponent.as_deref_mut() {
-                        Some(other) => {
-                            other.policy = other.policy.fork_for_collection_v3()?;
-                            Ok(())
-                        }
-                        None => Ok(()),
-                    }
-                });
-                if let Err(error) = reforked {
-                    out.result = fail(Reason::OtherFatal, error);
-                    return out;
-                }
             }
             Err(error) => {
-                out.result = fail(Reason::OtherFatal, error.to_string());
+                let text = match refork(policy, opponent.as_deref_mut()) {
+                    Ok(()) => error.to_string(),
+                    Err(refork_error) => format!("{error}; {refork_error}"),
+                };
+                out.result = fail(Reason::OtherFatal, text);
                 return out;
             }
         }
