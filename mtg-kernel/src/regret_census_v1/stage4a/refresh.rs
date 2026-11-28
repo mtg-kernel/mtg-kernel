@@ -1317,12 +1317,14 @@ pub(super) fn budget_plain_case_payment(
     live_focal.reset_sampling_v1(src.guide_policy_seeds);
     live_opp.reset_sampling_v1(src.guide_policy_seeds);
     let focal = PlayerId(src.seat);
-    let opening = opening_session(&sh.spec, src, london)?;
-    let mut s = opening.clone();
+    let mut opening = opening_session(&sh.spec, src, london)?;
     let switch = payment.unwrap_or_default();
+    // The order goes on the opening itself: `guide_record` below replays the
+    // played actions from it, and they are legal only under the same order.
     if let Some(order) = switch.order {
-        s.set_payment_order_v1(order);
+        opening.set_payment_order_v1(order);
     }
+    let mut s = opening.clone();
     if switch.trace {
         s.enable_payment_trace_v1();
     }
