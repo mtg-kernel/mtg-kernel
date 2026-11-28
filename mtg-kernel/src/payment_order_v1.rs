@@ -138,7 +138,12 @@ pub(crate) fn before_payment(state: &GameState, player: PlayerId) -> Option<Pend
     } else {
         "other"
     };
-    let pre_sources = crate::mana::gather_sources(player, state)
+    // Battlefield order, whatever the payer's planner order, so equal states
+    // give equal records in both arms.
+    let battlefield = &state.players[player.index()].battlefield;
+    let mut sources = crate::mana::gather_sources(player, state);
+    sources.sort_by_key(|source| battlefield.iter().position(|&id| id == source.id));
+    let pre_sources = sources
         .iter()
         .map(|source| traced(state, source.id, &source.choices))
         .collect();

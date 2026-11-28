@@ -794,6 +794,27 @@ fn paycheck_first_difference_states() {
                     .copied()
                     .filter(|x| !(ta.contains(x) && tb.contains(x)))
                     .collect();
+                // Declaration section 7 check 2: only the tapped flags of the
+                // sources the two plans tapped differently, and the payment's
+                // tap and mana events, may differ.
+                let allowed = |p: &str| -> bool {
+                    let event = ["event_history[", "event_log["]
+                        .iter()
+                        .any(|k| p.contains(k))
+                        && [".Tap.", ".ManaAdded."].iter().any(|k| p.contains(k));
+                    let tapped = p.starts_with(".state.objects.items[")
+                        && p.ends_with("].tapped")
+                        && p[".state.objects.items[".len()..p.len() - "].tapped".len()]
+                            .parse::<u32>()
+                            .is_ok_and(|i| swapped.contains(&i));
+                    event || tapped
+                };
+                let disallowed: Vec<&String> = paths.iter().filter(|p| !allowed(p)).collect();
+                if !disallowed.is_empty() {
+                    return Err(format!(
+                        "post-payment states differ outside the taps: {disallowed:?}"
+                    ));
+                }
                 Ok(json!({"status":"diverged","step":step,"payment_index":k,
                     "taps_C":a.taps,"taps_L":b.taps,"swapped_sources":swapped,
                     "post_diff_paths":paths}))
