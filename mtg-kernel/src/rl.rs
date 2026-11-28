@@ -7447,6 +7447,14 @@ pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
     state: &GameState,
 ) -> Result<Vec<PolicyLegalActionCandidateV5>> {
     let mut core = feasible_core_policy_action_candidates_v5(decision, surface, state)?;
+    // Only a pending effect's menu has rows to rewrite (a library search's
+    // rows are effect targets too); every other menu is already canonical.
+    if !core
+        .iter_mut()
+        .any(|candidate| effect_source_mut_v1(&mut candidate.semantic).is_some())
+    {
+        return legal_action_records_v5(core);
+    }
     let actor = decision
         .actor(state)
         .ok_or_else(|| RlContractError("canonical effect rows need an acting player".into()))?;
