@@ -1221,7 +1221,12 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
                         decision.step,
                         "response_kind",
                         "decision".to_owned(),
-                        format!("terminal at step {}", terminal.policy_step_count),
+                        format!(
+                            "terminal at step {}: {:?} {:?}",
+                            terminal.policy_step_count,
+                            terminal.terminal_code,
+                            terminal.terminal_reason
+                        ),
                     )
                 }
                 (
@@ -1235,7 +1240,12 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
                         decisions,
                         current.step,
                         "response_kind",
-                        format!("terminal at step {}", terminal.policy_step_count),
+                        format!(
+                            "terminal at step {}: {:?} {:?}",
+                            terminal.policy_step_count,
+                            terminal.terminal_code,
+                            terminal.terminal_reason
+                        ),
                         "decision".to_owned(),
                     )
                 }

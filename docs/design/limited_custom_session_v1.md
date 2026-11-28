@@ -73,8 +73,12 @@ effect's rows name its source as the resolving stack record captured it, not a
 later incarnation after the source changed zones (rule 400.7). A library
 search offers its cards in the positionless visible order (card, owner,
 controller, selected prefix, object id) with finishing last, so row order
-never reveals where same-name copies sit in the hidden library. Schemas 1 to
-5 are unchanged.
+never reveals current library order. Object ids follow deal order, so the
+id tie-break among exact copies, and the ids published in every schema, can
+still correlate with the opening deal. Where the trainer's observation
+contract refuses a state (for example a pending life-payment Ward), the fast
+session keeps the engine rows and its encoder records a typed refusal; schema
+6 then offers the same engine rows. Schemas 1 to 5 are unchanged.
 
 The schema-4 opening menu contains `choose_london_mulligan` actions with
 `mulligan: false` (keep) and `mulligan: true`. Both announcements precede each

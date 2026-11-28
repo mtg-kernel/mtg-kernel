@@ -7439,8 +7439,11 @@ pub fn policy_legal_action_candidates_v5(
 }
 
 /// [`policy_legal_action_candidates_v5`] in the canonical effect-row form
-/// ([`canonical_effect_rows_v1`]), the form the fast session's V3 menu
-/// offers. Used by the opt-in Limited schema 6 only.
+/// ([`canonical_effect_rows_v1`]): exactly the menu the fast session's CubeV1
+/// (V3) preparation offers. Where that preparation refuses the state (its
+/// observation extension or the normalization fails), the fast session keeps
+/// the engine rows and its encoder records a typed refusal, so these rows stay
+/// in the engine form too. Used by the opt-in Limited schema 6 only.
 pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
     decision: &PolicyDecisionV5,
     surface: &PolicySurfaceV5,
@@ -7449,21 +7452,26 @@ pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
     let mut core = feasible_core_policy_action_candidates_v5(decision, surface, state)?;
     // Only a pending effect's menu has rows to rewrite (a library search's
     // rows are effect targets too); every other menu is already canonical.
-    if !core
-        .iter_mut()
-        .any(|candidate| effect_source_mut_v1(&mut candidate.semantic).is_some())
+    let has_effect_rows = core.iter().any(|candidate| {
+        matches!(
+            candidate.semantic,
+            ActionSemanticV1::ChooseEffectOption { .. }
+                | ActionSemanticV1::ChooseEffectTarget { .. }
+                | ActionSemanticV1::FinishEffectSelection { .. }
+                | ActionSemanticV1::ChooseEffectColor { .. }
+                | ActionSemanticV1::ChooseEffectNumber { .. }
+                | ActionSemanticV1::ChooseEffectBoolean { .. }
+        )
+    });
+    // The Cube trainer's extension authority, as the CubeV1 menu uses it.
+    if let Some(extension) = has_effect_rows
+        .then(|| decision.actor(state))
+        .flatten()
+        .and_then(|actor| policy_observation_extensions_cube_v1(state, actor).ok())
     {
-        return legal_action_records_v5(core);
+        // On error the rows are left unchanged, as in the fast session.
+        let _ = canonical_effect_rows_v1(&mut core, &extension);
     }
-    let actor = decision
-        .actor(state)
-        .ok_or_else(|| RlContractError("canonical effect rows need an acting player".into()))?;
-    // The Cube trainer's extension authority (the fast session's CubeV1
-    // menu): the same historical source and positionless library list as
-    // the V6 extension wherever both accept the state.
-    let extension = policy_observation_extensions_cube_v1(state, actor)?;
-    canonical_effect_rows_v1(&mut core, &extension)
-        .map_err(|error| RlContractError(format!("canonical effect rows: {error:?}")))?;
     legal_action_records_v5(core)
 }
 
