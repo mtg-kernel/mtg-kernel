@@ -2816,6 +2816,12 @@ enum ObservationTextModeV2 {
     // storage, together with its mandatory exact battlefield card roster.
     RavenousV51Artifact,
     FlatForbiddenElided,
+    /// `FlatForbiddenElided` for the Cube flat policy
+    /// (`observe_policy_v6_unhashed_for_cube_flat_policy`): the same elided
+    /// text, but shroud on permanents and players, chosen-type restricted mana
+    /// and the extra-turn schedule are reported (`public_shroud`,
+    /// `restricted_mana`, `turn_schedule`) instead of refused or omitted.
+    CubeFlatV1,
     PreparedV57Artifact,
     NextFiveV59Artifact,
     GraveyardReturnV61Artifact,
@@ -2836,6 +2842,21 @@ impl ObservationTextModeV2 {
             self,
             Self::PublicShroudV5Artifact | Self::PremodernOrderedRegisteredV1Artifact
         )
+    }
+
+    /// Shroud on permanents and players is represented (`public_shroud`).
+    fn accepts_public_shroud_keyword(self) -> bool {
+        self.accepts_public_shroud() || self == Self::CubeFlatV1
+    }
+
+    /// Chosen-creature-type restricted mana is represented with its
+    /// restriction (`restricted_mana`) by an owning mode, not refused.
+    fn accepts_chosen_type_mana(self, appendix: LimitedAppendixV1) -> bool {
+        match self {
+            Self::KaitoV75Artifact => appendix.includes(LimitedAppendixV1::ChosenType),
+            Self::CubeFlatV1 => true,
+            _ => false,
+        }
     }
 
     fn accepts_ordered_full_text(self) -> bool {
@@ -2882,7 +2903,7 @@ impl ObservationTextModeV2 {
             | ObservationTextModeV2::LilianaV73Artifact
             | ObservationTextModeV2::ChandraV74Artifact
             | ObservationTextModeV2::KaitoV75Artifact => KERNEL_VERSION.to_string(),
-            Self::FlatForbiddenElided => String::new(),
+            Self::FlatForbiddenElided | Self::CubeFlatV1 => String::new(),
         }
     }
 
@@ -2905,7 +2926,7 @@ impl ObservationTextModeV2 {
             | ObservationTextModeV2::LilianaV73Artifact
             | ObservationTextModeV2::ChandraV74Artifact
             | ObservationTextModeV2::KaitoV75Artifact => card_name(card_id),
-            Self::FlatForbiddenElided => String::new(),
+            Self::FlatForbiddenElided | Self::CubeFlatV1 => String::new(),
         }
     }
 }
@@ -3076,7 +3097,7 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
     } else {
         LimitedAppendixV1::Legacy
     };
-    let chosen_type = owning_kaito && consumer.includes(LimitedAppendixV1::ChosenType);
+    let chosen_type = text_mode.accepts_chosen_type_mana(consumer);
     if crate::eternal_opening_v1::requires_successor(state) {
         return Err(RlContractError(
             "Eternal opening actions require their consumer successor".into(),
@@ -3088,7 +3109,10 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
     // expose only the pending public copy menu or the viewer's own options.
     let mage_refused = if text_mode.accepts_public_shroud() {
         crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_copy_successor(state)
-    } else if matches!(text_mode, ObservationTextModeV2::FlatForbiddenElided) {
+    } else if matches!(
+        text_mode,
+        ObservationTextModeV2::FlatForbiddenElided | ObservationTextModeV2::CubeFlatV1
+    ) {
         crate::copy_entry_v1::flat_requires_successor(state)
     } else {
         crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state)
@@ -3308,7 +3332,7 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
         refuse_unrepresented_shroud_in_mode(
             state,
             accept_akroma,
-            text_mode.accepts_public_shroud(),
+            text_mode.accepts_public_shroud_keyword(),
         )?;
     }
     if !matches!(
@@ -3851,13 +3875,16 @@ mod complete_copy_prefix_scope_tests;
 #[path = "rl/effect_order_tests.rs"]
 mod effect_order_tests;
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "rl/cube_flat_observation_tests.rs"]
+mod cube_flat_observation_tests;
+
 fn public_restricted_mana_v1(
     state: &GameState,
     text_mode: ObservationTextModeV2,
     appendix: LimitedAppendixV1,
 ) -> Result<Option<[Vec<PublicRestrictedManaV1>; 2]>> {
-    let chosen_type = text_mode == ObservationTextModeV2::KaitoV75Artifact
-        && appendix.includes(LimitedAppendixV1::ChosenType);
+    let chosen_type = text_mode.accepts_chosen_type_mana(appendix);
     if !chosen_type {
         refuse_chosen_type_mana_v60(state)?;
     }
@@ -4145,7 +4172,7 @@ fn build_policy_observation_parts_common_fishing_v39_conqueror_v49_fake_v50(
         refuse_unrepresented_shroud_in_mode(
             state,
             accept_akroma,
-            text_mode.accepts_public_shroud(),
+            text_mode.accepts_public_shroud_keyword(),
         )?;
     }
     if !matches!(
@@ -4397,7 +4424,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
                     physical_decision_id,
                     substep_index,
                     substep_count,
-                    text_mode: ObservationTextModeV2::FlatForbiddenElided,
+                    text_mode: ObservationTextModeV2::CubeFlatV1,
                 },
                 CUBE_ACCEPTED_PLANES_V1,
             ),
@@ -6519,6 +6546,29 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
         ordered.sort_by_key(|(index, _)| *index);
         *legal_targets = ordered.into_iter().map(|(_, target)| target).collect();
     }
+    // The Cube flat policy reports what its capability tuples admit: shroud
+    // (present only when a permanent or player has it) and, once a game has an
+    // extra turn, the public turn schedule, with goad expiry left unnumbered
+    // exactly as the schema 5 observation does (701.15a).
+    let cube_contract = text_mode == ObservationTextModeV2::CubeFlatV1;
+    let turn_schedule = if cube_contract {
+        crate::extra_turn_public_v1::schedule(state)?
+    } else {
+        None
+    };
+    if turn_schedule.is_some() {
+        for card in base.projection.battlefield.iter_mut().flatten() {
+            for goad in &mut card.goaded_by {
+                goad.expires_at_turn = 0;
+            }
+        }
+    }
+    let public_shroud = if cube_contract {
+        Some(public_shroud_v1(state)?)
+            .filter(|shroud| !shroud.permanents.is_empty() || shroud.players.contains(&true))
+    } else {
+        None
+    };
     Ok(PolicyObservationStorageV6 {
         kernel_version: base.kernel_version,
         surface_version: base.surface_version,
@@ -6550,11 +6600,11 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
             policy_surface_context,
             foundations_combat: public_foundations_combat_v1(state)?,
             london_mulligans: public_london_mulligans_v1(state),
-            public_shroud: None,
+            public_shroud,
             meddling_mage_names: None,
             copy_entry: None,
             text_color_changes: None,
-            turn_schedule: None,
+            turn_schedule,
             ward_payments: None,
             staged_escape: None,
         },
@@ -6667,7 +6717,7 @@ pub(crate) fn policy_observation_extensions_cube_v1(
     policy_observation_extensions_union_inner_v40(
         state,
         acting_player,
-        ObservationTextModeV2::FlatForbiddenElided,
+        ObservationTextModeV2::CubeFlatV1,
         false,
         accept_fishing,
         (accept_akroma, accept_faebloom, accept_hunter, accept_panda),
