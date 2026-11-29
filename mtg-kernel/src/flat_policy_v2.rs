@@ -1077,6 +1077,7 @@ pub(crate) struct FlatObservationOwnedTablesV2 {
 pub enum FlatDecisionErrorV2 {
     Action(FlatActionDecisionSliceErrorV1),
     ObservationContract,
+    UnsupportedVisibleObservation,
     InvalidReference,
     InconsistentReference,
     ScorerBindingMismatch,
@@ -1744,8 +1745,13 @@ impl FlatDecisionEncoderV2 {
         ordinal: u32,
         current_turn: u32,
     ) -> Result<u32, FlatDecisionErrorV2> {
-        if card.counters.oil != 0 || card.counters.charge != 0 || card.counters.net != 0 {
+        // Oil and net counters stay fatal, and are checked first so a card that
+        // also carries charge counters is never retried.
+        if card.counters.oil != 0 || card.counters.net != 0 {
             return Err(FlatDecisionErrorV2::ObservationContract);
+        }
+        if card.counters.charge != 0 {
+            return Err(FlatDecisionErrorV2::UnsupportedVisibleObservation);
         }
         let index = self.add_stable(
             &card.stable,
@@ -5474,10 +5480,23 @@ impl FlatDecisionEncoderV2 {
         }
         self.build_globals(&observation)?;
         self.register_objects(&observation)?;
-        let extensions_v7 = crate::policy_observation_v7::policy_observation_extensions_v7(
-            session.game_state(),
-            crate::kernel_native_search_opponent_v1::player_id_v1(observation.acting_player),
-        )
+        let extensions_actor =
+            crate::kernel_native_search_opponent_v1::player_id_v1(observation.acting_player);
+        // CubeV1 scores the rows its own action slice resolved against
+        // (`flat_policy_v4.rs` proves they differ from the frozen ones only
+        // by a CubeV1 decision-local library); every other mode keeps the
+        // frozen producer.
+        let extensions_v7 = if session.is_cube_v1() {
+            crate::policy_observation_v7::policy_observation_extensions_v7_for_cube_v1(
+                session.game_state(),
+                extensions_actor,
+            )
+        } else {
+            crate::policy_observation_v7::policy_observation_extensions_v7(
+                session.game_state(),
+                extensions_actor,
+            )
+        }
         .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
         let extensions =
             self.register_extensions_v4(&observation, &extensions_v7, session.game_state())?;

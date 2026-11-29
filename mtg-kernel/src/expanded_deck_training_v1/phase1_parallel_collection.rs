@@ -4,6 +4,7 @@
 //! update keep the original schedule order, regardless of completion order.
 
 use super::*;
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -187,10 +188,15 @@ pub(super) fn collect_parallel_v1(
     ex1: Option<super::ex1_collect_v1::Ex1CollectOptionsV1>,
     record_envelope: RecordEnvelopeV1,
     trajectory_format: TrajectoryRecordFormatV1,
+    encoder_refusal_voids: Option<EncoderRefusalVoidsCommandV1>,
     output_directory: PathBuf,
     carried: Option<&super::CarriedLearnerV1>,
 ) -> Result<Value, String> {
     let started = Instant::now();
+    if let Some(voids) = &encoder_refusal_voids {
+        voids.validate_v1()?;
+        super::encoder_refusal_voids_v1::validate_voiding_batch_v1(&episodes, ex1.is_some())?;
+    }
     validate_collection_workers_v1(workers)?;
     ensure(workers >= 2, "use collect for a single collection worker")?;
     ensure(
@@ -244,6 +250,22 @@ pub(super) fn collect_parallel_v1(
         (policy, learner, state_hash)
     };
     let input_contract = no_state_digest_v1::policy_contract_record_v1(&policy)?;
+    if encoder_refusal_voids.is_some() {
+        // Typed refusals come only from the V4 encoder; learner and opponent
+        // generations are compared per episode by the collector.
+        ensure(
+            policy.feature_identity_v1().generation == FreshLineageGenerationV1::V4,
+            "encoder_refusal_voids requires the V4 feature generation",
+        )?;
+        // A FlatV9 learner shares the V4 generation but scores through the
+        // V9 encoder, whose refusals are not typed; refuse rather than let
+        // its refusals stop the collection unledgered.
+        ensure(
+            policy.feature_identity_v1().feature_contract_digest
+                != crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
+            "encoder_refusal_voids does not support a FlatV9 learner",
+        )?;
+    }
     let verified_sources = verify_collection_opponent_sources_v1(&episodes)?;
     let worker_count = workers.min(episodes.len());
     let contexts = (0..worker_count)
@@ -281,6 +303,29 @@ pub(super) fn collect_parallel_v1(
                     index as u64,
                 ));
             (placement, index)
+        });
+    }
+    if let Some(voids) = encoder_refusal_voids {
+        return collect_parallel_voiding_v1(VoidingRunV1 {
+            source: &source,
+            episodes: &episodes,
+            workers,
+            worker_count,
+            max_non_natural_episode_fraction,
+            collection_sampler,
+            training_math,
+            record_envelope,
+            trajectory_format,
+            voids: &voids,
+            output_directory: &output_directory,
+            contexts,
+            schedule: &schedule,
+            learner: &learner,
+            state_hash: &state_hash,
+            input_contract: input_contract.as_ref(),
+            verified_sources: &verified_sources,
+            started,
+            initialization_seconds,
         });
     }
     let ledger: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
@@ -422,6 +467,292 @@ pub(super) fn collect_parallel_v1(
         result["ex1"] = json!({"options":options,"episodes":episodes});
     }
     publish_json(&output_directory, "collection.json", &result)?;
+    Ok(result)
+}
+
+/// A voiding worker: its collector and a pristine fork to recover from.
+struct VoidingCollectorV1 {
+    collector: CollectorV1,
+    pristine: FrozenPlayPolicyV1,
+}
+
+/// Everything `collect_parallel_v1` prepared, for the T15 voiding path.
+struct VoidingRunV1<'a> {
+    source: &'a ExpandedModelSourceV1,
+    episodes: &'a [ExpandedEpisodeV1],
+    workers: usize,
+    worker_count: usize,
+    max_non_natural_episode_fraction: f32,
+    collection_sampler: CollectionSamplerV1,
+    training_math: TrainingMathV1,
+    record_envelope: RecordEnvelopeV1,
+    trajectory_format: TrajectoryRecordFormatV1,
+    voids: &'a EncoderRefusalVoidsCommandV1,
+    output_directory: &'a Path,
+    contexts: Vec<CollectorV1>,
+    schedule: &'a [usize],
+    learner: &'a ExpandedSeatBehaviorV1,
+    state_hash: &'a str,
+    input_contract: Option<&'a no_state_digest_v1::InputContractRecordV1>,
+    verified_sources: &'a [ExpandedModelSourceV1],
+    started: Instant,
+    initialization_seconds: f64,
+}
+
+/// T15 collection (`encoder_refusal_voids_v1`): every slot runs to its end
+/// and returns its outcome as a value (a panic becomes that slot's fatal
+/// outcome and the worker continues on a fresh fork), so the ledgers, the
+/// published episodes and the stop are the same at every worker count. The
+/// ledgers are published first, then exactly one of `collection-stop.json`
+/// (the lowest failing slot, else the first cap crossed) or
+/// `collection.json`.
+fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
+    use super::encoder_refusal_voids_v1::{
+        collection_stop_v1, publish_stop_v1, void_summary_v1, CollectionStopReasonV1,
+        EncoderRefusalVoidLedgerV1, SlotFailureV1, VoidingSlotV1,
+        ENCODER_REFUSAL_VOID_LEDGER_FILE_V1, ENCODER_REFUSAL_VOID_LEDGER_SCHEMA_V1,
+    };
+    let VoidingRunV1 {
+        source,
+        episodes,
+        workers,
+        worker_count,
+        max_non_natural_episode_fraction,
+        collection_sampler,
+        training_math,
+        record_envelope,
+        trajectory_format,
+        voids,
+        output_directory,
+        contexts,
+        schedule,
+        learner,
+        state_hash,
+        input_contract,
+        verified_sources,
+        started,
+        initialization_seconds,
+    } = run;
+    let non_natural: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
+    let void_entries = Mutex::new(Vec::new());
+    let failures: Mutex<BTreeMap<usize, SlotFailureV1>> = Mutex::new(BTreeMap::new());
+    // Each worker keeps a pristine fork to replace its policies after a panic.
+    let workers_state = contexts
+        .into_iter()
+        .map(|collector| {
+            Ok(VoidingCollectorV1 {
+                pristine: collector.policy.fork_for_collection_v3()?,
+                collector,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let collection_result = ordered_parallel_jobs_scheduled_v1(
+        workers_state,
+        schedule,
+        |worker: &mut VoidingCollectorV1, index| {
+            let episode = &episodes[index];
+            eprintln!(
+                "collect parallel episode {}/{} {}",
+                index + 1,
+                episodes.len(),
+                episode.id
+            );
+            let fatal = |text: String| SlotFailureV1 {
+                reason: CollectionStopReasonV1::OtherFatal,
+                text,
+            };
+            let collector = &mut worker.collector;
+            let played = catch_unwind(AssertUnwindSafe(|| -> Result<VoidingSlotV1, String> {
+                if episode.opponent.as_ref() == Some(source)
+                    && !collector.opponent_cache.contains(source)
+                {
+                    collector.opponent_cache.insert(LoadedOpponentV1 {
+                        policy: collector
+                            .policy
+                            .fork_for_collection_v3()?
+                            .with_legacy_collection_sampler_v1(),
+                        behavior: learner.clone(),
+                    });
+                }
+                let opponent = episode
+                    .opponent
+                    .as_ref()
+                    .map(|opponent| collector.opponent_cache.load(opponent))
+                    .transpose()?;
+                Ok(super::collect_slot_voiding_v1(
+                    &mut collector.policy,
+                    learner,
+                    opponent,
+                    episode,
+                    index,
+                    max_non_natural_episode_fraction,
+                    &voids.config,
+                    trajectory_format.omits_opponent_tensors(),
+                ))
+            }));
+            let mut slot = match played {
+                Ok(Ok(slot)) => slot,
+                Ok(Err(error)) => VoidingSlotV1 {
+                    result: Err(fatal(error)),
+                    non_natural: Vec::new(),
+                    voids: Vec::new(),
+                    panicked: false,
+                },
+                Err(payload) => VoidingSlotV1 {
+                    result: Err(fatal(format!(
+                        "episode {index}: worker panicked: {}",
+                        super::encoder_refusal_voids_v1::panic_message_v1(payload.as_ref())
+                    ))),
+                    non_natural: Vec::new(),
+                    voids: Vec::new(),
+                    panicked: true,
+                },
+            };
+            if slot.panicked {
+                // The worker continues from its pristine fork and a new cache.
+                match worker.pristine.fork_for_collection_v3() {
+                    Ok(policy) => worker.collector.policy = policy,
+                    Err(error) => {
+                        let text = match &slot.result {
+                            Err(failure) => format!("{}; {error}", failure.text),
+                            Ok(_) => error,
+                        };
+                        slot.result = Err(fatal(text));
+                    }
+                }
+                worker.collector.opponent_cache =
+                    OpponentCacheV1::for_collection(verified_sources.to_vec())
+                        .with_training_math_v1(training_math);
+            }
+            non_natural
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(slot.non_natural);
+            void_entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(slot.voids);
+            // Every outcome, publication included, is a value: a job never
+            // cancels its siblings, so the stop does not depend on scheduling.
+            let published = slot.result.and_then(|trajectory| {
+                let name = format!("episode-{index:04}.json");
+                let publish = || -> Result<PinnedFileV1, String> {
+                    let raw_bytes = if trajectory_format.is_binary() {
+                        super::trajectory_container_v1::encode_v1(&trajectory, trajectory_format)?
+                    } else {
+                        serialize_json_v1(&name, &trajectory)?
+                    };
+                    let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
+                    let pin = publish_json_shared_v1(output_directory, &name, &bytes)?;
+                    trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
+                    Ok(pin)
+                };
+                publish().map_err(fatal)
+            });
+            match published {
+                Ok(pin) => Ok(Some(pin)),
+                Err(failure) => {
+                    failures
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(index, failure);
+                    Ok(None)
+                }
+            }
+        },
+        trajectory_parse_ahead_v1::start_helper_v1,
+    );
+    let mut non_natural = non_natural
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    non_natural.sort_by_key(|entry| (entry.slot, entry.attempt));
+    let mut void_entries = void_entries
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    void_entries.sort_by_key(|entry| (entry.slot, entry.attempt));
+    let failures = failures
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Ledgers first.
+    let non_natural_pin = if max_non_natural_episode_fraction > 0.0 {
+        Some(publish_json(
+            output_directory,
+            "non-natural.json",
+            &NonNaturalLedgerV1 {
+                schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+                entries: non_natural.clone(),
+            },
+        )?)
+    } else {
+        None
+    };
+    let void_pin = publish_json(
+        output_directory,
+        ENCODER_REFUSAL_VOID_LEDGER_FILE_V1,
+        &EncoderRefusalVoidLedgerV1 {
+            schema: ENCODER_REFUSAL_VOID_LEDGER_SCHEMA_V1.into(),
+            entries: void_entries.clone(),
+        },
+    )?;
+    super::encoder_refusal_voids_v1::fail_after_ledgers_for_test_v1(output_directory)?;
+    let stop = match &collection_result {
+        Err(error) => Some((CollectionStopReasonV1::OtherFatal, None, error.clone())),
+        Ok(_) => collection_stop_v1(
+            voids,
+            episodes.len(),
+            &failures,
+            &void_entries,
+            &non_natural,
+            max_non_natural_episode_fraction,
+        ),
+    };
+    if let Some((reason, slot, text)) = stop {
+        return Err(publish_stop_v1(
+            output_directory,
+            voids,
+            reason,
+            slot,
+            text,
+            episodes.len(),
+            &void_entries,
+            &non_natural,
+            &void_pin,
+            non_natural_pin.as_ref(),
+        ));
+    }
+    let (outputs, worker_timings) = collection_result?;
+    let outputs = outputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, pin)| pin.ok_or_else(|| format!("missing episode {index}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let summary = void_summary_v1(voids, episodes, &void_entries, &non_natural)?;
+    let mut result = json!({
+        "schema":"mtg-kernel-expanded-deck-collection/v1",
+        "complete":true,
+        "source":source,
+        "behavior_state_sha256":state_hash,
+        "trajectories":outputs,
+        "collection_backend":"native-cpu-parallel-episodes-v1",
+        "collection_workers_requested":workers,
+        "collection_workers_started":worker_count,
+        "collection_initialization_seconds":initialization_seconds,
+        "collection_elapsed_seconds":started.elapsed().as_secs_f64(),
+        "collection_worker_timings":worker_timings,
+    });
+    collection_sampler.record_v1(&mut result);
+    training_math.record_v1(&mut result);
+    if let Some(record) = input_contract {
+        result["input_contract"] = json!(record);
+    }
+    if let Some(pin) = non_natural_pin {
+        result["non_natural_ledger"] = json!(pin);
+    }
+    result["encoder_refusal_voids"] = json!(voids);
+    result["encoder_refusal_void_ledger"] = json!(void_pin);
+    result["encoder_refusal_attempts"] = json!(void_entries.len());
+    result["encoder_refusal_void_summary"] = summary;
+    publish_json(output_directory, "collection.json", &result)?;
     Ok(result)
 }
 
@@ -625,6 +956,7 @@ mod tests {
             ex1: None,
             record_envelope: Default::default(),
             trajectory_format: Default::default(),
+            encoder_refusal_voids: None,
             output_directory: root.join("collect"),
         })
         .unwrap();
@@ -784,6 +1116,7 @@ mod tests {
                 ex1: None,
                 record_envelope: Default::default(),
                 trajectory_format: Default::default(),
+                encoder_refusal_voids: None,
                 output_directory: root.join(label),
             })
             .unwrap();
@@ -900,6 +1233,7 @@ mod tests {
             ex1: None,
             record_envelope: Default::default(),
             trajectory_format: Default::default(),
+            encoder_refusal_voids: None,
             output_directory: root.join("collect-admitted"),
         });
         clear_force_non_natural_seeds_for_test_v1([episodes[1].seed]);
@@ -932,6 +1266,7 @@ mod tests {
             ex1: None,
             record_envelope: Default::default(),
             trajectory_format: Default::default(),
+            encoder_refusal_voids: None,
             output_directory: root.join("collect-fraction-capped"),
         })
         .unwrap_err();
@@ -1259,6 +1594,7 @@ mod tests {
                     ex1: None,
                     record_envelope: Default::default(),
                     trajectory_format: Default::default(),
+                    encoder_refusal_voids: None,
                     output_directory,
                 }
             };
@@ -1388,6 +1724,7 @@ mod tests {
                     ex1: None,
                     record_envelope: Default::default(),
                     trajectory_format: Default::default(),
+                    encoder_refusal_voids: None,
                     output_directory,
                 }
             };

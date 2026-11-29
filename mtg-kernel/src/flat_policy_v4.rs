@@ -50,6 +50,11 @@ pub struct FlatScoringExtensionsV4 {
     /// (`rl_session::pauper_london_v1`). None at every in-game decision; the
     /// V4 tensorizer refuses a decision where it is Some.
     pub london_pregame: Option<FlatLondonPregameV7>,
+    /// The decision belongs to a CubeV1 session
+    /// (`FlatActionContractModeV1::CubeV1`). The V4/V7 tensorizer then admits
+    /// the CubeV1 action rows `native_flat_tensorizer_v2::ActionRowsV3`
+    /// names; false for every frozen mode, which keeps refusing them.
+    pub cube_flat_action_v1: bool,
 }
 
 /// Public London facts at a pregame decision, actor-relative `[self,
@@ -132,7 +137,14 @@ impl FastActorSessionV1 {
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
             // The common builder is golden-bound. Prove its frozen rows are
             // exactly the separately produced Cube rows before consuming them.
-            if observation.extensions != cube_v6 || cube_v7 != frozen_v7 {
+            // The one allowed difference is a decision-local library that only
+            // CubeV1 builds (`rl::cube_v1_decision_local_library`), which the
+            // common builder then consumes from the Cube producer.
+            let mut cube_v7_frozen_rows = cube_v7.clone();
+            if frozen_v7.decision_local_library.is_none() {
+                cube_v7_frozen_rows.decision_local_library = None;
+            }
+            if observation.extensions != cube_v6 || cube_v7_frozen_rows != frozen_v7 {
                 return Err(FlatDecisionErrorV2::ObservationContract);
             }
         }
@@ -143,6 +155,7 @@ impl FastActorSessionV1 {
         decision.extensions.london_pregame = self
             .flat_london_pregame_v7()
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        decision.extensions.cube_flat_action_v1 = self.is_cube_v1();
         Ok(decision)
     }
 }
@@ -223,6 +236,119 @@ mod tests {
                 &decision.extensions,
             )
         }
+    }
+
+    fn public_counter_state_v1() -> (crate::state::GameState, crate::ids::ObjectId) {
+        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::state::Zone;
+
+        let mut state = ready_state();
+        let card = put(&mut state, PlayerId::P0, "Mountain", Zone::Battlefield);
+        put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
+        (state, card)
+    }
+
+    #[test]
+    fn v4_public_charge_counters_are_unsupported_visible_observation() {
+        let (mut state, card) = public_counter_state_v1();
+        state.objects.get_mut(card).counters.charge = 1;
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let FastActorResponseV1::Decision(expected) = session.current_response() else {
+            panic!("expected a live decision");
+        };
+        let observation = session.flat_policy_observation_v4(expected).unwrap();
+        assert_eq!(
+            observation.projection.surface.battlefield[0][0]
+                .counters
+                .charge,
+            1
+        );
+        assert_eq!(
+            OwnedScoringV4::default().encode(&session).map(|_| ()),
+            Err(FlatDecisionErrorV2::UnsupportedVisibleObservation)
+        );
+    }
+
+    #[test]
+    fn v4_public_oil_and_net_counters_remain_observation_contract_faults() {
+        for (oil, net, charge) in [(1, 0, 0), (0, 1, 0), (1, 0, 1), (0, 1, 1)] {
+            let (mut state, card) = public_counter_state_v1();
+            let counters = &mut state.objects.get_mut(card).counters;
+            counters.oil = oil;
+            counters.net = net;
+            counters.charge = charge;
+            let session = FastActorSessionV1::from_v3_fixture_state(state);
+            assert_eq!(
+                OwnedScoringV4::default().encode(&session).map(|_| ()),
+                Err(FlatDecisionErrorV2::ObservationContract),
+                "oil={oil} net={net} charge={charge}"
+            );
+        }
+    }
+
+    /// Mox Diamond resolving for P0, stopped at its entry choice. With no
+    /// land card in hand the only legal answer is "put it into the
+    /// graveyard": `ChooseEffectOption` with one option.
+    #[cfg(feature = "eternal-fixtures")]
+    fn mox_diamond_entry_choice_v1(land_in_hand: bool) -> (FastActorSessionV1, u16) {
+        use crate::engine::{self, Action, Decision};
+        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::state::Zone;
+
+        let mut state = ready_state();
+        let mox = put(&mut state, PlayerId::P0, "Mox Diamond", Zone::Hand);
+        if land_in_hand {
+            put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
+        }
+        engine::step(&mut state, Action::CastSpell(mox)).unwrap();
+        let option_count = loop {
+            match engine::advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                    engine::step(&mut state, Action::Pass).unwrap();
+                }
+                Decision::ChooseEffectOption {
+                    player,
+                    source,
+                    option_count,
+                } => {
+                    assert_eq!((player, source), (PlayerId::P0, mox));
+                    break option_count;
+                }
+                other => panic!("unexpected decision before the entry choice: {other:?}"),
+            }
+        };
+        (
+            FastActorSessionV1::from_v3_fixture_state(state),
+            option_count,
+        )
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn v4_mox_diamond_single_option_entry_choice_is_unsupported_legal_action() {
+        use crate::rl_session::FlatActionDecisionSliceErrorV1;
+
+        let (session, option_count) = mox_diamond_entry_choice_v1(false);
+        assert_eq!(option_count, 1);
+        let FastActorResponseV1::Decision(decision) = session.current_response() else {
+            panic!("expected the entry choice");
+        };
+        assert_eq!(decision.legal_action_count, 1);
+        let refusal = OwnedScoringV4::default().encode(&session).map(|_| ());
+        assert_eq!(
+            refusal,
+            Err(FlatDecisionErrorV2::Action(
+                FlatActionDecisionSliceErrorV1::UnsupportedLegalAction
+            ))
+        );
+        assert_eq!(
+            crate::encoder_refusal_kind_v1::encoder_refusal_kind_v1(&refusal.unwrap_err()),
+            "Action(UnsupportedLegalAction)"
+        );
+        // The same choice with a land card to discard has a row.
+        let (session, option_count) = mox_diamond_entry_choice_v1(true);
+        assert_eq!(option_count, 2);
+        assert!(OwnedScoringV4::default().encode(&session).is_ok());
     }
 
     fn stack_fixture_v1(actor: PlayerId, hidden_variant: bool) -> FastActorSessionV1 {
