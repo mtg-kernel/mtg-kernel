@@ -16972,13 +16972,6 @@ pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Deci
         return Decision::GameOver { winner: None };
     }
 
-    if let Err((source, _)) = validate_restored_cast_receipts_v1(state) {
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source,
-        };
-    }
-
     // Backstop for the Shapeshifter donor refusal: no automatic work runs
     // while an unsupported donor is in place, whatever path changed the top.
     if let Some((mechanic, source)) = donor_refusal_at(state, DonorCheckSiteV1::AdvanceStart) {
@@ -16994,9 +16987,19 @@ pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Deci
     }
 }
 
+fn restored_cast_receipt_halt_v1(state: &mut GameState) -> Option<Decision> {
+    validate_restored_cast_receipts_v1(state)
+        .err()
+        .map(|(source, _)| Decision::Halted {
+            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+            source,
+        })
+}
+
 fn advance_until_decision_unaudited(state: &mut GameState) -> Decision {
     if crate::graveyard_order_v1::owns_operation(state) {
-        return crate::graveyard_order_v1::advance(state);
+        return restored_cast_receipt_halt_v1(state)
+            .unwrap_or_else(|| crate::graveyard_order_v1::advance(state));
     }
     let decision = advance_until_decision_historical(state);
     if !state.engine.runtime_rules.loss_ends_game
@@ -17170,6 +17173,11 @@ fn advance_until_decision_historical(state: &mut GameState) -> Decision {
         let source = ObjectId(0);
         state.engine.halted = Some((mechanic, source));
         return Decision::Halted { mechanic, source };
+    }
+    // Established continuation validators still own their refusal state.
+    // Enforce restored receipts before any gameplay work or menu is exposed.
+    if let Some(halt) = restored_cast_receipt_halt_v1(state) {
+        return halt;
     }
     if crate::twinflame_tyrant_v1::combat::has_pending(state)
         && effect::validate_pending_effect_choice(state).is_err()
