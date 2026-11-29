@@ -223,7 +223,7 @@ fn run() -> Result<(), String> {
     }
     let result = run_native_expanded_training_v1(&config, limit);
     #[cfg(feature = "gpu-exact-v1")]
-    if gpu_inference.is_some() || gpu_learner.is_some() {
+    if gpu_inference.is_some() || gpu_learner.is_some() || arithmetic_device.is_some() {
         // Written for failed invocations too: which backend ran is provenance.
         match mtg_kernel::gpu_exact_v1::invocation_receipt_v1(
             &config.output_directory,
@@ -405,11 +405,41 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     }
     let command: ExpandedTrainingCommandV1 =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if let Some(device) = ordinal {
+    let reference = if let Some(device) = ordinal {
+        let control = diagnose_fixed_tree_v1(command.clone(), options)?;
         install_arithmetic_device(device)?;
-    }
+        Some(control)
+    } else {
+        None
+    };
     let mut result = diagnose_fixed_tree_v1(command, options)?;
     result["arithmetic_v2_device_ordinal"] = serde_json::json!(ordinal);
+    if let Some(control) = reference {
+        // Exact equality includes all ragged logits, raw gradients (including
+        // the unprojected scorer bias), Adam tensors, and the full state.
+        let pins = |report: &serde_json::Value| {
+            serde_json::json!({
+                "logits_and_values": report["logits_and_values_sha256"][1],
+                "raw_gradient": report["difference"]["gradient"]["buffer_sha256"][1],
+                "announcement_raw_gradient": report["difference"]["announcement_raw_gradient"]["buffer_sha256"][1],
+                "parameters": report["difference"]["parameters_after_step"]["buffer_sha256"][1],
+                "first_moments": report["difference"]["first_moments_after_step"]["buffer_sha256"][1],
+                "second_moments": report["difference"]["second_moments_after_step"]["buffer_sha256"][1],
+                "state": report["fixed_tree"]["at_threads"]["after_state_sha256"],
+                "loss_bits": report["difference"]["loss"]["fixed_tree"].as_f64().map(|v|(v as f32).to_bits()),
+            })
+        };
+        let cpu = pins(&control);
+        let gpu = pins(&result);
+        result["cpu_gpu_v2"] = serde_json::json!({
+            "same_bits": cpu == gpu, "cpu": cpu, "gpu": gpu,
+            "cpu_invariance": control["invariance"],
+        });
+        #[cfg(feature = "gpu-exact-v1")]
+        {
+            result["cuda"] = serde_json::json!(mtg_kernel::gpu_exact_v1::arithmetic_v2_receipt());
+        }
+    }
     result["update_command_sha256"] = serde_json::json!(format!("{:x}", Sha256::digest(&bytes)));
     result["runtime"] = serde_json::json!({
         "engine_commit": env!("MTG_KERNEL_BUILD_GIT_HEAD"),

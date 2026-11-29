@@ -29,3 +29,31 @@ extern "C" __global__ void merge_leaves(unsigned width, unsigned count, float* s
         }
     }
 }
+
+// The state buffer holds parameters, first moments and second moments in
+// manifest order. The caller validates and publishes the downloaded successor.
+extern "C" __global__ void update_adam(float* state, const float* rest,
+    const float* announcement, unsigned size, unsigned has_announcement,
+    float scale, float beta1, float beta2, float epsilon, float step_size,
+    float correction2_sqrt, unsigned scorer_bias, unsigned anchor) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    float* m = state + size;
+    float* v = m + size;
+    if (i == scorer_bias) {
+        state[i] = __uint_as_float(anchor);
+        m[i] = v[i] = 0.0f;
+        return;
+    }
+    const float r = rest[i];
+    const float a = has_announcement ? announcement[i] : 0.0f;
+    if ((__float_as_uint(r) | __float_as_uint(a) | __float_as_uint(m[i]) | __float_as_uint(v[i])) == 0) return;
+    const float g1 = has_announcement ? __fadd_rn(r, __fmul_rn(scale, a)) : r;
+    const float g2 = has_announcement ? __fadd_rn(r, a) : r;
+    const float first = __fadd_rn(m[i], __fmul_rn(__fsub_rn(g1,m[i]), __fsub_rn(1.0f,beta1)));
+    const float second = __fadd_rn(__fmul_rn(v[i],beta2), __fmul_rn(__fmul_rn(g2,g2),__fsub_rn(1.0f,beta2)));
+    const float denom = __fadd_rn(__fdiv_rn(__fsqrt_rn(second),correction2_sqrt),epsilon);
+    state[i] = __fadd_rn(state[i],__fdiv_rn(__fmul_rn(-step_size,first),denom));
+    m[i] = first;
+    v[i] = second;
+}

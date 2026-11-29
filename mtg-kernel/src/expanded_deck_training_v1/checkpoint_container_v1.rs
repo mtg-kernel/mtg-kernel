@@ -169,7 +169,12 @@ pub(crate) fn admit_writer_v1<T>(saved: &ExpandedCheckpointV1<T>) -> Result<(), 
         && saved.registry_transfer.is_none()
         && saved.archive_distillation.is_none()
         && saved.input_contract.is_none()
-        && saved.training_math.is_platform_libm();
+        && if saved.arithmetic.is_some() {
+            saved.training_math == super::TrainingMathV1::PortableV1
+                && saved.loss_identity == super::GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1
+        } else {
+            saved.training_math.is_platform_libm()
+        };
     if saved.schema == super::FRESH_CHECKPOINT_SCHEMA && identity && loss && plain {
         Ok(())
     } else {

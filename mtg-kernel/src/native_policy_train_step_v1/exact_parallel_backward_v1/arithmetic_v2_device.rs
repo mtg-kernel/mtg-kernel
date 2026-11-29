@@ -34,6 +34,14 @@ pub fn install(ordinal: usize) -> Result<(), String> {
     let device = Device {
         leaves: module.load_function("linear_leaves").map_err(err)?,
         merge: module.load_function("merge_leaves").map_err(err)?,
+        adam: module.load_function("update_adam").map_err(err)?,
+        name: context.name().map_err(err)?,
+        ordinal,
+        updates: 0,
+        restored_states: 0,
+        uploaded: 0,
+        downloaded: 0,
+        state: None,
         stream,
         inputs: None,
         deltas: None,
@@ -49,6 +57,14 @@ fn err(error: impl std::fmt::Debug) -> String {
 }
 
 struct Device {
+    adam: CudaFunction,
+    name: String,
+    ordinal: usize,
+    updates: u64,
+    restored_states: u64,
+    uploaded: u64,
+    downloaded: u64,
+    state: Option<([u8; 32], CudaSlice<f32>)>,
     stream: Arc<CudaStream>,
     leaves: CudaFunction,
     merge: CudaFunction,
@@ -102,6 +118,8 @@ impl Device {
         if bias_rows.is_empty() {
             return Ok(vec![0.0; size]);
         }
+        self.uploaded += 4 * (x.len() + dy.len() + starts.len() + bias_rows.len()) as u64;
+        self.downloaded += 4 * size as u64;
         let count = (starts.len() - 1) as u32;
         let stream = &self.stream;
         let inputs = buffer(stream, &mut self.inputs, x.len())?;
@@ -300,4 +318,126 @@ pub(in crate::native_policy_train_step_v1) fn backward<D: NetDimsV1>(
                 .collect()
         });
     Ok((result, gauge))
+}
+
+pub(crate) fn receipt() -> Option<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    let d = DEVICE.get()?.lock().unwrap_or_else(PoisonError::into_inner);
+    Some(serde_json::json!({
+        "arithmetic": "arithmetic_v2", "ordinal": d.ordinal, "device": d.name,
+        "cuda_source_sha256": format!("{:x}",Sha256::digest(include_bytes!("arithmetic_v2.cu"))),
+        "adam_updates": d.updates, "state_uploads": d.restored_states,
+        "requested_upload_bytes": d.uploaded, "requested_download_bytes": d.downloaded,
+    }))
+}
+
+// The key covers precisely the three device arrays. Scalar optimizer controls
+// and gradient inputs are supplied anew on every call.
+fn state_key<'a>(rows: impl Iterator<Item = &'a [f32]>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for row in rows {
+        hash.update((row.len() as u64).to_le_bytes());
+        // SAFETY: f32 has no padding. This key is process-local.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), std::mem::size_of_val(row))
+        };
+        hash.update(bytes);
+    }
+    hash.finalize().into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::native_policy_train_step_v1) fn update(
+    parameters: &[NativeNamedParameterV1],
+    rest: &[Vec<f32>],
+    announcement: Option<&(f32, Vec<Vec<f32>>)>,
+    first: &[Vec<f32>],
+    second: &[Vec<f32>],
+    step: u64,
+    learning_rate: f32,
+    math: TrainingMathV1,
+    anchor: u32,
+) -> Result<AdamUpdateV1, NativePolicyTrainErrorV1> {
+    let (step_size, correction) = adam_scalars_v1(step, learning_rate, math)?;
+    let rows = || {
+        parameters
+            .iter()
+            .map(|p| p.values.as_slice())
+            .chain(first.iter().chain(second).map(Vec::as_slice))
+    };
+    let key = state_key(rows());
+    let mut d = DEVICE
+        .get()
+        .expect("installed")
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let failure = |e| NativePolicyTrainErrorV1::GpuExactBackend { message: err(e) };
+    let stream = d.stream.clone();
+    let mut state = match d.state.take() {
+        Some((resident_key, values)) if resident_key == key => values,
+        _ => {
+            let packed: Vec<_> = rows().flatten().copied().collect();
+            d.restored_states += 1;
+            d.uploaded += 4 * packed.len() as u64;
+            stream.clone_htod(&packed).map_err(failure)?
+        }
+    };
+    let rest: Vec<_> = rest.iter().flatten().copied().collect();
+    let n = u32::try_from(rest.len()).map_err(|_| NativePolicyTrainErrorV1::ParameterManifest)?;
+    let bias = parameters[..SCORER_SECOND_BIAS]
+        .iter()
+        .map(|p| p.values.len() as u32)
+        .sum::<u32>();
+    let rest = stream.clone_htod(&rest).map_err(failure)?;
+    let other = announcement
+        .map(|(_, a)| a.iter().flatten().copied().collect::<Vec<_>>())
+        .map(|a| stream.clone_htod(&a))
+        .transpose()
+        .map_err(failure)?;
+    let split = u32::from(other.is_some());
+    let scale = announcement.map_or(0.0, |(s, _)| *s);
+    // SAFETY: each item owns the same index in three validated equally sized sections.
+    unsafe {
+        stream
+            .launch_builder(&d.adam)
+            .arg(&mut state)
+            .arg(&rest)
+            .arg(other.as_ref().unwrap_or(&rest))
+            .arg(&n)
+            .arg(&split)
+            .arg(&scale)
+            .arg(&ADAM_BETA1_V1)
+            .arg(&ADAM_BETA2_V1)
+            .arg(&ADAM_EPSILON_V1)
+            .arg(&step_size)
+            .arg(&correction)
+            .arg(&bias)
+            .arg(&anchor)
+            .launch(LaunchConfig::for_num_elems(n))
+    }
+    .map_err(failure)?;
+    let packed = stream.clone_dtoh(&state).map_err(failure)?;
+    let mut next = parameters.to_vec();
+    let mut m = Vec::with_capacity(next.len());
+    let mut v = Vec::with_capacity(next.len());
+    let total = n as usize;
+    let mut offset = 0;
+    for p in &mut next {
+        let end = offset + p.values.len();
+        p.values.copy_from_slice(&packed[offset..end]);
+        m.push(packed[total + offset..total + end].to_vec());
+        v.push(packed[2 * total + offset..2 * total + end].to_vec());
+        offset = end;
+    }
+    let key = state_key(
+        next.iter()
+            .map(|p| p.values.as_slice())
+            .chain(m.iter().chain(&v).map(Vec::as_slice)),
+    );
+    d.state = Some((key, state));
+    d.updates += 1;
+    d.uploaded += 4 * u64::from(n) * (1 + u64::from(split));
+    d.downloaded += 12 * u64::from(n);
+    Ok((next, m, v))
 }

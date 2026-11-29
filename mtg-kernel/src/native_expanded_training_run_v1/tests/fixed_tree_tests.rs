@@ -33,6 +33,7 @@ fn the_fixed_tree_value_keeps_every_other_config_byte() {
     assert_eq!(identity(&decoded).unwrap(), identity(&plan).unwrap());
 
     let mut sequential = schedule();
+    sequential.training_math = TrainingMathV1::PortableV1;
     sequential.loss_selection = gae_loss_v1(PregameAdvantageV1::Gae);
     let mut fixed_tree = sequential.clone();
     fixed_tree.update_backward_execution = UpdateBackwardExecutionV1::FixedTreeV1;
@@ -88,11 +89,19 @@ fn the_fixed_tree_value_keeps_every_other_config_byte() {
             .get("update_backward_execution")
             .is_none());
     }
-    // Neither manifest helper adds a key for it: the config itself names it.
+    // The manifest also carries the arithmetic for completion and continuation.
     let mut manifest = json!({});
     record_collection_execution(&fixed_tree, &mut manifest);
     let mut sequential_manifest = json!({});
     record_collection_execution(&sequential, &mut sequential_manifest);
+    assert_eq!(
+        manifest.as_object_mut().unwrap().remove("arithmetic"),
+        Some(json!("arithmetic_v2"))
+    );
+    assert_eq!(
+        manifest.as_object_mut().unwrap().remove("device"),
+        Some(json!("invocation-receipt"))
+    );
     assert_eq!(manifest, sequential_manifest);
 }
 
@@ -105,6 +114,7 @@ fn the_fixed_tree_is_refused_off_the_plain_cpu_gae_update() {
         SLearnerSourceV1, S_LEARNER_SOURCE_SCHEMA_V1,
     };
     let mut config = schedule();
+    config.training_math = TrainingMathV1::PortableV1;
     config.loss_selection = gae_loss_v1(PregameAdvantageV1::Gae);
     config.update_backward_execution = UpdateBackwardExecutionV1::FixedTreeV1;
     config.validate_v1().unwrap();
@@ -165,11 +175,12 @@ fn the_fixed_tree_is_refused_off_the_plain_cpu_gae_update() {
 #[test]
 fn a_fixed_tree_run_trains_one_state_at_every_worker_count_and_is_its_own_lineage() {
     // One source and one schedule; each run has its own directory.
-    let base = real_two_iteration_config_v1(
+    let mut base = real_two_iteration_config_v1(
         "fixed-tree",
         gae_loss_v1(PregameAdvantageV1::Gae),
         ExpandedUpdateBackendV1::Cpu,
     );
+    base.training_math = TrainingMathV1::PortableV1;
     let mut reference: Option<Vec<Value>> = None;
     let mut last = None;
     for workers in [1usize, 2, 3, 7, 16] {
@@ -184,6 +195,7 @@ fn a_fixed_tree_run_trains_one_state_at_every_worker_count_and_is_its_own_lineag
         run_native_expanded_training_v1(&config, Some(1)).unwrap();
         let result = run_native_expanded_training_v1(&config, None).unwrap();
         assert_eq!(result["complete"], true);
+        assert_eq!(result["arithmetic"], "arithmetic_v2");
         let manifest: Value =
             read_json(&config.output_directory.join("run.json"), SMALL_CAP).unwrap();
         assert_eq!(

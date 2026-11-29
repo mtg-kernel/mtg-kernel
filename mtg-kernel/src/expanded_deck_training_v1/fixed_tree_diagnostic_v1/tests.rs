@@ -57,6 +57,16 @@ fn the_diagnostic_reproduces_both_updates_and_writes_nothing() {
     let report = diagnose_fixed_tree_v1(sequential_command, options).unwrap();
     assert!(snapshot(&root) == before, "the diagnostic changed a file");
 
+    eprintln!(
+        "arithmetic_v2 synthetic pins {}",
+        json!({
+        "logits":report["logits_and_values_sha256"][1],
+        "gradient":report["difference"]["gradient"]["buffer_sha256"][1],
+        "parameters":report["difference"]["parameters_after_step"]["buffer_sha256"][1],
+        "first":report["difference"]["first_moments_after_step"]["buffer_sha256"][1],
+        "second":report["difference"]["second_moments_after_step"]["buffer_sha256"][1],
+        "state":report["fixed_tree"]["at_threads"]["after_state_sha256"]})
+    );
     assert_eq!(report["schema"], "mtg-kernel-fixed-tree-diagnostic/v1");
     assert_eq!(report["threads"], 3);
     assert_eq!(report["repeats"], 2);

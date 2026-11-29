@@ -6836,6 +6836,22 @@ fn adam_update(
     )
 }
 
+fn adam_scalars_v1(
+    step: u64,
+    learning_rate: f32,
+    math: TrainingMathV1,
+) -> Result<(f32, f32), NativePolicyTrainErrorV1> {
+    let exponent = i32::try_from(step).map_err(|_| NativePolicyTrainErrorV1::AdamStepOverflow)?;
+    let bias_correction1 = 1.0f64 - math.powi_f64_v1(f64::from(ADAM_BETA1_V1), exponent);
+    let bias_correction2 = 1.0f64 - math.powi_f64_v1(f64::from(ADAM_BETA2_V1), exponent);
+    let step_size = (f64::from(learning_rate) / bias_correction1) as f32;
+    let bias_correction2_sqrt = bias_correction2.sqrt() as f32;
+    finite_scalar("adam_scalar", 0, step_size)?;
+    finite_scalar("adam_scalar", 1, bias_correction2_sqrt)?;
+
+    Ok((step_size, bias_correction2_sqrt))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn adam_update_impl(
     parameters: &[NativeNamedParameterV1],
@@ -6847,13 +6863,7 @@ fn adam_update_impl(
     skip_exact_zero_state: bool,
     math: TrainingMathV1,
 ) -> Result<AdamUpdateV1, NativePolicyTrainErrorV1> {
-    let exponent = i32::try_from(step).map_err(|_| NativePolicyTrainErrorV1::AdamStepOverflow)?;
-    let bias_correction1 = 1.0f64 - math.powi_f64_v1(f64::from(ADAM_BETA1_V1), exponent);
-    let bias_correction2 = 1.0f64 - math.powi_f64_v1(f64::from(ADAM_BETA2_V1), exponent);
-    let step_size = (f64::from(learning_rate) / bias_correction1) as f32;
-    let bias_correction2_sqrt = bias_correction2.sqrt() as f32;
-    finite_scalar("adam_scalar", 0, step_size)?;
-    finite_scalar("adam_scalar", 1, bias_correction2_sqrt)?;
+    let (step_size, bias_correction2_sqrt) = adam_scalars_v1(step, learning_rate, math)?;
 
     let mut next_parameters = parameters.to_vec();
     let mut next_first = first_moments.to_vec();

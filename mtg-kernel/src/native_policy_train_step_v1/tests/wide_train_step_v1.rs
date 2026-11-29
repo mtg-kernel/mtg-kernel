@@ -4054,3 +4054,71 @@ fn wide_torch_authority_grouped_loss_backward_and_multistep_adam_match_declared_
     }
     assert!(high_precision_shrink_witness);
 }
+
+#[cfg(feature = "gpu-exact-v1")]
+#[test]
+#[ignore = "requires an admitted CUDA ordinal and an isolated process"]
+fn arithmetic_v2_width128_cpu_cuda_and_resumed_bits() {
+    let ordinal = std::env::var("MTG_KERNEL_GPU_EXACT_TEST_ORDINAL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let start = wide_perturbed_state_v1();
+    let template = start.model_v1().clone();
+    let run = |state: &mut NativePolicyValueTrainStateWideV1, workers| {
+        state.set_training_math_dims_v1(TrainingMathV1::PortableV1);
+        let mut fixture = ManyFixtureV1::of_v1(state.model_v1());
+        fixture.recorded = fixture.tensors.each_ref().map(|t| {
+            recorded_v1(
+                state
+                    .model_v1()
+                    .forward_feature_transfer_v3_wide_with_activation_v1(
+                        encoded_decision_view_v3(t),
+                        TrainingMathV1::PortableV1.forward_activation_v1(),
+                    )
+                    .unwrap(),
+            )
+        });
+        let steps = fixture.substeps_v1(65);
+        let groups = many_groups_v1(&steps);
+        let (targets, advantages) = many_targets_v1(groups.len());
+        state
+            .train_step_gae_feature_transfer_fixed_tree_dims_v1(
+                FreshLineageGenerationV1::V3,
+                &groups,
+                &targets,
+                &advantages,
+                VC,
+                LR,
+                workers,
+                &mut NativeTrainingPhaseRecorderV1::disabled_v1(),
+            )
+            .unwrap()
+    };
+    let mut cpu = start.clone();
+    let first = run(&mut cpu, 1);
+    let first_state = cpu.state_sha256_v1().unwrap();
+    let second = run(&mut cpu, 1);
+    crate::gpu_exact_v1::install_arithmetic_v2(ordinal).unwrap();
+    let mut device = start;
+    let candidate = run(&mut device, 4);
+    assert_eq!(gradient_bits_v1(&candidate), gradient_bits_v1(&first));
+    assert_eq!(device.state_sha256_v1().unwrap(), first_state);
+    let snapshot = device.snapshot_v1().unwrap();
+    let payload = encode_native_train_state_payload_wide_v1(&snapshot).unwrap();
+    let decoded = decode_native_train_state_payload_wide_v1(
+        &payload.bytes,
+        snapshot.adam_step,
+        snapshot.scorer_bias_anchor_bits,
+    )
+    .unwrap();
+    let mut resumed =
+        NativePolicyValueTrainStateWideV1::from_snapshot_wide_v1(template, &decoded.snapshot)
+            .unwrap();
+    let actual = run(&mut resumed, 2);
+    assert_eq!(gradient_bits_v1(&actual), gradient_bits_v1(&second));
+    assert_eq!(
+        resumed.state_sha256_v1().unwrap(),
+        cpu.state_sha256_v1().unwrap()
+    );
+}

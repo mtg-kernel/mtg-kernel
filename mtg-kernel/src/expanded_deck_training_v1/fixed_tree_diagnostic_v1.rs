@@ -647,6 +647,7 @@ pub(super) fn measure_v1(
                 && sequential_single_ref.repeats_agree
                 && fixed_tree_single_ref.repeats_agree,
         },
+        "training_math": state.training_math_v1(),
         "rounding_envelope_passed": envelope_passed,
         "logits_and_values_sha256": [hex(&sequential.capture.logits_sha256),hex(&fixed_tree.capture.logits_sha256)],
         "difference": {

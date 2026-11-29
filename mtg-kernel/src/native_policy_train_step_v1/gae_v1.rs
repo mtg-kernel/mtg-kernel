@@ -796,7 +796,8 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                 });
             }
             if !is_net8_dims_v1::<D>()
-                || !self.training_math.is_platform_libm()
+                || (!self.training_math.is_platform_libm()
+                    && !matches!(backward_execution, BackwardExecutionV1::FixedTree))
                 || self.no_state_digest_columns.is_some()
             {
                 return Err(NativePolicyTrainErrorV1::PregameAnnouncementStep {
@@ -840,7 +841,7 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             if self.no_state_digest_columns.is_some() {
                 refuse_for_architecture_v1::<D>("no-state-digest install")?;
             }
-            if !self.training_math.is_platform_libm() {
+            if !self.training_math.is_platform_libm() && !fixed_tree {
                 refuse_for_architecture_v1::<D>("portable math")?;
             }
         }
@@ -1486,6 +1487,20 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             .ok_or(NativePolicyTrainErrorV1::AdamStepOverflow)?;
         let (mut next_parameters, mut next_first_moments, mut next_second_moments) =
             match &announcement_step {
+                #[cfg(feature = "gpu-exact-v1")]
+                split if fixed_tree && crate::gpu_exact_v1::arithmetic_v2_installed() => {
+                    exact_parallel_backward_v1::arithmetic_v2_device::update(
+                        &parameters,
+                        &gradients,
+                        split.as_ref(),
+                        &self.first_moments,
+                        &self.second_moments,
+                        next_step,
+                        learning_rate,
+                        math,
+                        self.scorer_bias_anchor_bits,
+                    )?
+                }
                 None => adam_update(
                     &parameters,
                     &gradients,

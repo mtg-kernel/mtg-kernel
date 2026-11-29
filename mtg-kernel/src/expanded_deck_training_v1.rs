@@ -251,13 +251,20 @@ impl ExpandedUpdateBackendV1 {
         }
     }
 
-    pub(crate) fn validate_update_execution_v1(&self, document: &Value) -> Result<(), String> {
+    pub(crate) fn validate_update_execution_v1(
+        &self,
+        document: &Value,
+        backward: UpdateBackwardExecutionV1,
+    ) -> Result<(), String> {
         self.validate_v1()?;
         let mut expected = json!({
             "schema":"mtg-kernel-expanded-deck-update/v1",
             "numerical_backend":"native-cpu-sequential"
         });
         self.record_update_execution_v1(&mut expected);
+        if backward.is_fixed_tree_v1() {
+            expected["numerical_backend"] = json!(crate::native_policy_train_step_v1::FIXED_TREE_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1);
+        }
         for key in [
             "schema",
             "numerical_backend",
@@ -846,7 +853,7 @@ pub(crate) fn load_ordinary_bo3_parent_v1(
     let record = read_checkpoint_record_v1(pin)?;
     let saved = parse_ordinary_checkpoint_borrowed_v1(&record, policy.identity_v1())?;
     ensure(
-        saved.training_math.is_platform_libm(),
+        saved.training_math.is_platform_libm() && saved.arithmetic.is_none(),
         "BO3 transition does not support portable training math",
     )?;
     for bits in [saved.learning_rate_bits, saved.value_coefficient_bits] {
@@ -1922,12 +1929,16 @@ impl UpdateBackwardExecutionV1 {
         if let Some(pin) = &source.checkpoint {
             #[derive(Deserialize)]
             struct Identity {
+                #[serde(default)]
+                training_math: TrainingMathV1,
                 #[serde(default, deserialize_with = "present_arithmetic_v2")]
                 arithmetic: Option<ArithmeticVersionV2>,
             }
             let saved: Identity = read_checkpoint_metadata_v1(pin)?;
             ensure(
-                saved.arithmetic == self.arithmetic_v2(),
+                saved.arithmetic == self.arithmetic_v2()
+                    && (saved.arithmetic.is_none()
+                        || saved.training_math == TrainingMathV1::PortableV1),
                 "checkpoint learner arithmetic differs from the command's",
             )?;
         }
@@ -5213,6 +5224,10 @@ fn execute_update_inner_v1(
     // update's only, refused before any input is read.
     if backward_execution.is_fixed_tree_v1() {
         ensure(
+            training_math == TrainingMathV1::PortableV1,
+            "arithmetic_v2 requires portable-math-v1",
+        )?;
+        ensure(
             matches!(update_backend, ExpandedUpdateBackendV1::Cpu)
                 && matches!(
                     loss_selection,
@@ -6627,7 +6642,8 @@ fn execute_update_inner_v1(
         let back = restored.tensors_v1().map_err(err)?;
         let same = checkpoint_container_v1::same_tensors_v1;
         ensure(
-            back.adam_step == checkpoint.adam_step
+            back.arithmetic == checkpoint.arithmetic
+                && back.adam_step == checkpoint.adam_step
                 && back.scorer_bias_anchor_bits == checkpoint.scorer_bias_anchor_bits
                 && same(&back.parameters, &checkpoint.parameters)
                 && same(&back.first_moments, &checkpoint.first_moments)
@@ -6653,6 +6669,7 @@ fn execute_update_inner_v1(
     update_backend.record_update_execution_v1(&mut result);
     // Present only under the fixed tree, so every other receipt gains no key.
     if let Some(record) = backward_execution.receipt_v1(update.selected_outputs.len()) {
+        result["numerical_backend"] = record["numerical_backend"].clone();
         result["backward_execution"] = record;
     }
     training_math.record_v1(&mut result);
@@ -7875,12 +7892,18 @@ pub(crate) mod tests {
         let mut legacy = base.clone();
         cpu.record_update_execution_v1(&mut legacy);
         assert_eq!(legacy, base);
-        cpu.validate_update_execution_v1(&legacy).unwrap();
-        assert!(cuda.validate_update_execution_v1(&legacy).is_err());
+        cpu.validate_update_execution_v1(&legacy, UpdateBackwardExecutionV1::Sequential)
+            .unwrap();
+        assert!(cuda
+            .validate_update_execution_v1(&legacy, UpdateBackwardExecutionV1::Sequential)
+            .is_err());
         let mut device = base.clone();
         cuda.record_update_execution_v1(&mut device);
-        cuda.validate_update_execution_v1(&device).unwrap();
-        assert!(cpu.validate_update_execution_v1(&device).is_err());
+        cuda.validate_update_execution_v1(&device, UpdateBackwardExecutionV1::Sequential)
+            .unwrap();
+        assert!(cpu
+            .validate_update_execution_v1(&device, UpdateBackwardExecutionV1::Sequential)
+            .is_err());
         assert_eq!(device["reported_loss_source"], "transported-cpu-outputs");
         for key in [
             "schema",
@@ -7895,18 +7918,27 @@ pub(crate) mod tests {
             let mut missing = device.clone();
             missing.as_object_mut().unwrap().remove(key);
             assert!(
-                cuda.validate_update_execution_v1(&missing).is_err(),
+                cuda.validate_update_execution_v1(&missing, UpdateBackwardExecutionV1::Sequential)
+                    .is_err(),
                 "{key}"
             );
             let mut wrong = device.clone();
             wrong[key] = json!("incorrect");
-            assert!(cuda.validate_update_execution_v1(&wrong).is_err(), "{key}");
+            assert!(
+                cuda.validate_update_execution_v1(&wrong, UpdateBackwardExecutionV1::Sequential)
+                    .is_err(),
+                "{key}"
+            );
         }
         let other = ExpandedUpdateBackendV1::Cuda { device_ordinal: 2 };
-        assert!(other.validate_update_execution_v1(&device).is_err());
+        assert!(other
+            .validate_update_execution_v1(&device, UpdateBackwardExecutionV1::Sequential)
+            .is_err());
         let mut misleading_cpu = legacy;
         misleading_cpu["gpu_ordinal"] = json!(1);
-        assert!(cpu.validate_update_execution_v1(&misleading_cpu).is_err());
+        assert!(cpu
+            .validate_update_execution_v1(&misleading_cpu, UpdateBackwardExecutionV1::Sequential)
+            .is_err());
     }
 
     #[test]

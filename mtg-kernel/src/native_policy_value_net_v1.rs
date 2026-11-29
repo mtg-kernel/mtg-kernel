@@ -2446,7 +2446,7 @@ impl NativePolicyValueNetWideV1 {
         encoded: NativeEncodedDecisionViewV1<'_>,
     ) -> Result<NativePolicyValueOutputV1, NativePolicyValueErrorV1> {
         let counts = encoded.validate(self.config)?;
-        self.forward_wide_validated_rows_v1(encoded, counts)
+        self.forward_wide_validated_rows_v1(encoded, counts, ForwardActivationModeV1::LibmTanh)
     }
 
     /// Wide sibling of [`NativePolicyValueNetV1::feature_transfer_config_v3`]:
@@ -2481,8 +2481,19 @@ impl NativePolicyValueNetWideV1 {
         &self,
         encoded: NativeEncodedDecisionViewV1<'_>,
     ) -> Result<NativePolicyValueOutputV1, NativePolicyValueErrorV1> {
+        self.forward_feature_transfer_v3_wide_with_activation_v1(
+            encoded,
+            ForwardActivationModeV1::LibmTanh,
+        )
+    }
+
+    pub(crate) fn forward_feature_transfer_v3_wide_with_activation_v1(
+        &self,
+        encoded: NativeEncodedDecisionViewV1<'_>,
+        activation: ForwardActivationModeV1,
+    ) -> Result<NativePolicyValueOutputV1, NativePolicyValueErrorV1> {
         let counts = encoded.validate(self.feature_transfer_config_v3_wide_v1())?;
-        self.forward_wide_validated_rows_v1(encoded, counts)
+        self.forward_wide_validated_rows_v1(encoded, counts, activation)
     }
 
     /// V4 sibling of [`Self::forward_feature_transfer_v3_wide_v1`].
@@ -2491,7 +2502,7 @@ impl NativePolicyValueNetWideV1 {
         encoded: NativeEncodedDecisionViewV1<'_>,
     ) -> Result<NativePolicyValueOutputV1, NativePolicyValueErrorV1> {
         let counts = encoded.validate(self.feature_transfer_config_v4_wide_v1())?;
-        self.forward_wide_validated_rows_v1(encoded, counts)
+        self.forward_wide_validated_rows_v1(encoded, counts, ForwardActivationModeV1::LibmTanh)
     }
 
     /// The wide rows after input validation; the wide forward goldens pin
@@ -2500,6 +2511,7 @@ impl NativePolicyValueNetWideV1 {
         &self,
         encoded: NativeEncodedDecisionViewV1<'_>,
         counts: ValidatedCountsV1,
+        activation: ForwardActivationModeV1,
     ) -> Result<NativePolicyValueOutputV1, NativePolicyValueErrorV1> {
         let mut object_input = Vec::with_capacity(counts.object_count * W_OBJECT_ENCODER_INPUT_V1);
         for object in 0..counts.object_count {
@@ -2517,6 +2529,7 @@ impl NativePolicyValueNetWideV1 {
             &self.object_encoder,
             &object_input,
             counts.object_count,
+            activation,
         );
 
         let mut edge_pooled = vec![0.0; counts.object_count * W_HIDDEN_DIM_V1];
@@ -2542,6 +2555,7 @@ impl NativePolicyValueNetWideV1 {
                 &self.edge_encoder,
                 &edge_input,
                 counts.edge_count,
+                activation,
             );
             add_indexed_rows_wide_v1(&mut edge_pooled, &edge_hidden, encoded.edge_source_indices);
             add_indexed_rows_wide_v1(&mut edge_pooled, &edge_hidden, encoded.edge_target_indices);
@@ -2559,6 +2573,7 @@ impl NativePolicyValueNetWideV1 {
             &self.node_update,
             &node_update_input,
             counts.object_count,
+            activation,
         );
 
         let mut pooled_objects = vec![0.0; W_POOLED_OBJECT_DIM_V1];
@@ -2566,7 +2581,8 @@ impl NativePolicyValueNetWideV1 {
         let mut state_input = Vec::with_capacity(W_STATE_ENCODER_INPUT_V1);
         state_input.extend_from_slice(encoded.state);
         state_input.extend_from_slice(&pooled_objects);
-        let state_hidden = apply_two_layer_tanh_rows_wide_v1(&self.state_encoder, &state_input, 1);
+        let state_hidden =
+            apply_two_layer_tanh_rows_wide_v1(&self.state_encoder, &state_input, 1, activation);
 
         let mut action_ref_pooled = vec![0.0; counts.action_count * W_HIDDEN_DIM_V1];
         if counts.action_ref_count > 0 {
@@ -2587,6 +2603,7 @@ impl NativePolicyValueNetWideV1 {
                 &self.action_ref_encoder,
                 &action_ref_input,
                 counts.action_ref_count,
+                activation,
             );
             add_indexed_rows_wide_v1(
                 &mut action_ref_pooled,
@@ -2610,15 +2627,16 @@ impl NativePolicyValueNetWideV1 {
             &self.action_encoder,
             &action_input,
             counts.action_count,
+            activation,
         );
 
         let mut scorer_hidden =
             scorer_first_rows_v1(&self.scorer_first, &state_hidden, &action_hidden);
-        tanh_in_place_v1(&mut scorer_hidden, ForwardActivationModeV1::LibmTanh);
+        tanh_in_place_v1(&mut scorer_hidden, activation);
         let logits = linear_rows_v1(&self.scorer_second, &scorer_hidden, counts.action_count);
 
         let mut value_hidden = linear_rows_v1(&self.value_first, &state_hidden, 1);
-        tanh_in_place_v1(&mut value_hidden, ForwardActivationModeV1::LibmTanh);
+        tanh_in_place_v1(&mut value_hidden, activation);
         let value = linear_rows_v1(&self.value_second, &value_hidden, 1)[0];
 
         for (position, output) in logits.iter().copied().enumerate() {
@@ -2882,11 +2900,12 @@ fn apply_two_layer_tanh_rows_wide_v1(
     encoder: &TwoLayerTanhWideV1,
     input: &[f32],
     rows: usize,
+    activation: ForwardActivationModeV1,
 ) -> Vec<f32> {
     let mut hidden = linear_rows_v1(&encoder.first, input, rows);
-    tanh_in_place_v1(&mut hidden, ForwardActivationModeV1::LibmTanh);
+    tanh_in_place_v1(&mut hidden, activation);
     let mut output = linear_rows_v1(&encoder.second, &hidden, rows);
-    tanh_in_place_v1(&mut output, ForwardActivationModeV1::LibmTanh);
+    tanh_in_place_v1(&mut output, activation);
     output
 }
 

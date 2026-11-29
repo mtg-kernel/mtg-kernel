@@ -50,7 +50,7 @@ pub(super) fn update(
             update_backward_execution,
             loss_selection,
             line_b: None,
-            training_math: TrainingMathV1::PlatformLibm,
+            training_math: TrainingMathV1::PortableV1,
             record_format: CheckpointRecordFormatV1::default(),
             output_directory,
         }
@@ -67,7 +67,7 @@ pub(super) fn update(
             max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
             max_trajectory_batch_mebibytes: DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
             line_b: None,
-            training_math: TrainingMathV1::PlatformLibm,
+            training_math: TrainingMathV1::PortableV1,
             record_format: CheckpointRecordFormatV1::default(),
             record_envelope: RecordEnvelopeV1::None,
             output_directory,
@@ -131,7 +131,7 @@ pub(super) fn fixture(tag: &str) -> (PathBuf, ExpandedModelSourceV1, Vec<PinnedF
         episodes,
         max_non_natural_episode_fraction: 0.0,
         collection_sampler: CollectionSamplerV1::Legacy,
-        training_math: TrainingMathV1::PlatformLibm,
+        training_math: TrainingMathV1::PortableV1,
         ex1: None,
         output_directory: root.join("collect"),
     })
@@ -188,6 +188,19 @@ fn fixed_tree_updates_are_the_same_bytes_at_every_worker_count() {
             .is_err());
         let state = result["after_state_sha256"].as_str().unwrap().to_owned();
         eprintln!("fixed_tree_v1 fixture state at {workers} workers: {state}");
+        let saved_source = ExpandedModelSourceV1 {
+            checkpoint: Some(serde_json::from_value(result["checkpoint"].clone()).unwrap()),
+            ..source.clone()
+        };
+        UpdateBackwardExecutionV1::FixedTreeV1
+            .validate_source_arithmetic(&saved_source)
+            .unwrap();
+        for other in [
+            UpdateBackwardExecutionV1::Sequential,
+            UpdateBackwardExecutionV1::FixedPartition4,
+        ] {
+            assert!(other.validate_source_arithmetic(&saved_source).is_err());
+        }
         let observed = (state, checkpoint_bytes(&result));
         match &reference {
             None => reference = Some(observed),

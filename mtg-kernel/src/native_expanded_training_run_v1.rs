@@ -633,6 +633,11 @@ impl NativeExpandedTrainingRunV1 {
             "pregame_announcement_step_scale requires the plain CPU GAE update with the sequential \
              backward, without line (b), E, SQ1, search targets, EX1 or an S learner",
         )?;
+        check(
+            !self.update_backward_execution.is_fixed_tree_v1()
+                || self.training_math == TrainingMathV1::PortableV1,
+            "arithmetic_v2 requires portable-math-v1",
+        )?;
         // The fixed-tree backward (opt-in prototype) is the plain CPU GAE
         // update's only (the update refuses the rest again).
         check(
@@ -1507,7 +1512,7 @@ fn validate_update(
             == line_b_frozen_sha256,
         "line (b) frozen tensors differ from the run's initial source",
     )?;
-    update_backend.validate_update_execution_v1(&document)?;
+    update_backend.validate_update_execution_v1(&document, update_backward_execution)?;
     validate_preparation_execution(
         &document,
         preparation_workers,
@@ -1714,6 +1719,7 @@ fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &
     config.training_math.record_v1(document);
     if let Some(arithmetic) = config.update_backward_execution.arithmetic_v2() {
         document["arithmetic"] = json!(arithmetic);
+        document["device"] = json!("invocation-receipt");
     }
     if let Some(line_b) = &config.line_b {
         document["line_b"] = json!(line_b);

@@ -918,3 +918,25 @@ fn borrowed_decode_borrows_aligned_sections_and_copies_unaligned_slices() {
         .filter(|tensor| !tensor.values.is_empty())
         .all(|tensor| !tensor.is_borrowed_v1()));
 }
+
+#[test]
+fn arithmetic_v2_survives_both_checkpoint_formats() {
+    let mut saved = fixture_v1();
+    assert!(serde_json::to_value(&saved)
+        .unwrap()
+        .get("arithmetic")
+        .is_none());
+    saved.arithmetic = Some(super::super::ArithmeticVersionV2::FixedTree);
+    saved.training_math = super::super::TrainingMathV1::PortableV1;
+    saved.loss_identity = super::super::GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1.into();
+    let json = json_v1(&saved);
+    let binary = encode_v1(&saved).unwrap();
+    for bytes in [&json, &binary] {
+        assert_eq!(
+            parse_checkpoint_v1(bytes).unwrap().arithmetic,
+            saved.arithmetic
+        );
+    }
+    assert_eq!(export_v1(&binary).unwrap(), json);
+    assert_eq!(convert_v1_bytes(&json).unwrap(), binary);
+}
