@@ -119,6 +119,9 @@ impl FastActorSessionV1 {
     ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
         if self.is_cube_v1() {
             let observation = self.flat_policy_observation_v4(expected)?;
+            if observation.projection.public_shroud.is_some() {
+                return Err(FlatDecisionErrorV2::ObservationContract);
+            }
             let actor =
                 crate::kernel_native_search_opponent_v1::player_id_v1(observation.acting_player);
             let cube_v6 =
