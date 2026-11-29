@@ -363,7 +363,8 @@ pub(super) fn exact_parallel_backward_dims_v1<D: NetDimsV1>(
         .filter(|(group_index, _)| part.visits_v1(*group_index))
         .map(|(_, group)| group.tapes.len())
         .sum::<usize>();
-    let workers = workers.min(substeps / EXACT_BACKWARD_MIN_SUBSTEPS_PER_WORKER_V1);
+    let workers = crate::native_expanded_training_run_v1::actor_stream_v1::gradient_workers(workers)
+        .min(substeps / EXACT_BACKWARD_MIN_SUBSTEPS_PER_WORKER_V1);
     #[cfg(test)]
     record_effective_backward_workers_for_test_v1(workers.max(1));
     if workers < 2 {

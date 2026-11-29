@@ -170,6 +170,7 @@ pub(super) fn collect_parallel_v1(
     record_envelope: RecordEnvelopeV1,
     shard: Option<super::pooled_collection_v1::CollectionShardV1>,
     output_directory: PathBuf,
+    stream: Option<&super::actor_stream_v1::ShardWriterV1>,
 ) -> Result<Value, String> {
     let (receipt, _) = collect_parallel_inner_v1(
         source,
@@ -291,6 +292,9 @@ pub(super) fn collect_parallel_inner_v1(
         };
         (policy, learner, state_hash)
     };
+    if let Some(stream) = stream {
+        stream.check_state(&state_hash)?;
+    }
     let input_contract = no_state_digest_v1::policy_contract_record_v1(&policy)?;
     let verified_sources = verify_collection_opponent_sources_v1(&episodes)?;
     let worker_count = workers.min(episodes.len());
@@ -366,6 +370,7 @@ pub(super) fn collect_parallel_inner_v1(
                     .extend(entries);
                 collection_error
             })?;
+            let retries = entries.len();
             ledger
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -389,8 +394,13 @@ pub(super) fn collect_parallel_inner_v1(
             let bytes = std::sync::Arc::new(
                 record_envelope.seal_owned_v1(serialize_json_v1(&name, &trajectory)?)?,
             );
-            let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
-            trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
+            let pin = if let Some(stream) = stream {
+                stream.record(slot, trajectory.episode.seed, retries, &name, &bytes)?
+            } else {
+                let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
+                trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
+                pin
+            };
             let ex1_pin = ex1_record
                 .map(|record| {
                     publish_json(&output_directory, &format!("ex1-{index:04}.json"), &record)

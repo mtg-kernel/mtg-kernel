@@ -39,6 +39,7 @@ fn run() -> Result<(), String> {
     }
     let first = std::env::args_os().nth(1);
     if first.as_deref() == Some(std::ffi::OsStr::new("--execute-collect-shard"))
+        || first.as_deref() == Some(std::ffi::OsStr::new("--actor-stdio"))
         || first.as_deref() == Some(std::ffi::OsStr::new("--merge-collection-shards"))
     {
         // Pooled collection (pooled_collection_v1): a collector host runs one
@@ -55,7 +56,7 @@ fn run() -> Result<(), String> {
     let usage = concat!(
         "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] [--resident-cpu] ",
         "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
-        "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] ",
+        "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] [--actor-stream PROGRAM --gradient-workers N] ",
         "| CONFIG.json --follow SPOOL [--follow-driver-lock]"
     );
     let mut args = std::env::args_os().skip(1);
@@ -68,6 +69,8 @@ fn run() -> Result<(), String> {
     let mut gpu_kernels: Option<String> = None;
     let mut gpu_wait: Option<String> = None;
     let mut collect_external: Option<PathBuf> = None;
+    let mut actor_stream = None;
+    let mut gradient_workers = None;
     let mut follow: Option<PathBuf> = None;
     let mut follow_driver_lock = false;
     let number = |value: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
@@ -107,6 +110,15 @@ fn run() -> Result<(), String> {
             }
             Some("--collect-external") if collect_external.is_none() => {
                 collect_external = Some(PathBuf::from(text(args.next(), "collector program")?));
+            }
+            Some("--actor-stream") if actor_stream.is_none() => {
+                actor_stream = Some(PathBuf::from(text(args.next(), "actor dispatcher")?));
+            }
+            Some("--gradient-workers") if gradient_workers.is_none() => {
+                gradient_workers = Some(
+                    usize::try_from(number(args.next(), "gradient workers")?)
+                        .map_err(|e| e.to_string())?,
+                );
             }
             Some("--follow") if follow.is_none() => {
                 follow = Some(PathBuf::from(text(args.next(), "spool directory")?));
@@ -165,6 +177,15 @@ fn run() -> Result<(), String> {
     }
     let config: NativeExpandedTrainingRunV1 =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if actor_stream.is_some() != gradient_workers.is_some() {
+        return Err("--actor-stream and --gradient-workers must be supplied together".into());
+    }
+    if let (Some(program), Some(workers)) = (actor_stream, gradient_workers) {
+        if collect_external.is_some() || gpu_inference.is_some() || gpu_learner.is_some() {
+            return Err("actor streaming requires the CPU learner and a single collector".into());
+        }
+        mtg_kernel::native_expanded_training_run_v1::actor_stream_v1::install(&program, workers)?;
+    }
     if let Some(spool) = follow {
         return follow_mode(config, &spool, follow_driver_lock);
     }
@@ -287,6 +308,9 @@ fn pooled_collection_mode_v1() -> Result<(), String> {
     };
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let receipt = match args.first().and_then(|mode| mode.to_str()) {
+        Some("--actor-stdio") if args.len() == 2 => {
+            return mtg_kernel::expanded_deck_training_v1::actor_stream_v1::serve_v1(&args[1]);
+        }
         Some("--execute-collect-shard") if args.len() == 2 => execute_shard_file_v1(&args[1])?,
         Some("--merge-collection-shards") if args.len() >= 3 => {
             merge_shards_file_v1(&args[1], &args[2..])?

@@ -89,6 +89,7 @@ const MAX_BATCH_BYTES: u64 = 512 * 1024 * 1024;
 
 #[cfg(test)]
 mod engine_ceiling_probe_v1;
+pub mod actor_stream_v1;
 mod phase1_parallel_collection;
 pub mod pooled_collection_v1;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
@@ -4471,6 +4472,7 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
             record_envelope,
             shard,
             output_directory,
+            None,
         ),
         ExpandedTrainingCommandV1::Collect {
             source,

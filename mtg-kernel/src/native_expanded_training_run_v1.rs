@@ -1828,6 +1828,8 @@ fn flat_identity_declared_v1(
     })
 }
 
+pub mod actor_stream_v1;
+
 /// Pooled collection (pooled-lineage stage 1): a program that executes an
 /// iteration's published `collect-command.json` across collector processes or
 /// hosts and publishes the merged `collect/collection.json` beside it
@@ -1850,7 +1852,16 @@ pub fn install_external_collector_v1(program: PathBuf) -> Result<(), String> {
 
 /// Runs an iteration's collection: in this process, or through the installed
 /// external collector, which gets the attempt's published command path.
-fn execute_collection_v1(command: ExpandedTrainingCommandV1, attempt: &Path) -> Result<(), String> {
+fn execute_collection_v1(
+    command: ExpandedTrainingCommandV1,
+    attempt: &Path,
+    index: usize,
+    before: &ExpandedInferenceIdentityV1,
+    batch_bytes: u64,
+) -> Result<(), String> {
+    if actor_stream_v1::collect(&command, attempt, index, &before.state_sha256, batch_bytes)? {
+        return Ok(());
+    }
     let Some(program) = EXTERNAL_COLLECTOR_V1.get() else {
         return execute_v1(command).map(|_| ());
     };
