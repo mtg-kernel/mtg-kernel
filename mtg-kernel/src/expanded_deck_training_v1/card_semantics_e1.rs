@@ -326,10 +326,13 @@ fn attach_v1(
     // Write and verify the checkpoint in a fresh hidden staging directory
     // beside the output, then publish the verified directory with one atomic
     // no-replace move and a parent sync. The output never exists unverified
-    // and is never replaced (an existing one, even empty, is refused); an
-    // interrupted attach leaves only its staging directory, so a retry is
-    // not refused. A failure removes the staging directory and syncs the
-    // parent; a cleanup failure is reported with its path.
+    // and is never replaced (an existing one, even empty, is refused). An
+    // attach interrupted before the move leaves only its staging directory,
+    // so a retry is not refused; one interrupted after the move but before
+    // the parent sync may leave the verified output in place, which a retry
+    // then refuses as existing. A failure before the move removes the
+    // staging directory and syncs the parent (a cleanup failure is reported
+    // with its path); a failed sync after the move keeps the output.
     let paths = AttachPathsV1::new_v1(output_directory)?;
     ensure(
         !output_directory.exists(),
@@ -375,7 +378,7 @@ fn attach_v1(
                 final_path,
                 error,
             } => format!(
-                "{ATTACH_MOVED_UNSYNCED_V1}: {} holds the verified checkpoint, but its parent                  sync failed ({error}), so its durability is uncertain; it was kept",
+                "{ATTACH_MOVED_UNSYNCED_V1}: {} holds the verified checkpoint, but its parent sync failed ({error}), so its durability is uncertain; it was kept",
                 final_path.display()
             ),
         })?;
