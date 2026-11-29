@@ -90,7 +90,7 @@ impl OrderedTrajectoryBatchV1 {
 
 pub(crate) struct StagedCollectionV1 {
     batch: OrderedTrajectoryBatchV1,
-    prepared: persistent_actors_v1::StagedUpdateV1,
+    prepared: Option<persistent_actors_v1::StagedUpdateV1>,
     receipt: Value,
     directory: PathBuf,
     workers: usize,
@@ -99,6 +99,28 @@ pub(crate) struct StagedCollectionV1 {
 }
 
 impl StagedCollectionV1 {
+    /// Builds the publication input for a verified numeric batch received
+    /// from external actors. The learner will prepare and replay its rows.
+    pub(crate) fn from_verified_records_v1(
+        batch: OrderedTrajectoryBatchV1,
+        receipt: Value,
+        directory: PathBuf,
+        workers: usize,
+        envelope: RecordEnvelopeV1,
+        max_batch_bytes: u64,
+    ) -> Result<Self, String> {
+        phase1_parallel_collection::validate_collection_workers_v1(workers)?;
+        Ok(Self {
+            batch,
+            prepared: None,
+            receipt,
+            directory,
+            workers,
+            envelope,
+            max_batch_bytes,
+        })
+    }
+
     pub(crate) fn last_finished_v1(&self) -> Option<f64> {
         self.receipt["last_episode_finished_seconds"].as_f64()
     }
@@ -158,15 +180,16 @@ impl ResidentCpuV1 {
         )?;
         #[cfg(test)]
         interrupt_v1(InterruptionV1::Staged)?;
-        Ok(StagedCollectionV1 {
+        let mut collection = StagedCollectionV1::from_verified_records_v1(
             batch,
-            prepared,
             receipt,
             directory,
             workers,
             envelope,
             max_batch_bytes,
-        })
+        )?;
+        collection.prepared = Some(prepared);
+        Ok(collection)
     }
 
     pub(crate) fn update_v1(
@@ -256,7 +279,7 @@ impl ResidentCpuV1 {
             training_math,
             record_format,
             record_envelope,
-            Some(prepared),
+            prepared,
             Some(UpdateInputV1 {
                 batch: batch.0,
                 publish: Box::new(publish),
