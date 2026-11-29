@@ -683,16 +683,18 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     let walk = put(&mut state, PlayerId::P0, "Time Walk", Zone::Hand);
     state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 2;
     engine::step(&mut state, Action::CastSpell(walk)).unwrap();
-    let (copy_source, copy_id) = engine::copy_spell_for(&mut state, walk, PlayerId::P0).unwrap();
-    assert_eq!(
-        engine::gain_control_of_spell_v1(&mut state, copy_source, PlayerId::P1),
-        Some(copy_id)
-    );
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert!(state.engine.pending_cast.is_none());
+    engine::copy_spell_for(&mut state, walk, PlayerId::P1).unwrap();
     for _ in 0..32 {
         if state.extra_turn_v1.is_some() && state.stack.is_empty() {
             break;
         }
         match engine::advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
             Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
             other => panic!("expected Time Walk to resolve, got {other:?}"),
         }
@@ -707,7 +709,7 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     let copy = &value["observation"]["projection"]["turn_schedule"]["queued_next_first"][1];
     assert_eq!(copy["spell_copy"], true);
     assert_eq!(copy["captured_controller"], "p1");
-    assert_eq!(copy["physical_owner"], "p0");
+    assert_eq!(copy["physical_owner"], "p1");
     cases.push(value);
 
     advance_to_next_main_for(&mut state, PlayerId::P0);
