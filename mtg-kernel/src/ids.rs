@@ -64,15 +64,18 @@ impl fmt::Display for ObjectId {
 pub struct StackItemId(pub u64);
 
 thread_local! {
-    static STACK_ITEM_ID_HASH_BASE_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static STACK_ITEM_ID_HASH_BASE_V1: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Without a [`StackItemIdAgeHashV1`] guard this is exactly the derived
 /// `Hash` (the bare `u64`), so every existing state hash is unchanged.
 impl std::hash::Hash for StackItemId {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let base = STACK_ITEM_ID_HASH_BASE_V1.with(std::cell::Cell::get);
-        self.0.wrapping_sub(base).hash(state);
+        match STACK_ITEM_ID_HASH_BASE_V1.with(std::cell::Cell::get) {
+            None => self.0.hash(state),
+            Some(_) if self.0 == 0 => None::<u64>.hash(state),
+            Some(base) => Some(self.0.wrapping_sub(base)).hash(state),
+        }
     }
 }
 
@@ -83,12 +86,12 @@ impl std::hash::Hash for StackItemId {
 /// Equality is unaffected. Only state hashing may run under the guard: a
 /// hashed collection keyed by `StackItemId` must not be used while it lives.
 pub(crate) struct StackItemIdAgeHashV1 {
-    previous: u64,
+    previous: Option<u64>,
 }
 
 impl StackItemIdAgeHashV1 {
     pub(crate) fn begin(base: u64) -> Self {
-        let previous = STACK_ITEM_ID_HASH_BASE_V1.with(|cell| cell.replace(base));
+        let previous = STACK_ITEM_ID_HASH_BASE_V1.with(|cell| cell.replace(Some(base)));
         Self { previous }
     }
 }
