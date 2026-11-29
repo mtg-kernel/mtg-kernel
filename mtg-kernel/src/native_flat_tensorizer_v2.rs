@@ -3196,6 +3196,13 @@ fn encode_action_with_scratch_skip_hash_v1<'a>(
             projected_refs.push(projected_singular(attacker, ROLE_ATTACKER_V1));
             projected_refs.push(projected_singular(blocker, ROLE_BLOCKER_V1));
         }
+        FlatScorerActionKindV1::OrderTriggers
+            if usize::from(action.option_count) > MAX_TRIGGER_REFS_V1 =>
+        {
+            let reference =
+                trigger_order_next_row_v1(action, &resolved, &mut expected, &mut semantic)?;
+            projected_refs.push(reference);
+        }
         FlatScorerActionKindV1::OrderTriggers => {
             if resolved.is_empty() || resolved.len() > MAX_TRIGGER_REFS_V1 {
                 return Err(NativeFlatTensorErrorV1::InvalidTriggerOrder);
@@ -8191,6 +8198,13 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             projected_refs.push(projected_singular(attacker, ROLE_ATTACKER_V1));
             projected_refs.push(projected_singular(blocker, ROLE_BLOCKER_V1));
         }
+        FlatScorerActionKindV1::OrderTriggers
+            if usize::from(action.option_count) > MAX_TRIGGER_REFS_V1 =>
+        {
+            let reference =
+                trigger_order_next_row_v1(action, resolved, &mut expected, &mut semantic)?;
+            projected_refs.push(reference);
+        }
         FlatScorerActionKindV1::OrderTriggers => {
             if resolved.is_empty() || resolved.len() > MAX_TRIGGER_REFS_V1 {
                 return Err(NativeFlatTensorErrorV1::InvalidTriggerOrder);
@@ -8382,6 +8396,56 @@ fn resolve_action_refs_reusing_v1<'a>(
 
 fn require_no_refs(refs: &[ResolvedActionRefV1<'_>]) -> Result<(), NativeFlatTensorErrorV1> {
     require_ref_count(refs, 0)
+}
+
+/// One next-occurrence row of a trigger group above the permutation cap
+/// (mtg-kernel#1036). It shares action-kind column 26 with the permutation
+/// rows, which never set `option_count`; here `option_count` is the group
+/// size (above `MAX_TRIGGER_REFS_V1`), `option_index` the occurrence, its
+/// single `PendingSources` reference at that pending position and the stack
+/// slot `selected_count` (the prefix length), and `remaining` the occurrences
+/// still to place. Its canonical semantic is its own action kind name, so no
+/// next row hashes like a permutation row.
+fn trigger_order_next_row_v1<'a>(
+    action: &FlatScorerActionCoreV1,
+    resolved: &[ResolvedActionRefV1<'a>],
+    expected: &mut FlatScorerActionCoreV1,
+    semantic: &mut Map<String, Value>,
+) -> Result<ProjectedActionRefV1<'a>, NativeFlatTensorErrorV1> {
+    require_ref_count(resolved, 1)?;
+    let reference = resolved[0];
+    let (index, count, prefix) = (
+        action.option_index,
+        action.option_count,
+        action.selected_count,
+    );
+    if reference.raw.projection_role_id != ROLE_PENDING_SOURCES_V1
+        || reference.raw.order_index != index
+        || reference.raw.associated_order != prefix
+        || index >= count
+        || prefix >= count
+        || u16::from(action.remaining) != count - prefix
+    {
+        return Err(NativeFlatTensorErrorV1::InvalidTriggerOrder);
+    }
+    expected.option_index = index;
+    expected.option_count = count;
+    expected.selected_count = prefix;
+    expected.remaining = action.remaining;
+    semantic.insert(
+        "action_kind".to_owned(),
+        Value::String("choose_trigger_order_next".to_owned()),
+    );
+    semantic.insert("source".to_owned(), canonical_card_ref_v1(reference)?);
+    semantic.insert("trigger_index".to_owned(), Value::from(index));
+    semantic.insert("ordered_count".to_owned(), Value::from(prefix));
+    semantic.insert("pending_count".to_owned(), Value::from(count));
+    Ok(ProjectedActionRefV1 {
+        resolved: reference,
+        role: ROLE_PENDING_SOURCES_V1,
+        order_index: index,
+        associated_order: prefix,
+    })
 }
 
 fn require_ref_count(
