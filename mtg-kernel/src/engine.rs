@@ -5121,9 +5121,12 @@ pub(crate) fn validate_restored_cast_receipts_v1(
     state: &mut GameState,
 ) -> Result<(), (ObjectId, String)> {
     if state.restored_cast_receipts_v1.0 {
+        // Use resolution order when several spells fail validation. A later
+        // cast can claim an earlier spell's receipt and invalidate both.
         for item in state
             .stack
             .iter()
+            .rev()
             .filter(|item| item.kind == StackItemKind::Spell)
         {
             validate_spell_stack_source(state, item).map_err(|error| (item.source, error))?;
