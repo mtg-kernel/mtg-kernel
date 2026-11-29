@@ -891,9 +891,8 @@ impl WideFlatV4LayerScorer {
     pub fn counters(&self) -> serde_json::Value {
         let mut counters = self.scorer.counters();
         counters["checkpoint_payload_sha256"] =
-            lower_hex_raw32_v1(&self.checkpoint_payload_sha256).into();
-        counters["model_parameter_sha256"] =
-            lower_hex_raw32_v1(&self.model_parameter_sha256).into();
+            lower_hex_raw32_v1(self.checkpoint_payload_sha256).into();
+        counters["model_parameter_sha256"] = lower_hex_raw32_v1(self.model_parameter_sha256).into();
         counters
     }
 
@@ -1862,11 +1861,11 @@ mod tests {
         let receipt = scorer.counters();
         assert_eq!(
             receipt["checkpoint_payload_sha256"],
-            lower_hex_raw32_v1(&handle.checkpoint_payload_sha256)
+            lower_hex_raw32_v1(handle.checkpoint_payload_sha256)
         );
         assert_eq!(
             receipt["model_parameter_sha256"],
-            lower_hex_raw32_v1(&handle.model_parameter_sha256)
+            lower_hex_raw32_v1(handle.model_parameter_sha256)
         );
         assert!(receipt["device"].is_null());
     }
