@@ -10936,7 +10936,6 @@ impl FastActorSessionV1 {
                 return;
             }
         };
-        #[cfg(feature = "limited-fdn-fixtures")]
         if let Err(error) = self.open_trigger_order_next_v1(&surfaced) {
             self.terminal = Some(halted_terminal(
                 &self.deck_ids,
@@ -11196,7 +11195,8 @@ impl FastActorSessionV1 {
             ));
             return;
         }
-        #[cfg(feature = "limited-fdn-fixtures")]
+        // Open only in a gated session's V3/CubeV1 mode (#1036); `None` for
+        // every other session, mode and decision.
         let trigger_order_next = if self.trigger_order_next_mode_v1() {
             self.surface
                 .hunter_order_parts_v45(&self.state)
@@ -11205,10 +11205,6 @@ impl FastActorSessionV1 {
         } else {
             None
         };
-        #[cfg(not(feature = "limited-fdn-fixtures"))]
-        let trigger_order_next: Option<
-            Result<(PlayerId, &[crate::trigger::PendingTrigger], &[usize]), RlContractError>,
-        > = None;
         let raw = if let Some(parts) = trigger_order_next {
             // #1036: the exact menu the JSON Limited session offers
             // (`rl::limited_trigger_order_candidates_v1`), in pending order.

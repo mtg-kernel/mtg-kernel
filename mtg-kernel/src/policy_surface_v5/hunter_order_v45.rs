@@ -117,7 +117,7 @@ impl PolicySurfaceV5 {
     pub(crate) fn has_hunter_order_v45(&self) -> bool {
         self.hunter_order_v45.is_some()
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "limited-fdn-fixtures"))]
     pub(crate) fn hunter_order_enabled_for_test_v45(&self) -> bool {
         self.hunter_order_enabled_v45
     }

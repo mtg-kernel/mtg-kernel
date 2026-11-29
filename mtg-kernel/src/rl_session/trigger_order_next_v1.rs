@@ -60,8 +60,8 @@ impl FastActorSessionV1 {
     }
 
     /// Opens the ordering prefix when a gated session surfaces a group above
-    /// the cap. A no-op for every other decision, mode and session.
-    #[cfg(feature = "limited-fdn-fixtures")]
+    /// the cap. A no-op for every other decision, mode and session (and in
+    /// every build without `limited-fdn-fixtures`, whose gate never holds).
     pub(super) fn open_trigger_order_next_v1(
         &mut self,
         surfaced: &PolicyDecisionV5,

@@ -1,10 +1,11 @@
 //! #1036: a large simultaneous trigger group in a `limited40-v1` flat session
 //! is ordered one occurrence at a time; everything else keeps its bytes.
 //!
-//! The group is Sheoldred, the Apocalypse's: with both players drawing at
-//! once its controller holds one "you gain 2" trigger per own draw and one
-//! "opponent loses 2" trigger per opponent draw, the shape of the census
-//! stops (two classes of identical triggers in one APNAP group).
+//! The fixture uses only Limited (FDN) cards, so it runs in the limited-only
+//! builds. One batch holds two classes in one APNAP group, the shape of the
+//! census stops: a Beast-Kin Ranger trigger per Faerie token entering
+//! (identical triggers of one source) and a Homunculus Horde trigger per
+//! Horde on its controller's second draw (one effect, distinct sources).
 
 use super::*;
 use crate::card_def::card_id_by_name;
@@ -43,9 +44,10 @@ fn put_on_battlefield(state: &mut GameState, player: PlayerId, name: &str) {
     state.players[player.index()].battlefield.push(id);
 }
 
-/// P0 controls Sheoldred; P0 then draws `own` and P1 draws `opponent` cards
-/// in one batch, so P0's group holds `own` gains and `opponent` losses.
-fn sheoldred_state(base: &GameState, own: usize, opponent: usize) -> GameState {
+/// P0 controls Beast-Kin Ranger and `hordes` Homunculus Hordes; in one
+/// batch P0 draws its second card (when `hordes > 0`) and creates `tokens`
+/// Faerie tokens, so P0's group holds `hordes + tokens` triggers.
+fn group_state(base: &GameState, hordes: usize, tokens: usize) -> GameState {
     let mut state = base.clone();
     state.step = Step::Main1;
     state.active_player = PlayerId::P0;
@@ -53,27 +55,33 @@ fn sheoldred_state(base: &GameState, own: usize, opponent: usize) -> GameState {
     state.stack.clear();
     state.engine.pending_triggers.clear();
     state.engine.event_log.clear();
-    put_on_battlefield(&mut state, PlayerId::P0, "Sheoldred, the Apocalypse");
-    draw_group(&mut state, own, opponent);
+    put_on_battlefield(&mut state, PlayerId::P0, "Beast-Kin Ranger");
+    for _ in 0..hordes {
+        put_on_battlefield(&mut state, PlayerId::P0, "Homunculus Horde");
+    }
+    state.players[0].draws_this_turn = 0;
+    batch(
+        &mut state,
+        if hordes > 0 { 2 } else { 0 },
+        tokens,
+        hordes + tokens,
+    );
     state
 }
 
-/// One simultaneous batch of draws and the P0 group it triggers.
-fn draw_group(state: &mut GameState, own: usize, opponent: usize) {
-    for (player, count) in [(PlayerId::P0, own), (PlayerId::P1, opponent)] {
-        for _ in 0..count {
-            propose_and_commit(state, ProposedEvent::draw(player));
-        }
+/// One simultaneous batch: P0 draws `draws` cards and creates `tokens`
+/// Faerie tokens; the P0 group it triggers (`expected` occurrences) joins
+/// the pending triggers.
+fn batch(state: &mut GameState, draws: usize, tokens: usize, expected: usize) {
+    for _ in 0..draws {
+        propose_and_commit(state, ProposedEvent::draw(PlayerId::P0));
     }
-    let events = state.engine.event_log.len();
+    let token = card_id_by_name("Faerie Token").unwrap();
+    for _ in 0..tokens {
+        propose_and_commit(state, ProposedEvent::create_token(token, PlayerId::P0));
+    }
     let triggers = crate::trigger::collect_and_process(state);
-    assert_eq!(
-        triggers.len(),
-        own + opponent,
-        "events {events}, halted {:?}, libraries {:?}",
-        state.engine.halted,
-        state.players.each_ref().map(|p| p.library.len()),
-    );
+    assert_eq!(triggers.len(), expected);
     assert!(triggers.iter().all(|t| t.controller == PlayerId::P0));
     state.engine.pending_triggers.extend(triggers);
 }
@@ -88,8 +96,8 @@ fn deck(cards: usize) -> Vec<u16> {
 fn fast_at_group(
     mode: ModeV1,
     format: Option<DeckFormatV1>,
-    own: usize,
-    opponent: usize,
+    hordes: usize,
+    tokens: usize,
     max_policy_steps: u64,
 ) -> FastActorSessionV1 {
     let cards = if format.is_some() { 40 } else { 60 };
@@ -104,7 +112,7 @@ fn fast_at_group(
         ),
     }
     .unwrap();
-    session.state = sheoldred_state(&session.state, own, opponent);
+    session.state = group_state(&session.state, hordes, tokens);
     let mut surface = PolicySurfaceV5::new_for_session();
     if trigger_order_next_gate_v1(format) {
         surface.set_limited40_trigger_order_next_v1();
@@ -172,9 +180,9 @@ fn seven_keeps_the_single_permutation_menu() {
         .all(|c| matches!(c.semantic, ActionSemanticV1::OrderTriggers { .. })));
 }
 
-fn assert_orders_one_at_a_time(mode: ModeV1, own: usize, opponent: usize, order: &[usize]) {
-    let mut session = fast_at_group(mode, Some(DeckFormatV1::Limited40V1), own, opponent, 16384);
-    let n = own + opponent;
+fn assert_orders_one_at_a_time(mode: ModeV1, hordes: usize, tokens: usize, order: &[usize]) {
+    let mut session = fast_at_group(mode, Some(DeckFormatV1::Limited40V1), hordes, tokens, 16384);
+    let n = hordes + tokens;
     assert_eq!(order.len(), n);
     let before = session.state.clone();
     let pending = before.engine.pending_triggers.clone();
@@ -257,8 +265,9 @@ fn eight_mixed_classes_cube_v1_order_one_at_a_time() {
 
 #[test]
 fn identical_triggers_keep_distinct_occurrences() {
-    // Eight identical gains: every occurrence stays its own choice.
-    assert_orders_one_at_a_time(ModeV1::V3, 8, 0, &[3, 1, 4, 0, 5, 7, 2, 6]);
+    // Eight identical Ranger triggers of one source: every occurrence stays
+    // its own choice.
+    assert_orders_one_at_a_time(ModeV1::V3, 0, 8, &[3, 1, 4, 0, 5, 7, 2, 6]);
 }
 
 #[test]
@@ -280,7 +289,7 @@ fn the_reopened_surface_opt_in_closes_with_the_group() {
     assert!(!session.surface.hunter_order_enabled_for_test_v45());
     // A later large group opens again from the closed surface.
     session.state.stack.clear();
-    draw_group(&mut session.state, 4, 4);
+    batch(&mut session.state, 0, 8, 8);
     session.current = None;
     session.advance_to_decision_or_terminal();
     assert!(session.surface.has_hunter_order_v45());
@@ -361,7 +370,7 @@ fn pauper_and_ungated_modes_keep_the_fail_closed_stop() {
     v2.flat_action_contract_mode = FlatActionContractModeV1::V2;
     v2.current = None;
     v2.terminal = None;
-    draw_group(&mut v2.state, 1, 0);
+    batch(&mut v2.state, 0, 1, 1);
     v2.advance_to_decision_or_terminal();
     let FastActorResponseV1::Terminal(terminal) = v2.current_response() else {
         panic!("expected the fail-closed stop");
