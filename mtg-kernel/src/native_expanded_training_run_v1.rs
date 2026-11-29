@@ -2243,11 +2243,10 @@ fn run_training_v1(
             let collect_command =
                 collection_command(config, index, &current, &episodes, attempt.join("collect"));
             publish(&attempt, "collect-command.json", &collect_command)?;
-            let mut used_staged = false;
             if let Some(resident) = resident_cpu.as_mut().filter(|_| collection_pin.is_none()) {
                 let started = Instant::now();
                 let staged = resident.collect_v1(
-                    collect_command.clone(),
+                    collect_command,
                     &current_identity.state_sha256,
                     config.trajectory_batch_bytes_v1(),
                 )?;
@@ -2274,9 +2273,7 @@ fn run_training_v1(
                     Ok(())
                 })?;
                 update_execution_seconds += started.elapsed().as_secs_f64();
-                used_staged = true;
-            }
-            if !used_staged {
+            } else {
                 if collection_pin.is_none() {
                     let started = Instant::now();
                     execute_collection_v1(collect_command, &attempt)?;
@@ -5394,18 +5391,30 @@ mod tests {
     #[test]
     #[ignore = "slow: one crashed run and its resume per crash point; run before shipping a stage 1 change"]
     fn a_crash_at_any_publication_resumes_to_the_uninterrupted_result() {
+        assert_publication_recovery_v1("crash-points", run_native_expanded_training_v1);
+    }
+
+    #[test]
+    #[ignore = "slow: runs and resumes both sides of every publication"]
+    fn resident_cpu_publication_sweep_v1() {
+        assert_publication_recovery_v1("resident-crash-points", run_resident_cpu_training_v1);
+    }
+
+    fn assert_publication_recovery_v1(
+        label: &str,
+        run: fn(&NativeExpandedTrainingRunV1, Option<usize>) -> Result<Value, String>,
+    ) {
         use crate::durable_publication_v1::crash_points_for_test_v1::{
             with_crash_point_v1, CrashPointV1,
         };
-        let config = parallel_two_iteration_config_v1("crash-points");
+        let config = parallel_two_iteration_config_v1(label);
         config.validate_v1().unwrap();
         let directory = config.output_directory.clone();
         let reference_directory = directory.with_file_name("uninterrupted");
         let _ = fs::remove_dir_all(&directory);
         let _ = fs::remove_dir_all(&reference_directory);
-        let (reference, publications, crashed) = with_crash_point_v1(&directory, None, || {
-            run_native_expanded_training_v1(&config, None)
-        });
+        let (reference, publications, crashed) =
+            with_crash_point_v1(&directory, None, || run(&config, None));
         let reference = reference.unwrap();
         assert!(!crashed);
         assert_eq!(reference["complete"], true);
@@ -5428,9 +5437,7 @@ mod tests {
             for point in [CrashPointV1::BeforeFinal, CrashPointV1::AfterFinal] {
                 let case = format!("publication {index} {point:?}");
                 let (crashed_run, _, crashed) =
-                    with_crash_point_v1(&directory, Some((index, point)), || {
-                        run_native_expanded_training_v1(&config, None)
-                    });
+                    with_crash_point_v1(&directory, Some((index, point)), || run(&config, None));
                 assert!(crashed, "{case}: never reached");
                 let error = crashed_run.unwrap_err();
                 assert!(error.contains("injected crash"), "{case}: {error}");
@@ -5450,7 +5457,7 @@ mod tests {
                         );
                     }
                 }
-                let resumed = run_native_expanded_training_v1(&config, None)
+                let resumed = run(&config, None)
                     .unwrap_or_else(|error| panic!("{case}: resume failed: {error}"));
                 assert_eq!(resumed["complete"], true, "{case}");
                 for field in ["state_sha256", "adam_step"] {
