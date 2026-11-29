@@ -463,6 +463,9 @@ pub struct HarnessSurfaceScalarsV1 {
 #[derive(Clone)]
 pub struct HarnessSurfaceV2 {
     priority_mode: PriorityModeV1,
+    forced_loop: crate::mandatory_loop_v1::ForcedLoopDetectorV1,
+    // A surfaced pass-only window stays at this position until it is answered.
+    awaiting_loop_pass: bool,
     /// Human play only (`set_engine_window_seats_v1`): a seat that is given
     /// every engine priority window. `[false, false]` everywhere else, and
     /// then nothing below reads it. Not part of the public context: no
@@ -829,6 +832,8 @@ impl HarnessSurfaceV2 {
     }
 
     pub(crate) fn set_infoset_context_v1(&mut self, c: HarnessSurfaceScalarsV1) {
+        self.forced_loop = Default::default();
+        self.awaiting_loop_pass = false;
         self.combat_priority_spent = c.combat_priority_spent;
         self.combat_priority_round_seen = c.combat_priority_round_seen;
         self.combat_priority_stack_len_seen = c.combat_priority_stack_len_seen;
@@ -863,6 +868,8 @@ impl HarnessSurfaceV2 {
             && std::env::var("REPLAY_DEBUG_SURFACE_WALK").is_ok();
         HarnessSurfaceV2 {
             priority_mode,
+            forced_loop: Default::default(),
+            awaiting_loop_pass: false,
             engine_window_seats: [false; 2],
             action_windows: [SeatPriorityWindowsV1::HarnessV2; 2],
             engine_window: None,
@@ -1155,11 +1162,6 @@ impl HarnessSurfaceV2 {
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
         self.engine_window = None;
-        // Every pass through this loop after the first follows a transition
-        // this surface made itself, with no player choice. A position that
-        // repeats among them is a mandatory loop (104.4b): a draw. See
-        // `mandatory_loop_v1`.
-        let mut forced_loop = crate::mandatory_loop_v1::ForcedLoopDetectorV1::default();
         'decisions: loop {
             if let Some(sd) = self.next_blockers_subdecision(state) {
                 return sd;
@@ -1170,16 +1172,31 @@ impl HarnessSurfaceV2 {
             if let Some(sd) = self.next_optional_cost_subdecision() {
                 return sd;
             }
-            if state.mandatory_loop_draw_v1.is_none() && state.engine.halted.is_none() {
-                if let Some(draw) = forced_loop.observe(state, || self.public_context()) {
+            let before = self.suppression_state_hash(state);
+            let decision = engine::advance_until_decision_in_driver_v1(state);
+            let decision = engine::apply_stack_size_cap(state, decision, max_stack_objects);
+            let pass_only = matches!(&decision, Decision::CastSpellOrPass {
+                castable_spells, mana_abilities, land_drops, activatable_abilities, plot_actions, ..
+            } if castable_spells.is_empty()
+                && mana_abilities.is_empty()
+                && land_drops.is_empty()
+                && activatable_abilities.is_empty()
+                && plot_actions.is_empty());
+            let forced = pass_only
+                || matches!(&decision, Decision::DeclareAttackers { eligible, .. } if eligible.is_empty())
+                || matches!(&decision, Decision::DeclareBlockers { legal_blockers, .. }
+                    if legal_blockers.iter().all(|(_, blockers)| blockers.is_empty()));
+            // Classify the raw engine menu before any policy suppression.
+            // A real option breaks the proof even if the policy will pass.
+            if !forced {
+                self.forced_loop = Default::default();
+                self.awaiting_loop_pass = false;
+            } else if !self.awaiting_loop_pass {
+                if let Some(draw) = self.forced_loop.observe(state) {
                     state.mandatory_loop_draw_v1 = Some(draw);
                     return SurfaceDecision::Decision(Decision::GameOver { winner: None });
                 }
             }
-
-            let before = self.suppression_state_hash(state);
-            let decision = engine::advance_until_decision_in_driver_v1(state);
-            let decision = engine::apply_stack_size_cap(state, decision, max_stack_objects);
             if self.debug_surface_walk {
                 eprintln!(
                     "SURFACE_WALK RAW_DECISION {} {}",
@@ -1525,6 +1542,7 @@ impl HarnessSurfaceV2 {
                 _ => {}
             }
 
+            self.awaiting_loop_pass = pass_only;
             return SurfaceDecision::Decision(decision);
         }
     }
@@ -1556,6 +1574,17 @@ impl HarnessSurfaceV2 {
 
     /// See `HarnessSurfaceV1::apply`.
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        let forced_pass =
+            self.awaiting_loop_pass && matches!(action, SurfaceAction::Action(Action::Pass));
+        self.apply_inner(state, action)?;
+        self.awaiting_loop_pass = false;
+        if !forced_pass {
+            self.forced_loop = Default::default();
+        }
+        Ok(())
+    }
+
+    fn apply_inner(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
         match action {
             SurfaceAction::Action(Action::ChooseMadnessCast(true)) => {
                 let result = engine::step(state, Action::ChooseMadnessCast(true));
