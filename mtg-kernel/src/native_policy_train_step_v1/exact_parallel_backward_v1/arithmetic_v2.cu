@@ -63,3 +63,8 @@ extern "C" __global__ void add_nodes(float* left, const float* right, unsigned c
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) left[i] = __fadd_rn(left[i], right[i]);
 }
+
+extern "C" __global__ void transpose_weight(const float* src, float* dst, unsigned k, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < k*n) dst[(i%k)*n + i/k] = src[i];
+}

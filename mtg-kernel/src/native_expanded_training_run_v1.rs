@@ -1719,7 +1719,12 @@ fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &
     config.training_math.record_v1(document);
     if let Some(arithmetic) = config.update_backward_execution.arithmetic_v2() {
         document["arithmetic"] = json!(arithmetic);
-        document["device"] = json!("invocation-receipt");
+        // The portable store is independent of the executor. Device details
+        // belong to the invocation that actually opened a CUDA device.
+        if let Some(fields) = document.as_object_mut() {
+            fields.remove("device");
+            fields.remove("gpu_ordinal");
+        }
     }
     if let Some(line_b) = &config.line_b {
         document["line_b"] = json!(line_b);

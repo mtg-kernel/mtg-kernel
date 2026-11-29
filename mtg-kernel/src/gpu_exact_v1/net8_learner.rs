@@ -16,7 +16,7 @@ use super::ExactDeviceV1;
 use crate::native_policy_value_net_v1::{
     NativeEncodedDecisionViewV1, NativePolicyValueModelConfigV1,
 };
-use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 
 /// Torch-layout parameter tensors: the embedding, then weight and bias of
 /// 16 linears (`native_policy_train_step_v1`'s ordinals).
@@ -53,6 +53,8 @@ pub(crate) struct LearnerSubstepV1<'a> {
 pub(crate) struct LearnerBuffersV1 {
     forward: DeviceBuffersV1,
     grad_scratch: Option<CudaSlice<f32>>,
+    pub(crate) uploaded: u64,
+    pub(crate) downloaded: u64,
 }
 
 /// A request's shape, read back from its packed descriptor.
@@ -316,6 +318,44 @@ pub(crate) struct LearnerWeights {
 }
 
 impl LearnerWeights {
+    pub(crate) fn refresh(
+        &mut self,
+        device: &ExactDeviceV1,
+        transpose: &CudaFunction,
+        state: &CudaSlice<f32>,
+        tensors: &[crate::native_policy_value_net_v1::NativeNamedParameterV1],
+    ) -> Result<(), String> {
+        let stream = &device.stream;
+        let size = self.torch.len();
+        let params = state.slice(..size);
+        let e = |error| format!("refresh resident weights: {error:?}");
+        stream.memcpy_dtod(&params, &mut self.torch).map_err(e)?;
+        stream
+            .memcpy_dtod(&params, &mut self.model.params)
+            .map_err(e)?;
+        for layer in 0..LAYERS {
+            let w = 1 + 2 * layer;
+            let at = self.offsets[w] as usize;
+            let len = tensors[w].values.len();
+            let n = tensors[w + 1].values.len() as u32;
+            let k = (len / n as usize) as u32;
+            let src = self.torch.slice(at..at + len);
+            let mut dst = self.model.params.slice_mut(at..at + len);
+            // SAFETY: distinct validated row-major and input-major weight slices.
+            unsafe {
+                stream
+                    .launch_builder(transpose)
+                    .arg(&src)
+                    .arg(&mut dst)
+                    .arg(&k)
+                    .arg(&n)
+                    .launch(LaunchConfig::for_num_elems(len as u32))
+            }
+            .map_err(e)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn upload(
         device: &ExactDeviceV1,
         config: NativePolicyValueModelConfigV1,
@@ -384,6 +424,14 @@ pub(crate) fn device_gradients(
         + 2 * substeps.len()
         + (grad_floats as usize).next_power_of_two()
         + weights.torch.len();
+    buffers.uploaded += 4
+        * (batch.requests.len()
+            + batch.floats.len()
+            + batch.ints.len()
+            + batch.logits_len
+            + substeps.len()) as u64
+        + 8 * substeps.len() as u64;
+    buffers.downloaded += 4 * (batch.logits_len + substeps.len()) as u64;
     let (free, _) = device.memory_v1()?;
     if needed_floats.saturating_mul(4) > free / 10 * 9 {
         return Err(resource(format!(
@@ -587,6 +635,7 @@ pub(crate) fn device_gradients(
         let n = tensors[2 + 2 * layer].len();
         let k = tensors[1 + 2 * layer].len() / n;
         let flat: Vec<i64> = layer_terms.iter().flatten().copied().collect();
+        buffers.uploaded += 8 * flat.len() as u64;
         let terms_device = stream.clone_htod(&flat).map_err(e("upload"))?;
         let (nterms, n_i, k_i) = (layer_terms.len() as i32, n as i32, k as i32);
         // The scorer's output bias adds its rows in reverse (`linear_backward_into`).
@@ -630,6 +679,7 @@ pub(crate) fn device_gradients(
         }
         starts.push(occurrences.len() as i32);
         let offsets: Vec<i64> = occurrences.iter().map(|&(_, at)| at).collect();
+        buffers.uploaded += 4 * (tokens.len() + starts.len()) as u64 + 8 * offsets.len() as u64;
         let tokens_device = stream.clone_htod(&tokens).map_err(e("upload"))?;
         let starts_device = stream.clone_htod(&starts).map_err(e("upload"))?;
         let offsets_device = stream.clone_htod(&offsets).map_err(e("upload"))?;

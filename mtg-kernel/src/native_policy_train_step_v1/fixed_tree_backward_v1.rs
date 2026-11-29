@@ -1,5 +1,5 @@
 //! Fixed-tree parallel CPU backward for the ordinary GAE update: the opt-in
-//! `update_backward_execution` value `fixed_tree_v1`. A prototype. Nothing
+//! `update_backward_execution` value `arithmetic_v2`. A prototype. Nothing
 //! selects it unless a config names it.
 //!
 //! The sequential backward gives every gradient element its terms in one
@@ -63,7 +63,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Mutex, PoisonError};
 
-/// Rows per chunk: a constant of the `fixed_tree_v1` contract. Another value
+/// Rows per chunk: a constant of the `arithmetic_v2` contract. Another value
 /// is another reduction order and needs another identity.
 pub(crate) const FIXED_TREE_CHUNK_ROWS_V1: usize = 64;
 

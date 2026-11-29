@@ -98,10 +98,6 @@ fn the_fixed_tree_value_keeps_every_other_config_byte() {
         manifest.as_object_mut().unwrap().remove("arithmetic"),
         Some(json!("arithmetic_v2"))
     );
-    assert_eq!(
-        manifest.as_object_mut().unwrap().remove("device"),
-        Some(json!("invocation-receipt"))
-    );
     assert_eq!(manifest, sequential_manifest);
 }
 

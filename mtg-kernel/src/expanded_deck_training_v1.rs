@@ -478,14 +478,10 @@ impl ExpandedLossSelectionV1 {
 /// for the `#[cfg(test)]`-only override that lets tests exercise 1..=4
 /// workers through this same real entry point.
 ///
-/// `FixedTreeV1` (`"arithmetic_v2"`) is an opt-in prototype for the plain CPU
-/// GAE update only (`native_policy_train_step_v1::fixed_tree_backward_v1`):
-/// the gradient's terms are added in fixed chunks of 64 learner rows and a
-/// fixed pairwise tree, on the update's preparation workers. Its states are
-/// the same bits for every worker count and are not the sequential
-/// backward's, so a lineage trains under it from its first update or not at
-/// all. Like every value but `Sequential` it is serialized, so a config that
-/// does not name it keeps its bytes and its sequential updates.
+/// `FixedTreeV1` selects the opt-in `arithmetic_v2` learner for plain GAE
+/// under `portable-math-v1`. The CPU reference and CUDA implementation
+/// reduce leaves of 64 reverse-visited substeps in a pairwise tree.
+/// A checkpoint binds this arithmetic identity on publication and resume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateBackwardExecutionV1 {

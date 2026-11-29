@@ -1,5 +1,5 @@
 //! The fixed-tree backward (`fixed_tree_backward_v1`, the opt-in
-//! `update_backward_execution` value `fixed_tree_v1`) through the whole plain
+//! `update_backward_execution` value `arithmetic_v2`) through the whole plain
 //! GAE step: forward tapes, loss, backward, gauge, Adam and commit.
 
 use super::*;

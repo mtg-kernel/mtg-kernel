@@ -47,6 +47,7 @@ pub fn install(ordinal: usize) -> Result<(), String> {
         downloaded: 0,
         state: None,
         network: None,
+        transpose: module.load_function("transpose_weight").map_err(err)?,
         add_nodes: module.load_function("add_nodes").map_err(err)?,
         stream,
         inputs: None,
@@ -66,10 +67,12 @@ struct Network {
     width: usize,
     device: ExactDeviceV1,
     buffers: LearnerBuffersV1,
+    model: Option<([u8; 32], NativePolicyValueModelConfigV1, LearnerWeights)>,
 }
 
 struct Device {
     network: Option<Network>,
+    transpose: CudaFunction,
     add_nodes: CudaFunction,
     adam: CudaFunction,
     name: String,
@@ -415,13 +418,44 @@ pub(in crate::native_policy_train_step_v1) fn portable_backward(
             width: config.hidden_dim,
             device: ExactDeviceV1::open_portable(ordinal, config.hidden_dim).map_err(failed)?,
             buffers: Default::default(),
+            model: None,
         });
     }
+    let inject = {
+        #[cfg(feature = "gpu-exact-fault-injection-v1")]
+        {
+            crate::gpu_exact_v1::fault_trigger_v1("learner") == Some(d.updates + 1)
+        }
+        #[cfg(not(feature = "gpu-exact-fault-injection-v1"))]
+        {
+            false
+        }
+    };
     let Device {
-        network, add_nodes, ..
+        network,
+        add_nodes,
+        uploaded,
+        downloaded,
+        ..
     } = &mut *d;
     let net = network.as_mut().expect("initialized");
-    let model = LearnerWeights::upload(&net.device, config, &tensors).map_err(failed)?;
+    if inject {
+        #[cfg(feature = "gpu-exact-fault-injection-v1")]
+        net.device.inject_fault_v1();
+        return Err(failed("injected arithmetic_v2 learner device fault".into()));
+    }
+    let key = state_key(tensors.iter().copied());
+    if net
+        .model
+        .as_ref()
+        .is_none_or(|(k, c, _)| *k != key || *c != config)
+    {
+        let weights = LearnerWeights::upload(&net.device, config, &tensors).map_err(failed)?;
+        *uploaded += 8 * tensors.iter().map(|t| t.len() as u64).sum::<u64>()
+            + 8 * (tensors.len() + 16) as u64;
+        net.model = Some((key, config, weights));
+    }
+    let (_, _, model) = net.model.as_ref().expect("installed");
     let mut levels: Vec<Option<CudaSlice<f32>>> = Vec::new();
     let stream = &net.device.stream;
     let join = |mut left: CudaSlice<f32>,
@@ -442,15 +476,9 @@ pub(in crate::native_policy_train_step_v1) fn portable_backward(
         Ok(left)
     };
     for leaf in substeps.chunks(LEAF) {
-        let mut node = device_gradients(
-            &net.device,
-            &mut net.buffers,
-            config,
-            &tensors,
-            &model,
-            leaf,
-        )
-        .map_err(failed)?;
+        let mut node =
+            device_gradients(&net.device, &mut net.buffers, config, &tensors, model, leaf)
+                .map_err(failed)?;
         let mut level = 0;
         while level < levels.len() {
             let Some(left) = levels[level].take() else {
@@ -467,6 +495,7 @@ pub(in crate::native_policy_train_step_v1) fn portable_backward(
     let mut nodes = levels.into_iter().flatten();
     let first = nodes.next().expect("nonempty batch");
     let root = nodes.try_fold(first, |right, left| join(left, &right))?;
+    *downloaded += 4 * root.len() as u64;
     let values = stream.clone_dtoh(&root).map_err(|e| failed(err(e)))?;
     let mut at = 0;
     let gradients = tensors
@@ -489,7 +518,8 @@ pub(crate) fn receipt() -> Option<serde_json::Value> {
         "network_program_sha256": d.network.as_ref().map(|n| &n.device.identity.program_sha256),
         "network_hidden_width": d.network.as_ref().map(|n| n.width),
         "adam_updates": d.updates, "state_uploads": d.restored_states,
-        "adam_and_hybrid_upload_bytes": d.uploaded, "adam_and_hybrid_download_bytes": d.downloaded,
+        "host_to_device_bytes": d.uploaded+d.network.as_ref().map_or(0,|n|n.buffers.uploaded),
+        "device_to_host_bytes": d.downloaded+d.network.as_ref().map_or(0,|n|n.buffers.downloaded),
     }))
 }
 
@@ -597,6 +627,21 @@ pub(in crate::native_policy_train_step_v1) fn update(
             .map(|p| p.values.as_slice())
             .chain(m.iter().chain(&v).map(Vec::as_slice)),
     );
+    let Device {
+        network, transpose, ..
+    } = &mut *d;
+    if let Some(net) = network {
+        if let Some((cached, _, model)) = &mut net.model {
+            // A reset may supply another manifest. Only refresh the layouts
+            // associated with the weights that produced this update.
+            if *cached == state_key(parameters.iter().map(|p| p.values.as_slice())) {
+                model
+                    .refresh(&net.device, transpose, &state, &next)
+                    .map_err(|message| NativePolicyTrainErrorV1::GpuExactBackend { message })?;
+                *cached = state_key(next.iter().map(|p| p.values.as_slice()));
+            }
+        }
+    }
     d.state = Some((key, state));
     d.updates += 1;
     d.uploaded += 4 * u64::from(n) * (1 + u64::from(split));
