@@ -4226,6 +4226,24 @@ mod tests {
         assert!((selected as usize) < v4_scores.logits.len());
     }
 
+    fn assert_decision_score_bits_equal_v1(
+        left: &FrozenPlayDecisionScoresV1,
+        right: &FrozenPlayDecisionScoresV1,
+    ) {
+        assert_eq!(left.value.to_bits(), right.value.to_bits());
+        assert_eq!(
+            left.logits
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            right
+                .logits
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn training_record_selection_v4_replays_through_score_and_last_scored_tensor() {
         let (mut state, hunter, _goaded, _ordinary) =
@@ -4245,7 +4263,7 @@ mod tests {
             .select_for_training_record_offset_v4(&session, None, None)
             .unwrap();
         assert_eq!(recorded_selected, selected);
-        assert_eq!(recorded_scores, scores);
+        assert_decision_score_bits_equal_v1(&recorded_scores, &scores);
         assert_eq!(recording.last_scored_training_tensor_v4().unwrap(), &tensor);
         assert_eq!(
             recording.sampling_stream_snapshot_for_test_v1(),
@@ -4274,7 +4292,8 @@ mod tests {
         recording.reset_sampling_v1([55, 66]);
         let expected = policy.select_with_training_tensor_v3(&session).unwrap();
         let (selected, scores) = recording.select_for_training_record_v3(&session).unwrap();
-        assert_eq!((selected, scores), (expected.0, expected.1));
+        assert_eq!(selected, expected.0);
+        assert_decision_score_bits_equal_v1(&scores, &expected.1);
         assert_eq!(
             recording.last_scored_training_tensor_v3().unwrap(),
             &expected.2
