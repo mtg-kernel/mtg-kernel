@@ -1,0 +1,289 @@
+//! Synchronous, in-process CPU learner for staged full-seat trajectories.
+
+use super::binary_trajectory_v1::BinaryTrajectoryV1;
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Default)]
+pub(crate) struct ResidentCpuV1 {
+    pub(super) learner: Option<LearnerStateV1>,
+}
+
+pub(super) struct LearnerStateV1 {
+    pub(super) source: ExpandedModelSourceV1,
+    pub(super) state_sha256: String,
+    pub(super) policy: FrozenPlayPolicyV1,
+    pub(super) state: NativePolicyValueTrainStateV1,
+}
+
+impl LearnerStateV1 {
+    pub(super) fn reverify_v1(&self) -> Result<(), String> {
+        verify_fresh_import_v1(&self.source)?;
+        check_pinned_v1(
+            self.source
+                .checkpoint
+                .as_ref()
+                .ok_or("resident state lacks its checkpoint")?,
+        )
+    }
+}
+
+pub(crate) fn verify_fresh_import_v1(source: &ExpandedModelSourceV1) -> Result<(), String> {
+    let bytes = read_pinned_bytes_shared_v1(&source.play_import)?;
+    let descriptor = fresh_initialization_source::parse_source_v1(&bytes).map_err(|error| {
+        format!("resident CPU learner requires a fresh initialization source: {error}")
+    })?;
+    fresh_initialization_source::reverify_input_files_v1(&descriptor)
+}
+
+/// Batch admission checks the frozen schedule against numeric slot order.
+/// The update replays behavior and checks full trajectory semantics as usual.
+pub struct OrderedTrajectoryBatchV1(Vec<ExpandedTrajectoryV1>);
+
+impl OrderedTrajectoryBatchV1 {
+    /// Every slot must carry its scheduled episode, with a changed seed
+    /// only when the pinned refusal ledger derives that retry.
+    pub fn verify_v1(
+        records: Vec<BinaryTrajectoryV1>,
+        episodes: &[ExpandedEpisodeV1],
+        behavior_state_sha256: &str,
+        sampler: CollectionSamplerV1,
+        math: TrainingMathV1,
+        ledger: Option<&PinnedFileV1>,
+        max_batch_bytes: u64,
+    ) -> Result<Self, String> {
+        ensure(
+            records.len() == episodes.len() && (1..=1024).contains(&episodes.len()),
+            "collection episode count differs",
+        )?;
+        let overrides = match ledger {
+            Some(pin) => ledgered_retry_seed_overrides_v1(pin, episodes)?,
+            None => vec![None; episodes.len()],
+        };
+        let mut payload = 0u64;
+        for ((record, episode), seed) in records.iter().zip(episodes).zip(overrides) {
+            let record = &record.0;
+            let mut expected = episode.clone();
+            if let Some(seed) = seed {
+                expected.seed = seed;
+            }
+            ensure(
+                record.episode == expected,
+                "staged episode assignment differs",
+            )?;
+            ensure(
+                record.behavior_state_sha256 == behavior_state_sha256
+                    && record.learner_sampler.as_deref() == sampler.identity_v1()
+                    && record.training_math == math
+                    && record.input_contract.is_none(),
+                "staged trajectory behavior differs",
+            )?;
+            payload = payload.saturating_add(binary_trajectory_v1::tensor_payload_bytes_v1(record));
+            if payload > max_batch_bytes {
+                return Err(record_envelope_v1::batch_bound_error_v1(max_batch_bytes));
+            }
+        }
+        Ok(Self(records.into_iter().map(|record| record.0).collect()))
+    }
+}
+
+pub(crate) struct StagedCollectionV1 {
+    pub(crate) batch: OrderedTrajectoryBatchV1,
+    receipt: Value,
+    directory: PathBuf,
+    workers: usize,
+    envelope: RecordEnvelopeV1,
+    max_batch_bytes: u64,
+}
+
+impl ResidentCpuV1 {
+    pub(crate) fn collect_v1(
+        &self,
+        command: ExpandedTrainingCommandV1,
+        behavior_state_sha256: &str,
+        max_batch_bytes: u64,
+    ) -> Result<StagedCollectionV1, String> {
+        let ExpandedTrainingCommandV1::CollectParallel {
+            source,
+            episodes,
+            workers,
+            max_non_natural_episode_fraction,
+            collection_sampler,
+            training_math,
+            ex1: None,
+            record_envelope,
+            shard: None,
+            output_directory,
+        } = command
+        else {
+            return Err("resident CPU collection needs ordinary parallel actors".into());
+        };
+        let (receipt, records) = phase1_parallel_collection::collect_parallel_inner_v1(
+            source,
+            episodes.clone(),
+            workers,
+            max_non_natural_episode_fraction,
+            collection_sampler,
+            training_math,
+            None,
+            record_envelope,
+            None,
+            output_directory.clone(),
+            Some(phase1_parallel_collection::MemoryCollectionV1 {
+                learner: self.learner.as_ref(),
+                max_batch_bytes,
+            }),
+        )?;
+        let ledger = receipt
+            .get("non_natural_ledger")
+            .map(|pin| serde_json::from_value(pin.clone()).map_err(err))
+            .transpose()?;
+        let batch = OrderedTrajectoryBatchV1::verify_v1(
+            records.into_iter().map(BinaryTrajectoryV1).collect(),
+            &episodes,
+            behavior_state_sha256,
+            collection_sampler,
+            training_math,
+            ledger.as_ref(),
+            max_batch_bytes,
+        )?;
+        #[cfg(test)]
+        interrupt_v1(InterruptionV1::Staged)?;
+        Ok(StagedCollectionV1 {
+            batch,
+            receipt,
+            directory: output_directory,
+            workers,
+            envelope: record_envelope,
+            max_batch_bytes,
+        })
+    }
+
+    pub(crate) fn update_v1(
+        &mut self,
+        command: ExpandedTrainingCommandV1,
+        staged: StagedCollectionV1,
+        bind_publication: impl FnOnce(PinnedFileV1, &[PinnedFileV1]) -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let ExpandedTrainingCommandV1::UpdatePrepared {
+            source,
+            trajectories,
+            learning_rate,
+            value_coefficient,
+            update_backend,
+            update_backward_execution,
+            loss_selection,
+            output_directory,
+            preparation_workers,
+            max_prepared_tensor_mebibytes,
+            max_trajectory_batch_mebibytes,
+            line_b: None,
+            training_math,
+            record_format,
+            record_envelope,
+        } = command
+        else {
+            return Err("resident CPU learner needs an ordinary prepared update".into());
+        };
+        ensure(
+            trajectories.is_empty()
+                && update_backend.is_cpu()
+                && update_backward_execution.is_sequential()
+                && source.s_learner.is_none(),
+            "incompatible resident CPU update",
+        )?;
+        let StagedCollectionV1 {
+            batch,
+            mut receipt,
+            directory,
+            workers,
+            envelope,
+            max_batch_bytes,
+        } = staged;
+        let publish = |records: &[ExpandedTrajectoryV1]| {
+            let total = AtomicU64::new(0);
+            let (pins, _) = phase1_parallel_collection::ordered_parallel_jobs_v1(
+                vec![(); workers.min(records.len())],
+                records.len(),
+                |_, slot| {
+                    let name = format!("episode-{slot:04}.json");
+                    let record = serialize_json_v1(&name, &records[slot])?;
+                    total
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                            total
+                                .checked_add(record.len() as u64)
+                                .filter(|&next| next <= max_batch_bytes)
+                        })
+                        .map_err(|_| record_envelope_v1::batch_bound_error_v1(max_batch_bytes))?;
+                    let bytes = Arc::new(envelope.seal_owned_v1(record)?);
+                    publish_json_shared_v1(&directory, &name, &bytes)
+                },
+                || {},
+            )?;
+            receipt["trajectories"] = json!(pins);
+            let collection = publish_json(&directory, "collection.json", &receipt)?;
+            bind_publication(collection, &pins)?;
+            Ok(pins)
+        };
+        execute_update_inner_v1(
+            source,
+            trajectories,
+            learning_rate,
+            value_coefficient,
+            update_backend,
+            update_backward_execution,
+            loss_selection,
+            output_directory,
+            Some(preparation_workers),
+            max_prepared_tensor_mebibytes,
+            trajectory_batch_bytes_v1(max_trajectory_batch_mebibytes),
+            None,
+            None,
+            None,
+            None,
+            None,
+            training_math,
+            record_format,
+            record_envelope,
+            Some(UpdateInputV1 {
+                batch: batch.0,
+                publish: Box::new(publish),
+                resident: &mut self.learner,
+            }),
+        )
+    }
+}
+
+type PublishRecordsV1<'a> =
+    dyn FnOnce(&[ExpandedTrajectoryV1]) -> Result<Vec<PinnedFileV1>, String> + 'a;
+
+pub(super) struct UpdateInputV1<'a> {
+    pub(super) batch: Vec<ExpandedTrajectoryV1>,
+    pub(super) publish: Box<PublishRecordsV1<'a>>,
+    pub(super) resident: &'a mut Option<LearnerStateV1>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InterruptionV1 {
+    Staged,
+    Prepared,
+    Updated,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INTERRUPT_V1: std::cell::Cell<Option<InterruptionV1>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(super) fn interrupt_v1(point: InterruptionV1) -> Result<(), String> {
+    if INTERRUPT_V1.with(|slot| slot.get() == Some(point)) {
+        INTERRUPT_V1.with(|slot| slot.set(None));
+        Err(format!("resident CPU interruption at {point:?}"))
+    } else {
+        Ok(())
+    }
+}

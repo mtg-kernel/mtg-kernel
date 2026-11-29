@@ -4,6 +4,7 @@
 
 pub mod archive_distillation_v1;
 pub mod b_width_prescreen_v1;
+pub mod binary_trajectory_v1;
 pub mod e_supported_teacher_v1;
 pub mod ex1_collect_v1;
 pub mod ex1_update_v1;
@@ -92,6 +93,7 @@ mod phase1_parallel_collection;
 pub mod pooled_collection_v1;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub mod public_features;
+pub mod resident_cpu_v1;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub mod stack_features;
 pub(crate) use phase1_parallel_collection::validate_collection_workers_v1;
@@ -4314,6 +4316,7 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
             TrainingMathV1::PlatformLibm,
             CheckpointRecordFormatV1::V1,
             RecordEnvelopeV1::None,
+            None,
         ),
         ExpandedTrainingCommandV1::Ex1Update {
             source,
@@ -4343,6 +4346,7 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
             TrainingMathV1::PlatformLibm,
             CheckpointRecordFormatV1::V1,
             RecordEnvelopeV1::None,
+            None,
         ),
         ExpandedTrainingCommandV1::SoftQDiagnostic {
             parent,
@@ -5043,6 +5047,7 @@ fn execute_update_v1(
         training_math,
         record_format,
         record_envelope,
+        None,
     )
 }
 
@@ -5052,7 +5057,7 @@ fn execute_update_v1(
 )]
 fn execute_update_inner_v1(
     source: ExpandedModelSourceV1,
-    trajectories: Vec<PinnedFileV1>,
+    mut trajectories: Vec<PinnedFileV1>,
     learning_rate: f32,
     value_coefficient: f32,
     update_backend: ExpandedUpdateBackendV1,
@@ -5070,6 +5075,7 @@ fn execute_update_inner_v1(
     training_math: TrainingMathV1,
     record_format: CheckpointRecordFormatV1,
     record_envelope: RecordEnvelopeV1,
+    staged: Option<resident_cpu_v1::UpdateInputV1<'_>>,
 ) -> Result<Value, String> {
     let update_started = std::time::Instant::now();
     update_backend.require_compiled_v1()?;
@@ -5127,7 +5133,11 @@ fn execute_update_inner_v1(
         )?;
     }
     ensure(
-        !trajectories.is_empty() && trajectories.len() <= 1024,
+        (1..=1024).contains(
+            &staged
+                .as_ref()
+                .map_or(trajectories.len(), |s| s.batch.len()),
+        ),
         "invalid update size",
     )?;
     ensure(
@@ -5207,7 +5217,27 @@ fn execute_update_inner_v1(
             read_pinned_bytes(&packet)?;
         }
     }
-    let (mut policy, mut state, transfer) = initialize_with_transfer_context(&source)?;
+    let (memory_records, publish_records, mut resident) = match staged {
+        Some(staged) => (
+            Some(staged.batch),
+            Some(staged.publish),
+            Some(staged.resident),
+        ),
+        None => (None, None, None),
+    };
+    let (mut policy, mut state, transfer) = match resident.as_mut().and_then(|held| held.take()) {
+        Some(held) if held.source == source => {
+            held.reverify_v1()?;
+            (held.policy, held.state, None)
+        }
+        _ => initialize_with_transfer_context(&source)?,
+    };
+    if memory_records.is_some() {
+        ensure(
+            transfer.is_none(),
+            "resident CPU update requires an ordinary source",
+        )?;
+    }
     bind_training_math_v1(
         &source,
         transfer.as_ref(),
@@ -5308,11 +5338,14 @@ fn execute_update_inner_v1(
             return Err(record_envelope_v1::batch_bound_error_v1(max_batch_bytes));
         }
     }
-    let episodes = read_trajectory_batch_bounded_v1(
-        &trajectories,
-        preparation_workers.unwrap_or(1),
-        max_batch_bytes,
-    )?;
+    let episodes = match memory_records {
+        Some(records) => records,
+        None => read_trajectory_batch_bounded_v1(
+            &trajectories,
+            preparation_workers.unwrap_or(1),
+            max_batch_bytes,
+        )?,
+    };
     // The London keep offset (`london_keep_offset_v1`): one value per update,
     // carried by every trajectory of the batch (its episodes are one
     // iteration of a schedule), and only on the plain CPU GAE update.
@@ -5744,6 +5777,10 @@ fn execute_update_inner_v1(
         allow(unused_mut)
     )]
     let mut line_b_envelope: Option<Value> = None;
+    #[cfg(test)]
+    if publish_records.is_some() {
+        resident_cpu_v1::interrupt_v1(resident_cpu_v1::InterruptionV1::Prepared)?;
+    }
     let update = match &loss_selection {
         ExpandedLossSelectionV1::GaeUniformKlRecoveryV1 {
             initial_adam_step,
@@ -6226,6 +6263,11 @@ fn execute_update_inner_v1(
         pregame_announcement_step.is_some() == pregame_announcement_step_scale.is_some(),
         "the pregame announcement step scale did not reach the plain GAE step",
     )?;
+    if let Some(publish_records) = publish_records {
+        #[cfg(test)]
+        resident_cpu_v1::interrupt_v1(resident_cpu_v1::InterruptionV1::Updated)?;
+        trajectories = publish_records(&episodes)?;
+    }
     let checkpoint_started = std::time::Instant::now();
     // The checkpoint records the live state's tensors where the state holds
     // them, after the snapshot's validation, under the state's own digest.
@@ -6386,7 +6428,7 @@ fn execute_update_inner_v1(
         checkpoint: Some(checkpoint_pin.clone()),
         ..source.clone()
     };
-    let (_, restored) = initialize_any_math_v1(&resumed_source)?;
+    let (restored_policy, restored) = initialize_any_math_v1(&resumed_source)?;
     ensure(
         hex(&restored.state_sha256_v1().map_err(err)?) == after
             && restored.training_math_v1() == training_math,
@@ -6540,6 +6582,14 @@ fn execute_update_inner_v1(
         return Err("crash point: the checkpoint is published, update.json is not".into());
     }
     publish_json(&output_directory, "update.json", &result)?;
+    if let Some(resident) = resident {
+        *resident = Some(resident_cpu_v1::LearnerStateV1 {
+            source: resumed_source,
+            state_sha256: after,
+            policy: restored_policy,
+            state,
+        });
+    }
     Ok(result)
 }
 

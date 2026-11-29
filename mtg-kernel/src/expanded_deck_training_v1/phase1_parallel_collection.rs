@@ -171,6 +171,46 @@ pub(super) fn collect_parallel_v1(
     shard: Option<super::pooled_collection_v1::CollectionShardV1>,
     output_directory: PathBuf,
 ) -> Result<Value, String> {
+    let (receipt, _) = collect_parallel_inner_v1(
+        source,
+        episodes,
+        workers,
+        max_non_natural_episode_fraction,
+        collection_sampler,
+        training_math,
+        ex1,
+        record_envelope,
+        shard,
+        output_directory,
+        None,
+    )?;
+    Ok(receipt)
+}
+
+pub(super) struct MemoryCollectionV1<'a> {
+    pub(super) learner: Option<&'a resident_cpu_v1::LearnerStateV1>,
+    pub(super) max_batch_bytes: u64,
+}
+
+enum CollectedSlotV1 {
+    Published(PinnedFileV1, Option<PinnedFileV1>),
+    Memory(Box<ExpandedTrajectoryV1>),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect_parallel_inner_v1(
+    source: ExpandedModelSourceV1,
+    episodes: Vec<ExpandedEpisodeV1>,
+    workers: usize,
+    max_non_natural_episode_fraction: f32,
+    collection_sampler: CollectionSamplerV1,
+    training_math: TrainingMathV1,
+    ex1: Option<super::ex1_collect_v1::Ex1CollectOptionsV1>,
+    record_envelope: RecordEnvelopeV1,
+    shard: Option<super::pooled_collection_v1::CollectionShardV1>,
+    output_directory: PathBuf,
+    memory: Option<MemoryCollectionV1<'_>>,
+) -> Result<(Value, Vec<ExpandedTrajectoryV1>), String> {
     let started = Instant::now();
     validate_collection_workers_v1(workers)?;
     ensure(workers >= 2, "use collect for a single collection worker")?;
@@ -199,7 +239,25 @@ pub(super) fn collect_parallel_v1(
         !output_directory.exists(),
         "output directory already exists",
     )?;
-    let (policy, learner, state_hash) = if source.s_learner.is_some() {
+    let (policy, learner, state_hash) = if let Some(held) = memory
+        .as_ref()
+        .and_then(|memory| memory.learner)
+        .filter(|held| held.source == source)
+    {
+        held.reverify_v1()?;
+        let mut policy = held.policy.duplicate_loaded_v1()?;
+        collection_sampler.apply_to_learner_v1(&mut policy);
+        let learner = ExpandedSeatBehaviorV1 {
+            source: source.clone(),
+            identity: inference_identity_with_state_sha256_v1(
+                &source,
+                &policy,
+                &held.state,
+                held.state_sha256.clone(),
+            ),
+        };
+        (policy, learner, held.state_sha256.clone())
+    } else if source.s_learner.is_some() {
         super::refuse_priority_pass_offset_v1(&episodes, "an S learner collection")?;
         super::s_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
     } else {
@@ -256,6 +314,8 @@ pub(super) fn collect_parallel_v1(
     // `ordered_parallel_jobs_v1` turns into a fatal `Err` that discards
     // every worker's normal `T` return value).
     let ledger: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
+    let memory_bytes = std::sync::atomic::AtomicU64::new(0);
+    let memory_bound = memory.map(|memory| memory.max_batch_bytes);
     let collection_result = ordered_parallel_jobs_v1(
         contexts,
         episodes.len(),
@@ -310,6 +370,15 @@ pub(super) fn collect_parallel_v1(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(entries);
+            if let Some(bound) = memory_bound {
+                let bytes = binary_trajectory_v1::tensor_payload_bytes_v1(&trajectory);
+                memory_bytes
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                        total.checked_add(bytes).filter(|&next| next <= bound)
+                    })
+                    .map_err(|_| record_envelope_v1::batch_bound_error_v1(bound))?;
+                return Ok(CollectedSlotV1::Memory(Box::new(trajectory)));
+            }
             // Publish directly from each private worker. The published bytes,
             // at most one batch of them, are kept with the trajectory they were
             // serialized from for validation and the update
@@ -327,9 +396,13 @@ pub(super) fn collect_parallel_v1(
                     publish_json(&output_directory, &format!("ex1-{index:04}.json"), &record)
                 })
                 .transpose()?;
-            Ok((pin, ex1_pin))
+            Ok(CollectedSlotV1::Published(pin, ex1_pin))
         },
-        trajectory_parse_ahead_v1::start_helper_v1,
+        || {
+            if memory_bound.is_none() {
+                trajectory_parse_ahead_v1::start_helper_v1();
+            }
+        },
     );
     let mut ledger_entries = ledger
         .into_inner()
@@ -351,8 +424,18 @@ pub(super) fn collect_parallel_v1(
         None
     };
     let (outputs, worker_timings) = collection_result?;
-    let (outputs, ex1_outputs): (Vec<PinnedFileV1>, Vec<Option<PinnedFileV1>>) =
-        outputs.into_iter().unzip();
+    let mut pins = Vec::new();
+    let mut ex1_outputs = Vec::new();
+    let mut records = Vec::new();
+    for output in outputs {
+        match output {
+            CollectedSlotV1::Published(pin, ex1) => {
+                pins.push(pin);
+                ex1_outputs.push(ex1);
+            }
+            CollectedSlotV1::Memory(record) => records.push(*record),
+        }
+    }
     // The cap is a property of the whole schedule: a shard leaves it to the
     // merge, which sees every slot (`pooled_collection_v1::merge_shards_v1`).
     if max_non_natural_episode_fraction > 0.0 && shard.is_none() {
@@ -369,7 +452,7 @@ pub(super) fn collect_parallel_v1(
         "complete":true,
         "source":source,
         "behavior_state_sha256":state_hash,
-        "trajectories":outputs,
+        "trajectories":pins,
         "collection_backend":"native-cpu-parallel-episodes-v1",
         "collection_workers_requested":workers,
         "collection_workers_started":worker_count,
@@ -392,8 +475,10 @@ pub(super) fn collect_parallel_v1(
         let episodes: Vec<PinnedFileV1> = ex1_outputs.into_iter().flatten().collect();
         result["ex1"] = json!({"options":options,"episodes":episodes});
     }
-    publish_json(&output_directory, "collection.json", &result)?;
-    Ok(result)
+    if memory_bound.is_none() {
+        publish_json(&output_directory, "collection.json", &result)?;
+    }
+    Ok((result, records))
 }
 
 #[cfg(test)]

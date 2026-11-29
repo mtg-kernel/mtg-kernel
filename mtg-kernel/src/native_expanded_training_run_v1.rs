@@ -15,6 +15,7 @@ use crate::expanded_deck_training_v1::ex1_update_v1::{
 use crate::expanded_deck_training_v1::no_state_digest_v1::{
     is_converted_source_v1, policy_contract_record_v1,
 };
+use crate::expanded_deck_training_v1::resident_cpu_v1::{verify_fresh_import_v1, ResidentCpuV1};
 use crate::expanded_deck_training_v1::search_targets_v1::{
     continuation_identity as search_targets_continuation_identity_v1, SearchTargetsOpponentV1,
     SearchTargetsOptionsV1,
@@ -1874,8 +1875,42 @@ pub fn run_native_expanded_training_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
 ) -> Result<Value, String> {
+    run_training_v1(config, max_new_iterations, None)
+}
+
+/// Opt-in runner with owned full-seat records and one resident CPU learner.
+/// Select it separately from the pinned schedule so commands, canonical
+/// task paths and behavior identity can be compared with the file path.
+pub fn run_resident_cpu_training_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+) -> Result<Value, String> {
+    run_training_v1(config, max_new_iterations, Some(ResidentCpuV1::default()))
+}
+
+fn run_training_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    mut resident_cpu: Option<ResidentCpuV1>,
+) -> Result<Value, String> {
     config.validate_v1()?;
     config.update_backend.require_compiled_v1()?;
+    if resident_cpu.is_some() {
+        check(
+            config.collection_workers > 1
+                && config.preparation_workers > 1
+                && config.update_backend.is_cpu()
+                && config.update_backward_execution.is_sequential()
+                && config.initial_source.s_learner.is_none()
+                && config.line_b.is_none()
+                && config.e_supported.is_none()
+                && config.soft_q.is_none()
+                && config.search_targets.is_none()
+                && config.ex1.is_none(),
+            "resident CPU requires ordinary parallel collection and ordered CPU preparation",
+        )?;
+        verify_fresh_import_v1(&config.initial_source)?;
+    }
     // The read mode belongs to the process (`verified_bytes_cache_v1`), so the
     // run is admitted before its first pinned read: a run without resident
     // reads is refused in a process that has them on instead of silently
@@ -1924,6 +1959,9 @@ pub fn run_native_expanded_training_v1(
         "feature_encoding_digest":FEATURE_ENCODING_DIGEST_V3,
         "device":"cpu", "gpu_ordinal":null,
         "implementation_sha256":digest(include_bytes!("native_expanded_training_run_v1.rs"))});
+    if resident_cpu.is_some() {
+        manifest["data_path"] = json!("binary-trajectory-resident-cpu/v1");
+    }
     if let Some(initial) = &converted_initial {
         manifest["feature_contract_digest"] = json!(initial.identity.model.feature_contract_digest);
         manifest["feature_encoding_digest"] = json!(initial.identity.model.feature_encoding_digest);
@@ -2205,62 +2243,97 @@ pub fn run_native_expanded_training_v1(
             let collect_command =
                 collection_command(config, index, &current, &episodes, attempt.join("collect"));
             publish(&attempt, "collect-command.json", &collect_command)?;
-            if collection_pin.is_none() {
+            let mut used_staged = false;
+            if let Some(resident) = resident_cpu.as_mut().filter(|_| collection_pin.is_none()) {
                 let started = Instant::now();
-                execute_collection_v1(collect_command, &attempt)?;
+                let staged = resident.collect_v1(
+                    collect_command.clone(),
+                    &current_identity.state_sha256,
+                    config.trajectory_batch_bytes_v1(),
+                )?;
                 collection_execution_seconds += started.elapsed().as_secs_f64();
-                collection_pin = Some(pin(&attempt.join("collect/collection.json"))?);
+                let command =
+                    update_command(config, index, &current, Vec::new(), attempt.join("update"));
+                let started = Instant::now();
+                resident.update_v1(command, staged, |collection, trajectories| {
+                    publish(
+                        &attempt,
+                        "update-input.json",
+                        &json!({"collection":collection}),
+                    )?;
+                    let command = update_command(
+                        config,
+                        index,
+                        &current,
+                        trajectories.to_vec(),
+                        attempt.join("update"),
+                    );
+                    publish(&attempt, "update-command.json", &command)?;
+                    collection_pin = Some(collection);
+                    validated_trajectories = Some(trajectories.to_vec());
+                    Ok(())
+                })?;
+                update_execution_seconds += started.elapsed().as_secs_f64();
+                used_staged = true;
             }
-            let collection = collection_pin.as_ref().unwrap();
-            let started = Instant::now();
-            let trajectories = validate_collection(
-                collection,
-                &current,
-                &episodes,
-                &current_identity,
-                config.collection_sampler,
-                config.training_math,
-                input_contract.as_ref(),
-                config.trajectory_batch_bytes_v1(),
-            )?;
-            collection_validation_seconds += started.elapsed().as_secs_f64();
-            validated_trajectories = Some(trajectories.clone());
-            publish(
-                &attempt,
-                "update-input.json",
-                &json!({"collection":collection}),
-            )?;
-            let update_command = match (&config.search_targets, &config.ex1) {
-                (_, Some(options)) => ExpandedTrainingCommandV1::Ex1Update {
-                    source: current.clone(),
-                    trajectories,
-                    learning_rate: config.learning_rate,
-                    value_coefficient: config.value_coefficient,
-                    loss_selection: config.loss_selection,
-                    ex1: options.update_options_v1(index, collection.clone()),
-                    output_directory: attempt.join("update"),
-                },
-                (Some(options), None) => ExpandedTrainingCommandV1::SearchTargetsUpdate {
-                    source: current.clone(),
-                    trajectories,
-                    learning_rate: config.learning_rate,
-                    value_coefficient: config.value_coefficient,
-                    loss_selection: config.loss_selection,
-                    targets: options.options_v1(index, options.wait_for_packet_v1(index)?),
-                    output_directory: attempt.join("update"),
-                },
-                (None, None) => update_command(
-                    config,
-                    index,
+            if !used_staged {
+                if collection_pin.is_none() {
+                    let started = Instant::now();
+                    execute_collection_v1(collect_command, &attempt)?;
+                    collection_execution_seconds += started.elapsed().as_secs_f64();
+                    collection_pin = Some(pin(&attempt.join("collect/collection.json"))?);
+                }
+                let collection = collection_pin.as_ref().unwrap();
+                let started = Instant::now();
+                let trajectories = validate_collection(
+                    collection,
                     &current,
-                    trajectories,
-                    attempt.join("update"),
-                ),
-            };
-            publish(&attempt, "update-command.json", &update_command)?;
-            let started = Instant::now();
-            execute_v1(update_command)?;
-            update_execution_seconds += started.elapsed().as_secs_f64();
+                    &episodes,
+                    &current_identity,
+                    config.collection_sampler,
+                    config.training_math,
+                    input_contract.as_ref(),
+                    config.trajectory_batch_bytes_v1(),
+                )?;
+                collection_validation_seconds += started.elapsed().as_secs_f64();
+                validated_trajectories = Some(trajectories.clone());
+                publish(
+                    &attempt,
+                    "update-input.json",
+                    &json!({"collection":collection}),
+                )?;
+                let update_command = match (&config.search_targets, &config.ex1) {
+                    (_, Some(options)) => ExpandedTrainingCommandV1::Ex1Update {
+                        source: current.clone(),
+                        trajectories,
+                        learning_rate: config.learning_rate,
+                        value_coefficient: config.value_coefficient,
+                        loss_selection: config.loss_selection,
+                        ex1: options.update_options_v1(index, collection.clone()),
+                        output_directory: attempt.join("update"),
+                    },
+                    (Some(options), None) => ExpandedTrainingCommandV1::SearchTargetsUpdate {
+                        source: current.clone(),
+                        trajectories,
+                        learning_rate: config.learning_rate,
+                        value_coefficient: config.value_coefficient,
+                        loss_selection: config.loss_selection,
+                        targets: options.options_v1(index, options.wait_for_packet_v1(index)?),
+                        output_directory: attempt.join("update"),
+                    },
+                    (None, None) => update_command(
+                        config,
+                        index,
+                        &current,
+                        trajectories,
+                        attempt.join("update"),
+                    ),
+                };
+                publish(&attempt, "update-command.json", &update_command)?;
+                let started = Instant::now();
+                execute_v1(update_command)?;
+                update_execution_seconds += started.elapsed().as_secs_f64();
+            }
             update_pin = Some(pin(&attempt.join("update/update.json"))?);
         }
         let collection = collection_pin.unwrap();
@@ -5103,6 +5176,96 @@ mod tests {
         config.collection_workers = 2;
         config.preparation_workers = 2;
         config
+    }
+
+    #[test]
+    fn resident_cpu_keeps_canonical_records_and_resumes_each_phase() {
+        use crate::expanded_deck_training_v1::binary_trajectory_v1::BinaryTrajectoryV1;
+        use crate::expanded_deck_training_v1::resident_cpu_v1::{InterruptionV1, INTERRUPT_V1};
+
+        let mut config = parallel_two_iteration_config_v1("resident-cpu");
+        config.record_format = crate::expanded_deck_training_v1::CheckpointRecordFormatV1::V2;
+        config.record_envelope = crate::expanded_deck_training_v1::RecordEnvelopeV1::Zstd1;
+        let root = &config.output_directory;
+        let artifacts = |result: &Value| {
+            let mut records = Vec::new();
+            for index in 0..2 {
+                let iteration = iteration_receipt_v1(result, index);
+                let update = read_pin(&parse_pin(&iteration, "update").unwrap()).unwrap();
+                let trajectories: Vec<PinnedFileV1> =
+                    serde_json::from_value(update["trajectories"].clone()).unwrap();
+                records.push((
+                    update["before_state_sha256"].clone(),
+                    update["after_state_sha256"].clone(),
+                    read_pin_bounded_shared_v1(
+                        &parse_pin(&update, "checkpoint").unwrap(),
+                        ARTIFACT_CAP,
+                    )
+                    .unwrap(),
+                    trajectories
+                        .iter()
+                        .map(|pin| read_pin_bounded_shared_v1(pin, ARTIFACT_CAP).unwrap())
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            records
+        };
+        let legacy = run_native_expanded_training_v1(&config, None).unwrap();
+        let expected = artifacts(&legacy);
+        let canonical = &expected[0].3[0];
+        let record = BinaryTrajectoryV1::from_canonical_record_v1(canonical).unwrap();
+        let binary = record.encode_v1().unwrap();
+        let decoded = BinaryTrajectoryV1::decode_v1(&binary).unwrap();
+        assert!(decoded.canonical_record_v1(config.record_envelope).unwrap() == **canonical);
+        assert!(BinaryTrajectoryV1::decode_v1(&binary[..binary.len() - 1]).is_err());
+        let mut trailing = binary;
+        trailing.push(0);
+        assert!(BinaryTrajectoryV1::decode_v1(&trailing).is_err());
+        fs::remove_dir_all(root).unwrap();
+
+        let resident = run_resident_cpu_training_v1(&config, None).unwrap();
+        assert_eq!(resident["actual_identity"], legacy["actual_identity"]);
+        assert!(artifacts(&resident) == expected);
+        assert!(run_native_expanded_training_v1(&config, None).is_err());
+        fs::remove_dir_all(root).unwrap();
+
+        for point in [
+            InterruptionV1::Staged,
+            InterruptionV1::Prepared,
+            InterruptionV1::Updated,
+        ] {
+            INTERRUPT_V1.with(|slot| slot.set(Some(point)));
+            let error = run_resident_cpu_training_v1(&config, None).unwrap_err();
+            assert!(error.contains("resident CPU interruption"), "{error}");
+            assert!(!root.join("iterations/000000/complete.json").exists());
+            let resumed = run_resident_cpu_training_v1(&config, None).unwrap();
+            for field in ["state_sha256", "model", "adam_step"] {
+                assert_eq!(
+                    resumed["actual_identity"][field],
+                    legacy["actual_identity"][field]
+                );
+            }
+            // The abandoned attempt changes the path embedded in checkpoint
+            // metadata. Compare the numerical state and content in this case.
+            let recovered = artifacts(&resumed);
+            for (got, want) in recovered.iter().zip(&expected) {
+                assert_eq!((&got.0, &got.1), (&want.0, &want.1));
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+        crate::expanded_deck_training_v1::arm_crash_point_for_test_v1();
+        let error = run_resident_cpu_training_v1(&config, None).unwrap_err();
+        assert!(error.contains("checkpoint is published"), "{error}");
+        let resumed = run_resident_cpu_training_v1(&config, None).unwrap();
+        assert_eq!(
+            resumed["actual_identity"]["state_sha256"],
+            legacy["actual_identity"]["state_sha256"]
+        );
+        assert!(artifacts(&resumed)
+            .iter()
+            .zip(&expected)
+            .all(|(got, want)| (&got.0, &got.1) == (&want.0, &want.1)));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// B5 through the run driver: a run under `portable-math-v1` with

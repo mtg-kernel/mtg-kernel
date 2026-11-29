@@ -1,7 +1,7 @@
 mtg_kernel::fast_global_allocator!();
 
 use mtg_kernel::native_expanded_training_run_v1::{
-    run_native_expanded_training_v1, NativeExpandedTrainingRunV1,
+    run_native_expanded_training_v1, run_resident_cpu_training_v1, NativeExpandedTrainingRunV1,
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -53,7 +53,7 @@ fn run() -> Result<(), String> {
             .map_err(|_| "pooled collection thread panicked".to_owned())?;
     }
     let usage = concat!(
-        "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] ",
+        "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] [--resident-cpu] ",
         "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] ",
         "| CONFIG.json --follow SPOOL [--follow-driver-lock]"
@@ -61,6 +61,7 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or(usage)?);
     let mut limit = None;
+    let mut resident_cpu = false;
     let mut gpu_inference: Option<usize> = None;
     let mut gpu_latency_us: Option<u64> = None;
     let mut gpu_learner: Option<usize> = None;
@@ -88,6 +89,7 @@ fn run() -> Result<(), String> {
             Some("--max-new-iterations") if limit.is_none() => {
                 limit = Some(number(args.next(), "iteration limit")? as usize);
             }
+            Some("--resident-cpu") if !resident_cpu => resident_cpu = true,
             Some("--gpu-exact-inference") if gpu_inference.is_none() => {
                 gpu_inference = Some(number(args.next(), "GPU ordinal")? as usize);
             }
@@ -126,9 +128,15 @@ fn run() -> Result<(), String> {
             || gpu_latency_us.is_some()
             || gpu_kernels.is_some()
             || gpu_wait.is_some()
+            || resident_cpu
             || collect_external.is_some())
     {
         return Err("--follow takes no other option".into());
+    }
+    if resident_cpu
+        && (gpu_inference.is_some() || gpu_learner.is_some() || collect_external.is_some())
+    {
+        return Err("--resident-cpu requires in-process CPU collection and update".into());
     }
     if gpu_latency_us.is_some() && gpu_inference.is_none() {
         return Err("--gpu-exact-latency-us needs --gpu-exact-inference".into());
@@ -159,6 +167,14 @@ fn run() -> Result<(), String> {
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if let Some(spool) = follow {
         return follow_mode(config, &spool, follow_driver_lock);
+    }
+    if resident_cpu {
+        let result = run_resident_cpu_training_v1(&config, limit)?;
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|e| e.to_string())?
+        );
+        return Ok(());
     }
     // The kernel version and wait mode change timing only, like the backends.
     if gpu_kernels.is_some() || gpu_wait.is_some() {
