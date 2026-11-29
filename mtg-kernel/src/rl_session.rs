@@ -5752,6 +5752,9 @@ pub struct RlEpisodeSessionV1 {
     current: Option<CurrentDecisionV1>,
     terminal: Option<RlSessionTerminalV1>,
     scan_menu: ScanMenuV1,
+    /// Opt-in (Limited schema 6): offer effect rows in the canonical form
+    /// (`rl::canonical_effect_rows_v1`). False keeps every existing menu.
+    canonical_effect_rows: bool,
     #[cfg(feature = "limited-fdn-fixtures")]
     limited_incremental_trigger_order: bool,
     #[cfg(feature = "limited-fdn-fixtures")]
@@ -6056,6 +6059,15 @@ impl RlEpisodeSessionV1 {
     /// [`FastActorSessionV1::import_infoset_with_surface_v1`] rebuilds it.
     /// The caller checks that the presented decision matches the copy's.
     pub(crate) fn from_fast_session_for_test(fast: &FastActorSessionV1) -> Self {
+        Self::from_fast_session_with_effect_rows_for_test(fast, false)
+    }
+
+    /// [`Self::from_fast_session_for_test`], optionally in the Limited
+    /// schema 6 canonical effect-row form.
+    pub(crate) fn from_fast_session_with_effect_rows_for_test(
+        fast: &FastActorSessionV1,
+        canonical_effect_rows: bool,
+    ) -> Self {
         let context = fast.surface.infoset_context_with_combat_v1();
         let mut surface = PolicySurfaceV5::new_for_session();
         if let Some(combat) = context.as_ref().and_then(|c| c.combat.as_ref()) {
@@ -6091,6 +6103,7 @@ impl RlEpisodeSessionV1 {
             current: None,
             terminal: None,
             scan_menu: ScanMenuV1::LegalAnswersOnly,
+            canonical_effect_rows,
             #[cfg(feature = "limited-fdn-fixtures")]
             limited_incremental_trigger_order: false,
             #[cfg(feature = "limited-fdn-fixtures")]
@@ -6462,6 +6475,7 @@ impl RlEpisodeSessionV1 {
             max_physical_decisions,
             max_policy_steps,
             None,
+            PlayerId::P0,
             deck_ids,
             card_ids,
             companions,
@@ -6483,6 +6497,7 @@ impl RlEpisodeSessionV1 {
         max_physical_decisions: u64,
         max_policy_steps: u64,
         max_stack_objects: Option<u32>,
+        starting_player: PlayerId,
         deck_ids: SessionDeckIdsV1,
         card_ids: [&[u16]; 2],
         companions: [Option<u16>; 2],
@@ -6491,6 +6506,46 @@ impl RlEpisodeSessionV1 {
         foundations_combat: bool,
         london_mulligans: bool,
         public_shroud: bool,
+    ) -> Result<Self, RlSessionError> {
+        Self::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
+            episode_id,
+            env_seed,
+            max_physical_decisions,
+            max_policy_steps,
+            max_stack_objects,
+            starting_player,
+            deck_ids,
+            card_ids,
+            companions,
+            outside_the_game,
+            priority_mode,
+            foundations_combat,
+            london_mulligans,
+            public_shroud,
+            false,
+        )
+    }
+
+    /// `reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1`,
+    /// optionally offering effect rows in the canonical form from the first
+    /// advance (Limited schema 6, `rl::canonical_effect_rows_v1`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
+        episode_id: u64,
+        env_seed: u64,
+        max_physical_decisions: u64,
+        max_policy_steps: u64,
+        max_stack_objects: Option<u32>,
+        starting_player: PlayerId,
+        deck_ids: SessionDeckIdsV1,
+        card_ids: [&[u16]; 2],
+        companions: [Option<u16>; 2],
+        outside_the_game: Option<[Vec<u16>; 2]>,
+        priority_mode: crate::surface_v2::PriorityModeV1,
+        foundations_combat: bool,
+        london_mulligans: bool,
+        public_shroud: bool,
+        canonical_effect_rows: bool,
     ) -> Result<Self, RlSessionError> {
         for cards in card_ids {
             crate::card_def::preflight_fully_supported_deck(cards).map_err(|error| {
@@ -6511,10 +6566,13 @@ impl RlEpisodeSessionV1 {
             )
             .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
         }
-        let mut state =
-            build_deck_pair_state(env_seed, card_ids[0], card_ids[1]).map_err(|error| {
-                session_error(RlSessionErrorCode::UnsupportedDeck, &error.to_string())
-            })?;
+        let mut state = crate::rl::build_deck_pair_state_with_starting_player_v1(
+            env_seed,
+            card_ids[0],
+            card_ids[1],
+            starting_player,
+        )
+        .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error.to_string()))?;
         if foundations_combat {
             crate::combat_damage_v1::enable_foundations_combat_v1(&mut state)
                 .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
@@ -6556,6 +6614,7 @@ impl RlEpisodeSessionV1 {
             current: None,
             terminal: None,
             scan_menu: ScanMenuV1::LegalAnswersOnly,
+            canonical_effect_rows,
             #[cfg(feature = "limited-fdn-fixtures")]
             limited_incremental_trigger_order: foundations_combat,
             #[cfg(feature = "limited-fdn-fixtures")]
@@ -6793,6 +6852,7 @@ impl RlEpisodeSessionV1 {
             state,
             surface: PolicySurfaceV5::new_for_session(),
             scan_menu: ScanMenuV1::LegalAnswersOnly,
+            canonical_effect_rows: false,
             environment_revision: 0,
             policy_step_count: 0,
             physical_decision_count: 0,
@@ -6843,6 +6903,7 @@ impl RlEpisodeSessionV1 {
                 current: None,
                 terminal: None,
                 scan_menu,
+                canonical_effect_rows: false,
                 #[cfg(feature = "limited-fdn-fixtures")]
                 limited_incremental_trigger_order: false,
                 #[cfg(feature = "limited-fdn-fixtures")]
@@ -7654,6 +7715,13 @@ impl RlEpisodeSessionV1 {
             }
             match self.scan_menu {
                 ScanMenuV1::OriginalPair => legal_action_candidates_v5(&surfaced, &self.state),
+                ScanMenuV1::LegalAnswersOnly if self.canonical_effect_rows => {
+                    crate::rl::policy_legal_action_candidates_canonical_effects_v1(
+                        &surfaced,
+                        &self.surface,
+                        &self.state,
+                    )
+                }
                 ScanMenuV1::LegalAnswersOnly => {
                     policy_legal_action_candidates_v5(&surfaced, &self.surface, &self.state)
                 }

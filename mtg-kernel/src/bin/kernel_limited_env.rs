@@ -26,17 +26,19 @@ fn main() -> io::Result<()> {
         [flag] if flag == "--foundations-combat-v1" => 3,
         [flag] if flag == "--london-mulligans-v1" => 4,
         [flag] if flag == "--public-shroud-v1" => 5,
+        [flag] if flag == "--canonical-effect-rows-v1" => 6,
         _ => {
             let feb = if cfg!(feature = "eternal-fixtures") {
                 " | --premodern-feb-v1"
             } else {
                 ""
             };
-            eprintln!("usage: kernel_limited_env [--engine-priority-v1 | --foundations-combat-v1 | --london-mulligans-v1 | --public-shroud-v1{feb}]");
+            eprintln!("usage: kernel_limited_env [--engine-priority-v1 | --foundations-combat-v1 | --london-mulligans-v1 | --public-shroud-v1 | --canonical-effect-rows-v1{feb}]");
             std::process::exit(2);
         }
     };
     let mut server = match mode {
+        6 => LimitedJsonlServerV1::new_with_canonical_effect_rows_v1(),
         5 => LimitedJsonlServerV1::new_with_public_shroud_v1(),
         4 => LimitedJsonlServerV1::new_with_london_mulligans_v1(),
         3 => LimitedJsonlServerV1::new_with_foundations_combat_v1(),
