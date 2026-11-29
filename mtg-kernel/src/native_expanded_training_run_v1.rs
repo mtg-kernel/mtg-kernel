@@ -473,6 +473,9 @@ pub struct NativeExpandedTrainingRunV1 {
     /// Enables typed retries and their ledger for this entire run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_refusal_voids: Option<EncoderRefusalVoidsV1>,
+    /// The prior segment's last committed iteration on its exact checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_refusal_previous_iteration: Option<PinnedFileV1>,
     /// Config-driven bound (MiB) on the decoded tensor payload of one
     /// prepared update; default 256 keeps every existing config byte-identical
     /// on the wire and every prepared update's bound unchanged. Raising it
@@ -663,6 +666,16 @@ impl NativeExpandedTrainingRunV1 {
             )?;
         }
         check(self.schema == SCHEMA, "unknown successor run schema")?;
+        check(
+            self.encoder_refusal_previous_iteration
+                .as_ref()
+                .is_none_or(|pin| {
+                    self.encoder_refusal_voids.is_some()
+                        && self.initial_source.checkpoint.is_some()
+                        && pin.path.is_absolute()
+                }),
+            "encoder_refusal_previous_iteration requires a pinned checkpoint and void policy",
+        )?;
         if let Some(voids) = &self.encoder_refusal_voids {
             voids.validate_v1()?;
             check(
@@ -1844,6 +1857,53 @@ fn validate_ex1_update(
     read_pin_bounded(&parse_pin(receipt, "receipt")?, ARTIFACT_CAP).map(|_| ())
 }
 
+fn initial_void_context_v1(
+    config: &NativeExpandedTrainingRunV1,
+    identity_at_start: &ExpandedInferenceIdentityV1,
+    policy: &EncoderRefusalVoidsV1,
+) -> Result<EncoderRefusalVoidContextV1, String> {
+    let mut context = EncoderRefusalVoidContextV1 {
+        run_config_sha256: identity(config)?,
+        iteration: 0,
+        prior_voided_slots: 0,
+        prior_scheduled_slots: 0,
+    };
+    if let Some(pin) = &config.encoder_refusal_previous_iteration {
+        let record = read_pin(pin)?;
+        check(
+            record["schema"] == "mtg-kernel-native-expanded-iteration/v1"
+                && record["output_identity"] == value(identity_at_start)?,
+            "previous encoder refusal iteration does not match the start checkpoint",
+        )?;
+        let predecessor: EncoderRefusalVoidsCommandV1 =
+            serde_json::from_value(record["encoder_refusal_voids"].clone()).map_err(err)?;
+        predecessor.validate_v1()?;
+        check(
+            predecessor.config == *policy,
+            "encoder refusal policy differs from the previous segment",
+        )?;
+        let cumulative = &record["encoder_refusal_void_summary"]["cumulative"];
+        context.iteration = predecessor
+            .context
+            .iteration
+            .checked_add(1)
+            .ok_or("encoder refusal iteration index overflow")?;
+        context.prior_voided_slots = cumulative["voided_slots"]
+            .as_u64()
+            .ok_or("missing previous cumulative voided slots")?;
+        context.prior_scheduled_slots = cumulative["scheduled_slots"]
+            .as_u64()
+            .ok_or("missing previous cumulative scheduled slots")?;
+        check(
+            context.prior_scheduled_slots > predecessor.context.prior_scheduled_slots
+                && context.prior_voided_slots >= predecessor.context.prior_voided_slots,
+            "previous encoder refusal cumulative counters did not advance consistently",
+        )?;
+    }
+    context.validate_v1()?;
+    Ok(context)
+}
+
 fn advance_void_context_v1(
     command: &mut EncoderRefusalVoidsCommandV1,
     collection: &PinnedFileV1,
@@ -2263,12 +2323,7 @@ fn run_native_expanded_training_noting_v1(
         .map(|policy| -> Result<_, String> {
             Ok(EncoderRefusalVoidsCommandV1 {
                 config: policy.clone(),
-                context: EncoderRefusalVoidContextV1 {
-                    run_config_sha256: identity(config)?,
-                    iteration: 0,
-                    prior_voided_slots: 0,
-                    prior_scheduled_slots: 0,
-                },
+                context: initial_void_context_v1(config, &current_identity, policy)?,
             })
         })
         .transpose()?;
@@ -2383,6 +2438,10 @@ fn run_native_expanded_training_noting_v1(
             current_identity = after;
             history.push(current.clone());
             if let Some(command) = &mut voids {
+                check(
+                    receipt.get("encoder_refusal_voids") == Some(&value(command)?),
+                    "committed encoder refusal void policy or context differs",
+                )?;
                 let summary = advance_void_context_v1(command, &collection)?;
                 check(
                     receipt.get("encoder_refusal_void_summary") == Some(&summary),
@@ -2699,6 +2758,7 @@ fn run_native_expanded_training_noting_v1(
                 "available":sq["available"]});
         }
         if let Some(command) = &mut voids {
+            receipt["encoder_refusal_voids"] = value(command)?;
             receipt["encoder_refusal_void_summary"] =
                 advance_void_context_v1(command, &collection)?;
         }
@@ -2972,6 +3032,7 @@ mod tests {
             preparation_workers: 1,
             max_non_natural_episode_fraction: 0.0,
             encoder_refusal_voids: None,
+            encoder_refusal_previous_iteration: None,
             max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
             max_trajectory_batch_mebibytes: DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
             collection_sampler: CollectionSamplerV1::Legacy,
@@ -4737,6 +4798,7 @@ mod tests {
                 preparation_workers: 1,
                 max_non_natural_episode_fraction: 0.0,
                 encoder_refusal_voids: None,
+                encoder_refusal_previous_iteration: None,
                 max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
                 max_trajectory_batch_mebibytes: DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
                 collection_sampler: CollectionSamplerV1::Legacy,
@@ -5238,6 +5300,15 @@ mod tests {
         assert!(run_native_expanded_training_v1(&config, None)
             .unwrap_err()
             .contains("terminal collection stop"));
+        let mut segment = config.clone();
+        segment.iterations.remove(0);
+        segment.output_directory = config.output_directory.with_extension("segment");
+        let first_update = read_pin(&parse_pin(&first_receipt, "update").unwrap()).unwrap();
+        segment.initial_source.checkpoint = Some(parse_pin(&first_update, "checkpoint").unwrap());
+        segment.encoder_refusal_previous_iteration = Some(pin(&first_path).unwrap());
+        assert!(run_native_expanded_training_v1(&segment, None)
+            .unwrap_err()
+            .contains("cumulative voided-slot fraction"));
     }
 
     /// A two-iteration FlatV7 run whose every episode has a London opening
