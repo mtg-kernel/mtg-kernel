@@ -1262,7 +1262,13 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
     ) -> Result<crate::policy_observation_v6::ObservationV6, FlatActionDecisionSliceErrorV1> {
         let mut observation = self.flat_policy_observation_raw_v4(expected)?;
-        attack_count_v1::omit_unread_attack_count_v1(&mut observation)?;
+        // FlatV9 (`flat_policy_v6.rs`): only inside its relaxed scope, which
+        // clears the attack count itself.
+        if crate::flat_policy_v6::relaxed_v1() {
+            crate::flat_policy_v6::sanitize_observation_v1(&mut observation);
+        } else {
+            attack_count_v1::omit_unread_attack_count_v1(&mut observation)?;
+        }
         Ok(observation)
     }
 
@@ -1371,10 +1377,11 @@ impl FastActorSessionV1 {
             let semantic =
                 frozen_pending_trigger_semantic_v4(&self.state, candidate.semantic.clone());
             let mut failed = None;
-            let core = flat_action_core_and_refs_v1(
+            let core = flat_action_core_and_refs_mode_v1(
                 &semantic,
                 actor,
                 0,
+                self.is_cube_v1(),
                 |role, order_index, _, reference| {
                     flat_visible_action_object_extension_aware_v4(
                         &self.state,
@@ -1868,7 +1875,7 @@ mod tests {
         use crate::state::{GameState, ObjectLinkV4, Target, TriggerUseV1, Zone};
         use crate::surface::{SurfaceAction, SurfaceDecision};
 
-        #[derive(Default)]
+        #[derive(Debug, Default, PartialEq)]
         struct CubeScoringRows {
             objects: Vec<FlatObjectCoreV2>,
             relations: Vec<FlatRelationV2>,
@@ -1972,6 +1979,729 @@ mod tests {
                     try_encoded_v4(&frozen),
                     Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
                 ));
+            }
+        }
+
+        /// `actor` has cast Vampiric Tutor and both players passed: its
+        /// search ("Search your library for a card") is the pending choice,
+        /// over a library none of whose cards the actor has seen before.
+        fn vampiric_tutor_search_state(actor: PlayerId) -> (GameState, Vec<crate::ids::ObjectId>) {
+            vampiric_tutor_search_state_ordered(actor, false)
+        }
+
+        /// As [`vampiric_tutor_search_state`]; `swap` exchanges the library
+        /// positions of the first two (unseen, distinct) cards.
+        fn vampiric_tutor_search_state_ordered(
+            actor: PlayerId,
+            swap: bool,
+        ) -> (GameState, Vec<crate::ids::ObjectId>) {
+            use crate::engine::{advance_until_decision, step, Action, Decision};
+            let mut state = ready_state_for(actor);
+            state.active_player = actor;
+            state.priority_player = actor;
+            let library: Vec<_> = ["Lightning Bolt", "Sol Ring", "Island", "Lightning Bolt"]
+                .into_iter()
+                .map(|name| put(&mut state, actor, name, Zone::Library))
+                .collect();
+            if swap {
+                state.players[actor.index()].library.swap(0, 1);
+            }
+            let tutor = put(&mut state, actor, "Vampiric Tutor", Zone::Hand);
+            state.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] += 1;
+            step(&mut state, Action::CastSpell(tutor)).unwrap();
+            for _ in 0..16 {
+                match advance_until_decision(&mut state) {
+                    Decision::ChooseEffectTargets { player, .. } => {
+                        assert_eq!(player, actor);
+                        assert!(state.library_knowledge[actor.index()][actor.index()].is_empty());
+                        return (state, library);
+                    }
+                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    other => panic!("Vampiric Tutor fixture reached {other:?}"),
+                }
+            }
+            panic!("Vampiric Tutor never reached its search");
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_tutor_search_encodes_its_library_for_the_chooser_only_and_v3_still_refuses() {
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let (state, library) = vampiric_tutor_search_state(actor);
+                // The frozen route has no row for these library cards.
+                let frozen_extensions =
+                    crate::rl::policy_observation_extensions_v6(&state, actor).unwrap();
+                assert_eq!(frozen_extensions.decision_local_library, None);
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                assert!(matches!(
+                    try_encoded_v4(&frozen),
+                    Err(FlatActionDecisionSliceErrorV1::HiddenActionReference)
+                ));
+
+                let cube = FastActorSessionV1::from_cube_v1_fixture_state(state.clone());
+                let decision = expected(&cube);
+                assert_eq!(decision.acting_player, actor.into());
+                let search = crate::rl::policy_observation_extensions_cube_v1(&state, actor)
+                    .unwrap()
+                    .decision_local_library
+                    .expect("the chooser sees the cards they search");
+                assert_eq!(search.chooser, actor.into());
+                assert_eq!(search.library_owner, actor.into());
+                let mut searched: Vec<u32> = search
+                    .cards
+                    .iter()
+                    .map(|card| card.stable.arena_id)
+                    .collect();
+                searched.sort_unstable();
+                let mut cards: Vec<u32> = library.iter().map(|id| id.0).collect();
+                cards.sort_unstable();
+                assert_eq!(searched, cards);
+                // The opponent's view of the same state gains nothing.
+                assert_eq!(
+                    crate::rl::policy_observation_extensions_cube_v1(&state, actor.opponent())
+                        .unwrap()
+                        .decision_local_library,
+                    None
+                );
+
+                let (slice, objects) = try_encoded_v4(&cube).unwrap();
+                assert_eq!(slice.active_action_count, decision.legal_action_count);
+                assert_eq!(
+                    objects
+                        .iter()
+                        .filter(|row| row.group == FlatActionObjectGroupV1::DecisionLocalLibrary)
+                        .count(),
+                    library.len()
+                );
+                cube.flat_policy_observation_v4(decision).unwrap();
+                assert_full_v4_scoring(&cube);
+
+                // The chosen card goes through the binding: it leaves the
+                // search and the spell finishes resolving.
+                let mut cube = cube;
+                let chosen = match &cube.current.as_ref().unwrap().candidates[0].semantic {
+                    ActionSemanticV1::ChooseEffectTarget {
+                        target: crate::rl::TargetRefV1::Object { object },
+                        ..
+                    } => object.arena_id,
+                    other => panic!("first candidate is {other:?}"),
+                };
+                cube.step(decision.episode_id, decision.step, 0).unwrap();
+                assert!(cube.state.engine.pending_effect.is_none());
+                let top = *cube.state.players[actor.index()].library.first().unwrap();
+                assert_eq!(top.0, chosen);
+            }
+        }
+
+        fn scored_rows(session: &FastActorSessionV1) -> CubeScoringRows {
+            let mut rows = CubeScoringRows::default();
+            session
+                .encode_current_flat_scoring_decision_owned_v4(
+                    expected(session),
+                    &mut FlatDecisionEncoderV4::default(),
+                    &mut rows.buffers(),
+                )
+                .unwrap();
+            rows
+        }
+
+        /// The chooser's view of a search is positionless: swapping two
+        /// unseen library cards changes neither the observation (including
+        /// the pending choice's legal-target order) nor the scorer rows.
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_tutor_search_inputs_do_not_reveal_library_order() {
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let sessions = [false, true].map(|swap| {
+                    let (state, _) = vampiric_tutor_search_state_ordered(actor, swap);
+                    FastActorSessionV1::from_cube_v1_fixture_state(state)
+                });
+                assert_ne!(
+                    sessions[0].state.players[actor.index()].library,
+                    sessions[1].state.players[actor.index()].library
+                );
+                let observations = sessions.each_ref().map(|session| {
+                    session
+                        .flat_policy_observation_v4(expected(session))
+                        .unwrap()
+                });
+                assert_eq!(observations[0], observations[1]);
+                assert_eq!(
+                    sessions[0].current.as_ref().unwrap().candidates,
+                    sessions[1].current.as_ref().unwrap().candidates
+                );
+                assert_eq!(scored_rows(&sessions[0]), scored_rows(&sessions[1]));
+            }
+        }
+
+        /// Thassa's Oracle looks at the top cards without searching: even
+        /// with its look knowledge removed, CubeV1 grants no decision-local
+        /// library, so the decision refuses exactly as the frozen route does.
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_non_search_library_choice_gains_no_decision_local_library() {
+            use crate::engine::{advance_until_decision, step, Action, Decision};
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let mut state = ready_state_for(actor);
+                state.active_player = actor;
+                state.priority_player = actor;
+                for name in ["Island", "Sol Ring", "Brainstorm", "Island"] {
+                    put(&mut state, actor, name, Zone::Library);
+                }
+                let oracle = put(&mut state, actor, "Thassa's Oracle", Zone::Hand);
+                state.players[actor.index()].mana_pool[crate::mana::ManaColor::U.pool_index()] += 2;
+                step(&mut state, Action::CastSpell(oracle)).unwrap();
+                let mut reached = false;
+                for _ in 0..32 {
+                    match advance_until_decision(&mut state) {
+                        Decision::ChooseEffectTargets { player, .. } => {
+                            assert_eq!(player, actor);
+                            reached = true;
+                            break;
+                        }
+                        Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                        Decision::OrderTriggers { pending, .. } => step(
+                            &mut state,
+                            Action::OrderTriggers((0..pending.len()).collect()),
+                        )
+                        .unwrap(),
+                        other => panic!("Thassa's Oracle fixture reached {other:?}"),
+                    }
+                }
+                assert!(reached, "Thassa's Oracle never offered its look");
+                assert!(matches!(
+                    &state.engine.pending_effect.as_ref().unwrap().choice,
+                    Some(crate::effect::PendingEffectChoice::SelectTargets {
+                        purpose: crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice },
+                        ..
+                    }) if !choice.library_search()
+                ));
+                for observer in 0..2 {
+                    state.library_knowledge[observer][actor.index()].clear();
+                }
+                assert_eq!(
+                    crate::rl::policy_observation_extensions_cube_v1(&state, actor)
+                        .unwrap()
+                        .decision_local_library,
+                    None
+                );
+                let cube = FastActorSessionV1::from_cube_v1_fixture_state(state.clone());
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state);
+                assert!(matches!(
+                    try_encoded_v4(&cube),
+                    Err(FlatActionDecisionSliceErrorV1::HiddenActionReference)
+                ));
+                assert!(matches!(
+                    try_encoded_v4(&frozen),
+                    Err(FlatActionDecisionSliceErrorV1::HiddenActionReference)
+                ));
+            }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_doomsday_pile_keeps_public_graveyard_rows_after_its_library_and_v3_still_refuses() {
+            use crate::engine::{advance_until_decision, step, Action, Decision};
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let mut state = ready_state_for(actor);
+                state.active_player = actor;
+                state.priority_player = actor;
+                for name in ["Island", "Sol Ring", "Brainstorm", "Island"] {
+                    put(&mut state, actor, name, Zone::Library);
+                }
+                let graveyard: Vec<_> = ["Lightning Bolt", "Dark Ritual"]
+                    .into_iter()
+                    .map(|name| put(&mut state, actor, name, Zone::Graveyard))
+                    .collect();
+                let doomsday = put(&mut state, actor, "Doomsday", Zone::Hand);
+                state.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] += 3;
+                step(&mut state, Action::CastSpell(doomsday)).unwrap();
+                loop {
+                    match advance_until_decision(&mut state) {
+                        Decision::ChooseEffectTargets { player, .. } => {
+                            assert_eq!(player, actor);
+                            break;
+                        }
+                        Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                        other => panic!("Doomsday fixture reached {other:?}"),
+                    }
+                }
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                assert!(matches!(
+                    try_encoded_v4(&frozen),
+                    Err(FlatActionDecisionSliceErrorV1::HiddenActionReference)
+                ));
+
+                let cube = FastActorSessionV1::from_cube_v1_fixture_state(state.clone());
+                let search = crate::rl::policy_observation_extensions_cube_v1(&state, actor)
+                    .unwrap()
+                    .decision_local_library
+                    .unwrap();
+                assert_eq!(search.cards.len(), 4);
+                assert!(search
+                    .cards
+                    .iter()
+                    .all(|card| card.stable.zone == Zone::Library));
+                let zones: Vec<Zone> = cube
+                    .current
+                    .as_ref()
+                    .unwrap()
+                    .candidates
+                    .iter()
+                    .map(|candidate| match &candidate.semantic {
+                        ActionSemanticV1::ChooseEffectTarget {
+                            target: crate::rl::TargetRefV1::Object { object },
+                            ..
+                        } => object.zone,
+                        other => panic!("Doomsday candidate {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    zones,
+                    [[Zone::Library; 4].as_slice(), &[Zone::Graveyard; 2]].concat()
+                );
+                let graveyard_order: Vec<u32> = cube.current.as_ref().unwrap().candidates[4..]
+                    .iter()
+                    .map(|candidate| match &candidate.semantic {
+                        ActionSemanticV1::ChooseEffectTarget {
+                            target: crate::rl::TargetRefV1::Object { object },
+                            ..
+                        } => object.arena_id,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                assert_eq!(graveyard_order, [graveyard[0].0, graveyard[1].0]);
+                let (slice, _) = try_encoded_v4(&cube).unwrap();
+                assert_eq!(
+                    slice.active_action_count,
+                    expected(&cube).legal_action_count
+                );
+                assert_full_v4_scoring(&cube);
+
+                // Pick the second Island, then a graveyard card, then the
+                // first offered card three times. Every intermediate decision
+                // keeps the selected prefix, encodes on both the V3 cache and
+                // V4 slice, and scores; the pile ends in pick order.
+                let target_id = |session: &FastActorSessionV1, index: usize| match &session
+                    .current
+                    .as_ref()
+                    .unwrap()
+                    .candidates[index]
+                    .semantic
+                {
+                    ActionSemanticV1::ChooseEffectTarget {
+                        target: crate::rl::TargetRefV1::Object { object },
+                        ..
+                    } => object.clone(),
+                    other => panic!("Doomsday candidate {other:?}"),
+                };
+                let mut cube = cube;
+                let mut picks = Vec::new();
+                for pick in 0..5 {
+                    let count = cube.current.as_ref().unwrap().candidates.len();
+                    let index = match pick {
+                        0 => (0..count)
+                            .filter(|&index| {
+                                let object = target_id(&cube, index);
+                                object.zone == Zone::Library
+                                    && cube
+                                        .state
+                                        .objects
+                                        .get(crate::ids::ObjectId(object.arena_id))
+                                        .name
+                                        == "Island"
+                            })
+                            .nth(1)
+                            .expect("two Islands in the pile"),
+                        1 => (0..count)
+                            .find(|&index| target_id(&cube, index).zone == Zone::Graveyard)
+                            .unwrap(),
+                        _ => 0,
+                    };
+                    picks.push(target_id(&cube, index).arena_id);
+                    let decision = expected(&cube);
+                    cube.step(
+                        decision.episode_id,
+                        decision.step,
+                        u32::try_from(index).unwrap(),
+                    )
+                    .unwrap();
+                    if pick < 4 {
+                        let decision = expected(&cube);
+                        let search =
+                            crate::rl::policy_observation_extensions_cube_v1(&cube.state, actor)
+                                .unwrap()
+                                .decision_local_library
+                                .expect("the pile is still decision-local");
+                        assert!(picks
+                            .iter()
+                            .filter(|&&pick| {
+                                cube.state.objects.get(crate::ids::ObjectId(pick)).zone
+                                    == Zone::Library
+                            })
+                            .all(|&pick| search
+                                .cards
+                                .iter()
+                                .any(|card| card.stable.arena_id == pick)));
+                        cube.flat_policy_observation_v3(decision).unwrap();
+                        try_encoded_v4(&cube).unwrap();
+                        assert_full_v4_scoring(&cube);
+                    }
+                }
+                assert!(cube.state.engine.pending_effect.is_none());
+                let pile: Vec<u32> = cube.state.players[actor.index()]
+                    .library
+                    .iter()
+                    .map(|id| id.0)
+                    .collect();
+                assert_eq!(pile, picks);
+            }
+        }
+
+        /// Scores the session's decision and fills the FlatV7 tensors the
+        /// Cube trainer consumes. The in-game V7 fill must equal both V4
+        /// fills (the scratch tensorizer and the allocating one the stack
+        /// scorer uses).
+        fn v7_tensors(
+            session: &FastActorSessionV1,
+        ) -> Result<
+            crate::native_flat_tensorizer_v2::NativeFlatDecisionTensorV2,
+            crate::native_flat_tensorizer_v2::NativeFlatTensorErrorV2,
+        > {
+            v7_tensors_edited(session, |_| {})
+        }
+
+        /// [`v7_tensors`] after `edit` rewrites the scored action rows.
+        fn v7_tensors_edited(
+            session: &FastActorSessionV1,
+            edit: impl FnOnce(&mut [FlatScorerActionCoreV2]),
+        ) -> Result<
+            crate::native_flat_tensorizer_v2::NativeFlatDecisionTensorV2,
+            crate::native_flat_tensorizer_v2::NativeFlatTensorErrorV2,
+        > {
+            let mut rows = CubeScoringRows::default();
+            let decision = session
+                .encode_current_flat_scoring_decision_owned_v4(
+                    expected(session),
+                    &mut FlatDecisionEncoderV4::default(),
+                    &mut rows.buffers(),
+                )
+                .unwrap();
+            assert_eq!(
+                decision.extensions.cube_flat_action_v1,
+                session.is_cube_v1()
+            );
+            edit(&mut rows.actions);
+            let view = crate::flat_policy_v4::FlatScoringDecisionViewV4::new(
+                crate::flat_policy_v2::FlatScoringDecisionViewV2::new(
+                    &decision.globals,
+                    &rows.objects,
+                    &rows.relations,
+                    &rows.object_subtypes,
+                    &rows.ability_uses,
+                    &rows.goads,
+                    &rows.completed_dungeons,
+                    &rows.effect_subtype_changes,
+                    &rows.context_path_elements,
+                    &rows.actions,
+                    &rows.action_refs,
+                ),
+                &decision.extensions,
+            );
+            let mut tensors =
+                crate::native_flat_tensorizer_v2::NativeFlatDecisionTensorV2::default();
+            let v7 = crate::native_flat_tensorizer_v7::NativeFlatTensorizerV7::default()
+                .fill(view, &mut tensors);
+            let allocating =
+                crate::native_flat_tensorizer_v2::fill_native_flat_decision_tensors_v4(view);
+            let mut scratch_v4 =
+                crate::native_flat_tensorizer_v4::NativeFlatDecisionTensorV4::default();
+            let scratch = crate::native_flat_tensorizer_v4::NativeFlatTensorizerV4::default()
+                .fill(view, &mut scratch_v4);
+            assert_eq!(
+                v7.is_ok(),
+                allocating.is_ok(),
+                "V7 and allocating V4 fills disagree"
+            );
+            assert_eq!(
+                v7.is_ok(),
+                scratch.is_ok(),
+                "V7 and scratch V4 fills disagree"
+            );
+            v7?;
+            assert_eq!(allocating.unwrap(), tensors);
+            assert_eq!(scratch_v4.common, tensors);
+            Ok(tensors)
+        }
+
+        /// Passes and answers with the first legal choice until `stop`
+        /// accepts the engine's next decision.
+        fn drive_until(
+            state: &mut GameState,
+            mut stop: impl FnMut(&crate::engine::Decision) -> bool,
+        ) -> crate::engine::Decision {
+            use crate::engine::{advance_until_decision, step, Action, CastMode, Decision};
+            for _ in 0..64 {
+                let decision = advance_until_decision(state);
+                if stop(&decision) {
+                    return decision;
+                }
+                let action = match decision {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::ChooseCastMode { options, .. } => Action::ChooseCastMode(
+                        *options
+                            .iter()
+                            .find(|mode| **mode == CastMode::Alternative)
+                            .unwrap_or(&options[0]),
+                    ),
+                    Decision::ChooseTargets { legal_targets, .. } => {
+                        Action::ChooseTarget(legal_targets[0])
+                    }
+                    Decision::ChooseEffectTargets { legal_targets, .. } => {
+                        Action::ChooseEffectTarget(legal_targets[0])
+                    }
+                    other => panic!("fixture reached {other:?}"),
+                };
+                step(state, action).unwrap();
+            }
+            panic!("fixture never reached its decision");
+        }
+
+        /// Mox Diamond enters with no land card in its controller's hand: its
+        /// entry choice has the single option "put it into the graveyard".
+        fn lone_mox_diamond_state(actor: PlayerId) -> (GameState, crate::ids::ObjectId) {
+            let mut state = ready_state_for(actor);
+            state.active_player = actor;
+            state.priority_player = actor;
+            let mox = put(&mut state, actor, "Mox Diamond", Zone::Hand);
+            crate::engine::step(&mut state, crate::engine::Action::CastSpell(mox)).unwrap();
+            let decision = drive_until(&mut state, |decision| {
+                matches!(decision, crate::engine::Decision::ChooseEffectOption { .. })
+            });
+            assert!(matches!(
+                decision,
+                crate::engine::Decision::ChooseEffectOption { player, source, option_count: 1 }
+                    if player == actor && source == mox
+            ));
+            (state, mox)
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_single_option_mox_diamond_choice_encodes_applies_and_v3_still_refuses() {
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let (state, mox) = lone_mox_diamond_state(actor);
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                assert!(matches!(
+                    try_encoded_v4(&frozen),
+                    Err(FlatActionDecisionSliceErrorV1::InvalidActionRange)
+                ));
+
+                let mut cube = FastActorSessionV1::from_cube_v1_fixture_state(state);
+                let decision = expected(&cube);
+                assert_eq!(decision.acting_player, actor.into());
+                assert_eq!(decision.legal_action_count, 1);
+                let (slice, _) = try_encoded_v4(&cube).unwrap();
+                assert_eq!(slice.active_action_count, 1);
+                assert_full_v4_scoring(&cube);
+                let tensors = v7_tensors(&cube).unwrap();
+                assert_eq!(tensors.action_features.len(), 195);
+                cube.step(decision.episode_id, decision.step, 0).unwrap();
+                assert_eq!(cube.state.objects.get(mox).zone, Zone::Graveyard);
+            }
+        }
+
+        /// `actor` casts Subtlety for its evoke cost with no mana: the cost
+        /// asks which blue card to exile from hand.
+        fn evoke_pitch_state(actor: PlayerId) -> GameState {
+            let mut state = ready_state_for(actor);
+            state.active_player = actor;
+            state.priority_player = actor;
+            let subtlety = put(&mut state, actor, "Subtlety", Zone::Hand);
+            put(&mut state, actor, "Brainstorm", Zone::Hand);
+            put(&mut state, actor, "Counterspell", Zone::Hand);
+            crate::engine::step(&mut state, crate::engine::Action::CastSpell(subtlety)).unwrap();
+            let decision = drive_until(&mut state, |decision| {
+                matches!(decision, crate::engine::Decision::ChooseCostTargets { .. })
+            });
+            assert!(matches!(
+                decision,
+                crate::engine::Decision::ChooseCostTargets {
+                    player,
+                    cost_kind: crate::engine::CostKind::ExileFromHandV1,
+                    ..
+                } if player == actor
+            ));
+            state
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_exile_from_hand_cost_tensorizes_with_its_own_name_and_v3_still_refuses() {
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let state = evoke_pitch_state(actor);
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                try_encoded_v4(&frozen).unwrap();
+                assert!(matches!(
+                    v7_tensors(&frozen),
+                    Err(crate::native_flat_tensorizer_v2::NativeFlatTensorErrorV2::InvalidActionRange)
+                ));
+
+                let mut cube = FastActorSessionV1::from_cube_v1_fixture_state(state);
+                let decision = expected(&cube);
+                assert_eq!(decision.legal_action_count, 2);
+                assert_full_v4_scoring(&cube);
+                let tensors = v7_tensors(&cube).unwrap();
+                // No frozen cost slot is set for the new kind.
+                for row in tensors.action_features.chunks_exact(195) {
+                    assert!(row[85..96].iter().all(|&value| value == 0.0));
+                }
+                let exiled = cube.state.players[actor.index()].hand.len();
+                cube.step(decision.episode_id, decision.step, 0).unwrap();
+                assert_eq!(cube.state.players[actor.index()].hand.len(), exiled - 1);
+            }
+        }
+
+        /// Agatha's Soul Cauldron has exiled Devoted Druid and put its +1/+1
+        /// counter on `actor`'s Elvish Mystic, which now has the Druid's
+        /// activated abilities.
+        fn cauldron_grant_state(actor: PlayerId) -> (GameState, crate::ids::ObjectId) {
+            use crate::engine::{step, Action, Decision};
+            use crate::state::Target;
+            let mut state = ready_state_for(actor);
+            state.active_player = actor;
+            state.priority_player = actor;
+            let cauldron = put(
+                &mut state,
+                actor,
+                "Agatha's Soul Cauldron",
+                Zone::Battlefield,
+            );
+            let mystic = put(&mut state, actor, "Elvish Mystic", Zone::Battlefield);
+            let druid = put(
+                &mut state,
+                actor.opponent(),
+                "Devoted Druid",
+                Zone::Graveyard,
+            );
+            step(&mut state, Action::ActivateAbility(cauldron, 0)).unwrap();
+            let mut wanted = [Target::Object(druid), Target::Object(mystic)].into_iter();
+            for _ in 0..40 {
+                match crate::engine::advance_until_decision(&mut state) {
+                    Decision::ChooseTargets { .. } => {
+                        step(&mut state, Action::ChooseTarget(wanted.next().unwrap())).unwrap()
+                    }
+                    Decision::ChooseEffectTargets { .. } => step(
+                        &mut state,
+                        Action::ChooseEffectTarget(wanted.next().unwrap()),
+                    )
+                    .unwrap(),
+                    Decision::CastSpellOrPass { .. }
+                        if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+                    {
+                        break
+                    }
+                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    other => panic!("Cauldron fixture reached {other:?}"),
+                }
+            }
+            assert_eq!(state.objects.get(druid).zone, Zone::Exile);
+            assert_eq!(state.objects.get(mystic).counters.plus1_plus1, 1);
+            state.active_player = actor;
+            state.priority_player = actor;
+            state.objects.get_mut(mystic).tapped = true;
+            (state, mystic)
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_granted_ability_tensorizes_its_donor_and_v3_still_refuses() {
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let (state, mystic) = cauldron_grant_state(actor);
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                try_encoded_v4(&frozen).unwrap();
+                assert!(matches!(
+                    v7_tensors(&frozen),
+                    Err(crate::native_flat_tensorizer_v2::NativeFlatTensorErrorV2::ActionReferenceShape)
+                ));
+
+                let mut cube = FastActorSessionV1::from_cube_v1_fixture_state(state);
+                let decision = expected(&cube);
+                let granted = cube
+                    .current
+                    .as_ref()
+                    .unwrap()
+                    .candidates
+                    .iter()
+                    .position(|candidate| {
+                        matches!(
+                            &candidate.semantic,
+                            ActionSemanticV1::ActivateAbility {
+                                source,
+                                granted_ability: crate::rl::GrantedAbilityPublicV1(Some(_)),
+                                ..
+                            } if source.arena_id == mystic.0
+                        )
+                    })
+                    .expect("the Mystic has a granted activated ability");
+                assert_full_v4_scoring(&cube);
+                let tensors = v7_tensors(&cube).unwrap();
+                assert_eq!(
+                    tensors.action_features.len(),
+                    195 * usize::try_from(decision.legal_action_count).unwrap()
+                );
+                // The granted row's references are the source (role 0), then
+                // the donor (role 2), with their own card tokens.
+                let granted_refs: Vec<usize> = tensors
+                    .action_ref_action_indices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &index)| usize::try_from(index).unwrap() == granted)
+                    .map(|(position, _)| position)
+                    .collect();
+                assert_eq!(granted_refs.len(), 2);
+                let (source_ref, donor_ref) = (granted_refs[0], granted_refs[1]);
+                let role = |position: usize| {
+                    tensors.action_ref_features[position * 25..position * 25 + 10]
+                        .iter()
+                        .position(|&value| value == 1.0)
+                        .unwrap()
+                };
+                assert_eq!((role(source_ref), role(donor_ref)), (0, 2));
+                let donor = match &cube.current.as_ref().unwrap().candidates[granted].semantic {
+                    ActionSemanticV1::ActivateAbility {
+                        granted_ability: crate::rl::GrantedAbilityPublicV1(Some((donor, _))),
+                        ..
+                    } => donor.clone(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    tensors.action_ref_card_ids[source_ref],
+                    i64::from(flat_card_token_v2(cube.state.objects.get(mystic).card_def))
+                );
+                assert_eq!(
+                    tensors.action_ref_card_ids[donor_ref],
+                    i64::from(flat_card_token_v2(donor.card_db_id))
+                );
+                // Malformed local and granted indices are refused.
+                for edit in [
+                    (|row: &mut FlatScorerActionCoreV2| row.number = -1)
+                        as fn(&mut FlatScorerActionCoreV2),
+                    |row| row.number = 65_536,
+                    |row| row.ability_index = 0,
+                    |row| row.ability_index = u8::MAX,
+                ] {
+                    assert!(matches!(
+                        v7_tensors_edited(&cube, |actions| edit(&mut actions[granted])),
+                        Err(crate::native_flat_tensorizer_v2::NativeFlatTensorErrorV2::InvalidActionRange)
+                    ));
+                }
+                cube.step(
+                    decision.episode_id,
+                    decision.step,
+                    u32::try_from(granted).unwrap(),
+                )
+                .unwrap();
             }
         }
 
