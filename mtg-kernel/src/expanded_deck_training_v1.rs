@@ -5222,15 +5222,8 @@ fn execute_update_inner_v1(
     }
     update_backend.require_compiled_v1()?;
     loss_selection.validate_v1()?;
-    validate_update_training_math_v1(
-        training_math,
-        update_backend,
-        &loss_selection,
-        line_b.is_some(),
-        e_supported.is_some() || soft_q.is_some() || search_targets.is_some() || ex1.is_some(),
-    )?;
-    // The fixed-tree backward (opt-in prototype) is the plain CPU GAE
-    // update's only, refused before any input is read.
+    // Diagnose an incompatible v2 command before validating its shared
+    // portable-math settings or opening any input.
     if backward_execution.is_fixed_tree_v1() {
         ensure(
             training_math == TrainingMathV1::PortableV1,
@@ -5252,6 +5245,13 @@ fn execute_update_inner_v1(
              net-8 learner, without line (b), E, SQ1, search targets or EX1",
         )?;
     }
+    validate_update_training_math_v1(
+        training_math,
+        update_backend,
+        &loss_selection,
+        line_b.is_some(),
+        e_supported.is_some() || soft_q.is_some() || search_targets.is_some() || ex1.is_some(),
+    )?;
     if let Some(options) = &ex1 {
         options.validate_v1()?;
         ensure(

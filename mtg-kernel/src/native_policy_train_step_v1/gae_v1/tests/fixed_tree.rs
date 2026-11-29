@@ -432,3 +432,42 @@ fn arithmetic_v2_cpu_cuda_full_step() {
         assert_eq!(state_bits(&gpu), state_bits(&cpu));
     }
 }
+
+/// Engineering matrix with enough non-padding leaves to enlist all 32
+/// workers. Run twice in fresh processes under the admitted CPU layout.
+#[test]
+#[ignore = "bounded worker matrix for arithmetic_v2 qualification"]
+fn arithmetic_v2_all_32_worker_counts() {
+    use sha2::Digest;
+    let base = model();
+    let fixture = Fixture::capture_mode(&base, ForwardActivationModeV1::KernelDeterministicTanh);
+    let steps = many_substeps(&fixture, 1025);
+    let batch = physical_groups(&steps);
+    let mut start = NativePolicyValueTrainStateV1::new_v1(base).unwrap();
+    start.set_training_math_v1(TrainingMathV1::PortableV1);
+    let mut expected = None;
+    for workers in 1..=32 {
+        let mut cpu = start.clone();
+        let result = fixed_tree_step(&mut cpu, &batch, workers).unwrap();
+        assert_eq!(
+            take_effective_update_workers_for_test_v1(),
+            (workers, workers)
+        );
+        let mut hash = sha2::Sha256::new();
+        for tensor in result.gradients {
+            for value in tensor.values {
+                hash.update(value.to_le_bytes());
+            }
+        }
+        hash.update(result.scorer_bias_gauge.raw_gradient_residual.to_le_bytes());
+        hash.update(result.loss.to_le_bytes());
+        hash.update(cpu.state_sha256_v1().unwrap());
+        let observed = format!("{:x}", hash.finalize());
+        if let Some(reference) = &expected {
+            assert_eq!(reference, &observed, "{workers} workers");
+        } else {
+            eprintln!("arithmetic_v2 all-32 fingerprint {observed}");
+            expected = Some(observed);
+        }
+    }
+}

@@ -4113,12 +4113,27 @@ fn arithmetic_v2_width128_cpu_reference() {
     }
     let snapshot = cpu.snapshot_v1().unwrap();
     let payload = encode_native_train_state_payload_wide_v1(&snapshot).unwrap();
-    eprintln!(
-        "arithmetic_v2 width128 logits {:?} gradient {:x} state {:?} payload {:x}",
+    assert_eq!(
         capture.logits_sha256,
-        grad.finalize(),
+        [
+            91, 213, 102, 45, 209, 70, 67, 248, 123, 239, 11, 182, 210, 75, 74, 43, 100, 189, 34,
+            136, 145, 200, 96, 146, 145, 254, 61, 62, 134, 253, 152, 100
+        ]
+    );
+    assert_eq!(
+        format!("{:x}", grad.finalize()),
+        "c6cae018eb2de7e5420c0ddc73f9527723a85539391e73c508bf9f9ed8054cf3"
+    );
+    assert_eq!(
         cpu.state_sha256_v1().unwrap(),
-        Sha256::digest(&payload.bytes)
+        [
+            188, 110, 13, 67, 2, 25, 37, 125, 158, 54, 99, 134, 84, 179, 110, 253, 66, 125, 84,
+            193, 76, 201, 130, 102, 97, 70, 176, 20, 20, 144, 236, 235
+        ]
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&payload.bytes)),
+        "e6180811befc87087f12aa6707b0b4c0f16135e84eb9e1c910c2f7009b37959e"
     );
 }
 

@@ -932,10 +932,13 @@ fn arithmetic_v2_survives_both_checkpoint_formats() {
     saved.loss_identity = super::super::GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1.into();
     let json = json_v1(&saved);
     let binary = encode_v1(&saved).unwrap();
-    eprintln!(
-        "arithmetic_v2 fixture checkpoint JSON {:x} binary {:x}",
-        sha2::Sha256::digest(&json),
-        sha2::Sha256::digest(&binary)
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(&json)),
+        "8ca2a591685e259bbe1d33173a2f0b5e5f6a39503e862808b10218a0b035a4da"
+    );
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(&binary)),
+        "b41c3137cd1f499833730e1a4b553dffff09079b13539dc892c10ee63e087a34"
     );
     for bytes in [&json, &binary] {
         assert_eq!(

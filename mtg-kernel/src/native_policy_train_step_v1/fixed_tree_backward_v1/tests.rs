@@ -249,7 +249,7 @@ fn fixed_tree_v1(
 fn the_chunk_size_is_a_constant_of_the_contract() {
     // The identity names the size (the module asserts the two agree).
     assert!(FIXED_TREE_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1
-        .ends_with(&format!("fixed-tree-rows{FIXED_TREE_CHUNK_ROWS_V1}-v1")));
+        .ends_with(&format!("binary32-pairwise-{FIXED_TREE_CHUNK_ROWS_V1}")));
     for (rows, chunks) in [
         (0, 0),
         (1, 1),

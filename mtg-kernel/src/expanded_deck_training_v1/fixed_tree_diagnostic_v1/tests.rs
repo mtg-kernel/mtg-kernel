@@ -57,15 +57,25 @@ fn the_diagnostic_reproduces_both_updates_and_writes_nothing() {
     let report = diagnose_fixed_tree_v1(sequential_command, options).unwrap();
     assert!(snapshot(&root) == before, "the diagnostic changed a file");
 
-    eprintln!(
-        "arithmetic_v2 synthetic pins {}",
-        json!({
+    // Guarded portable CPU capture on the same three complete games.
+    let pins = json!({
         "logits":report["logits_and_values_sha256"][1],
         "gradient":report["difference"]["gradient"]["buffer_sha256"][1],
         "parameters":report["difference"]["parameters_after_step"]["buffer_sha256"][1],
         "first":report["difference"]["first_moments_after_step"]["buffer_sha256"][1],
         "second":report["difference"]["second_moments_after_step"]["buffer_sha256"][1],
-        "state":report["fixed_tree"]["at_threads"]["after_state_sha256"]})
+        "state":report["fixed_tree"]["at_threads"]["after_state_sha256"],
+    });
+    assert_eq!(
+        pins,
+        json!({
+                "first": "1def3777c2bddc142347891f30c749b56e5fafe74c80af89dd1e8b72b4390fd4",
+                "gradient": "01f7f81d24672720b7bcd35e982bfc78b4816d4d66c2338b3eb41159252ae922",
+                "logits": "726c250afc35d7cebb17ea9ebea79e48c4333e6e0d0315beecd7adf217c7abce",
+                "parameters": "a5c95da9a3e0ab6695f5138df57677dd5e2e68e806d97c836e811ffd65a8aae6",
+                "second": "36d6e4069eec0645432d8742eb8a09f1f2f1bdfd820a883f6a8514fa0147a997",
+                "state": "42c965789e410581ed6ab2cc0d3763cb6ccb2e2f8a5dc4db7aea5d52e5e9769e"
+        })
     );
     assert_eq!(report["schema"], "mtg-kernel-fixed-tree-diagnostic/v1");
     assert_eq!(report["threads"], 3);
