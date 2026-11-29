@@ -173,6 +173,7 @@ TRAINING_REFERENCE_EXCLUSIONS = {
     "flat_policy_v2": "action-surface contract: decision views and buffers, not update arithmetic",
     "flat_policy_v3": "action-surface contract: decision encoder and views, not update arithmetic",
     "flat_policy_v4": "action-surface contract: decision encoder and views, not update arithmetic",
+    "flat_policy_v6": "FlatV9 observation contract: column widths, sanitizer and views, not update arithmetic",
     "kernel_native_search_opponent_v1": "opponent policy for collection",
     "native_ladder_opponent_v1": "opponent policy for collection",
     "native_population_opponent_v1": "opponent policy for collection",

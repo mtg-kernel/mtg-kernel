@@ -1903,6 +1903,26 @@ mod tests {
             }
         }
 
+        /// Limited schema 6 (`rl::canonical_effect_rows_v1` on the CubeV1
+        /// extension) offers the CubeV1 fast session's rows, row for row.
+        fn assert_schema_6_rows_match(session: &FastActorSessionV1) {
+            let json =
+                crate::rl_session::RlEpisodeSessionV1::from_fast_session_with_effect_rows_for_test(
+                    session, true,
+                );
+            let crate::rl_session::RlSessionResponseV1::Decision(decision) =
+                json.current_response()
+            else {
+                panic!("schema 6 must present the same decision");
+            };
+            let rows: Vec<ActionSemanticV1> = decision
+                .legal_actions
+                .iter()
+                .map(|action| action.semantic.clone())
+                .collect();
+            assert_eq!(rows, session.diagnostic_current_action_semantics().unwrap());
+        }
+
         fn assert_full_v4_scoring(session: &FastActorSessionV1) {
             let decision = expected(session);
             let actor = session.current.as_ref().unwrap().actor;
@@ -2072,6 +2092,7 @@ mod tests {
                 );
                 cube.flat_policy_observation_v4(decision).unwrap();
                 assert_full_v4_scoring(&cube);
+                assert_schema_6_rows_match(&cube);
 
                 // The chosen card goes through the binding: it leaves the
                 // search and the spell finishes resolving.
@@ -2274,6 +2295,7 @@ mod tests {
                     expected(&cube).legal_action_count
                 );
                 assert_full_v4_scoring(&cube);
+                assert_schema_6_rows_match(&cube);
 
                 // Pick the second Island, then a graveyard card, then the
                 // first offered card three times. Every intermediate decision
@@ -2501,6 +2523,7 @@ mod tests {
                 let (slice, _) = try_encoded_v4(&cube).unwrap();
                 assert_eq!(slice.active_action_count, 1);
                 assert_full_v4_scoring(&cube);
+                assert_schema_6_rows_match(&cube);
                 let tensors = v7_tensors(&cube).unwrap();
                 assert_eq!(tensors.action_features.len(), 195);
                 cube.step(decision.episode_id, decision.step, 0).unwrap();
@@ -2548,6 +2571,7 @@ mod tests {
                 let decision = expected(&cube);
                 assert_eq!(decision.legal_action_count, 2);
                 assert_full_v4_scoring(&cube);
+                assert_schema_6_rows_match(&cube);
                 let tensors = v7_tensors(&cube).unwrap();
                 // No frozen cost slot is set for the new kind.
                 for row in tensors.action_features.chunks_exact(195) {
@@ -2642,6 +2666,7 @@ mod tests {
                     })
                     .expect("the Mystic has a granted activated ability");
                 assert_full_v4_scoring(&cube);
+                assert_schema_6_rows_match(&cube);
                 let tensors = v7_tensors(&cube).unwrap();
                 assert_eq!(
                     tensors.action_features.len(),
