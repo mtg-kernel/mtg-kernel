@@ -1124,6 +1124,10 @@ impl HarnessSurfaceV2 {
     /// the final fall-through) and duplicating a log call at each one would
     /// be exactly the kind of easy-to-miss-one-spot instrumentation this
     /// investigation doesn't want.
+    ///
+    /// One call is one decision-driver call: the engine work of every pass of
+    /// the loop below, including decisions this surface answers itself, is
+    /// bounded together by `step_bound_v1`.
     pub fn next_decision(&mut self, state: &mut GameState) -> SurfaceDecision {
         self.next_decision_with_stack_cap(state, None)
     }
@@ -1133,7 +1137,9 @@ impl HarnessSurfaceV2 {
         state: &mut GameState,
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
-        let sd = self.next_decision_inner(state, max_stack_objects);
+        let sd = crate::step_bound_v1::drive(state, |state| {
+            self.next_decision_inner(state, max_stack_objects)
+        });
         if self.debug_surface_walk {
             eprintln!(
                 "SURFACE_WALK SURFACED {sd:?} {}",
@@ -1149,6 +1155,11 @@ impl HarnessSurfaceV2 {
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
         self.engine_window = None;
+        // Every pass through this loop after the first follows a transition
+        // this surface made itself, with no player choice. A position that
+        // repeats among them is a mandatory loop (104.4b): a draw. See
+        // `mandatory_loop_v1`.
+        let mut forced_loop = crate::mandatory_loop_v1::ForcedLoopDetectorV1::default();
         'decisions: loop {
             if let Some(sd) = self.next_blockers_subdecision(state) {
                 return sd;
@@ -1159,9 +1170,15 @@ impl HarnessSurfaceV2 {
             if let Some(sd) = self.next_optional_cost_subdecision() {
                 return sd;
             }
+            if state.mandatory_loop_draw_v1.is_none() && state.engine.halted.is_none() {
+                if let Some(draw) = forced_loop.observe(state, || self.public_context()) {
+                    state.mandatory_loop_draw_v1 = Some(draw);
+                    return SurfaceDecision::Decision(Decision::GameOver { winner: None });
+                }
+            }
 
             let before = self.suppression_state_hash(state);
-            let decision = engine::advance_until_decision(state);
+            let decision = engine::advance_until_decision_in_driver_v1(state);
             let decision = engine::apply_stack_size_cap(state, decision, max_stack_objects);
             if self.debug_surface_walk {
                 eprintln!(
