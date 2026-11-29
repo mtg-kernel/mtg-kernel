@@ -361,19 +361,30 @@ fn attach_v1(
             std::ffi::OsStr::new(&stage_name),
             &paths.name,
         )
-        .map_err(|error| {
-            if error.kind()
-                == crate::durable_publication_v1::DurablePublicationErrorKindV1::FinalCollision
-            {
-                "output directory already exists".to_owned()
-            } else {
-                error.to_string()
+        .map_err(|error| match error {
+            crate::durable_move_publication_v2::DirectoryMoveErrorV2::NotMoved(error) => {
+                if error.kind()
+                    == crate::durable_publication_v1::DurablePublicationErrorKindV1::FinalCollision
+                {
+                    "output directory already exists".to_owned()
+                } else {
+                    error.to_string()
+                }
             }
+            crate::durable_move_publication_v2::DirectoryMoveErrorV2::MovedUnsynced {
+                final_path,
+                error,
+            } => format!(
+                "{ATTACH_MOVED_UNSYNCED_V1}: {} holds the verified checkpoint, but its parent                  sync failed ({error}), so its durability is uncertain; it was kept",
+                final_path.display()
+            ),
         })?;
         Ok(staged.sha256)
     })();
     let sha256 = match published {
         Ok(sha256) => sha256,
+        // The verified output is in place: keep it and say so.
+        Err(error) if error.starts_with(ATTACH_MOVED_UNSYNCED_V1) => return Err(error),
         Err(error) => {
             let cleanup = fs::remove_dir_all(&stage)
                 .map_err(|cleanup| format!("cleanup of {} failed: {cleanup}", stage.display()))
@@ -399,6 +410,9 @@ fn attach_v1(
 
 /// The checkpoint file `attach` writes in its output directory.
 const ATTACH_OUTPUT_FILE_V1: &str = "card_semantics.json";
+/// Start of the error when the output was published but its parent sync
+/// failed; that output is kept, never cleaned up.
+const ATTACH_MOVED_UNSYNCED_V1: &str = "attach published its output but could not sync it";
 /// Prefix of `attach`'s hidden staging directories beside the output. One
 /// left by an interrupted attach is never reused and may be deleted by hand.
 const ATTACH_STAGE_PREFIX_V1: &str = ".cse1-attach-";
@@ -1649,6 +1663,30 @@ mod tests {
             [format!("{ATTACH_STAGE_PREFIX_V1}interrupted")]
         );
         assert_eq!(entries(&retried, ""), ["card_semantics.json"]);
+        // A parent sync failure after the move keeps the published, verified
+        // output and reports its uncertain durability; no stage remains.
+        let unsynced = root.join("unsynced");
+        crate::durable_move_publication_v2::FAIL_DIRECTORY_SYNC_FOR_TEST
+            .with(|fail| fail.set(true));
+        let error = attach_json_v1(&v9, &config, &unsynced).unwrap_err();
+        crate::durable_move_publication_v2::FAIL_DIRECTORY_SYNC_FOR_TEST
+            .with(|fail| fail.set(false));
+        assert!(error.starts_with(ATTACH_MOVED_UNSYNCED_V1), "{error}");
+        assert!(error.contains("durability is uncertain"), "{error}");
+        assert_eq!(entries(&unsynced, ""), ["card_semantics.json"]);
+        assert_eq!(
+            read_checkpoint_v1(&PinnedFileV1 {
+                path: unsynced.join("card_semantics.json"),
+                sha256: ok["card_semantics"]["sha256"].as_str().unwrap().to_owned(),
+            })
+            .unwrap()
+            .card_semantics,
+            saved.card_semantics
+        );
+        assert_eq!(
+            entries(&root, ATTACH_STAGE_PREFIX_V1),
+            [format!("{ATTACH_STAGE_PREFIX_V1}interrupted")]
+        );
         // A competing empty output directory is refused, never replaced:
         // present before attach, or created just before its final move.
         for (label, hook) in [
