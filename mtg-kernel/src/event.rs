@@ -6328,6 +6328,12 @@ fn materialize_event_v1(
             let source_has_deathtouch = d.amount > 0
                 && historical.map_or_else(
                     || {
+                        #[cfg(feature = "eternal-fixtures")]
+                        if let Some(deathtouch) =
+                            crate::eternal_e5a_v1::phasing::last_known_deathtouch(state, d.source)
+                        {
+                            return deathtouch;
+                        }
                         state.objects.try_get(d.source).is_some()
                             && crate::engine::has_effective_keyword(
                                 state,

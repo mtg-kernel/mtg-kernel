@@ -2056,6 +2056,25 @@ const WARP_EXILE_TRIGGER: TriggeredAbilityDef = TriggeredAbilityDef {
     ..etb_trigger(warp_exile_effect)
 };
 
+/// The current beginning-of-end-step marker must be the first after this
+/// unearthed incarnation entered. Phasing does not insert a zone move.
+fn first_unearth_end_step(state: &GameState, object: ObjectId) -> bool {
+    let mut saw_end_step = false;
+    for event in state.engine.event_history.iter().rev() {
+        match event {
+            CommittedEvent::BeginningEndStep { .. } if saw_end_step => return false,
+            CommittedEvent::BeginningEndStep { .. } => saw_end_step = true,
+            CommittedEvent::ZoneChange {
+                object: moved, to, ..
+            } if *moved == object => {
+                return saw_end_step && *to == Zone::Battlefield;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn warp_exile_effect() -> EffectOp {
     EffectOp::BindWarpExileToTriggerSource
 }
@@ -6960,7 +6979,59 @@ fn triggers_from_events(
         state, events,
     ));
     #[cfg(feature = "eternal-fixtures")]
-    new_triggers.extend(crate::eternal_cards_v1::delayed_triggers(state, events));
+    {
+        new_triggers.extend(crate::eternal_cards_v1::delayed_triggers(state, events));
+        if events
+            .iter()
+            .any(|event| matches!(event, CommittedEvent::BeginningEndStep { .. }))
+        {
+            // Unearth creates a delayed ability. Phasing and ability loss do
+            // not prevent it from triggering at the due step. The effect
+            // checks battlefield presence and incarnation on resolution.
+            let phased = crate::eternal_e5a_v1::phasing::records(state)
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.object.object,
+                        row.object.zone_change_count,
+                        row.controller,
+                    )
+                });
+            let without_abilities = state.players.iter().flat_map(|player| {
+                player.battlefield.iter().copied().filter_map(|object| {
+                    let card = state.objects.get(object);
+                    (card.v4.unearthed_v1
+                        && !crate::continuous_characteristics_v1::printed_abilities_active(
+                            state, object,
+                        ))
+                    .then_some((
+                        object,
+                        card.zone_change_count,
+                        card.controller,
+                    ))
+                })
+            });
+            for (object, zone_change_count, controller) in phased.chain(without_abilities) {
+                if state.objects.get(object).v4.unearthed_v1
+                    && first_unearth_end_step(state, object)
+                {
+                    let mut source = AbilitySourceContractV4::capture(state, object);
+                    source.zone = Zone::Battlefield;
+                    new_triggers.push(crate::eternal_cards_v1::delayed_trigger(
+                        source,
+                        controller,
+                        EffectOp::WarpExileBoundObject {
+                            object: EffectObjectBinding {
+                                object,
+                                expected_zone: Zone::Battlefield,
+                                expected_zone_change_count: zone_change_count,
+                            },
+                        },
+                    ));
+                }
+            }
+        }
+    }
 
     uses.sort_by_key(|entry| (entry.source.object, entry.ability_index));
     state.trigger_uses_v1 = (!uses.is_empty()).then_some(uses);
@@ -7748,7 +7819,7 @@ fn trigger_matches(
         (
             TriggerCondition::BeginningEndStepAfterUnearth,
             CommittedEvent::BeginningEndStep { .. },
-        ) => state.objects.get(source).v4.unearthed_v1,
+        ) => state.objects.get(source).v4.unearthed_v1 && first_unearth_end_step(state, source),
         (
             TriggerCondition::BeginningControllerEndStepIfDescended,
             CommittedEvent::BeginningEndStep { active_player, .. },

@@ -2637,7 +2637,7 @@ fn prune(state: &mut GameState, events: &[CommittedEvent]) {
         .ice_counters
         .iter()
         .copied()
-        .filter(|(link, _)| link_live_in(state, *link, Zone::Battlefield))
+        .filter(|(link, _)| crate::state::battlefield_incarnation_holds(state, *link))
         .collect::<Vec<_>>();
     let mazed = battlefield_links(&e7a.mazed);
     let stripped = battlefield_links(&e7a.stripped);
