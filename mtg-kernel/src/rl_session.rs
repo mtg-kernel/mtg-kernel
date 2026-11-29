@@ -8618,6 +8618,8 @@ impl FastActorSessionV1 {
         &self,
         expected: FastActorDecisionV1,
     ) -> Result<ObservationV5, FlatActionDecisionSliceErrorV1> {
+        #[cfg(feature = "engine-ir-counters")]
+        let _observation = crate::engine_ir_counters::Region::start(4);
         let current = self
             .current
             .as_ref()
@@ -8650,6 +8652,8 @@ impl FastActorSessionV1 {
         &self,
         expected: FastActorDecisionV1,
     ) -> Result<ObservationV5, FlatActionDecisionSliceErrorV1> {
+        #[cfg(feature = "engine-ir-counters")]
+        let _observation = crate::engine_ir_counters::Region::start(4);
         let current = self
             .current
             .as_ref()
