@@ -1795,7 +1795,7 @@ pub enum ActionSemanticV1 {
         option_count: u16,
         option_text: String,
     },
-    /// One option of Alter Reality's color-word replacement menu (design Â§4.5):
+    /// One option of Alter Reality's color-word replacement menu (design §4.5):
     /// `stage` is `from` (five colors in WUBRG order) or `to` (the four other
     /// colors in WUBRG order, with `from` naming the chosen old color word).
     ChooseTextColorWordV1 {

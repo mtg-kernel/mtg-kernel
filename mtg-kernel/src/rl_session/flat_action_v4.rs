@@ -2189,46 +2189,53 @@ mod tests {
                 let island0 = put(&mut seed, actor, "Island", Zone::Library);
                 let lightning = put(&mut seed, actor, "Lightning Bolt", Zone::Library);
                 let island1 = put(&mut seed, actor, "Island", Zone::Library);
-                let tensors =
-                    [[island0, lightning, island1], [island1, lightning, island0]].map(|library| {
-                        let mut state = seed.clone();
-                        state.players[actor.index()].library = library.to_vec();
-                        state.reveal_library_top(actor, actor, 1);
-                        resolve_vampiric_tutor_search(&mut state, actor);
-                        let session = FastActorSessionV1::from_cube_v1_fixture_state(state);
-                        let mut rows = CubeScoringRows::default();
-                        let decision = session
-                            .encode_current_flat_scoring_decision_owned_v4(
-                                expected(&session),
-                                &mut FlatDecisionEncoderV4::default(),
-                                &mut rows.buffers(),
-                            )
-                            .unwrap();
-                        let view = FlatScoringDecisionViewV4::new(
-                            FlatScoringDecisionViewV2::new(
-                                &decision.globals,
-                                &rows.objects,
-                                &rows.relations,
-                                &rows.object_subtypes,
-                                &rows.ability_uses,
-                                &rows.goads,
-                                &rows.completed_dungeons,
-                                &rows.effect_subtype_changes,
-                                &rows.context_path_elements,
-                                &rows.actions,
-                                &rows.action_refs,
-                            ),
-                            &decision.extensions,
-                        );
-                        let mut tensor = NativeFlatDecisionTensorV2::default();
-                        let mut pairing = Vec::new();
-                        NativeFlatTensorizerV8::default()
-                            .fill(view, &mut tensor, &mut pairing)
-                            .unwrap();
-                        assert!(tensor.action_ref_node_indices.len() >= library.len());
-                        (tensor, pairing)
-                    });
+                // The known Island stays at the same visible position. Only
+                // its private ID and the hidden slots around it change.
+                let tensors = [
+                    [lightning, island0, island1],
+                    [lightning, island1, island0],
+                    [island1, island0, lightning],
+                ]
+                .map(|library| {
+                    let mut state = seed.clone();
+                    state.players[actor.index()].library = library.to_vec();
+                    state.reveal_library_position(actor, actor, 1);
+                    resolve_vampiric_tutor_search(&mut state, actor);
+                    let session = FastActorSessionV1::from_cube_v1_fixture_state(state);
+                    let mut rows = CubeScoringRows::default();
+                    let decision = session
+                        .encode_current_flat_scoring_decision_owned_v4(
+                            expected(&session),
+                            &mut FlatDecisionEncoderV4::default(),
+                            &mut rows.buffers(),
+                        )
+                        .unwrap();
+                    let view = FlatScoringDecisionViewV4::new(
+                        FlatScoringDecisionViewV2::new(
+                            &decision.globals,
+                            &rows.objects,
+                            &rows.relations,
+                            &rows.object_subtypes,
+                            &rows.ability_uses,
+                            &rows.goads,
+                            &rows.completed_dungeons,
+                            &rows.effect_subtype_changes,
+                            &rows.context_path_elements,
+                            &rows.actions,
+                            &rows.action_refs,
+                        ),
+                        &decision.extensions,
+                    );
+                    let mut tensor = NativeFlatDecisionTensorV2::default();
+                    let mut pairing = Vec::new();
+                    NativeFlatTensorizerV8::default()
+                        .fill(view, &mut tensor, &mut pairing)
+                        .unwrap();
+                    assert!(tensor.action_ref_node_indices.len() >= library.len());
+                    (tensor, pairing)
+                });
                 assert_eq!(tensors[0], tensors[1]);
+                assert_eq!(tensors[0], tensors[2]);
             }
         }
 
