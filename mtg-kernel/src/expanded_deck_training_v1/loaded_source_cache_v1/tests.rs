@@ -913,6 +913,23 @@ fn a_flat_v8_checkpoint_converts_to_a_loadable_flat_v9_genesis() {
         hex(&state.state_sha256_v1().unwrap()),
         written.provenance.child_state_sha256
     );
+    let mut invalid = written.parent;
+    invalid.card_db_hash = "0000000000000000".into();
+    let bad_registry = publish_json(&root, "bad-registry.json", &invalid).unwrap();
+    let invalid_output = root.join("invalid-v9.json");
+    assert!(write_v9_checkpoint_v1(&bad_registry, &invalid_output)
+        .err()
+        .unwrap()
+        .contains("registry differs"));
+    invalid.card_db_hash = format!("{KERNEL_CARDDB_HASH:016x}");
+    invalid.gae_lambda_bits = Some(f32::NAN.to_bits());
+    let bad_loss = publish_json(&root, "bad-loss.json", &invalid).unwrap();
+    assert!(write_v9_checkpoint_v1(&bad_loss, &invalid_output)
+        .err()
+        .unwrap()
+        .contains("checkpoint GAE scalars"));
+    assert!(!invalid_output.exists());
+
     // Only a FlatV8 parent converts.
     assert!(write_v9_checkpoint_v1(&written.pin, &root.join("v9b").join("c.json")).is_err());
     let v4_pin = flat_sources_v1(&temp_root("flat-v9-genesis-v4"))
@@ -923,5 +940,82 @@ fn a_flat_v8_checkpoint_converts_to_a_loadable_flat_v9_genesis() {
         .checkpoint
         .unwrap();
     assert!(write_v9_checkpoint_v1(&v4_pin, &root.join("v9c").join("c.json")).is_err());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn fresh_flat_v9_portable_genesis_restores_with_zero_adam_state() {
+    use crate::expanded_deck_training_v1::flat_v9_conversion_v1::{
+        write_flat_v9_portable_genesis_v1, write_flat_v9_receipt_v1,
+        FlatV9PortableGenesisRequestV1, V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1,
+    };
+    use crate::expanded_deck_training_v1::initialize_any_math_v1;
+    use crate::native_flat_tensorizer_v9::{
+        FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
+    };
+
+    let root = temp_root("flat-v9-portable-genesis");
+    let source = fresh_source_with_v1(
+        &root,
+        crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V4,
+    );
+    let output = root.join("v9").join("checkpoint.json");
+    let mut request = FlatV9PortableGenesisRequestV1 {
+        schema: V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1.into(),
+        source: source.clone(),
+        output_checkpoint: output.clone(),
+    };
+    let receipt = write_flat_v9_portable_genesis_v1(&request).unwrap();
+    let checkpoint_pin: PinnedFileV1 =
+        serde_json::from_value(receipt["checkpoint"].clone()).unwrap();
+    let bytes = fs::read(&output).unwrap();
+    assert_eq!(checkpoint_pin.sha256, sha(&bytes));
+    let saved: ExpandedCheckpointV1 = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved.loss_identity, GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1);
+    assert_eq!(saved.gamma_bits, Some(1.0_f32.to_bits()));
+    assert_eq!(saved.gae_lambda_bits, Some(0.9_f32.to_bits()));
+    assert_eq!(saved.entropy_coefficient_bits, Some(0));
+    assert_eq!(saved.learning_rate_bits, LEARNING_RATE.to_bits());
+    assert_eq!(saved.value_coefficient_bits, VALUE_COEFFICIENT.to_bits());
+    assert!(saved.trajectories.is_empty());
+
+    let v9_source = ExpandedModelSourceV1 {
+        feature_transfer: FrozenPlayObservationTransferV3 {
+            expected_feature_contract_digest: FEATURE_CONTRACT_DIGEST_V9.into(),
+            expected_feature_encoding_digest: FEATURE_ENCODING_DIGEST_V9.into(),
+        },
+        checkpoint: Some(checkpoint_pin),
+        ..source
+    };
+    let (policy, state) = initialize_any_math_v1(&v9_source).unwrap();
+    assert_eq!(
+        policy.feature_identity_v1(),
+        crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V9
+    );
+    assert_eq!(policy.training_math_v1(), TrainingMathV1::PortableV1);
+    assert_eq!(hex(&state.state_sha256_v1().unwrap()), saved.state_sha256);
+    let snapshot = state.snapshot_v1().unwrap();
+    assert_eq!(snapshot.parameters.len(), 37);
+    assert_eq!(snapshot.adam_step, 0);
+    for tensor in snapshot
+        .first_moments
+        .iter()
+        .chain(&snapshot.second_moments)
+    {
+        assert!(tensor.values.iter().all(|value| value.to_bits() == 0));
+    }
+
+    assert!(write_flat_v9_receipt_v1(&output, &receipt).is_err());
+    assert_eq!(fs::read(&output).unwrap(), bytes);
+    let receipt_path = root.join("receipt.json");
+    write_flat_v9_receipt_v1(&receipt_path, &receipt).unwrap();
+    let readback: serde_json::Value =
+        serde_json::from_slice(&fs::read(receipt_path).unwrap()).unwrap();
+    assert_eq!(readback, receipt);
+
+    request.source.checkpoint = v9_source.checkpoint;
+    request.output_checkpoint = root.join("unexpected.json");
+    assert!(write_flat_v9_portable_genesis_v1(&request).is_err());
+    assert!(!request.output_checkpoint.exists());
     let _ = fs::remove_dir_all(root);
 }

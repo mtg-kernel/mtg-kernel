@@ -654,6 +654,40 @@ fn deck_format_limited40_admits_two_forty_card_cube_decks() {
     }
 }
 
+#[test]
+fn flat_v9_counts_the_first_turn_when_learned_london_finishes() {
+    for starter in [0, 1] {
+        let mut cube = episode(pauper(40, 0), true, LIMITED);
+        cube.starting_player = starter;
+        cube.cube_flat_action_contract = true;
+        cube.flat_v9 = true;
+        cube.mulligan_modes = Some([PauperMulliganModeV1::Learned; 2]);
+        let mut session = episode_session_v1(&cube, &cube.configurations().unwrap()).unwrap();
+        for _ in 0..2 {
+            assert!(session.pauper_london_pending_v1());
+            let history = session.game_state().flat_v9_history_v1.as_ref().unwrap();
+            assert_eq!(history.turn_sequence, 0);
+            assert_eq!(history.turns_begun, [0, 0]);
+            assert_eq!(history.current_active, None);
+            let FastActorResponseV1::Decision(decision) = session.current_response() else {
+                panic!("expected a London choice");
+            };
+            session.step(decision.episode_id, decision.step, 0).unwrap();
+        }
+        assert!(!session.pauper_london_pending_v1());
+        let history = session.game_state().flat_v9_history_v1.as_ref().unwrap();
+        assert_eq!(history.turn_sequence, 1);
+        let mut expected = [0, 0];
+        expected[usize::from(starter)] = 1;
+        assert_eq!(history.turns_begun, expected);
+        assert_eq!(history.previous_active, None);
+        assert_eq!(
+            history.current_active,
+            Some(session.game_state().starting_player)
+        );
+    }
+}
+
 /// FlatV9 (M2 task T6): `flat_v9` is absent by default, decodes from older
 /// positional arrays as false, starts the game's history record in the
 /// shared session (so collection and replay agree), and is refused once the

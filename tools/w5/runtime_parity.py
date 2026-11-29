@@ -67,7 +67,7 @@ nothing above changes.
 The pins (`w5-cube-segment-pins/v1`) name the SHA-256 of the dealer, pool, constants and base, the pool's
 `kernel_carddb_hash` and recorded inputs (cube list, gaps, id export, fence), the segment (`namespace`, `run`,
 `update_start`, `update_end`) and the episode opt-ins every dealt episode carries (`deck_format: "limited40-v1"`,
-T1; `cube_flat_action_contract: true`, T4). Every check must hold:
+T1; `cube_flat_action_contract: true`, T4; `flat_v9: true`, T6). Every check must hold:
 
 - **Identities:** the dealer, pool, constants and base hash to their pins, and the pool's own carddb hash and
   input hashes equal the pinned ones.
@@ -77,7 +77,7 @@ T1; `cube_flat_action_contract: true`, T4). Every check must hold:
 - **Episode opt-ins:** every episode carries exactly the pinned opt-ins.
 - **Run fields:** every segment config equals the base outside `iterations`, `output_directory` and
   `initial_source`. The model source retains the base import hash and transfer settings; later segments may
-  supply a pinned checkpoint. Output paths and the model sources are recorded.
+  supply a pinned checkpoint. Update ranges, checkpoint digests, output paths and model sources are recorded.
 - **Schedule:** the segment's iterations, in order across the configs, equal the dealer's replay of the pinned
   segment from the supplied pool, constants and base, stamped with the opt-ins (`cube_segment_config`): episode ids,
   seeds, seats, decks, limits and opponents. The first difference is recorded.
@@ -109,7 +109,7 @@ CUBE_SCHEMA = "w5-runtime-parity-cube/v1"
 CUBE_PINS_SCHEMA = "w5-cube-segment-pins/v1"
 CUBE_DEALER = Path(__file__).resolve().parents[1] / "cube_v1" / "deal.py"
 CUBE_SEGMENT_KEYS = ("namespace", "run", "update_start", "update_end")
-CUBE_OPT_INS = {"deck_format": "limited40-v1", "cube_flat_action_contract": True}  # T1 and T4, both required
+CUBE_OPT_INS = {"deck_format": "limited40-v1", "cube_flat_action_contract": True, "flat_v9": True}
 CUBE_PER_SEGMENT_KEYS = ("output_directory", "initial_source")  # set per segment by the chain; recorded
 POOL_INPUTS = ("cube_list", "gaps", "id_export", "fence")
 
@@ -452,7 +452,7 @@ def sha256(data: bytes) -> str:
 
 CUBE_RUNTIME_FIELDS = (
     "opening", "mulligan_modes", "runtime_rules", "priority_windows",
-    "max_physical_decisions", "max_policy_steps", "max_stack_objects",
+    "max_physical_decisions", "max_policy_steps", "max_stack_objects", "flat_v9",
 )
 STAMPED_EPISODE_KEYS = frozenset(CUBE_OPT_INS) | {"max_stack_objects", "priority_windows"}  # seat-independent fields the pins may stamp
 
@@ -467,6 +467,21 @@ def load_dealer():
 
 def is_sha256(value) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def read_cube_json(raw: bytes):
+    def unique_pairs(pairs):
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ParityError(f"duplicate JSON key {key!r}")
+            fields[key] = value
+        return fields
+
+    def reject_constant(value):
+        raise ParityError(f"non-finite JSON number {value!r}")
+
+    return json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
 
 
 def check_cube_pins(pins) -> dict:
@@ -559,8 +574,11 @@ def first_schedule_difference(actual: list, expected: list) -> dict | None:
         if same_json(got, want):
             continue
         got_eps = got.get("episodes") if isinstance(got, dict) else None
-        if not isinstance(got_eps, list) or len(got_eps) != len(want["episodes"]) or set(got) != set(want):
+        if not isinstance(got_eps, list) or len(got_eps) != len(want["episodes"]):
             return {"iteration": i, "difference": "iteration shape"}
+        if not same_json({k: v for k, v in got.items() if k != "episodes"},
+                         {k: v for k, v in want.items() if k != "episodes"}):
+            return {"iteration": i, "difference": "iteration metadata"}
         for slot, (got_ep, want_ep) in enumerate(zip(got_eps, want["episodes"])):
             if same_json(got_ep, want_ep):
                 continue
@@ -580,7 +598,7 @@ def initial_model_identity(source):
     if not isinstance(source, dict) or not isinstance(source.get("play_import"), dict):
         return None
     play_import = source["play_import"]
-    if not is_sha256(play_import.get("sha256")):
+    if not is_sha256(play_import.get("sha256")) or not valid_pin_path(play_import):
         return None
     # A chain can stage the same import at a different path. Its identity
     # and feature transfer stay fixed while the trainer advances checkpoints.
@@ -588,6 +606,28 @@ def initial_model_identity(source):
         **{k: v for k, v in source.items() if k not in ("checkpoint", "play_import")},
         "play_import": {k: v for k, v in play_import.items() if k != "path"},
     }
+
+
+def valid_pin_path(pin: dict) -> bool:
+    path = pin.get("path")
+    return isinstance(path, str) and bool(path.strip())
+
+
+def checkpoint_sha256(source: dict | None) -> str | None:
+    checkpoint = source.get("checkpoint") if isinstance(source, dict) else None
+    digest = checkpoint.get("sha256") if isinstance(checkpoint, dict) and valid_pin_path(checkpoint) else None
+    return digest if is_sha256(digest) else None
+
+
+def config_segments(configs: list[dict], start: int) -> list[dict]:
+    """Bind each checkpoint to the absolute interval executed by its config."""
+    segments = []
+    for config in configs:
+        end = start + len(config["iterations"])
+        segments.append({"update_start": start, "update_end": end,
+                         "checkpoint_sha256": checkpoint_sha256(config.get("initial_source"))})
+        start = end
+    return segments
 
 
 def cube_segment_structure_matches(configs: list[dict], base: dict, start: int) -> bool:
@@ -610,10 +650,15 @@ def cube_segment_structure_matches(configs: list[dict], base: dict, start: int) 
         if not same_json(initial_model_identity(source), expected):
             return False
         checkpoint = source.get("checkpoint")
+        digest = checkpoint_sha256(source)
         if index == 0 and start == 0:
-            if checkpoint is not None:
+            base_checkpoint = base["initial_source"].get("checkpoint")
+            if base_checkpoint is None:
+                if checkpoint is not None:
+                    return False
+            elif digest is None or digest != checkpoint_sha256(base["initial_source"]):
                 return False
-        elif not isinstance(checkpoint, dict) or not is_sha256(checkpoint.get("sha256")):
+        elif digest is None:
             return False
     return True
 
@@ -643,11 +688,25 @@ def cube_compare(configs: list[dict], pins: dict, pool_doc: dict, constants_doc:
     if not isinstance(base_doc, dict):
         raise ParityError("the cube base must be a JSON object")
     pool_pin = pins["pool"]
-    try:
-        expected = cube_segment_config(dealer, pool_doc, constants_doc, base_doc, pins)["iterations"]
-        difference = first_schedule_difference([item for c in configs for item in c["iterations"]], expected)
-    except ValueError as exc:
-        expected, difference = [], {"dealer_refused": str(exc)}
+    update_start = pins["segment"]["update_start"]
+    update_count = pins["segment"]["update_end"] - update_start
+    games_per_update = 2 * constants["pairs_per_update"]
+    actual = [item for config in configs for item in config["iterations"]]
+    if len(actual) != update_count:
+        difference = {"iterations": len(actual), "expected_iterations": update_count}
+    else:
+        difference = next(
+            ({"iteration": i, "difference": "iteration shape"} for i, item in enumerate(actual)
+             if not isinstance(item, dict) or not isinstance(item.get("episodes"), list)
+             or len(item["episodes"]) != games_per_update),
+            None,
+        )
+        if difference is None:
+            try:
+                expected = cube_segment_config(dealer, pool_doc, constants_doc, base_doc, pins)["iterations"]
+                difference = first_schedule_difference(actual, expected)
+            except ValueError as exc:
+                difference = {"dealer_refused": str(exc)}
     decks = cube_decks(configs, pool_doc, constants["deck_size"])
     checks = {
         "dealer_is_pinned": hashes["dealer"] == pins["dealer"]["sha256"],
@@ -664,9 +723,10 @@ def cube_compare(configs: list[dict], pins: dict, pool_doc: dict, constants_doc:
         "schedule_equals_the_dealer": difference is None,
     }
     return {"checks": checks, "decks": decks,
-            "schedule": {"segment": pins["segment"], "iterations": len(expected),
-                         "episodes": sum(len(item["episodes"]) for item in expected),
-                         "first_difference": difference},
+            "schedule": {"segment": pins["segment"], "iterations": update_count,
+                         "episodes": update_count * games_per_update,
+                         "first_difference": difference,
+                         "config_segments": config_segments(configs, update_start)},
             "per_segment_fields": [{k: c.get(k) for k in CUBE_PER_SEGMENT_KEYS} for c in configs],
             "episode_runtime_profiles": cube_runtime_profiles(configs),
             "pins": pins}
@@ -686,11 +746,11 @@ def cube_main(args, parser) -> int:
         parser.error(f"--cube-pins requires {', '.join(missing)}")
     try:
         raw_configs = [p.read_bytes() for p in args.training_config]
-        configs = [json.loads(raw) for raw in raw_configs]
+        configs = [read_cube_json(raw) for raw in raw_configs]
         raw = {name: path.read_bytes() for name, path in (("pins", args.cube_pins), ("pool", args.cube_pool),
                                                           ("constants", args.cube_constants), ("base", args.cube_base),
                                                           ("dealer", CUBE_DEALER))}
-        docs = {name: json.loads(data) for name, data in raw.items() if name != "dealer"}
+        docs = {name: read_cube_json(data) for name, data in raw.items() if name != "dealer"}
         pins = check_cube_pins(docs["pins"])
         hashes = {name: sha256(data) for name, data in raw.items()}
         result = cube_compare(configs, pins, docs["pool"], docs["constants"], docs["base"], hashes, load_dealer())
