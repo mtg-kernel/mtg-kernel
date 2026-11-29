@@ -84,20 +84,34 @@ fn v9_second_projection_step_folds_the_difference_and_ages_p() {
     let mut semantics = CardSemanticsV1::fixture_v1();
     step(&mut state, Some(&mut semantics));
     let first = semantics.clone();
+    // The table already holds the first fold, so the second step reads the
+    // same forward as a flag-off step from this state: the flag-on state is
+    // that step plus the fold of P's change, `delta_new - delta_old`, at
+    // every covered row (never `delta_new` again in full).
     let mut off = state.clone();
-    step(&mut off, None);
-    step(&mut state, Some(&mut semantics));
+    let reference = step(&mut off, None);
+    let result = step(&mut state, Some(&mut semantics));
+    assert_eq!(result, reference);
     assert_eq!(semantics.section_v1().p_step, 2);
     assert_ne!(semantics.section_v1().weight, first.section_v1().weight);
-    // With P nonzero the forward reads E + X P^T, so the step differs from
-    // the flag-off one; the card table also gains the fold of P's change.
-    let after = state.snapshot_v1().unwrap();
-    let off_after = off.snapshot_v1().unwrap();
-    assert_eq!(after.parameters.len(), FLAT_V9_TENSORS_V1);
-    assert_ne!(
-        after.parameters[CARD_EMBEDDING],
-        off_after.parameters[CARD_EMBEDDING]
-    );
+    let mut expected = off.snapshot_v1().unwrap();
+    let mut changed = false;
+    for token in 1..=semantics.pathway.cards_v1() {
+        let old = first.pathway.delta_v1(token);
+        let new = semantics.pathway.delta_v1(token);
+        for column in 0..CARD_EMBEDDING_DIM_V1 {
+            let difference = new[column] - old[column];
+            if difference != 0.0 {
+                expected.parameters[CARD_EMBEDDING].values
+                    [token * CARD_EMBEDDING_DIM_V1 + column] += difference;
+                changed = true;
+            }
+        }
+    }
+    assert!(changed);
+    let actual = state.snapshot_v1().unwrap();
+    assert_eq!(actual.parameters.len(), FLAT_V9_TENSORS_V1);
+    assert_eq!(actual, expected);
 }
 
 #[test]
