@@ -5046,6 +5046,12 @@ fn sba_fixed_point_with_protected_triggers(
 ) -> bool {
     let mut any_changed = false;
     loop {
+        // Every sweep counts against the driver call's step budget
+        // (`step_bound_v1`): a sweep that keeps reporting a change halts
+        // there instead of spinning.
+        if crate::step_bound_v1::inner_pass(state) {
+            return any_changed;
+        }
         // Refuse the entire sweep before legend/death/detachment mutations.
         if crate::engine::halt_on_invalid_battlefield_pt(state) {
             return any_changed;
@@ -5376,6 +5382,13 @@ fn sba_fixed_point_with_protected_triggers(
             }
         }
 
+        #[cfg(test)]
+        {
+            changed |= crate::step_bound_v1::injected_loop_v1(
+                state,
+                crate::step_bound_v1::InjectedLoopV1::SbaFixedPoint,
+            );
+        }
         any_changed |= changed;
         if !changed {
             break;

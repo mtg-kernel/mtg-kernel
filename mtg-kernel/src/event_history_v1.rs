@@ -1150,11 +1150,22 @@ pub struct EventHistoryV1 {
     stale: bool,
     chain: ChainV2,
     prefix: PrefixSlotV1,
-    /// Internal engine steps since the current decision-driver call began
-    /// (`step_bound_v1`): committed events plus advance-loop passes. Not
-    /// serialized, hashed, compared or printed; copied by a clone, zero after
+    /// The current decision-driver call's work budget (`step_bound_v1`). Not
+    /// serialized, hashed, compared or printed; copied by a clone, empty after
     /// deserialization.
-    steps_since_decision_v1: u64,
+    step_budget_v1: StepBudgetV1,
+}
+
+/// Transient work budget of one decision-driver call (`step_bound_v1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepBudgetV1 {
+    /// Internal engine steps since the call began: committed events,
+    /// advance-loop passes and inner fixed-point passes.
+    pub(crate) steps: u64,
+    /// The source recorded when the call exhausted its budget. The halt
+    /// stands for the rest of the call even if a later error path records
+    /// another halt reason.
+    pub(crate) halt_source: Option<crate::ids::ObjectId>,
 }
 
 fn event_kind_index_v2(event: &CommittedEvent) -> usize {
@@ -1341,7 +1352,7 @@ impl EventHistoryV1 {
             stale: false,
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
-            steps_since_decision_v1: 0,
+            step_budget_v1: StepBudgetV1::default(),
         }
     }
 
@@ -1484,18 +1495,24 @@ impl EventHistoryV1 {
     /// current driver call (`step_bound_v1`).
     #[inline]
     pub(crate) fn note_step_v1(&mut self) -> u64 {
-        self.steps_since_decision_v1 = self.steps_since_decision_v1.saturating_add(1);
-        self.steps_since_decision_v1
+        self.step_budget_v1.steps = self.step_budget_v1.steps.saturating_add(1);
+        self.step_budget_v1.steps
     }
 
     #[inline]
-    pub(crate) fn steps_since_decision_v1(&self) -> u64 {
-        self.steps_since_decision_v1
+    pub(crate) fn step_budget_v1(&self) -> StepBudgetV1 {
+        self.step_budget_v1
     }
 
     #[inline]
-    pub(crate) fn reset_steps_v1(&mut self) {
-        self.steps_since_decision_v1 = 0;
+    pub(crate) fn record_step_bound_halt_v1(&mut self, source: crate::ids::ObjectId) {
+        self.step_budget_v1.halt_source = Some(source);
+    }
+
+    /// Returns the budget and starts a new one at zero.
+    #[inline]
+    pub(crate) fn take_step_budget_v1(&mut self) -> StepBudgetV1 {
+        std::mem::take(&mut self.step_budget_v1)
     }
 
     pub fn remove(&mut self, index: usize) -> CommittedEvent {
@@ -1553,7 +1570,7 @@ impl EventHistoryV1 {
             stale: false,
             chain: self.chain.clone(),
             prefix: self.prefix.clone(),
-            steps_since_decision_v1: self.steps_since_decision_v1,
+            step_budget_v1: self.step_budget_v1,
         };
         prefix.chain.keep(len);
         prefix.prefix.keep(len);
@@ -1742,7 +1759,7 @@ impl From<Vec<CommittedEvent>> for EventHistoryV1 {
             stale: false,
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
-            steps_since_decision_v1: 0,
+            step_budget_v1: StepBudgetV1::default(),
         }
     }
 }

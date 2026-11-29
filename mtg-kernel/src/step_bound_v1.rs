@@ -3,39 +3,73 @@
 //!
 //! Every consumer reaches its next decision through one driver: the harness
 //! surfaces' `next_decision` (`surface_v2.rs`, `surface.rs`), which loop over
-//! `engine::advance_until_decision`, or a direct call of that engine function.
-//! The engine runs turn-based actions, state-based actions, trigger placement
-//! and resolution until a player must choose. A rules defect that repeats work
-//! without ever reaching a choice would spin there forever, below every
-//! decision cap.
+//! the engine's advance loop, or a direct call of
+//! `engine::advance_until_decision`. The engine runs turn-based actions,
+//! state-based actions, trigger placement and resolution until a player must
+//! choose. A rules defect that repeats work without ever reaching a choice
+//! would spin there forever, below every decision cap. The census runner, the
+//! cube pod runner and trainer collection all reach the engine through these
+//! drivers, so they all inherit the bound.
 //!
-//! The budget counts two kinds of internal step since the driver call began:
-//! each pass of the advance loop (`engine::advance_without_linked_aura_v1`)
-//! and each event committed to the history (`EventHistoryV1::push` and
-//! `insert`, the sink of every commit entry point). Past [`STEP_BOUND_V1`]
-//! the loop records an ordinary halt, `UnsupportedMechanic::StepBoundExceeded`,
-//! with the source of the item being processed.
+//! **What counts.** One step is any of:
 //!
-//! The counter is transient: it lives in `EventHistoryV1`, whose equality,
-//! hash, debug output and serialization read only the events, so no state
-//! bytes, snapshot, state hash or golden change. A clone copies it, so a
-//! staged world that replaces the live state carries the work it did.
-//! Deserialization starts it at zero. `drive` resets it when a driver
-//! call begins and again when it returns, so the counter is zero at every
-//! decision boundary, where consumers snapshot. Nothing here reads a clock or
-//! a thread: the same game halts at the same step on every build.
+//! - a pass of the advance loop (`engine::advance_without_linked_aura_v1`);
+//! - an event committed to the history (`EventHistoryV1::push` and `insert`,
+//!   the sink of every commit entry point);
+//! - a pass of an inner loop that can repeat without returning to the advance
+//!   loop ([`inner_pass`] or [`pass`]): the state-based-action sweep
+//!   (`trigger::sba_fixed_point_with_protected_triggers`), trigger placement
+//!   (`engine::drain_pending_triggers_or_decide`), effect-continuation frames
+//!   (`effect::drive_resumable_in_departure_scope_v1`) and the Twinflame
+//!   Tyrant combat menu (`twinflame_tyrant_v1::combat::drive`).
 //!
-//! A mandatory loop that is real under the rules is a draw (rule 104.4b).
-//! This guard reports it as a halt; detecting rules draws is separate work.
+//! Past [`STEP_BOUND_V1`] the engine records an ordinary halt,
+//! `UnsupportedMechanic::StepBoundExceeded`, with the source of the item being
+//! processed, and sessions report `engine_halted:StepBoundExceeded:source:N`.
+//! The halt stands for the rest of the call: an error path that runs after an
+//! inner loop stops and records another reason is overruled, and the driver
+//! returns the bound halt.
+//!
+//! **Transient.** The budget lives in `EventHistoryV1`, whose equality, hash,
+//! debug output and serialization read only the events, so no state bytes,
+//! snapshot, state hash or golden change. A clone copies it, so a staged world
+//! that replaces the live state carries the work it did. Deserialization
+//! starts it empty. [`drive`] resets it when a driver call begins and again
+//! when it returns, so it is empty at every decision boundary, where consumers
+//! snapshot. Nothing here reads a clock or a thread: the same game halts at
+//! the same step on every host and build.
+//!
+//! **Mandatory loops.** A mandatory loop that is real under the rules is a
+//! draw (rule 104.4b). The surface's forced-loop detector (#957) watches the
+//! forced transitions of one surface call after 1,024 of them; the bound is
+//! set so that detector adjudicates a loop long before the bound would stop
+//! it (see [`STEP_BOUND_V1`]). A loop the detector does not adjudicate (its
+//! positions change) is halted here.
 
 use crate::engine::{Decision, UnsupportedMechanic};
 use crate::ids::ObjectId;
 use crate::state::GameState;
 
-/// Largest number of internal steps (advance-loop passes plus committed
-/// events) one driver call may take before the engine halts. A power of two
-/// at least 64 times the largest count measured in ordinary play.
-pub const STEP_BOUND_V1: u64 = 1 << 20;
+/// Largest number of internal steps one driver call may take before the
+/// engine halts: 2^16 = 65,536.
+///
+/// **Basis.** Measured on the Vintage Cube census (byte-check-1 drafts 50 to
+/// 99 and fence-trial-1 draft 706, 1,428 games, 1,443,534 driver calls, with
+/// full histograms; maxima only for all 2,385 games played): the largest
+/// count of one call was 66, p99.99 29, p99.9 15, p99 7, median 1. The long
+/// legal games (a 16,384-decision Zirda and Basalt Monolith game with a
+/// roughly 1,700-item stack) stay at or below 66, since each priority pass
+/// returns a decision. 2^16 is about 1,000 times the observed maximum.
+/// The inner-loop passes counted since that measurement add at most a few
+/// steps per call (at most 3 SBA sweeps and 2 trigger collections per call
+/// were measured).
+///
+/// **Mandatory-loop draws.** The forced-loop detector (#957) hashes nothing
+/// for its first 1,024 forced transitions in one surface call, then finds a
+/// loop of period `p` within about `4p` more. The bound leaves it 64 steps
+/// per forced transition over the gate, and an average of `(2^16 - 1,024 s)
+/// / 4` steps per loop period for a loop costing `s` steps per transition.
+pub const STEP_BOUND_V1: u64 = 1 << 16;
 
 #[cfg(test)]
 thread_local! {
@@ -65,6 +99,57 @@ fn bound() -> u64 {
     STEP_BOUND_V1
 }
 
+/// A site where a test injects a loop that never reaches a decision.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InjectedLoopV1 {
+    /// The advance loop restarts without doing anything, every pass: a step
+    /// that re-triggers itself and never reaches priority.
+    AdvancePass,
+    /// The state-based-action sweep reports a change it did not make, every
+    /// sweep: an inner fixed point that never commits and never returns to
+    /// the advance loop.
+    SbaFixedPoint,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECTED_LOOP_V1: std::cell::Cell<Option<(InjectedLoopV1, u32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with a loop injected at `site` from turn `from_turn` on, on
+/// this thread (tests only). The trigger reads only the game state, so a
+/// restored game loops at the same point.
+#[cfg(test)]
+pub(crate) fn with_injected_loop_v1<T>(
+    site: InjectedLoopV1,
+    from_turn: u32,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<(InjectedLoopV1, u32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INJECTED_LOOP_V1.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(INJECTED_LOOP_V1.with(|cell| cell.replace(Some((site, from_turn)))));
+    f()
+}
+
+/// Whether a test loop is injected at `site` in this state (tests only).
+#[cfg(test)]
+pub(crate) fn injected_loop_v1(state: &GameState, site: InjectedLoopV1) -> bool {
+    INJECTED_LOOP_V1
+        .with(std::cell::Cell::get)
+        .is_some_and(|(armed, from_turn)| {
+            armed == site
+                && state.turn >= from_turn
+                && state.engine.halted.is_none()
+                && !state.players.iter().any(|player| player.has_lost)
+        })
+}
+
 #[cfg(test)]
 thread_local! {
     static DRIVER_COUNTS_V1: std::cell::RefCell<Vec<u64>> =
@@ -78,34 +163,112 @@ pub(crate) fn take_driver_counts_v1() -> Vec<u64> {
     DRIVER_COUNTS_V1.with(|counts| std::mem::take(&mut *counts.borrow_mut()))
 }
 
-/// One driver call: the budget starts at zero and is zero again when the
-/// decision (or terminal) is returned.
-#[inline]
-pub(crate) fn drive<T>(state: &mut GameState, run: impl FnOnce(&mut GameState) -> T) -> T {
-    state.engine.event_history.reset_steps_v1();
-    let decision = run(state);
-    #[cfg(test)]
-    DRIVER_COUNTS_V1.with(|counts| {
-        counts
-            .borrow_mut()
-            .push(state.engine.event_history.steps_since_decision_v1())
-    });
-    state.engine.event_history.reset_steps_v1();
-    decision
+/// What a driver returns when its call exhausted the budget.
+pub(crate) trait BoundHaltV1 {
+    fn bound_halt_v1(source: ObjectId) -> Self;
 }
 
-/// Counts one pass of the advance loop. Past the bound, records the halt and
-/// returns it. A state already halted is left to the loop's own halt check.
+impl BoundHaltV1 for Decision {
+    fn bound_halt_v1(source: ObjectId) -> Self {
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source,
+        }
+    }
+}
+
+impl BoundHaltV1 for crate::surface::SurfaceDecision {
+    fn bound_halt_v1(source: ObjectId) -> Self {
+        crate::surface::SurfaceDecision::Decision(Decision::bound_halt_v1(source))
+    }
+}
+
+/// Ends the budget of the work done so far (a driver call, or an engine step
+/// taken between two calls): starts a new one at zero and, if the work
+/// exhausted the budget, records the bound halt over any reason recorded
+/// after it and returns its source.
+fn settle(state: &mut GameState) -> Option<ObjectId> {
+    let budget = state.engine.event_history.take_step_budget_v1();
+    #[cfg(test)]
+    DRIVER_COUNTS_V1.with(|counts| counts.borrow_mut().push(budget.steps));
+    let source = budget.halt_source?;
+    state.engine.halted = Some((UnsupportedMechanic::StepBoundExceeded, source));
+    Some(source)
+}
+
+/// One driver call: the budget starts at zero and is zero again when the
+/// decision (or terminal) is returned. A call that exhausted it returns the
+/// bound halt, and so does every later call on that state.
 #[inline]
-pub(crate) fn pass(state: &mut GameState) -> Option<Decision> {
+pub(crate) fn drive<T: BoundHaltV1>(
+    state: &mut GameState,
+    run: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    if state
+        .engine
+        .event_history
+        .step_budget_v1()
+        .halt_source
+        .is_some()
+    {
+        // An engine step between two calls exhausted the budget.
+        settle(state);
+    } else {
+        state.engine.event_history.take_step_budget_v1();
+    }
+    // A bound halt is final: no later call runs work that could record
+    // another reason over it.
+    if let Some((UnsupportedMechanic::StepBoundExceeded, source)) = state.engine.halted {
+        return T::bound_halt_v1(source);
+    }
+    let decision = run(state);
+    match settle(state) {
+        Some(source) => T::bound_halt_v1(source),
+        None => decision,
+    }
+}
+
+/// Counts one step and reports whether the budget is exhausted. The first
+/// step past the bound records the halt, unless the state already halted for
+/// another reason; once the bound halt is recorded, every later check
+/// restores it.
+#[inline]
+fn exhausted(state: &mut GameState) -> bool {
     let steps = state.engine.event_history.note_step_v1();
-    if steps <= bound() || state.engine.halted.is_some() {
-        return None;
+    if steps <= bound() {
+        return false;
     }
     let mechanic = UnsupportedMechanic::StepBoundExceeded;
-    let source = halt_source(state);
-    state.engine.halted = Some((mechanic, source));
+    match state.engine.event_history.step_budget_v1().halt_source {
+        Some(source) => state.engine.halted = Some((mechanic, source)),
+        None if state.engine.halted.is_none() => {
+            let source = halt_source(state);
+            state.engine.event_history.record_step_bound_halt_v1(source);
+            state.engine.halted = Some((mechanic, source));
+        }
+        None => {}
+    }
+    true
+}
+
+/// Counts one pass of the advance loop (or of trigger placement). Past the
+/// bound, returns the state's halt, which is the bound halt unless the state
+/// had already halted for another reason.
+#[inline]
+pub(crate) fn pass(state: &mut GameState) -> Option<Decision> {
+    if !exhausted(state) {
+        return None;
+    }
+    let (mechanic, source) = state.engine.halted?;
     Some(Decision::Halted { mechanic, source })
+}
+
+/// Counts one pass of an inner loop that does not return to the advance loop
+/// on its own. True past the bound, with the halt recorded: the caller stops
+/// its loop, and the advance loop returns the halt at its next pass.
+#[inline]
+pub(crate) fn inner_pass(state: &mut GameState) -> bool {
+    exhausted(state)
 }
 
 /// The item being processed: a suspended effect's source, else the top of
@@ -129,7 +292,7 @@ fn halt_source(state: &GameState) -> ObjectId {
 
 /// Steps taken so far in the current driver call (zero at a boundary).
 pub fn steps_since_decision_v1(state: &GameState) -> u64 {
-    state.engine.event_history.steps_since_decision_v1()
+    state.engine.event_history.step_budget_v1().steps
 }
 
 #[cfg(test)]
@@ -192,6 +355,63 @@ mod tests {
         assert!(counts.iter().all(|&count| count >= 1), "{counts:?}");
         assert!(counts.iter().all(|&count| count <= STEP_BOUND_V1));
         assert!(state.engine.halted.is_none());
+    }
+
+    #[test]
+    fn a_bound_halt_stands_over_a_later_halt_reason() {
+        let mut state = opening_state();
+        let other = UnsupportedMechanic::InvalidEffectContinuation;
+        let decision = with_bound_v1(3, || {
+            drive(&mut state, |state| {
+                // An inner loop passes the bound and stops; an error path
+                // then records another reason and returns it.
+                while !inner_pass(state) {}
+                assert_eq!(
+                    state.engine.halted.map(|(mechanic, _)| mechanic),
+                    Some(UnsupportedMechanic::StepBoundExceeded)
+                );
+                state.engine.halted = Some((other, ObjectId(0)));
+                // The next pass of the advance loop restores the bound halt.
+                assert!(matches!(
+                    pass(state),
+                    Some(Decision::Halted {
+                        mechanic: UnsupportedMechanic::StepBoundExceeded,
+                        ..
+                    })
+                ));
+                state.engine.halted = Some((other, ObjectId(0)));
+                Decision::Halted {
+                    mechanic: other,
+                    source: ObjectId(0),
+                }
+            })
+        });
+        let Decision::Halted { mechanic, source } = decision else {
+            panic!("expected a halt, got {decision:?}");
+        };
+        assert_eq!(mechanic, UnsupportedMechanic::StepBoundExceeded);
+        assert_eq!(state.engine.halted, Some((mechanic, source)));
+        assert_eq!(steps_since_decision_v1(&state), 0);
+        // A halt recorded before the bound is kept.
+        let mut earlier = opening_state();
+        let decision = with_bound_v1(3, || {
+            drive(&mut earlier, |state| {
+                state.engine.halted = Some((other, ObjectId(0)));
+                while !inner_pass(state) {}
+                Decision::Halted {
+                    mechanic: other,
+                    source: ObjectId(0),
+                }
+            })
+        });
+        assert_eq!(
+            decision,
+            Decision::Halted {
+                mechanic: other,
+                source: ObjectId(0)
+            }
+        );
+        assert_eq!(earlier.engine.halted, Some((other, ObjectId(0))));
     }
 
     #[test]

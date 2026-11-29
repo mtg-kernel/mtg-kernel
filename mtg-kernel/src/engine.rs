@@ -17203,6 +17203,13 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         if let Some(decision) = crate::step_bound_v1::pass(state) {
             return decision;
         }
+        #[cfg(test)]
+        if crate::step_bound_v1::injected_loop_v1(
+            state,
+            crate::step_bound_v1::InjectedLoopV1::AdvancePass,
+        ) {
+            continue;
+        }
         if let Some(decision) = crate::graveyard_order_v1::paused_decision(state) {
             return decision;
         }
@@ -22106,6 +22113,12 @@ fn validate_trigger_placement_group(state: &GameState) -> Result<(), String> {
 /// Place a checkpoint's triggers in APNAP order, pausing for its choices.
 fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
     loop {
+        // Placing triggers can collect more without returning to the advance
+        // loop, so each placement pass counts against the driver call's step
+        // budget (`step_bound_v1`).
+        if let Some(decision) = crate::step_bound_v1::pass(state) {
+            return Some(decision);
+        }
         if state.engine.pending_triggers.is_empty() {
             // CR 603.3b: targets announced during placement can generate
             // immediate captures and event-matched triggers (such as Ward).
