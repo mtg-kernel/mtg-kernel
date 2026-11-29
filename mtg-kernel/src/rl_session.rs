@@ -1903,6 +1903,78 @@ where
     Ok(core)
 }
 
+/// CubeV1-only row encodings for semantics every frozen contract refuses,
+/// then [`flat_action_core_and_refs_mode_v1`] in the session's contract mode
+/// for everything else (so CubeV1 keeps its single-option effect choice).
+///
+/// `ChooseAttackTarget` (508.1b) reuses the `ChooseTarget` kind with one
+/// pending choice. Its first reference has the `Attacker` role rather than
+/// the `Source` role every spell or ability `ChooseTarget` row carries, so
+/// the two meanings stay distinct without a new kind id (which would widen
+/// the scorer's frozen kind vocabulary). The target is the defending player
+/// (`target_kind` 1, relative seat + 1) or one of their planeswalkers
+/// (`target_kind` 2 with a `TargetObject` reference).
+fn flat_action_core_and_refs_for_contract_v1<F>(
+    session: &FastActorSessionV1,
+    semantic: &ActionSemanticV1,
+    expected_actor: PlayerSeatV1,
+    ref_start: u32,
+    mut emit_ref: F,
+) -> Result<FlatActionCoreV1, FlatActionDecisionSliceErrorV1>
+where
+    F: FnMut(
+        FlatActionRefRoleV1,
+        u16,
+        u16,
+        &CardStableRefV1,
+    ) -> Result<(), FlatActionDecisionSliceErrorV1>,
+{
+    if let (
+        true,
+        ActionSemanticV1::ChooseAttackTarget {
+            actor,
+            attacker,
+            target,
+        },
+    ) = (session.is_cube_v1(), semantic)
+    {
+        if *actor != expected_actor {
+            return Err(FlatActionDecisionSliceErrorV1::ActingPlayerMismatch);
+        }
+        let mut core = FlatActionCoreV1 {
+            kind: FlatActionKindV1::ChooseTarget,
+            remaining: 1,
+            ref_start,
+            ..FlatActionCoreV1::default()
+        };
+        match target {
+            TargetRefV1::StackItem { .. } => {
+                return Err(FlatActionDecisionSliceErrorV1::InvalidActionRange)
+            }
+            TargetRefV1::Player { player } => {
+                emit_ref(FlatActionRefRoleV1::Attacker, 0, 0, attacker)?;
+                core.target_kind = 1;
+                core.target_player = flat_relative_seat_v1(*player, expected_actor)? + 1;
+                core.ref_len = 1;
+            }
+            TargetRefV1::Object { object } => {
+                emit_ref(FlatActionRefRoleV1::Attacker, 0, 0, attacker)?;
+                emit_ref(FlatActionRefRoleV1::TargetObject, 0, 0, object)?;
+                core.target_kind = 2;
+                core.ref_len = 2;
+            }
+        }
+        return Ok(core);
+    }
+    flat_action_core_and_refs_mode_v1(
+        semantic,
+        expected_actor,
+        ref_start,
+        session.is_cube_v1(),
+        emit_ref,
+    )
+}
+
 fn flat_stack_action_object_ordinal_v1(
     state: &crate::state::GameState,
     object_id: ObjectId,
@@ -2677,11 +2749,40 @@ fn flat_validate_origin_decision_akroma_inner(
         crate::rl::CommonProjectionScopeV42::ExistingV40,
     )
 }
+/// The V3 origin relation for the session's contract. Only CubeV1 admits a
+/// `ChooseAttackTarget` origin; every other mode keeps the frozen refusal.
+fn flat_validate_origin_decision_for_contract_v1(
+    session: &FastActorSessionV1,
+    current: &FastActorCurrentDecisionV1,
+) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    flat_validate_origin_decision_common_scoped_cube_inner(
+        current,
+        &session.state,
+        false,
+        crate::rl::CommonProjectionScopeV42::ExistingV40,
+        session.is_cube_v1(),
+    )
+}
 fn flat_validate_origin_decision_common_scoped_v42(
     current: &FastActorCurrentDecisionV1,
     state: &crate::state::GameState,
     accept_akroma: bool,
     scope: crate::rl::CommonProjectionScopeV42,
+) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    flat_validate_origin_decision_common_scoped_cube_inner(
+        current,
+        state,
+        accept_akroma,
+        scope,
+        false,
+    )
+}
+fn flat_validate_origin_decision_common_scoped_cube_inner(
+    current: &FastActorCurrentDecisionV1,
+    state: &crate::state::GameState,
+    accept_akroma: bool,
+    scope: crate::rl::CommonProjectionScopeV42,
+    accept_cube: bool,
 ) -> Result<(), FlatActionDecisionSliceErrorV1> {
     use crate::engine::Action;
     use crate::surface::SurfaceAction;
@@ -3565,6 +3666,38 @@ fn flat_validate_origin_decision_common_scoped_v42(
                 }
             }
         }
+        Decision::ChooseAttackTarget {
+            player,
+            attacker,
+            candidates: origin_candidates,
+        } => {
+            if !accept_cube {
+                return Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic);
+            }
+            if current.actor != *player || candidates.len() != origin_candidates.len() {
+                return Err(invalid());
+            }
+            for (candidate, expected_target) in candidates.iter().zip(origin_candidates) {
+                if !matches!(
+                    (&candidate.semantic, &candidate.policy_action),
+                    (
+                        ActionSemanticV1::ChooseAttackTarget {
+                            actor,
+                            attacker: semantic_attacker,
+                            target: semantic_target,
+                        },
+                        PolicyActionV5::Surface(SurfaceAction::Action(
+                            Action::ChooseAttackTarget(action_target),
+                        )),
+                    ) if actor_matches(*actor, *player)
+                        && flat_ref_matches_object_v1(semantic_attacker, *attacker)
+                        && flat_target_matches_v1(semantic_target, *expected_target)
+                        && action_target == expected_target
+                ) {
+                    return Err(invalid());
+                }
+            }
+        }
         Decision::ChooseVariableCastTargets { .. }
         | Decision::ChooseVariableCastKicker { .. }
         | Decision::ChooseEntryColorV36 { .. }
@@ -3575,7 +3708,6 @@ fn flat_validate_origin_decision_common_scoped_v42(
         | Decision::ChooseLegendPermanent { .. }
         | Decision::ChooseLondonMulligan { .. }
         | Decision::ChooseLondonBottom { .. }
-        | Decision::ChooseAttackTarget { .. }
         | Decision::DeclareAttackers { .. }
         | Decision::DeclareBlockers { .. }
         | Decision::GameOver { .. }
@@ -3867,6 +3999,26 @@ fn flat_validate_semantic_policy_pair_v1(
     } else {
         Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)
     }
+}
+
+fn flat_validate_semantic_policy_pair_for_contract_v1(
+    session: &FastActorSessionV1,
+    candidate: &CorePolicyActionCandidateV1,
+) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    use crate::engine::Action;
+    use crate::surface::SurfaceAction;
+
+    if session.is_cube_v1() {
+        if let ActionSemanticV1::ChooseAttackTarget { target, .. } = &candidate.semantic {
+            return match &candidate.policy_action {
+                PolicyActionV5::Surface(SurfaceAction::Action(Action::ChooseAttackTarget(
+                    actual,
+                ))) if flat_target_matches_v1(target, *actual) => Ok(()),
+                _ => Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation),
+            };
+        }
+    }
+    flat_validate_semantic_policy_pair_v1(candidate)
 }
 
 #[cfg(test)]
