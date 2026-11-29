@@ -336,7 +336,7 @@ impl ResolvedContractV1 {
         for (flat, _) in FLAT_V4_FAMILY_IDENTITIES_V1 {
             ensure(
                 (self.base_contract_digest == flat) == (identity == flat),
-                "record and model feature identities differ (FlatV7 or FlatV8)",
+                "record and model feature identities differ (FlatV7, FlatV8 or FlatV9)",
             )?;
         }
         ensure(
@@ -348,8 +348,8 @@ impl ResolvedContractV1 {
 }
 
 /// The feature identities of the V4 generation family beyond V4 itself,
-/// `(contract, encoding)`: FlatV7 and FlatV8.
-const FLAT_V4_FAMILY_IDENTITIES_V1: [(&str, &str); 2] = [
+/// `(contract, encoding)`: FlatV7, FlatV8 and FlatV9.
+const FLAT_V4_FAMILY_IDENTITIES_V1: [(&str, &str); 3] = [
     (
         crate::native_flat_tensorizer_v7::FEATURE_CONTRACT_DIGEST_V7,
         crate::native_flat_tensorizer_v7::FEATURE_ENCODING_DIGEST_V7,
@@ -357,6 +357,10 @@ const FLAT_V4_FAMILY_IDENTITIES_V1: [(&str, &str); 2] = [
     (
         crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8,
         crate::native_flat_tensorizer_v8::FEATURE_ENCODING_DIGEST_V8,
+    ),
+    (
+        crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
+        crate::native_flat_tensorizer_v9::FEATURE_ENCODING_DIGEST_V9,
     ),
 ];
 
