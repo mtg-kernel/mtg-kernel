@@ -592,6 +592,80 @@ fn c9a_printed_characteristics_and_empty_state_isolation() {
 // ---- Aang, Swift Savior // Aang and La, Ocean's Fury ----------------------------
 
 #[test]
+fn an_airbent_kappa_can_improvise_the_two_generic_mana() {
+    let mut state = plains();
+    let kappa = put(&mut state, P1, "Kappa Cannoneer", Zone::Battlefield);
+    let aang = put(&mut state, P0, "Aang, Swift Savior", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W, ManaColor::U], 1);
+    cast(&mut state, aang, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    act(&mut state, Action::ChooseTarget(Target::Object(kappa)));
+    settled(&mut state);
+    assert_eq!(zone(&state, kappa), Zone::Exile);
+
+    state.active_player = P1;
+    state.priority_player = P1;
+    state.players[P1.index()].mana_pool = [0; 6];
+    let mut mana_only = state.clone();
+    pool(&mut mana_only, P1, &[], 2);
+    assert!(castable(&mut mana_only, kappa));
+    act(&mut mana_only, Action::CastSpell(kappa));
+    assert!(matches!(
+        engine::advance_until_decision(&mut mana_only),
+        Decision::ChooseEffectTargets {
+            min_targets: 0,
+            can_finish: true,
+            ..
+        }
+    ));
+    act(&mut mana_only, Action::FinishEffectSelection);
+    settled(&mut mana_only);
+    assert_eq!(zone(&mana_only, kappa), Zone::Battlefield);
+    assert_eq!(mana_only.players[P1.index()].mana_pool, [0; 6]);
+
+    assert!(!castable(&mut state, kappa));
+    let first = put(&mut state, P1, "Ornithopter", Zone::Battlefield);
+    let second = put(&mut state, P1, "Spellskite", Zone::Battlefield);
+    assert!(castable(&mut state, kappa));
+    act(&mut state, Action::CastSpell(kappa));
+    let decision = engine::advance_until_decision(&mut state);
+    assert!(matches!(
+        decision,
+        Decision::ChooseEffectTargets { source, min_targets: 0, ref legal_targets, .. }
+            if source == kappa
+                && legal_targets.contains(&Target::Object(first))
+                && legal_targets.contains(&Target::Object(second))
+    ));
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(first)),
+    );
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::ChooseEffectTargets { .. }
+    ));
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(second)),
+    );
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::ChooseEffectTargets {
+            can_finish: true,
+            ..
+        }
+    ));
+    act(&mut state, Action::FinishEffectSelection);
+    settled(&mut state);
+    assert_eq!(zone(&state, kappa), Zone::Battlefield);
+    assert!(state.objects.get(first).tapped);
+    assert!(state.objects.get(second).tapped);
+}
+
+#[test]
 fn aang_flash_airbend_creature_and_owner_casts_for_two() {
     // 1. Cast Aang with Flash on opponent's turn; airbend opponent's Sheoldred;
     //    Aang cannot target itself; P0 cannot cast opponent's exiled card;
