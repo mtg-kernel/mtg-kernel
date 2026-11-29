@@ -1961,10 +1961,8 @@ pub fn run_with_persistent_workers_v1(
         manifest["feature_contract_digest"] = json!(initial.identity.model.feature_contract_digest);
         manifest["feature_encoding_digest"] = json!(initial.identity.model.feature_encoding_digest);
         manifest["input_contract"] = initial.record.clone();
-    }
-    // A FlatV7 or FlatV8 run records its declared identity, which its source
-    // loader enforces; every other unconverted run keeps its plan bytes.
-    if let Some((contract, encoding)) = flat_identity_declared_v1(&config.initial_source) {
+    } else if let Some((contract, encoding)) = flat_identity_declared_v1(&config.initial_source) {
+        // The source loader enforces these declared FlatV7 or FlatV8 identities.
         manifest["feature_contract_digest"] = json!(contract);
         manifest["feature_encoding_digest"] = json!(encoding);
     }

@@ -1193,10 +1193,6 @@ fn converted_checkpoint_bytes_v1(
     converted_contract: &str,
     runtime_weight: &[f32],
 ) -> Result<Vec<u8>, String> {
-    ensure(
-        !super::checkpoint_container_v1::is_container_v1(checkpoint),
-        "the no-state-digest conversion reads only a v1 JSON checkpoint; export the container first",
-    )?;
     let mut value: Value = serde_json::from_slice(checkpoint).map_err(err)?;
     let source_state = value
         .get("state_sha256")
@@ -1284,11 +1280,11 @@ pub fn convert_no_state_digest_v1(
                 .into_iter()
                 .find(|p| p.name == STATE_ENCODER_WEIGHT)
                 .ok_or("state encoder weight is missing")?;
-            // A sealed checkpoint (`record_envelope_v1`) converts from its
-            // record, with every check of a plain one.
+            // Preserve the original checkpoint pin. The compact artifact
+            // has the same JSON representation for either checkpoint codec.
             let sealed = read_pinned_bytes(pin)?;
             let bytes = converted_checkpoint_bytes_v1(
-                &super::record_envelope_v1::open_v1(&sealed, super::MAX_FILE_BYTES)?,
+                &super::checkpoint_container_v1::json_document_v1(&sealed)?,
                 &converted_contract,
                 &runtime.values,
             )?;
