@@ -66,7 +66,7 @@ impl WideLayerScorer {
             return Err("wide encoder batch window exceeds 1 ms".into());
         }
         let (sender, receiver) = mpsc::sync_channel::<Request>(MAX_REQUESTS);
-        let (ready, started) = mpsc::sync_channel(1);
+        let (ready, started) = mpsc::sync_channel::<Result<(), String>>(1);
         let resident = model.clone();
         let stats = Arc::new(Stats::default());
         let counters = stats.clone();
