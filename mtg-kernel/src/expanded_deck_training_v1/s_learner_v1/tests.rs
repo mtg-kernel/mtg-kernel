@@ -512,6 +512,8 @@ fn run_config(
         collection_workers: workers,
         preparation_workers: workers,
         max_non_natural_episode_fraction: 0.0,
+        encoder_refusal_voids: None,
+        encoder_refusal_previous_iteration: None,
         max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
         max_trajectory_batch_mebibytes:
             crate::expanded_deck_training_v1::DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,

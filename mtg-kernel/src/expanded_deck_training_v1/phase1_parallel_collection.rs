@@ -251,19 +251,11 @@ pub(super) fn collect_parallel_v1(
     };
     let input_contract = no_state_digest_v1::policy_contract_record_v1(&policy)?;
     if encoder_refusal_voids.is_some() {
-        // Typed refusals come only from the V4 encoder; learner and opponent
-        // generations are compared per episode by the collector.
+        // V4 and its FlatV9 successor emit typed encoder refusals. Learner
+        // and opponent generations are checked per episode by the collector.
         ensure(
             policy.feature_identity_v1().generation == FreshLineageGenerationV1::V4,
             "encoder_refusal_voids requires the V4 feature generation",
-        )?;
-        // A FlatV9 learner shares the V4 generation but scores through the
-        // V9 encoder, whose refusals are not typed; refuse rather than let
-        // its refusals stop the collection unledgered.
-        ensure(
-            policy.feature_identity_v1().feature_contract_digest
-                != crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
-            "encoder_refusal_voids does not support a FlatV9 learner",
         )?;
     }
     let verified_sources = verify_collection_opponent_sources_v1(&episodes)?;

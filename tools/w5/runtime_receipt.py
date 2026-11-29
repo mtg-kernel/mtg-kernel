@@ -56,7 +56,9 @@ update receipts. Production requires `config_segments` in the trusted pins, one 
 `update_start`, exclusive `update_end` and `checkpoint_sha256`. At update zero, production verifies the
 native JSON genesis bytes against their pin and requires the pinned catalog and FlatV9 feature pair, Adam step zero and zero moments under portable-math-v1.
 For every resumed start, `previous_update_receipts` maps the decimal start to a pinned native iteration completion
-record. Its output checkpoint and Adam step must equal that segment's checkpoint and absolute start. Production
+record. Its output checkpoint and Adam step must equal that segment's checkpoint and absolute start. If the
+native encoder retry policy is active, the resumed config must load that same pin through
+`encoder_refusal_previous_iteration` and the record must carry the unchanged policy. Production
 also calls the existing `--validate-config` mode of the executable pinned
 as `trainer_sha256`. That mode validates config shape and registered cards. Model and checkpoint file contents
 are checked by the normal trainer when it loads them. Gate 1 must fill: the compiled `KERNEL_CARDDB_HASH`,
@@ -368,13 +370,20 @@ def match_genesis_checkpoint(raw: dict, card_db: str, transfer: dict) -> bool:
     return True
 
 
-def match_previous_update_receipts(pins: dict, segments: list[dict]) -> bool:
+def match_previous_update_receipts(pins: dict, segments: list[dict], per_segment_fields: list[dict],
+                                   encoder_policy: dict | None) -> bool:
     resumes = {str(segment["update_start"]): segment for segment in segments if segment["update_start"] != 0}
     proofs = pins.get("previous_update_receipts", {})
     if not isinstance(proofs, dict) or set(proofs) != set(resumes):
         return False
-    for start, segment in resumes.items():
-        pin = proofs[start]
+    for segment, fields in zip(segments, per_segment_fields, strict=True):
+        start = str(segment["update_start"])
+        pin = proofs.get(start)
+        native_pin = fields["encoder_refusal_previous_iteration"]
+        if not rp.same_json(native_pin, pin if encoder_policy is not None else None):
+            return False
+        if start == "0":
+            continue
         if not isinstance(pin, dict) or not rp.valid_pin_path(pin) or not rp.is_sha256(pin.get("sha256")):
             return False
         try:
@@ -390,6 +399,10 @@ def match_previous_update_receipts(pins: dict, segments: list[dict]) -> bool:
         if not isinstance(identity, dict) or not rp.same_json(identity.get("adam_step"), segment["update_start"]) \
                 or identity.get("checkpoint_sha256") != segment["checkpoint_sha256"]:
             return False
+        if encoder_policy is not None:
+            prior_command = complete.get("encoder_refusal_voids")
+            if not isinstance(prior_command, dict) or not rp.same_json(prior_command.get("config"), encoder_policy):
+                return False
     return True
 
 
@@ -478,7 +491,8 @@ def cube_main(args, parser) -> int:
                         all(item["checkpoint_sha256"] not in (None, "0" * 64) for item in config_segments)
                         and rp.same_json(config_segments, expected_segments)
                         and match_genesis_checkpoint(raw, card_db, transfer)
-                        and match_previous_update_receipts(docs["pins"], config_segments)),
+                        and match_previous_update_receipts(docs["pins"], config_segments, raw["per_segment_fields"],
+                                                           base.get("encoder_refusal_voids"))),
             requirement("gate1.card_identifiers", "M3.4 and M3.10", "valid card database and export identities",
                         [card_db, observed["id_export_sha256"]],
                         isinstance(card_db, str) and re.fullmatch(r"[0-9a-f]{16}", card_db) is not None

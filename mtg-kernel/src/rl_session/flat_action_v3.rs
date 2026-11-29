@@ -867,6 +867,9 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
     ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
         let mut observation = self.flat_policy_observation_raw_v3(expected)?;
+        if self.is_cube_v1() && observation.projection.public_shroud.is_some() {
+            return Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic);
+        }
         super::flat_action_v4::attack_count_v1::omit_unread_attack_count_v1(&mut observation)?;
         Ok(observation)
     }
