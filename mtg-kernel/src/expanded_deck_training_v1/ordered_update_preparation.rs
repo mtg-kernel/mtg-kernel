@@ -773,47 +773,20 @@ where
         let job = jobs[ordinal];
         bindings[job.episode].as_ref().map_err(Clone::clone)?;
         let trajectory = &episodes[job.episode];
-        let first = &trajectory.decisions[job.start];
         let opponent = job
             .opponent
             .map(|index| opponents[index].as_ref().map_err(Clone::clone))
             .transpose()?;
-        let learner_rows = first.actor == trajectory.episode.learner_seat;
-        let acting = if learner_rows {
-            policy
-        } else {
-            opponent.map_or(policy, |other| &other.policy)
-        };
-        let contract = trajectory_contract_v1(trajectory)?;
-        contract.require_policy_contract_v1(policy)?;
-        let generation = contract.generation;
-        let cached = learner_rows && row_cache == ReplayRowCacheV1::LearnerRows;
-        let mut rows = Vec::new();
-        for row in &trajectory.decisions[job.start..job.end] {
-            let common = row.tensor.tensor();
-            let output = acting.score_replay_tensor_ref_v1(
-                generation,
-                &common,
-                &row.tensor.pairing_node_indices,
-                cached.then_some(&mut *cache),
-            )?;
-            ensure(
-                bits(&output.logits) == row.logits && output.value.to_bits() == row.value,
-                "stored tensor does not reproduce rollout outputs",
-            )?;
-            if learner_rows {
-                rows.push((row, common));
-            }
-        }
-        Ok(if rows.is_empty() {
-            None
-        } else {
-            Some((
-                trajectory.terminal.terminal_reward[first.actor as usize] as i8,
-                job.episode,
-                rows,
-            ))
-        })
+        replay_group_v1(
+            trajectory,
+            job.start..job.end,
+            policy,
+            opponent,
+            row_cache,
+            cache,
+            |row, tensor| (row, tensor),
+        )
+        .map(|group| group.map(|(reward, rows)| (reward, job.episode, rows)))
     };
     let (ordered, worker_timings) = ordered_jobs_with_state_bounded_v1(
         workers,
@@ -849,6 +822,123 @@ where
             memory_scope: "decoded numeric tensor payload bound; excludes parsed input, model storage, vector headers, forward scratch and later learner tapes; at most 32 retained opponent policies and 32 worker stacks",
         },
     })
+}
+
+type OwnedReplayRowsV1 = (i8, Vec<NativeFlatDecisionTensorV2>);
+
+fn replay_group_v1<'a, T>(
+    trajectory: &'a ExpandedTrajectoryV1,
+    range: std::ops::Range<usize>,
+    policy: &FrozenPlayPolicyV1,
+    opponent: Option<&LoadedOpponentV1>,
+    row_cache: ReplayRowCacheV1,
+    cache: &mut ReplayForwardRowsV1,
+    keep: impl Fn(&'a DecisionRecordV1, NativeFlatDecisionTensorV2) -> T,
+) -> Result<Option<(i8, Vec<T>)>, String> {
+    let first = &trajectory.decisions[range.start];
+    let learner_rows = first.actor == trajectory.episode.learner_seat;
+    let acting = if learner_rows {
+        policy
+    } else {
+        opponent.map_or(policy, |other| &other.policy)
+    };
+    let contract = trajectory_contract_v1(trajectory)?;
+    contract.require_policy_contract_v1(policy)?;
+    let cached = learner_rows && row_cache == ReplayRowCacheV1::LearnerRows;
+    let mut rows = Vec::new();
+    for row in &trajectory.decisions[range] {
+        let common = row.tensor.tensor();
+        let output = acting.score_replay_tensor_ref_v1(
+            contract.generation,
+            &common,
+            &row.tensor.pairing_node_indices,
+            cached.then_some(&mut *cache),
+        )?;
+        ensure(
+            bits(&output.logits) == row.logits && output.value.to_bits() == row.value,
+            "stored tensor does not reproduce rollout outputs",
+        )?;
+        if learner_rows {
+            rows.push(keep(row, common));
+        }
+    }
+    Ok((!rows.is_empty()).then(|| {
+        (
+            trajectory.terminal.terminal_reward[first.actor as usize] as i8,
+            rows,
+        )
+    }))
+}
+
+pub(super) struct StagedGroupsV1 {
+    rows: Vec<(usize, OwnedReplayRowsV1)>,
+}
+
+impl StagedGroupsV1 {
+    pub(super) fn bind(
+        self,
+        ordinal: usize,
+        episode: &ExpandedTrajectoryV1,
+    ) -> impl Iterator<Item = LearnerTensorGroupV1<'_>> {
+        self.rows
+            .into_iter()
+            .map(move |(start, (reward, tensors))| {
+                let decisions = &episode.decisions[start..start + tensors.len()];
+                (reward, ordinal, decisions.iter().zip(tensors).collect())
+            })
+    }
+}
+
+pub(super) struct SlotReplayPlanV1 {
+    jobs: Vec<GroupJobV1>,
+    pub(super) payload: usize,
+}
+
+impl SlotReplayPlanV1 {
+    pub(super) fn new(
+        episode: &ExpandedTrajectoryV1,
+        max_bytes: usize,
+        max_groups: usize,
+    ) -> Result<Self, String> {
+        let (jobs, _, payload) = plan_v1(std::slice::from_ref(episode), max_bytes, max_groups)?;
+        Ok(Self { jobs, payload })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub(super) fn replay(
+        self,
+        trajectory: &ExpandedTrajectoryV1,
+        policy: &FrozenPlayPolicyV1,
+        learner: &ExpandedSeatBehaviorV1,
+        opponent: Option<&LoadedOpponentV1>,
+        cache: &mut ReplayForwardRowsV1,
+    ) -> Result<StagedGroupsV1, String> {
+        if let Some(opponent) = opponent {
+            ensure(
+                opponent.policy.input_contract_v1() == policy.input_contract_v1(),
+                "learner and opponent use different no-state-digest contracts",
+            )?;
+        }
+        validate_actual_behaviors_v1(trajectory, learner, opponent.map(|other| &other.behavior))?;
+        let mut rows = Vec::new();
+        for job in self.jobs {
+            if let Some(group) = replay_group_v1(
+                trajectory,
+                job.start..job.end,
+                policy,
+                opponent,
+                ReplayRowCacheV1::LearnerRows,
+                cache,
+                |_, tensor| tensor,
+            )? {
+                rows.push((job.start, group));
+            }
+        }
+        Ok(StagedGroupsV1 { rows })
+    }
 }
 
 #[cfg(test)]

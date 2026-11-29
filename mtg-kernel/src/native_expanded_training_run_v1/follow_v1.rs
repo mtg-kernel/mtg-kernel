@@ -46,8 +46,8 @@
 //! as it ends a fresh one, without a done record.
 
 use super::{
-    check, err, publish, run_native_expanded_training_v1, NativeExpandedTrainingRunV1,
-    VerifiedReadsV1, SMALL_CAP,
+    check, err, publish, run_with_persistent_workers_v1, NativeExpandedTrainingRunV1,
+    PersistentWorkersV1, VerifiedReadsV1, SMALL_CAP,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -164,6 +164,17 @@ pub fn check_continuation_v1(
 /// for the following config with the number of runs completed so far.
 pub fn follow_v1(
     first: NativeExpandedTrainingRunV1,
+    next: impl FnMut(usize) -> Result<FollowNextV1, String>,
+    report: impl FnMut(&Value) -> Result<(), String>,
+    done: impl FnMut(usize, &NativeExpandedTrainingRunV1, &Value) -> Result<(), String>,
+) -> Result<FollowEndV1, FollowErrorV1> {
+    follow_with_persistent_workers_v1(first, None, next, report, done)
+}
+
+/// Follow with the same thread pools through every continuation.
+pub fn follow_with_persistent_workers_v1(
+    first: NativeExpandedTrainingRunV1,
+    mut workers: Option<&mut PersistentWorkersV1>,
     mut next: impl FnMut(usize) -> Result<FollowNextV1, String>,
     mut report: impl FnMut(&Value) -> Result<(), String>,
     mut done: impl FnMut(usize, &NativeExpandedTrainingRunV1, &Value) -> Result<(), String>,
@@ -171,7 +182,8 @@ pub fn follow_v1(
     let mut config = first;
     let mut index = 0usize;
     loop {
-        let result = run_native_expanded_training_v1(&config, None).map_err(FollowErrorV1::Run)?;
+        let result = run_with_persistent_workers_v1(&config, None, workers.as_deref_mut())
+            .map_err(FollowErrorV1::Run)?;
         report(&result).map_err(FollowErrorV1::Run)?;
         if result["complete"] != true {
             return Ok(FollowEndV1::Incomplete);
