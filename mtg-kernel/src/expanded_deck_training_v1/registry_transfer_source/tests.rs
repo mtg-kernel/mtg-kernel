@@ -362,6 +362,7 @@ fn phase1_registry_trainer_rejects_scalars_and_serial_parallel_schedule_before_p
                 ex1: None,
                 record_envelope: Default::default(),
                 trajectory_format: Default::default(),
+                encoder_refusal_voids: None,
                 output_directory: output.clone(),
             }
         } else {

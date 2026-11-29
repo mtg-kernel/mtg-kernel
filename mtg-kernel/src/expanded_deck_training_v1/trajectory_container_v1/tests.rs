@@ -196,6 +196,7 @@ fn end_to_end_binary_and_learner_only_trajectories_match_json_state_sha256_bit_f
             ex1: None,
             record_envelope: RecordEnvelopeV1::None,
             trajectory_format: format,
+            encoder_refusal_voids: None,
             output_directory: root.join(format!("collect-{tag}")),
         })
         .unwrap();

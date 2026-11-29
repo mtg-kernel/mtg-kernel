@@ -179,10 +179,11 @@ fn flat_v9_relaxes_charge_counters_and_keeps_the_relaxed_v8_tensors() {
     for actor in [PlayerId::P0, PlayerId::P1] {
         let (plain, _) = charge_fixture_v1(actor, 0);
         let (charged, petal) = charge_fixture_v1(actor, 3);
-        // FlatV8 refuses the charged state and encodes the plain one.
+        // FlatV8 refuses the charged state (T15: the typed, retry-eligible
+        // coverage gap) and encodes the plain one.
         assert_eq!(
             v8_tensors_v1(&charged).unwrap_err(),
-            FlatDecisionErrorV2::ObservationContract
+            FlatDecisionErrorV2::UnsupportedVisibleObservation
         );
         let (v8, v8_pairs) = v8_tensors_v1(&plain).unwrap();
         // FlatV9 of either state is FlatV8 of the plain state plus columns.
