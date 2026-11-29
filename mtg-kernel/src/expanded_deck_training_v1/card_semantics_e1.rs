@@ -39,7 +39,8 @@ pub(crate) fn validate_update_v1(
     loss: &ExpandedLossSelectionV1,
     auxiliary: bool,
 ) -> Result<(), String> {
-    if config.is_some() {
+    if let Some(config) = config {
+        validate_table_pin_v1(source, config)?;
         ensure(
             source.s_learner.is_none()
                 && source.w_learner.is_none()
@@ -51,6 +52,27 @@ pub(crate) fn validate_update_v1(
         )?;
     }
     Ok(())
+}
+
+/// The Eternal catalog is the Cube build. Arm E on FlatV9 there always uses
+/// the declared table, including when Update is called outside the run driver.
+fn validate_table_pin_v1(
+    _source: &ExpandedModelSourceV1,
+    _config: &CardSemanticsConfigV1,
+) -> Result<(), String> {
+    #[cfg(feature = "eternal-fixtures")]
+    if flat_v9_requested_v1(_source)? {
+        crate::card_semantics_e1_cube_v1::validate_table_pin_v1(_config)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn model_architecture_version_v1(
+    model: &NativePolicyValueNetV1,
+    with_projection: bool,
+) -> Option<String> {
+    (with_projection && model.is_v9_cube_v1())
+        .then(|| format!("{}+cse1", model.architecture_identity_v1()))
 }
 
 /// Missing members default to None; an explicitly present null is invalid.
@@ -135,6 +157,7 @@ pub fn tool_json_v1(text: &str) -> Result<Value, String> {
                 "export requires card semantics section",
             )?;
             saved.card_semantics = None;
+            saved.model_architecture_version = None;
             saved.state_sha256 = hex(&state.state_sha256_v1().map_err(err)?);
             ensure(
                 !output_directory.exists(),
@@ -313,6 +336,7 @@ fn attach_v1(
             && admitted_learner_v1(state.model_v1()),
         "attach requires a FlatV9 learner without registry transfer or input contract",
     )?;
+    validate_table_pin_v1(source, card_semantics)?;
     let semantics = card_semantics.load_v1()?;
     let tensor_hash = state.state_sha256_v1().map_err(err)?;
     ensure(
@@ -321,6 +345,7 @@ fn attach_v1(
     )?;
     let mut enabled = saved.clone();
     enabled.card_semantics = Some(semantics.section_v1());
+    enabled.model_architecture_version = model_architecture_version_v1(state.model_v1(), true);
     enabled.state_sha256 = checkpoint_hash_v1(&tensor_hash, enabled.card_semantics.as_ref())?;
     let bytes = serde_json::to_vec(&enabled).map_err(err)?;
     // Write and verify the checkpoint in a fresh hidden staging directory
@@ -407,7 +432,9 @@ fn attach_v1(
     };
     Ok(
         json!({"card_semantics":on, "binding": semantics.binding_v1(),
-        "state_sha256": enabled.state_sha256, "tensors_and_moments_identical": true}),
+        "state_sha256": enabled.state_sha256,
+        "model_architecture_version": enabled.model_architecture_version,
+        "tensors_and_moments_identical": true}),
     )
 }
 

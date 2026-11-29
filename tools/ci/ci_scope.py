@@ -168,6 +168,7 @@ TRAINING_REFERENCE_EXCLUSIONS = {
     "async_rollout": "self-play rollout collection, not update arithmetic",
     "async_rollout_v2": "self-play rollout collection, not update arithmetic",
     "card_def": "engine card database hash; engine changes run the whole set",
+    "card_semantics_e1_cube_v1": "Eternal Cube table admission covered by the required eternal_integration suite",
     "durable_publication_v1": "file publication of artifacts",
     "engine_identity_v1": "build provenance checked at run start, not update arithmetic",
     "flat_policy_v2": "action-surface contract: decision views and buffers, not update arithmetic",

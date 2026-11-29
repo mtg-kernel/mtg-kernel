@@ -100,6 +100,7 @@ fn checkpoint_of(
     };
     ExpandedCheckpointV1 {
         card_semantics: None,
+        model_architecture_version: None,
         schema: ordinary_checkpoint_schema_v1(policy.identity_v1()).into(),
         feature_contract_digest: match &input_contract {
             Some(_) => converted_contract_digest_v1(identity.feature_contract_digest),

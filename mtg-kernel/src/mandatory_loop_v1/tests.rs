@@ -14,10 +14,6 @@ fn fresh_state() -> GameState {
     GameState::new_from_libraries(&[forest; 20], &[forest; 20], |_| "Forest".into(), 957)
 }
 
-fn context() -> HarnessSurfacePublicContextV2 {
-    HarnessSurfaceV2::new().public_context()
-}
-
 fn plain_hash<T: Hash>(value: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
@@ -27,7 +23,7 @@ fn plain_hash<T: Hash>(value: &T) -> u64 {
 /// Feeds the detector the unwatched transitions of a call.
 fn skip_gate(detector: &mut ForcedLoopDetectorV1, state: &mut GameState) {
     for _ in 0..UNCHECKED_FORCED_TRANSITIONS_V1 {
-        assert_eq!(detector.observe(state, context), None);
+        assert_eq!(detector.observe(state), None);
     }
 }
 
@@ -81,18 +77,21 @@ fn stack_item_ids_hash_by_age_only_under_the_guard() {
     assert_eq!(plain_hash(&StackItemId(7)), plain_hash(&7u64));
     {
         let _ages = StackItemIdAgeHashV1::begin(10);
+        let sentinel = plain_hash(&StackItemId(0));
+        assert_ne!(sentinel, plain_hash(&StackItemId(10)));
         assert_eq!(
             plain_hash(&StackItemId(7)),
-            plain_hash(&7u64.wrapping_sub(10))
+            plain_hash(&Some(7u64.wrapping_sub(10)))
         );
         {
             let _inner = StackItemIdAgeHashV1::begin(20);
+            assert_eq!(sentinel, plain_hash(&StackItemId(0)));
             assert_eq!(
                 plain_hash(&StackItemId(17)),
-                plain_hash(&7u64.wrapping_sub(10))
+                plain_hash(&Some(7u64.wrapping_sub(10)))
             );
         }
-        assert_eq!(plain_hash(&StackItemId(17)), plain_hash(&7u64));
+        assert_eq!(plain_hash(&StackItemId(17)), plain_hash(&Some(7u64)));
     }
     assert_eq!(plain_hash(&StackItemId(7)), plain_hash(&7u64));
 }
@@ -102,9 +101,9 @@ fn nothing_is_compared_before_the_gate_and_a_repeat_after_it_is_a_draw() {
     let mut state = fresh_state();
     let mut detector = ForcedLoopDetectorV1::default();
     skip_gate(&mut detector, &mut state);
-    assert_eq!(detector.observe(&mut state, context), None);
+    assert_eq!(detector.observe(&mut state), None);
     assert_eq!(
-        detector.observe(&mut state, context),
+        detector.observe(&mut state),
         Some(MandatoryLoopDrawV1 { period: 1 })
     );
 }
@@ -123,7 +122,7 @@ fn watching_restores_the_state_exactly() {
     let mut detector = ForcedLoopDetectorV1::default();
     skip_gate(&mut detector, &mut state);
     for _ in 0..3 {
-        let _ = detector.observe(&mut state, context);
+        let _ = detector.observe(&mut state);
         assert_eq!(state.state_hash(), before);
         assert_eq!(serde_json::to_string(&state).unwrap(), json);
     }
@@ -148,7 +147,7 @@ fn a_cycle_differing_only_in_bookkeeping_is_found_with_its_period() {
             player: PlayerId::P0,
             amount: lives[phase],
         });
-        if let Some(draw) = detector.observe(&mut state, context) {
+        if let Some(draw) = detector.observe(&mut state) {
             found = Some(draw);
             break;
         }
@@ -164,7 +163,7 @@ fn a_changing_position_is_never_a_draw() {
     // A finite mandatory sequence: a life total keeps moving.
     for transition in 0..10_000 {
         state.players[1].life = 10_000 - transition;
-        assert_eq!(detector.observe(&mut state, context), None);
+        assert_eq!(detector.observe(&mut state), None);
     }
 }
 
@@ -180,7 +179,7 @@ fn a_new_distinct_event_is_a_change() {
             player: PlayerId::P1,
             amount,
         });
-        assert_eq!(detector.observe(&mut state, context), None);
+        assert_eq!(detector.observe(&mut state), None);
     }
 }
 
@@ -195,12 +194,12 @@ fn a_rewritten_history_restarts_the_search() {
     }
     let mut detector = ForcedLoopDetectorV1::default();
     skip_gate(&mut detector, &mut state);
-    assert_eq!(detector.observe(&mut state, context), None);
+    assert_eq!(detector.observe(&mut state), None);
     state.engine.event_history.truncate(2);
     // The cut history is not compared with the saved position.
-    assert_eq!(detector.observe(&mut state, context), None);
+    assert_eq!(detector.observe(&mut state), None);
     assert_eq!(
-        detector.observe(&mut state, context),
+        detector.observe(&mut state),
         Some(MandatoryLoopDrawV1 { period: 1 })
     );
 }
