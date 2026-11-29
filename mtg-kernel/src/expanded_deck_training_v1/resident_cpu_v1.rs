@@ -127,11 +127,11 @@ impl StagedCollectionV1 {
 }
 
 impl ResidentCpuV1 {
-    pub(crate) fn collect_v1(
-        &self,
+    pub(crate) fn collect_v1<'a>(
+        &'a self,
         command: ExpandedTrainingCommandV1,
         behavior_state_sha256: &str,
-        mut staging: persistent_actors_v1::StagedCollectionV1<'_>,
+        mut staging: persistent_actors_v1::StagedCollectionV1<'a>,
     ) -> Result<StagedCollectionV1, String> {
         let ExpandedTrainingCommandV1::CollectParallel {
             episodes,
@@ -156,6 +156,7 @@ impl ResidentCpuV1 {
         let max_batch_bytes = staging.max_batch_bytes;
         let workers = staging.workers.preparer_count();
         staging.deferred_records = Some(Vec::new());
+        staging.resident_learner = self.learner.as_ref();
         let receipt = execute_with_staging_v1(command, Some(&mut staging), None)?;
         let records = staging
             .deferred_records
