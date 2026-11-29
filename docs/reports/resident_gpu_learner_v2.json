@@ -160,7 +160,11 @@
       "logits_and_values": "5bd5662dd14643f87bef0bb6d24b4a2b64bd228891c8609291fe3d3e86fd9864",
       "raw_gradient": "c6cae018eb2de7e5420c0ddc73f9527723a85539391e73c508bf9f9ed8054cf3",
       "state": "bc6e0d430219257d9e36638654b36efd427d54c14cc982666146b0141490eceb",
-      "payload": "e6180811befc87087f12aa6707b0b4c0f16135e84eb9e1c910c2f7009b37959e"
+      "payload": "e6180811befc87087f12aa6707b0b4c0f16135e84eb9e1c910c2f7009b37959e",
+      "real_two_update_states": [
+        "53b45257df681defab9871763b1910dfa6185297f13a1a682a7f0377308cc258",
+        "664c70b431ee742aec828b51c215ee9fab67dbf5db5c4c3d83a4fc54a0693449"
+      ]
     },
     "checkpoint_sha256": {
       "json": "8ca2a591685e259bbe1d33173a2f0b5e5f6a39503e862808b10218a0b035a4da",
@@ -208,14 +212,19 @@
       "fingerprint": "d022cce64d64f2f3ce32fd4e3aef608a813517e917a59369748100222d85b5a4",
       "log": "mac-reference-d8eb.log",
       "log_sha256": "d2786c2788fb382eed5731b91521da3d055647a341470c4e0ff2326447f410a7"
+    },
+    "step3": {
+      "pr": 1075,
+      "head": "7fab3322fe45ff9603083f47d367e532794b1e20",
+      "interface": "StagedCollectionV1 supplies ordered groups and canonical publication. Combined qualification is pending."
     }
   },
   "device": {
     "guard": {
-      "utc": "2026-11-29T16:08:18.514327+00:00",
-      "claim": "bbb61e708dd14178b5fc5584c5cdaea8",
+      "utc": "2026-11-29T16:52:27.344798+00:00",
+      "claim": "02d1c1e9d5544f9ba245eca277622219",
       "cores": [
-        23
+        19
       ],
       "name": "NVIDIA GeForce RTX 3050",
       "uuid": "GPU-0642d3ca-e3d4-ba16-96ab-c561c6da90e3",
@@ -230,15 +239,193 @@
       "portable64": "ba1ea2ca87b1ef22751883e978628a0d9edeaa7bbf378e4761319dd3faae7ad7",
       "portable128": "47278f1d7a1c540915a198f0a187d013efc719616c1be3e062af5ca3bec7e6aa",
       "adam_tree": "66190860b1080ec300204bb9c009fe4f6dd30dd6d68e861d595021fee0f1117c"
+    },
+    "guard_log_sha256": "48ad013735ade072790d165379f01253c03b5c674e9a89e099b9c80e249c2046",
+    "parity_launch": {
+      "source": "17a4e04b6224bb7f95aee29966938709a038ac2e",
+      "log": "device-parity-17a4-release.log",
+      "log_sha256": "575f5d3a958b2b76348ef8dfd6f80d5bae09736813edef9013ba2f437758369b",
+      "exit_code": 9,
+      "cuda_context_opened": false
     }
   },
   "committed_elapsed": {
     "net8": null,
     "width128": null,
-    "gate": "Requires admitted matched GPU and CPU runs, durable publication and restart."
+    "gate": "Requires admitted matched GPU and CPU runs, durable publication and restart.",
+    "two_game_cpu_fixture": {
+      "maclock": "slot 2",
+      "log": "mac-smoke-17a4.log",
+      "source": "17a4e04b6224bb7f95aee29966938709a038ac2e",
+      "trainer_profile": "test opt-level 1",
+      "actors": 1,
+      "preparation_workers": 2,
+      "seeds": [
+        2026091601,
+        2026091602
+      ],
+      "scope": "Two fresh synthetic-source RT1 games per arm. Monotonic wall includes collection, learner, publication, process restart, completed-prefix validation and independent trajectory/checkpoint pin validation.",
+      "harness_sha256": "cbd0443567a4b804095f4f7bd2b2c4a6c2336edaaef58328d47a80b4c5f68585",
+      "smoke_driver_sha256": "b99eb35a8d866a91bb01f1cbd5426bb6de5b05e8b2ab5d90806e6e37a5453050",
+      "log_sha256": "eb9b2c7b37b803122337e2c3899c5f5df6c360c16df69902ec43e9bc5882b56f",
+      "net8": {
+        "sequential": {
+          "seconds": 4.510689167000001,
+          "games": 2,
+          "cumulative_process_seconds": [
+            2.042372375,
+            3.6734375,
+            4.488776125
+          ],
+          "initial_state": "02450f0bbfc223c3f3dc925da11ff20190fc86bc9c6ac3f0519aace7706cdf31",
+          "successors": [
+            "6a581cc0119d9eeae7fd381b94abab6d9d824c149aeb509805bc1573c07224e2",
+            "71e80c0d1bc28eb043214dd238a201e61aaf915533b2981d893b541589d91375"
+          ],
+          "receipt_sha256": "579ae49ea5a4b4f255a0d2ed43018e2a312c68ae5a70c22578b56b05a74a9192"
+        },
+        "cpu": {
+          "seconds": 3.958799042,
+          "games": 2,
+          "cumulative_process_seconds": [
+            1.4064038750000005,
+            3.1188590830000003,
+            3.933282750000001
+          ],
+          "initial_state": "02450f0bbfc223c3f3dc925da11ff20190fc86bc9c6ac3f0519aace7706cdf31",
+          "successors": [
+            "da494617ab66d1f626dc92597729d9787234042286e75940d95350b019b1455b",
+            "a16f404c4bcf7f69c3e6d72abf32dbc85c8dad093b7c2545a91def9b5f7800d2"
+          ],
+          "receipt_sha256": "1b433f92c89564c3590a3ff140ccf36e5cfffa01dad89e6dde4b4bef51a6ccc1"
+        },
+        "config_and_trainer_pins": {
+          "trainer": {
+            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/target/debug/native_expanded_training_run_v1",
+            "sha256": "5560c2ab52c7f73465ea6a9c10967bd9317b2a3862832a2965666f91fa5e93a5"
+          },
+          "sequential_config": {
+            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/small-cpu-replay-17a4/net8-sequential.json",
+            "sha256": "3aa184cc08dd2feba9fd935f6b5778275af11efed6e9ebc96cc1edf7c7efe716"
+          },
+          "config": {
+            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/small-cpu-replay-17a4/net8-v2.json",
+            "sha256": "3c6b999ced70ff6f1cb3b9e6aae512434a03feb36a7db4e68e096ac01df1dac8"
+          }
+        },
+        "uninterrupted_v2_store_sha256": "e3f98c1f875b105b5b995136b4bf22f7e8f75911496e2c8e826430a9362bd956",
+        "v2_checkpoints": [
+          "64bde47ec21aea7c7ffe3c523a686648b60e6ebe13933a9f96f21e11186326c2",
+          "e81a0416f667c18e36d9b8277426111b9a1dc899f977862a4741cd2746aa128d"
+        ]
+      },
+      "width128": {
+        "sequential": {
+          "seconds": 9.462972167,
+          "games": 2,
+          "cumulative_process_seconds": [
+            3.5975759170000003,
+            6.934215875,
+            9.429723416999998
+          ],
+          "initial_state": "e511fc39eb7ec7ce4615509f37c039beeb0242b4f2a90b933d43775023cbaec6",
+          "successors": [
+            "c899f2de4a2ff4feede8d0bd77c71b71b9b4a6cbbee33d95449be583ce93294f",
+            "39b38f870ab629970da0420fb6cd256b4154a15109e1a549f2e589a762616b9e"
+          ],
+          "receipt_sha256": "acfc2a6355e1fe8e7b4cf4a060a0f0e2c7b1197d37e4a15d744bff73dc821478"
+        },
+        "cpu": {
+          "seconds": 9.548552459,
+          "games": 2,
+          "cumulative_process_seconds": [
+            3.6524349169999972,
+            7.0153494169999995,
+            9.514781124999999
+          ],
+          "initial_state": "e511fc39eb7ec7ce4615509f37c039beeb0242b4f2a90b933d43775023cbaec6",
+          "successors": [
+            "53b45257df681defab9871763b1910dfa6185297f13a1a682a7f0377308cc258",
+            "664c70b431ee742aec828b51c215ee9fab67dbf5db5c4c3d83a4fc54a0693449"
+          ],
+          "receipt_sha256": "0906616ccbb3f4a2f0599ac80daa13d2e5b9532dc1638a0836b2ada611daca49"
+        },
+        "config_and_trainer_pins": {
+          "trainer": {
+            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/target/debug/native_expanded_training_run_v1",
+            "sha256": "5560c2ab52c7f73465ea6a9c10967bd9317b2a3862832a2965666f91fa5e93a5"
+          },
+          "sequential_config": {
+            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/small-cpu-replay-17a4/width128-sequential.json",
+            "sha256": "0dc650b3d916e808b0b3bb2855d814e2b72496444f6b6d59597e342aae903609"
+          },
+          "config": {
+            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/small-cpu-replay-17a4/width128-v2.json",
+            "sha256": "8699d059624fa81480d5d22a4ac7c48ebcb22c0b4d643929c128997818678145"
+          }
+        },
+        "uninterrupted_v2_store_sha256": "aad10de02e9bd4be26626b2c4b764d3a0ac5724adf8cb28dacd46aa31fd6037f",
+        "v2_checkpoints": [
+          "c92d8d3c3f86f4c64867dd067ec273f07378b28d7b16176b1e13df83c025d6a1",
+          "0b893ae6f1bdc6b87588c7385e71cfb3596cc972bb8fe6ccfaefa6356010b977"
+        ]
+      }
+    }
   },
   "strength": {
     "status": "awaiting separately authorized equal-games comparison",
-    "synthetic_analyzer_only": true
+    "synthetic_analyzer_only": true,
+    "analyzer_check": {
+      "source": "50f0b7946034a754e553c520138a37dfc7f7d1be",
+      "fixture": "identical synthetic arms",
+      "paired_interval": [
+        0.0,
+        0.0
+      ],
+      "duplicate_rejected": true,
+      "numpy": "2.4.3",
+      "log_sha256": "8f4a89282bd25441a6a797b740673d4d35eac0aad9c954b9e167752e4e3f1ae0"
+    }
+  },
+  "affected_checks": {
+    "source": "17a4e04b6224bb7f95aee29966938709a038ac2e",
+    "mac": {
+      "guard": "maclock slot 3",
+      "groups": [
+        "arithmetic_v2",
+        "fixed_tree",
+        "all 32 worker counts",
+        "w_learner_v1",
+        "wide_model_tests"
+      ],
+      "passed_by_group": [
+        3,
+        27,
+        1,
+        8,
+        5
+      ],
+      "log_sha256": "40953ad095b4331219203a34f904232081b5cff5bd77092d6e68706226616784",
+      "log": "mac-final-17a4.log"
+    },
+    "windows": {
+      "claim": "23639b1f322b415a86786bbdddaa79c1",
+      "cores": [
+        22,
+        23
+      ],
+      "gpu_feature_trainer_check": true,
+      "passed_by_group": [
+        3,
+        27
+      ],
+      "log_sha256": "e47daa200457854089d7738406ed168504372b538fb89f83d56659ef731cbdf0",
+      "log": "checks-2d4c-r2.log",
+      "groups": [
+        "arithmetic_v2",
+        "fixed_tree"
+      ]
+    },
+    "scratch_directory": "N:/gpu-scale-step5-20261129"
   }
 }
