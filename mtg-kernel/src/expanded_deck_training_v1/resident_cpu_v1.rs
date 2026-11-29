@@ -90,11 +90,11 @@ impl OrderedTrajectoryBatchV1 {
 
 pub(crate) struct StagedCollectionV1 {
     pub(crate) batch: OrderedTrajectoryBatchV1,
-    receipt: Value,
-    directory: PathBuf,
-    workers: usize,
-    envelope: RecordEnvelopeV1,
-    max_batch_bytes: u64,
+    pub(super) receipt: Value,
+    pub(super) directory: PathBuf,
+    pub(super) workers: usize,
+    pub(super) envelope: RecordEnvelopeV1,
+    pub(super) max_batch_bytes: u64,
 }
 
 impl ResidentCpuV1 {
@@ -134,6 +134,7 @@ impl ResidentCpuV1 {
                 learner: self.learner.as_ref(),
                 max_batch_bytes,
             }),
+            None,
         )?;
         let ledger = receipt
             .get("non_natural_ledger")

@@ -48,16 +48,18 @@ struct Reply {
     directories: Vec<PathBuf>,
 }
 
+pub(super) fn installed() -> bool {
+    DISPATCHER.get().is_some()
+}
+
 pub(super) fn collect(
     command: &ExpandedTrainingCommandV1,
     attempt: &Path,
     index: usize,
     state: &str,
     batch_bytes: u64,
-) -> Result<bool, String> {
-    let Some(dispatcher) = DISPATCHER.get() else {
-        return Ok(false);
-    };
+) -> Result<crate::expanded_deck_training_v1::resident_cpu_v1::StagedCollectionV1, String> {
+    let dispatcher = DISPATCHER.get().ok_or("actor dispatcher missing")?;
     let mut peer = dispatcher.lock().map_err(err)?;
     let path = attempt.join("collect-command.json");
     let batch = digest(&serde_json::to_vec(&(index, state, command)).map_err(err)?);
@@ -84,6 +86,5 @@ pub(super) fn collect(
         reply.batch == batch && !reply.directories.is_empty() && reply.directories.len() <= 1024,
         "actor dispatcher batch differs",
     )?;
-    merge_actor_shards_v1(command, &reply.directories, Some(state), batch_bytes)?;
-    Ok(true)
+    merge_actor_shards_v1(command, &reply.directories, state, batch_bytes)
 }

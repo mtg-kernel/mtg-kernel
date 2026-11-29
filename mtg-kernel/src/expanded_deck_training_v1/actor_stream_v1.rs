@@ -30,18 +30,25 @@ impl ShardWriterV1 {
     pub(super) fn record(
         &self,
         slot: usize,
-        seed: u64,
         retry: usize,
         name: &str,
-        bytes: &[u8],
+        trajectory: ExpandedTrajectoryV1,
+        envelope: RecordEnvelopeV1,
     ) -> Result<PinnedFileV1, String> {
-        let digest = sha(bytes);
+        let seed = trajectory.episode.seed;
+        let record = binary_trajectory_v1::BinaryTrajectoryV1(trajectory);
+        let canonical = record.canonical_record_v1(envelope)?;
+        let mut payload = Sha256::digest(&canonical).to_vec();
+        drop(canonical);
+        payload.extend(record.encode_v1()?);
+        let bytes = envelope.seal_owned_v1(payload)?;
+        let digest = sha(&bytes);
         let header = json!({"type":"record-v1", "update":self.update, "batch":self.batch,
             "state":self.state, "slot":slot, "seed":seed, "retry":retry,
             "sha256":digest, "length":bytes.len()});
         let mut out = std::io::stdout().lock();
         writeln!(out, "{header}").map_err(err)?;
-        out.write_all(bytes).map_err(err)?;
+        out.write_all(&bytes).map_err(err)?;
         out.flush().map_err(err)?;
         Ok(PinnedFileV1 {
             path: PathBuf::from(name),

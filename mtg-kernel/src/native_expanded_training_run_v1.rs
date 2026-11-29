@@ -1852,16 +1852,7 @@ pub fn install_external_collector_v1(program: PathBuf) -> Result<(), String> {
 
 /// Runs an iteration's collection: in this process, or through the installed
 /// external collector, which gets the attempt's published command path.
-fn execute_collection_v1(
-    command: ExpandedTrainingCommandV1,
-    attempt: &Path,
-    index: usize,
-    before: &ExpandedInferenceIdentityV1,
-    batch_bytes: u64,
-) -> Result<(), String> {
-    if actor_stream_v1::collect(&command, attempt, index, &before.state_sha256, batch_bytes)? {
-        return Ok(());
-    }
+fn execute_collection_v1(command: ExpandedTrainingCommandV1, attempt: &Path) -> Result<(), String> {
     let Some(program) = EXTERNAL_COLLECTOR_V1.get() else {
         return execute_v1(command).map(|_| ());
     };
@@ -1886,7 +1877,11 @@ pub fn run_native_expanded_training_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
 ) -> Result<Value, String> {
-    run_training_v1(config, max_new_iterations, None)
+    run_training_v1(
+        config,
+        max_new_iterations,
+        actor_stream_v1::installed().then(ResidentCpuV1::default),
+    )
 }
 
 /// Opt-in runner with owned full-seat records and one resident CPU learner.
@@ -2257,11 +2252,21 @@ fn run_training_v1(
             let mut used_staged = false;
             if let Some(resident) = resident_cpu.as_mut().filter(|_| collection_pin.is_none()) {
                 let started = Instant::now();
-                let staged = resident.collect_v1(
-                    collect_command.clone(),
-                    &current_identity.state_sha256,
-                    config.trajectory_batch_bytes_v1(),
-                )?;
+                let staged = if actor_stream_v1::installed() {
+                    actor_stream_v1::collect(
+                        &collect_command,
+                        &attempt,
+                        index,
+                        &current_identity.state_sha256,
+                        config.trajectory_batch_bytes_v1(),
+                    )?
+                } else {
+                    resident.collect_v1(
+                        collect_command.clone(),
+                        &current_identity.state_sha256,
+                        config.trajectory_batch_bytes_v1(),
+                    )?
+                };
                 collection_execution_seconds += started.elapsed().as_secs_f64();
                 let command =
                     update_command(config, index, &current, Vec::new(), attempt.join("update"));

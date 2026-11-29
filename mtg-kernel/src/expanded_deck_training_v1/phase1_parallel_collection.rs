@@ -184,6 +184,7 @@ pub(super) fn collect_parallel_v1(
         shard,
         output_directory,
         None,
+        stream,
     )?;
     Ok(receipt)
 }
@@ -211,6 +212,7 @@ pub(super) fn collect_parallel_inner_v1(
     shard: Option<super::pooled_collection_v1::CollectionShardV1>,
     output_directory: PathBuf,
     memory: Option<MemoryCollectionV1<'_>>,
+    stream: Option<&super::actor_stream_v1::ShardWriterV1>,
 ) -> Result<(Value, Vec<ExpandedTrajectoryV1>), String> {
     let started = Instant::now();
     validate_collection_workers_v1(workers)?;
@@ -391,16 +393,15 @@ pub(super) fn collect_parallel_inner_v1(
             // the serialized bytes (`record_envelope_v1`), and the sealed
             // bytes are the published and offered ones.
             let name = format!("episode-{slot:04}.json");
+            if let Some(stream) = stream {
+                let pin = stream.record(slot, retries, &name, trajectory, record_envelope)?;
+                return Ok(CollectedSlotV1::Published(pin, None));
+            }
             let bytes = std::sync::Arc::new(
                 record_envelope.seal_owned_v1(serialize_json_v1(&name, &trajectory)?)?,
             );
-            let pin = if let Some(stream) = stream {
-                stream.record(slot, trajectory.episode.seed, retries, &name, &bytes)?
-            } else {
-                let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
-                trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
-                pin
-            };
+            let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
+            trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
             let ex1_pin = ex1_record
                 .map(|record| {
                     publish_json(&output_directory, &format!("ex1-{index:04}.json"), &record)
