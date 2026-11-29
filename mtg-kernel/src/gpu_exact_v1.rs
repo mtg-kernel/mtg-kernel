@@ -63,6 +63,13 @@ pub fn inference_receipt_v1() -> Option<serde_json::Value> {
     service::global_receipt_v1()
 }
 
+pub use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::install as install_arithmetic_v2;
+pub(crate) use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::installed as arithmetic_v2_installed;
+
+pub fn arithmetic_v2_receipt() -> Option<serde_json::Value> {
+    crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::receipt()
+}
+
 /// The process's exact learner device, installed by a run that declares it.
 struct InstalledLearnerV1 {
     device: ExactDeviceV1,
@@ -167,13 +174,16 @@ pub fn invocation_receipt_v1(
     result: Result<&serde_json::Value, &str>,
 ) -> Result<serde_json::Value, String> {
     let inference = inference_receipt_v1();
-    let receipt = serde_json::json!({
+    let mut receipt = serde_json::json!({
         "schema": "mtg-kernel-gpu-exact-invocation-receipt/v1",
         "inference": inference,
         "learner": learner_receipt_v1(),
         "completed_iterations": result.ok().and_then(|r| r.get("completed_iterations").cloned()),
         "error": result.err(),
     });
+    if let Some(device) = arithmetic_v2_receipt() {
+        receipt["arithmetic_v2_device"] = device;
+    }
     let bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
     let directory = output_directory.join("gpu-exact-receipts");
     std::fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;

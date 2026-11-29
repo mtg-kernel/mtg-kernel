@@ -52,9 +52,21 @@ fn run() -> Result<(), String> {
             .join()
             .map_err(|_| "pooled collection thread panicked".to_owned())?;
     }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--fixed-tree-diagnostic")) {
+        // The fixed-tree backward's measurement of one existing update
+        // (`fixed_tree_diagnostic_v1`): read-only, it trains and publishes
+        // nothing. On its own thread with the update's stack needs.
+        return std::thread::Builder::new()
+            .name("fixed-tree-diagnostic".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(fixed_tree_diagnostic_mode_v1)
+            .map_err(|error| error.to_string())?
+            .join()
+            .map_err(|_| "fixed-tree diagnostic thread panicked".to_owned())?;
+    }
     let usage = concat!(
         "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] ",
-        "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
+        "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL | --gpu-arithmetic-v2 ORDINAL] ",
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] ",
         "| CONFIG.json --follow SPOOL [--follow-driver-lock]"
     );
@@ -63,6 +75,7 @@ fn run() -> Result<(), String> {
     let mut limit = None;
     let mut gpu_inference: Option<usize> = None;
     let mut gpu_latency_us: Option<u64> = None;
+    let mut arithmetic_device = None;
     let mut gpu_learner: Option<usize> = None;
     let mut gpu_kernels: Option<String> = None;
     let mut gpu_wait: Option<String> = None;
@@ -90,6 +103,9 @@ fn run() -> Result<(), String> {
             }
             Some("--gpu-exact-inference") if gpu_inference.is_none() => {
                 gpu_inference = Some(number(args.next(), "GPU ordinal")? as usize);
+            }
+            Some("--gpu-arithmetic-v2") if arithmetic_device.is_none() => {
+                arithmetic_device = Some(number(args.next(), "GPU ordinal")? as usize);
             }
             Some("--gpu-exact-learner") if gpu_learner.is_none() => {
                 gpu_learner = Some(number(args.next(), "GPU ordinal")? as usize);
@@ -123,6 +139,7 @@ fn run() -> Result<(), String> {
         && (limit.is_some()
             || gpu_inference.is_some()
             || gpu_learner.is_some()
+            || arithmetic_device.is_some()
             || gpu_latency_us.is_some()
             || gpu_kernels.is_some()
             || gpu_wait.is_some()
@@ -157,6 +174,16 @@ fn run() -> Result<(), String> {
     }
     let config: NativeExpandedTrainingRunV1 =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Some(ordinal) = arithmetic_device {
+        if !config.update_backward_execution.is_fixed_tree_v1() || gpu_learner.is_some() {
+            return Err("--gpu-arithmetic-v2 requires update_backward_execution=arithmetic_v2 and exclusive learner selection".into());
+        }
+        config.validate_v1()?;
+        install_arithmetic_device(ordinal)?;
+    }
+    if gpu_learner.is_some() && config.update_backward_execution.is_fixed_tree_v1() {
+        return Err("--gpu-exact-learner requires sequential learner arithmetic".into());
+    }
     if let Some(spool) = follow {
         return follow_mode(config, &spool, follow_driver_lock);
     }
@@ -196,7 +223,7 @@ fn run() -> Result<(), String> {
     }
     let result = run_native_expanded_training_v1(&config, limit);
     #[cfg(feature = "gpu-exact-v1")]
-    if gpu_inference.is_some() || gpu_learner.is_some() {
+    if gpu_inference.is_some() || gpu_learner.is_some() || arithmetic_device.is_some() {
         // Written for failed invocations too: which backend ran is provenance.
         match mtg_kernel::gpu_exact_v1::invocation_receipt_v1(
             &config.output_directory,
@@ -286,6 +313,145 @@ fn pooled_collection_mode_v1() -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string(&receipt).map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+/// `--fixed-tree-diagnostic UPDATE_COMMAND.json [--threads N] [--repeats N]
+/// [--relative-floor X]`: measures the learner step of one completed
+/// iteration's update (the `update-command.json` its attempt directory
+/// holds, with the checkpoint and trajectories it pins still in place) under
+/// the sequential order and under the fixed tree, and prints one JSON
+/// document (`expanded_deck_training_v1::fixed_tree_diagnostic_v1`). It
+/// reads the command's inputs and writes nothing.
+fn install_arithmetic_device(ordinal: usize) -> Result<(), String> {
+    #[cfg(feature = "gpu-exact-v1")]
+    return mtg_kernel::gpu_exact_v1::install_arithmetic_v2(ordinal);
+    #[cfg(not(feature = "gpu-exact-v1"))]
+    Err(format!(
+        "--gpu-arithmetic-v2 {ordinal} needs a build with gpu-exact-v1"
+    ))
+}
+
+fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
+    use mtg_kernel::expanded_deck_training_v1::fixed_tree_diagnostic_v1::{
+        diagnose_fixed_tree_v1, FixedTreeDiagnosticOptionsV1,
+    };
+    use mtg_kernel::expanded_deck_training_v1::ExpandedTrainingCommandV1;
+    let usage = "usage: native_expanded_training_run_v1 --fixed-tree-diagnostic \
+                 ABS_UPDATE_COMMAND.json [--threads N] [--repeats N] [--relative-floor X] [--gpu-arithmetic-v2 ORDINAL]";
+    let mut args = std::env::args_os().skip(2);
+    let path = PathBuf::from(args.next().ok_or(usage)?);
+    let mut options = FixedTreeDiagnosticOptionsV1::default();
+    let mut ordinal = None;
+    let mut seen = [false; 4];
+    while let Some(flag) = args.next() {
+        let value = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .ok_or_else(|| format!("missing option value; {usage}"))?;
+        let (index, name) = match flag.to_str() {
+            Some("--threads") => (0, "--threads"),
+            Some("--repeats") => (1, "--repeats"),
+            Some("--relative-floor") => (2, "--relative-floor"),
+            Some("--gpu-arithmetic-v2") => (3, "--gpu-arithmetic-v2"),
+            _ => return Err(format!("unknown option; {usage}")),
+        };
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(format!("{name} given twice; {usage}"));
+        }
+        match index {
+            0 => {
+                options.threads = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|error| format!("{name}: {error}"))?,
+                );
+            }
+            1 => {
+                options.repeats = value
+                    .parse::<usize>()
+                    .map_err(|error| format!("{name}: {error}"))?;
+            }
+            3 => {
+                ordinal = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|error| format!("{name}: {error}"))?,
+                );
+            }
+            _ => {
+                options.relative_floor = value
+                    .parse::<f64>()
+                    .map_err(|error| format!("{name}: {error}"))?;
+            }
+        }
+    }
+    options.validate_v1()?;
+    if !path.is_absolute() {
+        return Err("absolute update command path required".into());
+    }
+    let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_VALIDATION_CONFIG_BYTES as u64 {
+        return Err("update command exceeds 16 MiB or is not a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_VALIDATION_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_VALIDATION_CONFIG_BYTES {
+        return Err("update command exceeds 16 MiB".into());
+    }
+    let command: ExpandedTrainingCommandV1 =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let reference = if let Some(device) = ordinal {
+        let control = diagnose_fixed_tree_v1(command.clone(), options)?;
+        install_arithmetic_device(device)?;
+        Some(control)
+    } else {
+        None
+    };
+    let mut result = diagnose_fixed_tree_v1(command, options)?;
+    result["arithmetic_v2_device_ordinal"] = serde_json::json!(ordinal);
+    if let Some(control) = reference {
+        // Exact equality includes all ragged logits, raw gradients (including
+        // the unprojected scorer bias), Adam tensors, and the full state.
+        let pins = |report: &serde_json::Value| {
+            serde_json::json!({
+                "logits_and_values": report["logits_and_values_sha256"][1],
+                "raw_gradient": report["difference"]["gradient"]["buffer_sha256"][1],
+                "announcement_raw_gradient": report["difference"]["announcement_raw_gradient"]["buffer_sha256"][1],
+                "parameters": report["difference"]["parameters_after_step"]["buffer_sha256"][1],
+                "first_moments": report["difference"]["first_moments_after_step"]["buffer_sha256"][1],
+                "second_moments": report["difference"]["second_moments_after_step"]["buffer_sha256"][1],
+                "state": report["fixed_tree"]["at_threads"]["after_state_sha256"],
+                "loss_bits": report["difference"]["loss"]["fixed_tree"].as_f64().map(|v|(v as f32).to_bits()),
+            })
+        };
+        let cpu = pins(&control);
+        let gpu = pins(&result);
+        result["cpu_gpu_v2"] = serde_json::json!({
+            "same_bits": cpu == gpu, "cpu": cpu, "gpu": gpu,
+            "cpu_invariance": control["invariance"],
+        });
+        #[cfg(feature = "gpu-exact-v1")]
+        {
+            result["cuda"] = serde_json::json!(mtg_kernel::gpu_exact_v1::arithmetic_v2_receipt());
+        }
+    }
+    result["update_command_sha256"] = serde_json::json!(format!("{:x}", Sha256::digest(&bytes)));
+    result["runtime"] = serde_json::json!({
+        "engine_commit": env!("MTG_KERNEL_BUILD_GIT_HEAD"),
+        "tracked_tree_sha256": env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256"),
+        "target_arch": std::env::consts::ARCH,
+        "target_os": std::env::consts::OS,
+        "available_parallelism": std::thread::available_parallelism()
+            .map_or(0, |count| count.get()),
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&result).map_err(|error| error.to_string())?
     );
     Ok(())
 }

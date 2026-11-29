@@ -16,9 +16,8 @@ use super::ExactDeviceV1;
 use crate::native_policy_value_net_v1::{
     NativeEncodedDecisionViewV1, NativePolicyValueModelConfigV1,
 };
-use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 
-const H: usize = 64;
 /// Torch-layout parameter tensors: the embedding, then weight and bias of
 /// 16 linears (`native_policy_train_step_v1`'s ordinals).
 const TENSORS: usize = 33;
@@ -54,6 +53,8 @@ pub(crate) struct LearnerSubstepV1<'a> {
 pub(crate) struct LearnerBuffersV1 {
     forward: DeviceBuffersV1,
     grad_scratch: Option<CudaSlice<f32>>,
+    pub(crate) uploaded: u64,
+    pub(crate) downloaded: u64,
 }
 
 /// A request's shape, read back from its packed descriptor.
@@ -103,14 +104,13 @@ struct Tape {
     value_h: i64,
 }
 
-fn tape(s: &Shape, dims: &DimsV1) -> Tape {
+fn tape(s: &Shape, dims: &DimsV1, h: i64) -> Tape {
     let (o, e, r, a) = (
         s.objects as i64,
         s.edges as i64,
         s.refs as i64,
         s.actions as i64,
     );
-    let h = H as i64;
     let g = i64::from(dims.group_count);
     let edge_h1 = 2 * o * h;
     let edge_pooled = edge_h1 + 2 * e * h;
@@ -167,14 +167,13 @@ struct Grad {
     len: i64,
 }
 
-fn grad(s: &Shape, dims: &DimsV1) -> Grad {
+fn grad(s: &Shape, dims: &DimsV1, h: i64) -> Grad {
     let (o, e, r, a) = (
         s.objects as i64,
         s.edges as i64,
         s.refs as i64,
         s.actions as i64,
     );
-    let h = H as i64;
     let k_obj = i64::from(dims.object_feature_dim + dims.embedding_dim);
     let k_edge = i64::from(dims.edge_feature_dim) + 2 * h;
     let k_state = i64::from(dims.state_dim) + i64::from(dims.group_count) * h;
@@ -297,17 +296,105 @@ pub(crate) fn net8_gradients_v1(
     tensors: &[&[f32]],
     substeps: &[LearnerSubstepV1<'_>],
 ) -> Result<Vec<Vec<f32>>, String> {
-    if tensors.len() != TENSORS {
-        return Err(format!(
-            "net-8 has {TENSORS} parameter tensors, not {}",
-            tensors.len()
-        ));
+    let weights = LearnerWeights::upload(device, config, tensors)?;
+    let gradients = device_gradients(device, buffers, config, tensors, &weights, substeps)?;
+    let host = device
+        .stream
+        .clone_dtoh(&gradients)
+        .map_err(|error| format!("gradient download: {error:?}"))?;
+    Ok(weights
+        .offsets
+        .iter()
+        .zip(tensors)
+        .map(|(&at, t)| host[at as usize..at as usize + t.len()].to_vec())
+        .collect())
+}
+
+pub(crate) struct LearnerWeights {
+    model: Net8DeviceModelV1,
+    torch: CudaSlice<f32>,
+    layout: CudaSlice<i64>,
+    offsets: Vec<i64>,
+}
+
+impl LearnerWeights {
+    pub(crate) fn refresh(
+        &mut self,
+        device: &ExactDeviceV1,
+        transpose: &CudaFunction,
+        state: &CudaSlice<f32>,
+        tensors: &[crate::native_policy_value_net_v1::NativeNamedParameterV1],
+    ) -> Result<(), String> {
+        let stream = &device.stream;
+        let size = self.torch.len();
+        let params = state.slice(..size);
+        let e = |error| format!("refresh resident weights: {error:?}");
+        stream.memcpy_dtod(&params, &mut self.torch).map_err(e)?;
+        stream
+            .memcpy_dtod(&params, &mut self.model.params)
+            .map_err(e)?;
+        for layer in 0..LAYERS {
+            let w = 1 + 2 * layer;
+            let at = self.offsets[w] as usize;
+            let len = tensors[w].values.len();
+            let n = tensors[w + 1].values.len() as u32;
+            let k = (len / n as usize) as u32;
+            let src = self.torch.slice(at..at + len);
+            let mut dst = self.model.params.slice_mut(at..at + len);
+            // SAFETY: distinct validated row-major and input-major weight slices.
+            unsafe {
+                stream
+                    .launch_builder(transpose)
+                    .arg(&src)
+                    .arg(&mut dst)
+                    .arg(&k)
+                    .arg(&n)
+                    .launch(LaunchConfig::for_num_elems(len as u32))
+            }
+            .map_err(e)?;
+        }
+        Ok(())
     }
+
+    pub(crate) fn upload(
+        device: &ExactDeviceV1,
+        config: NativePolicyValueModelConfigV1,
+        tensors: &[&[f32]],
+    ) -> Result<Self, String> {
+        if tensors.len() != TENSORS {
+            return Err(format!("learner requires {TENSORS} tensors"));
+        }
+        let (forward, layout, torch, offsets) = layouts(tensors);
+        let reverse: Vec<_> = (0..LAYERS).map(|l| offsets[1 + 2 * l]).collect();
+        let e = |error| format!("weight upload: {error:?}");
+        let stream = &device.stream;
+        Ok(Self {
+            model: Net8DeviceModelV1 {
+                params: stream.clone_htod(&forward).map_err(e)?,
+                layout: stream.clone_htod(&layout).map_err(e)?,
+                layout_host: layout,
+                dims: DimsV1::of_config_v1(&config),
+            },
+            torch: stream.clone_htod(&torch).map_err(e)?,
+            layout: stream.clone_htod(&reverse).map_err(e)?,
+            offsets,
+        })
+    }
+}
+
+pub(crate) fn device_gradients(
+    device: &ExactDeviceV1,
+    buffers: &mut LearnerBuffersV1,
+    config: NativePolicyValueModelConfigV1,
+    tensors: &[&[f32]],
+    weights: &LearnerWeights,
+    substeps: &[LearnerSubstepV1<'_>],
+) -> Result<CudaSlice<f32>, String> {
+    let h = config.hidden_dim as i64;
     let dims = DimsV1::of_config_v1(&config);
     let stream = &device.stream;
     let e =
         |what: &'static str| move |error: cudarc::driver::DriverError| format!("{what}: {error:?}");
-
     // Forward with the tape kept; its outputs must be the CPU tape's bits.
     let mut batch = PackedBatchV1::default();
     for substep in substeps {
@@ -321,13 +408,13 @@ pub(crate) fn net8_gradients_v1(
                 }
             })?;
     }
-    let (forward, forward_layout, torch, torch_offsets) = layouts(tensors);
+    let torch_offsets = &weights.offsets;
     // Everything this update allocates, against what the device has free
     // (another process, such as the inference service, may hold the rest).
     let grad_floats: i64 = batch
         .requests
         .chunks_exact(R_FIELDS)
-        .map(|d| grad(&Shape::of(d), &dims).len)
+        .map(|d| grad(&Shape::of(d), &dims, h).len)
         .sum();
     let needed_floats = batch.floats.len()
         + batch.ints.len()
@@ -336,8 +423,15 @@ pub(crate) fn net8_gradients_v1(
         + 3 * batch.logits_len
         + 2 * substeps.len()
         + (grad_floats as usize).next_power_of_two()
-        + 2 * torch.len()
-        + forward.len();
+        + weights.torch.len();
+    buffers.uploaded += 4
+        * (batch.requests.len()
+            + batch.floats.len()
+            + batch.ints.len()
+            + batch.logits_len
+            + substeps.len()) as u64
+        + 8 * substeps.len() as u64;
+    buffers.downloaded += 4 * (batch.logits_len + substeps.len()) as u64;
     let (free, _) = device.memory_v1()?;
     if needed_floats.saturating_mul(4) > free / 10 * 9 {
         return Err(resource(format!(
@@ -346,17 +440,11 @@ pub(crate) fn net8_gradients_v1(
             free >> 20
         )));
     }
-    let model = Net8DeviceModelV1 {
-        params: stream.clone_htod(&forward).map_err(e("upload"))?,
-        layout: stream.clone_htod(&forward_layout).map_err(e("upload"))?,
-        layout_host: forward_layout.clone(),
-        dims,
-    };
     // Phase A reads the v1 path's separate input buffers.
     let outputs = forward_batch_v1(
         device,
         super::device::KernelsV1::V1,
-        &[&model],
+        &[&weights.model],
         &batch,
         &mut buffers.forward,
     )?;
@@ -395,12 +483,9 @@ pub(crate) fn net8_gradients_v1(
     let mut grad_len = 0i64;
     for shape in &shapes {
         grad_offsets.push(grad_len);
-        grad_len += grad(shape, &dims).len;
+        grad_len += grad(shape, &dims, h).len;
     }
     ensure(device, &mut buffers.grad_scratch, grad_len as usize)?;
-    let torch_device = stream.clone_htod(&torch).map_err(e("upload"))?;
-    let torch_layout: Vec<i64> = (0..LAYERS).map(|l| torch_offsets[1 + 2 * l]).collect();
-    let torch_layout_device = stream.clone_htod(&torch_layout).map_err(e("upload"))?;
     let d_logits_device = stream.clone_htod(&d_logits).map_err(e("upload"))?;
     let d_values_device = stream.clone_htod(&d_values).map_err(e("upload"))?;
     let grad_offsets_device = stream.clone_htod(&grad_offsets).map_err(e("upload"))?;
@@ -417,8 +502,8 @@ pub(crate) fn net8_gradients_v1(
         launch
             .arg(requests)
             .arg(ints)
-            .arg(&torch_device)
-            .arg(&torch_layout_device)
+            .arg(&weights.torch)
+            .arg(&weights.layout)
             .arg(&dims)
             .arg(scratch)
             .arg(&d_logits_device)
@@ -442,13 +527,12 @@ pub(crate) fn net8_gradients_v1(
     let fr = i64::from(dims.action_ref_feature_dim);
     let fa = i64::from(dims.action_feature_dim);
     let emb = i64::from(dims.embedding_dim);
-    let gh = i64::from(dims.group_count) * H as i64;
-    let h = H as i64;
+    let gh = i64::from(dims.group_count) * h;
     let mut terms: Vec<Vec<[i64; TERM_FIELDS]>> = vec![Vec::new(); LAYERS];
     let mut occurrences: Vec<(i32, i64)> = Vec::new();
     for (index, shape) in shapes.iter().enumerate() {
-        let t = tape(shape, &dims);
-        let g = grad(shape, &dims);
+        let t = tape(shape, &dims, h);
+        let g = grad(shape, &dims, h);
         let gs = grad_offsets[index];
         let sc = shape.scratch;
         let [state, obj_feat, edge_feat, ref_feat, act_feat] = shape.floats;
@@ -542,13 +626,16 @@ pub(crate) fn net8_gradients_v1(
         }
     }
 
-    let mut gradients = stream.alloc_zeros::<f32>(torch.len()).map_err(e("alloc"))?;
+    let mut gradients = stream
+        .alloc_zeros::<f32>(weights.torch.len())
+        .map_err(e("alloc"))?;
     for (layer, layer_terms) in terms.iter().enumerate() {
         let weight_offset = torch_offsets[1 + 2 * layer] as usize;
         let bias_offset = torch_offsets[2 + 2 * layer] as usize;
         let n = tensors[2 + 2 * layer].len();
         let k = tensors[1 + 2 * layer].len() / n;
         let flat: Vec<i64> = layer_terms.iter().flatten().copied().collect();
+        buffers.uploaded += 8 * flat.len() as u64;
         let terms_device = stream.clone_htod(&flat).map_err(e("upload"))?;
         let (nterms, n_i, k_i) = (layer_terms.len() as i32, n as i32, k as i32);
         // The scorer's output bias adds its rows in reverse (`linear_backward_into`).
@@ -562,7 +649,7 @@ pub(crate) fn net8_gradients_v1(
             .arg(&*grad_scratch)
             .arg(floats)
             .arg(scratch)
-            .arg(&torch_device)
+            .arg(&weights.torch)
             .arg(ints)
             .arg(&n_i)
             .arg(&k_i)
@@ -592,6 +679,7 @@ pub(crate) fn net8_gradients_v1(
         }
         starts.push(occurrences.len() as i32);
         let offsets: Vec<i64> = occurrences.iter().map(|&(_, at)| at).collect();
+        buffers.uploaded += 4 * (tokens.len() + starts.len()) as u64 + 8 * offsets.len() as u64;
         let tokens_device = stream.clone_htod(&tokens).map_err(e("upload"))?;
         let starts_device = stream.clone_htod(&starts).map_err(e("upload"))?;
         let offsets_device = stream.clone_htod(&offsets).map_err(e("upload"))?;
@@ -614,10 +702,5 @@ pub(crate) fn net8_gradients_v1(
         // SAFETY: tokens are validated card ids; offsets lie in the scratch.
         unsafe { launch.launch(config) }.map_err(e("embedding launch"))?;
     }
-    let host = stream.clone_dtoh(&gradients).map_err(e("download"))?;
-    Ok(torch_offsets
-        .iter()
-        .zip(tensors)
-        .map(|(&at, tensor)| host[at as usize..at as usize + tensor.len()].to_vec())
-        .collect())
+    Ok(gradients)
 }

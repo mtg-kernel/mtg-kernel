@@ -111,18 +111,29 @@ impl NativeTrainingPhaseProfileV1 {
     }
 }
 
+#[derive(Default, PartialEq)]
+pub(crate) struct ArithmeticCaptureV2 {
+    pub(crate) logits_sha256: [u8; 32],
+    pub(crate) announcement: Option<Vec<Vec<f32>>>,
+}
+
 pub(crate) struct NativeTrainingPhaseRecorderV1<'profile> {
+    pub(crate) arithmetic_capture: Option<&'profile mut ArithmeticCaptureV2>,
     profile: Option<&'profile mut NativeTrainingPhaseProfileV1>,
 }
 
 impl<'profile> NativeTrainingPhaseRecorderV1<'profile> {
     pub(crate) fn disabled_v1() -> Self {
-        Self { profile: None }
+        Self {
+            profile: None,
+            arithmetic_capture: None,
+        }
     }
 
     pub(crate) fn enabled_v1(profile: &'profile mut NativeTrainingPhaseProfileV1) -> Self {
         Self {
             profile: Some(profile),
+            arithmetic_capture: None,
         }
     }
 

@@ -12,7 +12,6 @@ use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut, DeviceRepr, LaunchConfi
 /// `MtgReq` in `net8_forward.cu`.
 pub(super) const R_FIELDS: usize = 19;
 pub(super) const THREADS_PER_BLOCK: u32 = 256;
-const HIDDEN: usize = 64;
 
 /// `MtgDims` in `net8_forward.cu`.
 #[repr(C)]
@@ -276,7 +275,7 @@ impl PackedBatchV1 {
         let ref_nodes = ints(view.action_ref_node_indices, &mut self.ints)?;
         let ref_actions = ints(view.action_ref_action_indices, &mut self.ints)?;
         let scratch = offset_i32(self.scratch_len, "scratch")?;
-        self.scratch_len += HIDDEN
+        self.scratch_len += config.hidden_dim
             * (5 * objects + 2 * edges + config.object_group_count + 4 + 2 * refs + 4 * actions);
         let logits = offset_i32(self.logits_len, "logits")?;
         self.logits_len += actions;

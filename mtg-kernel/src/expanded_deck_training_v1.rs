@@ -8,12 +8,14 @@ pub mod e_supported_teacher_v1;
 pub mod ex1_collect_v1;
 pub mod ex1_update_v1;
 pub mod exploration_probe_v1;
+pub mod fixed_tree_diagnostic_v1;
 pub mod no_state_digest_v1;
 #[cfg(any(test, feature = "experimental-burn-net8-packed-cuda-v1"))]
 pub mod own_registration;
 pub mod s_learner_v1;
 pub mod search_targets_v1;
 pub mod soft_q_teacher_v1;
+pub mod w_learner_v1;
 use e_supported_teacher_v1::ESupportedTeacherOptionsV1;
 use search_targets_v1::SearchTargetsOptionsV1;
 use soft_q_teacher_v1::{SoftQDiagnosticCaseV1, SoftQTeacherOptionsV1};
@@ -250,13 +252,20 @@ impl ExpandedUpdateBackendV1 {
         }
     }
 
-    pub(crate) fn validate_update_execution_v1(&self, document: &Value) -> Result<(), String> {
+    pub(crate) fn validate_update_execution_v1(
+        &self,
+        document: &Value,
+        backward: UpdateBackwardExecutionV1,
+    ) -> Result<(), String> {
         self.validate_v1()?;
         let mut expected = json!({
             "schema":"mtg-kernel-expanded-deck-update/v1",
             "numerical_backend":"native-cpu-sequential"
         });
         self.record_update_execution_v1(&mut expected);
+        if backward.is_fixed_tree_v1() {
+            expected["numerical_backend"] = json!(crate::native_policy_train_step_v1::FIXED_TREE_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1);
+        }
         for key in [
             "schema",
             "numerical_backend",
@@ -469,6 +478,11 @@ impl ExpandedLossSelectionV1 {
 /// workers when this is selected; see `fixed_partition_backward_worker_limit_v1`
 /// for the `#[cfg(test)]`-only override that lets tests exercise 1..=4
 /// workers through this same real entry point.
+///
+/// `FixedTreeV1` selects the opt-in `arithmetic_v2` learner for plain GAE
+/// under `portable-math-v1`. The CPU reference and CUDA implementation
+/// reduce leaves of 64 reverse-visited substeps in a pairwise tree.
+/// A checkpoint binds this arithmetic identity on publication and resume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateBackwardExecutionV1 {
@@ -476,11 +490,65 @@ pub enum UpdateBackwardExecutionV1 {
     Sequential,
     #[serde(rename = "fixed_partition_4")]
     FixedPartition4,
+    #[serde(rename = "arithmetic_v2")]
+    FixedTreeV1,
 }
+
+/// The update receipt's `backward_execution.identity` under
+/// `UpdateBackwardExecutionV1::FixedTreeV1`.
+pub const FIXED_TREE_BACKWARD_EXECUTION_IDENTITY_V1: &str = "arithmetic_v2";
 
 impl UpdateBackwardExecutionV1 {
     pub(crate) fn is_sequential(&self) -> bool {
         matches!(self, Self::Sequential)
+    }
+
+    pub fn is_fixed_tree_v1(&self) -> bool {
+        matches!(self, Self::FixedTreeV1)
+    }
+
+    /// Whether this backward routes the pregame announcement step scale's
+    /// second gradient buffer (`pregame_announcement_step_v1`).
+    pub(crate) fn routes_announcement_buffer_v1(&self) -> bool {
+        matches!(self, Self::Sequential | Self::FixedTreeV1)
+    }
+
+    /// What an update's receipt records under `backward_execution`: nothing
+    /// for the sequential and fixed-partition backwards, whose receipts keep
+    /// their bytes, and the fixed tree's identity and constants for
+    /// `FixedTreeV1`. `rows` is the batch's learner substeps.
+    pub(crate) fn receipt_v1(&self, rows: usize) -> Option<Value> {
+        self.is_fixed_tree_v1().then(|| {
+            json!({
+                "identity": FIXED_TREE_BACKWARD_EXECUTION_IDENTITY_V1,
+                "numerical_backend": crate::native_policy_train_step_v1::FIXED_TREE_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1,
+                "chunk_rows": crate::native_policy_train_step_v1::FIXED_TREE_CHUNK_ROWS_V1,
+                "rows": rows,
+                "chunks": crate::native_policy_train_step_v1::fixed_tree_chunk_count_v1(rows),
+            })
+        })
+    }
+
+    /// Whether a completed update's receipt records exactly this backward:
+    /// no `backward_execution` member unless this is the fixed tree, and then
+    /// its identity, numerical backend and chunk size.
+    pub(crate) fn validate_receipt_v1(&self, document: &Value) -> Result<(), String> {
+        let recorded = document.get("backward_execution");
+        let matches = match (self.is_fixed_tree_v1(), recorded) {
+            (false, None) => true,
+            (true, Some(recorded)) => {
+                recorded["identity"] == FIXED_TREE_BACKWARD_EXECUTION_IDENTITY_V1
+                    && recorded["numerical_backend"]
+                        == crate::native_policy_train_step_v1::FIXED_TREE_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1
+                    && recorded["chunk_rows"]
+                        == json!(crate::native_policy_train_step_v1::FIXED_TREE_CHUNK_ROWS_V1)
+            }
+            _ => false,
+        };
+        ensure(
+            matches,
+            "completed update backward execution differs from the run's",
+        )
     }
 }
 
@@ -506,6 +574,12 @@ pub struct ExpandedModelSourceV1 {
     /// record. Omitted when absent, so every existing source keeps its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s_learner: Option<Box<s_learner_v1::SLearnerSourceV1>>,
+    /// The wide net-8 learner (`w_learner_v1`, net-8w128): as `s_learner`,
+    /// the play import is only the FlatV4 shell the wide net plays on, and
+    /// `checkpoint` pins a wide checkpoint record. Omitted when absent, so
+    /// every existing source keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w_learner: Option<Box<w_learner_v1::WLearnerSourceV1>>,
 }
 
 /// Inference identity after exact current-feature model/optimizer validation.
@@ -594,6 +668,9 @@ fn load_expanded_inference_any_math_v1(
     if source.s_learner.is_some() {
         return s_learner_v1::load_inference_v1(source);
     }
+    if source.w_learner.is_some() {
+        return w_learner_v1::load_inference_v1(source);
+    }
     // Inference alone admits the explicit BO3 objective. Legacy initialization
     // and update dispatch keep rejecting its descriptor/checkpoint schemas.
     let bytes = read_pinned_bytes(&source.play_import)?;
@@ -656,6 +733,9 @@ pub(crate) fn load_expanded_update_inference_v1(
     };
     if source.s_learner.is_some() {
         return s_learner_v1::load_update_inference_v1(source, &inputs);
+    }
+    if source.w_learner.is_some() {
+        return w_learner_v1::load_update_inference_v1(source, &inputs);
     }
     let bytes = read_pinned_bytes(&source.play_import)?;
     let (policy, state, _) = initialize_from_source_bytes_v1(source, &bytes, Some(&inputs))?;
@@ -782,7 +862,7 @@ pub(crate) fn load_ordinary_bo3_parent_v1(
     let record = read_checkpoint_record_v1(pin)?;
     let saved = parse_ordinary_checkpoint_borrowed_v1(&record, policy.identity_v1())?;
     ensure(
-        saved.training_math.is_platform_libm(),
+        saved.training_math.is_platform_libm() && saved.arithmetic.is_none(),
         "BO3 transition does not support portable training math",
     )?;
     for bits in [saved.learning_rate_bits, saved.value_coefficient_bits] {
@@ -922,8 +1002,9 @@ fn verify_collection_opponent_sources_v1(
             continue;
         }
         checked.push(source.clone());
-        // An S source keeps its own full load (`s_learner_v1`) every time.
-        if source.s_learner.is_some() {
+        // An S or wide source keeps its own full load (`s_learner_v1`,
+        // `w_learner_v1`) every time.
+        if source.s_learner.is_some() || source.w_learner.is_some() {
             continue;
         }
         let bytes = read_pinned_shared_v1(&source.play_import)?;
@@ -974,7 +1055,7 @@ pub(super) type VerifiedFilesV1 = Vec<(PathBuf, Vec<u8>)>;
 pub(super) fn opponent_cache_files_v1(
     source: &ExpandedModelSourceV1,
 ) -> Result<Option<VerifiedFilesV1>, String> {
-    if source.s_learner.is_some() {
+    if source.s_learner.is_some() || source.w_learner.is_some() {
         return Ok(None);
     }
     let bytes = read_pinned_bytes(&source.play_import)?;
@@ -1833,6 +1914,48 @@ fn restore_parameters<T: CheckpointTensorV1>(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ArithmeticVersionV2 {
+    #[serde(rename = "arithmetic_v2")]
+    FixedTree,
+}
+
+fn present_arithmetic_v2<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ArithmeticVersionV2>, D::Error> {
+    ArithmeticVersionV2::deserialize(d).map(Some)
+}
+
+impl UpdateBackwardExecutionV1 {
+    pub(crate) fn arithmetic_v2(self) -> Option<ArithmeticVersionV2> {
+        self.is_fixed_tree_v1()
+            .then_some(ArithmeticVersionV2::FixedTree)
+    }
+
+    pub(crate) fn validate_source_arithmetic(
+        self,
+        source: &ExpandedModelSourceV1,
+    ) -> Result<(), String> {
+        if let Some(pin) = &source.checkpoint {
+            #[derive(Deserialize)]
+            struct Identity {
+                #[serde(default)]
+                training_math: TrainingMathV1,
+                #[serde(default, deserialize_with = "present_arithmetic_v2")]
+                arithmetic: Option<ArithmeticVersionV2>,
+            }
+            let saved: Identity = read_checkpoint_metadata_v1(pin)?;
+            ensure(
+                saved.arithmetic == self.arithmetic_v2()
+                    && (saved.arithmetic.is_none()
+                        || saved.training_math == TrainingMathV1::PortableV1),
+                "checkpoint learner arithmetic differs from the command's",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// A checkpoint record. `T` is how it holds its tensors
 /// (`checkpoint_container_v1::TensorBitsV1`): owned bits for every checkpoint
 /// read back, and borrowed snapshot tensors for the one an update publishes.
@@ -1840,6 +1963,12 @@ fn restore_parameters<T: CheckpointTensorV1>(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExpandedCheckpointV1<T = ParameterBitsV1> {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_arithmetic_v2"
+    )]
+    arithmetic: Option<ArithmeticVersionV2>,
     schema: String,
     feature_contract_digest: String,
     feature_encoding_digest: String,
@@ -1932,6 +2061,8 @@ fn identity_valid(contract: &str, encoding: &str, cards: &str) -> Result<(), Str
 /// `Some(Value::Null)`, as `Value::get` returned it.
 #[derive(Deserialize)]
 struct CheckpointESupportedProbeV1 {
+    #[serde(default, deserialize_with = "present_arithmetic_v2")]
+    arithmetic: Option<ArithmeticVersionV2>,
     #[serde(default, deserialize_with = "present_value_v1")]
     e_supported: Option<Value>,
     #[serde(default, deserialize_with = "present_value_v1")]
@@ -1995,6 +2126,10 @@ fn initialize_from_source_bytes_v1(
     ensure(
         source.s_learner.is_none(),
         s_learner_v1::S_LEARNER_NET8_REFUSAL_V1,
+    )?;
+    ensure(
+        source.w_learner.is_none(),
+        w_learner_v1::W_LEARNER_NET8_REFUSAL_V1,
     )?;
     if flat_v8_requested_v1(source)? {
         // A FlatV8 source (the V8 inclusion contract). Its checkpoint is a V8
@@ -2187,6 +2322,10 @@ pub(crate) fn validate_ordinary_source_descriptor_v1(
         s_learner_v1::S_LEARNER_NET8_REFUSAL_V1,
     )?;
     ensure(
+        source.w_learner.is_none(),
+        w_learner_v1::W_LEARNER_NET8_REFUSAL_V1,
+    )?;
+    ensure(
         source.checkpoint.is_some(),
         "ordinary parent checkpoint is required",
     )?;
@@ -2344,6 +2483,10 @@ pub fn inspect_fresh_initialization_v1(
         s_learner_v1::S_LEARNER_NET8_REFUSAL_V1,
     )?;
     ensure(
+        source.w_learner.is_none(),
+        w_learner_v1::W_LEARNER_NET8_REFUSAL_V1,
+    )?;
+    ensure(
         source.checkpoint.is_none(),
         "fresh inspection cannot restore a checkpoint",
     )?;
@@ -2485,6 +2628,19 @@ fn check_checkpoint_fields_v1<T: CheckpointTensorV1>(
     saved: &ExpandedCheckpointV1<T>,
     policy: &FrozenPlayPolicyV1,
 ) -> Result<(), String> {
+    if saved.arithmetic.is_some() {
+        ensure(
+            saved.training_math == TrainingMathV1::PortableV1
+                && saved.loss_identity == GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1
+                && saved.e_supported.is_none()
+                && saved.soft_q.is_none()
+                && saved.search_targets.is_none()
+                && saved.ex1.is_none()
+                && saved.exploration.is_none()
+                && saved.archive_distillation.is_none(),
+            "arithmetic_v2 checkpoint requires portable plain GAE",
+        )?;
+    }
     // An ordinary source refuses a converted checkpoint, and a converted
     // source an unconverted one or another conversion's.
     no_state_digest_v1::resolve_contract_v1(
@@ -2560,7 +2716,7 @@ fn bind_opponent_math_v1(
     policy: &mut FrozenPlayPolicyV1,
     math: TrainingMathV1,
 ) -> Result<(), String> {
-    if source.checkpoint.is_some() {
+    if source.checkpoint.is_some() || source.w_learner.is_some() {
         ensure(
             policy.training_math_v1() == math,
             "opponent checkpoint training math differs from the command's",
@@ -4314,6 +4470,7 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
             TrainingMathV1::PlatformLibm,
             CheckpointRecordFormatV1::V1,
             RecordEnvelopeV1::None,
+            None,
         ),
         ExpandedTrainingCommandV1::Ex1Update {
             source,
@@ -4343,6 +4500,7 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
             TrainingMathV1::PlatformLibm,
             CheckpointRecordFormatV1::V1,
             RecordEnvelopeV1::None,
+            None,
         ),
         ExpandedTrainingCommandV1::SoftQDiagnostic {
             parent,
@@ -4502,6 +4660,12 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
                 )?;
                 refuse_priority_pass_offset_v1(&episodes, "an S learner collection")?;
                 s_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
+            } else if source.w_learner.is_some() {
+                ensure(
+                    ex1.is_none(),
+                    "a wide learner refuses EX1 and W5 search collection",
+                )?;
+                w_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
             } else {
                 let (mut policy, mut state, transfer) = initialize_with_transfer_context(&source)?;
                 if let Some(context) = &transfer {
@@ -4733,6 +4897,11 @@ fn fixed_partition_backward_worker_limit_v1() -> usize {
     }
     crate::native_policy_train_step_v1::FIXED_BACKWARD_PARTITION_COUNT_V1
 }
+
+/// The error of a learner step the fixed-tree backward reached although
+/// `execute_update_inner_v1`'s guard admits it to the plain CPU GAE step only.
+const FIXED_TREE_NOT_THIS_STEP_V1: &str =
+    "update_backward_execution arithmetic_v2 reached a learner step that does not run it";
 
 /// Pre-registered constant (the lead's decision; not tuned): the epsilon
 /// guard in `normalize_advantages_v1`'s `std + epsilon` denominator.
@@ -5043,6 +5212,7 @@ fn execute_update_v1(
         training_math,
         record_format,
         record_envelope,
+        None,
     )
 }
 
@@ -5070,10 +5240,43 @@ fn execute_update_inner_v1(
     training_math: TrainingMathV1,
     record_format: CheckpointRecordFormatV1,
     record_envelope: RecordEnvelopeV1,
+    // The fixed-tree diagnostic (`fixed_tree_diagnostic_v1`): `None` for
+    // every update. With it nothing is trained or published; the learner
+    // step is measured on copies of the loaded state instead.
+    diagnostic: Option<&fixed_tree_diagnostic_v1::FixedTreeDiagnosticOptionsV1>,
 ) -> Result<Value, String> {
     let update_started = std::time::Instant::now();
+    if diagnostic.is_some() {
+        ensure(
+            backward_execution.is_sequential(),
+            "diagnostic requires an archived sequential update",
+        )?;
+    }
     update_backend.require_compiled_v1()?;
     loss_selection.validate_v1()?;
+    // Diagnose an incompatible v2 command before validating its shared
+    // portable-math settings or opening any input.
+    if backward_execution.is_fixed_tree_v1() {
+        ensure(
+            training_math == TrainingMathV1::PortableV1,
+            "arithmetic_v2 requires portable-math-v1",
+        )?;
+        ensure(
+            matches!(update_backend, ExpandedUpdateBackendV1::Cpu)
+                && matches!(
+                    loss_selection,
+                    ExpandedLossSelectionV1::GaeAdvantageValueV1 { .. }
+                )
+                && line_b.is_none()
+                && e_supported.is_none()
+                && soft_q.is_none()
+                && search_targets.is_none()
+                && ex1.is_none()
+                && source.s_learner.is_none(),
+            "update_backward_execution arithmetic_v2 requires the plain CPU GAE update of a \
+             net-8 learner, without line (b), E, SQ1, search targets or EX1",
+        )?;
+    }
     validate_update_training_math_v1(
         training_math,
         update_backend,
@@ -5137,11 +5340,46 @@ fn execute_update_inner_v1(
             && value_coefficient > 0.0,
         "invalid optimizer configuration",
     )?;
+    // The diagnostic reads a completed update's command, whose output
+    // exists, and neither reads nor writes that directory.
     ensure(
-        !output_directory.exists(),
+        diagnostic.is_some() || !output_directory.exists(),
         "output directory already exists",
     )?;
+    if source.w_learner.is_some() {
+        ensure(diagnostic.is_none(), "the read-only archived diagnostic requires net-8")?;
+        // The wide update writes its own record and container; an envelope
+        // seals the container, as it seals net-8's checkpoint.
+        return w_learner_v1::execute_w_update_v1(w_learner_v1::WUpdateInputsV1 {
+            source,
+            trajectories,
+            learning_rate,
+            value_coefficient,
+            update_backend,
+            backward_execution,
+            loss_selection,
+            output_directory,
+            preparation_workers,
+            max_prepared_tensor_mebibytes,
+            max_batch_bytes,
+            unsupported: w_learner_v1::WUnsupportedOptionsV1 {
+                line_b: line_b.is_some(),
+                e_supported: e_supported.is_some(),
+                soft_q: soft_q.is_some(),
+                search_targets: search_targets.is_some(),
+                ex1: ex1.is_some(),
+            },
+            training_math,
+            record_format,
+            record_envelope,
+            started: update_started,
+        });
+    }
     if source.s_learner.is_some() {
+        ensure(
+            diagnostic.is_none(),
+            "the fixed-tree diagnostic covers the net-8 learner only",
+        )?;
         // The S update writes its own records; it takes no envelope.
         ensure(
             record_envelope.is_none(),
@@ -5173,6 +5411,10 @@ fn execute_update_inner_v1(
     }
     if let Some(pin) = &source.checkpoint {
         let saved: CheckpointESupportedProbeV1 = read_checkpoint_metadata_v1(pin)?;
+        ensure(
+            saved.arithmetic == backward_execution.arithmetic_v2(),
+            "checkpoint learner arithmetic differs from the command's",
+        )?;
         if let Some(identity) = &saved.e_supported {
             ensure(
                 e_supported
@@ -5388,7 +5630,7 @@ fn execute_update_inner_v1(
             "pregame_announcement_step_scale requires pregame_advantage terminal_v1",
         )?;
         ensure(
-            backward_execution.is_sequential(),
+            backward_execution.routes_announcement_buffer_v1(),
             "pregame_announcement_step_scale requires the sequential backward",
         )?;
     }
@@ -5502,8 +5744,12 @@ fn execute_update_inner_v1(
     // rejected here, before any learner tensor is built, so a V3-generation
     // or CUDA-backend update can never reach anything but `Sequential`: the
     // V3 and imported paths stay byte-identical by construction, not by
-    // convention.
-    if !backward_execution.is_sequential() {
+    // convention. (The fixed tree has its own guard at the top: the plain CPU
+    // GAE update, of either generation.)
+    if matches!(
+        backward_execution,
+        UpdateBackwardExecutionV1::FixedPartition4
+    ) {
         ensure(
             matches!(update_backend, ExpandedUpdateBackendV1::Cpu),
             "fixed-partition backward requires the CPU update backend",
@@ -5728,6 +5974,43 @@ fn execute_update_inner_v1(
         }
         _ => None,
     };
+    // The fixed-tree diagnostic: this update's learner step measured both
+    // ways on copies of the state, in place of training and publication.
+    if let Some(options) = diagnostic {
+        ensure(
+            matches!(update_backend, ExpandedUpdateBackendV1::Cpu)
+                && matches!(
+                    loss_selection,
+                    ExpandedLossSelectionV1::GaeAdvantageValueV1 { .. }
+                )
+                && line_b.is_none()
+                && e_supported.is_none()
+                && soft_q.is_none()
+                && search_targets.is_none()
+                && ex1.is_none(),
+            "the fixed-tree diagnostic covers the plain CPU GAE update only",
+        )?;
+        let gae = gae_targets
+            .as_ref()
+            .ok_or("the fixed-tree diagnostic found no GAE targets")?;
+        return fixed_tree_diagnostic_v1::measure_v1(
+            options,
+            &state,
+            generation,
+            &groups,
+            &gae.value_targets,
+            &gae.advantages,
+            value_coefficient,
+            learning_rate,
+            fixed_tree_diagnostic_v1::PreparedBatchV1 {
+                episodes: episodes.len(),
+                before_state_sha256: before,
+                preparation_workers,
+                input_read_seconds,
+                behavior_replay_seconds,
+            },
+        );
+    }
     let learner_started = std::time::Instant::now();
     // In-memory diagnostics are opt-in and never enter model/checkpoint bits.
     let profile_gae = std::env::var_os("MTG_KERNEL_PROFILE_GAE_V1").is_some();
@@ -5805,6 +6088,10 @@ fn execute_update_inner_v1(
                             fixed_partition_backward_worker_limit_v1(),
                         )
                         .map_err(err)?,
+                    // Refused at the top: the fixed tree is the GAE loss's.
+                    UpdateBackwardExecutionV1::FixedTreeV1 => {
+                        return Err(FIXED_TREE_NOT_THIS_STEP_V1.into())
+                    }
                 }
             }
             (ExpandedUpdateBackendV1::Cuda { device_ordinal }, FreshLineageGenerationV1::V3) => {
@@ -6007,6 +6294,10 @@ fn execute_update_inner_v1(
                                 UpdateBackwardExecutionV1::FixedPartition4 => {
                                     Some(fixed_partition_backward_worker_limit_v1())
                                 }
+                                // Refused at the top: no line (b) under it.
+                                UpdateBackwardExecutionV1::FixedTreeV1 => {
+                                    return Err(FIXED_TREE_NOT_THIS_STEP_V1.into())
+                                }
                             },
                             input,
                         )
@@ -6014,6 +6305,20 @@ fn execute_update_inner_v1(
                     line_b_auxiliary = Some(auxiliary);
                     result
                 }
+                // Opt-in: the plain update with the gradient reduced in fixed
+                // chunks and a fixed tree, on the preparation workers.
+                (ExpandedUpdateBackendV1::Cpu, _) if backward_execution.is_fixed_tree_v1() => state
+                    .train_step_gae_feature_transfer_fixed_tree_dims_v1(
+                        generation,
+                        &groups,
+                        &gae.value_targets,
+                        &gae.advantages,
+                        value_coefficient,
+                        learning_rate,
+                        preparation_workers.unwrap_or(1),
+                        &mut gae_phase_recorder,
+                    )
+                    .map_err(err)?,
                 (ExpandedUpdateBackendV1::Cpu, _) => state
                     .train_step_gae_feature_transfer_profiled_v1(
                         generation,
@@ -6026,6 +6331,10 @@ fn execute_update_inner_v1(
                             UpdateBackwardExecutionV1::Sequential => None,
                             UpdateBackwardExecutionV1::FixedPartition4 => {
                                 Some(fixed_partition_backward_worker_limit_v1())
+                            }
+                            // The arm above takes every fixed-tree update.
+                            UpdateBackwardExecutionV1::FixedTreeV1 => {
+                                return Err(FIXED_TREE_NOT_THIS_STEP_V1.into())
                             }
                         },
                         preparation_workers.unwrap_or(1),
@@ -6259,6 +6568,7 @@ fn execute_update_inner_v1(
         _ => return Err("ex1 update lacks its auxiliary step".into()),
     };
     let checkpoint = ExpandedCheckpointV1 {
+        arithmetic: backward_execution.arithmetic_v2(),
         schema: match &transfer {
             Some(context) if context.is_fresh_v1() => {
                 fresh_registry_transfer_source::CHECKPOINT_SCHEMA_TRANSFER
@@ -6386,6 +6696,9 @@ fn execute_update_inner_v1(
         checkpoint: Some(checkpoint_pin.clone()),
         ..source.clone()
     };
+    if backward_execution.is_fixed_tree_v1() {
+        backward_execution.validate_source_arithmetic(&resumed_source)?;
+    }
     let (_, restored) = initialize_any_math_v1(&resumed_source)?;
     ensure(
         hex(&restored.state_sha256_v1().map_err(err)?) == after
@@ -6426,6 +6739,11 @@ fn execute_update_inner_v1(
         result["exploration"] = exploration;
     }
     update_backend.record_update_execution_v1(&mut result);
+    // Present only under the fixed tree, so every other receipt gains no key.
+    if let Some(record) = backward_execution.receipt_v1(update.selected_outputs.len()) {
+        result["numerical_backend"] = record["numerical_backend"].clone();
+        result["backward_execution"] = record;
+    }
     training_math.record_v1(&mut result);
     if let Some(record) = &input_contract {
         result["input_contract"] = json!(record);
@@ -7016,6 +7334,9 @@ mod warm_cuda_timing_tests;
 
 #[cfg(test)]
 mod trajectory_batch_bound_tests;
+
+#[cfg(test)]
+mod fixed_tree_update_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -7643,12 +7964,18 @@ pub(crate) mod tests {
         let mut legacy = base.clone();
         cpu.record_update_execution_v1(&mut legacy);
         assert_eq!(legacy, base);
-        cpu.validate_update_execution_v1(&legacy).unwrap();
-        assert!(cuda.validate_update_execution_v1(&legacy).is_err());
+        cpu.validate_update_execution_v1(&legacy, UpdateBackwardExecutionV1::Sequential)
+            .unwrap();
+        assert!(cuda
+            .validate_update_execution_v1(&legacy, UpdateBackwardExecutionV1::Sequential)
+            .is_err());
         let mut device = base.clone();
         cuda.record_update_execution_v1(&mut device);
-        cuda.validate_update_execution_v1(&device).unwrap();
-        assert!(cpu.validate_update_execution_v1(&device).is_err());
+        cuda.validate_update_execution_v1(&device, UpdateBackwardExecutionV1::Sequential)
+            .unwrap();
+        assert!(cpu
+            .validate_update_execution_v1(&device, UpdateBackwardExecutionV1::Sequential)
+            .is_err());
         assert_eq!(device["reported_loss_source"], "transported-cpu-outputs");
         for key in [
             "schema",
@@ -7663,18 +7990,27 @@ pub(crate) mod tests {
             let mut missing = device.clone();
             missing.as_object_mut().unwrap().remove(key);
             assert!(
-                cuda.validate_update_execution_v1(&missing).is_err(),
+                cuda.validate_update_execution_v1(&missing, UpdateBackwardExecutionV1::Sequential)
+                    .is_err(),
                 "{key}"
             );
             let mut wrong = device.clone();
             wrong[key] = json!("incorrect");
-            assert!(cuda.validate_update_execution_v1(&wrong).is_err(), "{key}");
+            assert!(
+                cuda.validate_update_execution_v1(&wrong, UpdateBackwardExecutionV1::Sequential)
+                    .is_err(),
+                "{key}"
+            );
         }
         let other = ExpandedUpdateBackendV1::Cuda { device_ordinal: 2 };
-        assert!(other.validate_update_execution_v1(&device).is_err());
+        assert!(other
+            .validate_update_execution_v1(&device, UpdateBackwardExecutionV1::Sequential)
+            .is_err());
         let mut misleading_cpu = legacy;
         misleading_cpu["gpu_ordinal"] = json!(1);
-        assert!(cpu.validate_update_execution_v1(&misleading_cpu).is_err());
+        assert!(cpu
+            .validate_update_execution_v1(&misleading_cpu, UpdateBackwardExecutionV1::Sequential)
+            .is_err());
     }
 
     #[test]
@@ -7726,6 +8062,7 @@ pub(crate) mod tests {
                 sha256: "b".repeat(64),
             }),
             s_learner: None,
+            w_learner: None,
         };
         ExpandedSeatBehaviorV1 {
             identity: inference_identity_v1(&source, policy, &test_state(policy)).unwrap(),
@@ -8108,6 +8445,7 @@ pub(crate) mod tests {
             .unwrap()
             .values[16] = 0.4375;
         let saved = ExpandedCheckpointV1 {
+            arithmetic: None,
             schema: CHECKPOINT_SCHEMA.into(),
             feature_contract_digest: FEATURE_CONTRACT_DIGEST_V3.into(),
             feature_encoding_digest: FEATURE_ENCODING_DIGEST_V3.into(),
@@ -8292,6 +8630,7 @@ pub(crate) mod tests {
             },
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let error = match load_expanded_inference_v1(&source) {
             Ok(_) => panic!("mismatched source pin accepted"),
@@ -8525,6 +8864,7 @@ pub(crate) mod tests {
                 sha256: "e66cbb478196b24a1c47123a0bda3bae505307c8e505a13bfec4f5037c4c9e9a".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -8534,6 +8874,7 @@ pub(crate) mod tests {
             feature_transfer,
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -8675,6 +9016,7 @@ pub(crate) mod tests {
                 sha256: "502ca59eba7552626be4ca36a55c7eb33f2d8cf8c52390046c12320c0bcb9b5f".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let learner_source = shared_source.clone();
         let opponent_source = shared_source;
@@ -8809,6 +9151,7 @@ pub(crate) mod tests {
                 sha256: "4f3cfdaed698e5d6cad84299072d468e36c339d6f0f11414e536015e7c3397b9".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -8818,6 +9161,7 @@ pub(crate) mod tests {
             feature_transfer,
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -8932,6 +9276,7 @@ pub(crate) mod tests {
                 sha256: "0a8f4228d22184c65a7e225f7425a9b6ccbb1b36617fc3d2c67ebe83b09ac464".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -8941,6 +9286,7 @@ pub(crate) mod tests {
             feature_transfer,
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -9075,6 +9421,7 @@ pub(crate) mod tests {
                 sha256: "eba59f2ad70ce5e132fde3e6dc527dcd36705c02f73218c8f94747d2a1bc1ad3".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let learner_source = shared_source.clone();
         let opponent_source = shared_source;
@@ -9211,6 +9558,7 @@ pub(crate) mod tests {
                 sha256: "7ab89dea50edbe10a546849a1dd71a39c8781264c0d82871008fd1c748a717c3".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -9226,6 +9574,7 @@ pub(crate) mod tests {
                 sha256: "8519bd678cd9f4a09056176ae3821374476fabfa5100d0e078f4993028543d80".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -9349,6 +9698,7 @@ pub(crate) mod tests {
                 sha256: "1ba4135e286529be44cabe35357423fb794965854e9ec5f8b6f0eca8ff425d0e".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -9364,6 +9714,7 @@ pub(crate) mod tests {
                 sha256: "97ac8aa60017c46d3e9c45688ca19e7fdf67a923a67d3c9d3a661563546c9299".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -9500,6 +9851,7 @@ pub(crate) mod tests {
                 sha256: "382b5d3c259baa81ddfede7b76296ccbcf5b4746e8e4d6c107119689c065b1e3".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let opponent_source = ExpandedModelSourceV1 {
             play_import: PinnedFileV1 {
@@ -9515,6 +9867,7 @@ pub(crate) mod tests {
                 sha256: "a5c66d7c17f6cfd7a8491ca6cdf747dc821474d70046ce8b344299177a8ec941".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -9657,6 +10010,7 @@ pub(crate) mod tests {
                 sha256: "1917db9d1a132b9180ff638e991a7f2570f74577933cb10ce199125426da42c1".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         // Seat 0 (Burn), the opponent: this episode's `opponent.kind` is
         // "initial", i.e. the run config's own `initial_source` checkpoint
@@ -9676,6 +10030,7 @@ pub(crate) mod tests {
                 sha256: "7af505e551efa5f524bc969a96f6fd00e0ab19d0e24570268a1fff1ae1906cc1".into(),
             }),
             s_learner: None,
+            w_learner: None,
         };
         let (mut policy, learner_identity) = load_expanded_inference_v1(&learner_source).unwrap();
         let learner = ExpandedSeatBehaviorV1 {
@@ -10580,6 +10935,7 @@ pub(crate) mod tests {
             },
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let episodes: Vec<_> = (0..4u64)
             .map(|index| {
@@ -11476,6 +11832,7 @@ pub(crate) mod tests {
             feature_transfer,
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let mut final_contract = String::new();
         let mut final_encoding = String::new();
@@ -11858,6 +12215,7 @@ pub(crate) mod tests {
             },
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let decks = [list("Affinity"), list("Terror")];
         let collect = |learner: &ExpandedModelSourceV1,
@@ -12293,6 +12651,7 @@ pub(crate) mod tests {
                 },
                 checkpoint: None,
                 s_learner: None,
+                w_learner: None,
             };
             let initial_source = source.clone();
             let decks = [list("Affinity"), list("Terror")];
@@ -13045,6 +13404,7 @@ pub(crate) mod tests {
             },
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let decks = [list("Affinity"), list("Terror")];
         let episode = ExpandedEpisodeV1 {
@@ -13523,6 +13883,7 @@ pub(crate) mod tests {
             },
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let decks = [list("Affinity"), list("Terror")];
         let episode = ExpandedEpisodeV1 {
@@ -13675,6 +14036,7 @@ pub(crate) mod tests {
             },
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let decks = [list("Affinity"), list("Terror")];
         let episode = ExpandedEpisodeV1 {

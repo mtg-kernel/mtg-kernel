@@ -199,6 +199,21 @@ impl ExactDeviceV1 {
 
     /// [`Self::open_v1`] with the v2 kernel compiled for `tile`.
     pub(crate) fn open_with_tile_v1(ordinal: usize, tile: TileShapeV1) -> Result<Self, String> {
+        Self::open_program(ordinal, tile, None)
+    }
+
+    pub(crate) fn open_portable(ordinal: usize, hidden: usize) -> Result<Self, String> {
+        if !matches!(hidden, 64 | 128) {
+            return Err(format!("unsupported portable width {hidden}"));
+        }
+        Self::open_program(ordinal, TileShapeV1::DEFAULT, Some(hidden))
+    }
+
+    fn open_program(
+        ordinal: usize,
+        tile: TileShapeV1,
+        portable_width: Option<usize>,
+    ) -> Result<Self, String> {
         // Above 48 KB a launch needs the opt-in attribute; no shape needs it.
         if tile.shared_bytes() > 48 * 1024
             || !tile.rows.is_multiple_of(4)
@@ -226,8 +241,11 @@ impl ExactDeviceV1 {
         } else {
             execution
         };
-        let with_v2 = compute_capability.0 >= 8;
-        let (source, options) = source_and_options(tile, with_v2);
+        let with_v2 = compute_capability.0 >= 8 && portable_width.is_none();
+        let (mut source, options) = source_and_options(tile, with_v2);
+        if let Some(width) = portable_width {
+            source = format!("#define MTG_HIDDEN {width}\n{}\n{NET8_SOURCE}\n{NET8_BACKWARD_SOURCE}\n{FAULT_TRAP_SOURCE}", include_str!("portable_tanh.cuh"));
+        }
         let mut h = Sha256::new();
         h.update(PROGRAM_V1.as_bytes());
         h.update(source.as_bytes());
@@ -271,6 +289,11 @@ impl ExactDeviceV1 {
             stream,
             ctx,
         };
+        if portable_width.is_some() {
+            // The portable kernel is defined by the CPU reference. The learner
+            // checks every device logit and value against that tape.
+            return Ok(device);
+        }
         let mut device = device;
         device.identity.host_tanhf_identity =
             crate::vector_tanh_v1::host_tanhf_identity_v1().unwrap_or_default();
