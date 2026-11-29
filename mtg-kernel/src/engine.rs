@@ -43337,6 +43337,10 @@ mod tests {
         let mut finalized = pending.clone();
         let target = Action::ChooseTarget(Target::Player(PlayerId::P1));
         step(&mut finalized, target.clone()).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut finalized),
+            Decision::CastSpellOrPass { .. }
+        ));
         let (at, _) = authenticated_spell_cast_receipt(&finalized, finalized.stack.last().unwrap())
             .unwrap()
             .unwrap();
