@@ -514,6 +514,18 @@ impl E3ChoiceV1 {
         }
     }
 
+    /// An unordered Cube tutor search. Portent's look is visible to its
+    /// chooser but retains the original top-three order.
+    pub(crate) fn cube_positionless_library_search_v1(&self) -> bool {
+        self.library_search()
+            && !matches!(
+                self.kind,
+                E3ChoiceKindV1::P1aV1(
+                    crate::eternal_premodern_p1a_v1::P1aChoiceV1::PortentOrderV1 { .. }
+                )
+            )
+    }
+
     pub(crate) fn public_purpose(&self) -> crate::rl::TargetSelectionPurposeV4 {
         match &self.kind {
             E3ChoiceKindV1::E5bV1(kind) => kind.public_purpose(),
