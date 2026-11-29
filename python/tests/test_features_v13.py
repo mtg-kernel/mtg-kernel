@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import unittest
 
@@ -79,6 +80,20 @@ class SuccessorTests(unittest.TestCase):
         self.assertEqual(encoded.action_features[255, 52:54].tolist(), [255 / 16, 256 / 16])
         self.assertEqual(encoded.action_ref_action_indices.tolist(), list(range(256)))
         self.assertEqual(encoded.action_ref_features[-1, -2:].tolist(), [255 / 32, 0])
+
+    def test_rust_staged_action_rows_match_bit_for_bit(self):
+        path = os.environ.get("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT")
+        if not path:
+            self.skipTest("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT is not set")
+        cases = json.loads(Path(path).read_text())
+        self.assertEqual([len(case["legal_actions"]) for case in cases], [256, 255])
+        for index, case in enumerate(cases):
+            encoded = v13.encode_decision(case["observation"], case["legal_actions"])
+            for name, expected in case["tensor"].items():
+                actual = getattr(encoded, name)
+                expected = torch.tensor(expected, dtype=actual.dtype).reshape(actual.shape)
+                self.assertEqual(actual.numpy().tobytes(), expected.numpy().tobytes(),
+                                 f"case {index} {name}")
 
     def test_same_mask_cannot_mix_ordered_prefixes(self):
         obs, actions = staged(8, [5, 0])

@@ -375,14 +375,58 @@ fn the_native_scorer_accepts_a_group_of_256_occurrences() {
         .unwrap();
     policy.reset_sampling_v1([5, 6]);
 
+    let parity_path = std::env::var_os("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT");
+    let mut cases = Vec::new();
     for expected in [256, 255] {
         let d = decision(&session);
         assert_eq!(d.legal_action_count, expected);
+        let ActionSemanticV1::ChooseTriggerOrderNext {
+            pending_count,
+            ordered_prefix,
+            ..
+        } = &candidates(&session)[0].semantic
+        else {
+            panic!("expected a staged order row");
+        };
+        let remaining = pending_count - ordered_prefix.len();
+        // The prior native row builder required this exact u8 conversion.
+        assert_eq!(u8::try_from(remaining).is_err(), expected == 256);
         let (selected, scores, _) = policy.select_with_training_tensor_v4(&session).unwrap();
         assert_eq!(scores.logits.len(), expected as usize);
+        if parity_path.is_some() {
+            let tensor = &policy.last_scored_training_tensor_v4().unwrap().common;
+            let observation = session.flat_v9_observation_json_v1(d).unwrap();
+            let legal_actions: Vec<_> = candidates(&session)
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    serde_json::json!({
+                        "schema_version": 5,
+                        "selected_index": index,
+                        "stable_id": format!("legal-action-v5:trigger-parity-{index}"),
+                        "display_text": null,
+                        "semantic": candidate.semantic,
+                    })
+                })
+                .collect();
+            cases.push(serde_json::json!({
+                "observation": observation,
+                "legal_actions": legal_actions,
+                "tensor": {
+                    "action_features": tensor.action_features,
+                    "action_ref_features": tensor.action_ref_features,
+                    "action_ref_card_ids": tensor.action_ref_card_ids,
+                    "action_ref_action_indices": tensor.action_ref_action_indices,
+                    "action_ref_node_indices": tensor.action_ref_node_indices,
+                },
+            }));
+        }
         session.step(d.episode_id, d.step, selected).unwrap();
     }
     assert_eq!(session.physical_decision_count(), 0);
+    if let Some(path) = parity_path {
+        std::fs::write(path, serde_json::to_vec(&cases).unwrap()).unwrap();
+    }
 }
 
 #[test]
