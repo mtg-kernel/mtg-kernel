@@ -2004,7 +2004,18 @@ fn initialize_from_source_bytes_v1(
         source.s_learner.is_none(),
         s_learner_v1::S_LEARNER_NET8_REFUSAL_V1,
     )?;
-    if flat_v8_requested_v1(source)? {
+    let flat_v8 = flat_v8_requested_v1(source)?;
+    let flat_v7 = !flat_v8 && flat_v7_transfer_requested_v1(source)?;
+    // A converted source still declares the ordinary effective transfer.
+    // Its checkpoint is admitted by the conversion before it can enter an
+    // ordinary FlatV7/FlatV8 restore. The conversion separately loads its
+    // pinned unconverted base through the ordinary paths below.
+    let converted_flat = (flat_v7 || flat_v8)
+        && serde_json::from_slice::<Value>(bytes).is_ok_and(|import| {
+            import.get("schema").and_then(Value::as_str)
+                == Some(no_state_digest_v1::IMPORT_SCHEMA_V1)
+        });
+    if flat_v8 && !converted_flat {
         // A FlatV8 source (the V8 inclusion contract). Its checkpoint is a V8
         // one: the first is made by the function-preserving V8 conversion
         // (`v8_inclusion_conversion_v1`), with its seeded pairing draws, and
@@ -2055,7 +2066,7 @@ fn initialize_from_source_bytes_v1(
         loaded_source_cache_v1::remember_flat_checkpoint_v1(source, bytes, &policy, &state, &saved);
         return Ok((policy, state, None));
     }
-    if flat_v7_transfer_requested_v1(source)? {
+    if flat_v7 && !converted_flat {
         // A FlatV7 source (Pauper London mulligans v1). The play import loads
         // under its V4 identity and takes the FlatV7 identity
         // (`into_flat_v7_transfer_v1`). A V4 checkpoint is the explicit

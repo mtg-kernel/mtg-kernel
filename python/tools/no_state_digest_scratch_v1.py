@@ -18,6 +18,9 @@ import subprocess
 import time
 
 
+RELEASE_HEAD = "3cee6e662145116887d4fce23a52c20e927796c8"
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -134,6 +137,10 @@ def snapshot(root, config, *, opponent_models=None):
         states.append([update["before_state_sha256"], update["after_state_sha256"]])
         checkpoint = checked(update["checkpoint"])
         files[f"{index}/checkpoint"] = [sha(checkpoint), checkpoint.stat().st_size]
+        attempt = checkpoint.parent.parent
+        for name in ("collect-command.json", "update-command.json"):
+            command_path = attempt / name
+            files[f"{index}/{name}"] = [sha(command_path), command_path.stat().st_size]
         trajectories = collection["trajectories"]
         require(len(trajectories) == len(planned["episodes"]), "committed slot count differs")
         if "non_natural_ledger" in collection:
@@ -157,6 +164,7 @@ def snapshot(root, config, *, opponent_models=None):
                     require(behavior["source"] == opponent, "fixed-opponent source pin differs")
                     model = behavior["identity"]["model"]
                     require(model["feature_contract_digest"] == episode["feature_contract_digest"]
+                            and model["feature_encoding_digest"] == episode["feature_encoding_digest"]
                             and model["model_parameter_sha256"] ==
                             opponent_models[opponent["play_import"]["sha256"]],
                             "fixed-opponent installed model or contract differs")
@@ -215,6 +223,7 @@ def run_arm(args, config, root, label, *, recover=False, opponent_models=None, t
 
 def bench(args, legacy, converted, root, receipts):
     require(sorted(os.sched_getaffinity(0)) == args.cpus, "guest affinity differs from guarded claim")
+    legacy_trainer = checked({"path": str(args.legacy_trainer), "sha256": args.legacy_sha256})
     results = {"affinity": args.cpus, "config_sha256": args.config_sha256,
                "trainer_sha256": sha(args.trainer), "converter_sha256": sha(args.converter),
                "record_format": args.record_format, "conversions": receipts, "runs": {}}
@@ -229,12 +238,17 @@ def bench(args, legacy, converted, root, receipts):
     for arm in ("A", "B"):
         for key in ("artifacts", "state_pairs"):
             require(runs[arm + "1"][key] == runs[arm + "2"][key], f"{arm} repeat differs: {key}")
-    if args.legacy_trainer:
-        legacy_trainer = checked({"path": str(args.legacy_trainer), "sha256": args.legacy_sha256})
-        runs["legacy_head"] = run_arm(args, legacy, root, "legacy_head", trainer=legacy_trainer)
-        for key in ("artifacts", "state_pairs"):
-            require(runs["legacy_head"][key] == runs["A1"][key], f"legacy binary differs: {key}")
-        results["legacy_trainer_sha256"] = args.legacy_sha256
+    for label in ("A1", "B1", "B2", "A2"):
+        require(runs[label]["git_commit"] == args.engine_head
+                and runs[label]["tracked_tree_sha256"] == args.engine_tree_sha256,
+                "candidate build source differs")
+    runs["legacy_head"] = run_arm(args, legacy, root, "legacy_head", trainer=legacy_trainer)
+    require(runs["legacy_head"]["git_commit"] == RELEASE_HEAD
+            and runs["legacy_head"]["tracked_tree_sha256"] == args.legacy_tree_sha256,
+            "release control build source differs")
+    for key in ("artifacts", "state_pairs"):
+        require(runs["legacy_head"][key] == runs["A1"][key], f"release control differs: {key}")
+    results["legacy_trainer_sha256"] = args.legacy_sha256
     runs["recovery"] = run_arm(args, converted, root, "recovery", recover=True,
                                opponent_models=opponent_models)
     require(runs["recovery"]["state_pairs"] == runs["B1"]["state_pairs"], "recovery state differs")
@@ -267,6 +281,9 @@ def main():
     parser.add_argument("--trainer", type=Path, required=True)
     parser.add_argument("--legacy-trainer", type=Path)
     parser.add_argument("--legacy-sha256")
+    parser.add_argument("--legacy-tree-sha256")
+    parser.add_argument("--engine-head")
+    parser.add_argument("--engine-tree-sha256")
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--updates", type=int, default=4)
     parser.add_argument("--record-format", choices=("auto", "v1"), default="v1")
@@ -275,9 +292,12 @@ def main():
     parser.add_argument("--cpus", type=lambda value: [int(x) for x in value.split(",")])
     parser.add_argument("--seed-index", type=int, choices=range(16))
     args = parser.parse_args()
-    require(bool(args.legacy_trainer) == bool(args.legacy_sha256), "legacy binary requires a pin")
     root = args.scratch.resolve()
     if args.mode == "bench":
+        require(all((args.legacy_trainer, args.legacy_sha256, args.legacy_tree_sha256,
+                     args.engine_head, args.engine_tree_sha256)),
+                "benchmark needs the 3cee6e662 release binary pin and both source pins")
+        checked({"path": str(args.legacy_trainer), "sha256": args.legacy_sha256})
         require(sorted(os.sched_getaffinity(0)) == args.cpus, "guest affinity differs from guarded claim")
         require(args.seed_index is None, "benchmark must preserve the archived seeds")
     legacy = entered(args)

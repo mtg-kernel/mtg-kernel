@@ -1586,6 +1586,19 @@ impl FrozenPlayPolicyV1 {
         }
         let mut weights = Sha256::new();
         let mut embeddings = Sha256::new();
+        let encoding = if self.input_contract.is_some() {
+            let features = self.feature_identity_v1();
+            if matches!(
+                features,
+                FRESH_FEATURE_IDENTITY_V7 | FRESH_FEATURE_IDENTITY_V8
+            ) {
+                features.feature_encoding_digest
+            } else {
+                self.identity.feature_encoding_digest_v1()
+            }
+        } else {
+            self.identity.feature_encoding_digest_v1()
+        };
         self.model.visit_parameters_v1(|name, _, values| {
             for value in values {
                 let bytes = value.to_bits().to_le_bytes();
@@ -1601,7 +1614,7 @@ impl FrozenPlayPolicyV1 {
             model_parameter_sha256: self.model.parameter_manifest_sha256_v1(),
             embedding_table_sha256: format!("{:x}", embeddings.finalize()),
             feature_contract_digest: self.model_feature_contract_digest_v1().to_owned(),
-            feature_encoding_digest: self.identity.feature_encoding_digest_v1().to_owned(),
+            feature_encoding_digest: encoding.to_owned(),
             card_db_hash: self.identity.destination_card_db_hash_v1().to_owned(),
         }
     }
@@ -1925,35 +1938,31 @@ impl FrozenPlayPolicyV1 {
     ) -> Result<FrozenPlayDecisionScoresV1, String> {
         // FlatV8 (`into_flat_v8_v1`): its own tensors and pairing relation,
         // scored by the V8 inclusion net; every other policy has no relation.
-        if self
+        let flat_v8 = self
             .fresh_successor
             .as_ref()
-            .is_some_and(|fresh| fresh.flat_v8)
-        {
+            .is_some_and(|fresh| fresh.flat_v8);
+        if flat_v8 {
             require(
-                generation == FreshLineageGenerationV1::V4 && self.input_contract.is_none(),
-                "FlatV8 replays are of the V4 generation without input contract",
+                generation == FreshLineageGenerationV1::V4,
+                "FlatV8 replays are of the V4 generation",
             )?;
-            return self.forward_replay_view_v1(
-                ReplayForwardPathV1::V8,
-                crate::native_flat_tensorizer_v8::encoded_decision_view_v8(common, pairing),
-                rows,
-            );
-        }
-        require(
-            pairing.is_empty(),
-            "only a FlatV8 policy replays a pairing relation",
-        )?;
-        // With no contract, exactly `score_training_tensor_v3` or `_v4`.
-        match generation {
-            FreshLineageGenerationV1::V3 => require(
-                self.successor.is_some(),
-                "training requires explicit successor features",
-            )?,
-            FreshLineageGenerationV1::V4 => require(
-                self.fresh_successor.is_some(),
-                "training requires explicit V4 successor features",
-            )?,
+        } else {
+            require(
+                pairing.is_empty(),
+                "only a FlatV8 policy replays a pairing relation",
+            )?;
+            // With no contract, exactly `score_training_tensor_v3` or `_v4`.
+            match generation {
+                FreshLineageGenerationV1::V3 => require(
+                    self.successor.is_some(),
+                    "training requires explicit successor features",
+                )?,
+                FreshLineageGenerationV1::V4 => require(
+                    self.fresh_successor.is_some(),
+                    "training requires explicit V4 successor features",
+                )?,
+            }
         }
         if let Some(contract) = &self.input_contract {
             crate::deterministic_math_v1::verify_pinned_mxcsr_state_v1()
@@ -1965,6 +1974,13 @@ impl FrozenPlayPolicyV1 {
                     .is_some_and(|digest| digest.iter().all(|value| value.to_bits() == 0)),
                 "no-state-digest contract: a stored state-digest input is not +0.0",
             )?;
+        }
+        if flat_v8 {
+            return self.forward_replay_view_v1(
+                ReplayForwardPathV1::V8,
+                crate::native_flat_tensorizer_v8::encoded_decision_view_v8(common, pairing),
+                rows,
+            );
         }
         let view =
             crate::expanded_deck_training_v1::encoded_decision_view_generic_v1(common, generation);

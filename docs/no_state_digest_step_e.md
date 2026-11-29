@@ -10,7 +10,8 @@ its delivered head and an explicit declaration for that configuration.
 ## Engineering comparison
 
 Use a pinned release build of `native_expanded_training_run_v1` and
-`no_state_digest_convert_v1` from the candidate head. Build both on the native
+`no_state_digest_convert_v1` from the candidate head and a pinned trainer
+built at `3cee6e662145116887d4fce23a52c20e927796c8`. Build on the native
 toolchain in `rust-toolchain.toml`. Use the archived trained FlatV7 q3c/net-8
 config and its unchanged input pins. Each timing arm uses the same first four
 120-game batches, scratch output path, eligibility mask, actor/preparer counts
@@ -21,6 +22,9 @@ guest affinity:
 python3 python/tools/no_state_digest_scratch_v1.py bench \
   --config "$ARCHIVED_CONFIG" --config-sha256 "$ARCHIVED_CONFIG_SHA256" \
   --converter "$CONVERTER" --trainer "$TRAINER" --scratch "$FRESH_SCRATCH" \
+  --engine-head "$CANDIDATE_HEAD" --engine-tree-sha256 "$CANDIDATE_TREE_SHA256" \
+  --legacy-trainer "$RELEASE_TRAINER" --legacy-sha256 "$RELEASE_TRAINER_SHA256" \
+  --legacy-tree-sha256 "$RELEASE_TREE_SHA256" \
   --cpus "$GUARDED_CPU_LIST" --updates 4 --record-format v1
 ```
 
@@ -33,6 +37,11 @@ committed games, verified games/hour, per-update collection initialization wall,
 and bytes of trajectories and checkpoints. Conversion timing is one-time
 setup and is recorded separately. The arms can play different actions, so
 neither comparison alone identifies a per-decision tensorizer effect.
+Each bracket verifies the candidate control against the release binary at
+identical artifact paths and codec. The checkpoint bytes bind parameters and
+both Adam moments. Both engines must also match before/after train-state hashes,
+canonical trajectories, commands and retry ledgers. Timings and source-build
+metadata are measured separately.
 
 ## Proposed equal-games declaration
 
@@ -103,3 +112,8 @@ existing unconverted bytes. Keep action digests, checkpoint and trajectory
 hashes, source pin checks and recovery validation. Mixed-contract collection
 needs its own specification. The guarded public evaluator can load the two
 endpoint contracts independently.
+
+FlatV7 and FlatV8 conversions derive their digests from the installed transfer
+identity. A prior conversion stamped with the import's FlatV4 digest under a
+FlatV7 or FlatV8 policy is refused. Reconvert from the original verified source
+to start a new run. Existing FlatV4 conversions retain their original identity.
