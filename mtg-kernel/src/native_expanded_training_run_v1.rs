@@ -2149,6 +2149,7 @@ fn run_training_v1(
         // measures wall time, including verification, and never claims CPU use.
         let iteration_started = Instant::now();
         let mut last_episode_finished = None;
+        let mut collection_finished_unix_ns = None;
         let mut collection_validation_seconds = 0.0;
         let mut update_validation_seconds = 0.0;
         let mut collection_execution_seconds = 0.0;
@@ -2289,6 +2290,7 @@ fn run_training_v1(
                             config.trajectory_batch_bytes_v1(),
                         ),
                         max_batch_bytes: config.trajectory_batch_bytes_v1(),
+                        collection_finished_unix_ns: None,
                         deferred_records: None,
                         resident_learner: None,
                     };
@@ -2301,6 +2303,7 @@ fn run_training_v1(
                         last_episode_finished = staged
                             .last_finished_v1()
                             .map(|seconds| collection_offset + seconds);
+                        collection_finished_unix_ns = staged.collection_finished_unix_ns;
                         deferred = Some(staged);
                     } else {
                         let receipt =
@@ -2308,6 +2311,7 @@ fn run_training_v1(
                         last_episode_finished = receipt["last_episode_finished_seconds"]
                             .as_f64()
                             .map(|seconds| collection_offset + seconds);
+                        collection_finished_unix_ns = staging.collection_finished_unix_ns;
                         staged_update = staging.update;
                     }
                 } else if EXTERNAL_COLLECTOR_V1.get().is_none() {
@@ -2500,6 +2504,7 @@ fn run_training_v1(
                 "scope":"newly_completed_iteration_excludes_initialization_and_completed_prefix_validation",
                 "iteration_wall_seconds":iteration_started.elapsed().as_secs_f64(),
                 "collection_execution_seconds":collection_execution_seconds,
+                "collection_finished_unix_ns":collection_finished_unix_ns,
                 "final_slot_to_commit_seconds":final_slot_to_commit_seconds,
                 "update_execution_seconds":update_execution_seconds,
                 "collection_validation_seconds":collection_validation_seconds,

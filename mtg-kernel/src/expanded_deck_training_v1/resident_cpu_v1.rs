@@ -96,6 +96,7 @@ pub(crate) struct StagedCollectionV1 {
     workers: usize,
     envelope: RecordEnvelopeV1,
     max_batch_bytes: u64,
+    pub(crate) collection_finished_unix_ns: Option<u64>,
 }
 
 impl StagedCollectionV1 {
@@ -118,6 +119,7 @@ impl StagedCollectionV1 {
             workers,
             envelope,
             max_batch_bytes,
+            collection_finished_unix_ns: None,
         })
     }
 
@@ -190,6 +192,7 @@ impl ResidentCpuV1 {
             max_batch_bytes,
         )?;
         collection.prepared = Some(prepared);
+        collection.collection_finished_unix_ns = staging.collection_finished_unix_ns;
         Ok(collection)
     }
 
@@ -234,6 +237,7 @@ impl ResidentCpuV1 {
             workers,
             envelope,
             max_batch_bytes,
+            ..
         } = staged;
         let publish = |records: &[ExpandedTrajectoryV1]| {
             let total = AtomicU64::new(0);

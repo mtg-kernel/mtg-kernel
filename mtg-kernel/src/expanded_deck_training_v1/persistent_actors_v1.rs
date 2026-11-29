@@ -131,6 +131,7 @@ pub(crate) struct StagedCollectionV1<'a> {
     pub(crate) max_tensor_bytes: usize,
     pub(crate) max_groups: usize,
     pub(crate) max_batch_bytes: u64,
+    pub(crate) collection_finished_unix_ns: Option<u64>,
     pub(crate) deferred_records: Option<Vec<binary_trajectory_v1::BinaryTrajectoryV1>>,
     pub(crate) resident_learner: Option<&'a resident_cpu_v1::LearnerStateV1>,
 }

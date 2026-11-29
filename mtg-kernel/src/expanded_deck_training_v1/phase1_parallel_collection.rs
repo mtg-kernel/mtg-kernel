@@ -231,7 +231,7 @@ pub(super) fn collect_parallel_v1(
     record_envelope: RecordEnvelopeV1,
     shard: Option<super::pooled_collection_v1::CollectionShardV1>,
     output_directory: PathBuf,
-    staged: Option<&mut persistent_actors_v1::StagedCollectionV1<'_>>,
+    mut staged: Option<&mut persistent_actors_v1::StagedCollectionV1<'_>>,
 ) -> Result<Value, String> {
     let started = Instant::now();
     validate_collection_workers_v1(workers)?;
@@ -339,7 +339,7 @@ pub(super) fn collect_parallel_v1(
     let ledger: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
     let mut staged_workers = None;
     let mut last_finished = None;
-    let collection_result = if let Some(staged) = staged {
+    let collection_result = if let Some(staged) = staged.as_deref_mut() {
         ensure(
             shard.is_none() && ex1.is_none(),
             "staging needs ordinary whole-batch collection",
@@ -457,6 +457,13 @@ pub(super) fn collect_parallel_v1(
             ),
         )?;
     }
+    let collection_elapsed_seconds = started.elapsed().as_secs_f64();
+    if let Some(staged) = staged {
+        staged.collection_finished_unix_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| u64::try_from(duration.as_nanos()).ok());
+    }
     let mut result = json!({
         "schema":"mtg-kernel-expanded-deck-collection/v1",
         "complete":true,
@@ -467,7 +474,7 @@ pub(super) fn collect_parallel_v1(
         "collection_workers_requested":workers,
         "collection_workers_started":staged_workers.map_or(worker_count, |count| count.min(episodes.len())),
         "collection_initialization_seconds":initialization_seconds,
-        "collection_elapsed_seconds":started.elapsed().as_secs_f64(),
+        "collection_elapsed_seconds":collection_elapsed_seconds,
         "collection_worker_timings":worker_timings,
         "last_episode_finished_seconds":last_finished.unwrap_or_else(|| last_episode_finished_ns.load(Ordering::Relaxed) as f64 * 1e-9),
     });
