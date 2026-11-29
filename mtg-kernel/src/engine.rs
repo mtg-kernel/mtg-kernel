@@ -947,6 +947,12 @@ pub enum UnsupportedMechanic {
     /// play). The source is the source of the first item beyond the cap.
     /// Appended to preserve prior unsupported-state discriminants.
     StackSizeCapExceeded,
+    /// One decision-driver call took more than `step_bound_v1::STEP_BOUND_V1`
+    /// internal steps (advance-loop passes plus committed events) without
+    /// reaching a decision: the engine is repeating work. The source is the
+    /// item being processed (`step_bound_v1`). Appended to preserve prior
+    /// unsupported-state discriminants.
+    StepBoundExceeded,
 }
 
 /// Applies a session's optional `max_stack_objects` cap to a decision leaving
@@ -4646,6 +4652,21 @@ fn storm_source_contract_is_structurally_valid(
                 && source.v4.spell_cast_origin == contract.spell_cast_origin))
 }
 
+/// The stack generation that the cast receipt published directly before the
+/// SpellCast marker at `marker` gives `spell`, or `None` when that marker
+/// has no such receipt.
+fn cast_receipt_stack_generation(state: &GameState, marker: usize, spell: ObjectId) -> Option<u32> {
+    match state.engine.event_history.get(marker.checked_sub(1)?)? {
+        CommittedEvent::PublishedCastIdentityV1 { receipt }
+            if receipt.spell == spell
+                && usize::try_from(receipt.spell_cast_history_index) == Ok(marker) =>
+        {
+            Some(receipt.stack_zone_change_count)
+        }
+        _ => None,
+    }
+}
+
 fn storm_copy_count_from_binding(
     state: &GameState,
     binding: StormCopyBindingV1,
@@ -4667,18 +4688,30 @@ fn storm_copy_count_from_binding(
     {
         return Err("Storm binding lost its exact SpellCast marker".to_string());
     }
+    let source_generation = binding.source_contract.zone_change_count;
+    let bound_generation =
+        cast_receipt_stack_generation(state, event_index, binding.source_contract.source);
+    if bound_generation.is_some_and(|generation| generation != source_generation) {
+        return Err("Storm binding names another incarnation's cast marker".to_string());
+    }
+    // CR 400.7: a spell returned to hand (Remand, Reprieve) is a new object
+    // and may be cast again while this trigger waits. That later cast is
+    // its own, so it is accepted only when both markers carry their published
+    // cast receipts and the later one names a later stack generation.
     if state
         .engine
         .event_history
         .iter()
         .enumerate()
         .skip(event_index + 1)
-        .any(|(_, event)| {
+        .any(|(at, event)| {
             matches!(
                 event,
                 CommittedEvent::SpellCast { spell, .. }
                     if *spell == binding.source_contract.source
-            )
+            ) && (bound_generation.is_none()
+                || cast_receipt_stack_generation(state, at, binding.source_contract.source)
+                    .is_none_or(|generation| generation <= source_generation))
         })
     {
         return Err("Storm source was cast again after the bound cast marker".to_string());
@@ -16776,6 +16809,10 @@ pub(crate) fn legal_blockers_for(state: &GameState, attacker: ObjectId) -> Vec<O
 }
 
 fn check_game_over(state: &GameState) -> Option<Decision> {
+    // 104.4b: a mandatory loop no player can break made the game a draw.
+    if state.mandatory_loop_draw_v1.is_some() {
+        return Some(Decision::GameOver { winner: None });
+    }
     match (state.players[0].has_lost, state.players[1].has_lost) {
         (false, false) => None,
         (true, false) => Some(Decision::GameOver {
@@ -16840,8 +16877,25 @@ fn native_validation_stage<T, E>(_stage: &'static str, result: Result<T, E>) -> 
 /// state-based actions that set `has_lost` and then fall through to a later
 /// decision in the same pass (issue #433). Default rules keep that
 /// historical transition.
+///
+/// One call is one decision-driver call: its internal work is bounded by
+/// `step_bound_v1`. The harness surfaces, which may answer several engine
+/// decisions themselves before returning one, bound their whole call instead
+/// and use `advance_until_decision_in_driver_v1`.
 pub fn advance_until_decision(state: &mut GameState) -> Decision {
+    crate::step_bound_v1::drive(state, advance_until_decision_in_driver_v1)
+}
+
+/// [`advance_until_decision`] inside an enclosing driver call, whose step
+/// budget it continues.
+pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Decision {
     use crate::full_text_v1::{donor_refusal_at, DonorCheckSiteV1};
+
+    // A game drawn by a mandatory loop (104.4b) is over: no automatic work
+    // runs and only its terminal is reported again.
+    if state.mandatory_loop_draw_v1.is_some() {
+        return Decision::GameOver { winner: None };
+    }
 
     // Backstop for the Shapeshifter donor refusal: no automatic work runs
     // while an unsupported donor is in place, whatever path changed the top.
@@ -17182,6 +17236,17 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
     }
     refresh_face_down_lookers(state);
     loop {
+        // Every pass counts against the driver call's step budget.
+        if let Some(decision) = crate::step_bound_v1::pass(state) {
+            return decision;
+        }
+        #[cfg(test)]
+        if crate::step_bound_v1::injected_loop_v1(
+            state,
+            crate::step_bound_v1::InjectedLoopV1::AdvancePass,
+        ) {
+            continue;
+        }
         if let Some(decision) = crate::graveyard_order_v1::paused_decision(state) {
             return decision;
         }
@@ -22085,6 +22150,12 @@ fn validate_trigger_placement_group(state: &GameState) -> Result<(), String> {
 /// Place a checkpoint's triggers in APNAP order, pausing for its choices.
 fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
     loop {
+        // Placing triggers can collect more without returning to the advance
+        // loop, so each placement pass counts against the driver call's step
+        // budget (`step_bound_v1`).
+        if let Some(decision) = crate::step_bound_v1::pass(state) {
+            return Some(decision);
+        }
         if state.engine.pending_triggers.is_empty() {
             // CR 603.3b: targets announced during placement can generate
             // immediate captures and event-matched triggers (such as Ward).
@@ -31068,6 +31139,9 @@ fn action_matches_pending_activation_stage(
 /// `advance_until_decision`. Returns `Err` for an action that isn't
 /// currently legal (caller bug); never silently no-ops.
 pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
+    if state.mandatory_loop_draw_v1.is_some() {
+        return Err("the game is over: a mandatory loop made it a draw (rule 104.4b)".into());
+    }
     // Restored trigger placement state, before any route can mutate.
     waiting_placement_v1::validate_for_step(state)?;
     validate_trigger_placement_group(state)?;
