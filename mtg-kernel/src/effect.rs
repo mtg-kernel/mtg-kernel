@@ -14705,7 +14705,7 @@ fn drive_resumable_in_departure_scope_v1(
                             )? {
                                 return Ok(ResumableProgress::Suspended);
                             }
-                            commit_zone_change_batch(state, &objects, Zone::Graveyard, false)?;
+                            commit_public_mill_v1(state, &objects, false)?;
                             continue;
                         }
                     }
@@ -14733,7 +14733,7 @@ fn drive_resumable_in_departure_scope_v1(
                         state.engine.pending_effect = Some(continuation);
                         return Ok(ResumableProgress::Suspended);
                     }
-                    commit_zone_change_batch(state, &objects, Zone::Graveyard, false)?;
+                    commit_public_mill_v1(state, &objects, false)?;
                 }
                 EffectFrame::RevealedLibraryToGraveyardBatch {
                     player,
@@ -14762,7 +14762,7 @@ fn drive_resumable_in_departure_scope_v1(
                             )? {
                                 return Ok(ResumableProgress::Suspended);
                             }
-                            commit_zone_change_batch(state, &objects, Zone::Graveyard, true)?;
+                            commit_public_mill_v1(state, &objects, true)?;
                             continue;
                         }
                     }
@@ -14783,7 +14783,7 @@ fn drive_resumable_in_departure_scope_v1(
                         state.engine.pending_effect = Some(continuation);
                         return Ok(ResumableProgress::Suspended);
                     }
-                    commit_zone_change_batch(state, &objects, Zone::Graveyard, true)?;
+                    commit_public_mill_v1(state, &objects, true)?;
                 }
                 EffectFrame::ReorderLibraryTop {
                     player,
@@ -22089,6 +22089,35 @@ fn commit_zone_change_batch(
     Ok(())
 }
 
+/// A validated top-library prefix is a public count, including when its
+/// owner changes the order in which the cards enter the graveyard.
+fn commit_public_mill_v1(
+    state: &mut GameState,
+    objects: &[EffectObjectBinding],
+    preserve_known_identity: bool,
+) -> Result<(), String> {
+    let tracked = state.flat_v9_history_v1.as_ref().and_then(|history| {
+        let owner = state.objects.try_get(objects.first()?.object)?.owner;
+        let marker = history.tutor[owner.index()];
+        (marker.status == crate::flat_v9_history_v1::TutorStatusV1::Tracked).then_some((
+            owner,
+            marker,
+            state.observation_journal.notes().len(),
+        ))
+    });
+    commit_zone_change_batch(state, objects, Zone::Graveyard, preserve_known_identity)?;
+    if let Some((owner, marker, journal_start)) = tracked {
+        crate::flat_v9_history_v1::on_public_mill_completed_v1(
+            state,
+            owner,
+            objects.len(),
+            journal_start,
+            marker,
+        );
+    }
+    Ok(())
+}
+
 fn creature_matches_filter(
     state: &GameState,
     object: ObjectId,
@@ -26199,7 +26228,7 @@ fn execute_in_departure_scope_v1(
                 objects.len() < 2,
                 "a multi-card mill must use the resumable interpreter"
             );
-            commit_zone_change_batch(state, &objects, Zone::Graveyard, false)
+            commit_public_mill_v1(state, &objects, false)
                 .expect("fresh mill bindings remain valid");
         }
         EffectOp::RevealUntilCardTypeAndMill { player, card_type } => {
@@ -26213,7 +26242,7 @@ fn execute_in_departure_scope_v1(
             for observer in [PlayerId::P0, PlayerId::P1] {
                 state.reveal_library_top(observer, player, objects.len());
             }
-            commit_zone_change_batch(state, &objects, Zone::Graveyard, true)
+            commit_public_mill_v1(state, &objects, true)
                 .expect("freshly revealed library prefix remains valid");
         }
         EffectOp::ShuffleTriggerSourceIntoOwnersLibrary => {
@@ -29639,7 +29668,7 @@ fn run_tutelage_batch_v1(
     let move_start = state.engine.event_history.len() as u64;
     // Existing native mill semantics move an original pair as one batch;
     // graveyard order changes move order, never pair membership or color test.
-    commit_zone_change_batch(state, &ordered, Zone::Graveyard, false)?;
+    commit_public_mill_v1(state, &ordered, false)?;
     if state.engine.halted.is_some() {
         return Err("Tutelage native mill halted".into());
     }
