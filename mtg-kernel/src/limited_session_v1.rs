@@ -26,6 +26,9 @@ pub const LIMITED_ENGINE_PRIORITY_SCHEMA_V1: u32 = 2;
 pub const LIMITED_FOUNDATIONS_COMBAT_SCHEMA_V1: u32 = 3;
 pub const LIMITED_LONDON_MULLIGANS_SCHEMA_V1: u32 = 4;
 pub const LIMITED_PUBLIC_SHROUD_SCHEMA_V1: u32 = 5;
+/// Schema 5 with effect rows in the fast session's canonical form
+/// (`effect_rows: canonical_v1`, `rl::canonical_effect_rows_v1`).
+pub const LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1: u32 = 6;
 /// A process input bound, not a Magic format rule.
 pub const MAX_CUSTOM_DECK_CARDS_V1: usize = 10_000;
 pub const MAX_LIMITED_LINE_BYTES_V1: usize = 8 * 1024 * 1024;
@@ -247,6 +250,10 @@ pub enum LimitedRequestV1 {
         /// require the London mulligan schema, as companions do.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outside_the_game: Option<[Vec<CustomCardCountV1>; 2]>,
+        /// Explicit starting seat for the public-shroud surface. Absent
+        /// preserves the original seat-zero start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        starting_player: Option<crate::rl::PlayerSeatV1>,
     },
     Step {
         schema_version: u32,
@@ -300,6 +307,11 @@ pub struct LimitedReplyV1 {
     pub mulligan_rules: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_rules: Option<String>,
+    /// `canonical_v1` in schema 6: a pending effect's rows name the source the
+    /// resolving stack record captured, and library-search rows follow the
+    /// positionless visible card order. Absent in every older schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_rows: Option<String>,
     /// Public capability, never an identity or count from either private list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside_game_rules: Option<String>,
@@ -328,6 +340,7 @@ impl LimitedReplyV1 {
             combat_rules: None,
             mulligan_rules: None,
             observation_rules: None,
+            effect_rows: None,
             outside_game_rules: None,
             outside_game_options: None,
             surgical_search_look_v1: None,
@@ -424,6 +437,7 @@ pub struct LimitedJsonlServerV1 {
     foundations_combat: bool,
     london_mulligans: bool,
     public_shroud: bool,
+    canonical_effect_rows: bool,
     active: Option<RlEpisodeSessionV1>,
     /// The immediate exchange only, matching the existing JSONL retry model.
     last_exchange: Option<(LimitedRequestV1, String)>,
@@ -470,7 +484,19 @@ impl LimitedJsonlServerV1 {
         }
     }
 
+    /// Schema 6: schema 5 with effect rows in the canonical form the fast
+    /// session offers (`rl::canonical_effect_rows_v1`). Schema 5 is unchanged.
+    pub fn new_with_canonical_effect_rows_v1() -> Self {
+        Self {
+            canonical_effect_rows: true,
+            ..Self::new_with_public_shroud_v1()
+        }
+    }
+
     fn schema_version(&self) -> u32 {
+        if self.canonical_effect_rows {
+            return LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1;
+        }
         if self.public_shroud {
             return LIMITED_PUBLIC_SHROUD_SCHEMA_V1;
         }
@@ -493,6 +519,9 @@ impl LimitedJsonlServerV1 {
         }
         if self.public_shroud {
             reply.observation_rules = Some("public_shroud_v1".to_string());
+        }
+        if self.canonical_effect_rows {
+            reply.effect_rows = Some("canonical_v1".to_string());
         }
         if self.foundations_combat {
             reply.combat_rules = Some("foundations_v1".to_string());
@@ -570,8 +599,20 @@ impl LimitedJsonlServerV1 {
                 max_policy_steps,
                 max_stack_objects,
                 outside_the_game,
+                starting_player,
                 ..
             } => {
+                if starting_player.is_some() && !self.public_shroud {
+                    return LimitedReplyV1::error(
+                        Some(request_id),
+                        "unsupported_starting_player",
+                        "starting_player requires the public-shroud schema",
+                    );
+                }
+                let starting_player = match starting_player {
+                    None | Some(crate::rl::PlayerSeatV1::P0) => crate::ids::PlayerId::P0,
+                    Some(crate::rl::PlayerSeatV1::P1) => crate::ids::PlayerId::P1,
+                };
                 let mut ids = [Vec::new(), Vec::new()];
                 let mut companions = [None, None];
                 let mut outside = [Vec::new(), Vec::new()];
@@ -601,12 +642,13 @@ impl LimitedJsonlServerV1 {
                 let deck_ids = [0, 1]
                     .map(|seat| content_identity_with_companion(&ids[seat], companions[seat]));
                 let session = if self.london_mulligans {
-                    RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1(
+                    RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
                         *episode_id,
                         *env_seed,
                         *max_physical_decisions,
                         *max_policy_steps,
                         *max_stack_objects,
+                        starting_player,
                         deck_ids,
                         [&ids[0], &ids[1]],
                         companions,
@@ -615,6 +657,7 @@ impl LimitedJsonlServerV1 {
                         self.foundations_combat,
                         true,
                         self.public_shroud,
+                        self.canonical_effect_rows,
                     )
                 } else if companions.iter().any(Option::is_some) {
                     return LimitedReplyV1::error(
@@ -635,6 +678,7 @@ impl LimitedJsonlServerV1 {
                         *max_physical_decisions,
                         *max_policy_steps,
                         *max_stack_objects,
+                        starting_player,
                         deck_ids,
                         [&ids[0], &ids[1]],
                         [None, None],
@@ -1604,6 +1648,183 @@ mod tests {
                 assert_eq!(serde_json::to_vec(&request).unwrap(), capped.as_bytes());
             }
         }
+    }
+
+    #[test]
+    fn cube_engine_windows_match_the_limited_opening_prompt() {
+        use crate::ids::PlayerId;
+        use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
+        use crate::rl::PlayerSeatV1;
+        use crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned;
+        use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
+        use crate::sideboard::DeckFormatV1::Limited40V1;
+
+        for (starting_player, starter) in [
+            (PlayerId::P0, PlayerSeatV1::P0),
+            (PlayerId::P1, PlayerSeatV1::P1),
+        ] {
+            let request = serde_json::json!({
+                "request_type": "reset",
+                "schema_version": LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                "request_id": "reset",
+                "episode_id": 7,
+                "env_seed": 123,
+                "starting_player": starter,
+                "max_physical_decisions": 128,
+                "max_policy_steps": 128,
+                "decks": [
+                    {"cards":[{"name":"Forest","count":40}]},
+                    {"cards":[{"name":"Island","count":40}]}
+                ]
+            });
+            let mut json = LimitedJsonlServerV1::new_with_public_shroud_v1();
+            let mut reply: LimitedReplyV1 =
+                serde_json::from_str(&json.handle_line(&request.to_string())).unwrap();
+            let mainboards =
+                ["Forest", "Island"].map(|name| vec![card_id_by_name(name).unwrap(); 40]);
+            let mut fast = FastActorSessionV1::reset_pauper_london_windows_deck_format_v1(
+                7,
+                123,
+                128,
+                128,
+                ["Forest".into(), "Island".into()],
+                mainboards,
+                starting_player,
+                [Learned; 2],
+                [EngineWindowsV1; 2],
+                Some(Limited40V1),
+            )
+            .unwrap();
+            for expected_step in 0..2 {
+                let LimitedReplyBodyV1::Decision { decision } = reply.body else {
+                    panic!("expected a Limited London decision");
+                };
+                let FastActorResponseV1::Decision(current) = fast.current_response() else {
+                    panic!("expected a fast London decision");
+                };
+                assert_eq!(decision.step, expected_step);
+                assert_eq!(decision.step, current.step);
+                assert_eq!(decision.acting_player, current.acting_player);
+                assert_eq!(decision.physical_decision_id, current.physical_decision_id);
+                assert_eq!(
+                    decision
+                        .legal_actions
+                        .iter()
+                        .map(|action| action.semantic.clone())
+                        .collect::<Vec<_>>(),
+                    fast.diagnostic_current_action_semantics().unwrap(),
+                );
+                let action = &decision.legal_actions[0];
+                let step = serde_json::json!({
+                    "request_type": "step",
+                    "schema_version": LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                    "request_id": format!("step-{expected_step}"),
+                    "episode_id": 7,
+                    "expected_step": expected_step,
+                    "selected_index": 0,
+                    "selected_action_id": action.stable_id,
+                });
+                reply = serde_json::from_str(&json.handle_line(&step.to_string())).unwrap();
+                fast.step(7, expected_step, 0).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_effect_rows_schema_is_schema_5_plus_its_effect_row_marker() {
+        let request = |schema: u32| {
+            serde_json::json!({
+                "request_type": "reset",
+                "schema_version": schema,
+                "request_id": "reset",
+                "episode_id": 7,
+                "env_seed": 123,
+                "max_physical_decisions": 128,
+                "max_policy_steps": 128,
+                "decks": [
+                    {"cards":[{"name":"Forest","count":40}]},
+                    {"cards":[{"name":"Island","count":40}]}
+                ]
+            })
+            .to_string()
+        };
+        let schema_5 = LimitedJsonlServerV1::new_with_public_shroud_v1()
+            .handle_line(&request(LIMITED_PUBLIC_SHROUD_SCHEMA_V1));
+        let schema_6 = LimitedJsonlServerV1::new_with_canonical_effect_rows_v1()
+            .handle_line(&request(LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1));
+        let schema_5: serde_json::Value = serde_json::from_str(&schema_5).unwrap();
+        let mut schema_6: serde_json::Value = serde_json::from_str(&schema_6).unwrap();
+        assert!(schema_5.get("effect_rows").is_none());
+        assert_eq!(
+            schema_6["schema_version"],
+            LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1
+        );
+        assert_eq!(schema_6["effect_rows"], "canonical_v1");
+        assert_eq!(schema_6["observation_rules"], "public_shroud_v1");
+        // An opening London prompt has no effect rows, so apart from the
+        // schema number and marker the replies are the same bytes.
+        schema_6["schema_version"] = schema_5["schema_version"].clone();
+        schema_6.as_object_mut().unwrap().remove("effect_rows");
+        assert_eq!(schema_6, schema_5);
+        // Each server accepts only its own schema.
+        for (mut server, schema) in [
+            (
+                LimitedJsonlServerV1::new_with_public_shroud_v1(),
+                LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
+            ),
+            (
+                LimitedJsonlServerV1::new_with_canonical_effect_rows_v1(),
+                LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+            ),
+        ] {
+            let reply: serde_json::Value =
+                serde_json::from_str(&server.handle_line(&request(schema))).unwrap();
+            assert_eq!(reply["error"]["code"], "schema_version_mismatch");
+        }
+    }
+
+    #[test]
+    fn public_shroud_reset_uses_the_declared_starting_player() {
+        use crate::rl::PlayerSeatV1;
+
+        let mut request = serde_json::json!({
+            "request_type": "reset",
+            "schema_version": LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+            "request_id": "reset",
+            "episode_id": 7,
+            "env_seed": 123,
+            "max_physical_decisions": 128,
+            "max_policy_steps": 128,
+            "decks": [
+                {"cards":[{"name":"Forest","count":40}]},
+                {"cards":[{"name":"Island","count":40}]}
+            ]
+        });
+        for (selection, expected) in [
+            (None, PlayerSeatV1::P0),
+            (Some(PlayerSeatV1::P0), PlayerSeatV1::P0),
+            (Some(PlayerSeatV1::P1), PlayerSeatV1::P1),
+        ] {
+            if let Some(selection) = selection {
+                request["starting_player"] = serde_json::json!(selection);
+            }
+            let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+            let reply: LimitedReplyV1 =
+                serde_json::from_str(&server.handle_line(&request.to_string())).unwrap();
+            let LimitedReplyBodyV1::Decision { decision } = reply.body else {
+                panic!("expected opening decision, got {reply:?}");
+            };
+            assert_eq!(decision.acting_player, expected);
+        }
+
+        request["schema_version"] = serde_json::json!(LIMITED_LONDON_MULLIGANS_SCHEMA_V1);
+        let mut server = LimitedJsonlServerV1::new_with_london_mulligans_v1();
+        let reply: LimitedReplyV1 =
+            serde_json::from_str(&server.handle_line(&request.to_string())).unwrap();
+        let LimitedReplyBodyV1::Error { error } = reply.body else {
+            panic!("older schema should refuse a declared starting player");
+        };
+        assert_eq!(error.code, "unsupported_starting_player");
     }
 
     #[cfg(feature = "eternal-fixtures")]
