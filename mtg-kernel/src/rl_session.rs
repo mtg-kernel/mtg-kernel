@@ -1365,6 +1365,29 @@ fn flat_action_core_and_refs_v1<F>(
     semantic: &ActionSemanticV1,
     expected_actor: PlayerSeatV1,
     ref_start: u32,
+    emit_ref: F,
+) -> Result<FlatActionCoreV1, FlatActionDecisionSliceErrorV1>
+where
+    F: FnMut(
+        FlatActionRefRoleV1,
+        u16,
+        u16,
+        &CardStableRefV1,
+    ) -> Result<(), FlatActionDecisionSliceErrorV1>,
+{
+    flat_action_core_and_refs_mode_v1(semantic, expected_actor, ref_start, false, emit_ref)
+}
+
+/// [`flat_action_core_and_refs_v1`] for a session whose contract mode is
+/// known. `cube_v1` (a CubeV1 session) admits exactly one more shape: an
+/// effect choice with a single option (Mox Diamond's entry choice with no
+/// land card in hand offers only "put it into the graveyard"), which every
+/// frozen mode refuses as `InvalidActionRange`. Every other row is unchanged.
+fn flat_action_core_and_refs_mode_v1<F>(
+    semantic: &ActionSemanticV1,
+    expected_actor: PlayerSeatV1,
+    ref_start: u32,
+    cube_v1: bool,
     mut emit_ref: F,
 ) -> Result<FlatActionCoreV1, FlatActionDecisionSliceErrorV1>
 where
@@ -1541,7 +1564,8 @@ where
             option_count,
         } => {
             check_actor(*actor)?;
-            if *option_count < 2 || *option_index >= *option_count {
+            let minimum_options = if cube_v1 { 1 } else { 2 };
+            if *option_count < minimum_options || *option_index >= *option_count {
                 return Err(FlatActionDecisionSliceErrorV1::InvalidActionRange);
             }
             core.kind = FlatActionKindV1::ChooseEffectOption;
@@ -8056,6 +8080,17 @@ impl FastActorSessionV1 {
     /// Returns the optional stack-size cap configured on this session.
     pub fn max_stack_objects(&self) -> Option<u32> {
         self.max_stack_objects
+    }
+
+    /// FlatV9 (M2 task T6): starts the game's FlatV9 history record
+    /// (`flat_v9_history_v1`). Only before the first policy step, and only
+    /// once: the record counts turns and stamps entries from here.
+    pub(crate) fn enable_flat_v9_history_v1(&mut self) -> Result<(), String> {
+        if self.policy_step_count != 0 || self.state.flat_v9_history_v1.is_some() {
+            return Err("the FlatV9 history starts once, before the first policy step".into());
+        }
+        crate::flat_v9_history_v1::enable_v1(&mut self.state);
+        Ok(())
     }
 
     /// Configures the optional stack-size cap (`max_stack_objects`).

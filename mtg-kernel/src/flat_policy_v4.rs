@@ -50,6 +50,11 @@ pub struct FlatScoringExtensionsV4 {
     /// (`rl_session::pauper_london_v1`). None at every in-game decision; the
     /// V4 tensorizer refuses a decision where it is Some.
     pub london_pregame: Option<FlatLondonPregameV7>,
+    /// The decision belongs to a CubeV1 session
+    /// (`FlatActionContractModeV1::CubeV1`). The V4/V7 tensorizer then admits
+    /// the CubeV1 action rows `native_flat_tensorizer_v2::ActionRowsV3`
+    /// names; false for every frozen mode, which keeps refusing them.
+    pub cube_flat_action_v1: bool,
 }
 
 /// Public London facts at a pregame decision, actor-relative `[self,
@@ -132,7 +137,14 @@ impl FastActorSessionV1 {
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
             // The common builder is golden-bound. Prove its frozen rows are
             // exactly the separately produced Cube rows before consuming them.
-            if observation.extensions != cube_v6 || cube_v7 != frozen_v7 {
+            // The one allowed difference is a decision-local library that only
+            // CubeV1 builds (`rl::cube_v1_decision_local_library`), which the
+            // common builder then consumes from the Cube producer.
+            let mut cube_v7_frozen_rows = cube_v7.clone();
+            if frozen_v7.decision_local_library.is_none() {
+                cube_v7_frozen_rows.decision_local_library = None;
+            }
+            if observation.extensions != cube_v6 || cube_v7_frozen_rows != frozen_v7 {
                 return Err(FlatDecisionErrorV2::ObservationContract);
             }
         }
@@ -143,6 +155,7 @@ impl FastActorSessionV1 {
         decision.extensions.london_pregame = self
             .flat_london_pregame_v7()
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        decision.extensions.cube_flat_action_v1 = self.is_cube_v1();
         Ok(decision)
     }
 }

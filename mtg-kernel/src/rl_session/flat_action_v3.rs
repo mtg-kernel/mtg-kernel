@@ -217,7 +217,9 @@ pub(super) fn normalize_candidates(
     let state = &session.state;
     let mut normalized = candidates.clone();
     // Preserve the frozen error distinction as well as ordering.
-    crate::rl::canonical_effect_rows_v1(&mut normalized, extension).map_err(
+    // CubeV1 also places a Doomsday pile's public graveyard cards after the
+    // decision-local library cards (`rl::cube_v1_decision_local_library`).
+    crate::rl::canonical_effect_rows_v1(&mut normalized, extension, session.is_cube_v1()).map_err(
         |error| match error {
             RowsError::SourceMismatch => FlatActionDecisionSliceErrorV1::InvalidActionReference,
             RowsError::NonLibraryRow => FlatActionDecisionSliceErrorV1::InvalidDecisionRelation,
@@ -411,10 +413,11 @@ fn build_with_extensions(
             .map_err(|_| FlatActionDecisionSliceErrorV1::CheckedIntegerRange)?;
         let ref_start = u32::try_from(pending_refs.len())
             .map_err(|_| FlatActionDecisionSliceErrorV1::CheckedIntegerRange)?;
-        let core = flat_action_core_and_refs_v1(
+        let core = flat_action_core_and_refs_mode_v1(
             &candidate.semantic,
             current.actor.into(),
             ref_start,
+            session.is_cube_v1(),
             |role, order_index, associated_order, reference| {
                 let historical = if role == FlatActionRefRoleV1::Source {
                     extension
