@@ -594,7 +594,8 @@ fn c9a_printed_characteristics_and_empty_state_isolation() {
 #[test]
 fn an_airbent_kappa_can_improvise_the_two_generic_mana() {
     let mut state = plains();
-    let kappa = put(&mut state, P1, "Kappa Cannoneer", Zone::Battlefield);
+    // The controller's own Kappa does not trigger ward on Aang's ability.
+    let kappa = put(&mut state, P0, "Kappa Cannoneer", Zone::Battlefield);
     let aang = put(&mut state, P0, "Aang, Swift Savior", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::W, ManaColor::U], 1);
     cast(&mut state, aang, &[]);
@@ -606,11 +607,11 @@ fn an_airbent_kappa_can_improvise_the_two_generic_mana() {
     settled(&mut state);
     assert_eq!(zone(&state, kappa), Zone::Exile);
 
-    state.active_player = P1;
-    state.priority_player = P1;
-    state.players[P1.index()].mana_pool = [0; 6];
+    state.active_player = P0;
+    state.priority_player = P0;
+    state.players[P0.index()].mana_pool = [0; 6];
     let mut mana_only = state.clone();
-    pool(&mut mana_only, P1, &[], 2);
+    pool(&mut mana_only, P0, &[], 2);
     assert!(castable(&mut mana_only, kappa));
     act(&mut mana_only, Action::CastSpell(kappa));
     assert!(matches!(
@@ -624,11 +625,11 @@ fn an_airbent_kappa_can_improvise_the_two_generic_mana() {
     act(&mut mana_only, Action::FinishEffectSelection);
     settled(&mut mana_only);
     assert_eq!(zone(&mana_only, kappa), Zone::Battlefield);
-    assert_eq!(mana_only.players[P1.index()].mana_pool, [0; 6]);
+    assert_eq!(mana_only.players[P0.index()].mana_pool, [0; 6]);
 
     assert!(!castable(&mut state, kappa));
-    let first = put(&mut state, P1, "Skullclamp", Zone::Battlefield);
-    let second = put(&mut state, P1, "Umezawa's Jitte", Zone::Battlefield);
+    let first = put(&mut state, P0, "Skullclamp", Zone::Battlefield);
+    let second = put(&mut state, P0, "Umezawa's Jitte", Zone::Battlefield);
     assert!(castable(&mut state, kappa));
     act(&mut state, Action::CastSpell(kappa));
     let decision = engine::advance_until_decision(&mut state);
