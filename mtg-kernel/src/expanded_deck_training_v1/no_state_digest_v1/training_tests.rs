@@ -264,6 +264,42 @@ fn conversion_keeps_the_optimizer_and_every_kept_bit() {
     on_large_stack(conversion_keeps_the_optimizer_and_every_kept_bit_v1);
 }
 
+#[test]
+fn sealed_container_conversion_preserves_the_original_pin_and_optimizer() {
+    on_large_stack(|| {
+        use super::super::{checkpoint_container_v1, record_envelope_v1};
+
+        let root = temp_root("sealed-container");
+        let parent = with_trained_checkpoint(&root, &fresh_source(&root));
+        let original = parent.checkpoint.as_ref().unwrap();
+        let saved: ExpandedCheckpointV1 = read_pinned(original).unwrap();
+        let container = checkpoint_container_v1::encode_v1(&saved).unwrap();
+        let sealed = record_envelope_v1::RecordEnvelopeV1::Zstd1
+            .seal_owned_v1(container)
+            .unwrap();
+        let sealed_pin = write_pinned_v1(&root, "sealed.bin", &sealed).unwrap();
+        let sealed_source = ExpandedModelSourceV1 {
+            checkpoint: Some(sealed_pin.clone()),
+            ..parent.clone()
+        };
+        let (plain_outputs, plain) = convert(&root, &parent, "plain");
+        let (sealed_outputs, converted) = convert(&root, &sealed_source, "sealed");
+        assert_eq!(converted.checkpoint, Some(sealed_pin.clone()));
+        assert_eq!(sealed_outputs.record.base_checkpoint, Some(sealed_pin));
+        assert_eq!(
+            plain_outputs.converted_checkpoint.unwrap().sha256,
+            sealed_outputs.converted_checkpoint.unwrap().sha256
+        );
+        let (_, plain_state) = initialize_any_math_v1(&plain).unwrap();
+        let (_, sealed_state) = initialize_any_math_v1(&converted).unwrap();
+        assert_eq!(
+            plain_state.state_sha256_v1().unwrap(),
+            sealed_state.state_sha256_v1().unwrap()
+        );
+        fs::remove_dir_all(root).unwrap();
+    });
+}
+
 fn conversion_keeps_the_optimizer_and_every_kept_bit_v1() {
     let root = temp_root("conversion");
     let parent = with_trained_checkpoint(&root, &fresh_source(&root));
