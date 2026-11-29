@@ -36,6 +36,9 @@ GAME_TEST_ADAPTER_SOURCE = "a561d7a3a4ea1762cf0f2ec9d8f8c2ac244e3acc"
 # The old-catalog base (3ca7b1ad4, catalog 064a7c989255ab3c) plus PRs 988 and 991 by cherry-pick, tag
 # oldcatalog-screen-gametest-20261126: the game test's build source after main's catalog change (lead's ruling A).
 GAME_TEST_OLD_CATALOG_SOURCE = "2479c637d674b786bf6eb5104520baeb84d500e6"
+# The payment measurement (collab LANES/payment-20261128, signed declaration 5318a471): branch
+# claude/paycheck-20261128 on the old-catalog base 2479c637d, test-only payment switch and trace, never merged.
+PAYCHECK_SOURCE = "b45f939fcc9c89e510e00702234e30a5e49643e5"
 # The release/mull-c5719e1cf trainer that produced the frozen checkpoint for the parity gate.
 FROZEN_CHECKPOINT_SOURCE = "46f7ecfec16dd0483f14865ff5a1af37fe6c3420"
 # Speed pack3 on release/mull-c5719e1cf (guard branch only): exact backports of main's net-8 speed work.
@@ -73,6 +76,7 @@ SOURCES = (
     ANNOUNCE_STEP_SOURCE_MERGED,
     GAME_TEST_ADAPTER_SOURCE,
     GAME_TEST_OLD_CATALOG_SOURCE,
+    PAYCHECK_SOURCE,
     FROZEN_CHECKPOINT_SOURCE,
     *PACK3_SOURCES,
 )
