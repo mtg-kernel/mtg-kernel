@@ -675,7 +675,7 @@ pub(crate) fn sample_partial_recorded(
 }
 
 #[cfg(test)]
-mod lembas_tests;
+pub(crate) mod lembas_tests;
 
 #[cfg(test)]
 mod tests {

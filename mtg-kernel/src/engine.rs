@@ -3323,6 +3323,10 @@ fn authenticated_spell_cast_receipt(
                     ..
                 }
                 | CommittedEvent::SpellCast { spell: object, .. } => *object == item.source,
+                CommittedEvent::HarvesterCastReversedV1 { restored, .. }
+                | CommittedEvent::PaidCostCardCastAbortedV1 { restored } => {
+                    restored.object == item.source
+                }
                 _ => false,
             })
     {
@@ -5107,6 +5111,23 @@ pub(crate) fn validate_spell_stack_source(
     item: &StackItem,
 ) -> Result<(), String> {
     validate_spell_stack_source_inner(state, item, true)
+}
+
+/// Check deserialized spells before the first decision or state mutation.
+pub(crate) fn validate_restored_cast_receipts_v1(
+    state: &mut GameState,
+) -> Result<(), (ObjectId, String)> {
+    if state.restored_cast_receipts_v1.0 {
+        for item in state
+            .stack
+            .iter()
+            .filter(|item| item.kind == StackItemKind::Spell)
+        {
+            validate_spell_stack_source(state, item).map_err(|error| (item.source, error))?;
+        }
+        state.restored_cast_receipts_v1.0 = false;
+    }
+    Ok(())
 }
 
 fn validate_spell_stack_source_inner(
@@ -16943,6 +16964,13 @@ pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Deci
     // runs and only its terminal is reported again.
     if state.mandatory_loop_draw_v1.is_some() {
         return Decision::GameOver { winner: None };
+    }
+
+    if let Err((source, _)) = validate_restored_cast_receipts_v1(state) {
+        return Decision::Halted {
+            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+            source,
+        };
     }
 
     // Backstop for the Shapeshifter donor refusal: no automatic work runs
@@ -31196,6 +31224,7 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     if state.mandatory_loop_draw_v1.is_some() {
         return Err("the game is over: a mandatory loop made it a draw (rule 104.4b)".into());
     }
+    validate_restored_cast_receipts_v1(state).map_err(|(_, error)| error)?;
     // Restored trigger placement state, before any route can mutate.
     waiting_placement_v1::validate_for_step(state)?;
     validate_trigger_placement_group(state)?;
@@ -43264,6 +43293,23 @@ mod tests {
         assert!(step(&mut stale, Action::ChooseSpellCopyPayment(false)).is_err());
         assert_eq!(stale, before);
 
+        let restored = crate::effect::EffectObjectBinding {
+            object: chain,
+            expected_zone: Zone::Hand,
+            expected_zone_change_count: state.objects.get(chain).zone_change_count + 2,
+        };
+        for reversal in [
+            CommittedEvent::HarvesterCastReversedV1 {
+                announcement: 0,
+                restored,
+            },
+            CommittedEvent::PaidCostCardCastAbortedV1 { restored },
+        ] {
+            let mut stale = placeholder_state(chain_def, |_, _, _| {});
+            stale.engine.event_history.push(reversal);
+            assert!(validate_spell_stack_source(&stale, stale.stack.last().unwrap()).is_err());
+        }
+
         // A template placeholder for the spell's printing, or for another
         // printing (an unobserved reference's), is accepted.
         for def in [chain_def, mountain_def] {
@@ -43281,8 +43327,38 @@ mod tests {
     }
 
     #[test]
+    fn receipt_stripped_restore_refuses_priority_and_pass() {
+        let mut state = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let (at, _) = authenticated_spell_cast_receipt(&state, state.stack.last().unwrap())
+            .unwrap()
+            .unwrap();
+        state.engine.event_history.remove(at);
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(step(&mut restored, Action::Pass).is_err());
+        assert_eq!(restored, state);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == chain
+        ));
+        assert_eq!(restored, state);
+    }
+
+    #[test]
     fn chain_copy_receipt_survives_infoset_export_restore_and_continue() {
-        use crate::infoset_v1::{export_v3, ExportInputV1};
+        use crate::infoset_v1::{export_v3, ExportInputV1, PayloadV1};
 
         let p0 = [card_id_by_name("Chain Lightning").unwrap()];
         let mut state = GameState::new_from_libraries(
@@ -43314,8 +43390,12 @@ mod tests {
             marks: None,
         })
         .expect("export the opponent's cast from hidden hand");
-        let mut restored: GameState =
-            serde_json::from_slice(&serde_json::to_vec(&export.state).unwrap()).unwrap();
+        let live = crate::rl_session::FastActorSessionV1::from_v3_fixture_state(state);
+        let bytes = PayloadV1::new(&export, &live, PlayerId::P1, 0)
+            .expect("build the live infoset payload")
+            .to_bytes();
+        let imported = PayloadV1::from_bytes(&bytes).unwrap().import().unwrap();
+        let mut restored = imported.game_state().clone();
         let spell = restored.stack.last().unwrap();
         let (receipt_at, _) = authenticated_spell_cast_receipt(&restored, spell)
             .unwrap()

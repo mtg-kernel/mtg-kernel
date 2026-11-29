@@ -2581,6 +2581,24 @@ impl PartialEq for ObservationJournalV1 {
 
 impl Eq for ObservationJournalV1 {}
 
+/// Runtime-only marker for the first engine boundary after deserialization.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RestoredCastReceiptValidationV1(pub(crate) bool);
+
+impl RestoredCastReceiptValidationV1 {
+    fn pending() -> Self {
+        Self(true)
+    }
+}
+
+// Whether the read-only restore check ran is bookkeeping, not game state.
+impl PartialEq for RestoredCastReceiptValidationV1 {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for RestoredCastReceiptValidationV1 {}
+
 /// `Hash` is manual (see the `impl Hash for GameState` block below this
 /// struct): it must reproduce the exact pre-existing field-hash sequence for
 /// a legacy P0-first state, the same discipline `starting_player`'s serde
@@ -2765,6 +2783,8 @@ pub struct GameState {
     /// [`ObservationJournalV1`]. Not serialized, hashed or compared.
     #[serde(skip)]
     pub observation_journal: ObservationJournalV1,
+    #[serde(skip, default = "RestoredCastReceiptValidationV1::pending")]
+    pub(crate) restored_cast_receipts_v1: RestoredCastReceiptValidationV1,
     #[serde(skip)]
     pub(crate) reveal_meaning_v3: crate::reveal_meaning_v3::RevealJournalV3,
     /// Compact public name ledger carried only in reveal-v4 search worlds.
@@ -3379,6 +3399,7 @@ impl GameState {
             public_shroud_v1: false,
             flat_v9_history_v1: None,
             observation_journal: ObservationJournalV1::default(),
+            restored_cast_receipts_v1: RestoredCastReceiptValidationV1::default(),
             reveal_meaning_v3: Default::default(),
             reveal_knowledge_v4: None,
             sampled_history_v1: Default::default(),

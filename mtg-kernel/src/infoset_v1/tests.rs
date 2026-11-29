@@ -1256,9 +1256,10 @@ fn lembas_waiting_source_is_pinned_on_the_canonical_epoch_path() {
         include_str!("../regret_census_v1/stage4a/world/fixtures/lembas_root_o2_v0_f3_s0.json"),
         include_str!("../regret_census_v1/stage4a/world/fixtures/lembas_root_o2_v0_f5_s1.json"),
     ] {
-        let record: serde_json::Value = serde_json::from_str(fixture).unwrap();
-        let state: crate::state::GameState =
-            serde_json::from_value(record["state"].clone()).unwrap();
+        let (record, state) =
+            crate::regret_census_v1::stage4a::world::lembas_tests::load_pinned_lembas_root_v1(
+                fixture,
+            );
         let viewer = PlayerId(record["actor"].as_u64().unwrap() as u8);
         // The recorded games' decks, matched by their full card multisets.
         let lists: Vec<Vec<u16>> = [PlayerId::P0, PlayerId::P1]
@@ -1505,9 +1506,10 @@ fn ac3_l_lembas_continuations_match_the_true_state() {
         include_str!("../regret_census_v1/stage4a/world/fixtures/lembas_root_o2_v0_f3_s0.json"),
         include_str!("../regret_census_v1/stage4a/world/fixtures/lembas_root_o2_v0_f5_s1.json"),
     ] {
-        let record: serde_json::Value = serde_json::from_str(fixture).unwrap();
-        let state: crate::state::GameState =
-            serde_json::from_value(record["state"].clone()).unwrap();
+        let (record, state) =
+            crate::regret_census_v1::stage4a::world::lembas_tests::load_pinned_lembas_root_v1(
+                fixture,
+            );
         let viewer = PlayerId(record["actor"].as_u64().unwrap() as u8);
         let lists = fixture_lists(&state);
         let x = export_v1(
