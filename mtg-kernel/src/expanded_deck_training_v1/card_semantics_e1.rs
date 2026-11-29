@@ -322,48 +322,78 @@ fn attach_v1(
     let mut enabled = saved.clone();
     enabled.card_semantics = Some(semantics.section_v1());
     enabled.state_sha256 = checkpoint_hash_v1(&tensor_hash, enabled.card_semantics.as_ref())?;
-    ensure(
-        !output_directory.exists(),
-        "output directory already exists",
-    )?;
-    // Publish and verify in a sibling staging directory; only a verified
-    // output is moved into place, so a failure leaves no output behind and a
-    // retry is not refused.
-    let name = output_directory
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("attach output directory needs a final path component")?;
-    let staging =
-        output_directory.with_file_name(format!("{name}.attach-staging-{}", std::process::id()));
-    ensure(!staging.exists(), "attach staging directory already exists")?;
-    fs::create_dir(&staging).map_err(err)?;
-    let staged = (|| -> Result<PinnedFileV1, String> {
-        let on = publish_json(&staging, ATTACH_OUTPUT_FILE_V1, &enabled)?;
+    let bytes = serde_json::to_vec(&enabled).map_err(err)?;
+    // Claim the output directory atomically (an existing one is refused,
+    // never replaced) and make its entry durable. Inside it, publish a
+    // verification copy, read it back through the normal loader, and only
+    // then publish the final checkpoint by an atomic no-replace move with a
+    // parent sync. Any failure removes the claimed directory, so nothing is
+    // left behind and a retry is not refused; a cleanup failure is reported
+    // with its path.
+    let parent = output_directory
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or("attach output directory needs a parent")?;
+    let parent = crate::durable_publication_v1::capture_existing_publication_parent_v1(parent)
+        .map_err(|error| error.to_string())?;
+    match fs::create_dir(output_directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err("output directory already exists".into())
+        }
+        Err(error) => return Err(err(error)),
+    }
+    let published = (|| -> Result<PinnedFileV1, String> {
+        crate::durable_publication_v1::sync_parent_namespace_v1(&parent)
+            .map_err(|error| error.to_string())?;
+        let verify = publish_json_bytes_v1(output_directory, ATTACH_VERIFY_FILE_V1, &bytes)?;
         #[cfg(test)]
         if FAIL_ATTACH_READBACK_FOR_TEST.with(std::cell::Cell::get) {
             return Err("injected attach readback failure".into());
         }
-        let back = readback_v1(source, &on, Some(card_semantics))?;
+        let back = readback_v1(source, &verify, Some(card_semantics))?;
         ensure(
             same_tensors_v1(&saved, &back) && back.card_semantics == enabled.card_semantics,
             "attach readback differs",
         )?;
-        // No overwrite: an output that appeared meanwhile is refused.
+        let output =
+            crate::durable_publication_v1::capture_existing_publication_parent_v1(output_directory)
+                .map_err(|error| error.to_string())?;
+        let expectation =
+            crate::durable_publication_v1::DurableFileExpectationV1::from_bytes(&bytes)
+                .map_err(|error| error.to_string())?;
+        let receipt = crate::durable_move_publication_v2::publish_immutable_file_by_move_v2(
+            &output,
+            ATTACH_STAGE_FILE_V1,
+            ATTACH_OUTPUT_FILE_V1,
+            &bytes,
+            expectation,
+        )
+        .map_err(|error| error.to_string())?;
+        fs::remove_file(&verify.path)
+            .map_err(|error| format!("{}: {error}", verify.path.display()))?;
+        crate::durable_publication_v1::sync_parent_namespace_v1(&output)
+            .map_err(|error| error.to_string())?;
         ensure(
-            !output_directory.exists(),
-            "output directory already exists",
+            receipt.final_path().file_name() == Some(std::ffi::OsStr::new(ATTACH_OUTPUT_FILE_V1))
+                && hex(&receipt.sha256()) == verify.sha256,
+            "attach published an unexpected file",
         )?;
-        fs::rename(&staging, output_directory).map_err(err)?;
         Ok(PinnedFileV1 {
             path: output_directory.join(ATTACH_OUTPUT_FILE_V1),
-            sha256: on.sha256,
+            sha256: verify.sha256,
         })
     })();
-    let on = match staged {
+    let on = match published {
         Ok(on) => on,
         Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error);
+            return Err(match fs::remove_dir_all(output_directory) {
+                Ok(()) => error,
+                Err(cleanup) => format!(
+                    "{error}; cleanup of {} also failed: {cleanup}",
+                    output_directory.display()
+                ),
+            })
         }
     };
     Ok(
@@ -374,10 +404,15 @@ fn attach_v1(
 
 /// The checkpoint file `attach` writes in its output directory.
 const ATTACH_OUTPUT_FILE_V1: &str = "card_semantics.json";
+/// The verification copy `attach` reads back before publishing; removed
+/// after the final checkpoint is published.
+const ATTACH_VERIFY_FILE_V1: &str = "verify.json";
+/// The staging name of the final no-replace move.
+const ATTACH_STAGE_FILE_V1: &str = ".card_semantics.json.stage";
 
 #[cfg(test)]
 thread_local! {
-    /// Fails `attach` after its staged publication, before readback.
+    /// Fails `attach` after its verification copy is published, before readback.
     static FAIL_ATTACH_READBACK_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1534,8 +1569,8 @@ mod tests {
         }
         assert!(attach_json_v1(&v9, &config, &root.join("attached")).is_err());
 
-        // A failure after the staged publication leaves no output and no
-        // staging directory, and a retry succeeds.
+        // A failure after the verification copy is published leaves no
+        // output directory, and a retry succeeds.
         let retried = root.join("retried");
         FAIL_ATTACH_READBACK_FOR_TEST.with(|fail| fail.set(true));
         let failed = attach_json_v1(&v9, &config, &retried);
@@ -1555,6 +1590,21 @@ mod tests {
             json!(retried.join("card_semantics.json"))
         );
         assert_eq!(leftovers(&root), ["retried"]);
+        // Only the final checkpoint remains: no verification copy or stage.
+        let published: Vec<String> = fs::read_dir(&retried)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(published, ["card_semantics.json"]);
+        // A competing empty output directory is refused, never replaced.
+        let competing = root.join("competing");
+        fs::create_dir(&competing).unwrap();
+        assert_eq!(
+            attach_json_v1(&v9, &config, &competing).unwrap_err(),
+            "output directory already exists"
+        );
+        assert!(competing.is_dir());
+        assert_eq!(fs::read_dir(&competing).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
 }

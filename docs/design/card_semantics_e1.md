@@ -50,8 +50,9 @@ the same folded card table (the fold for token `t` reads semantic feature row
 `t - 1` and updates embedding row `t`; row 0 is padding), the same Adam and the
 same fold; only the admission changed.
 Other command schemas reject the configuration as an unknown field. The run
-validates the table and pin, initial checkpoint section and binding, v1 writer
-selection (auto resolves to v1), and GPU exact learner exclusion before any
+validates the table and pin, initial checkpoint section and binding, the
+checkpoint writer selection (an enabled run under `auto` writes container
+version 2), and GPU exact learner exclusion before any
 iteration collects. Explicit `card_semantics: null` is invalid at each wire
 boundary; omission alone disables the feature.
 
