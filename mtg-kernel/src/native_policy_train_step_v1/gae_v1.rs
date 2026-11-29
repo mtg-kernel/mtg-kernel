@@ -1218,23 +1218,39 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         // term is differentiated into its own buffer here, and the ordinary
         // backward below differentiates the rest. A batch without one, or a
         // step without the scale, runs the ordinary backward on everything.
+        let fixed_backward = |part: pregame_announcement_step_v1::BackwardPartV1<'_>| {
+            #[cfg(feature = "gpu-exact-v1")]
+            if crate::gpu_exact_v1::arithmetic_v2_installed() && math == TrainingMathV1::PortableV1
+            {
+                return exact_parallel_backward_v1::arithmetic_v2_device::portable_backward(
+                    &parameters,
+                    groups,
+                    &group_tapes,
+                    part,
+                    group_count,
+                    value_coefficient,
+                    input_config,
+                );
+            }
+            fixed_tree_backward_v1::fixed_tree_backward_dims_v1::<D>(
+                &parameters,
+                &group_tapes,
+                part,
+                group_count,
+                value_coefficient,
+                forward_workers,
+                math,
+                mxcsr,
+            )
+        };
         let announcement_step = match announcement_scale {
             Some(scale) if announcement_marks.iter().any(|mark| *mark) => {
                 let (mut announcement_gradients, announcement_gauge) = match backward_execution {
                     // The same part of the loss, reduced by the fixed tree.
                     BackwardExecutionV1::FixedTree => {
-                        fixed_tree_backward_v1::fixed_tree_backward_dims_v1::<D>(
-                            &parameters,
-                            &group_tapes,
-                            pregame_announcement_step_v1::BackwardPartV1::Announcement(
-                                &announcement_marks,
-                            ),
-                            group_count,
-                            value_coefficient,
-                            forward_workers,
-                            math,
-                            mxcsr,
-                        )?
+                        fixed_backward(pregame_announcement_step_v1::BackwardPartV1::Announcement(
+                            &announcement_marks,
+                        ))?
                     }
                     _ => pregame_announcement_step_v1::announcement_backward_dims_v1::<D>(
                         &parameters,
@@ -1438,16 +1454,7 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             (None, BackwardExecutionV1::FixedTree) => {
                 // Opt-in: the same rows and kernels, reduced in fixed chunks
                 // and a fixed tree on the update's forward workers.
-                let backward = fixed_tree_backward_v1::fixed_tree_backward_dims_v1::<D>(
-                    &parameters,
-                    &group_tapes,
-                    backward_part,
-                    group_count,
-                    value_coefficient,
-                    forward_workers,
-                    math,
-                    mxcsr,
-                )?;
+                let backward = fixed_backward(backward_part)?;
                 drop(group_tapes);
                 backward
             }

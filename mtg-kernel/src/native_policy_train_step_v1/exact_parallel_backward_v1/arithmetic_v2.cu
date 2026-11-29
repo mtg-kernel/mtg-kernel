@@ -57,3 +57,9 @@ extern "C" __global__ void update_adam(float* state, const float* rest,
     m[i] = first;
     v[i] = second;
 }
+
+// One writer per parameter. Carry unpaired leaves without adding a zero.
+extern "C" __global__ void add_nodes(float* left, const float* right, unsigned count) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) left[i] = __fadd_rn(left[i], right[i]);
+}

@@ -3,6 +3,10 @@
 //! Pack eight leaves at a time to bound scratch independently of batch size.
 
 use super::*;
+use crate::gpu_exact_v1::{
+    net8_learner::{device_gradients, LearnerBuffersV1, LearnerSubstepV1, LearnerWeights},
+    ExactDeviceV1,
+};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
@@ -42,6 +46,8 @@ pub fn install(ordinal: usize) -> Result<(), String> {
         uploaded: 0,
         downloaded: 0,
         state: None,
+        network: None,
+        add_nodes: module.load_function("add_nodes").map_err(err)?,
         stream,
         inputs: None,
         deltas: None,
@@ -56,7 +62,15 @@ fn err(error: impl std::fmt::Debug) -> String {
     format!("arithmetic v2 CUDA: {error:?}")
 }
 
+struct Network {
+    width: usize,
+    device: ExactDeviceV1,
+    buffers: LearnerBuffersV1,
+}
+
 struct Device {
+    network: Option<Network>,
+    add_nodes: CudaFunction,
     adam: CudaFunction,
     name: String,
     ordinal: usize,
@@ -320,14 +334,162 @@ pub(in crate::native_policy_train_step_v1) fn backward<D: NetDimsV1>(
     Ok((result, gauge))
 }
 
+/// The production portable arithmetic. A leaf uploads only the valid rows
+/// and keeps its tape, reverse deltas and full gradient on the device. We
+/// hold at most one complete node per tree level and download only its root.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::native_policy_train_step_v1) fn portable_backward(
+    parameters: &[NativeNamedParameterV1],
+    physical: &[NativePolicyPhysicalDecisionV1<'_>],
+    tapes: &[GroupTapeV1<'_>],
+    part: BackwardPartV1<'_>,
+    count: f32,
+    value_coefficient: f32,
+    config: NativePolicyValueModelConfigV1,
+) -> BackwardResultV1 {
+    let math = TrainingMathV1::PortableV1;
+    let mut gauge = ScorerBiasGaugeAccumulatorV1::for_math_v1(math);
+    let mut deltas = Vec::new();
+    let mut visits = Vec::new();
+    let mut workspace = ReverseWorkspaceV1::default();
+    for (g, group) in tapes
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(g, _)| part.visits_v1(*g))
+    {
+        for (s, selected) in group.tapes.iter().enumerate().rev() {
+            let joint = part.d_joint_log_probability_v1(g, group, s, count);
+            gauge.observe(
+                selected.tape.logits_v1(),
+                selected.selected_action_index,
+                joint,
+            )?;
+            prepare_reverse_logits_v1(selected, joint, &mut workspace, math);
+            deltas.push(workspace.d_logits.clone());
+            let view = match &physical[g].substeps[s].forward {
+                NativePolicyForwardInputV1::Encoded(view) => **view,
+                NativePolicyForwardInputV1::Packed { encoded, .. } => **encoded,
+            };
+            let value = if s == 0 {
+                part.d_value_v1(group, value_coefficient, count)
+            } else {
+                0.0
+            };
+            visits.push((view, selected, value));
+        }
+    }
+    if visits.is_empty() {
+        return Ok((
+            parameters
+                .iter()
+                .map(|p| vec![0.0; p.values.len()])
+                .collect(),
+            gauge,
+        ));
+    }
+    let substeps: Vec<_> = visits
+        .into_iter()
+        .zip(&deltas)
+        .map(|((view, s, d_value), d_logits)| LearnerSubstepV1 {
+            view,
+            logits: s.tape.logits_v1(),
+            value: s.tape.value_v1(),
+            d_logits,
+            d_value,
+        })
+        .collect();
+    let tensors: Vec<_> = parameters.iter().map(|p| p.values.as_slice()).collect();
+    let mut d = DEVICE
+        .get()
+        .expect("installed")
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let failed = |message| NativePolicyTrainErrorV1::GpuExactBackend { message };
+    let ordinal = d.ordinal;
+    if d.network
+        .as_ref()
+        .is_none_or(|n| n.width != config.hidden_dim)
+    {
+        d.network = Some(Network {
+            width: config.hidden_dim,
+            device: ExactDeviceV1::open_portable(ordinal, config.hidden_dim).map_err(failed)?,
+            buffers: Default::default(),
+        });
+    }
+    let Device {
+        network, add_nodes, ..
+    } = &mut *d;
+    let net = network.as_mut().expect("initialized");
+    let model = LearnerWeights::upload(&net.device, config, &tensors).map_err(failed)?;
+    let mut levels: Vec<Option<CudaSlice<f32>>> = Vec::new();
+    let stream = &net.device.stream;
+    let join = |mut left: CudaSlice<f32>,
+                right: &CudaSlice<f32>|
+     -> Result<CudaSlice<f32>, NativePolicyTrainErrorV1> {
+        let n =
+            u32::try_from(left.len()).map_err(|_| NativePolicyTrainErrorV1::ParameterManifest)?;
+        // SAFETY: every node has the same validated flat parameter layout.
+        unsafe {
+            stream
+                .launch_builder(add_nodes)
+                .arg(&mut left)
+                .arg(right)
+                .arg(&n)
+                .launch(LaunchConfig::for_num_elems(n))
+        }
+        .map_err(|e| failed(err(e)))?;
+        Ok(left)
+    };
+    for leaf in substeps.chunks(LEAF) {
+        let mut node = device_gradients(
+            &net.device,
+            &mut net.buffers,
+            config,
+            &tensors,
+            &model,
+            leaf,
+        )
+        .map_err(failed)?;
+        let mut level = 0;
+        while level < levels.len() {
+            let Some(left) = levels[level].take() else {
+                break;
+            };
+            node = join(left, &node)?;
+            level += 1;
+        }
+        if level == levels.len() {
+            levels.push(None);
+        }
+        levels[level] = Some(node);
+    }
+    let mut nodes = levels.into_iter().flatten();
+    let first = nodes.next().expect("nonempty batch");
+    let root = nodes.try_fold(first, |right, left| join(left, &right))?;
+    let values = stream.clone_dtoh(&root).map_err(|e| failed(err(e)))?;
+    let mut at = 0;
+    let gradients = tensors
+        .iter()
+        .map(|t| {
+            let start = at;
+            at += t.len();
+            values[start..at].to_vec()
+        })
+        .collect();
+    Ok((gradients, gauge))
+}
+
 pub(crate) fn receipt() -> Option<serde_json::Value> {
     use sha2::{Digest, Sha256};
     let d = DEVICE.get()?.lock().unwrap_or_else(PoisonError::into_inner);
     Some(serde_json::json!({
         "arithmetic": "arithmetic_v2", "ordinal": d.ordinal, "device": d.name,
         "cuda_source_sha256": format!("{:x}",Sha256::digest(include_bytes!("arithmetic_v2.cu"))),
+        "network_program_sha256": d.network.as_ref().map(|n| &n.device.identity.program_sha256),
+        "network_hidden_width": d.network.as_ref().map(|n| n.width),
         "adam_updates": d.updates, "state_uploads": d.restored_states,
-        "requested_upload_bytes": d.uploaded, "requested_download_bytes": d.downloaded,
+        "adam_and_hybrid_upload_bytes": d.uploaded, "adam_and_hybrid_download_bytes": d.downloaded,
     }))
 }
 
