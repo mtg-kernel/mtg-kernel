@@ -1129,7 +1129,17 @@ impl HarnessSurfaceV2 {
     /// the loop below, including decisions this surface answers itself, is
     /// bounded together by `step_bound_v1`.
     pub fn next_decision(&mut self, state: &mut GameState) -> SurfaceDecision {
-        let sd = crate::step_bound_v1::drive(state, |state| self.next_decision_inner(state));
+        self.next_decision_with_stack_cap(state, None)
+    }
+
+    pub(crate) fn next_decision_with_stack_cap(
+        &mut self,
+        state: &mut GameState,
+        max_stack_objects: Option<u32>,
+    ) -> SurfaceDecision {
+        let sd = crate::step_bound_v1::drive(state, |state| {
+            self.next_decision_inner(state, max_stack_objects)
+        });
         if self.debug_surface_walk {
             eprintln!(
                 "SURFACE_WALK SURFACED {sd:?} {}",
@@ -1139,7 +1149,11 @@ impl HarnessSurfaceV2 {
         sd
     }
 
-    fn next_decision_inner(&mut self, state: &mut GameState) -> SurfaceDecision {
+    fn next_decision_inner(
+        &mut self,
+        state: &mut GameState,
+        max_stack_objects: Option<u32>,
+    ) -> SurfaceDecision {
         self.engine_window = None;
         'decisions: loop {
             if let Some(sd) = self.next_blockers_subdecision(state) {
@@ -1154,6 +1168,7 @@ impl HarnessSurfaceV2 {
 
             let before = self.suppression_state_hash(state);
             let decision = engine::advance_until_decision_in_driver_v1(state);
+            let decision = engine::apply_stack_size_cap(state, decision, max_stack_objects);
             if self.debug_surface_walk {
                 eprintln!(
                     "SURFACE_WALK RAW_DECISION {} {}",

@@ -97,6 +97,9 @@ pub(crate) use standard_spell_copy::{
 pub(crate) mod niv_mizzet_resolution_v1;
 pub mod ordinary_cleanup_v1;
 pub mod time_stop_v1;
+mod waiting_placement_v1;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) use waiting_placement_v1::queued_for_test as waiting_placement_triggers_for_test;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EngineState {
@@ -205,6 +208,14 @@ pub struct EngineState {
     /// grouped APNAP (active player's group first); see
     /// `drain_pending_triggers_or_decide`.
     pub pending_triggers: Vec<PendingTrigger>,
+    /// Immediate captures created during placement, due at the next SBA
+    /// and APNAP checkpoint after the entire current batch is placed.
+    /// Empty contributes no `Hash` input and no serialized field.
+    #[serde(
+        default,
+        skip_serializing_if = "waiting_placement_v1::QueueV1::is_empty"
+    )]
+    waiting_placement_triggers: waiting_placement_v1::QueueV1,
     /// This turn's combat, reset fresh at every `Step::BeginCombat`.
     pub combat: CombatState,
     /// "Until end of turn" continuous effects, cleared at every
@@ -923,12 +934,53 @@ pub enum UnsupportedMechanic {
     /// (`full_text_v1::entry_refused`). The source is the Shapeshifter.
     /// Appended to preserve prior unsupported-state discriminants.
     FullTextDonorOutsideSetV1,
+    /// A Layer-3 color-word text replacement targeted a face-up card outside
+    /// the audited Premodern pool, a changed face-down permanent turned face
+    /// up as an unaudited card, or a stack item holding a captured color-word
+    /// change was copied (`text_color_change_v1`).
+    /// Appended to preserve prior unsupported-state discriminants.
+    TextColorChangeOutsideAuditV1,
+    /// Not an unsupported mechanic but a session run-length bound: a decision
+    /// would be exposed with more than the session's `max_stack_objects` items
+    /// on the stack (an optional loop played without end, such as Zirda, the
+    /// Dawnwaker with Basalt Monolith stacking untap activations under random
+    /// play). The source is the source of the first item beyond the cap.
+    /// Appended to preserve prior unsupported-state discriminants.
+    StackSizeCapExceeded,
     /// One decision-driver call took more than `step_bound_v1::STEP_BOUND_V1`
     /// internal steps (advance-loop passes plus committed events) without
     /// reaching a decision: the engine is repeating work. The source is the
     /// item being processed (`step_bound_v1`). Appended to preserve prior
     /// unsupported-state discriminants.
     StepBoundExceeded,
+}
+
+/// Applies a session's optional `max_stack_objects` cap to a decision leaving
+/// the engine: when `max_stack_objects` is `Some(cap)` and `state.stack` holds
+/// more than `cap` items, records the halt in `state.engine.halted` with the
+/// source of the first item beyond the cap and returns `Decision::Halted`.
+/// Absent (`None`) never halts; a finished game or an earlier halt stands.
+pub(crate) fn apply_stack_size_cap(
+    state: &mut GameState,
+    decision: Decision,
+    max_stack_objects: Option<u32>,
+) -> Decision {
+    if matches!(
+        decision,
+        Decision::GameOver { .. } | Decision::Halted { .. }
+    ) {
+        return decision;
+    }
+    let Some(cap) = max_stack_objects else {
+        return decision;
+    };
+    let Some(item) = state.stack.get(cap as usize) else {
+        return decision;
+    };
+    let source = item.source;
+    let mechanic = UnsupportedMechanic::StackSizeCapExceeded;
+    state.engine.halted = Some((mechanic, source));
+    Decision::Halted { mechanic, source }
 }
 
 /// Issues the next 613.7 timestamp for a newly-created
@@ -1041,7 +1093,7 @@ pub struct PendingCast {
     pub origin_zone: Zone,
     /// Objects chosen so far for this cast's one interactive object-cost
     /// component. The privileged serialized compatibility name predates Escape:
-    /// Fireblast/Lava Dart store lands selected for `SacrificeLands`, while
+    /// Fireblast and Lava Dart store selected Mountains here, while
     /// an Escape cast stores cards selected for
     /// `ExileOtherCardsFromOwnGraveyard`. Supported cost shapes make those
     /// two families mutually exclusive. The current public semantic/flat
@@ -2208,6 +2260,9 @@ fn pending_cast_targeting_is_complete(pending: &PendingCast, spec: TargetSpec) -
 }
 
 fn is_color(state: &GameState, id: ObjectId, color: mana::ManaColor) -> bool {
+    if state.text_color_changes_v1.is_some() {
+        return object_color_mask(state, id) & card_def::mana_color_mask(color) != 0;
+    }
     let def_idx = state.objects.get(id).card_def;
     // Painter's Servant adds its chosen color to every card, spell and
     // permanent (eternal wave E9a).
@@ -2331,6 +2386,18 @@ fn validate_spell_copy_origin_chain(
     child_card_def: u16,
     origin: SpellCopyOriginV4,
 ) -> Result<(), String> {
+    spell_copy_origin_chain(state, child, child_card_def, origin, false)
+}
+
+/// A finalized cast receipt can establish the parent's stack printing after
+/// it changes zones and gains a different definition.
+fn spell_copy_origin_chain(
+    state: &GameState,
+    child: ObjectId,
+    child_card_def: u16,
+    origin: SpellCopyOriginV4,
+    parent_cast_proven: bool,
+) -> Result<(), String> {
     if !crate::source_type_hexproof_v1::enabled() && !origin.source_types_v1.is_empty() {
         return Err("copy source-type projection requires its selected catalog".into());
     }
@@ -2343,7 +2410,11 @@ fn validate_spell_copy_origin_chain(
         .ok_or("spell copy parent object no longer exists")?;
     let storm_parent = effect::thousand_year_storm_v1::historical_parent_cast(state, origin)?;
     if child_card_def != origin.parent_card_def
-        || (parent.card_def != origin.parent_card_def && storm_parent.is_none())
+        || (parent.card_def != origin.parent_card_def
+            && storm_parent.is_none()
+            && !(parent_cast_proven
+                && !origin.parent_was_copy
+                && parent.zone_change_count > origin.parent_stack_zone_change_count))
         || parent.owner != origin.parent_owner
         || origin.parent_was_copy != parent.spell_copy_origin.is_some()
         || if origin.parent_was_copy {
@@ -2387,6 +2458,862 @@ fn validate_spell_copy_origin_chain(
     Ok(())
 }
 
+/// Computes the exact expected life loss for `nominal` under `bloodletter_count`
+/// active opponent-turn Bloodletter of Aclazotz replacements (CR 118.11).
+fn expected_cast_life_loss(nominal: i32, bloodletter_count: usize) -> Result<i32, String> {
+    if nominal <= 0 {
+        return Err("non-positive nominal life payment".into());
+    }
+    let mut total = nominal;
+    for _ in 0..bloodletter_count {
+        total = total.saturating_mul(2);
+    }
+    Ok(total)
+}
+
+/// The receipt identifies the nominal cost and the committed loss after
+/// replacements (CR 118.11, 601.2h). It must sit immediately after its own
+/// life-loss event (when positive), immediately before any Bolas's Citadel
+/// life-loss event, and strictly inside this stack item's cast-publication
+/// window so unrelated, earlier, or Citadel life losses cannot authenticate X.
+fn validate_cast_life_x(
+    state: &GameState,
+    item: &StackItem,
+    caster: PlayerId,
+    require_publication: bool,
+) -> Result<(), String> {
+    let history = &state.engine.event_history;
+    let mut payments = history
+        .of_kinds_v2(&[EventKindV1::CastLifeXPaidV1])
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::CastLifeXPaidV1 {
+                spell,
+                stack_item,
+                player,
+                amount,
+                loss,
+                bloodletters,
+            } if *stack_item == item.v4.stack_item_id => {
+                Some((at, *spell, *player, *amount, *loss, bloodletters.as_slice()))
+            }
+            _ => None,
+        });
+    let Some((at, spell, player, amount, loss, bloodletters)) = payments.next() else {
+        return Err("spell lost its additional life payment".into());
+    };
+    #[cfg(feature = "eternal-fixtures")]
+    let citadel_mv = if crate::eternal_e5a_v1::permissions::citadel_cast(state, item.source, caster)
+    {
+        i32::from(object_mana_value(state, item.source))
+    } else {
+        0
+    };
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let citadel_mv = 0;
+
+    if bloodletters
+        .windows(2)
+        .any(|pair| pair[0].object.0 >= pair[1].object.0)
+    {
+        return Err("Bloodletter payment links must be strictly sorted and unique".into());
+    }
+
+    #[cfg(feature = "standard-magezero-fixtures")]
+    if (amount > 0 || citadel_mv > 0) && player != state.active_player {
+        let active = state.active_player;
+        let live_bloodletters = crate::standard_statics_v1::active_bloodletter_links(state, player);
+        let after = history.range_v2((at + 1)..);
+        let is_bloodletter_def = |id: ObjectId| {
+            state
+                .objects
+                .try_get(id)
+                .and_then(|o| crate::card_def::CARD_DEFS.get(usize::from(o.card_def)))
+                .is_some_and(|d| d.name == "Bloodletter of Aclazotz")
+        };
+        let is_dress_down_def = |id: ObjectId| {
+            state
+                .objects
+                .try_get(id)
+                .and_then(|o| crate::card_def::CARD_DEFS.get(usize::from(o.card_def)))
+                .is_some_and(|d| d.name == "Dress Down")
+        };
+        let is_loses_abilities_aura_def = |id: ObjectId| {
+            state
+                .objects
+                .try_get(id)
+                .and_then(|o| crate::card_def::CARD_DEFS.get(usize::from(o.card_def)))
+                .is_some_and(|d| {
+                    matches!(
+                        d.attachment,
+                        Some(crate::card_def::AttachmentDef::AuraCreatureOverride(c))
+                            if c.loses_abilities
+                    )
+                })
+        };
+        let is_control_steal_stack_item = |stack_item_id: StackItemId| {
+            history
+                .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+                .any(|(_, ev)| match ev {
+                    CommittedEvent::PublishedCastIdentityV1 { receipt }
+                        if receipt.stack_item_id == stack_item_id =>
+                    {
+                        state
+                            .objects
+                            .try_get(receipt.spell)
+                            .and_then(|o| crate::card_def::CARD_DEFS.get(usize::from(o.card_def)))
+                            .is_some_and(|d| matches!(d.name, "Dominate" | "Blue Sun's Twilight"))
+                    }
+                    _ => false,
+                })
+        };
+        let has_post_cast_other_spell = after.iter().any(|event| {
+            matches!(
+                event,
+                CommittedEvent::SpellCast { spell: s, .. } if *s != item.source
+            )
+        });
+        let has_post_cast_bf_entry = after.iter().any(|event| {
+            matches!(
+                event,
+                CommittedEvent::ZoneChange {
+                    to: Zone::Battlefield,
+                    ..
+                }
+            )
+        });
+        let has_pre_existing_dress_down_departure = after.iter().enumerate().any(|(idx, event)| {
+            matches!(
+                event,
+                CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Battlefield,
+                    ..
+                } if is_dress_down_def(*object)
+                    && !after.iter().take(idx).any(|prev| {
+                        matches!(
+                            prev,
+                            CommittedEvent::ZoneChange {
+                                object: entered,
+                                to: Zone::Battlefield,
+                                ..
+                            } if *entered == *object
+                        )
+                    })
+            )
+        });
+        let pre_existing_aura_remover_departed_for = |target_link: crate::state::ObjectLinkV4| {
+            after.iter().enumerate().any(|(idx, event)| {
+                let CommittedEvent::ZoneChange {
+                    object: aura,
+                    from: Zone::Battlefield,
+                    ..
+                } = event
+                else {
+                    return false;
+                };
+                if !is_loses_abilities_aura_def(*aura)
+                    || after.iter().take(idx).any(|prev| {
+                        matches!(
+                            prev,
+                            CommittedEvent::ZoneChange {
+                                object: entered,
+                                to: Zone::Battlefield,
+                                ..
+                            } if *entered == *aura
+                        )
+                    })
+                {
+                    return false;
+                }
+                // Only excuse `target_link` if this departing Aura's latest
+                // pre-payment cast actually targeted `target_link`.
+                let latest_aura_stack_id =
+                    history.range_v2(..at).iter().rev().find_map(|ev| match ev {
+                        CommittedEvent::PublishedCastIdentityV1 { receipt }
+                            if receipt.spell == *aura =>
+                        {
+                            Some(receipt.stack_item_id)
+                        }
+                        _ => None,
+                    });
+                latest_aura_stack_id.is_some_and(|aura_stack_id| {
+                    history.range_v2(..at).iter().any(|ev| {
+                        matches!(
+                            ev,
+                            CommittedEvent::Targeted {
+                                target,
+                                target_zone_change_count,
+                                targeting_stack_item,
+                                ..
+                            } if *target == target_link.object
+                                && *target_zone_change_count == target_link.zone_change_count
+                                && *targeting_stack_item == aura_stack_id
+                        )
+                    })
+                })
+            })
+        };
+        let has_aegis_departure = after.iter().any(|event| {
+            matches!(
+                event,
+                CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Battlefield,
+                    ..
+                } if state
+                    .objects
+                    .try_get(*object)
+                    .and_then(|o| crate::card_def::CARD_DEFS.get(usize::from(o.card_def)))
+                    .is_some_and(|d| d.name == "Assimilation Aegis")
+            )
+        });
+        let has_pre_existing_dress_down = state
+            .players
+            .iter()
+            .flat_map(|p| p.battlefield.iter().copied())
+            .any(|id| {
+                state
+                    .objects
+                    .try_get(id)
+                    .is_some_and(|o| o.v4.face_down_v1.is_none())
+                    && is_dress_down_def(id)
+                    && !after.iter().any(|event| {
+                        matches!(
+                            event,
+                            CommittedEvent::ZoneChange {
+                                object,
+                                to: Zone::Battlefield,
+                                ..
+                            } if *object == id
+                        )
+                    })
+            });
+        // Every listed Bloodletter no longer in the live active set must be
+        // explained by a post-payment departure, control change, ability loss,
+        // or copy change.
+        for &link in bloodletters {
+            if live_bloodletters.contains(&link) {
+                continue;
+            }
+            let Some(obj) = state.objects.try_get(link.object) else {
+                return Err("listed Bloodletter link does not exist".into());
+            };
+            let targeted_after = after.iter().any(|event| {
+                matches!(
+                    event,
+                    CommittedEvent::Targeted {
+                        target,
+                        target_zone_change_count,
+                        targeting_stack_item,
+                        ..
+                    } if *target == link.object
+                        && *target_zone_change_count == link.zone_change_count
+                        && *targeting_stack_item != item.v4.stack_item_id
+                )
+            });
+            if obj.zone == Zone::Battlefield && obj.zone_change_count == link.zone_change_count {
+                let is_bl_or_copy_ended =
+                    is_bloodletter_def(link.object) || has_aegis_departure || targeted_after;
+                let explained = is_bl_or_copy_ended
+                    && if obj.controller != active {
+                        has_post_cast_other_spell || targeted_after
+                    } else if !crate::continuous_characteristics_v1::printed_abilities_active(
+                        state,
+                        link.object,
+                    ) {
+                        has_post_cast_bf_entry || has_post_cast_other_spell || targeted_after
+                    } else {
+                        has_aegis_departure || targeted_after
+                    };
+                if !explained {
+                    return Err(
+                        "listed Bloodletter is not active and has no post-payment change".into(),
+                    );
+                }
+            } else {
+                // Accept any post-payment departure of that incarnation so a
+                // Bloodletter stolen and then killed/sacrificed remains valid.
+                let departed_after = link.zone_change_count < obj.zone_change_count
+                    && after.iter().any(|event| {
+                        matches!(
+                            event,
+                            CommittedEvent::ZoneChange {
+                                object,
+                                from: Zone::Battlefield,
+                                ..
+                            } if *object == link.object
+                        )
+                    });
+                if !departed_after {
+                    return Err(
+                        "listed departed Bloodletter did not leave battlefield after payment"
+                            .into(),
+                    );
+                }
+            }
+        }
+        // Helper: whether `id`'s exact pre-payment battlefield incarnation
+        // (`zcc`) was reanimated by `player` or stolen by `player` before `at`.
+        let opponent_acquired_before = |id: ObjectId, zcc: u32| {
+            let last_entry_before = history.range_v2(..at).iter().enumerate().rev().find_map(
+                |(entry_idx, ev)| match ev {
+                    CommittedEvent::ZoneChange {
+                        object,
+                        from,
+                        to: Zone::Battlefield,
+                        ..
+                    } if *object == id => Some((entry_idx, *from)),
+                    _ => None,
+                },
+            );
+            let reanimated_by_opponent = last_entry_before.is_some_and(|(entry_idx, from)| {
+                matches!(from, Zone::Graveyard | Zone::Exile | Zone::Library)
+                    && history
+                        .range_v2(..entry_idx)
+                        .iter()
+                        .rev()
+                        .take_while(|ev| {
+                            !matches!(
+                                ev,
+                                CommittedEvent::ZoneChange { object, .. } if *object == id
+                            )
+                        })
+                        .any(|ev| {
+                            matches!(
+                                ev,
+                                CommittedEvent::Targeted {
+                                    target,
+                                    targeting_controller,
+                                    ..
+                                } if *target == id && *targeting_controller == player
+                            )
+                        })
+            });
+            let stolen_by_opponent = history.range_v2(..at).iter().any(|ev| {
+                matches!(
+                    ev,
+                    CommittedEvent::Targeted {
+                        target,
+                        target_zone_change_count,
+                        targeting_stack_item,
+                        targeting_controller,
+                        ..
+                    } if *target == id
+                        && *targeting_controller == player
+                        && *target_zone_change_count == zcc
+                        && is_control_steal_stack_item(*targeting_stack_item)
+                )
+            });
+            reanimated_by_opponent || stolen_by_opponent
+        };
+        // Every currently active Bloodletter omitted from the receipt must be
+        // explained by a post-payment entry, face-up flip, transform, pre-existing
+        // ability suppressor departure for that permanent, or active-player
+        // control-regain targeting of an opponent-acquired incarnation.
+        for &live_link in &live_bloodletters {
+            if bloodletters.contains(&live_link) {
+                continue;
+            }
+            let acquired_by_opponent =
+                opponent_acquired_before(live_link.object, live_link.zone_change_count);
+            let explained = has_pre_existing_dress_down_departure
+                || pre_existing_aura_remover_departed_for(live_link)
+                || after.iter().any(|event| {
+                    matches!(
+                        event,
+                        CommittedEvent::ZoneChange {
+                            object,
+                            to: Zone::Battlefield,
+                            ..
+                        } if *object == live_link.object
+                    ) || matches!(
+                        event,
+                        CommittedEvent::TurnedFaceUp {
+                            object,
+                            zone_change_count,
+                        } if *object == live_link.object
+                            && *zone_change_count == live_link.zone_change_count
+                    ) || matches!(
+                        event,
+                        CommittedEvent::Transformed { object, .. } if *object == live_link.object
+                    ) || matches!(
+                        event,
+                        CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            targeting_stack_item,
+                            targeting_controller,
+                            ..
+                        } if *target == live_link.object
+                            && *target_zone_change_count == live_link.zone_change_count
+                            && *targeting_stack_item != item.v4.stack_item_id
+                            && *targeting_controller == active
+                            && acquired_by_opponent
+                            && is_control_steal_stack_item(*targeting_stack_item)
+                    )
+                });
+            if !explained {
+                return Err(
+                    "live active Bloodletter omitted from payment without post-payment change"
+                        .into(),
+                );
+            }
+        }
+        // An active-controlled Bloodletter that departed the battlefield after
+        // payment (including after being stolen in the same window) without
+        // entering, flipping face up, or losing abilities first cannot be
+        // omitted from the receipt.
+        if !has_pre_existing_dress_down && !has_pre_existing_dress_down_departure {
+            let mut seen_departed = Vec::new();
+            for (ev_idx, event) in after.iter().enumerate() {
+                let CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Battlefield,
+                    controller_before,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                if !is_bloodletter_def(*object) || seen_departed.contains(object) {
+                    continue;
+                }
+                seen_departed.push(*object);
+                if bloodletters.iter().any(|link| link.object == *object) {
+                    continue;
+                }
+                let stolen_before_departure = *controller_before == player
+                    && after
+                        .iter()
+                        .take(ev_idx)
+                        .find_map(|ev| match ev {
+                            CommittedEvent::Targeted {
+                                target,
+                                target_zone_change_count,
+                                targeting_stack_item,
+                                ..
+                            } if *target == *object
+                                && *targeting_stack_item != item.v4.stack_item_id
+                                && is_control_steal_stack_item(*targeting_stack_item) =>
+                            {
+                                Some(*target_zone_change_count)
+                            }
+                            _ => None,
+                        })
+                        .is_some_and(|stolen_zcc| !opponent_acquired_before(*object, stolen_zcc));
+                if *controller_before != active && !stolen_before_departure {
+                    continue;
+                }
+                let changed_before_departure = after.iter().take(ev_idx).any(|ev| {
+                    matches!(
+                        ev,
+                        CommittedEvent::ZoneChange {
+                            object: o,
+                            to: Zone::Battlefield,
+                            ..
+                        } if *o == *object
+                    ) || matches!(
+                        ev,
+                        CommittedEvent::TurnedFaceUp { object: o, .. } if *o == *object
+                    ) || matches!(
+                        ev,
+                        CommittedEvent::Transformed { object: o, .. } if *o == *object
+                    ) || matches!(
+                        ev,
+                        CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                            object: o,
+                            ..
+                        } if *o == *object
+                    )
+                });
+                if !changed_before_departure {
+                    return Err("departed active Bloodletter omitted from payment receipt".into());
+                }
+            }
+        }
+        // A face-up active-owned Bloodletter currently controlled by the
+        // opponent that was targeted by a control-stealing spell after payment
+        // (and not reanimated, previously stolen by opponent, or suppressed)
+        // cannot be omitted.
+        if !has_pre_existing_dress_down && !has_pre_existing_dress_down_departure {
+            for &id in &state.players[player.index()].battlefield {
+                let obj = state.objects.get(id);
+                if obj.v4.face_down_v1.is_some()
+                    || obj.owner != active
+                    || !is_bloodletter_def(id)
+                    || !crate::continuous_characteristics_v1::printed_abilities_active(state, id)
+                    || crate::continuous_characteristics_v1::has_non_dress_down_ability_removal(
+                        state, id,
+                    )
+                    || bloodletters.iter().any(|link| link.object == id)
+                {
+                    continue;
+                }
+                let entered_or_flipped_after = after.iter().any(|event| {
+                    matches!(
+                        event,
+                        CommittedEvent::ZoneChange {
+                            object,
+                            to: Zone::Battlefield,
+                            ..
+                        } if *object == id
+                    ) || matches!(
+                        event,
+                        CommittedEvent::TurnedFaceUp {
+                            object,
+                            zone_change_count,
+                        } if *object == id && *zone_change_count == obj.zone_change_count
+                    ) || matches!(
+                        event,
+                        CommittedEvent::Transformed { object, .. } if *object == id
+                    )
+                });
+                let stolen_after = after.iter().any(|event| {
+                    matches!(
+                        event,
+                        CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            targeting_stack_item,
+                            ..
+                        } if *target == id
+                            && *target_zone_change_count == obj.zone_change_count
+                            && *targeting_stack_item != item.v4.stack_item_id
+                            && is_control_steal_stack_item(*targeting_stack_item)
+                    )
+                });
+                if !entered_or_flipped_after
+                    && stolen_after
+                    && !opponent_acquired_before(id, obj.zone_change_count)
+                {
+                    return Err("stolen active Bloodletter omitted from payment receipt".into());
+                }
+            }
+        }
+        // A face-up Bloodletter still on the active player's battlefield whose
+        // abilities are only suppressed by a Dress Down that entered after
+        // payment cannot be omitted from the receipt.
+        let dress_downs_on_bf: Vec<ObjectId> = state
+            .players
+            .iter()
+            .flat_map(|p| p.battlefield.iter().copied())
+            .filter(|&id| {
+                state
+                    .objects
+                    .try_get(id)
+                    .is_some_and(|o| o.v4.face_down_v1.is_none() && is_dress_down_def(id))
+            })
+            .collect();
+        if !has_pre_existing_dress_down_departure
+            && !dress_downs_on_bf.is_empty()
+            && dress_downs_on_bf.iter().all(|&dd| {
+                after.iter().any(|event| {
+                    matches!(
+                        event,
+                        CommittedEvent::ZoneChange {
+                            object,
+                            to: Zone::Battlefield,
+                            ..
+                        } if *object == dd
+                    )
+                })
+            })
+        {
+            for &id in &state.players[active.index()].battlefield {
+                let obj = state.objects.get(id);
+                let link = crate::state::ObjectLinkV4 {
+                    object: id,
+                    zone_change_count: obj.zone_change_count,
+                };
+                if bloodletters.contains(&link)
+                    || obj.controller != active
+                    || obj.v4.face_down_v1.is_some()
+                    || !is_bloodletter_def(id)
+                    || crate::continuous_characteristics_v1::has_non_dress_down_ability_removal(
+                        state, id,
+                    )
+                {
+                    continue;
+                }
+                let acquired_by_opponent = opponent_acquired_before(id, obj.zone_change_count);
+                let changed_after = after.iter().any(|event| {
+                    matches!(
+                        event,
+                        CommittedEvent::ZoneChange {
+                            object,
+                            to: Zone::Battlefield,
+                            ..
+                        } if *object == id
+                    ) || matches!(
+                        event,
+                        CommittedEvent::TurnedFaceUp {
+                            object,
+                            zone_change_count,
+                        } if *object == id && *zone_change_count == obj.zone_change_count
+                    ) || matches!(
+                        event,
+                        CommittedEvent::Transformed { object, .. } if *object == id
+                    ) || matches!(
+                        event,
+                        CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            targeting_stack_item,
+                            targeting_controller,
+                            ..
+                        } if *target == id
+                            && *target_zone_change_count == obj.zone_change_count
+                            && *targeting_stack_item != item.v4.stack_item_id
+                            && *targeting_controller == active
+                            && acquired_by_opponent
+                            && is_control_steal_stack_item(*targeting_stack_item)
+                    )
+                });
+                if !changed_after {
+                    return Err(
+                        "pre-Dress-Down active Bloodletter omitted from payment receipt".into(),
+                    );
+                }
+            }
+        }
+    } else if !bloodletters.is_empty() {
+        return Err("unexpected Bloodletter links on non-opponent-turn life payment".into());
+    }
+    #[cfg(not(feature = "standard-magezero-fixtures"))]
+    if !bloodletters.is_empty() {
+        return Err("unexpected Bloodletter links without Standard fixtures".into());
+    }
+
+    let loss_matches = match loss {
+        None => amount == 0,
+        Some((index, lost)) => {
+            let expected = expected_cast_life_loss(i32::from(amount), bloodletters.len())?;
+            amount > 0
+                && lost > 0
+                && lost == expected
+                && at > 0
+                && u64::try_from(at - 1).ok() == Some(index)
+                && history.get(at - 1)
+                    == Some(&CommittedEvent::LifeLoss {
+                        player,
+                        amount: lost,
+                    })
+                && !history
+                    .of_kinds_v2(&[EventKindV1::CastLifeXPaidV1])
+                    .any(|(other_at, event)| {
+                        other_at != at
+                            && matches!(
+                                event,
+                                CommittedEvent::CastLifeXPaidV1 {
+                                    loss: Some((other_index, _)),
+                                    ..
+                                } if *other_index == index
+                            )
+                    })
+        }
+    };
+    if !loss_matches
+        || (spell, player, amount) != (item.source, caster, item.v4.x_value)
+        || payments.next().is_some()
+    {
+        return Err("spell X disagrees with its additional life payment".into());
+    }
+    let tail_start = if citadel_mv > 0 {
+        let Some(CommittedEvent::LifeLoss {
+            player: citadel_player,
+            amount: citadel_lost,
+        }) = history.get(at + 1)
+        else {
+            return Err("Citadel life payment missing after additional life X receipt".into());
+        };
+        let expected_citadel = expected_cast_life_loss(citadel_mv, bloodletters.len())?;
+        if *citadel_player != caster || *citadel_lost != expected_citadel {
+            return Err("Citadel life payment disagrees with spell mana value".into());
+        }
+        at + 2
+    } else {
+        at + 1
+    };
+    let mut publications = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .filter_map(|(pub_at, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.stack_item_id == item.v4.stack_item_id =>
+            {
+                Some((pub_at, receipt))
+            }
+            _ => None,
+        });
+    let tail_end = match publications.next() {
+        Some((pub_at, receipt)) => {
+            if publications.next().is_some()
+                || receipt.spell != item.source
+                || receipt.controller != caster
+                || receipt.life_x_paid_v1 != Some(item.v4.x_value)
+                || history.get(pub_at + 1)
+                    != Some(&CommittedEvent::SpellCast {
+                        spell: item.source,
+                        controller: caster,
+                    })
+                || tail_start > pub_at
+            {
+                return Err("additional life payment lies outside this spell's cast window".into());
+            }
+            pub_at
+        }
+        None if !require_publication && tail_start <= history.len() => history.len(),
+        None => return Err("spell lost its cast publication identity".into()),
+    };
+    for event in history.range_v2(tail_start..tail_end) {
+        let own_publication_event = match event {
+            CommittedEvent::Targeted {
+                targeting_stack_item,
+                ..
+            }
+            | CommittedEvent::CrimeCommitted {
+                targeting_stack_item,
+                ..
+            } => *targeting_stack_item == item.v4.stack_item_id,
+            CommittedEvent::TinybonesV72 { journal } => matches!(
+                journal.as_ref(),
+                tinybones_v72::JournalV72::Paid { stack_item_id, .. }
+                    if *stack_item_id == item.v4.stack_item_id
+            ),
+            CommittedEvent::MandatoryCastPaymentV1 { item: paid, .. } => {
+                paid.v4.stack_item_id == item.v4.stack_item_id
+            }
+            _ => false,
+        };
+        if !own_publication_event {
+            return Err("unrelated event separates life X payment from cast publication".into());
+        }
+    }
+    Ok(())
+}
+
+/// Authenticates a physical stack spell's unique `PublishedCastIdentityV1`
+/// receipt and checks `e7b.casters` against the receipt's controller (caster).
+/// Returns `Ok(Some((receipt_index, caster)))` when published, `Ok(None)` when
+/// no receipt exists yet (e.g. a pending placeholder or pre-publication check),
+/// or `Err(...)` if the receipt or `e7b.casters` is malformed or inconsistent.
+fn authenticated_spell_cast_receipt(
+    state: &GameState,
+    item: &StackItem,
+) -> Result<Option<(usize, PlayerId)>, String> {
+    let history = &state.engine.event_history;
+    let mut publications = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.stack_item_id == item.v4.stack_item_id =>
+            {
+                Some((at, receipt))
+            }
+            _ => None,
+        });
+    let Some((receipt_at, receipt)) = publications.next() else {
+        if cfg!(feature = "eternal-fixtures")
+            && crate::eternal_vintage_e7b_v1::read_state(state).is_some_and(|e7b| {
+                e7b.casters.iter().any(|&(id, recorded)| {
+                    id == item.v4.stack_item_id && recorded != item.controller
+                })
+            })
+        {
+            return Err("spell caster record disagrees with unpublished spell controller".into());
+        }
+        return Ok(None);
+    };
+    if publications.next().is_some() {
+        return Err("spell has duplicate cast identity receipts".into());
+    }
+    let Some(source) = state.objects.try_get(item.source) else {
+        return Err("spell source object absent for cast identity receipt".into());
+    };
+    let Some(origin) = source.v4.spell_cast_origin else {
+        return Err("spell lost its cast origin for cast identity receipt".into());
+    };
+    let Some(cast_at) = receipt_at.checked_add(1) else {
+        return Err("cast receipt history index overflow".into());
+    };
+    // CR 601.2 / 708.2: a published cast receipt for a live stack spell must
+    // match its public identity (its printing when face up, or its concealed
+    // face-down state when face down).
+    let expected_public_identity = source.v4.face_down_v1.map_or(
+        crate::cast_identity_v1::PublicIdentityV1::Known {
+            card_def: source.card_def,
+        },
+        |face| crate::cast_identity_v1::PublicIdentityV1::Concealed {
+            disguised: face.disguised,
+        },
+    );
+    // `infoset_v1` exports rewrite a `PublishedCastIdentityV1` receipt whose
+    // pre-cast origin generation precedes the viewer's tracking span (e.g. a
+    // spell cast from an opponent's hidden hand) into an unzoned `Zone::Command`
+    // generation-0 tombstone with zeroed receipt generations while keeping the
+    // adjacent `SpellCast` event linked to `item.source` and preserving owner,
+    // controller, origin zone, stack item id, and `public_identity`.
+    let is_infoset_tombstone = receipt.spell != item.source
+        && receipt.origin_zone_change_count == 0
+        && receipt.stack_zone_change_count == 0
+        && state.objects.try_get(receipt.spell).is_some_and(|tomb| {
+            tomb.zone == Zone::Command
+                && tomb.zone_change_count == 0
+                && !state.command.contains(&receipt.spell)
+                && tomb.owner == source.owner
+                && tomb.controller == source.owner
+                && !tomb.tapped
+                && !tomb.summoning_sick
+                && tomb.damage == 0
+                && tomb.attachments.is_empty()
+                && !tomb.v4.is_token
+                && tomb.v4.face_down_v1.is_none()
+                && tomb.v4.spell_cast_origin.is_none()
+                && tomb.spell_copy_origin.is_none()
+                && tomb.plotted_turn.is_none()
+        });
+    let spell_incarnation_matches = (receipt.spell == item.source
+        && receipt.origin_zone_change_count == origin.origin_zone_change_count
+        && receipt.stack_zone_change_count == source.zone_change_count)
+        || is_infoset_tombstone;
+    if !spell_incarnation_matches
+        || receipt.owner != source.owner
+        || receipt.origin_zone != origin.origin_zone
+        || receipt.public_identity != expected_public_identity
+        || u64::try_from(cast_at).ok() != Some(receipt.spell_cast_history_index)
+        || history.get(cast_at)
+            != Some(&CommittedEvent::SpellCast {
+                spell: item.source,
+                controller: receipt.controller,
+            })
+    {
+        return Err("spell cast identity receipt disagrees with its stack incarnation".into());
+    }
+    let caster = receipt.controller;
+    if cfg!(feature = "eternal-fixtures") {
+        let mut found = false;
+        if let Some(e7b) = crate::eternal_vintage_e7b_v1::read_state(state) {
+            for &(id, recorded) in &e7b.casters {
+                if id == item.v4.stack_item_id {
+                    if recorded != caster {
+                        return Err(
+                            "spell caster record disagrees with its cast identity receipt".into(),
+                        );
+                    }
+                    found = true;
+                }
+            }
+        }
+        if item.controller != caster && !found {
+            return Err(
+                "control-changed spell lacks a matching caster record for its cast receipt".into(),
+            );
+        }
+    } else if item.controller != caster {
+        return Err("spell controller disagrees with its cast identity receipt".into());
+    }
+    Ok(Some((receipt_at, caster)))
+}
+
 /// Binds a physical spell's mutable stack metadata to independently frozen
 /// evidence on the source object's current Stack incarnation. The route is
 /// captured before 601.2a moves the card, while `finalized_method` is only
@@ -2396,13 +3323,14 @@ fn validate_physical_spell_cast_origin(
     item: &StackItem,
     contract: StackSourceContractV4,
     cast_method: CastMethodV4,
+    require_publication: bool,
 ) -> Result<(), String> {
     // Commandeer (eternal wave E7b) changes a spell's controller; its cast
-    // route still belongs to the player who cast it.
-    let caster = if cfg!(feature = "eternal-fixtures") {
-        crate::eternal_vintage_e7b_v1::spell_caster(state, item).unwrap_or(item.controller)
-    } else {
-        item.controller
+    // route still belongs to the player who cast it, authenticated against the
+    // cast receipt once published.
+    let caster = match authenticated_spell_cast_receipt(state, item)? {
+        Some((_, caster)) => caster,
+        None => item.controller,
     };
     let source = state.objects.get(item.source);
     let origin = source
@@ -2539,6 +3467,34 @@ fn validate_physical_spell_cast_origin(
         }
         (false, None) => {}
     }
+    let x_cost = CastXCost::of(def, item.kicked);
+    let free_x_valid = item.v4.x_value == 0 || x_cost != CastXCost::Mana;
+    // Both routes replace the printed mana cost (CR 107.3b), even though
+    // the spell's cast method is Normal and the caster still pays a cost.
+    if !free_x_valid
+        && (crate::eternal_e5a_v1::permissions::citadel_cast(state, item.source, caster)
+            || crate::eternal_cube_c9a_v1::is_airbent_exile_cast(state, item.source, caster))
+    {
+        return Err("spell claims mana X under a fixed alternative cost".into());
+    }
+    if !is_pending_placeholder && x_cost == CastXCost::Life {
+        validate_cast_life_x(state, item, caster, require_publication)?;
+    } else if !is_pending_placeholder
+        && state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .any(|(_, event)| {
+                matches!(
+                    event,
+                    CommittedEvent::PublishedCastIdentityV1 { receipt }
+                        if receipt.stack_item_id == item.v4.stack_item_id
+                            && receipt.life_x_paid_v1.is_some()
+                )
+            })
+    {
+        return Err("non-life-X cast carries a life-X publication binding".into());
+    }
     let route_supports_method = match origin.route {
         SpellCastRouteV4::ResolvingEffectV1 { holder, .. } => {
             // A resolving instruction casts from exile for free (or paying its
@@ -2556,15 +3512,9 @@ fn validate_physical_spell_cast_origin(
                 && crate::eternal_cube_c7a_v1::is_chandra_paid_cast(state, item.source);
             let free_graveyard = from_graveyard
                 && crate::eternal_cube_c7a_v1::is_malcolm_free_cast(state, item.source);
-            // A free cast's X is 0, but a replicate, multikicker or splice
-            // count in the X slot counts additional costs paid.
             (origin.origin_zone == Zone::Exile || from_graveyard || from_hand)
                 && holder == caster
-                && ((from_graveyard && !free_graveyard)
-                    || paid_exile
-                    || item.v4.x_value == 0
-                    || announces_additional_cost_count(def)
-                    || (item.kicked && kicker_has_x(def)))
+                && ((from_graveyard && !free_graveyard) || paid_exile || free_x_valid)
                 && (resolution_cast_v1::form_allowed(state, item.source, cast_method)
                     || (is_pending_placeholder
                         && resolution_cast_v1::form_allowed(
@@ -2646,7 +3596,7 @@ fn validate_physical_spell_cast_origin(
                 && holder == item.controller
                 && source.owner == holder
                 && hand_generation == origin.origin_zone_change_count
-                && item.v4.x_value == 0
+                && free_x_valid
                 && omniscience_cast_v1::free_cast_for(state, item.source, holder)
                 && resolution_cast_v1::form_allowed(state, item.source, cast_method)
         }
@@ -2656,7 +3606,7 @@ fn validate_physical_spell_cast_origin(
             graveyard_generation,
         } => {
             origin.origin_zone == Zone::Graveyard
-                && holder == item.controller
+                && holder == caster
                 && source.owner == holder
                 && graveyard_generation == origin.origin_zone_change_count
                 && cast_method == CastMethodV4::Flashback
@@ -2711,6 +3661,19 @@ fn validate_physical_spell_cast_origin(
                 && permission_zone_change_count == origin.origin_zone_change_count
                 && (cast_method == CastMethodV4::Normal
                     || (!is_pending_placeholder
+                        && cast_method == CastMethodV4::Bestow
+                        && supported_bestow(def).is_some()
+                        && !crate::eternal_e5a_v1::permissions::citadel_cast(
+                            state,
+                            item.source,
+                            caster,
+                        )
+                        && crate::eternal_e5a_v1::permissions::library_bestow_allowed(
+                            state,
+                            caster,
+                            item.source,
+                        ))
+                    || (!is_pending_placeholder
                         && cast_method == CastMethodV4::Omen
                         && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name)
                         && crate::eternal_e5a_v1::permissions::library_overload_allowed(
@@ -2748,7 +3711,9 @@ fn validate_physical_spell_cast_origin(
                 && (graveyard_bestow
                     || ((cast_method != CastMethodV4::Alternative
                         || crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_none())
-                        && sphinx_lore_cast_v1::ordinary_payment_method(def, cast_method)
+                        && (sphinx_lore_cast_v1::ordinary_payment_method(def, cast_method)
+                            || (cast_method == CastMethodV4::Bestow
+                                && supported_bestow(def).is_some()))
                         && crate::standard_cards_v1::graveyard_cast_granted(
                             state,
                             item.source,
@@ -2768,9 +3733,7 @@ fn validate_physical_spell_cast_origin(
                 && holder == caster
                 && permission_zone_change_count == origin.origin_zone_change_count
                 && (!matches!(origin.route, SpellCastRouteV4::ExileFreePermission { .. })
-                    || ((item.v4.x_value == 0
-                        || announces_additional_cost_count(def)
-                        || (item.kicked && kicker_has_x(def)))
+                    || (free_x_valid
                         && !(cast_method == CastMethodV4::Omen
                             && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name))
                         && (matches!(cast_method, CastMethodV4::Normal | CastMethodV4::Omen)
@@ -2803,6 +3766,7 @@ fn validate_physical_spell_cast_origin(
             origin.origin_zone == Zone::Exile
                 && source.owner == caster
                 && cast_method == CastMethodV4::Plotted
+                && free_x_valid
                 && def.plot_cost.is_some()
                 && source.plotted_turn == Some(plotted_turn)
                 && plotted_turn < state.turn_key_v1()
@@ -2827,7 +3791,14 @@ fn validate_physical_spell_cast_origin(
         SpellCastRouteV4::GraveyardEscape => {
             origin.origin_zone == Zone::Graveyard
                 && source.owner == caster
-                && cast_method == CastMethodV4::Escape
+                && (cast_method == CastMethodV4::Escape
+                    || (cast_method == CastMethodV4::Omen
+                        && escape_supports_second_form_v1(def)
+                        && crate::eternal_lurrus_v1::escape_granted(
+                            state,
+                            item.source,
+                            origin.origin_zone_change_count,
+                        )))
                 && has_escape_v1(
                     state,
                     item.source,
@@ -2851,6 +3822,14 @@ fn validate_physical_spell_cast_origin(
 fn validate_spell_source_contract_fields(
     state: &GameState,
     item: &StackItem,
+) -> Result<(), String> {
+    validate_spell_source_contract_fields_inner(state, item, true)
+}
+
+fn validate_spell_source_contract_fields_inner(
+    state: &GameState,
+    item: &StackItem,
+    require_publication: bool,
 ) -> Result<(), String> {
     if item.kind != StackItemKind::Spell {
         if let Some(contract) = item.v4.source_contract {
@@ -3029,7 +4008,13 @@ fn validate_spell_source_contract_fields(
         if item.is_flashback != (cast_method == CastMethodV4::Flashback) {
             return Err("physical spell flashback flag disagrees with its cast method".to_string());
         }
-        validate_physical_spell_cast_origin(state, item, contract, cast_method)?;
+        validate_physical_spell_cast_origin(
+            state,
+            item,
+            contract,
+            cast_method,
+            require_publication,
+        )?;
     }
     Ok(())
 }
@@ -3106,9 +4091,179 @@ fn copy_entries(state: &GameState) -> Option<std::rc::Rc<CopyEntriesV1>> {
     ))
 }
 
-/// A resolved permanent spell copy is now a token, but keeps its immutable
-/// spell ancestry. Its independent entry snapshot, not a mutable token flag,
-/// distinguishes that ability source from an unentered or ceased Stack copy.
+/// Establish whether this exact cast was still on the stack when the child
+/// entered. A subsequent cast of the same card cannot witness this one's exit.
+fn cast_was_on_stack_at_entry(
+    state: &GameState,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+    cast_at: usize,
+    entry_at: usize,
+) -> bool {
+    let history = &state.engine.event_history;
+    for (at, event) in history.range_v2(cast_at + 1..).iter().enumerate() {
+        match event {
+            CommittedEvent::ZoneChange { object, from, .. } if *object == receipt.spell => {
+                return *from == Zone::Stack && cast_at + 1 + at > entry_at;
+            }
+            CommittedEvent::PublishedCastIdentityV1 { receipt: later }
+                if later.spell == receipt.spell =>
+            {
+                return false
+            }
+            _ => {}
+        }
+    }
+    state.objects.try_get(receipt.spell).is_some_and(|spell| {
+        spell.zone == Zone::Stack && spell.zone_change_count == receipt.stack_zone_change_count
+    }) && state.stack.iter().any(|item| {
+        item.kind == StackItemKind::Spell
+            && item.source == receipt.spell
+            && item.v4.stack_item_id == receipt.stack_item_id
+    })
+}
+
+/// Check whether the claimed cast could have produced this child. The
+/// history does not record which eligible Sage trigger created a copy.
+fn cast_matches_copy_entry(
+    state: &GameState,
+    claimed: &crate::cast_identity_v1::ReceiptV1,
+    abilities: &[trigger::TriggeredAbilityDef],
+    cast_at: usize,
+    entry_at: usize,
+) -> bool {
+    if cast_at >= entry_at {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    if !crate::eternal_cube_c4b_v1::copy_cast_trigger_allows(
+        abilities,
+        state,
+        cast_at + 1,
+        claimed.controller,
+    ) {
+        return false;
+    }
+    let mut parent_left = false;
+    for (offset, event) in history.range_v2(cast_at + 1..entry_at).iter().enumerate() {
+        match event {
+            // Each of these step changes required the stack to empty.
+            CommittedEvent::UpkeepBegan { .. }
+            | CommittedEvent::BeginningPrecombatMainV1 { .. }
+            | CommittedEvent::BeginningOfCombat { .. }
+            | CommittedEvent::DeclaredAttacker { .. }
+            | CommittedEvent::ControllerAttacked { .. }
+            | CommittedEvent::CombatDamageToPlayer { .. }
+            | CommittedEvent::BeginningEndStep { .. } => return false,
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                to,
+                ..
+            } if *object == claimed.spell && !parent_left => {
+                // A resolved original was below its own copy. Only the
+                // first exit belongs to the claimed incarnation.
+                if *to == Zone::Battlefield {
+                    return false;
+                }
+                parent_left = true;
+            }
+            CommittedEvent::PublishedCastIdentityV1 { receipt: later } if parent_left => {
+                // Once the original is gone, its copy must already exist.
+                // A later spell above that waiting copy must leave first.
+                if cast_was_on_stack_at_entry(state, later, cast_at + 1 + offset, entry_at) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Validate a resolved permanent spell copy (707.10f) as an ability source
+/// or target using its pre-copy printing, finalized parent cast and entry order.
+pub(crate) fn authenticate_resolved_permanent_copy(
+    state: &GameState,
+    object: ObjectId,
+    origin: SpellCopyOriginV4,
+) -> Result<(), String> {
+    let invalid = || "resolved permanent spell copy lost its exact ancestry".to_string();
+    let live = state.objects.try_get(object).ok_or_else(invalid)?;
+    let printing = if live.zone == Zone::Battlefield {
+        crate::standard_cards_v1::archived_copy_printing(
+            state,
+            ObjectLinkV4 {
+                object,
+                zone_change_count: live.zone_change_count,
+            },
+            live.card_def,
+        )
+        .ok_or_else(invalid)?
+    } else {
+        live.card_def
+    };
+    if !live.v4.is_token
+        || live.spell_copy_origin != Some(origin)
+        || live.v4.spell_cast_origin.is_some()
+        || origin.parent_was_copy
+        || state
+            .stack
+            .iter()
+            .any(|item| item.kind == StackItemKind::Spell && item.source == object)
+    {
+        return Err(invalid());
+    }
+    let history = &state.engine.event_history;
+    let mut casts = history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::PublishedCastIdentityV1])
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.spell == origin.parent
+                    && receipt.stack_zone_change_count == origin.parent_stack_zone_change_count =>
+            {
+                Some((at, *receipt))
+            }
+            _ => None,
+        });
+    let (cast_at, receipt) = casts.next().ok_or_else(invalid)?;
+    if casts.next().is_some()
+        || receipt.controller != origin.parent_controller
+        || crate::cast_identity_v1::checked_printing(state, cast_at, &receipt, origin.parent_owner)
+            != Ok(Some(origin.parent_card_def))
+    {
+        return Err(invalid());
+    }
+    spell_copy_origin_chain(state, object, printing, origin, true)?;
+    let mut changes = history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::ZoneChange])
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from,
+                to,
+                ..
+            } if *moved == object => Some((at, *from, *to)),
+            _ => None,
+        });
+    match changes.next() {
+        Some((entry_at, Zone::Stack, Zone::Battlefield))
+            if cast_matches_copy_entry(
+                state,
+                &receipt,
+                trigger::triggers_for(origin.parent_card_def),
+                cast_at,
+                entry_at,
+            ) => {}
+        _ => return Err(invalid()),
+    }
+    // A token that left the battlefield ceases to exist (704.5d, 111.8): no
+    // later move of it, from any zone, puts it onto the battlefield again.
+    if changes.any(|(_, _, to)| to == Zone::Battlefield) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_historical_permanent_copy_source(
     state: &GameState,
     contract: AbilitySourceContractV4,
@@ -3151,6 +4306,23 @@ pub(crate) fn validate_historical_permanent_copy_source(
         return Ok(());
     }
     let invalid = || "ability source contract is structurally inconsistent".to_string();
+    if entry.is_none() && !crate::garruks_uprising_v1::records_entry_observations() {
+        // Catalogs without Garruk's Uprising record no entry observation, so
+        // a resolved permanent spell copy (707.10f, Sage of the Skies' token)
+        // is authenticated from the zone changes in the event history: its
+        // arena object was allocated on the stack at generation zero, its
+        // first zone change is its one entry from the stack, and as a token it
+        // never re-enters.
+        let origin = live.spell_copy_origin.ok_or_else(invalid)?;
+        authenticate_resolved_permanent_copy(state, contract.source, origin)?;
+        if contract.zone != Zone::Battlefield
+            || contract.zone_change_count != 1
+            || contract.owner != live.owner
+        {
+            return Err(invalid());
+        }
+        return Ok(());
+    }
     let origin = live.spell_copy_origin.ok_or_else(invalid)?;
     let (observation, entry) = entry.ok_or_else(invalid)?;
     let snapshot = &entry.snapshot;
@@ -3344,7 +4516,9 @@ fn storm_source_contract_is_structurally_valid(
                 && permission_zone_change_count == origin.origin_zone_change_count
                 && (contract.cast_method == CastMethodV4::Normal
                     || (contract.cast_method == CastMethodV4::Alternative
-                        && definition.alt_cost.is_some()))
+                        && definition.alt_cost.is_some())
+                    || (contract.cast_method == CastMethodV4::Bestow
+                        && supported_bestow(definition).is_some()))
         }
         SpellCastRouteV4::LibraryPermissionV1 {
             holder,
@@ -3353,7 +4527,20 @@ fn storm_source_contract_is_structurally_valid(
             origin.origin_zone == Zone::Library
                 && holder == contract.controller
                 && permission_zone_change_count == origin.origin_zone_change_count
-                && contract.cast_method == CastMethodV4::Normal
+                && (contract.cast_method == CastMethodV4::Normal
+                    || (contract.cast_method == CastMethodV4::Bestow
+                        && supported_bestow(definition).is_some()
+                        && !crate::eternal_e5a_v1::permissions::citadel_cast(
+                            state,
+                            contract.source,
+                            contract.controller,
+                        )
+                        && !crate::eternal_e5a_v1::permissions::library_cast_paid_life(
+                            state,
+                            contract.source,
+                            holder,
+                            permission_zone_change_count,
+                        )))
         }
         SpellCastRouteV4::OmniscienceHandV1 {
             holder,
@@ -3374,7 +4561,9 @@ fn storm_source_contract_is_structurally_valid(
         SpellCastRouteV4::GraveyardEscape if cfg!(feature = "eternal-fixtures") => {
             origin.origin_zone == Zone::Graveyard
                 && contract.owner == contract.controller
-                && contract.cast_method == CastMethodV4::Escape
+                && (contract.cast_method == CastMethodV4::Escape
+                    || (contract.cast_method == CastMethodV4::Omen
+                        && escape_supports_second_form_v1(definition)))
         }
         SpellCastRouteV4::SnapcasterFlashbackV1 if cfg!(feature = "eternal-fixtures") => {
             origin.origin_zone == Zone::Graveyard
@@ -3842,7 +5031,15 @@ pub(crate) fn validate_spell_stack_source(
     state: &GameState,
     item: &StackItem,
 ) -> Result<(), String> {
-    validate_spell_source_contract_fields(state, item)?;
+    validate_spell_stack_source_inner(state, item, true)
+}
+
+fn validate_spell_stack_source_inner(
+    state: &GameState,
+    item: &StackItem,
+    require_publication: bool,
+) -> Result<(), String> {
+    validate_spell_source_contract_fields_inner(state, item, require_publication)?;
     if item.kind != StackItemKind::Spell {
         return Ok(());
     }
@@ -4072,6 +5269,9 @@ struct TargetingSource {
     /// target must differ from an object other than its own source.
     other_than: Option<ObjectId>,
     original_source_incarnation_only: bool,
+    /// Origin from which color-word target specs read Layer-3 text changes
+    /// (live object for spells/announcements, stack-item capture for abilities).
+    text_color_origin: Option<crate::text_color_change_v1::TargetOriginV1>,
 }
 
 fn targeting_source_for_object(state: &GameState, object: ObjectId) -> Option<TargetingSource> {
@@ -4086,6 +5286,12 @@ fn targeting_source_for_object(state: &GameState, object: ObjectId) -> Option<Ta
         power_lki: None,
         other_than: None,
         original_source_incarnation_only: false,
+        text_color_origin: Some(crate::text_color_change_v1::TargetOriginV1::Object(
+            ObjectLinkV4 {
+                object,
+                zone_change_count: live.zone_change_count,
+            },
+        )),
     })
 }
 
@@ -4161,6 +5367,9 @@ fn spell_sourced_trigger_targeting_source(item: &StackItem) -> Option<TargetingS
         power_lki: None,
         other_than: None,
         original_source_incarnation_only: false,
+        text_color_origin: Some(crate::text_color_change_v1::TargetOriginV1::Ability(
+            item.v4.stack_item_id,
+        )),
     })
 }
 
@@ -4196,6 +5405,12 @@ fn triggered_ability_targeting_source(
             power_lki: None,
             other_than: None,
             original_source_incarnation_only: false,
+            text_color_origin: Some(crate::text_color_change_v1::TargetOriginV1::Object(
+                ObjectLinkV4 {
+                    object: original.source,
+                    zone_change_count: original.zone_change_count,
+                },
+            )),
         });
     }
     let bound_room = crate::eternal_cards_v1::e3::dungeons::occurrences::is_bound(effect);
@@ -4233,6 +5448,12 @@ fn triggered_ability_targeting_source(
                 | EffectOp::AshrootBoostFromCaptureV2 { .. }
                 | EffectOp::CreateAnotherControlledNonlandTargetCopyV1
         ),
+        text_color_origin: Some(crate::text_color_change_v1::TargetOriginV1::Object(
+            ObjectLinkV4 {
+                object: source,
+                zone_change_count: contract.zone_change_count,
+            },
+        )),
     })
 }
 
@@ -4671,8 +5892,22 @@ fn legal_targets_unrestricted_v1(
                 .map(|item| Target::Object(item.source))
                 .collect()
         }
-        TargetSpec::BlueSpellOnStack => spell_targets_of_color(state, mana::ManaColor::U),
-        TargetSpec::RedSpellOnStack => spell_targets_of_color(state, mana::ManaColor::R),
+        TargetSpec::BlueSpellOnStack => spell_targets_of_color(
+            state,
+            crate::text_color_change_v1::target_origin_color(
+                state,
+                source.and_then(|source| source.text_color_origin),
+                mana::ManaColor::U,
+            ),
+        ),
+        TargetSpec::RedSpellOnStack => spell_targets_of_color(
+            state,
+            crate::text_color_change_v1::target_origin_color(
+                state,
+                source.and_then(|source| source.text_color_origin),
+                mana::ManaColor::R,
+            ),
+        ),
         TargetSpec::ArtifactOrEnchantmentSpellOnStack => {
             spell_targets_with_any_type(state, &[CardType::Artifact, CardType::Enchantment])
         }
@@ -4687,8 +5922,22 @@ fn legal_targets_unrestricted_v1(
             spell_targets_with_any_type(state, &[CardType::Artifact])
         }
         TargetSpec::AnyPermanent => battlefield_objects(state).map(Target::Object).collect(),
-        TargetSpec::BluePermanent => permanent_targets_of_color(state, mana::ManaColor::U),
-        TargetSpec::RedPermanent => permanent_targets_of_color(state, mana::ManaColor::R),
+        TargetSpec::BluePermanent => permanent_targets_of_color(
+            state,
+            crate::text_color_change_v1::target_origin_color(
+                state,
+                source.and_then(|source| source.text_color_origin),
+                mana::ManaColor::U,
+            ),
+        ),
+        TargetSpec::RedPermanent => permanent_targets_of_color(
+            state,
+            crate::text_color_change_v1::target_origin_color(
+                state,
+                source.and_then(|source| source.text_color_origin),
+                mana::ManaColor::R,
+            ),
+        ),
         TargetSpec::NonlandPermanent => battlefield_objects(state)
             .filter(|&id| !object_has_type(state, id, CardType::Land))
             .map(Target::Object)
@@ -4752,13 +6001,17 @@ fn legal_targets_unrestricted_v1(
             })
             .map(Target::Object)
             .collect(),
-        TargetSpec::NonblackCreature => battlefield_objects(state)
-            .filter(|&id| {
-                object_has_type(state, id, CardType::Creature)
-                    && !is_color(state, id, mana::ManaColor::B)
-            })
-            .map(Target::Object)
-            .collect(),
+        TargetSpec::NonblackCreature => {
+            let excluded = crate::text_color_change_v1::target_origin_color(
+                state,
+                source.and_then(|source| source.text_color_origin),
+                mana::ManaColor::B,
+            );
+            battlefield_objects(state)
+                .filter(|&id| object_has_type(state, id, CardType::Creature) && !is_color(state, id, excluded))
+                .map(Target::Object)
+                .collect()
+        }
         TargetSpec::CreaturePowerPlusToughnessAtMostFive => battlefield_objects(state)
             .filter(|&id| {
                 object_has_type(state, id, CardType::Creature)
@@ -4961,6 +6214,7 @@ fn legal_targets_unrestricted_v1(
             filter,
             controller,
             source.map(|source| (source.object, source.zone_change_count)),
+            source.and_then(|source| source.text_color_origin),
             targets_chosen,
             state,
         ),
@@ -5722,6 +6976,12 @@ pub(crate) fn effect_target_is_legal_from_ability_source_with_power_lki(
                 other_than: None,
                 original_source_incarnation_only: spec
                     == TargetSpec::AnotherControlledNonlandPermanent,
+                text_color_origin: Some(crate::text_color_change_v1::TargetOriginV1::Object(
+                    ObjectLinkV4 {
+                        object: source.source,
+                        zone_change_count: source.zone_change_count,
+                    },
+                )),
             }),
             state,
         )
@@ -5925,7 +7185,15 @@ fn activation_legal_targets_for(
     targets_chosen: &[Target],
     state: &GameState,
 ) -> Vec<Target> {
-    activation_legal_targets_with_source_lki(source, ability, targets_chosen, false, None, state)
+    activation_legal_targets_with_source_lki(
+        source,
+        ability,
+        targets_chosen,
+        false,
+        None,
+        None,
+        state,
+    )
 }
 
 /// `source_departed`: the ability's source has left the battlefield since
@@ -5940,6 +7208,7 @@ fn activation_legal_targets_with_source_lki(
     targets_chosen: &[Target],
     source_departed: bool,
     captured_source: Option<AbilitySourceContractV4>,
+    stack_item_id: Option<StackItemId>,
     state: &GameState,
 ) -> Vec<Target> {
     if matches!(
@@ -5980,6 +7249,16 @@ fn activation_legal_targets_with_source_lki(
             power_lki: None,
             other_than: None,
             original_source_incarnation_only: false,
+            text_color_origin: Some(match stack_item_id {
+                Some(item_id) => crate::text_color_change_v1::TargetOriginV1::Ability(item_id),
+                None => crate::text_color_change_v1::TargetOriginV1::Object(ObjectLinkV4 {
+                    object: source,
+                    zone_change_count: captured_source.map_or_else(
+                        || state.objects.get(source).zone_change_count,
+                        |s| s.zone_change_count,
+                    ),
+                }),
+            }),
         }),
         state,
     )
@@ -6803,12 +8082,10 @@ fn activation_total_mana_cost_with_x(
     );
     #[cfg(not(feature = "eternal-fixtures"))]
     let tax = 0_u8;
-    // Invasion Submersible's four waterbend payments (wave S1q) and Aang,
-    // Swift Savior's nine waterbend payments (wave C9a) all start from their
-    // printed waterbend cost.
+    // Waterbend payments (Aang's Iceberg, Invasion Submersible, Aang, Swift
+    // Savior) all start from their printed waterbend generic cost.
     #[cfg(feature = "eternal-fixtures")]
-    let waterbend = crate::eternal_sideboard_s1q_v1::waterbend_printed(state, source, components)
-        .or_else(|| crate::eternal_cube_c9a_v1::waterbend_printed(state, source, components));
+    let waterbend = crate::waterbend_v1::printed_cost(state, source, components);
     #[cfg(feature = "eternal-fixtures")]
     let printed = waterbend.as_ref().or(printed);
     let mut total = match printed {
@@ -6829,13 +8106,9 @@ fn activation_total_mana_cost_with_x(
     );
     #[cfg(not(feature = "eternal-fixtures"))]
     let _ = x_value;
-    // Invasion Submersible's (wave S1q) and Aang, Swift Savior's (wave C9a)
-    // waterbend taps pay part of that total; the rest is this ability's mana.
+    // Waterbend taps pay part of that total; the rest is this ability's mana.
     #[cfg(feature = "eternal-fixtures")]
-    let total =
-        crate::eternal_sideboard_s1q_v1::waterbend_taps_paid(state, source, components, total);
-    #[cfg(feature = "eternal-fixtures")]
-    let total = crate::eternal_cube_c9a_v1::waterbend_taps_paid(state, source, components, total);
+    let total = crate::waterbend_v1::taps_paid(state, source, components, total);
     Some(crate::standard_cards_v1::spend_as_any_color(
         state, player, source, total,
     ))
@@ -6878,9 +8151,6 @@ pub(crate) fn x_target_is_payable(
     let Ok(x) = u8::try_from(minimum) else {
         return false;
     };
-    if resolution_cast_v1::free_cast(state, source) && x != 0 {
-        return false;
-    }
     if let Some(pending) = state
         .engine
         .pending_cast
@@ -8371,6 +9641,8 @@ fn commit_cost_components_from_plan_v1(
                 // Cycling discards its card (Hollow One counts it; Gempalm
                 // Incinerator's cycle trigger sees it).
                 #[cfg(feature = "eternal-fixtures")]
+                let history_before = state.engine.event_history.len();
+                #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_vintage_e7b_v1::statics::note_discard(state, source);
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_sideboard_s1b_v1::note_discard(state, source);
@@ -8385,7 +9657,12 @@ fn commit_cost_components_from_plan_v1(
                 event::propose_and_commit(
                     state,
                     ProposedEvent::zone_change(source, Zone::Graveyard),
-                )
+                );
+                #[cfg(feature = "eternal-fixtures")]
+                crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_resolution_effect_discards(
+                    state,
+                    history_before,
+                );
             }
             CostComponent::SacrificeLands(n) => {
                 debug_assert_eq!(
@@ -8568,11 +9845,22 @@ fn commit_cost_components_from_plan_v1(
             CostComponent::PayEnergyV1(amount) => {
                 crate::eternal_cards_v1::pay_energy(state, player, *amount)?;
             }
-            CostComponent::ExileCardFromHandWithColorV1(_) => event::propose_and_commit(
-                state,
-                ProposedEvent::zone_change(object_cost_chosen[0], Zone::Exile),
-            ),
+            CostComponent::ExileCardFromHandWithColorV1(_) => {
+                #[cfg(feature = "eternal-fixtures")]
+                let history_before = state.engine.event_history.len();
+                event::propose_and_commit(
+                    state,
+                    ProposedEvent::zone_change(object_cost_chosen[0], Zone::Exile),
+                );
+                #[cfg(feature = "eternal-fixtures")]
+                crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_resolution_effect_discards(
+                    state,
+                    history_before,
+                );
+            }
             CostComponent::ExileCardsFromHandWithColorV1 { .. } => {
+                #[cfg(feature = "eternal-fixtures")]
+                let history_before = state.engine.event_history.len();
                 event::propose_and_commit_batch(
                     state,
                     object_cost_chosen
@@ -8580,13 +9868,18 @@ fn commit_cost_components_from_plan_v1(
                         .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
                         .collect(),
                 );
+                #[cfg(feature = "eternal-fixtures")]
+                crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_resolution_effect_discards(
+                    state,
+                    history_before,
+                );
             }
             CostComponent::DiscardLandCardsV1(_) => {
                 if cfg!(feature = "eternal-fixtures") {
-                    commit_discarded_cards(state, object_cost_chosen);
+                    commit_discarded_cards_inner(state, object_cost_chosen, false);
                 } else {
                     for &card in object_cost_chosen {
-                        commit_discarded_card(state, card);
+                        commit_discarded_cards_inner(state, &[card], false);
                     }
                 }
             }
@@ -8596,10 +9889,10 @@ fn commit_cost_components_from_plan_v1(
             }
             CostComponent::DiscardIslandAndAnotherCardV1 => {
                 if cfg!(feature = "eternal-fixtures") {
-                    commit_discarded_cards(state, object_cost_chosen);
+                    commit_discarded_cards_inner(state, object_cost_chosen, false);
                 } else {
                     for &card in object_cost_chosen {
-                        commit_discarded_card(state, card);
+                        commit_discarded_cards_inner(state, &[card], false);
                     }
                 }
             }
@@ -9185,14 +10478,8 @@ fn alt_cost_condition_met(
     }
 }
 
-/// How many lands (0 if none) the cast currently staged in `pending`
-/// still needs sacrificed to pay its cost: Fireblast's alt cost, once
-/// `cast_mode` has resolved to `Alternative`; Lava Dart's flashback cost,
-/// unconditionally (a flashback cast has no alternative payment path to
-/// resolve first). A bare `u8` rather than `Option<u8>` -- no card in
-/// this pool has `SacrificeLands(0)`, so "not applicable" and "applicable
-/// but zero" are not a real ambiguity here -- mirrors `target_count`'s own
-/// shape.
+/// The unrestricted land sacrifices on the selected alternative or flashback cost.
+/// Filtered land costs are staged by `controlled_permanent_sacrifice_needed`.
 fn sacrifice_lands_needed(pending: &PendingCast, def: &card_def::CardDef) -> u8 {
     if pending.is_flashback && !sphinx_lore_cast_v1::granted(pending) {
         return def
@@ -9412,22 +10699,11 @@ fn activation_controlled_cost_candidates(
             }
         })
         .collect::<Vec<_>>();
-    // Invasion Submersible's (wave S1q) and Aang, Swift Savior's (wave C9a)
-    // waterbend taps leave their mana part payable.
+    // Waterbend taps (Aang's Iceberg, Invasion Submersible, Aang, Swift
+    // Savior) must leave their remaining mana part payable.
     #[cfg(feature = "eternal-fixtures")]
     if tap {
-        crate::eternal_sideboard_s1q_v1::retain_payable_waterbend_taps(
-            state,
-            source,
-            already_chosen,
-            &mut candidates,
-        );
-        crate::eternal_cube_c9a_v1::retain_payable_waterbend_taps(
-            state,
-            source,
-            already_chosen,
-            &mut candidates,
-        );
+        crate::waterbend_v1::retain_payable_taps(state, source, already_chosen, &mut candidates);
     }
     candidates
 }
@@ -9794,6 +11070,236 @@ fn escape_extra_exile_open(state: &GameState) -> bool {
     })
 }
 
+/// One object-cost group of a staged Escape cast, in payment order: the
+/// escape cost's own graveyard exile, or a printed cost paid with it (an
+/// additional cost, or a bargain or casualty sacrifice).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedEscapeCostGroupV1 {
+    pub(crate) kind: CostKind,
+    /// Whether this group is the escape cost's "exile other cards from your
+    /// graveyard".
+    pub(crate) escape: bool,
+    /// Exactly this many objects, or None for variable exile and tap selections.
+    pub(crate) count: Option<u8>,
+    pub(crate) min_card_types: Option<u8>,
+    /// The objects chosen so far, in order. Each stays where it is until the
+    /// whole cost is paid.
+    pub(crate) selected: Vec<ObjectId>,
+    /// The caster finished the variable exile or tap selection.
+    pub(crate) finished: bool,
+}
+
+/// A pending Escape cast as its caster stages it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StagedEscapeV1 {
+    /// The caster still chooses how to cast the card from its graveyard;
+    /// option `i` takes `routes[i]`.
+    ChoosingRoute(Vec<sphinx_lore_cast_v1::RouteV1>),
+    Paying {
+        /// Underworld Breach's escape (the card's mana cost and three other
+        /// graveyard cards) rather than the card's printed escape.
+        breach: bool,
+        /// False while a choice that can add or change an object cost is
+        /// still open (kicker, spell mode, targets, cast mode, an optional or
+        /// alternative additional cost, an X that sets a cost): `groups` then
+        /// holds only the escape exile, with nothing chosen.
+        costs_chosen: bool,
+        /// False while the caster still orders two groups: option 0 pays
+        /// `groups` in the listed order, option 1 the escape exile first.
+        order_chosen: bool,
+        groups: Vec<StagedEscapeCostGroupV1>,
+        /// While X is being chosen: the X each option announces, in option
+        /// order. `None` otherwise, and for the full-range X choice
+        /// (`ChooseFullRangeCastXValueV59`), which the schema 5 action path
+        /// refuses (requiring a v59+ successor whose actions carry their own
+        /// value).
+        x_options: Option<Vec<u16>>,
+    },
+}
+
+/// The X values a staged cast's X choice offers, in option order, as
+/// `decide_cast_x` derives them. `Ok(None)` for the full-range choice.
+fn staged_cast_x_options_v1(
+    def: &card_def::CardDef,
+    pending: &PendingCast,
+    state: &GameState,
+) -> Result<Option<Vec<u16>>, String> {
+    if payable_splice_codes(def, pending, state).is_some() {
+        return Err("a staged Escape cast choosing splices has no cost record".to_string());
+    }
+    let minimum = minimum_payable_cast_x(def, pending, state).ok_or("no payable X")?;
+    let maximum = maximum_payable_x(def, pending, state)
+        .filter(|&maximum| maximum >= minimum)
+        .ok_or("no payable X")?;
+    if minimum == 0 && maximum == u16::MAX {
+        return Ok(None);
+    }
+    Ok(Some((minimum..=maximum).collect()))
+}
+
+/// The staged Escape cast `pending`, read from the same cost definitions and
+/// payment order the engine stages it with. Errors when `pending` is not an
+/// Escape cast, or stages a shape this record does not describe.
+pub(crate) fn staged_escape_v1(
+    state: &GameState,
+    pending: &PendingCast,
+) -> Result<StagedEscapeV1, String> {
+    validate_pending_cast(state, pending)?;
+    if pending.source_contract.cast_method != CastMethodV4::Escape {
+        return Err("the pending cast is not an Escape cast".to_string());
+    }
+    if sphinx_lore_cast_v1::waiting(pending) {
+        let choice = pending
+            .sphinx_lore_v1
+            .ok_or("graveyard cast route stage absent")?;
+        let options = sphinx_lore_cast_v1::options_record(state, choice.options_history_index)?;
+        return Ok(StagedEscapeV1::ChoosingRoute(options.routes.clone()));
+    }
+    let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
+    let compound = compound_cast_cost_v1::Costs::pending(state, pending, def);
+    // Payments staged outside the shared object prefix have no record yet:
+    // fail closed rather than drop them. An ordered bargain or casualty
+    // sacrifice is also mirrored in `optional_additional_cost_chosen`;
+    // `validate_pending_cast` binds that mirror to its prefix pick.
+    let optional_in_prefix = compound.is_some_and(|costs| costs.pays_optional());
+    for (unrecorded, payment) in [
+        (
+            has_chosen_creature_additional_cost(def),
+            "a chosen-creature additional cost",
+        ),
+        (
+            pending_collect_evidence_minimum(def, pending).is_some(),
+            "collect evidence",
+        ),
+        (
+            !optional_in_prefix
+                && (pending.optional_additional_cost_paid == Some(true)
+                    || !pending.optional_additional_cost_chosen.is_empty()),
+            "an optional additional cost",
+        ),
+        (
+            pending
+                .additional_cost_discarded
+                .as_ref()
+                .is_some_and(|discarded| !discarded.is_empty()),
+            "an additional discard",
+        ),
+        (state.engine.pending_discard.is_some(), "a pending discard"),
+    ] {
+        if unrecorded {
+            return Err(format!(
+                "a staged Escape cast stages {payment}, which has no record"
+            ));
+        }
+    }
+    let breach_route = pending.source_contract.breach_escape();
+    // A card without a printed escape escapes only by Breach's grant.
+    let breach = breach_route || def.escape.is_none();
+    let mut escape = spell_costs_v1::escape_cost_v1(def, breach_route)
+        .ok_or("escape cost definition is absent")?
+        .iter()
+        .find_map(|component| match *component {
+            CostComponent::ExileOtherCardsFromOwnGraveyard(count) => Some((Some(count), None)),
+            CostComponent::ExileOtherGraveyardCardsWithCardTypesV1(minimum) => {
+                Some((None, Some(minimum)))
+            }
+            _ => None,
+        })
+        .map(|(count, min_card_types)| StagedEscapeCostGroupV1 {
+            kind: CostKind::ExileFromGraveyard,
+            escape: true,
+            count,
+            min_card_types,
+            selected: Vec::new(),
+            finished: false,
+        })
+        .ok_or("escape exile cost is absent")?;
+    let stage = pending_cast_action_stage(state, pending)?;
+    let x_options = if stage == PendingCastActionStage::ChooseXValue {
+        staged_cast_x_options_v1(def, pending, state)?
+    } else {
+        None
+    };
+    // Choices that can still add or change an object cost come first; the
+    // printed group of a compound cost exists only once they are made.
+    let announcing = matches!(
+        stage,
+        PendingCastActionStage::ChooseOmniscienceRoute
+            | PendingCastActionStage::ChooseGreatwurmCost
+            | PendingCastActionStage::ChooseKicker
+            | PendingCastActionStage::ChooseThornscapeWhiteKicker
+            | PendingCastActionStage::ChooseOptionalAdditionalCost
+            | PendingCastActionStage::ChooseSpellMode
+            | PendingCastActionStage::ChooseTarget
+            | PendingCastActionStage::ChooseOptionalTarget
+            | PendingCastActionStage::ChooseCastMode
+            | PendingCastActionStage::ChooseFreeCastV1
+            | PendingCastActionStage::ChooseMandatoryAdditionalCost
+    ) || (stage == PendingCastActionStage::ChooseXValue
+        && compound.is_some()
+        && compound_cast_cost_v1::Costs::waiting_for_x(pending, def));
+    if announcing {
+        if !pending.sacrifice_chosen.is_empty() {
+            return Err("staged Escape picks precede the cast's choices".to_string());
+        }
+        return Ok(StagedEscapeV1::Paying {
+            breach,
+            costs_chosen: false,
+            order_chosen: true,
+            groups: vec![escape],
+            x_options,
+        });
+    }
+    if let Some(costs) = compound {
+        let groups = costs.staged_groups_v1(pending)?;
+        if !groups
+            .iter()
+            .any(|group| group.escape && group.count == escape.count)
+        {
+            return Err("staged Escape groups disagree with the escape cost".to_string());
+        }
+        return Ok(StagedEscapeV1::Paying {
+            breach,
+            costs_chosen: true,
+            order_chosen: pending.graveyard_cost_first_v1.is_some(),
+            groups,
+            x_options,
+        });
+    }
+    // Without a printed cost paid alongside, every staged pick is an escape
+    // exile: the exile is staged before any later object cost.
+    if escape
+        .count
+        .is_some_and(|count| pending.sacrifice_chosen.len() > usize::from(count))
+    {
+        return Err("a staged Escape cast stages an object cost with no record".to_string());
+    }
+    escape.selected = pending.sacrifice_chosen.clone();
+    escape.finished = escape.min_card_types.is_some() && pending.escape_exile_finished_v1;
+    let mut groups = vec![escape];
+    if standard_cast_convoke::active(state, pending) {
+        groups.push(StagedEscapeCostGroupV1 {
+            kind: CostKind::TapPermanents,
+            escape: false,
+            count: None,
+            min_card_types: None,
+            selected: pending
+                .convoke_chosen
+                .iter()
+                .map(|binding| binding.object)
+                .collect(),
+            finished: pending.convoke_finished,
+        });
+    }
+    Ok(StagedEscapeV1::Paying {
+        breach,
+        costs_chosen: true,
+        order_chosen: true,
+        groups,
+        x_options,
+    })
+}
+
 /// The cards of `color` in `player`'s hand other than `source`: the
 /// candidates for "exile a blue card from your hand" (Force of Will).
 pub(crate) fn hand_exile_cost_candidates(
@@ -10082,6 +11588,11 @@ fn tappable_controlled_permanents(
 
 fn cost_kind_for_permanent_filter(filter: PermanentFilter) -> CostKind {
     match filter {
+        PermanentFilter::WithSubtypeV1(subtype)
+            if crate::continuous_characteristics_v1::is_land_subtype(subtype.stable_id()) =>
+        {
+            CostKind::SacrificeLands
+        }
         PermanentFilter::Artifact
         | PermanentFilter::AnotherArtifact
         | PermanentFilter::NontokenArtifactV1 => CostKind::SacrificeArtifacts,
@@ -10120,8 +11631,7 @@ fn controlled_permanent_sacrifice_needed(
     {
         return Some((1, PermanentFilter::Creature));
     }
-    // An alternative cost that sacrifices permanents (Mine Collapse).
-    #[cfg(feature = "eternal-fixtures")]
+    // Alternative costs can sacrifice filtered permanents, including Mountains.
     if pending.cast_mode == Some(CastMode::Alternative) {
         if let Some(sacrifice) = def
             .alt_cost
@@ -10939,6 +12449,21 @@ fn ordinary_next_cast_targets(
     } else {
         candidates
     };
+    // CR 107.3b, 601.2c: when mana X is already fixed (e.g., Bolas's Citadel
+    // or a free-cast route), reject any target whose minimum X exceeds it.
+    let candidates =
+        if let Some(fixed_x) = pending.selected_x_v59().filter(|_| def.cost.x_count > 0) {
+            candidates
+                .into_iter()
+                .filter(|&target| {
+                    let mut extended = chosen.to_vec();
+                    extended.push(target);
+                    u16::from(crate::standard_cards_v1::minimum_x(def, &extended, state)) <= fixed_x
+                })
+                .collect()
+        } else {
+            candidates
+        };
     if !normal_cast_cost_depends_on_targets(def) {
         return candidates;
     }
@@ -10958,6 +12483,39 @@ fn ordinary_next_cast_targets(
             )
         })
         .collect()
+}
+
+/// Whether `chosen` can reach `spec`'s minimum target count while keeping
+/// every step's `minimum_x` within a pre-fixed mana X (CR 107.3b, 601.2b-c).
+fn fixed_x_target_prefix_can_complete(
+    def: &card_def::CardDef,
+    pending: &PendingCast,
+    spec: TargetSpec,
+    chosen: &[Target],
+    state: &GameState,
+) -> bool {
+    if def.cost.x_count == 0 {
+        return true;
+    }
+    let Some(fixed_x) = pending.selected_x_v59() else {
+        return true;
+    };
+    if u16::from(crate::standard_cards_v1::minimum_x(def, chosen, state)) > fixed_x {
+        return false;
+    }
+    let (min_targets, _) = cast_target_bounds(spec, pending.kicked == Some(true));
+    if chosen.len() >= min_targets {
+        return true;
+    }
+    let mut prefix = chosen.to_vec();
+    for target in ordinary_next_cast_targets(def, pending, spec, &prefix, state) {
+        prefix.push(target);
+        if fixed_x_target_prefix_can_complete(def, pending, spec, &prefix, state) {
+            return true;
+        }
+        prefix.pop();
+    }
+    false
 }
 
 /// Kaervek's Torch (Pauper field wave Pf1c): whether `pending` stays payable
@@ -11109,7 +12667,7 @@ pub(crate) fn supported_omen(def: &card_def::CardDef) -> Option<&card_def::OmenD
     .then_some(omen)
 }
 
-fn supported_bestow(def: &card_def::CardDef) -> Option<&card_def::BestowDef> {
+pub(crate) fn supported_bestow(def: &card_def::CardDef) -> Option<&card_def::BestowDef> {
     let bestow = def.bestow.as_ref()?;
     let x_ok = (def.cost.x_count == 1 && bestow.cost.x_count == 1)
         || (cfg!(feature = "eternal-fixtures")
@@ -11219,14 +12777,14 @@ fn selected_spell_target_spec(
     }
 }
 
-fn kicker_targets_complete(
+fn kicker_form_targets_complete(
     state: &GameState,
     def: &card_def::CardDef,
     pending: &PendingCast,
+    form: u8,
     kicked: bool,
 ) -> bool {
-    let Some(spec) = selected_spell_target_spec(def, pending.mode_chosen.unwrap_or(0), kicked)
-    else {
+    let Some(spec) = selected_spell_target_spec(def, form, kicked) else {
         return false;
     };
     target_prefix_can_complete_for_controller_and_source(
@@ -11236,6 +12794,19 @@ fn kicker_targets_complete(
         targeting_source_for_pending_cast(state, pending),
         state,
     )
+}
+
+fn kicker_targets_complete(
+    state: &GameState,
+    def: &card_def::CardDef,
+    pending: &PendingCast,
+    kicked: bool,
+) -> bool {
+    match pending.mode_chosen {
+        Some(form) => kicker_form_targets_complete(state, def, pending, form, kicked),
+        None => (0..printed_spell_form_count(def))
+            .any(|form| kicker_form_targets_complete(state, def, pending, form, kicked)),
+    }
 }
 
 fn spell_types_have_instant(types: &[CardType]) -> bool {
@@ -11325,6 +12896,56 @@ fn pending_cast_form_timing_ok(
         || sorcery_timing
 }
 
+/// Whether `def` has a second spell form (Adventure, Split right half, or Omen;
+/// never Bestow or Overload, which are alternative costs that cannot combine
+/// with escape per CR 118.9a) that Underworld Breach can escape.
+pub(crate) fn escape_supports_second_form_v1(def: &card_def::CardDef) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && (supported_omen(def).is_some()
+            || (supported_adventure(def).is_some()
+                && !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name)))
+}
+
+fn pending_escape_allows_second_form(
+    state: &GameState,
+    pending: &PendingCast,
+    def: &card_def::CardDef,
+) -> bool {
+    escape_supports_second_form_v1(def)
+        && state.public_shroud_v1
+        && pending.source_contract.cast_method == CastMethodV4::Escape
+        && pending
+            .source_contract
+            .spell_cast_origin
+            .is_some_and(|origin| {
+                crate::eternal_lurrus_v1::escape_granted(
+                    state,
+                    pending.spell,
+                    origin.origin_zone_change_count,
+                )
+            })
+}
+
+/// Whether this staged Escape cast is restricted to its first (base) form:
+/// under the public shroud contract (`state.public_shroud_v1`), Bestow and
+/// Overload are alternative costs that cannot combine with escape (CR 118.9a),
+/// while Breach-escaped non-overload Adventure, Split, and Omen cards may use
+/// either form 0 or form 1. Legacy sessions (`!state.public_shroud_v1`) keep
+/// the parent's form rules unchanged.
+fn escape_restricted_to_first_form(
+    state: &GameState,
+    pending: &PendingCast,
+    def: &card_def::CardDef,
+) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && state.public_shroud_v1
+        && pending.source_contract.cast_method == CastMethodV4::Escape
+        && (supported_bestow(def).is_some()
+            || supported_adventure(def).is_some()
+            || supported_omen(def).is_some())
+        && !pending_escape_allows_second_form(state, pending, def)
+}
+
 /// Spell forms that remain both target-completable and payable after the
 /// source has moved to the stack. Printed modal spells share one cost, while
 /// an Omen card's creature and Omen forms each use their own types and cost.
@@ -11346,28 +12967,41 @@ fn viable_pending_spell_forms(
             .collect();
     }
     if def.kicked_target_spec.is_some() && pending.kicked.is_some() {
-        return if kicker_targets_complete(state, def, pending, pending.kicked == Some(true))
-            && pending_cast_quote_v1(
-                def,
-                pending,
-                CastMethodV4::Normal,
-                pending.kicked == Some(true),
-                0,
-                state,
-            )
-            .is_some()
+        let kicked = pending.kicked == Some(true);
+        let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
+        if pending_cast_quote_v1(
+            def,
+            pending,
+            method,
+            kicked,
+            kicker_min_x(def, kicked),
+            state,
+        )
+        .is_none()
         {
-            vec![0]
-        } else {
-            Vec::new()
-        };
+            return Vec::new();
+        }
+        return (0..printed_spell_form_count(def))
+            .filter(|&form| kicker_form_targets_complete(state, def, pending, form, kicked))
+            .collect();
     }
     let free = resolution_cast_v1::free_cast(state, pending.spell);
-    let alternative = if supported_bestow(def).is_some() && !free {
+    let escaped_form = escape_restricted_to_first_form(state, pending, def);
+    let escape_second_form = pending_escape_allows_second_form(state, pending, def);
+    let public_escape_form = escaped_form || escape_second_form;
+    let library_bestow_ok = pending.origin_zone != Zone::Library
+        || (cfg!(feature = "eternal-fixtures")
+            && crate::eternal_e5a_v1::permissions::library_bestow_allowed(
+                state,
+                pending.controller,
+                pending.spell,
+            ));
+    let alternative = if supported_bestow(def).is_some() && !free && library_bestow_ok {
         Some((CastMethodV4::Bestow, &[CardType::Enchantment][..]))
     } else if let Some(adventure) = supported_adventure(def) {
         (pending.origin_zone == Zone::Hand
             || free
+            || escape_second_form
             || (crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name)
                 && (pending_has_graveyard_overload_permission(pending, state)
                     || (pending.origin_zone == Zone::Library
@@ -11390,17 +13024,24 @@ fn viable_pending_spell_forms(
     } else {
         supported_omen(def).map(|omen| (CastMethodV4::Omen, omen.types))
     };
+    let alternative = alternative.filter(|_| !escaped_form);
     if supported_bestow(def).is_some()
         || supported_adventure(def).is_some()
         || supported_omen(def).is_some()
     {
         let mut forms = Vec::with_capacity(2);
         let source = targeting_source_for_object(state, pending.spell);
+        let creature_method = if public_escape_form {
+            CastMethodV4::Escape
+        } else {
+            CastMethodV4::Normal
+        };
         for (form, method, types, keywords) in
-            std::iter::once((0, CastMethodV4::Normal, def.types, def.keywords))
+            std::iter::once((0, creature_method, def.types, def.keywords))
                 .chain(alternative.map(|(method, types)| (1, method, types, Keywords::NONE)))
         {
             if form == 0
+                && !public_escape_form
                 && pending.origin_zone == Zone::Graveyard
                 && (supported_adventure(def).is_some() || supported_bestow(def).is_some())
                 && !pending_has_graveyard_creature_permission(pending, state)
@@ -11426,6 +13067,8 @@ fn viable_pending_spell_forms(
                     crate::source_type_hexproof_v1::spell_types(def, method).ok();
                 source
             });
+            let mut selected = pending.clone();
+            selected.mode_chosen = Some(form);
             if target_prefix_can_complete_for_controller_and_source(
                 spec,
                 &pending.targets_chosen,
@@ -11437,7 +13080,7 @@ fn viable_pending_spell_forms(
                 && pending_cast_form_timing_ok(types, keywords, pending, state)
                 && pending_cast_quote_v1(
                     def,
-                    pending,
+                    &selected,
                     method,
                     pending.kicked == Some(true),
                     0,
@@ -11474,15 +13117,20 @@ fn viable_pending_spell_forms(
         modes.retain(|&mode| {
             let mut selected = pending.clone();
             selected.mode_chosen = Some(mode);
-            pending_cast_quote_v1(
-                def,
-                &selected,
-                CastMethodV4::Normal,
-                pending.kicked == Some(true),
-                0,
-                state,
-            )
-            .is_some()
+            let fixed_x_targets_ok =
+                selected_spell_target_spec(def, mode, pending.kicked == Some(true)).is_some_and(
+                    |spec| fixed_x_target_prefix_can_complete(def, &selected, spec, &[], state),
+                );
+            fixed_x_targets_ok
+                && pending_cast_quote_v1(
+                    def,
+                    &selected,
+                    CastMethodV4::Normal,
+                    pending.kicked == Some(true),
+                    0,
+                    state,
+                )
+                .is_some()
         });
     }
     modes.retain(|_| resolution_cast_v1::form_allowed(state, pending.spell, CastMethodV4::Normal));
@@ -11637,11 +13285,14 @@ fn pending_cast_quote_v1(
     x: u16,
     state: &GameState,
 ) -> Option<spell_costs_v1::SpellManaPaymentV1> {
-    // Target and kicker previews use the base form. An announced escape still
-    // owes its escape payment, including the selected graveyard cards.
-    let method = if method == CastMethodV4::Normal
+    // Form and target previews that quote the base form still owe any announced
+    // escape payment (including selected graveyard cards) or sphinx-lore grant;
+    // kicker validation passes `finalized_cast_method` directly.
+    let method = if (method == CastMethodV4::Normal
         && (pending.sphinx_lore_v1.is_some()
-            || pending.source_contract.cast_method == CastMethodV4::Escape)
+            || pending.source_contract.cast_method == CastMethodV4::Escape))
+        || (method == CastMethodV4::Omen
+            && pending.source_contract.cast_method == CastMethodV4::Escape)
     {
         pending.source_contract.cast_method
     } else {
@@ -11672,6 +13323,59 @@ fn pending_cast_quote_v1(
     )
 }
 
+fn validate_kicker_branch(
+    state: &GameState,
+    def: &card_def::CardDef,
+    pending: &PendingCast,
+    kicked: bool,
+) -> Result<(), &'static str> {
+    let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
+    if pending_cast_quote_v1(
+        def,
+        pending,
+        method,
+        kicked,
+        kicker_min_x(def, kicked),
+        state,
+    )
+    .is_none()
+    {
+        return Err("the kicker choice is no longer payable");
+    }
+    if !kicker_targets_complete(state, def, pending, kicked) {
+        return Err("chosen kicker option has no legal target completion");
+    }
+    if def.target_spec == TargetSpec::KickerControlledCreatures
+        && !kicked
+        && legal_targets_for_controller_from_source(
+            def.target_spec,
+            &[],
+            pending.controller,
+            targeting_source_for_pending_cast(state, pending),
+            state,
+        )
+        .is_empty()
+    {
+        return Err("unkicked variable spell requires one legal controlled creature");
+    }
+    Ok(())
+}
+
+fn record_kicker_choice(state: &mut GameState, def: &card_def::CardDef, kicked: bool) {
+    let pending = state.engine.pending_cast.as_mut().unwrap();
+    if def.target_spec == TargetSpec::KickerControlledCreatures {
+        state
+            .objects
+            .get_mut(pending.spell)
+            .v4
+            .variable_targeting_kicked = Some(kicked);
+    }
+    pending.kicked = Some(kicked);
+    if !kicked && kicker_has_x(def) && pending.selected_x_v59().is_none() {
+        pending.set_selected_x_v59(0);
+    }
+}
+
 fn thornscape_white_kicker_payable(
     state: &GameState,
     pending: &PendingCast,
@@ -11692,13 +13396,39 @@ fn thornscape_white_kicker_payable(
     .is_some()
 }
 
-/// Whether the cast announces a count of additional cost payments in the X
-/// slot (replicate, multikicker, splice onto Arcane). The count is announced
-/// whether or not the mana cost is paid.
-fn announces_additional_cost_count(def: &card_def::CardDef) -> bool {
-    crate::eternal_cards_v1::replicate_cost(def.name).is_some()
-        || crate::eternal_cube_c2c_v1::multikicker_cost(def.name).is_some()
-        || crate::eternal_pauper_e8b_v1::splice_cost(def).is_some()
+/// CR 107.3b, 118.9d: replacing a mana cost fixes its mana X at zero,
+/// but leaves additional costs payable. The serialized X slot represents
+/// one of these costs, as determined by the spell definition and kicker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CastXCost {
+    Mana,
+    Additional,
+    Life,
+}
+
+impl CastXCost {
+    fn of(def: &card_def::CardDef, kicker: bool) -> Self {
+        if crate::eternal_sideboard_s1b_v1::pays_life_for_x(def) {
+            Self::Life
+        } else if crate::eternal_premodern_p1b_v1::statics::announces_discard_x(def)
+            || crate::eternal_cards_v1::replicate_cost(def.name).is_some()
+            || crate::eternal_cube_c2c_v1::multikicker_cost(def.name).is_some()
+            || crate::eternal_pauper_e8b_v1::splice_cost(def).is_some()
+            || (kicker && kicker_has_x(def))
+        {
+            Self::Additional
+        } else {
+            Self::Mana
+        }
+    }
+
+    fn seed(self, def: &card_def::CardDef, mana_replaced: bool) -> Option<u8> {
+        (self == Self::Mana
+            && (mana_replaced
+                || (def.cost.x_count == 0
+                    && supported_bestow(def).is_none_or(|b| b.cost.x_count == 0))))
+        .then_some(0)
+    }
 }
 
 /// Whether `def` has an X kicker cost ("Kicker {X}. X can't be 0." --
@@ -11711,17 +13441,46 @@ fn kicker_min_x(def: &card_def::CardDef, kicked: bool) -> u16 {
     u16::from(kicked && kicker_has_x(def))
 }
 
-/// Records the pay-or-skip answer of a hand cast under a free-cast
-/// permission. Skipping the mana cost makes X zero, except Sickening
-/// Dreams' X, which counts an additional cost's discards, a replicate,
-/// multikicker or splice count, which counts additional cost payments, and
-/// an X kicker cost (Thieving Skydiver, wave C8c).
+/// Records the chosen spell form on `pending_cast`. When a library-top cast
+/// commits to Bestow through Future Sight while Bolas's Citadel is also active,
+/// clears Citadel's life-payment alternative cost (CR 118.9a) and re-seeds X
+/// so Bestow pays its own mana cost.
+fn select_pending_spell_mode(state: &mut GameState, mode: u8) {
+    let Some((spell, controller, origin_zone, kicked, card_def)) =
+        state.engine.pending_cast.as_ref().map(|pending| {
+            (
+                pending.spell,
+                pending.controller,
+                pending.origin_zone,
+                pending.kicked == Some(true),
+                state.objects.get(pending.spell).card_def,
+            )
+        })
+    else {
+        return;
+    };
+    let def = &card_def::CARD_DEFS[usize::from(card_def)];
+    state.engine.pending_cast.as_mut().unwrap().mode_chosen = Some(mode);
+    if cfg!(feature = "eternal-fixtures")
+        && mode == 1
+        && origin_zone == Zone::Library
+        && supported_bestow(def).is_some()
+        && crate::eternal_e5a_v1::permissions::clear_library_citadel_cast(state, spell, controller)
+    {
+        let free = resolution_cast_v1::free_cast(state, spell);
+        let airbent = crate::eternal_cube_c9a_v1::is_airbent_exile_cast(state, spell, controller);
+        let pending = state.engine.pending_cast.as_mut().unwrap();
+        let mana_replaced =
+            free || airbent || pending.hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost);
+        pending.x_value = CastXCost::of(def, kicked).seed(def, mana_replaced);
+    }
+}
+
+/// Records a hand cast's pay-or-skip answer, fixing mana X when waived.
 fn set_hand_free_cast(state: &mut GameState, choice: HandFreeCastV1) {
-    let discard_x = state.engine.pending_cast.as_ref().is_some_and(|pending| {
+    let additional_x = state.engine.pending_cast.as_ref().is_some_and(|pending| {
         let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
-        crate::eternal_premodern_p1b_v1::statics::announces_discard_x(def)
-            || announces_additional_cost_count(def)
-            || kicker_has_x(def)
+        CastXCost::of(def, true) != CastXCost::Mana
     });
     let pending = state
         .engine
@@ -11729,7 +13488,7 @@ fn set_hand_free_cast(state: &mut GameState, choice: HandFreeCastV1) {
         .as_mut()
         .expect("a pending cast is choosing its free cast");
     pending.hand_free_cast_v1 = Some(choice);
-    if choice == HandFreeCastV1::WithoutManaCost && pending.x_value.is_none() && !discard_x {
+    if choice == HandFreeCastV1::WithoutManaCost && pending.x_value.is_none() && !additional_x {
         pending.x_value = Some(0);
     }
 }
@@ -11743,15 +13502,12 @@ fn free_cast_projection_quote(
 ) -> bool {
     let mut projected = state.clone();
     projected.engine.pending_cast = Some(pending.clone());
-    let x = if cfg!(feature = "eternal-fixtures")
-        && def.target_spec == crate::eternal_legacy_e9a_v1::targets::SHATTERSKULL_TARGET_SPEC
-    {
-        u16::from(
-            crate::eternal_legacy_e9a_v1::targets::shatterskull_minimum_x(&pending.targets_chosen),
-        )
-    } else {
-        kicker_min_x(def, kicked)
-    };
+    let x = u16::from(crate::standard_cards_v1::minimum_x(
+        def,
+        &pending.targets_chosen,
+        &projected,
+    ))
+    .max(kicker_min_x(def, kicked));
     pending_cast_quote_v1(def, pending, CastMethodV4::Normal, kicked, x, &projected).is_some()
 }
 
@@ -11900,9 +13656,21 @@ fn maximum_payable_x(
                     state,
                 )
             })
-            // Toxic Deluge: at most the life its caster has (wave S1b).
-            .or_else(|| crate::eternal_sideboard_s1b_v1::life_x_cap(def, pending.controller, state))
-            .unwrap_or(u8::MAX);
+            // Toxic Deluge / Fire Covenant / Vicious Rivalry: at most the life
+            // remaining after the route's own life payment (CR 118.9d, 119.4).
+            .or_else(|| {
+                crate::eternal_sideboard_s1b_v1::life_x_cap(
+                    def,
+                    pending.spell,
+                    pending.controller,
+                    state,
+                )
+            });
+    let cap = if crate::eternal_sideboard_s1b_v1::pays_life_for_x(def) {
+        cap?
+    } else {
+        cap.unwrap_or(u8::MAX)
+    };
     // Serra Paragon: X-cost permanent spells cast from graveyard via Serra
     // Paragon must keep spell mana value <= 3 (Vintage Cube wave C9b).
     #[cfg(feature = "eternal-fixtures")]
@@ -12213,9 +13981,52 @@ fn is_castable_with_cost_grant(
     };
     let viable_modes = || viable_printed_spell_modes(def, id, player, state, (cast_method, grant));
     let granted_flashback = cast_method == CastMethodV4::Flashback && grant.is_some();
+    let escape_second_form_ok = || {
+        state.public_shroud_v1
+            && cast_method == CastMethodV4::Escape
+            && escape_supports_second_form_v1(def)
+            && crate::eternal_lurrus_v1::escape_granted(
+                state,
+                id,
+                state.objects.get(id).zone_change_count,
+            )
+            && {
+                let Some((types, target_spec)) = supported_adventure(def)
+                    .map(|adventure| (adventure.types, adventure.target_spec))
+                    .or_else(|| supported_omen(def).map(|omen| (omen.types, omen.target_spec)))
+                else {
+                    return false;
+                };
+                cast_form_timing_ok(types, Keywords::NONE, player, state)
+                    && target_prefix_can_complete_for_controller_and_source(
+                        target_spec,
+                        &[],
+                        player,
+                        targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
+                        state,
+                    )
+                    && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                        def,
+                        id,
+                        state.objects.get(id).zone,
+                        CastMethodV4::Escape,
+                        false,
+                        1,
+                        0,
+                        &[],
+                        &[],
+                        player,
+                        state,
+                        &[],
+                        grant,
+                    )
+                    .is_some()
+            }
+    };
     if cast_method != CastMethodV4::Normal
         && viable_modes().is_empty()
         && !((cast_method == CastMethodV4::Escape || granted_flashback) && kicked_ok())
+        && !escape_second_form_ok()
     {
         return false;
     }
@@ -12247,7 +14058,7 @@ fn is_castable_with_cost_grant(
     {
         return false;
     }
-    if cast_method != CastMethodV4::Normal && !main_timing_ok {
+    if cast_method != CastMethodV4::Normal && !main_timing_ok && !escape_second_form_ok() {
         return false;
     }
     if main_timing_ok
@@ -12338,12 +14149,27 @@ fn is_castable_with_cost_grant(
             graveyard_payable()
         }
         CastMethodV4::Escape => {
-            (def.escape.is_some() || crate::eternal_lurrus_v1::granted_escape_cost(def).is_some())
+            let form0_ok = main_timing_ok
+                && (!viable_modes().is_empty() || kicked_ok())
+                && (def.escape.is_some()
+                    || crate::eternal_lurrus_v1::granted_escape_cost(def).is_some())
                 && (spell_costs_v1::additional_cost_for_method_v1(def, CastMethodV4::Escape, 0)
                     .is_none()
                     || compound_cast_cost_v1::supports_escape(def))
-                && def.generic_cost_reduction.is_none()
-                && graveyard_payable()
+                && if normal_cast_cost_depends_on_targets(def) {
+                    cast_target_prefix_is_payable(
+                        def,
+                        id,
+                        def.target_spec,
+                        player,
+                        &[],
+                        state,
+                        (cast_method, grant),
+                    )
+                } else {
+                    graveyard_payable()
+                };
+            form0_ok || escape_second_form_ok()
         }
         CastMethodV4::Normal => {
             // Every check below is a pure read of `state`, so they are
@@ -12466,8 +14292,15 @@ fn is_castable_with_cost_grant(
                 supported_bestow(def).is_some_and(|bestow| {
                     let graveyard_bestow = cfg!(feature = "eternal-fixtures")
                         && crate::eternal_cube_c8b_v1::graveyard_bestow_allowed(state, id, player);
+                    let eternal_permission_bestow = cfg!(feature = "eternal-fixtures")
+                        && (graveyard_permission_zone_change_count(player, id, state).is_some()
+                            || (state.objects.get(id).zone == Zone::Library
+                                && crate::eternal_e5a_v1::permissions::library_bestow_allowed(
+                                    state, player, id,
+                                )));
                     (matches!(state.objects.get(id).zone, Zone::Hand | Zone::Exile)
                         || graveyard_bestow
+                        || eternal_permission_bestow
                         || muldrotha_v1::permissions(state, id, player)
                             .iter()
                             .any(|p| p.permanent_type == CardType::Enchantment))
@@ -14427,6 +16260,9 @@ fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result
     // A Bane of the Living owes its X (Premodern wave P2a).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_premodern_p2a_v1::statics::turned_face_up(state, id);
+    if !crate::text_color_change_v1::on_turned_face_up(state, id) {
+        return Ok(());
+    }
     collect_and_queue_triggers(state);
     state.engine.priority_passes = [false, false];
     state.priority_player = player;
@@ -15087,6 +16923,16 @@ fn advance_until_decision_historical(state: &mut GameState) -> Decision {
         state.engine.halted = Some((mechanic, source));
         return Decision::Halted { mechanic, source };
     }
+    // A halted state only ever returns its halt, so keep its own source.
+    if state.engine.halted.is_none()
+        && (waiting_placement_v1::validate(state).is_err()
+            || validate_trigger_placement_group(state).is_err())
+    {
+        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
+        let source = ObjectId(0);
+        state.engine.halted = Some((mechanic, source));
+        return Decision::Halted { mechanic, source };
+    }
     if halt_on_invalid_battlefield_pt(state) {
         let (mechanic, source) = state.engine.halted.expect("PT refusal halted");
         return Decision::Halted { mechanic, source };
@@ -15500,8 +17346,48 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             };
         }
         #[cfg(feature = "eternal-fixtures")]
-        if let Some(decision) = crate::eternal_cards_v1::e3::entry_choice_decision(state) {
-            return decision;
+        {
+            // A draw may suspend the interpreter before its ordinary
+            // collection checkpoint. Capture the draw without performing
+            // SBAs or placing any trigger while its owner is resolving.
+            if (state.engine.pending_effect.is_some()
+                || crate::eternal_vintage_e7b_v1::dredge::draw_step_pending(state))
+                && crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state).is_some()
+            {
+                let captured = trigger::capture_triggers_without_sba(state);
+                crate::eternal_vintage_e7b_v1::dredge::defer_captures(state, captured);
+            }
+            // `step` accepts only the reveal's answer, so authenticate the
+            // offer and every input it suspends before presenting it.
+            if let Some(Decision::ChooseEffectOption { source, .. }) =
+                crate::eternal_legacy_e5b_v1::pending_decision(state)
+            {
+                if crate::eternal_legacy_e5b_v1::validate_miracle_offers(state).is_err()
+                    || (state.engine.pending_effect.is_some()
+                        && effect::validate_pending_effect_choice(state).is_err())
+                    || crate::eternal_vintage_e7b_v1::dredge::validate_miracle_draw_step_wait(state)
+                        .is_err()
+                {
+                    state.engine.halted =
+                        Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+                    return Decision::Halted {
+                        mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                        source,
+                    };
+                }
+            } else if crate::eternal_vintage_e7b_v1::dredge::validate_miracle_draw_step_wait(state)
+                .is_err()
+            {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+                return Decision::Halted {
+                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                    source: ObjectId(0),
+                };
+            }
+            if let Some(decision) = crate::eternal_cards_v1::e3::entry_choice_decision(state) {
+                return decision;
+            }
         }
 
         if let Some(d) = drain_pending_spell_copy_or_decide(state) {
@@ -15592,12 +17478,28 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         }
 
         if state.step == Step::DeclareAttackers && !state.engine.combat.attackers_declared {
+            if let Some(source) = trigger::illegal_non_aura_attachment(state) {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+                return Decision::Halted {
+                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                    source,
+                };
+            }
             return Decision::DeclareAttackers {
                 player: state.active_player,
                 eligible: eligible_attackers(state),
             };
         }
         if state.step == Step::DeclareBlockers && !state.engine.combat.blockers_declared {
+            if let Some(source) = trigger::illegal_non_aura_attachment(state) {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+                return Decision::Halted {
+                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                    source,
+                };
+            }
             // `ComputerPlayerRL.selectBlockers` explicitly sorts attackers by
             // power descending ("so biggest threats are handled first")
             // before asking about blockers one attacker at a time --
@@ -15769,6 +17671,13 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             continue;
         }
 
+        if let Some(source) = trigger::illegal_non_aura_attachment(state) {
+            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+            return Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source,
+            };
+        }
         // Mystic Forge and Bolas's Citadel: "You may look at the top card of
         // your library any time."
         #[cfg(feature = "eternal-fixtures")]
@@ -15979,6 +17888,11 @@ pub(crate) fn finalized_cast_method(
         } else {
             CastMethodV4::Normal
         }
+    } else if staged_method == CastMethodV4::Escape
+        && pending.mode_chosen == Some(1)
+        && escape_supports_second_form_v1(def)
+    {
+        CastMethodV4::Omen
     } else {
         staged_method
     }
@@ -16188,13 +18102,27 @@ fn drain_pending_discard_or_decide(state: &mut GameState) -> Option<Decision> {
 /// replacement and ordinary owner-controlled trigger queue. Choice-bearing
 /// discard callers retain their own authentication and completion stages.
 pub(crate) fn commit_discarded_card(state: &mut GameState, id: ObjectId) {
-    commit_discarded_cards(state, &[id]);
+    commit_discarded_cards_inner(state, &[id], true);
+}
+
+pub(crate) fn commit_discarded_card_for_copy_entry(state: &mut GameState, id: ObjectId) {
+    commit_discarded_cards_inner(state, &[id], false);
 }
 
 pub(crate) fn commit_discarded_cards(state: &mut GameState, chosen: &[ObjectId]) {
+    commit_discarded_cards_inner(state, chosen, true);
+}
+
+fn commit_discarded_cards_inner(
+    state: &mut GameState,
+    chosen: &[ObjectId],
+    #[allow(unused_variables)] record_effect_discard: bool,
+) {
     if chosen.is_empty() {
         return;
     }
+    #[cfg(feature = "eternal-fixtures")]
+    let history_before = state.engine.event_history.len();
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c6a_v1::note_discards(state, chosen);
     #[cfg(feature = "eternal-fixtures")]
@@ -16239,6 +18167,13 @@ pub(crate) fn commit_discarded_cards(state: &mut GameState, chosen: &[ObjectId])
     }
     if state.engine.halted.is_some() {
         return;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if record_effect_discard {
+        crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_resolution_effect_discards(
+            state,
+            history_before,
+        );
     }
     for (id, tinybones_discard, madness) in inputs {
         if madness {
@@ -16388,7 +18323,11 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
         None
     };
     state.engine.pending_discard = None;
-    commit_discarded_cards(state, &chosen);
+    let record_effect_discard = !matches!(
+        pending_discard.resume,
+        DiscardResume::FinishActivation { .. }
+    );
+    commit_discarded_cards_inner(state, &chosen, record_effect_discard);
     if let Some(input) = kaito_discard {
         if effect::kaito_cunning_v75::record_discard_finished(state, input).is_err() {
             state.engine.halted =
@@ -16940,7 +18879,12 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
     } else if let Some(owner) = printed_optional_owner {
         effect::resume_owned_printed_optional(state, owner)
     } else {
-        effect::resume_resumable_resolution(state)
+        crate::linked_aura_operation_v1::with_copy_resolution(
+            state,
+            &item,
+            None,
+            effect::resume_resumable_resolution,
+        )
     };
     match progress {
         Ok(effect::ResumableProgress::Complete(completed)) => {
@@ -16961,6 +18905,7 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
                 return None;
             }
             crate::source_power_activation_v1::finish(state, &item);
+            crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
             let finished = if let Some(owner) = inspiration_owner.as_ref() {
                 effect::finish_owned_inspiration_resolution(
                     state,
@@ -17000,8 +18945,10 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
             state.stack.push(item.clone());
             #[cfg(test)]
             eprintln!("native_continuation::resume::driver_rejected");
-            state.engine.halted =
-                Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
+            if state.engine.halted.is_none() {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
+            }
         }
     }
     None
@@ -17524,7 +19471,6 @@ pub(crate) fn validate_pending_cast(
                 || (spell_costs_v1::additional_cost_for_method_v1(def, CastMethodV4::Escape, 0)
                     .is_some()
                     && !compound_cast_cost_v1::supports_escape(def))
-                || def.generic_cost_reduction.is_some()
                 || (pending.cast_mode != Some(CastMode::Normal) && !graveyard_choice)
             {
                 return Err("escape cast has a noncanonical origin or definition".to_string());
@@ -17563,12 +19509,19 @@ pub(crate) fn validate_pending_cast(
                 && (has_spell_form_choice(def) || mode == 0)
         }
     };
+    let escape_first_form = escape_restricted_to_first_form(state, pending, def);
+    let escape_second_form = pending_escape_allows_second_form(state, pending, def);
+    if escape_first_form && pending.mode_chosen.is_some_and(|mode| mode != 0) {
+        return Err("escape cast can only use its first form".to_string());
+    }
     if pending.origin_zone == Zone::Graveyard && supported_adventure(def).is_some() {
         let malcolm_free = cfg!(feature = "eternal-fixtures")
             && crate::eternal_cube_c7a_v1::is_malcolm_free_cast(state, pending.spell);
         if pending.mode_chosen == Some(0)
             && !pending_has_graveyard_creature_permission(pending, state)
             && !malcolm_free
+            && !escape_first_form
+            && !escape_second_form
         {
             return Err(
                 "graveyard Adventure permission cannot cast the permanent form".to_string(),
@@ -17582,6 +19535,7 @@ pub(crate) fn validate_pending_cast(
                     matches!(origin.route, SpellCastRouteV4::GraveyardAdventure { .. })
                 })
                 || malcolm_free
+                || escape_second_form
                 || (cfg!(feature = "eternal-fixtures")
                     && resolution_cast_v1::graveyard_resolution_cast(state, pending.spell))
                 || (crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name)
@@ -17595,6 +19549,19 @@ pub(crate) fn validate_pending_cast(
         && !resolution_cast_v1::form_allowed(state, pending.spell, CastMethodV4::Omen)
     {
         return Err("overload cannot replace an already selected alternative cost".into());
+    }
+    if pending.mode_chosen == Some(1)
+        && supported_bestow(def).is_some()
+        && (!resolution_cast_v1::form_allowed(state, pending.spell, CastMethodV4::Bestow)
+            || (cfg!(feature = "eternal-fixtures")
+                && pending.origin_zone == Zone::Library
+                && crate::eternal_e5a_v1::permissions::citadel_cast(
+                    state,
+                    pending.spell,
+                    pending.controller,
+                )))
+    {
+        return Err("bestow cannot replace an already selected alternative cost".into());
     }
     if !mode_shape_valid {
         return Err("pending cast mode selection is noncanonical".to_string());
@@ -17668,7 +19635,7 @@ pub(crate) fn validate_pending_cast(
                         spec,
                         &prefix,
                         pending.controller,
-                        targeting_source_for_object(state, pending.spell),
+                        targeting_source_for_pending_cast(state, pending),
                         state,
                     )
                 };
@@ -17676,6 +19643,28 @@ pub(crate) fn validate_pending_cast(
                     return Err("pending cast carries an illegal target prefix".to_string());
                 }
                 prefix.push(target);
+                if let Some(x_value) = pending.selected_x_v59() {
+                    if u16::from(crate::standard_cards_v1::minimum_x(def, &prefix, state)) > x_value
+                    {
+                        return Err(
+                            "pending cast target requires a larger X than selected".to_string()
+                        );
+                    }
+                }
+            }
+            if def.cost.x_count > 0
+                && pending.selected_x_v59().is_some()
+                && !fixed_x_target_prefix_can_complete(
+                    def,
+                    pending,
+                    spec,
+                    &pending.targets_chosen,
+                    state,
+                )
+            {
+                return Err(
+                    "pending cast target selection cannot complete with its fixed X".to_string(),
+                );
             }
         }
         #[cfg(feature = "eternal-fixtures")]
@@ -17838,12 +19827,7 @@ pub(crate) fn validate_pending_cast(
 
     let selected_cost =
         active_spec.and_then(|_| pending_cast_selected_mana_cost(def, pending, state));
-    // Replicate's, multikicker's and splice's payment counts are announced
-    // and validated like X, and so is Sickening Dreams' "discard X cards",
-    // even for a free cast. Thieving Skydiver's "Kicker {X}. X can't be 0."
-    // likewise announces X unless kicker was declined.
-    let replicate = crate::eternal_premodern_p1b_v1::statics::announces_discard_x(def)
-        || announces_additional_cost_count(def);
+    let additional_x = CastXCost::of(def, false) != CastXCost::Mana;
     let kicker_x_active = kicker_has_x(def) && pending.kicked != Some(false);
     let airbent_cast = cfg!(feature = "eternal-fixtures")
         && pending.origin_zone == Zone::Exile
@@ -17852,24 +19836,31 @@ pub(crate) fn validate_pending_cast(
             pending.spell,
             pending.controller,
         );
-    let expected_seed_x: Option<u8> = if !replicate
-        && !kicker_x_active
-        && (resolution_cast_v1::free_cast(state, pending.spell)
-            || airbent_cast
-            || (def.cost.x_count == 0
-                && supported_bestow(def).is_none_or(|bestow| bestow.cost.x_count == 0)))
-    {
-        Some(0)
-    } else {
-        None
-    };
+    let citadel_cast = cfg!(feature = "eternal-fixtures")
+        && pending.origin_zone == Zone::Library
+        && crate::eternal_e5a_v1::permissions::citadel_cast(
+            state,
+            pending.spell,
+            pending.controller,
+        );
+    let route_fixes_x = resolution_cast_v1::free_cast(state, pending.spell)
+        || airbent_cast
+        || citadel_cast
+        || pending.hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost);
+    let expected_seed_x =
+        CastXCost::of(def, pending.kicked != Some(false)).seed(def, route_fixes_x);
     if let Some(cost) = selected_cost {
-        if cost.x_count == 0 && !replicate && !kicker_x_active {
+        // A route-fixed X is known during announcement, before targets
+        // (CR 601.2b-d). Only a player-selected X advances the X menu.
+        if (cost.x_count == 0 || route_fixes_x) && !additional_x && !kicker_x_active {
             if pending.selected_x_v59() != Some(0) {
                 return Err("non-X cast carries a noncanonical X stage".to_string());
             }
+            if crate::standard_cards_v1::minimum_x(def, &pending.targets_chosen, state) > 0 {
+                return Err("pending cast targets require X greater than zero".to_string());
+            }
         } else if cost.x_count > max_supported_x_symbols()
-            || ((replicate || kicker_x_active) && cost.x_count != 0)
+            || ((additional_x || kicker_x_active) && cost.x_count != 0)
         {
             return Err("pending cast has an unsupported number of X symbols".to_string());
         } else if kicker_x_active && pending.kicked.is_none() {
@@ -17877,6 +19868,19 @@ pub(crate) fn validate_pending_cast(
                 return Err("pending cast chose X before choosing kicker".to_string());
             }
         } else if let Some(x_value) = pending.selected_x_v59() {
+            if u16::from(crate::standard_cards_v1::minimum_x(
+                def,
+                &pending.targets_chosen,
+                state,
+            )) > x_value
+            {
+                return Err("pending cast chose X below its targets' minimum".to_string());
+            }
+            if additional_x
+                && forced_cast_x(pending, def, state).is_some_and(|forced| forced != x_value)
+            {
+                return Err("announced X disagrees with its defining cost".into());
+            }
             if !crate::eternal_pauper_e8b_v1::splice_code_valid_for_hand(
                 def,
                 pending.spell,
@@ -18001,16 +20005,6 @@ pub(crate) fn validate_pending_cast(
     } else {
         Some(0)
     };
-    // Bolas's Citadel: a spell cast from the library this way pays life
-    // rather than its mana cost, so its own alternative cost (Force of Will's)
-    // is no choice; `begin_cast_ex` seeds the normal mode for it.
-    let citadel_cast = cfg!(feature = "eternal-fixtures")
-        && pending.origin_zone == Zone::Library
-        && crate::eternal_e5a_v1::permissions::citadel_cast(
-            state,
-            pending.spell,
-            pending.controller,
-        );
     let has_cast_mode_choice = def.alt_cost.is_some()
         && crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_none()
         && !citadel_cast
@@ -18176,6 +20170,21 @@ pub(crate) fn validate_pending_cast(
             return Err("pending cast discard binding or stage changed".to_string());
         }
     }
+    if method == CastMethodV4::Escape && standard_cast_convoke::active(state, pending) {
+        let tapped = pending.convoke_finished || !pending.convoke_chosen.is_empty();
+        if pending.sacrifice_chosen.len() < interactive_object_cost_needed {
+            if tapped {
+                return Err("Escape convokers chosen before graveyard payment".into());
+            }
+        } else if !tapped
+            && pending.selected_x_v59().is_some_and(|x| {
+                pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
+                    .is_none()
+            })
+        {
+            return Err("Escape tap selection has no payable completion".into());
+        }
+    }
     standard_cast_convoke::validate(state, pending)?;
     Ok(())
 }
@@ -18313,101 +20322,84 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             }
         }
     }
+    // Kicker precedes targeting. A branch must support both a cast quote
+    // and a complete target assignment before it can enter the menu.
+    if def.kicker_cost.is_some() && pending.kicked.is_none() {
+        let can_decline = validate_kicker_branch(state, def, &pending, false).is_ok();
+        let can_pay = validate_kicker_branch(state, def, &pending, true).is_ok();
+
+        // The variable-target successor uses this decision to bind its
+        // cardinality contract, including when only the paid route exists.
+        if can_pay && def.target_spec == TargetSpec::KickerControlledCreatures {
+            return Some(Decision::ChooseVariableCastKicker {
+                player: pending.controller,
+                spell: pending.spell,
+                can_decline,
+            });
+        }
+
+        let kicked = match (can_decline, can_pay) {
+            (true, true) => {
+                return Some(Decision::ChooseKicker {
+                    player: pending.controller,
+                    spell: pending.spell,
+                });
+            }
+            (true, false) => false,
+            (false, true) => true,
+            (false, false) => {
+                let cast_method = finalized_cast_method(&pending, staged_method, def);
+                let pending = state.engine.pending_cast.take().unwrap();
+                abort_cast(state, pending, cast_method);
+                return None;
+            }
+        };
+        record_kicker_choice(state, def, kicked);
+        return drain_pending_cast_or_decide(state);
+    }
+
     // Ordinary, Flashback, and Plotted casts are pre-filtered before they
     // reach `begin_cast`, but Madness intentionally bypasses that offer-time
     // gate and restored snapshots are untrusted. Re-check the complete
     // mandatory target assignment against the announcing spell's real
     // self-excluding stack state, and revert any impossible announcement
     // instead of exposing an empty targeting decision.
-    let targeting_can_complete = if pending.kicked.is_none() && def.kicked_target_spec.is_some() {
-        kicker_targets_complete(state, def, &pending, false)
-            || (kicker_targets_complete(state, def, &pending, true)
-                && pending_cast_quote_v1(def, &pending, CastMethodV4::Normal, true, 0, state)
-                    .is_some())
-    } else {
-        match pending.mode_chosen {
-            Some(mode) => selected_spell_target_spec(def, mode, pending.kicked == Some(true))
-                .is_some_and(|spec| {
-                    let legal_completion = target_prefix_can_complete_for_controller_and_source(
+    let targeting_can_complete = match pending.mode_chosen {
+        Some(mode) => selected_spell_target_spec(def, mode, pending.kicked == Some(true))
+            .is_some_and(|spec| {
+                let legal_completion = target_prefix_can_complete_for_controller_and_source(
+                    spec,
+                    &pending.targets_chosen,
+                    pending.controller,
+                    targeting_source_for_pending_cast(state, &pending),
+                    state,
+                );
+                legal_completion
+                    && fixed_x_target_prefix_can_complete(
+                        def,
+                        &pending,
                         spec,
                         &pending.targets_chosen,
-                        pending.controller,
-                        targeting_source_for_object(state, pending.spell),
                         state,
-                    );
-                    legal_completion
-                        && (!normal_cast_cost_depends_on_targets(def)
-                            || cast_target_prefix_is_payable(
-                                def,
-                                pending.spell,
-                                spec,
-                                pending.controller,
-                                &pending.targets_chosen,
-                                state,
-                                pending_quote_route(&pending, state),
-                            ))
-                }),
-            None => !viable_pending_spell_forms(def, &pending, state).is_empty(),
-        }
+                    )
+                    && (!normal_cast_cost_depends_on_targets(def)
+                        || cast_target_prefix_is_payable(
+                            def,
+                            pending.spell,
+                            spec,
+                            pending.controller,
+                            &pending.targets_chosen,
+                            state,
+                            pending_quote_route(&pending, state),
+                        ))
+            }),
+        None => !viable_pending_spell_forms(def, &pending, state).is_empty(),
     };
     if !targeting_can_complete {
         let cast_method = finalized_cast_method(&pending, staged_method, def);
         let pending = state.engine.pending_cast.take().unwrap();
         abort_cast(state, pending, cast_method);
         return None;
-    }
-
-    // Kicker precedes targets and modes and is offered when the selected
-    // spell form can pay for it together with the base cost.
-    if def.kicker_cost.is_some() && pending.kicked.is_none() {
-        let method = if crate::eternal_premodern_p2b_v1::is_thornscape(def) {
-            finalized_cast_method(&pending, staged_method, def)
-        } else {
-            CastMethodV4::Normal
-        };
-        let payable =
-            pending_cast_quote_v1(def, &pending, method, true, kicker_min_x(def, true), state)
-                .is_some();
-        if payable
-            && def.kicked_target_spec.is_some()
-            && !kicker_targets_complete(state, def, &pending, false)
-        {
-            state.engine.pending_cast.as_mut().unwrap().kicked = Some(true);
-            return drain_pending_cast_or_decide(state);
-        }
-        if payable {
-            if def.target_spec == TargetSpec::KickerControlledCreatures {
-                return Some(Decision::ChooseVariableCastKicker {
-                    player: pending.controller,
-                    spell: pending.spell,
-                    can_decline: !legal_targets_for_controller_from_source(
-                        def.target_spec,
-                        &[],
-                        pending.controller,
-                        targeting_source_for_object(state, pending.spell),
-                        state,
-                    )
-                    .is_empty(),
-                });
-            }
-            return Some(Decision::ChooseKicker {
-                player: pending.controller,
-                spell: pending.spell,
-            });
-        }
-        if def.target_spec == TargetSpec::KickerControlledCreatures {
-            state
-                .objects
-                .get_mut(pending.spell)
-                .v4
-                .variable_targeting_kicked = Some(false);
-        }
-        let pending_mut = state.engine.pending_cast.as_mut().unwrap();
-        pending_mut.kicked = Some(false);
-        if kicker_has_x(def) && pending_mut.selected_x_v59().is_none() {
-            pending_mut.set_selected_x_v59(0);
-        }
-        return drain_pending_cast_or_decide(state);
     }
 
     if crate::eternal_premodern_p2b_v1::is_thornscape(def)
@@ -18481,7 +20473,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             return None;
         }
         if viable_modes.len() == 1 && !state.engine.spellbench_neutral_v1.choices {
-            state.engine.pending_cast.as_mut().unwrap().mode_chosen = Some(viable_modes[0]);
+            select_pending_spell_mode(state, viable_modes[0]);
             return drain_pending_cast_or_decide(state);
         }
         return Some(Decision::ChooseSpellMode {
@@ -18574,6 +20566,8 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             free_cast_projection_quote(def, &paying, kicked, state)
         };
         let free = !overload
+            && (CastXCost::of(def, kicked) != CastXCost::Mana
+                || crate::standard_cards_v1::minimum_x(def, &pending.targets_chosen, state) == 0)
             && pending_cast_quote_v1(
                 def,
                 &pending,
@@ -18651,29 +20645,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             return None;
         }
         if candidates.len() <= 1 && !state.engine.spellbench_neutral_v1.choices {
-            // No real choice for *this single pick* (0 or 1 legal
-            // candidate) -- auto-resolve just this one and let the next
-            // loop pass re-derive whether the *following* pick (if any)
-            // is still real. Deliberately per-pick, not "auto-resolve the
-            // whole remaining batch whenever candidates.len() <=
-            // remaining": empirically, the reference always logs a real
-            // decision for every pick whose own candidate pool has 2+
-            // legal choices, even when the *aggregate* choice is forced
-            // (e.g. exactly 2 Mountains for Fireblast's 2-land cost still
-            // logs one real 2-candidate pick before the final,
-            // now-1-candidate pick goes silent) -- root-caused against the
-            // v4 corpus's own `(candidate_count...)` sequence per Fireblast/
-            // Lava Dart episode (e.g. Fireblast's dominant shape is exactly
-            // 2 post-target records, `(target=N, sac1=2)`, never a 3rd
-            // `sac2=1` record; Lava Dart with exactly 1 controlled Mountain
-            // logs *zero* post-target records at all -- both match "ask
-            // until this pick's own pool is <= 1", not "ask until the
-            // aggregate is forced"). A first version of this auto-resolve
-            // used the aggregate `candidates.len() <= remaining` test and
-            // silently over-suppressed exactly this shape (verified against
-            // `game_20260713_002152_0008.txt` decision 42: kernel skipped
-            // straight past a real 2-candidate Fireblast sacrifice pick the
-            // trace logs).
+            // Stage this pick using the same single-candidate rule as filtered sacrifices.
             state
                 .engine
                 .pending_cast
@@ -18815,6 +20787,9 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                 abort_cast(state, pending, cast_method);
                 return None;
             }
+            // Exactly two Mountains still produce a choice for the first Fireblast pick.
+            // The reference replay game_20260713_002152_0008.txt, decision 42,
+            // suppresses only the last pick, when it has a single candidate.
             if candidates.len() <= 1 && !state.engine.spellbench_neutral_v1.choices {
                 if let Some(&object) = candidates.first() {
                     mandatory_cast_cost_v1::bind_creature(state, &pending, object)
@@ -18834,21 +20809,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                 source: pending.spell,
                 cost_kind: match filter {
                     PermanentFilter::Creature => CostKind::SacrificeCreatures,
-                    PermanentFilter::Artifact
-                    | PermanentFilter::AnotherArtifact
-                    | PermanentFilter::NontokenArtifactV1 => CostKind::SacrificeArtifacts,
-                    PermanentFilter::ArtifactOrCreature
-                    | PermanentFilter::Token
-                    | PermanentFilter::AnotherWithSubtype(_)
-                    | PermanentFilter::WithSubtypeV1(_)
-                    | PermanentFilter::GreenCreatureV1
-                    | PermanentFilter::BlueV1 => CostKind::SacrificePermanents,
-                    PermanentFilter::NonlandV1 | PermanentFilter::AnotherArtifactOrCreatureV1 => {
-                        CostKind::SacrificePermanents
-                    }
-                    PermanentFilter::Land
-                    | PermanentFilter::DesertV1
-                    | PermanentFilter::ForestOrPlainsV1 => CostKind::SacrificeLands,
+                    _ => cost_kind_for_permanent_filter(filter),
                 },
                 remaining,
                 candidates,
@@ -19653,6 +21614,11 @@ pub(crate) fn validate_pending_activation(
     {
         return Err("activation condition is not met".to_string());
     }
+    // Waterbend: the menu's waterbend tap cap binds every pending waterbend
+    // payment too, before taps are offered or paid.
+    if !crate::waterbend_v1::taps_within_cap(state, pending.source, ability.cost) {
+        return Err("pending waterbend payment taps more than its cap".to_string());
+    }
     if ability.target_spec != pending.target_spec {
         return Err("pending activation target specification changed".to_string());
     }
@@ -20013,46 +21979,174 @@ pub(crate) fn validate_pending_activation(
     Ok(())
 }
 
-/// If there are pending triggers, either auto-places a singleton group (no
-/// real choice to make) or returns `Decision::OrderTriggers` for a group of
-/// 2+ sharing a controller.
+enum TriggerPlacementChoice {
+    Order(usize),
+    DistributeCounters,
+    Mode(Vec<(TargetSpec, EffectOp)>),
+    Targets { remaining: u8, can_finish: bool },
+}
+
+/// The length of the leading same-controller group while it still needs
+/// ordering.
+fn pending_trigger_order_group(state: &GameState) -> Option<usize> {
+    let group = &state.engine.pending_triggers;
+    let first = group.first()?;
+    let group_len = group
+        .iter()
+        .take_while(|trigger| trigger.controller == first.controller)
+        .count();
+    let unordered = group[..group_len]
+        .iter()
+        .any(|trigger| !trigger.placement_ordered);
+    (group_len >= 2 && unordered).then_some(group_len)
+}
+
+fn pending_trigger_placement_choice(state: &GameState) -> Option<TriggerPlacementChoice> {
+    if let Some(group_len) = pending_trigger_order_group(state) {
+        return Some(TriggerPlacementChoice::Order(group_len));
+    }
+    let first = state.engine.pending_triggers.first()?;
+    // Every later choice reads the leading trigger's restored spec. Only an
+    // authenticated trigger poses one, so an unordered trigger or a spec its
+    // definition does not own (spell-only, or past any printed cardinality)
+    // never reaches `target_count`; the callers refuse it.
+    validate_pending_trigger(state, first).ok()?;
+    if counter_distribution_v1::waiting(first) {
+        return Some(TriggerPlacementChoice::DistributeCounters);
+    }
+    if let Some(modes) = pending_trigger_modes(state, first) {
+        return Some(TriggerPlacementChoice::Mode(modes));
+    }
+    let need = target_count(first.target_spec);
+    (first.targets.len() < usize::from(need)).then(|| TriggerPlacementChoice::Targets {
+        remaining: need - first.targets.len() as u8,
+        can_finish: first.targets.len() >= usize::from(target_min_count(first.target_spec)),
+    })
+}
+
+/// The decisions `advance_until_decision` serves ahead of trigger placement
+/// that can be pending together with a placement batch. While one is pending
+/// it is the decision: the batch waits and no placement action answers it.
+fn trigger_placement_waits_for_action(state: &GameState) -> bool {
+    state.engine.pending_land_play.is_some()
+        // Shockland, Multiversal Passage and other as-enters choices, and the
+        // first-draw Miracle reveal (eternal waves).
+        || (cfg!(feature = "eternal-fixtures")
+            && crate::eternal_cards_v1::e3::entry_choice_pending(state))
+        || state.engine.pending_spell_copy.is_some()
+        || state.engine.pending_effect.is_some()
+        || state.engine.pending_discard.is_some()
+        || state.engine.pending_cast.is_some()
+        || state.engine.pending_activation.is_some()
+        || state.engine.pending_optional_cost.is_some()
+        || state.engine.pending_optional_cost_sacrifice.is_some()
+}
+
+/// The decisions `advance_until_decision` serves ahead of trigger placement.
+/// While one is pending it is the decision, never a placement choice.
+fn decision_precedes_trigger_placement(state: &GameState) -> bool {
+    crate::graveyard_order_v1::owns_operation(state)
+        || crate::graveyard_order_v1::paused(state)
+        || crate::linked_aura_operation_v1::has_pending(state)
+        || crate::twinflame_tyrant_v1::combat::has_pending(state)
+        || crate::london_mulligan_v1::has_pending(state)
+        || crate::eternal_opening_v1::owns_action(state)
+        || state.leyline_opening_v1.is_some()
+        || (!crate::eternal_opening_v1::enabled(state)
+            && crate::leyline_axe_v1::requires_initial_advance(state).unwrap_or(true))
+        || (!state.engine.time_stop_v1.is_empty() && !time_stop_v1::at_priority(state))
+        || (!state.engine.ordinary_cleanup_v1.is_empty()
+            && !ordinary_cleanup_v1::at_priority(state))
+        || state.pending_legend_rule_v1.is_some()
+        || crate::attack_target_v1::has_pending(state)
+        || crate::combat_damage_v1::has_pending_assignment(state)
+        || !matches!(muldrotha_v1::decision(state), Ok(None))
+        || trigger_placement_waits_for_action(state)
+}
+
+/// The placement marks of the whole pending batch. Collection and every
+/// later append (APNAP batching, captures carried into a checkpoint) add only
+/// unmarked, untargeted triggers. Ordering marks the leading same-controller
+/// group at once (`apply_order_triggers`); otherwise only the lone leading
+/// trigger is marked as it is placed (`drain_pending_triggers_or_decide`).
+/// Modes, counters and targets are chosen only for the marked leading trigger
+/// (`apply_choose_target`, `finish_optional_trigger_targets`), which then
+/// leaves the batch (`push_trigger_onto_stack`, or 603.3d removal). Captures
+/// made while it is put on the stack wait outside `pending_triggers`. So the
+/// leading group is uniformly marked, nothing after it is marked, and only a
+/// marked leading trigger carries targets.
+fn validate_trigger_placement_group(state: &GameState) -> Result<(), String> {
+    let triggers = &state.engine.pending_triggers;
+    let Some(first) = triggers.first() else {
+        return Ok(());
+    };
+    let group_len = triggers
+        .iter()
+        .take_while(|trigger| trigger.controller == first.controller)
+        .count();
+    let (group, rest) = triggers.split_at(group_len);
+    if group
+        .iter()
+        .any(|trigger| trigger.placement_ordered != first.placement_ordered)
+    {
+        return Err("a pending trigger group is only partly ordered".into());
+    }
+    if rest.iter().any(|trigger| trigger.placement_ordered) {
+        return Err("a pending trigger after the leading group is already ordered".into());
+    }
+    let targeted = |trigger: &PendingTrigger| {
+        !trigger.targets.is_empty() || !trigger.target_contracts.is_empty()
+    };
+    if (!first.placement_ordered && targeted(first)) || triggers[1..].iter().any(targeted) {
+        return Err("only the ordered leading pending trigger may carry targets".into());
+    }
+    Ok(())
+}
+
+/// Place a checkpoint's triggers in APNAP order, pausing for its choices.
 fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
     loop {
         if state.engine.pending_triggers.is_empty() {
-            // Targeting markers created while putting the just-drained batch
-            // on the stack can create Ward triggers. They form a fresh
-            // trigger-placement checkpoint only after the prior APNAP batch
-            // is fully placed, so collect them here rather than interleaving
-            // them with an older same-controller group.
-            if state.engine.event_log.is_empty() {
+            // CR 603.3b: targets announced during placement can generate
+            // immediate captures and event-matched triggers (such as Ward).
+            // Both belong to the next SBA and APNAP checkpoint.
+            if state.engine.event_log.is_empty()
+                && state.engine.waiting_placement_triggers.is_empty()
+            {
                 return None;
             }
-            collect_and_queue_triggers(state);
+            let waiting = state.engine.waiting_placement_triggers.take();
+            if waiting.is_empty() {
+                collect_and_queue_triggers(state);
+            } else {
+                state.engine.pending_triggers =
+                    trigger::collect_and_process_with_waiting(state, waiting);
+            }
+            if let Some(decision) = check_game_over(state) {
+                return Some(decision);
+            }
+            if let Some((mechanic, source)) = state.engine.halted {
+                return Some(Decision::Halted { mechanic, source });
+            }
             if state.engine.pending_triggers.is_empty() {
                 return None;
             }
         }
-        let first = state.engine.pending_triggers[0].clone();
-        let controller = first.controller;
-        let group_len = state
-            .engine
-            .pending_triggers
-            .iter()
-            .take_while(|trigger| trigger.controller == controller)
-            .count();
-        let group_is_ordered = state.engine.pending_triggers[..group_len]
-            .iter()
-            .all(|trigger| trigger.placement_ordered);
-
-        if group_len >= 2 && !group_is_ordered {
+        if validate_trigger_placement_group(state).is_err() {
+            let source = state.engine.pending_triggers[0].source;
+            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+            return Some(Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source,
+            });
+        }
+        if let Some(group_len) = pending_trigger_order_group(state) {
             return Some(Decision::OrderTriggers {
-                player: controller,
+                player: state.engine.pending_triggers[0].controller,
                 pending: state.engine.pending_triggers[..group_len].to_vec(),
             });
         }
-        if group_len == 1 && !first.placement_ordered {
-            state.engine.pending_triggers[0].placement_ordered = true;
-        }
+        state.engine.pending_triggers[0].placement_ordered = true;
 
         let pending = state.engine.pending_triggers[0].clone();
         if let Err(_error) = validate_pending_trigger(state, &pending) {
@@ -20067,16 +22161,21 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
                 source: pending.source,
             });
         }
-        if let Some(decision) = counter_distribution_v1::decision(state, &pending) {
-            return Some(decision);
-        }
-        if let Some(modes) = pending_trigger_modes(state, &pending) {
-            return Some(Decision::ChooseTriggerMode {
-                player: pending.controller,
-                source: pending.source,
-                mode_count: modes.len() as u8,
-                legal_modes: legal_pending_trigger_modes(state, &pending, &modes),
-            });
+        // Marked and authenticated: the remaining choice reads a valid spec.
+        let choice = pending_trigger_placement_choice(state);
+        match &choice {
+            Some(TriggerPlacementChoice::DistributeCounters) => {
+                return counter_distribution_v1::decision(state, &pending);
+            }
+            Some(TriggerPlacementChoice::Mode(modes)) => {
+                return Some(Decision::ChooseTriggerMode {
+                    player: pending.controller,
+                    source: pending.source,
+                    mode_count: modes.len() as u8,
+                    legal_modes: legal_pending_trigger_modes(state, &pending, modes),
+                });
+            }
+            _ => {}
         }
         if !pending_trigger_targets_can_complete(&pending, state) {
             // 603.3d at the actual placement checkpoint: legality can change
@@ -20101,47 +22200,15 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
             state.engine.pending_triggers.remove(0);
             continue;
         }
-        let need = target_count(pending.target_spec);
-        if pending.targets.len() < usize::from(need) {
-            let trigger_source = pending_trigger_targeting_source(&pending, state);
-            if !target_prefix_can_complete_for_controller_and_source(
-                pending.target_spec,
-                &pending.targets,
-                pending.controller,
-                trigger_source,
-                state,
-            ) {
-                // 603.3c: if all of a triggered ability's targets are
-                // illegal (here: none were ever legal, e.g. every creature
-                // on the battlefield has protection from this monocolored
-                // source), the ability is removed instead of being put on
-                // the stack -- it does nothing. Drop it and keep draining
-                // rather than exposing an impossible `Decision::
-                // ChooseTargets` (empty `legal_targets`, `can_finish:
-                // false`), which `drain_pending_cast_or_decide`'s matching
-                // `targeting_can_complete`/`abort_cast` guard already
-                // avoids for spell casts.
-                if crate::stromkirk_dispatch_v1::unavailable(state, &pending).is_err()
-                    || crate::ashroot_dispatch_v2::unavailable(state, &pending).is_err()
-                    || crate::raid_entry_custody_v1::record_drop(state, &pending).is_err()
-                    || crate::fiendish_panda_v1::custody::unavailable(state, &pending).is_err()
-                {
-                    state.engine.halted = Some((
-                        UnsupportedMechanic::InvalidEffectContinuation,
-                        pending.source,
-                    ));
-                    return Some(Decision::Halted {
-                        mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-                        source: pending.source,
-                    });
-                }
-                state.engine.pending_triggers.remove(0);
-                continue;
-            }
+        if let Some(TriggerPlacementChoice::Targets {
+            remaining,
+            can_finish,
+        }) = choice
+        {
             return Some(Decision::ChooseTargets {
                 player: pending.controller,
                 spell: pending.source,
-                remaining: need - pending.targets.len() as u8,
+                remaining,
                 legal_targets: completable_next_targets_for_controller_and_source(
                     pending.target_spec,
                     &pending.targets,
@@ -20149,8 +22216,7 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
                     pending_trigger_targeting_source(&pending, state),
                     state,
                 ),
-                can_finish: pending.targets.len()
-                    >= usize::from(target_min_count(pending.target_spec)),
+                can_finish,
             });
         }
 
@@ -20193,57 +22259,21 @@ fn pending_trigger_modes(
 /// trigger from the identical semantic variant emitted during `pending_cast`
 /// (`Decision::ChooseSpellMode`).
 pub(crate) fn pending_trigger_choose_mode_active_v1(state: &GameState) -> bool {
-    if crate::graveyard_order_v1::owns_operation(state)
-        || crate::graveyard_order_v1::paused(state)
-        || crate::linked_aura_operation_v1::has_pending(state)
-        || crate::twinflame_tyrant_v1::combat::has_pending(state)
-        || check_game_over(state).is_some()
+    if check_game_over(state).is_some()
         || state.engine.halted.is_some()
-        || crate::london_mulligan_v1::has_pending(state)
-        || crate::eternal_opening_v1::owns_action(state)
-        || state.leyline_opening_v1.is_some()
-        || (!crate::eternal_opening_v1::enabled(state)
-            && crate::leyline_axe_v1::requires_initial_advance(state).unwrap_or(true))
-        || (!state.engine.time_stop_v1.is_empty() && !time_stop_v1::at_priority(state))
-        || (!state.engine.ordinary_cleanup_v1.is_empty()
-            && !ordinary_cleanup_v1::at_priority(state))
-        || state.pending_legend_rule_v1.is_some()
-        || crate::attack_target_v1::has_pending(state)
-        || crate::combat_damage_v1::has_pending_assignment(state)
-        || !matches!(muldrotha_v1::decision(state), Ok(None))
-        || state.engine.pending_land_play.is_some()
-        || state.engine.pending_spell_copy.is_some()
-        || state.engine.pending_effect.is_some()
-        || state.engine.pending_discard.is_some()
-        || state.engine.pending_cast.is_some()
-        || state.engine.pending_activation.is_some()
-        || state.engine.pending_optional_cost.is_some()
-        || state.engine.pending_optional_cost_sacrifice.is_some()
+        || decision_precedes_trigger_placement(state)
     {
-        return false;
-    }
-    #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_cards_v1::e3::entry_choice_decision(state).is_some() {
         return false;
     }
     let Some(first) = state.engine.pending_triggers.first() else {
         return false;
     };
-    let group_len = state
-        .engine
-        .pending_triggers
-        .iter()
-        .take_while(|trigger| trigger.controller == first.controller)
-        .count();
-    if !state.engine.pending_triggers[..group_len]
-        .iter()
-        .all(|trigger| trigger.placement_ordered)
-        || validate_pending_trigger(state, first).is_err()
-        || counter_distribution_v1::waiting(first)
-    {
-        return false;
-    }
-    pending_trigger_modes(state, first).is_some()
+    first.placement_ordered
+        && validate_pending_trigger(state, first).is_ok()
+        && matches!(
+            pending_trigger_placement_choice(state),
+            Some(TriggerPlacementChoice::Mode(_))
+        )
 }
 
 fn legal_pending_trigger_modes(
@@ -20402,7 +22432,7 @@ fn log_final_targeting_events(
             matches.len()
         ));
     };
-    validated_stack_item_target_spec(item, state)?;
+    validated_stack_item_target_spec_inner(item, state, false)?;
     if item.targets.len() != item.v4.target_contracts.len() {
         return Err("final targeting vectors no longer have parallel contracts".to_string());
     }
@@ -20679,7 +22709,7 @@ fn validate_pending_trigger_for_stack(
     // producer/source/target metadata is still fully definition-validated.
     // Only this private placement probe uses the metadata path.
     validate_spell_stack_source(state, &candidate)?;
-    validated_stack_item_target_metadata(&candidate, state, false)?;
+    validated_stack_item_target_metadata(&candidate, state, false, false)?;
     Ok(())
 }
 
@@ -20757,6 +22787,7 @@ pub(crate) fn validate_pending_trigger_identity(
 }
 
 fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(), String> {
+    let remaining_batch = state.engine.pending_triggers.len();
     validate_pending_trigger_for_stack(state, &t)?;
     let madness_source_contract = t
         .is_madness_offer
@@ -20968,6 +22999,28 @@ fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(
         crate::authority_of_the_consuls_v1::publish(state, &published)?;
     }
     let finalized = state.stack.last().expect("trigger just published").clone();
+    if !finalized.madness_offer {
+        let capture_source = finalized
+            .v4
+            .ability_source_contract
+            .map(|contract| ObjectLinkV4 {
+                object: contract.source,
+                zone_change_count: contract.zone_change_count,
+            })
+            .or_else(|| {
+                finalized.v4.source_contract.map(|contract| ObjectLinkV4 {
+                    object: contract.source,
+                    zone_change_count: contract.zone_change_count,
+                })
+            });
+        if let Some(capture_source) = capture_source {
+            crate::text_color_change_v1::capture_for_stack_item(
+                state,
+                stack_item_id,
+                capture_source,
+            );
+        }
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::dungeons::occurrences::publish(state, &finalized)?;
     crate::drake_hatcher_v1::custody::publish(state, &finalized)?;
@@ -20990,6 +23043,14 @@ fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(
     crate::stromkirk_dispatch_v1::publish(state, &finalized)?;
     crate::drakuseth_damage_source_v76::publish(state, stack_item_id)?;
     crate::extra_turn_v1::record_trigger_publication(state, &finalized);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::copy_entry_v1::record_triggered_ability(state, &finalized)?;
+    // Immediate capture hooks append to the queue. Preserve the exact
+    // remaining batch and carry those captures into the next checkpoint.
+    state
+        .engine
+        .waiting_placement_triggers
+        .extend(state.engine.pending_triggers.drain(remaining_batch..));
     // 117.3c/117.5: placing triggers precedes priority; it does not change
     // the player who would have received it (including an off-turn caster).
     // Clear the pass streak without bumping `priority_round`: this is not
@@ -21858,7 +23919,15 @@ pub(crate) fn validated_stack_item_target_spec(
     item: &StackItem,
     state: &GameState,
 ) -> Result<Option<TargetSpec>, String> {
-    validate_spell_stack_source(state, item)?;
+    validated_stack_item_target_spec_inner(item, state, true)
+}
+
+fn validated_stack_item_target_spec_inner(
+    item: &StackItem,
+    state: &GameState,
+    require_publication: bool,
+) -> Result<Option<TargetSpec>, String> {
+    validate_spell_stack_source_inner(state, item, require_publication)?;
     crate::lathril_receipts_v1::validate_live(state, item)?;
     if crate::event::lathril_item_selected_v1(state, item) {
         crate::event::validate_published_lathril_v1(state, item)?;
@@ -21870,7 +23939,7 @@ pub(crate) fn validated_stack_item_target_spec(
     crate::ajani_full_v42::lifecycle::validate_item(state, item)?;
     crate::krenko_v1::validate_item(state, item)?;
     crate::fishing_pole_v39::lifecycle::validate_item(state, item)?;
-    validated_stack_item_target_metadata(item, state, true)
+    validated_stack_item_target_metadata(item, state, true, require_publication)
 }
 
 /// Pure metadata portion shared by the private prospective placement probe.
@@ -21879,6 +23948,7 @@ fn validated_stack_item_target_metadata(
     item: &StackItem,
     state: &GameState,
     require_publication: bool,
+    require_targeting_events: bool,
 ) -> Result<Option<TargetSpec>, String> {
     if !item.v4.full_text_activation_v1.is_empty() && item.kind != StackItemKind::ActivatedAbility {
         return Err("full-text producer belongs only to an activated ability".into());
@@ -22101,6 +24171,178 @@ fn validated_stack_item_target_metadata(
     if !cardinality_complete || item.v4.target_contracts.len() != item.targets.len() {
         return Err("stack target and contract cardinalities are malformed".to_string());
     }
+    if item.kind == StackItemKind::Spell {
+        // CR 107.3b, 601.2c, 608.2b: finalized X-bounded creature target spells
+        // (Blue Sun's Twilight, Dominate, and Kozilek's Command creature modes)
+        // must authenticate the targeted battlefield incarnation against
+        // announcement/retargeting (`CommittedEvent::Targeted`) and reject
+        // live same-incarnation targets whose MV exceeds X unless they were
+        // turned face up or transformed after targeting (CR 701.40b).
+        let validate_x_bounded_creature_slot = |slot: usize| -> Result<(), String> {
+            let Some(&Target::Object(target)) = item.targets.get(slot) else {
+                return Ok(());
+            };
+            let Some(&StackTargetContractV4::Object {
+                object: contract_object,
+                zone: Zone::Battlefield,
+                zone_change_count: contract_zcc,
+                ..
+            }) = item.v4.target_contracts.get(slot)
+            else {
+                return Ok(());
+            };
+            if contract_object != target {
+                return Err("stack target contract disagrees with target object".to_string());
+            }
+            let targeted_at = state
+                .engine
+                .event_history
+                .of_kinds_v2(&[EventKindV1::Targeted])
+                .filter_map(|(at, event)| match event {
+                    CommittedEvent::Targeted {
+                        target: targeted,
+                        target_zone_change_count,
+                        targeting_stack_item,
+                        ..
+                    } if (item.is_copy || *targeting_stack_item == item.v4.stack_item_id)
+                        && *targeted == target
+                        && *target_zone_change_count == contract_zcc =>
+                    {
+                        Some(at)
+                    }
+                    _ => None,
+                })
+                .next();
+            let live = state.objects.try_get(target);
+            let same_battlefield_incarnation = live.is_some_and(|obj| {
+                obj.zone == Zone::Battlefield && obj.zone_change_count == contract_zcc
+            });
+            if require_targeting_events && !item.is_copy {
+                let Some(t_at) = targeted_at else {
+                    return Err(
+                        "X-bounded creature target lacks announcement targeting event".to_string(),
+                    );
+                };
+                if !same_battlefield_incarnation {
+                    let departed_after = state
+                        .engine
+                        .event_history
+                        .range_v2((t_at + 1)..)
+                        .iter()
+                        .any(|event| {
+                            matches!(
+                                event,
+                                CommittedEvent::ZoneChange {
+                                    object,
+                                    from: Zone::Battlefield,
+                                    ..
+                                } if *object == target
+                            )
+                        });
+                    if !departed_after {
+                        return Err(
+                            "stale X-bounded creature target did not leave after targeting"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if same_battlefield_incarnation && object_mana_value(state, target) > item.v4.x_value {
+                let mv_changed_after_targeting = targeted_at.is_some_and(|t_at| {
+                    state
+                        .engine
+                        .event_history
+                        .range_v2((t_at + 1)..)
+                        .iter()
+                        .any(|event| {
+                            matches!(
+                                event,
+                                CommittedEvent::TurnedFaceUp {
+                                    object,
+                                    zone_change_count,
+                                } if *object == target && *zone_change_count == contract_zcc
+                            ) || matches!(
+                                event,
+                                CommittedEvent::Transformed { object, .. } if *object == target
+                            ) || matches!(
+                                event,
+                                CommittedEvent::Targeted {
+                                    target: other_target,
+                                    target_zone_change_count,
+                                    targeting_stack_item,
+                                    ..
+                                } if *other_target == target
+                                    && *target_zone_change_count == contract_zcc
+                                    && *targeting_stack_item != item.v4.stack_item_id
+                            ) || matches!(
+                                event,
+                                CommittedEvent::ZoneChange {
+                                    object,
+                                    from: Zone::Battlefield,
+                                    ..
+                                } if state
+                                    .objects
+                                    .try_get(*object)
+                                    .and_then(|o| {
+                                        crate::card_def::CARD_DEFS.get(usize::from(o.card_def))
+                                    })
+                                    .is_some_and(|d| d.name == "Assimilation Aegis")
+                            )
+                        })
+                });
+                if !mv_changed_after_targeting {
+                    return Err("stack target mana value exceeds announced X".to_string());
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(spell_obj) = state.objects.try_get(item.source) {
+            let def = &crate::card_def::CARD_DEFS[usize::from(spell_obj.card_def)];
+            if crate::standard_cards_v1::x_bounded_creature_target(def) {
+                validate_x_bounded_creature_slot(0)?;
+            }
+            #[cfg(feature = "eternal-fixtures")]
+            if def.name == "Kozilek's Command" {
+                match spec {
+                    TargetSpec::StandardV1(
+                        crate::standard_cards_v1::StandardTargetV1::PlayerThenCreatureV1,
+                    ) => validate_x_bounded_creature_slot(1)?,
+                    TargetSpec::StandardV1(
+                        crate::standard_cards_v1::StandardTargetV1::CreatureThenGraveyardCardsV1,
+                    ) => validate_x_bounded_creature_slot(0)?,
+                    _ => {}
+                }
+            }
+        }
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if item.kind == StackItemKind::Spell {
+        // CR 107.3b, 601.2d, 601.2f: finalized X-bounded target counts cannot
+        // exceed (or, for Fire Covenant's life-per-damage division, differ from)
+        // the spell's announced X.
+        let x_cardinality_ok = match spec {
+            TargetSpec::StandardV1(crate::standard_cards_v1::StandardTargetV1::C1cV1(
+                crate::eternal_cube_c1c_v1::targets::C1cTargetV1::CreaturePicksPerLifeV1,
+            )) => item.targets.len() == usize::from(item.v4.x_value),
+            TargetSpec::StandardV1(crate::standard_cards_v1::StandardTargetV1::C1bV1(
+                crate::eternal_cube_c1b_v1::targets::C1bTargetV1::ArtifactsAndEnchantmentsV1,
+            )) => item.targets.len() <= usize::from(item.v4.x_value),
+            TargetSpec::StandardV1(
+                crate::standard_cards_v1::StandardTargetV1::PlayerThenGraveyardCardsV1
+                | crate::standard_cards_v1::StandardTargetV1::CreatureThenGraveyardCardsV1,
+            ) => item.targets.len().saturating_sub(1) <= usize::from(item.v4.x_value),
+            spec if spec == crate::eternal_legacy_e9a_v1::targets::SHATTERSKULL_TARGET_SPEC => {
+                u16::from(
+                    crate::eternal_legacy_e9a_v1::targets::shatterskull_minimum_x(&item.targets),
+                ) <= item.v4.x_value
+            }
+            _ => true,
+        };
+        if !x_cardinality_ok {
+            return Err("stack target count disagrees with announced X".to_string());
+        }
+    }
     for (target_index, (&target, &contract)) in item
         .targets
         .iter()
@@ -22152,6 +24394,18 @@ fn validated_stack_item_target_metadata(
             )?
         {
             return Err("stack target contract is structurally malformed".to_string());
+        }
+        // A resolved permanent spell copy (a token) named on the battlefield
+        // carries the same immutable ancestry as a copy on the stack; the
+        // shared check validates its origin chain too.
+        if let StackTargetContractV4::Object {
+            object,
+            zone: Zone::Battlefield,
+            spell_copy_origin: Some(origin),
+            ..
+        } = contract
+        {
+            authenticate_resolved_permanent_copy(state, object, origin)?;
         }
         if let StackTargetContractV4::Object {
             object,
@@ -22211,23 +24465,25 @@ fn validated_stack_item_target_metadata(
     Ok(Some(spec))
 }
 
-pub(crate) fn stack_targets_still_legal(
+pub(crate) fn stack_target_legalities(
     item: &StackItem,
     state: &GameState,
-) -> Result<bool, String> {
+) -> Result<Vec<bool>, String> {
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::dungeons::occurrences::validate_stack_target_source(state, item)?;
     let Some(spec) = validated_stack_item_target_spec(item, state)? else {
-        return Ok(true);
+        return Ok(Vec::new());
     };
     if let Some(legal) = crate::eternal_vintage_e7b_v1::minsc::departed_target_legal(state, item)? {
         let [target] = item.targets.as_slice() else {
-            return Ok(false);
+            return Ok(vec![false]);
         };
         let [contract] = item.v4.target_contracts.as_slice() else {
-            return Ok(false);
+            return Ok(vec![false]);
         };
-        return Ok(legal && target_contract_matches_live(state, *target, *contract));
+        return Ok(vec![
+            legal && target_contract_matches_live(state, *target, *contract),
+        ]);
     }
     if item.kind == StackItemKind::ActivatedAbility
         && item.v4.granted_by.is_none()
@@ -22236,9 +24492,12 @@ pub(crate) fn stack_targets_still_legal(
             .ability_source_contract
             .is_some_and(|s| crate::zul_ashur_v1::owns_definition(s.card_def))
     {
-        return Ok(crate::zul_ashur_v1::target_legal(state, item));
+        return Ok(vec![crate::zul_ashur_v1::target_legal(state, item)]);
     }
     if spec == TargetSpec::CreatureThenUpToOneAttachedEquipment {
+        if item.targets.is_empty() {
+            return Ok(vec![false]);
+        }
         return Ok(crate::fiery_annihilation_v1::target_legalities(
             state,
             item.source,
@@ -22247,9 +24506,13 @@ pub(crate) fn stack_targets_still_legal(
             &item.v4.target_contracts,
         )
         .into_iter()
-        .any(|legal| legal));
+        .take(item.targets.len())
+        .collect());
     }
     if spec == TargetSpec::TwoCreaturesWithDifferentControllers {
+        if item.targets.is_empty() {
+            return Ok(vec![false]);
+        }
         return Ok(different_controller_creature_targets_are_legal(
             state,
             item.source,
@@ -22258,13 +24521,14 @@ pub(crate) fn stack_targets_still_legal(
             &item.v4.target_contracts,
         )
         .into_iter()
-        .any(|legal| legal));
+        .take(item.targets.len())
+        .collect());
     }
     if item.targets.is_empty() {
-        return Ok(true);
+        return Ok(Vec::new());
     }
     let mut chosen = Vec::with_capacity(item.targets.len());
-    let mut any_legal = false;
+    let mut legalities = Vec::with_capacity(item.targets.len());
     for (&target, &contract) in item.targets.iter().zip(&item.v4.target_contracts) {
         let same_incarnation = if crate::ashroot_animist_v1::owns_item(item) {
             target_contract_matches_live(
@@ -22357,6 +24621,7 @@ pub(crate) fn stack_targets_still_legal(
                         &chosen,
                         source_departed,
                         Some(source_contract),
+                        Some(item.v4.stack_item_id),
                         state,
                     )
                     .contains(&target)
@@ -22383,6 +24648,15 @@ pub(crate) fn stack_targets_still_legal(
                             power_lki: None,
                             other_than: None,
                             original_source_incarnation_only: false,
+                            text_color_origin: Some(
+                                crate::text_color_change_v1::TargetOriginV1::Object(ObjectLinkV4 {
+                                    object: item.source,
+                                    zone_change_count: state
+                                        .objects
+                                        .get(item.source)
+                                        .zone_change_count,
+                                }),
+                            ),
                         }),
                         StackItemKind::TriggeredAbility
                             if spell_sourced_trigger_targeting_source(item).is_some() =>
@@ -22394,7 +24668,9 @@ pub(crate) fn stack_targets_still_legal(
                                 .inline_effect
                                 .as_ref()
                                 .ok_or("triggered stack item lost its effect program")?;
-                            if crate::faebloom_trick_v43::capture_of(effect).is_some() {
+                            let trigger_source = if crate::faebloom_trick_v43::capture_of(effect)
+                                .is_some()
+                            {
                                 // This reflexive retains its genuine spell source contract.
                                 // Full metadata and capture authority were authenticated above.
                                 triggered_ability_targeting_source(state, item.source, None, effect)
@@ -22415,6 +24691,11 @@ pub(crate) fn stack_targets_still_legal(
                                     power_lki: None,
                                     other_than: None,
                                     original_source_incarnation_only: false,
+                                    text_color_origin: Some(
+                                        crate::text_color_change_v1::TargetOriginV1::Ability(
+                                            item.v4.stack_item_id,
+                                        ),
+                                    ),
                                 })
                             } else {
                                 triggered_ability_targeting_source(
@@ -22425,7 +24706,14 @@ pub(crate) fn stack_targets_still_legal(
                                     )?),
                                     effect,
                                 )
-                            }
+                            };
+                            trigger_source.map(|mut src| {
+                                src.text_color_origin =
+                                    Some(crate::text_color_change_v1::TargetOriginV1::Ability(
+                                        item.v4.stack_item_id,
+                                    ));
+                                src
+                            })
                         }
                         StackItemKind::MadnessOffer | StackItemKind::ActivatedAbility => {
                             unreachable!("handled or untargeted")
@@ -22436,14 +24724,79 @@ pub(crate) fn stack_targets_still_legal(
                 .contains(&target)
             }
         };
-        any_legal |= same_incarnation && legal_now;
+        legalities.push(same_incarnation && legal_now);
         chosen.push(target);
     }
-    // 608.2b: a spell with multiple targets is countered by the rules only
-    // when *all* targets are illegal. Its effect program remains responsible
-    // for ignoring each individually-illegal target (Searing Blaze already
-    // guards its creature leaf this way).
-    Ok(any_legal)
+    // 608.2b: return each target's resolution-time legality so callers can
+    // fizzle when all are illegal and authenticate copy-changed legal targets.
+    Ok(legalities)
+}
+
+pub(crate) fn stack_targets_still_legal(
+    item: &StackItem,
+    state: &GameState,
+) -> Result<bool, String> {
+    let legalities = stack_target_legalities(item, state)?;
+    Ok(legalities.is_empty() || legalities.iter().any(|&legal| legal))
+}
+
+/// Target slots whose live object became a copy or stopped being one before
+/// resolution (`live.card_def != contract.card_def`) and still satisfies the
+/// stack item's targeting restriction at resolution (CR 608.2b, 707.4, 400.7).
+pub(crate) fn copy_legal_targets_v1(
+    state: &GameState,
+    item: &StackItem,
+    legalities: &[bool],
+) -> Vec<u16> {
+    if !cfg!(feature = "eternal-fixtures") {
+        return Vec::new();
+    }
+    item.targets
+        .iter()
+        .zip(item.v4.target_contracts.iter())
+        .zip(legalities.iter().copied())
+        .enumerate()
+        .filter_map(|(index, ((&target, &contract), legal))| {
+            if !legal {
+                return None;
+            }
+            let (
+                Target::Object(object),
+                StackTargetContractV4::Object {
+                    object: bound,
+                    card_def,
+                    owner,
+                    zone_change_count,
+                    ..
+                },
+            ) = (target, contract)
+            else {
+                return None;
+            };
+            (bound == object
+                && state.objects.try_get(object).is_some_and(|live| {
+                    live.card_def != card_def
+                        && live.owner == owner
+                        && live.zone_change_count == zone_change_count
+                        && !crate::standard_cards_v1::active_aegis_copy(state, object)
+                        && crate::standard_cards_v1::had_card_def(
+                            state,
+                            object,
+                            zone_change_count,
+                            card_def,
+                        )
+                }))
+            .then(|| u16::try_from(index).expect("target slot fits u16"))
+        })
+        .collect()
+}
+
+pub(crate) fn copy_legal_targets_for_item_v1(
+    state: &GameState,
+    item: &StackItem,
+) -> Result<Vec<u16>, String> {
+    let legalities = stack_target_legalities(item, state)?;
+    Ok(copy_legal_targets_v1(state, item, &legalities))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22711,6 +25064,8 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
         state.stack.remove(position);
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
+        #[cfg(feature = "eternal-fixtures")]
+        crate::copy_entry_v1::record_ability_countered_if_relevant(state, &item);
         crate::fiend_artisan_receipts_v1::record_countered(state, &item);
         crate::etali_primal_storm_receipts_v1::record_countered(state, &item);
     }
@@ -22869,6 +25224,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     effect::kaito_cunning_v75::record_not_resolved(state, &item, true)?;
     effect::chandra_flameshaper_v1::record_not_resolved(state, &item, true)?;
     crate::source_power_activation_v1::finish(state, &item);
+    crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     crate::authority_of_the_consuls_v1::record_countered(state, &item);
     crate::cerberus_capture_v1::record_countered(state, &item);
     crate::librarian_activation_v1::record_countered(state, &item, librarian_counter_owner)?;
@@ -22894,6 +25250,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
 /// move normally; virtual spell copies cease without entering a card zone.
 fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result<(), String> {
     crate::librarian_activation_v1::finish(state, item);
+    crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     if item.inline_effect.is_some() || item.kind != StackItemKind::Spell {
         return Ok(());
     }
@@ -23088,6 +25445,28 @@ fn execute_resolving_program(
     frenzied_owner: Option<&effect::FrenziedGoblinResolutionOwnerV1>,
     extra_owners: ResolutionOwnersV1<'_>,
 ) -> ResolutionProgress {
+    crate::linked_aura_operation_v1::with_copy_resolution(state, item, Some(ctx), |state| {
+        execute_resolving_program_in_scope(
+            state,
+            item,
+            ctx,
+            program,
+            squad_owner,
+            frenzied_owner,
+            extra_owners,
+        )
+    })
+}
+
+fn execute_resolving_program_in_scope(
+    state: &mut GameState,
+    item: &StackItem,
+    ctx: &ExecCtx,
+    program: &EffectOp,
+    squad_owner: Option<&effect::SquadRallierResolutionOwnerV1>,
+    frenzied_owner: Option<&effect::FrenziedGoblinResolutionOwnerV1>,
+    extra_owners: ResolutionOwnersV1<'_>,
+) -> ResolutionProgress {
     let (gourmand_owner, crystal_owner, inspiration_owner, hunter_owner, native_row) = extra_owners;
     // Dredge (eternal wave E7b): a draw may be replaced by a choice, so a
     // drawing program runs in the resumable interpreter while one exists.
@@ -23189,10 +25568,18 @@ fn execute_resolving_program(
             resolution_cast_v1::restore_parent(state, published);
             ResolutionProgress::Suspended
         }
-        Ok(effect::ResumableProgress::Complete(_)) | Err(_) => {
+        Ok(effect::ResumableProgress::Complete(_)) => {
             state.stack.push(item.clone());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
+            ResolutionProgress::Suspended
+        }
+        Err(_) => {
+            state.stack.push(item.clone());
+            if state.engine.halted.is_none() {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
+            }
             ResolutionProgress::Suspended
         }
     }
@@ -23323,8 +25710,8 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             return ResolutionProgress::Suspended;
         }
     };
-    let targets_legal = match stack_targets_still_legal(item, state) {
-        Ok(legal) => legal,
+    let target_legalities = match stack_target_legalities(item, state) {
+        Ok(legalities) => legalities,
         Err(_error) => {
             #[cfg(test)]
             eprintln!("Resolution target preflight rejected: {_error}");
@@ -23335,6 +25722,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             return ResolutionProgress::Suspended;
         }
     };
+    let targets_legal = target_legalities.is_empty() || target_legalities.iter().any(|&l| l);
     if targets_legal && crate::goblin_negotiation_v1::preflight_resolution(state, item).is_err() {
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
@@ -23791,6 +26179,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
     state.engine.pending_kicked_source = if item.kicked { Some(item.source) } else { None };
     state.engine.battlemage_entry_v1.0 = (!item.v4.battlemage_kickers_v1.is_empty())
         .then_some((item.source, item.v4.battlemage_kickers_v1));
+    let copy_legal_targets_v1 = copy_legal_targets_v1(state, &item, &target_legalities);
     let ctx = ExecCtx {
         niv_damage_origin_v1,
         stack_item_id: Some(item.v4.stack_item_id),
@@ -23808,6 +26197,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         } else {
             item.v4.target_contracts.clone()
         },
+        copy_legal_targets_v1,
         discarded: item.discarded.clone(),
         paid_cost_refs: item.v4.paid_cost_refs.clone(),
         hidden_ability_source: item.v4.hidden_ability_source,
@@ -24199,6 +26589,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             return ResolutionProgress::Suspended;
         }
         crate::source_power_activation_v1::finish(state, &item);
+        crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
         return ResolutionProgress::Complete;
     }
 
@@ -24212,6 +26603,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
             }
+            crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
             return ResolutionProgress::Complete;
         }
         owner => owner,
@@ -24247,6 +26639,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
         }
+        crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
         return ResolutionProgress::Complete;
     }
     if let Some(effect) = item.inline_effect.clone() {
@@ -24278,6 +26671,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                 return ResolutionProgress::Suspended;
             }
             crate::banishing_light_v1::finish(state, &item);
+            crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
             return ResolutionProgress::Complete;
         }
         let progress = if let Some(owner) = drakuseth_owner.filter(|_| crystal_owner.is_none()) {
@@ -24346,6 +26740,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             crate::librarian_activation_v1::finish(state, &item);
             crate::authority_of_the_consuls_v1::finish(state, &item);
             crate::cerberus_capture_v1::finish(state, &item);
+            crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
             crate::wildwood_capture_v1::close(state, &item, false);
             keep_ability_on_stack_until_discarded(state, &item);
         }
@@ -24740,6 +27135,8 @@ fn advance_step(state: &mut GameState) {
                 break;
             }
         }
+        // FlatV9 history: the turn now beginning (a skipped turn is not).
+        crate::flat_v9_history_v1::on_turn_begin_v1(state);
         next_idx = 0;
     }
 
@@ -25239,6 +27636,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
             obj.v4.animation_timestamp = None;
         }
     }
+    crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
     crate::sower_restriction_capture_v1::expire(state);
     crate::effect::temporary_control_v1::expire_at_cleanup(state);
@@ -25789,6 +28187,14 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
         return card_type == CardType::Creature;
     }
     #[cfg(feature = "standard-magezero-fixtures")]
+    if state
+        .objects
+        .try_get(id)
+        .is_some_and(|object| object.v4.enduring_enchantment_v1)
+    {
+        return card_type == CardType::Enchantment;
+    }
+    #[cfg(feature = "standard-magezero-fixtures")]
     if card_type == CardType::Creature && crate::standard_keywords_v1::not_a_creature(state, id) {
         return false;
     }
@@ -25923,9 +28329,12 @@ fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
     }
     // An animation with listed colors sets them; one without leaves the
     // object's colors unchanged (XMage only sets a colored token's color).
-    if let Some((animation, _)) = crate::continuous_characteristics_v1::animation(state, id) {
-        if !animation.colors.is_empty() {
-            return card_def::mana_colors_mask(animation.colors);
+    if let Some((animation, timestamp)) = crate::continuous_characteristics_v1::animation(state, id)
+    {
+        if let Some(mask) = crate::continuous_characteristics_v1::animation_color_mask(
+            state, id, animation, timestamp,
+        ) {
+            return mask;
         }
     }
     if let Some(definition) = crate::full_text_v1::active_definition(state, id) {
@@ -25943,7 +28352,8 @@ fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
             if let Some((_, _, color)) = crate::standard_cards_v1::room_characteristics(state, id) {
                 return color;
             }
-            object.v4.effective_color_mask
+            crate::text_color_change_v1::token_color_mask(state, id)
+                .unwrap_or(object.v4.effective_color_mask)
         }
     })
 }
@@ -26884,6 +29294,26 @@ fn keyword_check() -> bool {
 }
 
 fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keywords) -> Keywords {
+    // Shadowspear: "Permanents your opponents control lose hexproof and
+    // indestructible until end of turn."
+    #[cfg(feature = "eternal-fixtures")]
+    let wanted = {
+        let mut wanted = wanted;
+        if wanted.has(Keywords::HEXPROOF)
+            && crate::eternal_legacy_e7a_v1::keyword_lost(state, id, Keywords::HEXPROOF)
+        {
+            wanted = Keywords(wanted.0 & !Keywords::HEXPROOF.0);
+        }
+        if wanted.has(Keywords::INDESTRUCTIBLE)
+            && crate::eternal_legacy_e7a_v1::keyword_lost(state, id, Keywords::INDESTRUCTIBLE)
+        {
+            wanted = Keywords(wanted.0 & !Keywords::INDESTRUCTIBLE.0);
+        }
+        if wanted == Keywords::NONE {
+            return Keywords::NONE;
+        }
+        wanted
+    };
     let asks = |k: Keywords| wanted.has(k);
     let mut found = Keywords::NONE;
     if asks(Keywords::HEXPROOF)
@@ -26990,11 +29420,11 @@ fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keyword
             | crate::eternal_cube_c9a_v1::granted_keywords(state, id)
             | crate::eternal_cube_c9b_v1::granted_keywords(state, id)
             | crate::eternal_cube_c9c_v1::granted_keywords(state, id);
-        // Carnage Interpreter's menace and Keen-Eyed Curator's trample
-        // (Vintage Cube wave C5a); `has_effective_keyword` reads them through
-        // `eternal_cards_v1::conditional_self_keywords`.
+        // Dash haste (wave E7b / C3a), Carnage Interpreter's menace and
+        // Keen-Eyed Curator's trample (wave C5a), and Dragon's Rage
+        // Channeler's delirium flying.
         if printed_active {
-            found = found | crate::eternal_cube_c5a_v1::conditional_keywords(state, id);
+            found = found | crate::eternal_cards_v1::conditional_self_keywords(state, id);
         }
     }
     if printed_active && obj.zone == Zone::Battlefield {
@@ -27222,6 +29652,77 @@ fn static_aura_multiplier(
         .count() as i128
 }
 
+/// CR 702.151a: whether `object` currently has an active Reconfigure ability.
+pub(crate) fn equipment_has_reconfigure(state: &GameState, object: ObjectId) -> bool {
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        crate::eternal_legacy_e8a_v1::statics::has_reconfigure(state, object)
+    }
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        let _ = (state, object);
+        false
+    }
+}
+
+/// CR 702.16d: whether `host`'s protection forbids attaching `equipment` to it.
+pub(crate) fn host_protection_forbids_equipment(
+    state: &GameState,
+    equipment: ObjectId,
+    host: ObjectId,
+) -> bool {
+    if crate::progenitus_v1::attachment_forbidden(state, equipment, host)
+        || damage_is_prevented_by_protection(state, equipment, Target::Object(host))
+    {
+        return true;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if crate::eternal_pauper_e6b_v1::protection_removes_attachment(state, equipment, host)
+        || crate::eternal_cube_c9b_v1::protected_from_attachment(state, host, equipment)
+    {
+        return true;
+    }
+    false
+}
+
+/// CR 301.5c / 701.3b / 702.151b / 702.16d: whether `equipment` on the
+/// battlefield may currently be attached to `host` on the battlefield.
+///
+/// Requires distinct battlefield permanents (`equipment != host`), effective
+/// `Subtype::Equipment` on `equipment`, noncreature `equipment` unless it
+/// currently has Reconfigure (CR 702.151b), a battlefield creature `host`,
+/// and no protection forbidding the attachment.
+pub(crate) fn can_attach_equipment_to_host(
+    state: &GameState,
+    equipment: ObjectId,
+    host: ObjectId,
+) -> bool {
+    if equipment == host {
+        return false;
+    }
+    let (Some(eq_live), Some(host_live)) = (
+        state.objects.try_get(equipment),
+        state.objects.try_get(host),
+    ) else {
+        return false;
+    };
+    if eq_live.zone != Zone::Battlefield || host_live.zone != Zone::Battlefield {
+        return false;
+    }
+    if !has_effective_subtype(state, equipment, card_def::Subtype::Equipment) {
+        return false;
+    }
+    if object_has_type(state, equipment, CardType::Creature)
+        && !equipment_has_reconfigure(state, equipment)
+    {
+        return false;
+    }
+    if !object_has_type(state, host, CardType::Creature) {
+        return false;
+    }
+    !host_protection_forbids_equipment(state, equipment, host)
+}
+
 pub(crate) fn attached_equipment_profiles(
     state: &GameState,
     host: ObjectId,
@@ -27241,6 +29742,9 @@ pub(crate) fn attached_equipment_profiles(
         .filter(|host_object| host_object.zone == Zone::Battlefield)
         .flat_map(|host_object| host_object.attachments.iter().copied())
         .filter_map(move |equipment_id| {
+            if equipment_id == host {
+                return None;
+            }
             let equipment_object = state.objects.try_get(equipment_id)?;
             if equipment_object.zone != Zone::Battlefield
                 || equipment_object.v4.attached_to != host_link
@@ -27252,9 +29756,23 @@ pub(crate) fn attached_equipment_profiles(
                 return None;
             }
             let definition = card_def::CARD_DEFS.get(equipment_object.card_def as usize)?;
-            definition
-                .equipment
-                .map(|equipment| (equipment_id, equipment))
+            let equipment = definition.equipment?;
+            let is_aura_def =
+                definition.attachment.is_some() || crate::standard_cards_v1::is_aura(definition);
+            // CR 301.5c / 704.5p: a non-Aura Equipment that is no longer an
+            // Equipment or is a creature cannot equip a creature (defense in
+            // depth alongside SBAs). Auras that reuse `EquipmentDef`
+            // (Cartouche of Solidarity, Sheltered by Ghosts) are governed by
+            // Aura rules instead.
+            if !is_aura_def
+                && (object_has_type(state, equipment_id, CardType::Creature)
+                    || !card_def::Subtype::Equipment.is_in_subtype_ids(
+                        &effective_subtype_ids_inner(state, equipment_id, false),
+                    ))
+            {
+                return None;
+            }
+            Some((equipment_id, equipment))
         })
 }
 
@@ -27551,6 +30069,14 @@ fn resolved_stack_activated_ability(
 }
 
 pub fn effective_subtype_ids(state: &GameState, id: ObjectId) -> Vec<u16> {
+    effective_subtype_ids_inner(state, id, true)
+}
+
+fn effective_subtype_ids_inner(
+    state: &GameState,
+    id: ObjectId,
+    include_equipment_grants: bool,
+) -> Vec<u16> {
     let Some(object) = state.objects.try_get(id) else {
         return Vec::new();
     };
@@ -27621,21 +30147,25 @@ pub fn effective_subtype_ids(state: &GameState, id: ObjectId) -> Vec<u16> {
             subtype_ids.push(subtype.stable_id());
         }
     }
-    subtype_ids.extend(
-        attached_equipment_profiles(state, id)
-            .filter(|(equipment_id, _)| {
-                replacement_timestamp.is_none_or(|timestamp| {
-                    state
-                        .objects
-                        .get(*equipment_id)
-                        .v4
-                        .layer_timestamp
-                        .unwrap_or(0)
-                        > timestamp
+    if include_equipment_grants {
+        subtype_ids.extend(
+            attached_equipment_profiles(state, id)
+                .filter(|(equipment_id, _)| {
+                    replacement_timestamp.is_none_or(|timestamp| {
+                        state
+                            .objects
+                            .get(*equipment_id)
+                            .v4
+                            .layer_timestamp
+                            .unwrap_or(0)
+                            > timestamp
+                    })
                 })
-            })
-            .filter_map(|(_, equipment)| equipment.add_subtype.map(|subtype| subtype.stable_id())),
-    );
+                .filter_map(|(_, equipment)| {
+                    equipment.add_subtype.map(|subtype| subtype.stable_id())
+                }),
+        );
+    }
     #[cfg(feature = "standard-magezero-fixtures")]
     if crate::standard_cards_v1::is_phyrexian(state, id) {
         subtype_ids.push(card_def::Subtype::Phyrexian.stable_id());
@@ -28559,6 +31089,9 @@ fn action_matches_pending_activation_stage(
 /// `advance_until_decision`. Returns `Err` for an action that isn't
 /// currently legal (caller bug); never silently no-ops.
 pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
+    // Restored trigger placement state, before any route can mutate.
+    waiting_placement_v1::validate_for_step(state)?;
+    validate_trigger_placement_group(state)?;
     if crate::graveyard_order_v1::owns_operation(state) {
         return crate::graveyard_order_v1::step(state, action);
     }
@@ -28678,6 +31211,25 @@ pub(crate) fn step_without_linked_aura_v1(
             "only the exact color-choice action may answer a pending land play".to_string(),
         );
     }
+    // `advance` refuses the same restored inputs before presenting anything:
+    // a draw step's remaining draws without their reveal, or a live offer
+    // that is not a first draw (the continuation is validated above).
+    #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_vintage_e7b_v1::dredge::validate_miracle_draw_step_wait(state)?;
+    #[cfg(feature = "eternal-fixtures")]
+    if state.engine.pending_land_play.is_none()
+        && crate::eternal_legacy_e5b_v1::pending_decision(state).is_some()
+    {
+        let Action::ChooseEffectOption(option) = action else {
+            return Err("only the active miracle reveal may be answered".into());
+        };
+        crate::eternal_legacy_e5b_v1::validate_miracle_offers(state)?;
+        crate::eternal_legacy_e5b_v1::answer_pending_decision(state, option)?;
+        // A turn-based draw of several cards resumes after the reveal.
+        crate::eternal_vintage_e7b_v1::dredge::resume_draw_step_after_miracle(state);
+        collect_and_queue_triggers(state);
+        return Ok(());
+    }
     if let Some(pending) = state.engine.pending_cast.as_ref() {
         let stage = pending_cast_action_stage(state, pending)?;
         if !action_matches_pending_cast_stage(&action, stage) {
@@ -28708,51 +31260,39 @@ pub(crate) fn step_without_linked_aura_v1(
             return Err("only the exact Discard action may answer a pending discard".to_string());
         }
     }
-    if let Some(pending_trigger) = state.engine.pending_triggers.first() {
-        if pending_trigger.placement_ordered && counter_distribution_v1::waiting(pending_trigger) {
-            return counter_distribution_v1::answer(state, &action);
+    if let Some(pending) = state
+        .engine
+        .pending_triggers
+        .first()
+        .filter(|_| !trigger_placement_waits_for_action(state))
+    {
+        let choice = pending_trigger_placement_choice(state);
+        if pending.placement_ordered && !matches!(choice, Some(TriggerPlacementChoice::Order(_))) {
+            validate_pending_trigger(state, pending)?;
         }
-        let group = state
-            .engine
-            .pending_triggers
-            .iter()
-            .take_while(|trigger| trigger.controller == pending_trigger.controller)
-            .collect::<Vec<_>>();
-        if group
-            .iter()
-            .any(|trigger| pending_trigger_modes(state, trigger).is_some())
-            && group.iter().any(|trigger| !trigger.placement_ordered)
-            && !matches!(&action, Action::OrderTriggers(_))
-        {
-            return Err(
-                "modal trigger placement must complete ordering before other actions".into(),
-            );
-        }
-        if pending_trigger.placement_ordered
-            && pending_trigger_modes(state, pending_trigger).is_some()
-        {
-            validate_pending_trigger(state, pending_trigger)?;
-            if !matches!(&action, Action::ChooseTriggerMode(_)) {
+        match choice {
+            Some(TriggerPlacementChoice::Order(_))
+                if !matches!(&action, Action::OrderTriggers(_)) =>
+            {
+                return Err("only OrderTriggers may answer a pending trigger order".into());
+            }
+            Some(TriggerPlacementChoice::DistributeCounters) => {
+                return counter_distribution_v1::answer(state, &action);
+            }
+            Some(TriggerPlacementChoice::Mode(_))
+                if !matches!(&action, Action::ChooseTriggerMode(_)) =>
+            {
                 return Err("only ChooseTriggerMode may answer a pending trigger mode".into());
             }
-        }
-        if pending_trigger.placement_ordered {
-            // Authenticate the restored spec before fixed-cardinality dispatch.
-            validate_pending_trigger(state, pending_trigger)?;
-        }
-        if pending_trigger.placement_ordered
-            && pending_trigger.targets.len()
-                < usize::from(target_count(pending_trigger.target_spec))
-        {
-            let may_finish = pending_trigger.targets.len()
-                >= usize::from(target_min_count(pending_trigger.target_spec));
-            if !(matches!(&action, Action::ChooseTarget(_))
-                || may_finish && matches!(&action, Action::FinishEffectSelection))
+            Some(TriggerPlacementChoice::Targets { can_finish, .. })
+                if !(matches!(&action, Action::ChooseTarget(_))
+                    || can_finish && matches!(&action, Action::FinishEffectSelection)) =>
             {
                 return Err(
-                    "only ChooseTarget may answer a pending triggered ability target".to_string(),
+                    "only ChooseTarget may answer a pending triggered ability target".into(),
                 );
             }
+            _ => {}
         }
     }
     if state
@@ -28951,11 +31491,7 @@ pub(crate) fn step_without_linked_aura_v1(
                     .ok_or("cast mode chosen before the spell form completed")?, pending.kicked == Some(true))
             .ok_or("pending cast selected a nonexistent spell form")?;
             if pending.kicked.is_none()
-                || if active_target_spec == TargetSpec::KickerControlledCreatures {
-                    !pending_cast_targeting_is_complete(&pending, active_target_spec)
-                } else {
-                    pending.targets_chosen.len() != usize::from(target_count(active_target_spec))
-                }
+                || !pending_cast_targeting_is_complete(&pending, active_target_spec)
                 || pending.target_contracts.len() != pending.targets_chosen.len()
             {
                 return Err("cast mode chosen before prior cast stages completed".to_string());
@@ -28988,34 +31524,8 @@ pub(crate) fn step_without_linked_aura_v1(
             def
                 .kicker_cost
                 .ok_or("this spell has no kicker choice")?;
-            let method = if crate::eternal_premodern_p2b_v1::is_thornscape(def) {
-                finalized_cast_method(&pending, pending.source_contract.cast_method, def)
-            } else {
-                CastMethodV4::Normal
-            };
-            if pending_cast_quote_v1(def, &pending, method, true, kicker_min_x(def, true), state)
-                .is_none()
-            {
-                return Err("the kicker choice is no longer payable".to_string());
-            }
-            if def.kicked_target_spec.is_some() && !kicker_targets_complete(state, def, &pending, kicked) {
-                return Err("chosen kicker option has no legal target completion".into());
-            }
-            if def.target_spec == TargetSpec::KickerControlledCreatures {
-                if !kicked && legal_targets_for_controller_from_source(def.target_spec, &[], pending.controller, targeting_source_for_object(state, pending.spell), state).is_empty() {
-                    return Err("unkicked variable spell requires one legal controlled creature".into());
-                }
-                state.objects.get_mut(pending.spell).v4.variable_targeting_kicked = Some(kicked);
-            }
-            let pending_mut = state
-                .engine
-                .pending_cast
-                .as_mut()
-                .expect("validated cast remains pending");
-            pending_mut.kicked = Some(kicked);
-            if !kicked && kicker_has_x(def) && pending_mut.selected_x_v59().is_none() {
-                pending_mut.set_selected_x_v59(0);
-            }
+            validate_kicker_branch(state, def, &pending, kicked)?;
+            record_kicker_choice(state, def, kicked);
             Ok(())
         }
         Action::ChooseSpellMode(mode) => {
@@ -29038,18 +31548,18 @@ pub(crate) fn step_without_linked_aura_v1(
                 || !viable_modes.contains(&mode) {
                 return Err(format!("{mode} is not a legal spell mode for {p:?}'s cast"));
             }
-            state.engine.pending_cast.as_mut().unwrap().mode_chosen = Some(mode);
+            select_pending_spell_mode(state, mode);
             Ok(())
         }
         Action::ChooseEffectOption(option_index) => {
-            if cfg!(feature = "eternal-fixtures")
+            if state.engine.pending_land_play.is_some() {
+                apply_choose_land_color(state, option_index)
+            } else if cfg!(feature = "eternal-fixtures")
                 && crate::eternal_cards_v1::e3::entry_choice_pending(state)
             {
                 crate::eternal_cards_v1::e3::answer_entry_choice(state, option_index)?;
                 collect_and_queue_triggers(state);
                 Ok(())
-            } else if state.engine.pending_land_play.is_some() {
-                apply_choose_land_color(state, option_index)
             } else if state.engine.pending_cast.is_some() {
                 apply_pending_cast_effect_option(state, option_index)
             } else if let Some(pending) = state.engine.pending_activation.as_ref() {
@@ -30247,6 +32757,9 @@ fn expected_spell_copy(
     copy.is_copy = true;
     copy.is_flashback = false;
     copy.madness_offer = false;
+    // A copy is not cast: no cost was paid for it (707.10).
+    copy.discarded = Vec::new();
+    copy.v4.paid_cost_refs = Vec::new();
     copy
 }
 
@@ -30264,6 +32777,13 @@ pub(crate) fn copy_spell_for(
         .iter()
         .find(|item| item.kind == StackItemKind::Spell && item.source == spell)?
         .clone();
+    if crate::text_color_change_v1::refuse_copied_capture(
+        state,
+        parent.v4.stack_item_id,
+        parent.source,
+    ) {
+        return None;
+    }
     let original = state.objects.get(parent.source).clone();
     let copy_source = state.objects.push(crate::state::GameObject {
         card_def: original.card_def,
@@ -30322,6 +32842,43 @@ pub(crate) fn copy_spell_for(
     Some((copy_source, copy_stack_item))
 }
 
+/// Whether `slot` of `spell` (with target `spec`) is an X-bounded creature
+/// target ("mana value X or less": Blue Sun's Twilight, Dominate, and
+/// Kozilek's Command creature modes).
+pub(crate) fn is_x_bounded_creature_slot(
+    state: &GameState,
+    spell: ObjectId,
+    spec: TargetSpec,
+    slot: usize,
+) -> bool {
+    state.objects.try_get(spell).is_some_and(|obj| {
+        let def = &crate::card_def::CARD_DEFS[usize::from(obj.card_def)];
+        if slot == 0 && crate::standard_cards_v1::x_bounded_creature_target(def) {
+            return true;
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        if def.name == "Kozilek's Command" {
+            return matches!(
+                (spec, slot),
+                (
+                    TargetSpec::StandardV1(
+                        crate::standard_cards_v1::StandardTargetV1::PlayerThenCreatureV1,
+                    ),
+                    1
+                ) | (
+                    TargetSpec::StandardV1(
+                        crate::standard_cards_v1::StandardTargetV1::CreatureThenGraveyardCardsV1,
+                    ),
+                    0
+                )
+            );
+        }
+        #[cfg(not(feature = "eternal-fixtures"))]
+        let _ = spec;
+        false
+    })
+}
+
 /// The targets a spell copy's controller may choose instead of its
 /// inherited one: every legal target for its single-target spec. Empty for
 /// an untargeted or multi-target copy, which keeps its targets.
@@ -30342,6 +32899,7 @@ pub(crate) fn spell_copy_retarget_candidates(
     if copy.targets.len() != 1 || target_count(spec) != 1 {
         return Vec::new();
     }
+    let x_bounded = is_x_bounded_creature_slot(state, copy.source, spec, 0);
     legal_targets_for_controller_from_source(
         spec,
         &[],
@@ -30349,6 +32907,15 @@ pub(crate) fn spell_copy_retarget_candidates(
         targeting_source_for_object(state, copy.source),
         state,
     )
+    .into_iter()
+    .filter(|target| {
+        !x_bounded
+            || !matches!(
+                target,
+                Target::Object(o) if object_mana_value(state, *o) > copy.v4.x_value
+            )
+    })
+    .collect()
 }
 
 /// The new targets a spell with a single target may be changed to
@@ -30372,6 +32939,7 @@ pub(crate) fn spell_retarget_candidates_v1(
     let [current] = item.targets.as_slice() else {
         return Vec::new();
     };
+    let x_bounded = is_x_bounded_creature_slot(state, item.source, spec, 0);
     legal_targets_for_controller_from_source(
         spec,
         &[],
@@ -30380,7 +32948,15 @@ pub(crate) fn spell_retarget_candidates_v1(
         state,
     )
     .into_iter()
-    .filter(|target| target != current && *target != Target::Object(item.source))
+    .filter(|target| {
+        target != current
+            && *target != Target::Object(item.source)
+            && (!x_bounded
+                || !matches!(
+                    target,
+                    Target::Object(o) if object_mana_value(state, *o) > item.v4.x_value
+                ))
+    })
     .collect()
 }
 
@@ -30434,7 +33010,9 @@ pub(crate) fn spell_slot_retarget_candidates_v1(
         .iter()
         .find(|item| item.v4.stack_item_id == stack_item && item.kind == StackItemKind::Spell)?;
     let spec = item.v4.target_spec?;
-    let current = *item.targets.get(chosen.len())?;
+    let slot = chosen.len();
+    let current = *item.targets.get(slot)?;
+    let x_bounded = is_x_bounded_creature_slot(state, item.source, spec, slot);
     let legal = legal_targets_for_controller_from_source(
         spec,
         chosen,
@@ -30443,7 +33021,14 @@ pub(crate) fn spell_slot_retarget_candidates_v1(
         state,
     )
     .into_iter()
-    .filter(|target| *target != Target::Object(item.source))
+    .filter(|target| {
+        *target != Target::Object(item.source)
+            && (!x_bounded
+                || !matches!(
+                    target,
+                    Target::Object(o) if object_mana_value(state, *o) > item.v4.x_value
+                ))
+    })
     .collect::<Vec<_>>();
     Some(if legal.is_empty() {
         vec![current]
@@ -30662,6 +33247,13 @@ pub(crate) fn finish_spell_copy_targets(
 fn create_spell_copy(state: &mut GameState, pending: &PendingSpellCopy) -> (ObjectId, StackItemId) {
     let (_, parent) = pending_spell_copy_parent(state, pending)
         .expect("validated immediately before paying; no action can interleave");
+    if crate::text_color_change_v1::refuse_copied_capture(
+        state,
+        parent.v4.stack_item_id,
+        parent.source,
+    ) {
+        return (parent.source, StackItemId::default());
+    }
     let original = state.objects.get(parent.source);
     let copy_source = state.objects.push(expected_spell_copy_source_object(
         original, &parent, pending,
@@ -30912,6 +33504,222 @@ fn has_supported_spell_copy_offer_program(state: &GameState, item: &StackItem) -
         ]))
 }
 
+fn spell_copy_parent_payment_matches_object(
+    state: &GameState,
+    parent: &StackItem,
+    caster: PlayerId,
+    card: PaidCostRefV4,
+) -> bool {
+    let Some(live) = state.objects.try_get(card.object) else {
+        return false;
+    };
+    // CR 707.2 / 400.7: require live definition equality while the paid card
+    // has not moved. Once it has moved (e.g. a Shifting Woodland discarded to
+    // Retrace, returned to the battlefield by Titania, and turned into a copy
+    // of another card), compare against its physical definition with copy
+    // effects removed, never against a copied definition.
+    let card_def_matches = if live.zone_change_count == card.zone_change_count {
+        card.card_def == live.card_def
+    } else if live.zone == Zone::Battlefield {
+        crate::standard_cards_v1::archived_copy_printing(
+            state,
+            ObjectLinkV4 {
+                object: card.object,
+                zone_change_count: live.zone_change_count,
+            },
+            live.card_def,
+        ) == Some(card.card_def)
+    } else {
+        card.card_def == live.card_def
+    };
+    !live.v4.is_token
+        && card.object != parent.source
+        && card_def_matches
+        && card.owner == caster
+        && live.owner == caster
+        && card.controller == caster
+        && card.visible_to_mask == 0b11
+        && card.power_lki.is_none()
+        && card.zone_change_count >= 1
+        && live.zone_change_count >= card.zone_change_count
+        && (live.zone_change_count != card.zone_change_count
+            || (live.zone == card.zone && live.controller == card.controller))
+}
+
+fn object_zone_changes_after(state: &GameState, object: ObjectId, event_at: usize) -> Option<u32> {
+    let mut later: u32 = 0;
+    for event in state.engine.event_history.range_v2(event_at + 1..) {
+        let delta = match event {
+            CommittedEvent::ZoneChange { object: moved, .. } if *moved == object => 1,
+            CommittedEvent::Draw {
+                object: Some(drawn),
+                ..
+            } if *drawn == object => 1,
+            CommittedEvent::SpellCast { spell, .. } if *spell == object => 1,
+            CommittedEvent::HarvesterCastReversedV1 { restored, .. }
+                if restored.object == object =>
+            {
+                2
+            }
+            _ => 0,
+        };
+        later = later.checked_add(delta)?;
+    }
+    Some(later)
+}
+
+fn spell_copy_parent_pre_cast_zone_changes_match(
+    state: &GameState,
+    parent: &StackItem,
+    receipt_at: usize,
+    caster: PlayerId,
+    refs: &[PaidCostRefV4],
+    expected_from: Zone,
+) -> bool {
+    let mut cursor = receipt_at;
+    while cursor > 0 {
+        let Some(event) = state.engine.event_history.get(cursor - 1) else {
+            return false;
+        };
+        let is_post_payment_tail = match event {
+            CommittedEvent::Targeted {
+                targeting_stack_item,
+                ..
+            }
+            | CommittedEvent::CrimeCommitted {
+                targeting_stack_item,
+                ..
+            } => *targeting_stack_item == parent.v4.stack_item_id,
+            CommittedEvent::SphinxLoreCastSelectedV1 { stack_item_id, .. } => {
+                *stack_item_id == parent.v4.stack_item_id
+            }
+            CommittedEvent::TinybonesV72 { .. } => true,
+            _ => false,
+        };
+        if !is_post_payment_tail {
+            break;
+        }
+        cursor -= 1;
+    }
+    if cursor < refs.len() {
+        return false;
+    }
+    let start = cursor - refs.len();
+    refs.iter().enumerate().all(|(offset, card)| {
+        let event_at = start + offset;
+        let Some(live) = state.objects.try_get(card.object) else {
+            return false;
+        };
+        let Some(later) = object_zone_changes_after(state, card.object, event_at) else {
+            return false;
+        };
+        state.engine.event_history.get(event_at)
+            == Some(&CommittedEvent::ZoneChange {
+                object: card.object,
+                from: expected_from,
+                to: card.zone,
+                controller_before: caster,
+            })
+            // CR 400.7: bind the payment ref's generation to the exact
+            // post-event incarnation produced at `event_at` while allowing
+            // genuine subsequent moves of the paid card.
+            && live.zone_change_count.checked_sub(later) == Some(card.zone_change_count)
+    })
+}
+
+/// The object payments a spell-copy parent may carry: none, except the
+/// route-owned ones of escape (exactly the escape cost's other graveyard
+/// cards, now exiled, of the caster) and a retrace cast (exactly one land
+/// card of the caster, discarded). The caster is the player who cast the
+/// parent, authenticated from its cast receipt, even if its control has since
+/// changed (Commandeer).
+fn spell_copy_parent_route_payments_are_exact(state: &GameState, parent: &StackItem) -> bool {
+    let Some(source) = state.objects.try_get(parent.source) else {
+        return false;
+    };
+    let Some(def) = card_def::CARD_DEFS.get(usize::from(source.card_def)) else {
+        return false;
+    };
+    let refs = &parent.v4.paid_cost_refs;
+    let origin = source.v4.spell_cast_origin;
+    let route = origin.map(|origin| origin.route);
+    // Retrace (702.81, Wrenn and Six's emblem) is the route that discards a
+    // land. Whether a cast was a retrace cast is decided when it is
+    // announced and recorded as its route, `RetraceV1` (`begin_cast`), so a
+    // graveyard permission that begins later (Yawgmoth's Will cast at
+    // instant speed) does not change it. Every other route discards no land.
+    let retrace = cfg!(feature = "eternal-fixtures")
+        && origin.is_some_and(|origin| {
+            origin.origin_zone == Zone::Graveyard && origin.route == SpellCastRouteV4::RetraceV1
+        });
+    match (parent.v4.cast_method, route) {
+        (Some(CastMethodV4::Escape), Some(route)) if route.is_escape() => {
+            let Ok(Some((receipt_at, caster))) = authenticated_spell_cast_receipt(state, parent)
+            else {
+                return false;
+            };
+            let count =
+                spell_costs_v1::escape_cost_v1(def, route == SpellCastRouteV4::BreachEscapeV1)
+                    .and_then(|cost| {
+                        cost.iter().find_map(|part| match part {
+                            CostComponent::ExileOtherCardsFromOwnGraveyard(n) => {
+                                Some(usize::from(*n))
+                            }
+                            _ => None,
+                        })
+                    });
+            parent.discarded.is_empty()
+                && count == Some(refs.len())
+                && refs.iter().enumerate().all(|(index, card)| {
+                    card.zone == Zone::Exile
+                        && spell_copy_parent_payment_matches_object(state, parent, caster, *card)
+                        && !refs[..index]
+                            .iter()
+                            .any(|prior| prior.object == card.object)
+                })
+                && spell_copy_parent_pre_cast_zone_changes_match(
+                    state,
+                    parent,
+                    receipt_at,
+                    caster,
+                    refs,
+                    Zone::Graveyard,
+                )
+        }
+        // A retrace cast pays with exactly one discarded land card of the
+        // caster, other than the spell itself. The discard puts it into the
+        // graveyard, or into exile if a replacement effect applies (Dauthi
+        // Voidwalker; 614.6). Retrace's discard is an object cost, recorded
+        // only in `paid_cost_refs`; `discarded` holds a printed discard cost,
+        // which a copy-offer spell has none of.
+        (Some(CastMethodV4::Normal), Some(_)) if retrace => match refs.as_slice() {
+            [land] => {
+                let Ok(Some((receipt_at, caster))) =
+                    authenticated_spell_cast_receipt(state, parent)
+                else {
+                    return false;
+                };
+                parent.discarded.is_empty()
+                    && matches!(land.zone, Zone::Graveyard | Zone::Exile)
+                    && spell_copy_parent_payment_matches_object(state, parent, caster, *land)
+                    && card_def::CARD_DEFS
+                        .get(usize::from(land.card_def))
+                        .is_some_and(|land_def| land_def.has_type(CardType::Land))
+                    && spell_copy_parent_pre_cast_zone_changes_match(
+                        state,
+                        parent,
+                        receipt_at,
+                        caster,
+                        refs,
+                        Zone::Hand,
+                    )
+            }
+            _ => false,
+        },
+        _ => refs.is_empty() && parent.discarded.is_empty(),
+    }
+}
+
 pub(crate) fn validate_pending_spell_copy(
     state: &GameState,
     pending: &PendingSpellCopy,
@@ -30930,17 +33738,29 @@ pub(crate) fn validate_pending_spell_copy(
         );
     }
     let (parent_index, parent) = pending_spell_copy_parent(state, pending)?;
+    // 707.10: the copy offer does not depend on how the parent was cast. A
+    // parent cast with flashback (a Chain Lightning given flashback by
+    // Snapcaster Mage) offers it too; its copy is not a flashback spell
+    // (`expected_spell_copy`), and the parent is exiled as it departs.
+    // Escape (Underworld Breach) and retrace (Wrenn and Six's emblem) are
+    // graveyard routes too; their exiled or discarded cards are the parent's
+    // own paid costs, already authenticated against its route by
+    // `validate_spell_stack_source` in `pending_spell_copy_parent`, and the
+    // copy carries none of them.
+    let cast_with_flashback = parent.v4.cast_method == Some(CastMethodV4::Flashback);
     if parent.inline_effect.is_some()
-        || !parent.discarded.is_empty()
-        || parent.is_flashback
+        || parent.is_flashback != cast_with_flashback
         || parent.madness_offer
         || parent.kicked
         || parent.mode_chosen != 0
-        || parent.v4.cast_method != Some(CastMethodV4::Normal)
+        || !matches!(
+            parent.v4.cast_method,
+            Some(CastMethodV4::Normal | CastMethodV4::Flashback | CastMethodV4::Escape)
+        )
         || parent.v4.face_index != 0
         || parent.v4.x_value != 0
-        || !parent.v4.paid_cost_refs.is_empty()
         || parent.v4.activated_ability_index.is_some()
+        || !spell_copy_parent_route_payments_are_exact(state, &parent)
     {
         return Err("the spell-copy continuation parent has invalid cast provenance".to_string());
     }
@@ -31174,6 +33994,9 @@ fn apply_choose_paid_spell_copy(state: &mut GameState, option: u16) -> Result<()
 
 fn enter_spell_copy_retarget(state: &mut GameState, pending: &PendingSpellCopy) {
     let (copy_source, copy_stack_item) = create_spell_copy(state, pending);
+    if state.engine.halted.is_some() {
+        return;
+    }
     let live = state
         .engine
         .pending_spell_copy
@@ -31676,19 +34499,11 @@ fn apply_declare_blockers(
 }
 
 fn apply_order_triggers(state: &mut GameState, perm: Vec<usize>) -> Result<(), String> {
-    if state.engine.pending_triggers.is_empty() {
-        return Err("no pending triggers to order".to_string());
-    }
-    let controller = state.engine.pending_triggers[0].controller;
-    let group_len = state
-        .engine
-        .pending_triggers
-        .iter()
-        .take_while(|t| t.controller == controller)
-        .count();
-    if group_len < 2 {
-        return Err("fewer than two triggers do not require ordering".to_string());
-    }
+    let Some(TriggerPlacementChoice::Order(group_len)) = pending_trigger_placement_choice(state)
+        .filter(|_| !trigger_placement_waits_for_action(state))
+    else {
+        return Err("no pending trigger group needs ordering".into());
+    };
 
     let mut sorted = perm.clone();
     sorted.sort_unstable();
@@ -31712,10 +34527,11 @@ fn apply_order_triggers(state: &mut GameState, perm: Vec<usize>) -> Result<(), S
     // Preserve the historical immediate placement for groups whose triggers
     // are all untargeted. A targeted member remains queued at its ordinary
     // ChooseTargets decision before the remaining group continues.
+    // Like `finish_optional_trigger_targets`, an engine halt encountered
+    // while draining the reordered group stays in `state.engine.halted`
+    // so the caller observes `Decision::Halted` instead of a step error
+    // after state mutation.
     let _ = drain_pending_triggers_or_decide(state);
-    if state.engine.halted.is_some() {
-        return Err("ordered trigger group failed placement validation".to_string());
-    }
     Ok(())
 }
 
@@ -32263,6 +35079,25 @@ fn materialize_begin_cast_with_quote_v1(
                     graveyard_generation: origin_zone_change_count,
                 }
             }
+            // A cast that only retrace allows (702.81: Wrenn and Six's
+            // emblem, Six) is a retrace cast, and records the retrace route
+            // whether or not another route competed, so that it stays a
+            // retrace cast if another graveyard permission begins while it
+            // is on the stack.
+            CastMethodV4::Normal
+                if cfg!(feature = "eternal-fixtures")
+                    && origin_zone == Zone::Graveyard
+                    && !graveyard_bestow
+                    && graveyard_permission == Some(origin_zone_change_count)
+                    && crate::eternal_vintage_e7b_v1::retrace_cast(
+                        state,
+                        spell_id,
+                        player,
+                        origin_zone_change_count,
+                    ) =>
+            {
+                SpellCastRouteV4::RetraceV1
+            }
             CastMethodV4::Normal if origin_zone == Zone::Graveyard => {
                 SpellCastRouteV4::GraveyardPermissionV1 {
                     holder: player,
@@ -32483,19 +35318,13 @@ fn materialize_begin_cast_with_quote_v1(
         // still paid when the spell is cast without paying its mana cost
         // (118.9d, 601.2f); only X in the mana cost is then 0 (107.3b).
         // Sickening Dreams' "discard X cards" likewise announces X.
-        x_value: if !crate::eternal_premodern_p1b_v1::statics::announces_discard_x(def)
-            && !announces_additional_cost_count(def)
-            && !kicker_has_x(def)
-            && (without_mana_cost
+        x_value: CastXCost::of(def, true).seed(
+            def,
+            without_mana_cost
                 || citadel_cast
                 || airbent_cast
-                || (def.cost.x_count == 0
-                    && supported_bestow(def).is_none_or(|bestow| bestow.cost.x_count == 0)))
-        {
-            Some(0)
-        } else {
-            None
-        },
+                || hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost),
+        ),
         wide_x_value_v59: None,
         chosen_creature_cost_zone: None,
         chosen_creature_cost: None,
@@ -32865,20 +35694,23 @@ fn finalize_owned_cast(
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c7c_v1::note_mana_by_color(state, pending.spell, mana_by_color);
     // Lurrus of the Dream-Den's and Serra Paragon's permissions are used once
-    // the cast is paid.
+    // the cast is paid. Detective's Phoenix's own graveyard Bestow permission
+    // does not consume Lurrus or Serra Paragon.
     #[cfg(feature = "eternal-fixtures")]
     if pending.origin_zone == Zone::Graveyard
         && matches!(
             cast_method,
-            CastMethodV4::Normal | CastMethodV4::Alternative
+            CastMethodV4::Normal | CastMethodV4::Alternative | CastMethodV4::Bestow
         )
+        && (cast_method != CastMethodV4::Bestow
+            || !crate::eternal_cube_c8b_v1::is_graveyard_bestow_card(def.name))
     {
         if let Some(origin) = pending
             .source_contract
             .spell_cast_origin
             .filter(|origin| matches!(origin.route, SpellCastRouteV4::GraveyardPermissionV1 { .. }))
         {
-            if cast_method == CastMethodV4::Normal {
+            if matches!(cast_method, CastMethodV4::Normal | CastMethodV4::Bestow) {
                 crate::eternal_lurrus_v1::note_graveyard_permission_cast(
                     state,
                     pending.spell,
@@ -32905,9 +35737,83 @@ fn finalize_owned_cast(
         u16::try_from(mana_spent).unwrap_or(u16::MAX),
         colored_mana_spent,
     );
+    // CR 601.2f-h: pay the nominal additional life cost and record its receipt
+    // directly before any Bolas's Citadel life payment so the two LifeLoss
+    // events can never alias. Life-loss replacements may change the committed
+    // loss (CR 118.11).
+    let stack_item_id = state
+        .stack
+        .last()
+        .expect("begin_cast pushed this spell's StackItem and nothing can push another item while a cast is pending")
+        .v4
+        .stack_item_id;
+    let is_life_x_cast = CastXCost::of(def, was_kicked) == CastXCost::Life;
+    if is_life_x_cast {
+        #[cfg(feature = "eternal-fixtures")]
+        let citadel_mv = if crate::eternal_e5a_v1::permissions::citadel_cast(
+            state,
+            pending.spell,
+            pending.controller,
+        ) {
+            i32::from(object_mana_value(state, pending.spell))
+        } else {
+            0
+        };
+        #[cfg(not(feature = "eternal-fixtures"))]
+        let citadel_mv = 0;
+        #[cfg(feature = "standard-magezero-fixtures")]
+        let bloodletters = if x_value > 0 || citadel_mv > 0 {
+            crate::standard_statics_v1::active_bloodletter_links(state, pending.controller)
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(feature = "standard-magezero-fixtures"))]
+        let bloodletters = {
+            let _ = citadel_mv;
+            Vec::new()
+        };
+        let loss = if x_value > 0 {
+            let start = state.engine.event_history.len();
+            event::propose_and_commit(
+                state,
+                ProposedEvent::life_payment(pending.controller, i32::from(x_value)),
+            );
+            Some(
+                state
+                    .engine
+                    .event_history
+                    .range_v2(start..)
+                    .iter()
+                    .enumerate()
+                    .find_map(|(offset, event)| match event {
+                        CommittedEvent::LifeLoss { player, amount }
+                            if *player == pending.controller =>
+                        {
+                            Some(((start + offset) as u64, *amount))
+                        }
+                        _ => None,
+                    })
+                    .ok_or("additional life payment did not commit")?,
+            )
+        } else {
+            None
+        };
+        state
+            .engine
+            .event_history
+            .push(CommittedEvent::CastLifeXPaidV1 {
+                spell: pending.spell,
+                stack_item: stack_item_id,
+                player: pending.controller,
+                amount: x_value,
+                loss,
+                bloodletters,
+            });
+    }
     #[cfg(feature = "eternal-fixtures")]
-    if cast_method != CastMethodV4::Omen
-        || !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name)
+    if (cast_method != CastMethodV4::Omen
+        || !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name))
+        && cast_method != CastMethodV4::Bestow
     {
         crate::eternal_e5a_v1::permissions::pay_citadel_life(
             state,
@@ -33040,7 +35946,7 @@ fn finalize_owned_cast(
     }
     item.v4.cast_method = Some(cast_method);
     item.v4.source_contract = Some(finalized_source_contract);
-    let stack_item_id = item.v4.stack_item_id;
+    debug_assert_eq!(item.v4.stack_item_id, stack_item_id);
     mandatory_cast_cost_v1::record_paid(state, finalized_source_contract);
     tinybones_v72::paid(state, finalized_source_contract, stack_item_id);
     // Targeting validation re-authenticates a targeted spell's Storm
@@ -33056,6 +35962,7 @@ fn finalize_owned_cast(
         finalized_source_contract,
         stack_item_id,
         library_overload,
+        is_life_x_cast.then_some(x_value),
     );
     let cast_at = state.engine.event_history.len();
     event::log_spell_cast_with_targets(state, pending.spell, pending.controller, storm_targets);
@@ -33093,14 +36000,6 @@ fn finalize_owned_cast(
     crate::extra_turn_v1::record_publication(state, stack_item_id);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::note_cast(state, stack_item_id);
-    // Toxic Deluge: "As an additional cost to cast this spell, pay X life."
-    #[cfg(feature = "eternal-fixtures")]
-    if x_value > 0 && crate::eternal_sideboard_s1b_v1::pays_life_for_x(def) {
-        event::propose_and_commit(
-            state,
-            ProposedEvent::life_loss(pending.controller, i32::from(x_value)),
-        );
-    }
     crate::faebloom_trick_v43::publish_spell(state, stack_item_id)?;
     crate::fake_your_own_death_v50::spell_custody::publish_spell(state, stack_item_id)?;
     if matches!(
@@ -33383,7 +36282,16 @@ fn materialize_aborted_cast_v1(
         } else {
             None
         };
+        let old_zone_change_count = object.zone_change_count;
         object.zone_change_count += 1;
+        crate::text_color_change_v1::on_zone_change_field(
+            &mut state.text_color_changes_v1,
+            pending.spell,
+            Zone::Stack,
+            to_zone,
+            old_zone_change_count,
+            object.zone_change_count,
+        );
         object
             .v4
             .reset_for_zone_change(object.card_def, to_zone, turn);
@@ -33402,6 +36310,18 @@ fn materialize_aborted_cast_v1(
             // incarnation it started from and must retain its permission.
             object.v4.on_adventure = true;
         }
+    }
+    if cast_method == CastMethodV4::Plotted && to_zone == Zone::Exile {
+        // FlatV9 history: the restored plot keeps the stamp of the exiled
+        // incarnation the cast started from (one zone change before the
+        // stack's).
+        let zone_change_count = state.objects.get(pending.spell).zone_change_count;
+        crate::flat_v9_history_v1::on_plot_restored_v1(
+            state,
+            pending.spell,
+            zone_change_count.saturating_sub(2),
+            zone_change_count,
+        );
     }
     crate::effect::harvester_v1::record_rollback(state, pending, harvester_rollback);
     tinybones_v72::aborted(state, pending);
@@ -34018,7 +36938,29 @@ fn push_paid_activation(
             ..StackStateV4::default()
         },
     });
+    crate::text_color_change_v1::capture_for_stack_item(
+        state,
+        stack_item_id,
+        ObjectLinkV4 {
+            object: ability_source_contract.source,
+            zone_change_count: ability_source_contract.zone_change_count,
+        },
+    );
     if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::vial::record_paid(
+        state,
+        stack_item_id,
+        frozen.payment_history_start,
+    )
+    .is_err()
+    {
+        state.engine.halted = Some((
+            UnsupportedMechanic::InvalidEffectContinuation,
+            pending.source,
+        ));
+        return;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if crate::copy_entry_v1::record_activated_ability(
         state,
         stack_item_id,
         frozen.payment_history_start,
@@ -34256,7 +37198,16 @@ fn move_to_stack(state: &mut GameState, id: ObjectId, from_zone: Zone, face_down
         object.counters = Default::default();
     }
     object.plotted_turn = None;
+    let old_zone_change_count = object.zone_change_count;
     object.zone_change_count += 1;
+    crate::text_color_change_v1::on_zone_change_field(
+        &mut state.text_color_changes_v1,
+        id,
+        from_zone,
+        Zone::Stack,
+        old_zone_change_count,
+        object.zone_change_count,
+    );
     object
         .v4
         .reset_for_zone_change(object.card_def, Zone::Stack, turn);
@@ -37029,6 +39980,44 @@ mod tests {
     }
 
     #[test]
+    fn drain_pending_triggers_checks_game_over_and_halt_in_empty_waiting_branch() {
+        let setup = || {
+            let mut state = ready_game_in_main1(0);
+            let target = put_on_battlefield(&mut state, PlayerId::P1, "Voldaren Epicure");
+            state.engine.event_log.clear();
+            let journey = put_in_hand(&mut state, PlayerId::P0, "Journey to Nowhere");
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(journey, Zone::Battlefield),
+            );
+            assert!(state.engine.pending_triggers.is_empty());
+            assert!(state.engine.waiting_placement_triggers.is_empty());
+            assert!(!state.engine.event_log.is_empty());
+            (state, journey, target)
+        };
+
+        let (mut game_over_state, _, _) = setup();
+        game_over_state.players[PlayerId::P1.index()].life = 0;
+        assert_eq!(
+            drain_pending_triggers_or_decide(&mut game_over_state),
+            Some(Decision::GameOver {
+                winner: Some(PlayerId::P0),
+            })
+        );
+
+        let (mut halted_state, journey, _) = setup();
+        halted_state.engine.halted =
+            Some((UnsupportedMechanic::InvalidEffectContinuation, journey));
+        assert_eq!(
+            drain_pending_triggers_or_decide(&mut halted_state),
+            Some(Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source: journey,
+            })
+        );
+    }
+
+    #[test]
     fn order_triggers_rejects_a_non_permutation() {
         let mut state = empty_game();
         state.engine.pending_triggers.push(PendingTrigger {
@@ -37063,6 +40052,53 @@ mod tests {
         });
         let err = step(&mut state, Action::OrderTriggers(vec![0, 0])).unwrap_err();
         assert!(err.contains("permutation"));
+    }
+
+    #[test]
+    fn order_triggers_records_engine_halt_instead_of_step_error_on_placement_failure() {
+        let mut state = empty_game();
+        let valid_source = put_in_hand(&mut state, PlayerId::P0, "Voldaren Epicure");
+        let forged_source = put_on_battlefield(&mut state, PlayerId::P0, "Voldaren Epicure");
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(valid_source, Zone::Battlefield),
+        );
+        collect_and_queue_triggers(&mut state);
+        assert_eq!(state.engine.pending_triggers.len(), 1);
+        state.engine.pending_triggers.push(PendingTrigger {
+            controller: PlayerId::P0,
+            source: forged_source,
+            granted_by: None,
+            effect: EffectOp::Sequence(vec![]),
+            is_madness_offer: false,
+            kicked: false,
+            target_spec: TargetSpec::None,
+            targets: Vec::new(),
+            target_contracts: Vec::new(),
+            placement_ordered: false,
+            source_contract: None,
+            optional_additional_cost_paid: None,
+            paid_cost_refs: Vec::new(),
+        });
+
+        step(&mut state, Action::OrderTriggers(vec![0, 1]))
+            .expect("valid permutation must record engine halt rather than step Err");
+        assert_eq!(
+            state.engine.halted,
+            Some((
+                UnsupportedMechanic::InvalidEffectContinuation,
+                forged_source
+            ))
+        );
+
+        let decision = advance_until_decision(&mut state);
+        assert!(matches!(
+            decision,
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source,
+            } if source == forged_source
+        ));
     }
 
     #[test]
@@ -42317,6 +45353,2875 @@ mod tests {
              being countered"
         );
     }
+
+    // ---- Cube fence review round 2: negative tests -----------------------------------
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_pool(state: &mut GameState, player: PlayerId, colors: &[ManaColor], generic: u8) {
+        let pool = &mut state.players[player.index()].mana_pool;
+        for color in colors {
+            pool[color.pool_index()] += 1;
+        }
+        pool[ManaColor::C.pool_index()] += generic;
+    }
+
+    /// P0 casts a Lightning Bolt at P1, then Sage of the Skies: returns the
+    /// Sage card and its token copy. `decoy` is an earlier Sage card P0
+    /// discarded without casting it.
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_sage_and_token(state: &mut GameState) -> (ObjectId, ObjectId, ObjectId) {
+        let decoy = put_in_hand(state, PlayerId::P0, "Sage of the Skies");
+        crate::event::propose_and_commit(
+            state,
+            crate::event::ProposedEvent::zone_change(decoy, Zone::Graveyard),
+        );
+        fence_cast_prior_bolt(state);
+        let sage = put_in_hand(state, PlayerId::P0, "Sage of the Skies");
+        let token = fence_resolve_sage_with_copy(state, sage);
+        (decoy, sage, token)
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_cast_prior_bolt(state: &mut GameState) {
+        let bolt = put_in_hand(state, PlayerId::P0, "Lightning Bolt");
+        fence_pool(state, PlayerId::P0, &[ManaColor::R], 0);
+        step(state, Action::CastSpell(bolt)).unwrap();
+        step(state, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
+        pass_until_stack_resolves(state);
+        assert!(state.stack.is_empty());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_resolve_sage_with_copy(state: &mut GameState, sage: ObjectId) -> ObjectId {
+        let first_unused = state.objects.len();
+        fence_pool(state, PlayerId::P0, &[ManaColor::W], 2);
+        step(state, Action::CastSpell(sage)).unwrap();
+        pass_until_stack_resolves(state);
+        assert!(state.engine.halted.is_none());
+        state.players[PlayerId::P0.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&object| {
+                object.0 as usize >= first_unused
+                    && state.objects.get(object).v4.is_token
+                    && state.objects.get(object).card_def == state.objects.get(sage).card_def
+            })
+            .expect("the cast produced a new Sage token")
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_two_resolved_sage_casts() -> (GameState, ObjectId, ObjectId) {
+        let mut state = ready_game_in_main1(0);
+        // Both cards predate both tokens in the arena, as in a real deck.
+        let second = put_in_hand(&mut state, PlayerId::P0, "Sage of the Skies");
+        let (_, _, first_token) = fence_sage_and_token(&mut state);
+        let second_token = fence_resolve_sage_with_copy(&mut state, second);
+        (state, first_token, second_token)
+    }
+
+    /// The token's copy origin replaced by an earlier Sage card of the same
+    /// owner that was never cast, claiming stack generation zero.
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_forged_origin(
+        state: &GameState,
+        token: ObjectId,
+        decoy: ObjectId,
+    ) -> SpellCopyOriginV4 {
+        let mut origin = state
+            .objects
+            .get(token)
+            .spell_copy_origin
+            .expect("a copy origin");
+        origin.parent = decoy;
+        origin.parent_stack_zone_change_count = 0;
+        origin
+    }
+
+    /// Review round 2, finding 4, the ability-source path.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_source_rejects_a_forged_parent_that_was_never_cast() {
+        let mut state = ready_game_in_main1(0);
+        let (decoy, _, token) = fence_sage_and_token(&mut state);
+        assert!(validate_historical_ability_source_contract(
+            &state,
+            AbilitySourceContractV4::capture(&state, token)
+        )
+        .is_ok());
+        let origin = fence_forged_origin(&state, token, decoy);
+        state.objects.get_mut(token).spell_copy_origin = Some(origin);
+        assert!(validate_historical_ability_source_contract(
+            &state,
+            AbilitySourceContractV4::capture(&state, token)
+        )
+        .is_err());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_bolt_targeting_token(state: &mut GameState, token: ObjectId) -> StackItem {
+        let bolt = put_in_hand(state, PlayerId::P0, "Lightning Bolt");
+        fence_pool(state, PlayerId::P0, &[ManaColor::R], 0);
+        step(state, Action::CastSpell(bolt)).unwrap();
+        step(state, Action::ChooseTarget(Target::Object(token))).unwrap();
+        // The cast is finalized as the engine advances.
+        assert!(matches!(
+            advance_until_decision(state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let item = state.stack.last().unwrap().clone();
+        assert_eq!(item.source, bolt);
+        assert_eq!(stack_targets_still_legal(&item, state), Ok(true));
+        item
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_tokens_from_two_resolved_casts_are_both_legal_targets() {
+        let (state, first, second) = fence_two_resolved_sage_casts();
+        for token in [first, second] {
+            let mut game = state.clone();
+            fence_bolt_targeting_token(&mut game, token);
+            pass_until_stack_resolves(&mut game);
+            assert!(game.engine.halted.is_none());
+            assert!(!game.players[0].battlefield.contains(&token));
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_target_rejects_substitution_of_an_earlier_genuine_cast() {
+        let (mut state, first, second) = fence_two_resolved_sage_casts();
+        fence_bolt_targeting_token(&mut state, second);
+        let earlier = state.objects.get(first).spell_copy_origin.unwrap();
+        assert_ne!(Some(earlier), state.objects.get(second).spell_copy_origin);
+        fence_check_substituted_sage(&mut state, second, earlier, false);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_check_substituted_sage(
+        state: &mut GameState,
+        token: ObjectId,
+        claimed: SpellCopyOriginV4,
+        accepted: bool,
+    ) {
+        state.objects.get_mut(token).spell_copy_origin = Some(claimed);
+        let item = state.stack.last_mut().unwrap();
+        let [StackTargetContractV4::Object {
+            spell_copy_origin,
+            object,
+            ..
+        }] = item.v4.target_contracts.as_mut_slice()
+        else {
+            panic!("expected a single object target");
+        };
+        assert_eq!(*object, token);
+        *spell_copy_origin = Some(claimed);
+        let legal = stack_targets_still_legal(state.stack.last().unwrap(), state);
+        if accepted {
+            assert_eq!(legal, Ok(true));
+        } else {
+            assert!(legal.is_err());
+        }
+        assert_eq!(
+            validate_historical_ability_source_contract(
+                state,
+                AbilitySourceContractV4::capture(state, token)
+            )
+            .is_ok(),
+            accepted
+        );
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_resolve_top(state: &mut GameState) {
+        for _ in 0..2 {
+            assert!(matches!(
+                advance_until_decision(state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert!(!state.stack.is_empty());
+            step(state, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_counter_original(state: &mut GameState, sage: ObjectId, counter: ObjectId) {
+        assert!(matches!(
+            advance_until_decision(state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        step(state, Action::Pass).unwrap();
+        step(state, Action::CastSpell(counter)).unwrap();
+        step(state, Action::ChooseTarget(Target::Object(sage))).unwrap();
+        fence_resolve_top(state);
+        assert_eq!(state.objects.get(sage).zone, Zone::Graveyard);
+        assert_eq!(state.objects.get(counter).zone, Zone::Graveyard);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn fence_counter_sage_while_its_copy_waits(state: &mut GameState, sage: ObjectId) -> ObjectId {
+        let player = PlayerId::P0;
+        let opponent = PlayerId::P1;
+        fence_pool(state, player, &[ManaColor::W], 2);
+        step(state, Action::CastSpell(sage)).unwrap();
+        fence_resolve_top(state);
+        let copy = state.stack.last().unwrap();
+        assert!(copy.is_copy);
+        let token = copy.source;
+        let counter = put_in_hand(state, opponent, "Counterspell");
+        fence_pool(state, opponent, &[ManaColor::U, ManaColor::U], 0);
+        fence_counter_original(state, sage, counter);
+        pass_until_stack_resolves(state);
+        assert_eq!(state.objects.get(token).zone, Zone::Battlefield);
+        token
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_tokens_remain_bound_when_the_first_parent_is_countered() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let first = put_in_hand(&mut state, p, "Sage of the Skies");
+        let second = put_in_hand(&mut state, p, "Sage of the Skies");
+        fence_cast_prior_bolt(&mut state);
+        let token = fence_counter_sage_while_its_copy_waits(&mut state, first);
+        let origin = state.objects.get(token).spell_copy_origin.unwrap();
+        assert!(authenticate_resolved_permanent_copy(&state, token, origin).is_ok());
+
+        // A copy left waiting by the countered parent would have been below
+        // this later cast. Here the second token enters above the second cast.
+        let mut resolved = state.clone();
+        let resolved_token = fence_resolve_sage_with_copy(&mut resolved, second);
+        let resolved_origin = resolved
+            .objects
+            .get(resolved_token)
+            .spell_copy_origin
+            .unwrap();
+        assert!(
+            authenticate_resolved_permanent_copy(&resolved, resolved_token, resolved_origin)
+                .is_ok()
+        );
+
+        // A real intervening combat phase supplies an empty-stack boundary
+        // even when the second parent is countered before its token enters.
+        let mut after_combat = state.clone();
+        for _ in 0..32 {
+            let action = match advance_until_decision(&mut after_combat) {
+                Decision::CastSpellOrPass { .. } if after_combat.step == Step::Main2 => break,
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                other => panic!("unexpected combat decision: {other:?}"),
+            };
+            step(&mut after_combat, action).unwrap();
+        }
+        assert_eq!(after_combat.step, Step::Main2);
+        let later = fence_counter_sage_while_its_copy_waits(&mut after_combat, second);
+        let later_origin = after_combat.objects.get(later).spell_copy_origin.unwrap();
+        assert!(authenticate_resolved_permanent_copy(&after_combat, later, later_origin).is_ok());
+
+        // A claim across that step boundary is impossible even if the
+        // earlier countered original never resolved to the battlefield.
+        fence_bolt_targeting_token(&mut after_combat, later);
+        fence_check_substituted_sage(&mut after_combat, later, origin, false);
+
+        // The later cast was still on stack when its token entered. The
+        // earlier countered parent's waiting copy could not resolve above it.
+        fence_bolt_targeting_token(&mut resolved, resolved_token);
+        fence_check_substituted_sage(&mut resolved, resolved_token, origin, false);
+
+        // In one main phase both countered parents can fit the later entry.
+        let later = fence_counter_sage_while_its_copy_waits(&mut state, second);
+        fence_bolt_targeting_token(&mut state, later);
+        fence_check_substituted_sage(&mut state, later, origin, true);
+        assert!(authenticate_resolved_permanent_copy(&state, token, origin).is_ok());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_after_countered_first_spell_accepts_only_the_eligible_cast() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let first = put_in_hand(&mut state, p, "Sage of the Skies");
+        let second = put_in_hand(&mut state, p, "Sage of the Skies");
+        let counter = put_in_hand(&mut state, p.opponent(), "Counterspell");
+        fence_pool(&mut state, p, &[ManaColor::W], 2);
+        fence_pool(&mut state, p.opponent(), &[ManaColor::U; 2], 0);
+        step(&mut state, Action::CastSpell(first)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack.len(), 1, "the first spell has no copy trigger");
+        let first_generation = state.objects.get(first).zone_change_count;
+        fence_counter_original(&mut state, first, counter);
+        assert!(state.stack.is_empty());
+        fence_cast_prior_bolt(&mut state);
+        let token = fence_counter_sage_while_its_copy_waits(&mut state, second);
+        fence_bolt_targeting_token(&mut state, token);
+        let mut forged = state.objects.get(token).spell_copy_origin.unwrap();
+        assert_eq!(forged.parent, second);
+        forged.parent = first;
+        forged.parent_stack_zone_change_count = first_generation;
+        fence_check_substituted_sage(&mut state, token, forged, false);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_from_flash_overlap_is_a_legal_target_above_both_originals() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        put_on_battlefield(&mut state, p, "Aluren");
+        let first = put_in_hand(&mut state, p, "Sage of the Skies");
+        let second = put_in_hand(&mut state, p, "Sage of the Skies");
+        fence_cast_prior_bolt(&mut state);
+        step(&mut state, Action::CastSpell(first)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack.len(), 2);
+        step(&mut state, Action::CastSpell(second)).unwrap();
+        fence_resolve_top(&mut state); // second Sage's trigger
+        let copy = state.stack.last().unwrap();
+        assert!(copy.is_copy);
+        let token = copy.source;
+        assert_eq!(
+            state.objects.get(token).spell_copy_origin.unwrap().parent,
+            second
+        );
+        fence_resolve_top(&mut state); // second Sage's copy
+        for original in [first, second] {
+            assert_eq!(state.objects.get(original).zone, Zone::Stack);
+        }
+        fence_bolt_targeting_token(&mut state, token);
+        pass_until_stack_resolves(&mut state);
+        assert!(state.engine.halted.is_none());
+        assert!(!state.players[0].battlefield.contains(&token));
+        for original in [first, second] {
+            assert_eq!(state.objects.get(original).zone, Zone::Battlefield);
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_accepts_either_indistinguishable_aluren_cast_history() {
+        let p = PlayerId::P0;
+        let mut start = ready_game_in_main1(0);
+        put_on_battlefield(&mut start, p, "Aluren");
+        let monolith = put_on_battlefield(&mut start, p, "Basalt Monolith");
+        let first = put_in_hand(&mut start, p, "Sage of the Skies");
+        let second = put_in_hand(&mut start, p, "Sage of the Skies");
+        let counter_a = put_in_hand(&mut start, p.opponent(), "Counterspell");
+        let counter_b = put_in_hand(&mut start, p.opponent(), "Counterspell");
+        fence_cast_prior_bolt(&mut start);
+        fence_pool(&mut start, p.opponent(), &[ManaColor::U; 4], 0);
+        step(&mut start, Action::ActivateManaAbility(monolith)).unwrap();
+
+        // Each schedule creates one token. The untap and copy exchange stack
+        // IDs while every physical cast keeps the same receipt in both games.
+        let play = |first_produces: bool| {
+            let mut state = start.clone();
+            let mut token = None;
+            for (sage, counter, produces) in [
+                (first, counter_a, first_produces),
+                (second, counter_b, !first_produces),
+            ] {
+                step(&mut state, Action::CastSpell(sage)).unwrap();
+                assert!(matches!(
+                    advance_until_decision(&mut state),
+                    Decision::CastSpellOrPass { .. }
+                ));
+                if produces {
+                    fence_resolve_top(&mut state);
+                    let copy = state.stack.last().unwrap();
+                    assert!(copy.is_copy);
+                    assert!(token.replace(copy.source).is_none());
+                    assert_eq!(
+                        state
+                            .objects
+                            .get(copy.source)
+                            .spell_copy_origin
+                            .unwrap()
+                            .parent,
+                        sage
+                    );
+                } else {
+                    step(&mut state, Action::ActivateAbility(monolith, 0)).unwrap();
+                    fence_resolve_top(&mut state);
+                    assert!(!state.objects.get(monolith).tapped);
+                }
+                fence_counter_original(&mut state, sage, counter);
+                if !produces {
+                    fence_resolve_top(&mut state); // trigger with its original gone
+                }
+            }
+            let token = token.unwrap();
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].source, token);
+            fence_resolve_top(&mut state);
+            assert_eq!(state.objects.get(token).zone, Zone::Battlefield);
+            let casts: Vec<_> = state
+                .engine
+                .event_history
+                .iter()
+                .filter_map(|event| match event {
+                    CommittedEvent::PublishedCastIdentityV1 { receipt } => {
+                        Some((receipt.spell, receipt.stack_item_id))
+                    }
+                    _ => None,
+                })
+                .collect();
+            fence_bolt_targeting_token(&mut state, token);
+            let mut claim = state.objects.get(token).spell_copy_origin.unwrap();
+            let other = if first_produces { second } else { first };
+            let other_receipt = state
+                .engine
+                .event_history
+                .iter()
+                .find_map(|event| match event {
+                    CommittedEvent::PublishedCastIdentityV1 { receipt }
+                        if receipt.spell == other =>
+                    {
+                        Some(receipt)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            claim.parent = other;
+            claim.parent_stack_zone_change_count = other_receipt.stack_zone_change_count;
+            fence_check_substituted_sage(&mut state, token, claim, true);
+            pass_until_stack_resolves(&mut state);
+            assert!(state.engine.halted.is_none());
+            assert!(!state.players[0].battlefield.contains(&token));
+            (casts, token)
+        };
+        assert_eq!(play(true), play(false));
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn first_spell_copy_exclusion_follows_the_printed_stack_trigger() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let first = put_in_hand(&mut state, p, "Sage of the Skies");
+        let second = put_in_hand(&mut state, p, "Sage of the Skies");
+        let counter = put_in_hand(&mut state, p.opponent(), "Counterspell");
+        fence_pool(&mut state, p, &[ManaColor::W], 2);
+        fence_pool(&mut state, p.opponent(), &[ManaColor::U; 2], 0);
+        step(&mut state, Action::CastSpell(first)).unwrap();
+        fence_counter_original(&mut state, first, counter);
+        let token = fence_counter_sage_while_its_copy_waits(&mut state, second);
+        let history = &state.engine.event_history;
+        let (cast_at, receipt) = history
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == first => {
+                    Some((at, receipt))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let entry_at = history.iter().position(|event|
+            matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Stack, to: Zone::Battlefield, .. } if *object == token)
+        ).unwrap();
+        // Keep the same Sage cast and stack ability, changing only its condition.
+        let printed = trigger::triggers_for(state.objects.get(first).card_def);
+        let [ability] = printed else {
+            panic!("expected Sage's one printed trigger")
+        };
+        let unconditional = [trigger::TriggeredAbilityDef {
+            condition: trigger::TriggerCondition::CastSelf,
+            ..*ability
+        }];
+        assert!(!cast_matches_copy_entry(
+            &state, receipt, printed, cast_at, entry_at
+        ));
+        assert!(cast_matches_copy_entry(
+            &state,
+            receipt,
+            &unconditional,
+            cast_at,
+            entry_at
+        ));
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_from_remanded_cast_survives_the_same_cards_recast() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        put_on_battlefield(&mut state, p, "Aluren");
+        let sage = put_in_hand(&mut state, p, "Sage of the Skies");
+        let remand = put_in_hand(&mut state, p.opponent(), "Remand");
+        set_library_top(&mut state, p.opponent(), "Island");
+        fence_cast_prior_bolt(&mut state);
+        step(&mut state, Action::CastSpell(sage)).unwrap();
+        fence_resolve_top(&mut state); // original cast trigger
+        let copy = state.stack.last().unwrap();
+        assert!(copy.is_copy);
+        let token = copy.source;
+        let first = state.objects.get(token).spell_copy_origin.unwrap();
+
+        fence_pool(&mut state, p.opponent(), &[ManaColor::U], 1);
+        step(&mut state, Action::Pass).unwrap();
+        step(&mut state, Action::CastSpell(remand)).unwrap();
+        step(&mut state, Action::ChooseTarget(Target::Object(sage))).unwrap();
+        fence_resolve_top(&mut state);
+        assert_eq!(state.objects.get(sage).zone, Zone::Hand);
+        step(&mut state, Action::CastSpell(sage)).unwrap();
+        fence_resolve_top(&mut state); // recast trigger
+        let recast_copy = state.stack.last().unwrap();
+        assert!(recast_copy.is_copy);
+        let recast = state
+            .objects
+            .get(recast_copy.source)
+            .spell_copy_origin
+            .unwrap();
+        assert_eq!(first.parent, recast.parent);
+        assert_ne!(
+            first.parent_stack_zone_change_count,
+            recast.parent_stack_zone_change_count
+        );
+        fence_resolve_top(&mut state); // recast copy
+        fence_resolve_top(&mut state); // recast original
+        assert_eq!(state.objects.get(sage).zone, Zone::Battlefield);
+        assert_eq!(state.stack.last().unwrap().source, token);
+        fence_resolve_top(&mut state);
+        fence_bolt_targeting_token(&mut state, token);
+        fence_check_substituted_sage(&mut state, token, recast, false);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_rejects_a_mirrored_parent_controller_substitution() {
+        let mut state = ready_game_in_main1(0);
+        let (_, sage, token) = fence_sage_and_token(&mut state);
+        assert_eq!(state.objects.get(sage).zone, Zone::Battlefield);
+        fence_bolt_targeting_token(&mut state, token);
+        let mut origin = state.objects.get(token).spell_copy_origin.unwrap();
+        origin.parent_controller = origin.parent_controller.opponent();
+        fence_check_substituted_sage(&mut state, token, origin, false);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_rejects_two_receipts_for_one_stack_generation() {
+        let mut state = ready_game_in_main1(0);
+        let (_, sage, token) = fence_sage_and_token(&mut state);
+        let origin = state.objects.get(token).spell_copy_origin.unwrap();
+        let (at, first) = state
+            .engine
+            .event_history
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == sage => {
+                    Some((at, *receipt))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(authenticate_resolved_permanent_copy(&state, token, origin).is_ok());
+        let duplicate_at = state.engine.event_history.len();
+        let second = crate::cast_identity_v1::ReceiptV1 {
+            stack_item_id: next_stack_item_id(&mut state),
+            spell_cast_history_index: (duplicate_at + 1) as u64,
+            ..first
+        };
+        state
+            .engine
+            .event_history
+            .push(CommittedEvent::PublishedCastIdentityV1 { receipt: second });
+        state.engine.event_history.push(CommittedEvent::SpellCast {
+            spell: sage,
+            controller: first.controller,
+        });
+        // Each receipt passes its printing, marker and stack-ID checks in isolation.
+        for (index, receipt) in [(at, first), (duplicate_at, second)] {
+            assert_eq!(
+                crate::cast_identity_v1::checked_printing(
+                    &state,
+                    index,
+                    &receipt,
+                    origin.parent_owner
+                ),
+                Ok(Some(origin.parent_card_def))
+            );
+        }
+        assert!(authenticate_resolved_permanent_copy(&state, token, origin).is_err());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_copy_cannot_wait_across_recorded_combat_actions() {
+        let mut state = ready_game_in_main1(0);
+        let player = PlayerId::P0;
+        let attacker = put_on_battlefield(&mut state, player, "Jackal Pup");
+        let generation = state.objects.get(attacker).zone_change_count;
+        let (_, _, token) = fence_sage_and_token(&mut state);
+        let origin = state.objects.get(token).spell_copy_origin.unwrap();
+        assert!(authenticate_resolved_permanent_copy(&state, token, origin).is_ok());
+        let entry = state.engine.event_history.iter().position(|event|
+            matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Stack, to: Zone::Battlefield, .. } if *object == token)
+        ).unwrap();
+        for marker in [
+            CommittedEvent::DeclaredAttacker {
+                source: attacker,
+                source_zone_change_count: generation,
+                controller: player,
+            },
+            CommittedEvent::ControllerAttacked {
+                source: attacker,
+                source_zone_change_count: generation,
+                controller: player,
+            },
+            CommittedEvent::CombatDamageToPlayer {
+                source: attacker,
+                source_zone_change_count: generation,
+                player: player.opponent(),
+                amount: 1,
+            },
+        ] {
+            let mut restored = state.clone();
+            restored.engine.event_history.insert(entry, marker);
+            assert!(authenticate_resolved_permanent_copy(&restored, token, origin).is_err());
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_target_rejects_battlefield_reentry_from_exile() {
+        let mut state = ready_game_in_main1(0);
+        let (_, _, token) = fence_sage_and_token(&mut state);
+        let item = fence_bolt_targeting_token(&mut state, token);
+        for (from, to) in [
+            (Zone::Battlefield, Zone::Exile),
+            (Zone::Exile, Zone::Battlefield),
+        ] {
+            state.engine.event_history.push(CommittedEvent::ZoneChange {
+                object: token,
+                from,
+                to,
+                controller_before: PlayerId::P0,
+            });
+        }
+        state.objects.get_mut(token).zone_change_count = 3;
+        assert!(stack_targets_still_legal(&item, &state).is_err());
+    }
+
+    /// Review round 2, finding 4, the stack-target path: the forged origin is
+    /// mirrored into the Bolt's target contract.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_target_rejects_a_forged_parent_that_was_never_cast() {
+        let mut state = ready_game_in_main1(0);
+        let (decoy, sage, token) = fence_sage_and_token(&mut state);
+        fence_bolt_targeting_token(&mut state, token);
+
+        // The decoy has a later live incarnation, so generation one is a
+        // possible historical stack generation. Give it the Sage receipt
+        // at the genuine publication index, with its unique stack id intact.
+        crate::event::propose_and_commit(
+            &mut state,
+            crate::event::ProposedEvent::zone_change(decoy, Zone::Hand),
+        );
+        let at = state
+            .engine
+            .event_history
+            .iter()
+            .position(|event| {
+                matches!(event,
+                    CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == sage
+                )
+            })
+            .unwrap();
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+            &mut state.engine.event_history[at]
+        else {
+            unreachable!()
+        };
+        receipt.spell = decoy;
+        let mut origin = state.objects.get(token).spell_copy_origin.unwrap();
+        origin.parent = decoy;
+        assert_eq!(
+            origin.parent_stack_zone_change_count,
+            receipt.stack_zone_change_count
+        );
+        assert!(state.objects.get(decoy).zone_change_count > origin.parent_stack_zone_change_count);
+        // The adjacent SpellCast marker still names Sage, never the decoy.
+        state.objects.get_mut(token).spell_copy_origin = Some(origin);
+        let forged = state.stack.last_mut().unwrap();
+        let Some(StackTargetContractV4::Object {
+            spell_copy_origin, ..
+        }) = forged.v4.target_contracts.first_mut()
+        else {
+            panic!("an object target contract");
+        };
+        *spell_copy_origin = Some(origin);
+        let forged = forged.clone();
+        assert!(authenticate_resolved_permanent_copy(&state, token, origin).is_err());
+        assert!(stack_targets_still_legal(&forged, &state).is_err());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn sage_token_rejects_a_parent_receipt_with_a_reused_stack_id() {
+        let mut state = ready_game_in_main1(0);
+        let (_, sage, token) = fence_sage_and_token(&mut state);
+        let origin = state.objects.get(token).spell_copy_origin.unwrap();
+        assert!(authenticate_resolved_permanent_copy(&state, token, origin).is_ok());
+        let history = &mut state.engine.event_history;
+        let other_id = history
+            .iter()
+            .find_map(|event| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell != sage => {
+                    Some(receipt.stack_item_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let at = history.iter().position(|event| {
+            matches!(event, CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == sage)
+        }).unwrap();
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } = &mut history[at] else {
+            unreachable!()
+        };
+        receipt.stack_item_id = other_id;
+        assert!(authenticate_resolved_permanent_copy(&state, token, origin).is_err());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn iceberg_restored_two_tap_activation_under_zirda_rejects_choices_and_payment() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let iceberg = put_on_battlefield(&mut state, p, "Aang's Iceberg");
+        let zirda = put_on_battlefield(&mut state, p, "Zirda, the Dawnwaker");
+        let pup = put_on_battlefield(&mut state, p, "Jackal Pup");
+        let menu = available_activatable_abilities(p, &state);
+        assert!(menu.contains(&(iceberg, 1)));
+        assert!(!menu.contains(&(iceberg, 2)));
+        begin_activation(&mut state, p, iceberg, 1);
+        assert!(validate_pending_activation(
+            &state,
+            state.engine.pending_activation.as_ref().unwrap()
+        )
+        .is_ok());
+        state
+            .engine
+            .pending_activation
+            .as_mut()
+            .unwrap()
+            .ability_index = 2;
+        let mut picker = state.clone();
+        assert!(matches!(
+            drain_pending_activation_or_decide(&mut picker),
+            Some(Decision::Halted { .. })
+        ));
+        assert!(apply_choose_cost_target(&mut state, pup).is_err());
+
+        // A second restored state already contains both otherwise eligible
+        // selections. Finalization must enforce the cap even with no picks left.
+        let bindings = [zirda, pup]
+            .into_iter()
+            .map(|object| EffectObjectBinding {
+                object,
+                expected_zone: Zone::Battlefield,
+                expected_zone_change_count: state.objects.get(object).zone_change_count,
+            })
+            .collect();
+        state
+            .engine
+            .pending_activation
+            .as_mut()
+            .unwrap()
+            .object_cost_chosen = bindings;
+        assert_eq!(state.players[p.index()].mana_pool, [0; 6]);
+        finalize_activation(&mut state);
+        assert!(
+            matches!(state.engine.halted, Some((UnsupportedMechanic::InvalidEffectContinuation, source)) if source == iceberg)
+        );
+        assert!(state.stack.is_empty());
+        assert!(!state.objects.get(zirda).tapped && !state.objects.get(pup).tapped);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn iceberg_restored_one_tap_activation_under_zirda_completes_cleanly() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let iceberg = put_on_battlefield(&mut state, p, "Aang's Iceberg");
+        let zirda = put_on_battlefield(&mut state, p, "Zirda, the Dawnwaker");
+        let pup = put_on_battlefield(&mut state, p, "Jackal Pup");
+        begin_activation(&mut state, p, iceberg, 1);
+        assert!(validate_pending_activation(
+            &state,
+            state.engine.pending_activation.as_ref().unwrap()
+        )
+        .is_ok());
+        assert!(matches!(
+            drain_pending_activation_or_decide(&mut state),
+            Some(Decision::ChooseCostTargets { .. })
+        ));
+        apply_choose_cost_target(&mut state, pup).unwrap();
+        assert!(drain_pending_activation_or_decide(&mut state).is_none());
+        assert!(state.engine.halted.is_none());
+        assert_eq!(state.stack.len(), 1);
+        assert!(state.objects.get(pup).tapped);
+        assert!(!state.objects.get(zirda).tapped);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn submersible_restored_two_tap_activation_under_zirda_rejects_choices_and_payment() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let submersible = put_on_battlefield(&mut state, p, "Invasion Submersible");
+        let zirda = put_on_battlefield(&mut state, p, "Zirda, the Dawnwaker");
+        let pup = put_on_battlefield(&mut state, p, "Jackal Pup");
+        let menu = available_activatable_abilities(p, &state);
+        assert!(menu.contains(&(submersible, 1)));
+        assert!(!menu.contains(&(submersible, 2)));
+        begin_activation(&mut state, p, submersible, 1);
+        assert!(validate_pending_activation(
+            &state,
+            state.engine.pending_activation.as_ref().unwrap()
+        )
+        .is_ok());
+        state
+            .engine
+            .pending_activation
+            .as_mut()
+            .unwrap()
+            .ability_index = 2;
+        let mut picker = state.clone();
+        assert!(matches!(
+            drain_pending_activation_or_decide(&mut picker),
+            Some(Decision::Halted { .. })
+        ));
+        assert!(apply_choose_cost_target(&mut state, pup).is_err());
+
+        let bindings = [zirda, pup]
+            .into_iter()
+            .map(|object| EffectObjectBinding {
+                object,
+                expected_zone: Zone::Battlefield,
+                expected_zone_change_count: state.objects.get(object).zone_change_count,
+            })
+            .collect();
+        state
+            .engine
+            .pending_activation
+            .as_mut()
+            .unwrap()
+            .object_cost_chosen = bindings;
+        assert_eq!(state.players[p.index()].mana_pool, [0; 6]);
+        finalize_activation(&mut state);
+        assert!(
+            matches!(state.engine.halted, Some((UnsupportedMechanic::InvalidEffectContinuation, source)) if source == submersible)
+        );
+        assert!(state.stack.is_empty());
+        assert!(!state.objects.get(zirda).tapped && !state.objects.get(pup).tapped);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn submersible_restored_one_tap_activation_under_zirda_completes_cleanly() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let submersible = put_on_battlefield(&mut state, p, "Invasion Submersible");
+        let zirda = put_on_battlefield(&mut state, p, "Zirda, the Dawnwaker");
+        let pup = put_on_battlefield(&mut state, p, "Jackal Pup");
+        begin_activation(&mut state, p, submersible, 1);
+        assert!(validate_pending_activation(
+            &state,
+            state.engine.pending_activation.as_ref().unwrap()
+        )
+        .is_ok());
+        assert!(matches!(
+            drain_pending_activation_or_decide(&mut state),
+            Some(Decision::ChooseCostTargets { .. })
+        ));
+        apply_choose_cost_target(&mut state, pup).unwrap();
+        assert!(drain_pending_activation_or_decide(&mut state).is_none());
+        assert!(state.engine.halted.is_none());
+        assert_eq!(state.stack.len(), 1);
+        assert!(state.objects.get(pup).tapped);
+        assert!(!state.objects.get(zirda).tapped);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn aang_swift_savior_restored_seven_tap_activation_under_zirda_rejects_choices_and_payment() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let aang = put_on_battlefield(&mut state, p, "Aang, Swift Savior");
+        let zirda = put_on_battlefield(&mut state, p, "Zirda, the Dawnwaker");
+        let pups: Vec<ObjectId> = (0..5)
+            .map(|_| put_on_battlefield(&mut state, p, "Jackal Pup"))
+            .collect();
+        let all_tappable: Vec<ObjectId> = std::iter::once(aang)
+            .chain(std::iter::once(zirda))
+            .chain(pups.iter().copied())
+            .collect();
+        let menu = available_activatable_abilities(p, &state);
+        assert!(menu.contains(&(aang, 6)));
+        assert!(!menu.contains(&(aang, 7)));
+        assert!(!menu.contains(&(aang, 8)));
+        begin_activation(&mut state, p, aang, 6);
+        assert!(validate_pending_activation(
+            &state,
+            state.engine.pending_activation.as_ref().unwrap()
+        )
+        .is_ok());
+        state
+            .engine
+            .pending_activation
+            .as_mut()
+            .unwrap()
+            .ability_index = 7;
+        let mut picker = state.clone();
+        assert!(matches!(
+            drain_pending_activation_or_decide(&mut picker),
+            Some(Decision::Halted { .. })
+        ));
+        assert!(apply_choose_cost_target(&mut state, pups[0]).is_err());
+
+        let bindings = all_tappable
+            .iter()
+            .copied()
+            .map(|object| EffectObjectBinding {
+                object,
+                expected_zone: Zone::Battlefield,
+                expected_zone_change_count: state.objects.get(object).zone_change_count,
+            })
+            .collect();
+        state
+            .engine
+            .pending_activation
+            .as_mut()
+            .unwrap()
+            .object_cost_chosen = bindings;
+        assert_eq!(state.players[p.index()].mana_pool, [0; 6]);
+        finalize_activation(&mut state);
+        assert!(
+            matches!(state.engine.halted, Some((UnsupportedMechanic::InvalidEffectContinuation, source)) if source == aang)
+        );
+        assert!(state.stack.is_empty());
+        assert!(all_tappable.iter().all(|&id| !state.objects.get(id).tapped));
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn aang_swift_savior_restored_six_tap_activation_under_zirda_completes_cleanly() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let aang = put_on_battlefield(&mut state, p, "Aang, Swift Savior");
+        let zirda = put_on_battlefield(&mut state, p, "Zirda, the Dawnwaker");
+        let pups: Vec<ObjectId> = (0..5)
+            .map(|_| put_on_battlefield(&mut state, p, "Jackal Pup"))
+            .collect();
+        begin_activation(&mut state, p, aang, 6);
+        assert!(validate_pending_activation(
+            &state,
+            state.engine.pending_activation.as_ref().unwrap()
+        )
+        .is_ok());
+        let to_tap: Vec<ObjectId> = std::iter::once(zirda).chain(pups.iter().copied()).collect();
+        for &target in &to_tap {
+            assert!(matches!(
+                drain_pending_activation_or_decide(&mut state),
+                Some(Decision::ChooseCostTargets { .. })
+            ));
+            apply_choose_cost_target(&mut state, target).unwrap();
+        }
+        assert!(drain_pending_activation_or_decide(&mut state).is_none());
+        assert!(state.engine.halted.is_none());
+        assert_eq!(state.stack.len(), 1);
+        assert!(to_tap.iter().all(|&id| state.objects.get(id).tapped));
+        assert!(!state.objects.get(aang).tapped);
+    }
+
+    /// Review round 2, finding 3 and issue #974: waterbend pricing applies to
+    /// each waterbend card's own printed waterbend abilities only, not to any
+    /// granted ability or copied cost slice.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn waterbend_pricing_is_keyed_on_printed_abilities_for_all_waterbend_cards() {
+        const GRANTED_FOUR: &[CostComponent] = &[CostComponent::Mana(Cost {
+            pips: &[],
+            generic: 4,
+            x_count: 0,
+        })];
+        for (card_name, expected_generic) in [
+            ("Aang's Iceberg", 3_u8),
+            ("Invasion Submersible", 3_u8),
+            ("Aang, Swift Savior", 8_u8),
+        ] {
+            let mut state = ready_game_in_main1(0);
+            let source = put_on_battlefield(&mut state, PlayerId::P0, card_name);
+            let def = &card_def::CARD_DEFS[usize::from(state.objects.get(source).card_def)];
+            for ability in def.activated_abilities {
+                assert_eq!(
+                    crate::waterbend_v1::printed_cost(&state, source, ability.cost)
+                        .map(|c| c.generic),
+                    Some(expected_generic),
+                    "{card_name} printed waterbend ability"
+                );
+            }
+            assert!(
+                crate::waterbend_v1::printed_cost(&state, source, GRANTED_FOUR).is_none(),
+                "{card_name} granted ability must not be repriced as waterbend"
+            );
+            let copied: Vec<CostComponent> = def.activated_abilities[1].cost.to_vec();
+            assert!(
+                crate::waterbend_v1::printed_cost(&state, source, &copied).is_none(),
+                "{card_name} copied cost slice must not be repriced as waterbend"
+            );
+            if card_name == "Aang, Swift Savior" {
+                state.objects.get_mut(source).v4.face_index = 1;
+                assert!(
+                    crate::waterbend_v1::printed_cost(
+                        &state,
+                        source,
+                        def.activated_abilities[0].cost
+                    )
+                    .is_none(),
+                    "transformed Aang back face has no waterbend ability"
+                );
+            }
+        }
+    }
+
+    /// A hand-cast Chain Lightning has no object payments: a payment record
+    /// added to it must still be refused when its copy offer is answered.
+    #[test]
+    fn chain_copy_rejects_fabricated_payment_records_on_a_hand_cast_parent() {
+        let mut state = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        let red1 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+        let mut with_payment = state.clone();
+        let payment = crate::state::PaidCostRefV4::capture(&with_payment, red1);
+        with_payment
+            .stack
+            .last_mut()
+            .unwrap()
+            .v4
+            .paid_cost_refs
+            .push(payment);
+        let before = with_payment.clone();
+        assert!(step(&mut with_payment, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(with_payment, before);
+
+        let mut with_discard = state.clone();
+        with_discard.stack.last_mut().unwrap().discarded.push(red1);
+        let before = with_discard.clone();
+        assert!(step(&mut with_discard, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(with_discard, before);
+
+        // The genuine parent still offers its copy.
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    /// P0 casts Chain Lightning from their graveyard at P1, with Wrenn and
+    /// Six's emblem (retrace) if `emblem`, and after resolving Yawgmoth's Will
+    /// (another graveyard permission) if `will`, discarding the Mountain in
+    /// P0's hand if the cast asks for a land. Returns the state once the cast
+    /// is complete (the spell on the stack), the spell and the Mountain. P1
+    /// has two red sources for the copy.
+    #[cfg(feature = "eternal-fixtures")]
+    fn chain_lightning_cast_from_graveyard(
+        emblem: bool,
+        will: bool,
+    ) -> (GameState, ObjectId, ObjectId) {
+        let mut state = ready_game_in_main1(0);
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        if will {
+            let will = put_in_hand(&mut state, PlayerId::P0, "Yawgmoth's Will");
+            state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+            state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+            step(&mut state, Action::CastSpell(will)).unwrap();
+            assert!(matches!(
+                pass_until_stack_resolves(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert!(state.stack.is_empty());
+        }
+        if emblem {
+            crate::eternal_vintage_e7b_v1::e7b_state(&mut state).wrenn_emblems[0] = 1;
+        }
+        let chain = put_in_graveyard(&mut state, PlayerId::P0, "Chain Lightning");
+        let land = put_in_hand(&mut state, PlayerId::P0, "Mountain");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { .. } => step(
+                    &mut state,
+                    Action::ChooseTarget(Target::Player(PlayerId::P1)),
+                )
+                .unwrap(),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&land));
+                    step(&mut state, Action::ChooseCostTarget(land)).unwrap()
+                }
+                // With both Yawgmoth's Will and the emblem, the cast chooses
+                // its route: the ordinary permission (listed before retrace).
+                Decision::ChooseEffectOption {
+                    option_count: 2, ..
+                } if will && emblem => step(&mut state, Action::ChooseEffectOption(0)).unwrap(),
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision casting Chain Lightning: {other:?}"),
+            }
+        }
+        assert!(state.engine.pending_cast.is_none());
+        assert_eq!(state.stack.last().map(|item| item.source), Some(chain));
+        (state, chain, land)
+    }
+
+    /// Review round 3, finding 3: a graveyard cast is a retrace cast (and
+    /// discards a land) only on the retrace route, or on a graveyard
+    /// permission route that retrace alone allows. A Chain Lightning cast
+    /// under Yawgmoth's Will (with or without Wrenn and Six's emblem) paid no
+    /// land: a land payment added to it is refused when its copy offer is
+    /// answered.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_rejects_a_land_payment_on_a_non_retrace_graveyard_cast() {
+        for emblem in [false, true] {
+            let (mut state, _, land) = chain_lightning_cast_from_graveyard(emblem, true);
+            assert_eq!(
+                state.objects.get(land).zone,
+                Zone::Hand,
+                "no retrace discard"
+            );
+            assert!(matches!(
+                state
+                    .objects
+                    .get(state.stack.last().unwrap().source)
+                    .v4
+                    .spell_cast_origin
+                    .map(|origin| origin.route),
+                Some(SpellCastRouteV4::GraveyardPermissionV1 { .. })
+            ));
+            assert!(state.stack.last().unwrap().v4.paid_cost_refs.is_empty());
+            assert!(matches!(
+                pass_until_stack_resolves(&mut state),
+                Decision::ChooseSpellCopyPayment { .. }
+            ));
+            // A land card of the caster's, in their graveyard, recorded as
+            // the parent's discarded payment.
+            let mut forged = state.clone();
+            event::propose_and_commit(
+                &mut forged,
+                ProposedEvent::zone_change(land, Zone::Graveyard),
+            );
+            let payment = crate::state::PaidCostRefV4::capture(&forged, land);
+            let parent = forged.stack.last_mut().unwrap();
+            parent.v4.paid_cost_refs.push(payment);
+            parent.discarded.push(land);
+            let before = forged.clone();
+            assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+            assert_eq!(forged, before);
+
+            // The genuine parent still offers its copy.
+            assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        }
+    }
+
+    /// Review round 3, finding 3: a retrace cast, recorded on the retrace
+    /// route even with no competing route, must carry its discarded land;
+    /// the same parent with that payment stripped is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_rejects_a_retrace_cast_with_its_land_payment_stripped() {
+        let (mut state, _, land) = chain_lightning_cast_from_graveyard(true, false);
+        assert_eq!(
+            state.objects.get(land).zone,
+            Zone::Graveyard,
+            "retrace discard"
+        );
+        assert_eq!(
+            state
+                .objects
+                .get(state.stack.last().unwrap().source)
+                .v4
+                .spell_cast_origin
+                .map(|origin| origin.route),
+            Some(SpellCastRouteV4::RetraceV1)
+        );
+        assert_eq!(state.stack.last().unwrap().v4.paid_cost_refs.len(), 1);
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+        let mut stripped = state.clone();
+        let parent = stripped.stack.last_mut().unwrap();
+        parent.v4.paid_cost_refs.clear();
+        parent.discarded.clear();
+        let before = stripped.clone();
+        assert!(step(&mut stripped, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(stripped, before);
+
+        // The genuine parent still offers its copy.
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    /// Review round 3, finding 1: the parent's route payments belong to the
+    /// player who cast it (its cast receipt), not its current controller. A
+    /// retraced Chain Lightning whose control changed (Commandeer's effect)
+    /// still offers its copy; its discarded land is its caster's.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_reads_the_caster_of_a_retraced_parent_whose_control_changed() {
+        let (mut state, chain, land) = chain_lightning_cast_from_graveyard(true, false);
+        assert_eq!(
+            state.objects.get(land).zone,
+            Zone::Graveyard,
+            "retrace discard"
+        );
+        assert!(gain_control_of_spell_v1(&mut state, chain, PlayerId::P1).is_some());
+        assert_eq!(state.stack.last().unwrap().controller, PlayerId::P1);
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { player, .. } if player == PlayerId::P1
+        ));
+        assert!(state.engine.halted.is_none());
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    /// Review round 4, finding 1: whether a cast was a retrace cast is
+    /// fixed when it is announced. P0 retraces Chain Lightning (no other
+    /// graveyard permission, so it discards a Mountain), then, with Teferi,
+    /// Time Raveler's +1, casts Yawgmoth's Will at instant speed and lets it
+    /// resolve. Another permission now allows the graveyard cast, but the
+    /// retraced parent still offers its copy without halting.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_of_a_retraced_parent_survives_a_later_yawgmoths_will() {
+        let (mut state, chain, land) = chain_lightning_cast_from_graveyard(true, false);
+        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+        let origin = state.objects.get(chain).v4.spell_cast_origin.unwrap();
+        assert_eq!(origin.route, SpellCastRouteV4::RetraceV1);
+        crate::eternal_legacy_e8a_v1::e8a_state(&mut state)
+            .sorcery_flash
+            .push(PlayerId::P0);
+        let will = put_in_hand(&mut state, PlayerId::P0, "Yawgmoth's Will");
+        state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        step(&mut state, Action::CastSpell(will)).unwrap();
+        assert_eq!(state.stack.len(), 2);
+        pass_until_one_stack_item_resolves(&mut state);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack.last().unwrap().source, chain);
+        assert!(
+            crate::standard_cards_v1::graveyard_cast_granted_without_retrace(
+                &state,
+                chain,
+                PlayerId::P0,
+                origin.origin_zone_change_count,
+            ),
+            "Yawgmoth's Will now allows the graveyard cast too"
+        );
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+        assert!(state.engine.halted.is_none());
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(state.engine.halted.is_none());
+    }
+
+    /// Review round 4, finding 2(a): retrace's discarded land is recorded
+    /// only as the parent's paid object cost. The same land also recorded
+    /// as the parent's printed discard is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_rejects_a_retrace_land_also_recorded_as_a_printed_discard() {
+        let (mut state, _, land) = chain_lightning_cast_from_graveyard(true, false);
+        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+        assert!(state.stack.last().unwrap().discarded.is_empty());
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+        let mut forged = state.clone();
+        forged.stack.last_mut().unwrap().discarded.push(land);
+        let before = forged.clone();
+        assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(forged, before);
+
+        // The genuine parent still offers its copy.
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    /// Review round 4, finding 2(b): a retrace cast cannot pay with the
+    /// spell itself. The parent's land payment rewritten to name the parent
+    /// (keeping the land's characteristics) is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_rejects_a_retrace_payment_naming_the_parent_itself() {
+        let (mut state, chain, land) = chain_lightning_cast_from_graveyard(true, false);
+        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+        let mut forged = state.clone();
+        let parent = forged.stack.last_mut().unwrap();
+        assert_eq!(parent.source, chain);
+        let [payment] = parent.v4.paid_cost_refs.as_mut_slice() else {
+            panic!("a retrace cast pays exactly one land");
+        };
+        assert_eq!(payment.object, land);
+        payment.object = chain;
+        let before = forged.clone();
+        assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(forged, before);
+
+        // The genuine parent still offers its copy.
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn chain_lightning_escaped_via_breach() -> (GameState, ObjectId, [ObjectId; 3]) {
+        let mut state = ready_game_in_main1(0);
+        put_on_battlefield(&mut state, PlayerId::P0, "Underworld Breach");
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        let chain = put_in_graveyard(&mut state, PlayerId::P0, "Chain Lightning");
+        let g1 = put_in_graveyard(&mut state, PlayerId::P0, "Mountain");
+        let g2 = put_in_graveyard(&mut state, PlayerId::P0, "Mountain");
+        let g3 = put_in_graveyard(&mut state, PlayerId::P0, "Mountain");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        let mut to_exile = vec![g1, g2, g3];
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { .. } => step(
+                    &mut state,
+                    Action::ChooseTarget(Target::Player(PlayerId::P1)),
+                )
+                .unwrap(),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    let pick = to_exile
+                        .iter()
+                        .copied()
+                        .find(|id| candidates.contains(id))
+                        .expect("expected escape fodder in candidates");
+                    to_exile.retain(|&id| id != pick);
+                    step(&mut state, Action::ChooseCostTarget(pick)).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision escaping Chain Lightning: {other:?}"),
+            }
+        }
+        assert!(state.engine.pending_cast.is_none());
+        assert_eq!(state.stack.last().map(|item| item.source), Some(chain));
+        for card in [g1, g2, g3] {
+            assert_eq!(state.objects.get(card).zone, Zone::Exile);
+        }
+        (state, chain, [g1, g2, g3])
+    }
+
+    /// Issue #987: escape route payments and caster must authenticate against
+    /// `PublishedCastIdentityV1`, `state.objects`, pre-cast zone changes, and
+    /// `e7b.casters`.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_escape_parent_authenticates_payments_and_caster() {
+        let (mut state, chain, exiled) = chain_lightning_escaped_via_breach();
+        assert_eq!(state.stack.last().unwrap().v4.paid_cost_refs.len(), 3);
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+
+        // 1. Fabricated payment: substitute an object exiled from hand (not
+        //    part of this cast's graveyard-to-exile payment window).
+        let mut bad_payment = state.clone();
+        let decoy = put_in_hand(&mut bad_payment, PlayerId::P0, "Mountain");
+        event::propose_and_commit(
+            &mut bad_payment,
+            ProposedEvent::zone_change(decoy, Zone::Exile),
+        );
+        let decoy_ref = crate::state::PaidCostRefV4::capture(&bad_payment, decoy);
+        bad_payment.stack.last_mut().unwrap().v4.paid_cost_refs[0] = decoy_ref;
+        let before = bad_payment.clone();
+        assert!(step(&mut bad_payment, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_payment, before);
+
+        // 2. Non-full visibility on an escape payment ref is rejected.
+        let mut bad_vis = state.clone();
+        bad_vis.stack.last_mut().unwrap().v4.paid_cost_refs[0].visible_to_mask = 0b01;
+        let before = bad_vis.clone();
+        assert!(step(&mut bad_vis, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_vis, before);
+
+        // 3. Spurious power LKI on an escape payment ref is rejected.
+        let mut bad_lki = state.clone();
+        bad_lki.stack.last_mut().unwrap().v4.paid_cost_refs[0].power_lki = Some(2);
+        let before = bad_lki.clone();
+        assert!(step(&mut bad_lki, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_lki, before);
+
+        // 4. Token payment object is rejected.
+        let mut bad_token = state.clone();
+        bad_token.objects.get_mut(exiled[0]).v4.is_token = true;
+        let before = bad_token.clone();
+        assert!(step(&mut bad_token, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_token, before);
+
+        // 5. Mismatched `e7b.casters` entry is rejected.
+        let mut bad_caster = state.clone();
+        let stack_item_id = bad_caster.stack.last().unwrap().v4.stack_item_id;
+        crate::eternal_vintage_e7b_v1::note_spell_caster(
+            &mut bad_caster,
+            stack_item_id,
+            PlayerId::P1,
+        );
+        let before = bad_caster.clone();
+        assert!(step(&mut bad_caster, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_caster, before);
+
+        // 6. Control-changed escaped parent with matching caster record passes.
+        let (mut stolen, stolen_chain, _) = chain_lightning_escaped_via_breach();
+        assert!(gain_control_of_spell_v1(&mut stolen, stolen_chain, PlayerId::P1).is_some());
+        assert!(matches!(
+            pass_until_stack_resolves(&mut stolen),
+            Decision::ChooseSpellCopyPayment { player, .. } if player == PlayerId::P1
+        ));
+        assert!(stolen.engine.halted.is_none());
+        assert!(step(&mut stolen, Action::ChooseSpellCopyPayment(false)).is_ok());
+
+        // 7. Genuine escaped parent passes.
+        assert_eq!(state.stack.last().unwrap().source, chain);
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    /// Issue #987: retrace route payments and caster must authenticate against
+    /// `PublishedCastIdentityV1`, `state.objects`, pre-cast zone changes, and
+    /// `e7b.casters`.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_retrace_parent_authenticates_payments_and_caster() {
+        let (mut state, _, land) = chain_lightning_cast_from_graveyard(true, false);
+        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+
+        // 1. Fabricated payment: a land moved from battlefield to graveyard
+        //    (not hand to graveyard/exile before the cast receipt).
+        let mut bad_payment = state.clone();
+        let decoy = put_on_battlefield(&mut bad_payment, PlayerId::P0, "Mountain");
+        event::propose_and_commit(
+            &mut bad_payment,
+            ProposedEvent::zone_change(decoy, Zone::Graveyard),
+        );
+        let decoy_ref = crate::state::PaidCostRefV4::capture(&bad_payment, decoy);
+        bad_payment.stack.last_mut().unwrap().v4.paid_cost_refs[0] = decoy_ref;
+        let before = bad_payment.clone();
+        assert!(step(&mut bad_payment, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_payment, before);
+
+        // 2. Non-full visibility on the retrace payment ref is rejected.
+        let mut bad_vis = state.clone();
+        bad_vis.stack.last_mut().unwrap().v4.paid_cost_refs[0].visible_to_mask = 0b01;
+        let before = bad_vis.clone();
+        assert!(step(&mut bad_vis, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_vis, before);
+
+        // 3. Spurious power LKI on the retrace payment ref is rejected.
+        let mut bad_lki = state.clone();
+        bad_lki.stack.last_mut().unwrap().v4.paid_cost_refs[0].power_lki = Some(1);
+        let before = bad_lki.clone();
+        assert!(step(&mut bad_lki, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_lki, before);
+
+        // 4. Token payment object is rejected.
+        let mut bad_token = state.clone();
+        bad_token.objects.get_mut(land).v4.is_token = true;
+        let before = bad_token.clone();
+        assert!(step(&mut bad_token, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_token, before);
+
+        // 5. Mismatched `e7b.casters` entry is rejected.
+        let mut bad_caster = state.clone();
+        let stack_item_id = bad_caster.stack.last().unwrap().v4.stack_item_id;
+        crate::eternal_vintage_e7b_v1::note_spell_caster(
+            &mut bad_caster,
+            stack_item_id,
+            PlayerId::P1,
+        );
+        let before = bad_caster.clone();
+        assert!(step(&mut bad_caster, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(bad_caster, before);
+
+        // 6. Genuine retraced parent still passes.
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    /// Issue #987: a graveyard-cast spell with competing routes (Yawgmoth's
+    /// Will + Wrenn and Six's emblem, choosing either route, or Underworld
+    /// Breach + Yawgmoth's Will, choosing Breach escape) records
+    /// `SphinxLoreCastSelectedV1` and must survive a Commandeer-style control
+    /// change because `sphinx_lore_cast_v1::validate_finalized` resolves the
+    /// caster from the cast receipt.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn competing_graveyard_routes_survive_control_change_via_receipt_caster() {
+        // 1. Yawgmoth's Will + Wrenn and Six's emblem (Normal route chosen).
+        let (mut state, chain, _) = chain_lightning_cast_from_graveyard(true, true);
+        assert!(state
+            .objects
+            .get(chain)
+            .v4
+            .finalized_cast_binding
+            .and_then(|b| b.sphinx_lore_cast_v1)
+            .is_some());
+        assert!(gain_control_of_spell_v1(&mut state, chain, PlayerId::P1).is_some());
+        assert_eq!(state.stack.last().unwrap().controller, PlayerId::P1);
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { player, .. } if player == PlayerId::P1
+        ));
+        assert!(state.engine.halted.is_none());
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(state.engine.halted.is_none());
+
+        // 2. Underworld Breach + Yawgmoth's Will (Breach escape route chosen,
+        //    so both `SphinxLoreCastSelectedV1` and escape `paid_cost_refs`
+        //    are present before `PublishedCastIdentityV1`).
+        let mut breach_state = ready_game_in_main1(0);
+        put_on_battlefield(&mut breach_state, PlayerId::P0, "Underworld Breach");
+        put_on_battlefield(&mut breach_state, PlayerId::P1, "Great Furnace");
+        put_on_battlefield(&mut breach_state, PlayerId::P1, "Great Furnace");
+        let will = put_in_hand(&mut breach_state, PlayerId::P0, "Yawgmoth's Will");
+        breach_state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+        breach_state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+        step(&mut breach_state, Action::CastSpell(will)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut breach_state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let chain2 = put_in_graveyard(&mut breach_state, PlayerId::P0, "Chain Lightning");
+        let g1 = put_in_graveyard(&mut breach_state, PlayerId::P0, "Mountain");
+        let g2 = put_in_graveyard(&mut breach_state, PlayerId::P0, "Mountain");
+        let g3 = put_in_graveyard(&mut breach_state, PlayerId::P0, "Mountain");
+        breach_state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        step(&mut breach_state, Action::CastSpell(chain2)).unwrap();
+        loop {
+            match advance_until_decision(&mut breach_state) {
+                Decision::ChooseEffectOption {
+                    option_count: 2, ..
+                } => {
+                    // Option 0 is Breach, Option 1 is Normal (Yawgmoth's Will).
+                    step(&mut breach_state, Action::ChooseEffectOption(0)).unwrap();
+                }
+                Decision::ChooseTargets { .. } => step(
+                    &mut breach_state,
+                    Action::ChooseTarget(Target::Player(PlayerId::P1)),
+                )
+                .unwrap(),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    let pick = [g1, g2, g3]
+                        .into_iter()
+                        .find(|id| candidates.contains(id))
+                        .expect("escape fodder");
+                    step(&mut breach_state, Action::ChooseCostTarget(pick)).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision in competing Breach cast: {other:?}"),
+            }
+        }
+        assert!(breach_state
+            .objects
+            .get(chain2)
+            .v4
+            .finalized_cast_binding
+            .and_then(|b| b.sphinx_lore_cast_v1)
+            .is_some());
+        assert_eq!(
+            breach_state.stack.last().unwrap().v4.cast_method,
+            Some(CastMethodV4::Escape)
+        );
+        assert!(gain_control_of_spell_v1(&mut breach_state, chain2, PlayerId::P1).is_some());
+        assert!(matches!(
+            pass_until_stack_resolves(&mut breach_state),
+            Decision::ChooseSpellCopyPayment { player, .. } if player == PlayerId::P1
+        ));
+        assert!(breach_state.engine.halted.is_none());
+        assert!(step(&mut breach_state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(breach_state.engine.halted.is_none());
+    }
+
+    /// Issue #987 review round 1, finding 1 (Retrace): a retrace payment ref's
+    /// `zone_change_count` must bind to the exact generation produced by the
+    /// matched discard `ZoneChange` event (CR 400.7), rejecting a ref forged
+    /// down to the previous positive (hand) generation while allowing genuine
+    /// later moves of the paid land.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_retrace_binds_payment_generation_to_discard_event() {
+        let mountain = card_id_by_name("Mountain").unwrap();
+        let mut state = GameState::new_from_libraries(
+            &[mountain; 1],
+            &[mountain; 4],
+            |_| "Mountain".into(),
+            9871,
+        );
+        state.step = Step::Main1;
+        state.active_player = PlayerId::P0;
+        state.priority_player = PlayerId::P0;
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        crate::eternal_vintage_e7b_v1::e7b_state(&mut state).wrenn_emblems[0] = 1;
+
+        // Draw Mountain from library so it reaches hand via a real zone change
+        // (generation 1).
+        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P0));
+        let land = *state.players[0].hand.last().expect("drawn Mountain");
+        assert_eq!(state.objects.get(land).zone, Zone::Hand);
+        assert_eq!(state.objects.get(land).zone_change_count, 1);
+
+        let chain = put_in_graveyard(&mut state, PlayerId::P0, "Chain Lightning");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { .. } => step(
+                    &mut state,
+                    Action::ChooseTarget(Target::Player(PlayerId::P1)),
+                )
+                .unwrap(),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&land));
+                    step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision retracing Chain Lightning: {other:?}"),
+            }
+        }
+        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+        assert_eq!(state.objects.get(land).zone_change_count, 2);
+        assert_eq!(
+            state.stack.last().unwrap().v4.paid_cost_refs[0].zone_change_count,
+            2
+        );
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+
+        // 1. Lowering only the payment ref's zone_change_count to the previous
+        //    positive generation (the card's hand incarnation) is refused.
+        let mut forged = state.clone();
+        forged.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = 1;
+        let before = forged.clone();
+        assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(forged, before);
+
+        // 2. Genuine later move of the discarded land (graveyard -> exile)
+        //    stays accepted with its original generation-2 payment ref, while
+        //    forging that ref down to 1 or up to 3 is refused.
+        let mut moved_exile = state.clone();
+        event::propose_and_commit(
+            &mut moved_exile,
+            ProposedEvent::zone_change(land, Zone::Exile),
+        );
+        assert_eq!(moved_exile.objects.get(land).zone_change_count, 3);
+        let mut moved_forged_low = moved_exile.clone();
+        moved_forged_low.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = 1;
+        let before_low = moved_forged_low.clone();
+        assert!(step(&mut moved_forged_low, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(moved_forged_low, before_low);
+        let mut moved_forged_high = moved_exile.clone();
+        moved_forged_high
+            .stack
+            .last_mut()
+            .unwrap()
+            .v4
+            .paid_cost_refs[0]
+            .zone_change_count = 3;
+        let before_high = moved_forged_high.clone();
+        assert!(step(
+            &mut moved_forged_high,
+            Action::ChooseSpellCopyPayment(false)
+        )
+        .is_err());
+        assert_eq!(moved_forged_high, before_high);
+        assert!(step(&mut moved_exile, Action::ChooseSpellCopyPayment(false)).is_ok());
+
+        // 3. Genuine later move to library followed by a draw stays accepted.
+        let mut moved_drawn = state.clone();
+        event::propose_and_commit(
+            &mut moved_drawn,
+            ProposedEvent::zone_change(land, Zone::Library),
+        );
+        event::propose_and_commit(&mut moved_drawn, ProposedEvent::draw(PlayerId::P0));
+        assert_eq!(moved_drawn.objects.get(land).zone, Zone::Hand);
+        assert_eq!(moved_drawn.objects.get(land).zone_change_count, 4);
+        assert!(step(&mut moved_drawn, Action::ChooseSpellCopyPayment(false)).is_ok());
+
+        // 4. Unchanged genuine state stays accepted.
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    /// Issue #987 review round 1, finding 1 (Escape): each escape payment ref's
+    /// `zone_change_count` must bind to the exact generation produced by its
+    /// matched exile `ZoneChange` event (CR 400.7), rejecting a ref forged down
+    /// to the previous positive (graveyard) generation while allowing genuine
+    /// later moves of the exiled card.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_escape_binds_payment_generation_to_exile_event() {
+        let mut state = ready_game_in_main1(0);
+        put_on_battlefield(&mut state, PlayerId::P0, "Underworld Breach");
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        let chain = put_in_graveyard(&mut state, PlayerId::P0, "Chain Lightning");
+
+        // Move all three escape fodder cards into the graveyard via real zone
+        // changes so each enters the origin zone at positive generation 1.
+        let mut fodder = Vec::new();
+        for _ in 0..3 {
+            let card = put_in_hand(&mut state, PlayerId::P0, "Mountain");
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(card, Zone::Graveyard),
+            );
+            assert_eq!(state.objects.get(card).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(card).zone_change_count, 1);
+            fodder.push(card);
+        }
+        let [g1, g2, g3] = [fodder[0], fodder[1], fodder[2]];
+
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        let mut to_exile = vec![g1, g2, g3];
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { .. } => step(
+                    &mut state,
+                    Action::ChooseTarget(Target::Player(PlayerId::P1)),
+                )
+                .unwrap(),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    let pick = to_exile
+                        .iter()
+                        .copied()
+                        .find(|id| candidates.contains(id))
+                        .expect("expected escape fodder in candidates");
+                    to_exile.retain(|&id| id != pick);
+                    step(&mut state, Action::ChooseCostTarget(pick)).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision escaping Chain Lightning: {other:?}"),
+            }
+        }
+        for (i, card) in [g1, g2, g3].into_iter().enumerate() {
+            assert_eq!(state.objects.get(card).zone, Zone::Exile);
+            assert_eq!(state.objects.get(card).zone_change_count, 2);
+            assert_eq!(
+                state.stack.last().unwrap().v4.paid_cost_refs[i].zone_change_count,
+                2
+            );
+        }
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+
+        // 1. Lowering only one payment ref's zone_change_count to the previous
+        //    positive generation (its graveyard incarnation) is refused.
+        let mut forged = state.clone();
+        forged.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = 1;
+        let before = forged.clone();
+        assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(forged, before);
+
+        // 2. Genuine later move of the exiled card (exile -> graveyard) stays
+        //    accepted with its original generation-2 ref, while forging that
+        //    ref down to 1 or up to 3 is refused.
+        let mut moved = state.clone();
+        event::propose_and_commit(&mut moved, ProposedEvent::zone_change(g1, Zone::Graveyard));
+        assert_eq!(moved.objects.get(g1).zone_change_count, 3);
+        let mut moved_forged_low = moved.clone();
+        moved_forged_low.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = 1;
+        let before_low = moved_forged_low.clone();
+        assert!(step(&mut moved_forged_low, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(moved_forged_low, before_low);
+        let mut moved_forged_high = moved.clone();
+        moved_forged_high
+            .stack
+            .last_mut()
+            .unwrap()
+            .v4
+            .paid_cost_refs[0]
+            .zone_change_count = 3;
+        let before_high = moved_forged_high.clone();
+        assert!(step(
+            &mut moved_forged_high,
+            Action::ChooseSpellCopyPayment(false)
+        )
+        .is_err());
+        assert_eq!(moved_forged_high, before_high);
+        assert!(step(&mut moved, Action::ChooseSpellCopyPayment(false)).is_ok());
+
+        // 3. Unchanged genuine state stays accepted.
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    /// Issue #987 review round 1, finding 2: for a face-up parent spell, the
+    /// authenticated `PublishedCastIdentityV1.public_identity` must match the
+    /// stack source's printing; mutating only `public_identity` to another
+    /// printing (or concealed) is refused while the unchanged genuine offer
+    /// stays accepted.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_escape_rejects_mismatched_cast_receipt_public_identity() {
+        let (mut state, chain, _) = chain_lightning_escaped_via_breach();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { .. }
+        ));
+        let stack_item_id = state.stack.last().unwrap().v4.stack_item_id;
+        let chain_def = state.objects.get(chain).card_def;
+        let mountain_def = card_id_by_name("Mountain").unwrap();
+        assert_ne!(chain_def, mountain_def);
+
+        let receipt_at = state
+            .engine
+            .event_history
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    CommittedEvent::PublishedCastIdentityV1 { receipt }
+                        if receipt.stack_item_id == stack_item_id
+                )
+            })
+            .expect("escaped Chain Lightning has a cast identity receipt");
+
+        // 1. Changing only `public_identity` to `Known { card_def: Mountain }`
+        //    is refused without mutating state.
+        let mut wrong_printing = state.clone();
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+            &mut wrong_printing.engine.event_history[receipt_at]
+        else {
+            unreachable!();
+        };
+        assert_eq!(
+            receipt.public_identity,
+            crate::cast_identity_v1::PublicIdentityV1::Known {
+                card_def: chain_def
+            }
+        );
+        receipt.public_identity = crate::cast_identity_v1::PublicIdentityV1::Known {
+            card_def: mountain_def,
+        };
+        let before = wrong_printing.clone();
+        assert!(step(&mut wrong_printing, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(wrong_printing, before);
+
+        // 2. Changing only `public_identity` to `Concealed` on a face-up
+        //    parent is also refused without mutating state.
+        let mut concealed = state.clone();
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+            &mut concealed.engine.event_history[receipt_at]
+        else {
+            unreachable!();
+        };
+        receipt.public_identity =
+            crate::cast_identity_v1::PublicIdentityV1::Concealed { disguised: false };
+        let before_concealed = concealed.clone();
+        assert!(step(&mut concealed, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(concealed, before_concealed);
+
+        // 3. Unchanged genuine escaped Chain Lightning copy offer stays accepted.
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+    }
+
+    /// Issue #987 review round 2, finding 1: a paid card that later moves to
+    /// the battlefield and becomes a copy of another permanent (Shifting
+    /// Woodland discarded for Retrace, returned by Titania blinked with
+    /// Ephemerate, then copying Gurmag Angler) must match its physical printing
+    /// with copy effects removed so Chain Lightning's copy offer proceeds,
+    /// while forging the payment record to the copied definition or a wrong
+    /// generation is still refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn chain_copy_retrace_paid_woodland_returned_and_copied_offers_copy() {
+        let woodland_def = card_id_by_name("Shifting Woodland").unwrap();
+        let forest_def = card_id_by_name("Forest").unwrap();
+        let angler_def = card_id_by_name("Gurmag Angler").unwrap();
+        assert_ne!(woodland_def, angler_def);
+
+        let mut state = GameState::new_from_libraries(
+            &[woodland_def],
+            &[forest_def; 4],
+            |def| card_def::CARD_DEFS[usize::from(def)].name.into(),
+            9873,
+        );
+        state.step = Step::Main1;
+        state.active_player = PlayerId::P0;
+        state.priority_player = PlayerId::P0;
+        crate::eternal_vintage_e7b_v1::e7b_state(&mut state).wrenn_emblems[0] = 1;
+
+        let titania = put_on_battlefield(&mut state, PlayerId::P0, "Titania, Protector of Argoth");
+        put_on_battlefield(&mut state, PlayerId::P0, "Forest");
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+        put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
+
+        // Four card types (creature, instant, artifact, land) remain in P0's
+        // graveyard even after Shifting Woodland returns to the battlefield.
+        let angler = put_in_graveyard(&mut state, PlayerId::P0, "Gurmag Angler");
+        put_in_graveyard(&mut state, PlayerId::P0, "Lightning Bolt");
+        put_in_graveyard(&mut state, PlayerId::P0, "Mind Stone");
+        put_in_graveyard(&mut state, PlayerId::P0, "Island");
+
+        // Draw Shifting Woodland so its hand incarnation has generation 1.
+        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P0));
+        let woodland = *state.players[0]
+            .hand
+            .last()
+            .expect("drawn Shifting Woodland");
+        assert_eq!(state.objects.get(woodland).card_def, woodland_def);
+        assert_eq!(state.objects.get(woodland).zone, Zone::Hand);
+        assert_eq!(state.objects.get(woodland).zone_change_count, 1);
+
+        let ephemerate = put_in_hand(&mut state, PlayerId::P0, "Ephemerate");
+        let chain = put_in_graveyard(&mut state, PlayerId::P0, "Chain Lightning");
+
+        // 1. Retrace Chain Lightning targeting P1, discarding Shifting Woodland.
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { .. } => step(
+                    &mut state,
+                    Action::ChooseTarget(Target::Player(PlayerId::P1)),
+                )
+                .unwrap(),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&woodland));
+                    step(&mut state, Action::ChooseCostTarget(woodland)).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision retracing Chain Lightning: {other:?}"),
+            }
+        }
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.objects.get(woodland).zone, Zone::Graveyard);
+        assert_eq!(state.objects.get(woodland).zone_change_count, 2);
+        assert_eq!(
+            state.stack[0].v4.paid_cost_refs[0].card_def, woodland_def,
+            "payment ref records Shifting Woodland's physical definition"
+        );
+        assert_eq!(state.stack[0].v4.paid_cost_refs[0].zone_change_count, 2);
+
+        // 2. Holding priority, cast Ephemerate blinking Titania so her ETB
+        //    returns Shifting Woodland to the battlefield.
+        assert_eq!(state.priority_player, PlayerId::P0);
+        state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(ephemerate)).unwrap();
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { .. } => {
+                    step(&mut state, Action::ChooseTarget(Target::Object(titania))).unwrap()
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision casting Ephemerate: {other:?}"),
+            }
+        }
+        assert_eq!(state.stack.len(), 2);
+
+        // Resolve Ephemerate; Titania's ETB trigger asks for a land card in
+        // P0's graveyard and returns Shifting Woodland to the battlefield.
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&Target::Object(woodland)));
+                    step(&mut state, Action::ChooseTarget(Target::Object(woodland))).unwrap();
+                    assert!(matches!(
+                        advance_until_decision(&mut state),
+                        Decision::CastSpellOrPass { .. }
+                    ));
+                    break;
+                }
+                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                other => panic!("unexpected decision resolving Ephemerate: {other:?}"),
+            }
+        }
+        assert_eq!(state.stack.len(), 2);
+        while state.stack.len() > 1 {
+            match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } if state.stack.len() > 1 => {
+                    step(&mut state, Action::Pass).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision resolving Titania ETB: {other:?}"),
+            }
+        }
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.objects.get(woodland).zone, Zone::Battlefield);
+        assert_eq!(state.objects.get(woodland).zone_change_count, 3);
+
+        // 3. With Chain Lightning still on the stack, activate Shifting
+        //    Woodland ({2}{G}{G}, delirium) to copy Gurmag Angler.
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 2;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(
+                decision,
+                Decision::CastSpellOrPass {
+                    player: PlayerId::P0,
+                    ..
+                }
+            ),
+            "expected P0 priority before activating Shifting Woodland, got {decision:?}"
+        );
+        step(&mut state, Action::ActivateAbility(woodland, 0)).unwrap();
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&Target::Object(angler)));
+                    step(&mut state, Action::ChooseTarget(Target::Object(angler))).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision activating Shifting Woodland: {other:?}"),
+            }
+        }
+        assert_eq!(state.stack.len(), 2);
+        while state.stack.len() > 1 {
+            match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } if state.stack.len() > 1 => {
+                    step(&mut state, Action::Pass).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision resolving Shifting Woodland copy: {other:?}"),
+            }
+        }
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.objects.get(woodland).zone, Zone::Battlefield);
+        assert_eq!(state.objects.get(woodland).zone_change_count, 3);
+        assert_eq!(
+            state.objects.get(woodland).card_def,
+            angler_def,
+            "Shifting Woodland is now a copy of Gurmag Angler on the battlefield"
+        );
+
+        // 4. Chain Lightning resolves and makes the copy offer (must not halt).
+        let decision = pass_until_stack_resolves(&mut state);
+        assert_eq!(state.engine.halted, None);
+        assert!(
+            matches!(decision, Decision::ChooseSpellCopyPayment { .. }),
+            "expected Chain Lightning copy offer, got {decision:?}"
+        );
+
+        // 5. Forging the payment ref to the copied definition (Gurmag Angler)
+        //    is refused without mutating state.
+        let mut forged_copied_def = state.clone();
+        forged_copied_def
+            .stack
+            .last_mut()
+            .unwrap()
+            .v4
+            .paid_cost_refs[0]
+            .card_def = angler_def;
+        let before_copied_def = forged_copied_def.clone();
+        assert!(step(
+            &mut forged_copied_def,
+            Action::ChooseSpellCopyPayment(false)
+        )
+        .is_err());
+        assert_eq!(forged_copied_def, before_copied_def);
+
+        // 6. Round 2 generation binding remains enforced (forging down to 1 or
+        //    up to 3 is refused without mutating state).
+        for forged_zcc in [1, 3] {
+            let mut forged = state.clone();
+            forged.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = forged_zcc;
+            let before = forged.clone();
+            assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+            assert_eq!(forged, before);
+        }
+
+        // 7. Genuine copy offer completes normally.
+        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert_eq!(state.engine.halted, None);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn tear_asunder_refuses_choose_kicker_true_on_saga_only_state() {
+        let forest = card_id_by_name("Forest").unwrap();
+        let mut state =
+            GameState::new_from_libraries(&[forest; 4], &[forest; 4], |_| "Forest".into(), 9831);
+        state.step = Step::Main1;
+        state.active_player = PlayerId::P0;
+        state.priority_player = PlayerId::P0;
+        let spell = put_in_hand(&mut state, PlayerId::P0, "Tear Asunder");
+        let saga = put_on_battlefield(&mut state, PlayerId::P1, "Urza's Saga");
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+
+        step(&mut state, Action::CastSpell(spell)).unwrap();
+        let staged = state.clone();
+        assert_eq!(
+            state.engine.pending_cast.as_ref().unwrap().kicked,
+            None,
+            "cast starts before kicker is resolved"
+        );
+        assert!(
+            step(&mut state, Action::ChooseKicker(true)).is_err(),
+            "kicked Tear Asunder cannot target an enchantment land and must be refused"
+        );
+        assert_eq!(state, staged);
+
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(
+                decision,
+                Decision::ChooseTargets {
+                    player: PlayerId::P0,
+                    spell: s,
+                    ref legal_targets,
+                    ..
+                } if s == spell && legal_targets == &[Target::Object(saga)]
+            ),
+            "expected kicker to be auto-declined straight into targeting Urza's Saga, got {decision:?}"
+        );
+        assert_eq!(
+            state.engine.pending_cast.as_ref().unwrap().kicked,
+            Some(false)
+        );
+        assert!(step(&mut state, Action::ChooseKicker(true)).is_err());
+
+        step(&mut state, Action::ChooseTarget(Target::Object(saga))).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let item = state.stack.last().unwrap();
+        assert_eq!(item.source, spell);
+        assert!(!item.kicked);
+        assert_eq!(item.targets, vec![Target::Object(saga)]);
+        pass_until_stack_resolves(&mut state);
+        assert_eq!(state.objects.get(saga).zone, Zone::Exile);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn tear_asunder_offers_kicker_with_nonland_artifact_and_urzas_saga() {
+        let forest = card_id_by_name("Forest").unwrap();
+        let mut state =
+            GameState::new_from_libraries(&[forest; 4], &[forest; 4], |_| "Forest".into(), 9832);
+        state.step = Step::Main1;
+        state.active_player = PlayerId::P0;
+        state.priority_player = PlayerId::P0;
+        let spell = put_in_hand(&mut state, PlayerId::P0, "Tear Asunder");
+        let saga = put_on_battlefield(&mut state, PlayerId::P1, "Urza's Saga");
+        let artifact = put_on_battlefield(&mut state, PlayerId::P1, "Basilisk Collar");
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+
+        step(&mut state, Action::CastSpell(spell)).unwrap();
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(
+                decision,
+                Decision::ChooseKicker {
+                    player: PlayerId::P0,
+                    spell: s,
+                } if s == spell
+            ),
+            "expected ChooseKicker when both a nonland artifact and Urza's Saga are present, got {decision:?}"
+        );
+
+        // Unkicked branch: both Urza's Saga (enchantment) and Basilisk Collar (artifact) are legal.
+        let mut unkicked = state.clone();
+        step(&mut unkicked, Action::ChooseKicker(false)).unwrap();
+        let unkicked_targets = advance_until_decision(&mut unkicked);
+        assert!(
+            matches!(
+                unkicked_targets,
+                Decision::ChooseTargets {
+                    player: PlayerId::P0,
+                    spell: s,
+                    ref legal_targets,
+                    ..
+                } if s == spell
+                    && legal_targets.contains(&Target::Object(saga))
+                    && legal_targets.contains(&Target::Object(artifact))
+            ),
+            "expected both Urza's Saga and Basilisk Collar as unkicked targets, got {unkicked_targets:?}"
+        );
+        step(&mut unkicked, Action::ChooseTarget(Target::Object(saga))).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut unkicked),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let unkicked_item = unkicked.stack.last().unwrap();
+        assert!(!unkicked_item.kicked);
+        assert_eq!(unkicked_item.targets, vec![Target::Object(saga)]);
+        pass_until_stack_resolves(&mut unkicked);
+        assert_eq!(unkicked.objects.get(saga).zone, Zone::Exile);
+        assert_eq!(unkicked.objects.get(artifact).zone, Zone::Battlefield);
+
+        // Kicked branch: only the nonland artifact is legal; Urza's Saga is a land.
+        let mut kicked = state;
+        step(&mut kicked, Action::ChooseKicker(true)).unwrap();
+        let kicked_targets = advance_until_decision(&mut kicked);
+        assert!(
+            matches!(
+                kicked_targets,
+                Decision::ChooseTargets {
+                    player: PlayerId::P0,
+                    spell: s,
+                    ref legal_targets,
+                    ..
+                } if s == spell
+                    && legal_targets.contains(&Target::Object(artifact))
+                    && !legal_targets.contains(&Target::Object(saga))
+            ),
+            "expected only Basilisk Collar (nonland) as kicked target, got {kicked_targets:?}"
+        );
+        step(&mut kicked, Action::ChooseTarget(Target::Object(artifact))).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut kicked),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let kicked_item = kicked.stack.last().unwrap();
+        assert!(kicked_item.kicked);
+        assert_eq!(kicked_item.targets, vec![Target::Object(artifact)]);
+        pass_until_stack_resolves(&mut kicked);
+        assert_eq!(kicked.objects.get(artifact).zone, Zone::Exile);
+        assert_eq!(kicked.objects.get(saga).zone, Zone::Battlefield);
+    }
+
+    #[test]
+    fn kicker_targets_complete_accepts_secondary_form_when_mode_unselected() {
+        let forest = card_id_by_name("Forest").unwrap();
+        let mut state =
+            GameState::new_from_libraries(&[forest; 4], &[forest; 4], |_| "Forest".into(), 9833);
+        state.step = Step::Main1;
+        state.active_player = PlayerId::P0;
+        state.priority_player = PlayerId::P0;
+        let _red_permanent = put_on_battlefield(&mut state, PlayerId::P1, "Goblin Bushwhacker");
+        let spell = put_in_hand(&mut state, PlayerId::P0, "Blue Elemental Blast");
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(spell)).unwrap();
+
+        let def = &card_def::CARD_DEFS[state.objects.get(spell).card_def as usize];
+        let mut pending = state.engine.pending_cast.clone().unwrap();
+        pending.mode_chosen = None;
+
+        // No red spell on the stack: form 0 (RedSpellOnStack) has no legal target,
+        // while form 1 (RedPermanent) can target Goblin Bushwhacker.
+        assert!(kicker_targets_complete(&state, def, &pending, false));
+        pending.mode_chosen = Some(0);
+        assert!(!kicker_targets_complete(&state, def, &pending, false));
+        pending.mode_chosen = Some(1);
+        assert!(kicker_targets_complete(&state, def, &pending, false));
+    }
+
+    /// Issue #936: a permanent that becomes a copy before a spell or ability
+    /// targeting it resolves is still the same object (CR 707.4, 400.7) and
+    /// must still be affected when it remains a legal target (CR 608.2b).
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn candelabra_target_that_becomes_a_copy_stays_the_same_land() {
+        let mut state = ready_game_in_main1(0);
+        let candelabra = put_on_battlefield(&mut state, PlayerId::P0, "Candelabra of Tawnos");
+        let stage = put_on_battlefield(&mut state, PlayerId::P0, "Thespian's Stage");
+        let mountain = put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
+        let mountain_def = state.objects.get(mountain).card_def;
+        state.players[0].mana_pool[mana::ManaColor::C.pool_index()] = 3;
+
+        // Candelabra X=1 (ability 1) targets Thespian's Stage.
+        step(&mut state, Action::ActivateAbility(candelabra, 1)).unwrap();
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(stage)));
+                step(&mut state, Action::ChooseTarget(Target::Object(stage))).unwrap();
+            }
+            other => panic!("expected ChooseTargets for Candelabra, got {other:?}"),
+        }
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+
+        // In response, Thespian's Stage activates (ability 0, {2}, {T}) targeting Mountain.
+        step(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(mountain)));
+                step(&mut state, Action::ChooseTarget(Target::Object(mountain))).unwrap();
+            }
+            other => panic!("expected ChooseTargets for Thespian's Stage, got {other:?}"),
+        }
+
+        // Resolve Stage's copy ability first; Stage is now a tapped Mountain.
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        assert!(state.objects.get(stage).tapped);
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            }
+        ));
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.objects.get(stage).card_def, mountain_def);
+        assert!(state.objects.get(stage).tapped);
+        assert_eq!(state.stack.len(), 1);
+        let top = state.stack.last().unwrap().clone();
+        assert_eq!(copy_legal_targets_for_item_v1(&state, &top), Ok(vec![0]));
+
+        // A valid continuation carrying copy_legal_targets_v1 = [0] passes
+        // copy-target validation, round-trips through serde JSON, and empty
+        // copy_legal_targets_v1 omits the field and preserves ExecCtx hash.
+        let valid_ctx = ExecCtx {
+            niv_damage_origin_v1: None,
+            stack_item_id: Some(top.v4.stack_item_id),
+            source: top.source,
+            controller: top.controller,
+            targets: top.targets.clone(),
+            target_contracts: top.v4.target_contracts.clone(),
+            copy_legal_targets_v1: vec![0],
+            discarded: top.discarded.clone(),
+            paid_cost_refs: top.v4.paid_cost_refs.clone(),
+            hidden_ability_source: top.v4.hidden_ability_source,
+            ability_source_contract: top.v4.ability_source_contract,
+            cauldron_grant: top.v4.cauldron_grant,
+            kicked: top.kicked,
+            optional_additional_cost_paid: top.v4.optional_additional_cost_paid,
+            x_value: top.v4.x_value,
+        };
+        let valid_pending = effect::EffectContinuation {
+            resolving_item: top.clone(),
+            ctx: valid_ctx.clone(),
+            frames: Vec::new(),
+            choice: None,
+            answered_choice_guard: None,
+        };
+        assert_eq!(
+            effect::validate_copy_legal_targets_v1(&state, &valid_pending),
+            Ok(())
+        );
+        let populated_json = serde_json::to_string(&valid_ctx).unwrap();
+        assert!(populated_json.contains("\"copy_legal_targets_v1\":[0]"));
+        let decoded: ExecCtx = serde_json::from_str(&populated_json).unwrap();
+        assert_eq!(decoded, valid_ctx);
+        let mut empty_ctx = valid_ctx.clone();
+        empty_ctx.copy_legal_targets_v1.clear();
+        let empty_json = serde_json::to_string(&empty_ctx).unwrap();
+        assert!(!empty_json.contains("copy_legal_targets_v1"));
+        let decoded_empty: ExecCtx = serde_json::from_str(&empty_json).unwrap();
+        assert_eq!(decoded_empty, empty_ctx);
+
+        // Now resolve Candelabra's ability: Stage is still a legal land target and untaps.
+        pass_until_stack_resolves(&mut state);
+        assert!(state.engine.halted.is_none());
+        assert_eq!(state.objects.get(stage).card_def, mountain_def);
+        assert!(
+            !state.objects.get(stage).tapped,
+            "Candelabra must untap Thespian's Stage after it became a copy of Mountain"
+        );
+    }
+
+    /// Issue #936 (CR 608.2b): when a multi-target creature spell targets both
+    /// a creature and a Thespian's Stage copying Dryad Arbor, and Stage becomes
+    /// a noncreature Mountain in response, the legal creature is affected while
+    /// the now-illegal Mountain is skipped even by incarnation-only checks.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn multi_target_creature_spell_skips_stage_that_becomes_noncreature_land() {
+        let mut state = ready_game_in_main1(0);
+        let stage = put_on_battlefield(&mut state, PlayerId::P1, "Thespian's Stage");
+        let arbor = put_on_battlefield(&mut state, PlayerId::P1, "Dryad Arbor");
+        let mountain = put_on_battlefield(&mut state, PlayerId::P1, "Mountain");
+        let epicure = put_on_battlefield(&mut state, PlayerId::P1, "Voldaren Epicure");
+        let cast_into_fire = put_in_hand(&mut state, PlayerId::P0, "Cast into the Fire");
+        let arbor_def = state.objects.get(arbor).card_def;
+        let mountain_def = state.objects.get(mountain).card_def;
+
+        // First have P1's Stage copy Dryad Arbor so it is a Land Creature.
+        state.players[1].mana_pool[mana::ManaColor::C.pool_index()] = 2;
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            }
+        ));
+        step(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { .. } => {
+                step(&mut state, Action::ChooseTarget(Target::Object(arbor))).unwrap();
+            }
+            other => panic!("expected ChooseTargets for Stage -> Dryad Arbor, got {other:?}"),
+        }
+        pass_until_stack_resolves(&mut state);
+        assert_eq!(state.objects.get(stage).card_def, arbor_def);
+        assert!(object_has_type(&state, stage, CardType::Creature));
+
+        // Untap Stage and give P0 {1}{R} and P1 {2} so P1 can respond with Stage -> Mountain.
+        state.objects.get_mut(stage).tapped = false;
+        state.players[0].mana_pool[mana::ManaColor::R.pool_index()] = 1;
+        state.players[0].mana_pool[mana::ManaColor::C.pool_index()] = 1;
+        state.players[1].mana_pool[mana::ManaColor::C.pool_index()] = 2;
+
+        // P0 casts Cast into the Fire (mode 0 auto-selected with no artifacts)
+        // targeting Epicure (slot 0) and Stage (slot 1).
+        step(&mut state, Action::CastSpell(cast_into_fire)).unwrap();
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { .. } => {
+                step(&mut state, Action::ChooseTarget(Target::Object(epicure))).unwrap();
+            }
+            other => panic!("expected ChooseTargets slot 0, got {other:?}"),
+        }
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(stage)));
+                step(&mut state, Action::ChooseTarget(Target::Object(stage))).unwrap();
+            }
+            other => panic!("expected ChooseTargets slot 1, got {other:?}"),
+        }
+
+        // P0 passes; P1 responds with Stage's retained ability targeting Mountain.
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            }
+        ));
+        let retained_index = card_def::CARD_DEFS[usize::from(state.objects.get(stage).card_def)]
+            .activated_abilities
+            .len() as u8;
+        step(&mut state, Action::ActivateAbility(stage, retained_index)).unwrap();
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { .. } => {
+                step(&mut state, Action::ChooseTarget(Target::Object(mountain))).unwrap();
+            }
+            other => panic!("expected ChooseTargets for Stage -> Mountain, got {other:?}"),
+        }
+        // Resolve Stage's ability so Stage becomes a noncreature Mountain.
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            }
+        ));
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.objects.get(stage).card_def, mountain_def);
+        assert!(!object_has_type(&state, stage, CardType::Creature));
+
+        // Verify per-target CR 608.2b check before resolution: slot 0 legal, slot 1 illegal.
+        let top = state.stack.last().unwrap().clone();
+        assert_eq!(stack_target_legalities(&top, &state), Ok(vec![true, false]));
+        assert_eq!(copy_legal_targets_for_item_v1(&state, &top), Ok(vec![]));
+        let ctx = ExecCtx {
+            niv_damage_origin_v1: None,
+            stack_item_id: Some(top.v4.stack_item_id),
+            source: top.source,
+            controller: top.controller,
+            targets: top.targets.clone(),
+            target_contracts: top.v4.target_contracts.clone(),
+            copy_legal_targets_v1: vec![],
+            discarded: top.discarded.clone(),
+            paid_cost_refs: top.v4.paid_cost_refs.clone(),
+            hidden_ability_source: top.v4.hidden_ability_source,
+            ability_source_contract: top.v4.ability_source_contract,
+            cauldron_grant: top.v4.cauldron_grant,
+            kicked: top.kicked,
+            optional_additional_cost_paid: top.v4.optional_additional_cost_paid,
+            x_value: top.v4.x_value,
+        };
+        assert!(ctx.target_incarnation_matches(0, &state));
+        assert!(
+            !ctx.target_incarnation_matches(1, &state),
+            "incarnation check must skip a copy-changed target that became illegal"
+        );
+
+        // Forging copy_legal_targets_v1 on a continuation for an illegal, unchanged,
+        // or unsorted slot must be rejected by continuation validation with the
+        // exact copy-target validator error.
+        for (forged_slots, expected_err) in [
+            (vec![1], "not a legal target"),
+            (vec![0], "lacks a recorded copy definition"),
+            (vec![1, 0], "strictly increasing"),
+        ] {
+            let mut forged = state.clone();
+            let mut forged_ctx = ctx.clone();
+            forged_ctx.copy_legal_targets_v1 = forged_slots;
+            let pending = effect::EffectContinuation {
+                resolving_item: top.clone(),
+                ctx: forged_ctx,
+                frames: Vec::new(),
+                choice: None,
+                answered_choice_guard: None,
+            };
+            let direct_err = effect::validate_copy_legal_targets_v1(&forged, &pending).unwrap_err();
+            assert!(
+                direct_err.contains(expected_err),
+                "expected `{expected_err}` in `{direct_err}`"
+            );
+            forged.engine.pending_effect = Some(pending);
+            let full_err = effect::validate_pending_effect_choice(&forged).unwrap_err();
+            assert!(
+                full_err.contains(expected_err),
+                "expected `{expected_err}` in `{full_err}`"
+            );
+        }
+
+        // Resolve Cast into the Fire: Epicure dies, Stage (Mountain) is untouched.
+        pass_until_stack_resolves(&mut state);
+        assert!(state.engine.halted.is_none());
+        assert_eq!(state.objects.get(epicure).zone, Zone::Graveyard);
+        assert_eq!(state.objects.get(stage).zone, Zone::Battlefield);
+        assert_eq!(state.objects.get(stage).damage, 0);
+    }
+
+    /// Issue #936 (owner-path regression): a native-owned stack item whose
+    /// source left the battlefield (`Goblin Bombardment` LKI path through
+    /// `acquire_native_execution_owner_v1`) must populate `copy_legal_targets_v1`
+    /// and resolve cleanly when its target changes definition via a copy.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn goblin_bombardment_native_owner_resolves_against_copy_changed_target() {
+        let mut state = ready_game_in_main1(0);
+        let bombardment = put_on_battlefield(&mut state, PlayerId::P0, "Goblin Bombardment");
+        let fodder = put_on_battlefield(&mut state, PlayerId::P0, "Voldaren Epicure");
+        let tear = put_in_hand(&mut state, PlayerId::P0, "Tear Asunder");
+        state.players[0].mana_pool[mana::ManaColor::C.pool_index()] = 1;
+        state.players[0].mana_pool[mana::ManaColor::G.pool_index()] = 1;
+
+        let curie = put_on_battlefield(&mut state, PlayerId::P1, "Curie, Emergent Intelligence");
+        let dreadnought = put_on_battlefield(&mut state, PlayerId::P1, "Phyrexian Dreadnought");
+        let dreadnought_def = state.objects.get(dreadnought).card_def;
+        state.players[1].mana_pool[mana::ManaColor::C.pool_index()] = 1;
+        state.players[1].mana_pool[mana::ManaColor::U.pool_index()] = 1;
+
+        // P0 activates Goblin Bombardment sacrificing Epicure and targeting Curie.
+        step(&mut state, Action::ActivateAbility(bombardment, 0)).unwrap();
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&Target::Object(curie)));
+                    step(&mut state, Action::ChooseTarget(Target::Object(curie))).unwrap();
+                }
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&fodder));
+                    step(&mut state, Action::ChooseCostTarget(fodder)).unwrap();
+                }
+                Decision::CastSpellOrPass {
+                    player: PlayerId::P0,
+                    ..
+                } => break,
+                other => panic!("unexpected Bombardment activation decision: {other:?}"),
+            }
+        }
+        assert_eq!(state.objects.get(fodder).zone, Zone::Graveyard);
+
+        // P0 responds by destroying Goblin Bombardment with Tear Asunder so
+        // Bombardment's stack ability takes the NativeExecutionOwnerV1 LKI path.
+        step(&mut state, Action::CastSpell(tear)).unwrap();
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(bombardment)));
+                step(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(bombardment)),
+                )
+                .unwrap();
+            }
+            other => panic!("expected ChooseTargets for Tear Asunder, got {other:?}"),
+        }
+        // Resolve Tear Asunder only (Bombardment ability remains on stack).
+        for expected_player in [PlayerId::P0, PlayerId::P1] {
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { player, .. } if player == expected_player
+            ));
+            step(&mut state, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        assert_eq!(state.objects.get(bombardment).zone, Zone::Exile);
+        assert_eq!(state.stack.len(), 1);
+
+        // P0 passes; P1 responds by activating Curie, exiling Phyrexian Dreadnought.
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            }
+        ));
+        step(&mut state, Action::ActivateAbility(curie, 0)).unwrap();
+        if let Decision::ChooseCostTargets { candidates, .. } = advance_until_decision(&mut state) {
+            assert!(candidates.contains(&dreadnought));
+            step(&mut state, Action::ChooseCostTarget(dreadnought)).unwrap();
+        }
+        assert_eq!(state.objects.get(dreadnought).zone, Zone::Exile);
+
+        // Resolve Curie's ability (Curie becomes Dreadnought), then Bombardment's
+        // native-owned LKI damage ability.
+        pass_until_stack_resolves(&mut state);
+        assert!(
+            state.engine.halted.is_none(),
+            "Native-owned Goblin Bombardment LKI must not halt on a copy-changed target: {:?}",
+            state.engine.halted
+        );
+        assert_eq!(state.objects.get(curie).card_def, dreadnought_def);
+        assert_eq!(state.objects.get(curie).zone, Zone::Battlefield);
+        assert_eq!(state.objects.get(curie).damage, 1);
+    }
+
+    /// Issue #936: Assimilation Aegis copies remain excluded from
+    /// `copy_legal_targets_v1` and from `validate_copy_legal_targets_v1`.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn aegis_copy_is_excluded_from_copy_legal_targets_v1() {
+        let mut state = ready_game_in_main1(0);
+        let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        state.players[0].mana_pool[mana::ManaColor::R.pool_index()] = 1;
+        let epicure = put_on_battlefield(&mut state, PlayerId::P1, "Voldaren Epicure");
+        let aegis = put_on_battlefield(&mut state, PlayerId::P1, "Assimilation Aegis");
+        let donor = put_in_graveyard(&mut state, PlayerId::P0, "Tolarian Terror");
+        event::propose_and_commit(
+            &mut state,
+            event::ProposedEvent::zone_change(donor, Zone::Exile),
+        );
+
+        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(epicure)));
+                step(&mut state, Action::ChooseTarget(Target::Object(epicure))).unwrap();
+            }
+            other => panic!("expected ChooseTargets for Lightning Bolt, got {other:?}"),
+        }
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+
+        let host = crate::state::ObjectLinkV4 {
+            object: epicure,
+            zone_change_count: state.objects.get(epicure).zone_change_count,
+        };
+        state.objects.get_mut(aegis).v4.attached_to = Some(host);
+        state.objects.get_mut(aegis).v4.layer_timestamp = Some(17);
+        let aegis_source = crate::state::AbilitySourceContractV4::capture(&state, aegis);
+        state.objects.get_mut(donor).v4.exiled_by = Some(crate::state::ObjectLinkV4 {
+            object: aegis,
+            zone_change_count: aegis_source.zone_change_count,
+        });
+        let mut copy_ctx = ExecCtx::no_targets(aegis, PlayerId::P1);
+        copy_ctx.ability_source_contract = Some(aegis_source);
+        let chosen = effect::EffectObjectBinding {
+            object: donor,
+            expected_zone: Zone::Exile,
+            expected_zone_change_count: state.objects.get(donor).zone_change_count,
+        };
+        crate::standard_cards_v1::apply_aegis_copy(&mut state, &copy_ctx, host, 17, chosen);
+        assert!(crate::standard_cards_v1::active_aegis_copy(&state, epicure));
+
+        let top = state.stack.last().unwrap().clone();
+        assert_eq!(copy_legal_targets_for_item_v1(&state, &top), Ok(vec![]));
+        let mut forged_ctx = effect::crystal_prevention_v1::context(&top);
+        forged_ctx.copy_legal_targets_v1 = vec![0];
+        let pending = effect::EffectContinuation {
+            resolving_item: top,
+            ctx: forged_ctx,
+            frames: Vec::new(),
+            choice: None,
+            answered_choice_guard: None,
+        };
+        let err = effect::validate_copy_legal_targets_v1(&state, &pending).unwrap_err();
+        assert!(
+            err.contains("lacks a recorded copy definition"),
+            "expected Aegis exclusion error, got `{err}`"
+        );
+    }
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn zero_target_special_specs_remain_illegal_at_resolution() {
+        // Fiery Annihilation (CreatureThenUpToOneAttachedEquipment)
+        let mut state = ready_game_in_main1(0);
+        let p0_creature = put_on_battlefield(&mut state, PlayerId::P0, "Voldaren Epicure");
+        let p1_creature = put_on_battlefield(&mut state, PlayerId::P1, "Voldaren Epicure");
+        let fiery = put_in_hand(&mut state, PlayerId::P0, "Fiery Annihilation");
+        state.players[0].mana_pool[mana::ManaColor::C.pool_index()] = 2;
+        state.players[0].mana_pool[mana::ManaColor::R.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(fiery)).unwrap();
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { .. } => {
+                step(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(p1_creature)),
+                )
+                .unwrap();
+            }
+            other => panic!("expected ChooseTargets for Fiery Annihilation, got {other:?}"),
+        }
+        match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { .. } => {
+                step(&mut state, Action::FinishEffectSelection).unwrap();
+                match advance_until_decision(&mut state) {
+                    Decision::CastSpellOrPass { .. } => {}
+                    other => {
+                        panic!("expected CastSpellOrPass after Fiery Annihilation, got {other:?}")
+                    }
+                }
+            }
+            Decision::CastSpellOrPass { .. } => {}
+            other => panic!(
+                "expected CastSpellOrPass or optional ChooseTargets for Fiery Annihilation, got {other:?}"
+            ),
+        }
+        let item = state.stack.last().unwrap().clone();
+        assert_eq!(stack_target_legalities(&item, &state), Ok(vec![true]));
+        assert_eq!(stack_targets_still_legal(&item, &state), Ok(true));
+        let mut malformed = state.clone();
+        malformed.stack.last_mut().unwrap().targets.clear();
+        malformed
+            .stack
+            .last_mut()
+            .unwrap()
+            .v4
+            .target_contracts
+            .clear();
+        let bad = malformed.stack.last().unwrap().clone();
+        assert!(stack_target_legalities(&bad, &malformed).is_err());
+        assert!(stack_targets_still_legal(&bad, &malformed).is_err());
+
+        // Run Away Together (TwoCreaturesWithDifferentControllers)
+        let run_away = put_in_hand(&mut state, PlayerId::P0, "Run Away Together");
+        state.players[0].mana_pool[mana::ManaColor::C.pool_index()] = 1;
+        state.players[0].mana_pool[mana::ManaColor::U.pool_index()] = 1;
+        let _ = advance_until_decision(&mut state);
+        step(&mut state, Action::CastSpell(run_away)).unwrap();
+        for target in [p0_creature, p1_creature] {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { .. } => {
+                    step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                }
+                other => panic!("expected ChooseTargets for Run Away Together, got {other:?}"),
+            }
+        }
+        match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => {}
+            other => panic!("expected CastSpellOrPass after Run Away Together, got {other:?}"),
+        }
+        let item = state.stack.last().unwrap().clone();
+        assert_eq!(item.source, run_away);
+        assert_eq!(stack_target_legalities(&item, &state), Ok(vec![true, true]));
+        assert_eq!(stack_targets_still_legal(&item, &state), Ok(true));
+        let mut malformed = state.clone();
+        malformed.stack.last_mut().unwrap().targets.clear();
+        malformed
+            .stack
+            .last_mut()
+            .unwrap()
+            .v4
+            .target_contracts
+            .clear();
+        let bad = malformed.stack.last().unwrap().clone();
+        assert!(stack_target_legalities(&bad, &malformed).is_err());
+        assert!(stack_targets_still_legal(&bad, &malformed).is_err());
+    }
 }
 
 #[cfg(all(
@@ -42401,3 +48306,7 @@ mod wide_cast_x_v59_tests;
 ))]
 #[path = "engine/ordinary_cleanup_discard_tests.rs"]
 mod ordinary_cleanup_discard_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/effective_keywords_parity_tests.rs"]
+mod effective_keywords_parity_tests;

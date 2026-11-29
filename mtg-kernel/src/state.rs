@@ -1641,10 +1641,20 @@ fn stack_target_contract_shape(
             || historical_storm && live.zone_change_count > zone_change_count)
             && live.owner == owner
             && live.spell_copy_origin == spell_copy_origin
-            && if spell_copy_origin.is_some() {
-                zone == Zone::Stack
-                    && live.zone == Zone::Stack
-                    && zone_change_count == live.zone_change_count
+            && if spell_copy_origin.is_some() && zone == Zone::Stack {
+                live.zone == Zone::Stack && zone_change_count == live.zone_change_count
+            } else if spell_copy_origin.is_some() {
+                // 707.10f: a resolved permanent spell copy is a token on the
+                // battlefield. It keeps its immutable copy provenance. Its
+                // constructors allocate it at generation zero on the stack,
+                // so its one battlefield generation is one, and a token never
+                // re-enters: a later live generation is an ordinary stale
+                // target.
+                zone == Zone::Battlefield
+                    && zone_change_count == 1
+                    && live.v4.is_token
+                    && live.zone_change_count >= 1
+                    && (live.zone_change_count != 1 || live.zone == Zone::Battlefield)
             } else {
                 zone_change_count <= live.zone_change_count
                     && (zone_change_count != live.zone_change_count || zone == live.zone)
@@ -2663,6 +2673,11 @@ pub struct GameState {
     pub leyline_opening_v1: Option<crate::leyline_axe_v1::OpeningV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) eternal_opening_v1: Option<crate::eternal_opening_v1::OpeningV1>,
+    /// Layer-3 color-word text replacement records, captures, and derived
+    /// token/animation colors (Alter Reality, issue #460). Absent whenever all
+    /// lists are empty so games without the card keep identical bytes and hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color_changes_v1: Option<crate::text_color_change_v1::TextColorChangesV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) coveted_jewel_draw_progress_v1:
         Option<crate::eternal_vintage_v1::JewelDrawProgressV1>,
@@ -2692,6 +2707,11 @@ pub struct GameState {
     /// and hashes are unchanged. See `rl::enable_public_shroud_v1`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public_shroud_v1: bool,
+    /// Opt-in FlatV9 history (`flat_v9_history_v1`): turn sequence, exact
+    /// entry and plot stamps and the public tutor marker. Absent in every
+    /// other game, whose bytes and hashes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) flat_v9_history_v1: Option<Box<crate::flat_v9_history_v1::FlatV9HistoryV1>>,
     /// Observer-scoped facts for observation projection only; see
     /// [`ObservationJournalV1`]. Not serialized, hashed or compared.
     #[serde(skip)]
@@ -2998,6 +3018,10 @@ impl Hash for GameState {
             "eternal-opening/v1".hash(state);
             opening.hash(state);
         }
+        if let Some(changes) = &self.text_color_changes_v1 {
+            "text-color-changes/v1".hash(state);
+            changes.hash(state);
+        }
         if let Some(progress) = &self.coveted_jewel_draw_progress_v1 {
             "coveted-jewel-draw-progress/v1".hash(state);
             progress.hash(state);
@@ -3026,6 +3050,10 @@ impl Hash for GameState {
         }
         if self.public_shroud_v1 {
             "public-shroud/v1".hash(state);
+        }
+        if let Some(history) = &self.flat_v9_history_v1 {
+            "flat-v9-history/v1".hash(state);
+            history.hash(state);
         }
         if self.curator_unordered_reveal_v1 {
             "curator-unordered-reveal/v1".hash(state);
@@ -3281,6 +3309,7 @@ impl GameState {
             nine_lives_delayed_v1: None,
             leyline_opening_v1: None,
             eternal_opening_v1: None,
+            text_color_changes_v1: None,
             coveted_jewel_draw_progress_v1: None,
             paradoxical_outcome_draw_progress_v1: None,
             eternal_owned_draw_progress_v1: None,
@@ -3288,6 +3317,7 @@ impl GameState {
             hand_departures_by_name_v1: false,
             hand_knowledge_by_name_v2: false,
             public_shroud_v1: false,
+            flat_v9_history_v1: None,
             observation_journal: ObservationJournalV1::default(),
             reveal_meaning_v3: Default::default(),
             reveal_knowledge_v4: None,
@@ -3319,7 +3349,12 @@ impl GameState {
             id
         };
         self.transfer_library_knowledge_to_hand(player, 0, id);
+        // FlatV9 history: a draw is a public top removal, told apart from
+        // every other removal by taking the record past its note.
+        let flat_v9 = self.flat_v9_history_v1.take();
         self.note_library_removal(player, 0);
+        self.flat_v9_history_v1 = flat_v9;
+        crate::flat_v9_history_v1::on_draw_v1(self, player);
         self.clear_object_relations(id);
         let turn = self.turn_key_v1();
         let new_generation = {
@@ -3348,6 +3383,12 @@ impl GameState {
     /// Appends one observer-scoped fact, anchored to the current length of
     /// `engine.event_history` (see [`ObservationNoteV1`]).
     pub(crate) fn note_observation(&mut self, kind: ObservationNoteKindV1) {
+        if let Some(history) = &mut self.flat_v9_history_v1 {
+            let players = &self.players;
+            crate::flat_v9_history_v1::on_observation_note_v1(history, &kind, |owner| {
+                players[owner.index()].library.len()
+            });
+        }
         if let ObservationNoteKindV1::LibraryRandomized { owner } = &kind {
             self.reveal_meaning_v3.shuffle(*owner);
         }
@@ -3786,7 +3827,7 @@ impl GameState {
     }
 
     /// Checks the exact two-way attachment graph. Restored state must never
-    /// accept a dangling, stale, duplicate, or asymmetric relation.
+    /// accept a self-link or a dangling, stale, duplicate, or asymmetric relation.
     pub fn validate_attachment_relations(&self) -> Result<(), ObjectId> {
         for (id, object) in self.objects.iter() {
             if object.zone != Zone::Battlefield
@@ -3798,7 +3839,9 @@ impl GameState {
                 let Some(host) = self.objects.try_get(link.object) else {
                     return Err(id);
                 };
-                if object.zone != Zone::Battlefield
+                // CR 301.5c, 301.6, 303.4d forbid self-links and attachment cycles.
+                if link.object == id
+                    || object.zone != Zone::Battlefield
                     || host.zone != Zone::Battlefield
                     || host.zone_change_count != link.zone_change_count
                     || host
@@ -3809,6 +3852,20 @@ impl GameState {
                         != 1
                 {
                     return Err(id);
+                }
+                let mut cursor = link.object;
+                let mut steps = 0usize;
+                let limit = self.objects.len();
+                while let Some(next_link) = self
+                    .objects
+                    .try_get(cursor)
+                    .and_then(|current| current.v4.attached_to)
+                {
+                    if next_link.object == id || steps >= limit {
+                        return Err(id);
+                    }
+                    cursor = next_link.object;
+                    steps += 1;
                 }
             }
             for (index, &source) in object.attachments.iter().enumerate() {
@@ -4484,6 +4541,7 @@ impl GameState {
         self.players[owner.index()].library[start..]
             .copy_from_slice(&staged.players[owner.index()].library);
         self.randomness = staged.randomness;
+        crate::flat_v9_history_v1::on_partial_randomization_v1(self, owner, start..len);
         for observer in [PlayerId::P0, PlayerId::P1] {
             self.library_knowledge[observer.index()][owner.index()]
                 .retain(|entry| (entry.position as usize) < start);
@@ -4519,6 +4577,7 @@ impl GameState {
         self.players[owner.index()].library[..count]
             .copy_from_slice(&staged.players[owner.index()].library);
         self.randomness = staged.randomness;
+        crate::flat_v9_history_v1::on_partial_randomization_v1(self, owner, 0..count);
         for observer in [PlayerId::P0, PlayerId::P1] {
             self.library_knowledge[observer.index()][owner.index()]
                 .retain(|entry| (entry.position as usize) >= count);
@@ -5013,6 +5072,101 @@ mod tests {
         assert!(state.players[0].battlefield.contains(&id));
         assert!(!state.players[0].hand.contains(&id));
         assert!(!state.players[0].library.contains(&id));
+    }
+
+    /// A resolved permanent spell copy (707.10f): a token that entered the
+    /// battlefield from the stack at generation one, keeping its origin.
+    fn resolved_copy_token(state: &mut GameState) -> ObjectId {
+        let parent = ObjectId(0);
+        let token = ObjectId(1);
+        state.players[PlayerId::P0.index()]
+            .library
+            .retain(|&object| object != token);
+        state.players[PlayerId::P0.index()].battlefield.push(token);
+        let parent_object = state.objects.get(parent).clone();
+        let live = state.objects.get_mut(token);
+        live.zone = Zone::Battlefield;
+        live.zone_change_count = 1;
+        live.v4.is_token = true;
+        live.spell_copy_origin = Some(SpellCopyOriginV4 {
+            parent,
+            parent_card_def: live.card_def,
+            parent_owner: parent_object.owner,
+            parent_controller: parent_object.controller,
+            parent_stack_zone_change_count: parent_object.zone_change_count,
+            parent_was_copy: false,
+            source_types_v1: Default::default(),
+        });
+        token
+    }
+
+    #[test]
+    fn resolved_copy_token_battlefield_contract_is_exact_and_stale_after_it_leaves() {
+        let (lib0, lib1) = two_card_libraries();
+        let mut state = GameState::new_from_libraries(&lib0, &lib1, debug_names, 7);
+        let token = resolved_copy_token(&mut state);
+        let target = Target::Object(token);
+        let contract = StackTargetContractV4::capture(&state, target);
+        let valid = |state: &GameState, contract| {
+            stack_target_contract_is_structurally_valid(
+                state,
+                TargetSpec::AnyTarget,
+                0,
+                target,
+                contract,
+            )
+        };
+        assert!(valid(&state, contract));
+
+        // Forged: the stack generation named as a battlefield target.
+        let StackTargetContractV4::Object {
+            object,
+            card_def,
+            owner,
+            controller,
+            spell_copy_origin,
+            ..
+        } = contract
+        else {
+            panic!("an object contract");
+        };
+        let forged = |zone_change_count| StackTargetContractV4::Object {
+            object,
+            card_def,
+            owner,
+            controller,
+            zone: Zone::Battlefield,
+            zone_change_count,
+            spell_copy_origin,
+        };
+        assert!(!valid(&state, forged(0)), "the stack generation");
+        assert!(!valid(&state, forged(2)), "a future generation");
+
+        // Forged: a different copy origin.
+        let mut other_origin = spell_copy_origin.expect("a copy origin");
+        other_origin.parent_stack_zone_change_count += 1;
+        let mismatched = StackTargetContractV4::Object {
+            object,
+            card_def,
+            owner,
+            controller,
+            zone: Zone::Battlefield,
+            zone_change_count: 1,
+            spell_copy_origin: Some(other_origin),
+        };
+        assert!(!valid(&state, mismatched), "a mismatched origin");
+
+        // Not a token: copy provenance on a nontoken permanent.
+        let mut nontoken = state.clone();
+        nontoken.objects.get_mut(token).v4.is_token = false;
+        assert!(!valid(&nontoken, contract), "a nontoken permanent");
+
+        // After the token leaves the battlefield the contract is stale.
+        let mut departed = state.clone();
+        let live = departed.objects.get_mut(token);
+        live.zone = Zone::Graveyard;
+        live.zone_change_count = 2;
+        assert!(valid(&departed, contract), "a stale target");
     }
 
     #[test]

@@ -1091,6 +1091,15 @@ pub struct PublicObservationProjectionV5 {
     /// Mage's name applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meddling_mage_names: Option<Vec<PublicMeddlingMageNameV1>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_entry: Option<crate::copy_entry_v1::PublicMenuV1>,
+    /// Live Layer-3 color-word replacements on battlefield permanents and stack
+    /// spells under the public shroud contract (Limited schema 5): seat 0's
+    /// battlefield then seat 1's in public battlefield order, then the stack
+    /// bottom to top; each object's entries in timestamp order. Absent when
+    /// empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color_changes: Option<Vec<PublicTextColorChangeV1>>,
     /// The public turn schedule once an extra turn has been scheduled (Time
     /// Walk, Time Vault's ability, Emrakul, the Aeons Torn's cast trigger),
     /// under the public shroud contract (Limited schema 5). `turn` keeps its
@@ -1116,6 +1125,201 @@ pub struct PublicObservationProjectionV5 {
     /// keeps refusing the Ward states it cannot represent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ward_payments: Option<PublicWardPaymentsV1>,
+    /// The acting player's Escape cast while they stage it, under the public
+    /// shroud contract (Limited schema 5): from its announcement until its
+    /// costs are paid. Absent otherwise; every other observation refuses a
+    /// staged Escape cast. A graveyard route menu whose provisional first
+    /// route is not an escape (Faithless Looting under Underworld Breach:
+    /// printed flashback, then Breach) has no record: such states were never
+    /// refused, so their bytes are kept; the record appears once Breach is
+    /// chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_escape: Option<PublicStagedEscapeV1>,
+}
+
+/// An Escape cast its caster is staging (Limited schema 5). The legacy
+/// `pending_cast.sacrifice_chosen` stays empty for an Escape cast; this
+/// record carries its picks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicStagedEscapeV1 {
+    pub source: CardStableRefV1,
+    pub controller: PlayerSeatV1,
+    pub stage: PublicStagedEscapeStageV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PublicStagedEscapeStageV1 {
+    /// The caster chooses how to cast the card from its graveyard: the
+    /// `choose_effect_option` action with `option_index` i takes `routes[i]`.
+    ChoosingRoute {
+        routes: Vec<PublicGraveyardCastRouteV1>,
+    },
+    /// The escape route is chosen and its object costs are being chosen.
+    Paying {
+        /// Underworld Breach's escape (the card's mana cost and three other
+        /// graveyard cards) rather than the card's printed escape cost.
+        breach_escape: bool,
+        /// False while a choice that can add or change an object cost is
+        /// still open (kicker, spell mode, targets, cast mode, an optional or
+        /// alternative additional cost, an X that sets a cost): `cost_groups`
+        /// then holds only the escape exile, with nothing chosen.
+        costs_chosen: bool,
+        /// False while the caster still orders two cost groups: the
+        /// `choose_effect_option` action with `option_index` 0 pays
+        /// `cost_groups` in the listed order, 1 pays the escape exile first.
+        payment_order_chosen: bool,
+        /// The object costs in payment order.
+        cost_groups: Vec<PublicEscapeCostGroupV1>,
+        /// While X is being chosen: the X announced by the
+        /// `choose_effect_option` action with `option_index` i is
+        /// `x_options[i]`. Absent otherwise, and for the full-range X choice
+        /// (`ChooseFullRangeCastXValueV59`), which this schema 5 action path
+        /// refuses (requiring a v59+ successor whose actions carry their
+        /// value).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x_options: Option<Vec<u16>>,
+    },
+}
+
+/// How a card in its owner's graveyard is cast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicGraveyardCastRouteV1 {
+    PrintedEscape,
+    /// Underworld Breach's escape.
+    BreachEscape,
+    PrintedFlashback,
+    /// Snapcaster Mage's flashback.
+    SnapcasterFlashback,
+    /// Sphinx of Forgotten Lore's flashback.
+    GrantedFlashback,
+    /// Beam Me Up's alternative cost.
+    BeamMeUp,
+    /// A permission to cast the card from the graveyard, paying its costs.
+    GraveyardPermission,
+    Retrace,
+}
+
+/// One object-cost group of a staged Escape cast.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicEscapeCostGroupV1 {
+    pub kind: CostKind,
+    /// Whether this group is the escape cost's "exile other cards from your
+    /// graveyard". Otherwise it is a printed cost paid with the escape.
+    pub escape: bool,
+    /// Exactly this many objects. Absent for variable graveyard exile or battlefield taps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u8>,
+    /// Nethergoyf's escape: any number of other graveyard cards with at least
+    /// this many card types among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_card_types: Option<u8>,
+    /// The objects chosen so far, in order. Each stays where it is until the
+    /// whole cost is paid.
+    pub selected: Vec<CardStableRefV1>,
+    /// The caster finished choosing a variable number of graveyard cards or battlefield taps.
+    #[serde(default, skip_serializing_if = "engine::bool_is_false")]
+    pub finished: bool,
+}
+
+/// The acting caster's staged Escape cast (Limited schema 5).
+fn public_staged_escape_v1(
+    state: &GameState,
+    pending: &engine::PendingCast,
+) -> Result<PublicStagedEscapeV1> {
+    use crate::engine::sphinx_lore_cast_v1::RouteV1;
+    let stage = match engine::staged_escape_v1(state, pending).map_err(RlContractError)? {
+        engine::StagedEscapeV1::ChoosingRoute(routes) => PublicStagedEscapeStageV1::ChoosingRoute {
+            routes: routes
+                .into_iter()
+                .map(|route| match route {
+                    RouteV1::Escape => PublicGraveyardCastRouteV1::PrintedEscape,
+                    RouteV1::Breach => PublicGraveyardCastRouteV1::BreachEscape,
+                    RouteV1::PrintedFlashback => PublicGraveyardCastRouteV1::PrintedFlashback,
+                    RouteV1::Snapcaster => PublicGraveyardCastRouteV1::SnapcasterFlashback,
+                    RouteV1::Granted { .. } => PublicGraveyardCastRouteV1::GrantedFlashback,
+                    RouteV1::BeamMeUp => PublicGraveyardCastRouteV1::BeamMeUp,
+                    RouteV1::Normal => PublicGraveyardCastRouteV1::GraveyardPermission,
+                    RouteV1::Retrace => PublicGraveyardCastRouteV1::Retrace,
+                })
+                .collect(),
+        },
+        engine::StagedEscapeV1::Paying {
+            breach,
+            costs_chosen,
+            order_chosen,
+            groups,
+            x_options,
+        } => PublicStagedEscapeStageV1::Paying {
+            breach_escape: breach,
+            costs_chosen,
+            payment_order_chosen: order_chosen,
+            x_options,
+            cost_groups: groups
+                .into_iter()
+                .map(|group| {
+                    let mut seen = HashSet::new();
+                    let selected = group
+                        .selected
+                        .iter()
+                        .map(|&id| {
+                            let reference = card_ref(state, id)?;
+                            // Escape exiles the caster's own graveyard cards;
+                            // a printed cost takes what the caster controls.
+                            let holder = if group.escape {
+                                reference.owner
+                            } else {
+                                reference.controller
+                            };
+                            if id == pending.spell
+                                || !seen.insert(id)
+                                || holder != pending.controller.into()
+                            {
+                                return Err(RlContractError(
+                                    "invalid staged Escape selection prefix".into(),
+                                ));
+                            }
+                            Ok(reference)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let over = match (group.count, group.min_card_types) {
+                        (Some(count), None) => selected.len() > usize::from(count),
+                        (None, Some(_)) => !group.escape,
+                        (None, None) => group.escape || group.kind != CostKind::TapPermanents,
+                        _ => true,
+                    };
+                    if over {
+                        return Err(RlContractError(
+                            "staged Escape cost group exceeds its cost".into(),
+                        ));
+                    }
+                    Ok(PublicEscapeCostGroupV1 {
+                        kind: group.kind,
+                        escape: group.escape,
+                        count: group.count,
+                        min_card_types: group.min_card_types,
+                        selected,
+                        finished: group.finished,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        },
+    };
+    Ok(PublicStagedEscapeV1 {
+        source: card_ref(state, pending.spell)?,
+        controller: pending.controller.into(),
+        stage,
+    })
+}
+
+/// One live Layer-3 color-word replacement on a battlefield permanent or stack
+/// spell (Alter Reality, Limited schema 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicTextColorChangeV1 {
+    pub object: CardStableRefV1,
+    pub from: ManaColor,
+    pub to: ManaColor,
 }
 
 /// A Meddling Mage and the card name it chose as it entered (Eternal wave
@@ -1504,6 +1708,19 @@ pub enum ActionSemanticV1 {
         option_index: u16,
         option_count: u16,
         option_text: String,
+    },
+    /// One option of Alter Reality's color-word replacement menu (design §4.5):
+    /// `stage` is `from` (five colors in WUBRG order) or `to` (the four other
+    /// colors in WUBRG order, with `from` naming the chosen old color word).
+    ChooseTextColorWordV1 {
+        actor: PlayerSeatV1,
+        source: CardStableRefV1,
+        target: TargetRefV1,
+        stage: crate::text_color_change_v1::TextColorWordStageV1,
+        from: Option<ManaColor>,
+        color: ManaColor,
+        option_index: u16,
+        option_count: u16,
     },
 }
 
@@ -2176,6 +2393,52 @@ fn public_meddling_mage_names_v1(state: &GameState) -> Result<Vec<PublicMeddling
         .collect()
 }
 
+/// Live Layer-3 color-word replacements on battlefield permanents and stack
+/// spells (Alter Reality, schema 5 and registered Premodern ordered profile):
+/// seat 0's battlefield, seat 1's battlefield, then stack spells bottom to top;
+/// each object's changes in timestamp order.
+fn public_text_color_changes_v1(state: &GameState) -> Result<Vec<PublicTextColorChangeV1>> {
+    if state.text_color_changes_v1.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut push_for = |id: ObjectId| -> Result<()> {
+        let entries = crate::text_color_change_v1::live_changes_for_object(state, id);
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let object = card_ref(state, id)?;
+        for (from, to) in entries {
+            out.push(PublicTextColorChangeV1 {
+                object: object.clone(),
+                from,
+                to,
+            });
+        }
+        Ok(())
+    };
+    for player in &state.players {
+        for &id in &player.battlefield {
+            push_for(id)?;
+        }
+    }
+    for item in &state.stack {
+        if item.kind == StackItemKind::Spell {
+            push_for(item.source)?;
+        }
+    }
+    if let Some(pending) = state.engine.pending_effect.as_ref() {
+        if pending.resolving_item.kind == StackItemKind::Spell
+            && !state.stack.iter().any(|item| {
+                item.kind == StackItemKind::Spell && item.source == pending.resolving_item.source
+            })
+        {
+            push_for(pending.resolving_item.source)?;
+        }
+    }
+    Ok(out)
+}
+
 fn public_attack_count_v1(state: &GameState) -> Option<u32> {
     if state.creatures_attacked_this_turn_v1() == 0 {
         None
@@ -2237,6 +2500,11 @@ pub fn observe_v1(
     if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state) {
         return Err(RlContractError(
             "Meddling Mage named entry requires its consumer successor".into(),
+        ));
+    }
+    if crate::text_color_change_v1::requires_successor(state) {
+        return Err(RlContractError(
+            "text color-word replacement requires its consumer successor".into(),
         ));
     }
     crate::full_text_v1::refuse_legacy(state).map_err(RlContractError)?;
@@ -2497,15 +2765,22 @@ pub fn observe_premodern_ordered_registered_v1(
                 .accepts_public_shroud()
                 .then(|| public_shroud_v1(state))
                 .transpose()?,
+            copy_entry: pending_copy_entry_v1(state, viewer),
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
                 .transpose()?
                 .filter(|names| !names.is_empty()),
-            // This observation keeps refusing a game with extra turns and
-            // the Ward states the legacy check cannot bind.
+            text_color_changes: text_mode
+                .accepts_public_shroud()
+                .then(|| public_text_color_changes_v1(state))
+                .transpose()?
+                .filter(|changes| !changes.is_empty()),
+            // This observation keeps refusing a game with extra turns, the
+            // Ward states the legacy check cannot bind, and a staged Escape.
             turn_schedule: None,
             ward_payments: None,
+            staged_escape: None,
         };
         Some(NumericRegisteredStableSceneV1 {
             projection,
@@ -2678,6 +2953,19 @@ type AcceptedPlanesV48 = (bool, bool, bool, bool, bool, bool, bool, bool);
 type AcceptedPlanesV49 = (AcceptedPlanesV48, bool);
 type HistoricalSourcesV47 = (bool, bool, bool, bool);
 
+// Authority, extra turns, combat statics, Banishing Light, Gourmand, Garruk,
+// Crystal, Arahbo, Strongbox, Fiery, Krenko, Zul, Banner, Inspiration,
+// Twinflame; the outer flag is Fishing Pole.
+const CUBE_ACCEPTED_STATICS_V1: FamilyCapabilitiesWithFishingV40 = (
+    (
+        false, true, true, false, false, false, false, false, false, false, false, false, false,
+        false, false,
+    ),
+    false,
+);
+const CUBE_ACCEPTED_PLANES_V1: AcceptedPlanesV48 =
+    (false, false, false, false, false, false, false, false);
+
 fn build_observation_common_v2(
     state: &GameState,
     surface: &crate::surface_v2::HarnessSurfaceV2,
@@ -2797,15 +3085,23 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
     // Only the schema 5 policy observation and the registered Premodern
     // ordered profile represent Meddling Mage's names (`meddling_mage_names`,
     // wave S1k). They never read a pending entry's saved world or answers, and
-    // still refuse a pending Metamorph copy menu.
+    // expose only the pending public copy menu or the viewer's own options.
     let mage_refused = if text_mode.accepts_public_shroud() {
         crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_copy_successor(state)
+    } else if matches!(text_mode, ObservationTextModeV2::FlatForbiddenElided) {
+        crate::copy_entry_v1::flat_requires_successor(state)
     } else {
         crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state)
     };
     if mage_refused {
         return Err(RlContractError(
             "Meddling Mage named entry requires its consumer successor".into(),
+        ));
+    }
+    if !text_mode.accepts_public_shroud() && crate::text_color_change_v1::requires_successor(state)
+    {
+        return Err(RlContractError(
+            "text color-word replacement requires its consumer successor".into(),
         ));
     }
     if !text_mode.accepts_ordered_full_text() {
@@ -3374,17 +3670,29 @@ fn build_policy_observation_v5(request: PolicyObservationBuildV5<'_>) -> Result<
             "invalid physical decision substep {substep_index}/{substep_count}"
         )));
     }
-    if state
+    // Only the public shroud contract (Limited schema 5) represents a staged
+    // Escape cast, and only to its caster; every other observation keeps the
+    // historical refusal.
+    let staged_escape = match state
         .engine
         .pending_cast
         .as_ref()
-        .is_some_and(|pending| pending.source_contract.cast_method == CastMethodV4::Escape)
+        .filter(|pending| pending.source_contract.cast_method == CastMethodV4::Escape)
     {
-        return Err(RlContractError(
-            "policy schema v5 cannot represent a staged Escape graveyard-exile prefix; a versioned object-cost successor is required"
-                .to_string(),
-        ));
-    }
+        Some(pending)
+            if text_mode == ObservationTextModeV2::PublicShroudV5Artifact
+                && pending.controller == acting_player =>
+        {
+            Some(public_staged_escape_v1(state, pending)?)
+        }
+        Some(_) => {
+            return Err(RlContractError(
+                "policy schema v5 cannot represent a staged Escape graveyard-exile prefix; a versioned object-cost successor is required"
+                    .to_string(),
+            ));
+        }
+        None => None,
+    };
     // V5 wraps the complete V2 projection but does not expose V2's standalone
     // projection hash. Building V2 without hashing avoids serializing the same
     // large projection twice. The public artifact constructor hashes the
@@ -3447,13 +3755,20 @@ fn build_policy_observation_v5(request: PolicyObservationBuildV5<'_>) -> Result<
                 .accepts_public_shroud()
                 .then(|| public_shroud_v1(state))
                 .transpose()?,
+            copy_entry: pending_copy_entry_v1(state, acting_player),
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
                 .transpose()?
                 .filter(|names| !names.is_empty()),
+            text_color_changes: text_mode
+                .accepts_public_shroud()
+                .then(|| public_text_color_changes_v1(state))
+                .transpose()?
+                .filter(|changes| !changes.is_empty()),
             turn_schedule,
             ward_payments,
+            staged_escape,
         },
         own_hand: base.own_hand,
         known_library_cards: base.known_library_cards,
@@ -4049,6 +4364,52 @@ pub(crate) fn observe_policy_v6_unhashed_for_flat_policy(
         substep_count,
         text_mode: ObservationTextModeV2::FlatForbiddenElided,
     })
+}
+
+/// Cube always uses flat text. Its observation and both action/scoring
+/// extension routes consume the same admitted capability tuples.
+pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
+    state: &GameState,
+    surface: &PolicySurfaceV5,
+    acting_player: PlayerId,
+    step_index: u64,
+    physical_decision_id: u64,
+    substep_index: u32,
+    substep_count: u32,
+) -> Result<ObservationV6> {
+    crate::elenda_public_v52::require_legacy_visible(state, Some(acting_player))
+        .map_err(RlContractError)?;
+    if crate::authority_of_the_consuls_v1::requires_successor(state) {
+        return Err(RlContractError(
+            "opposing-creature tapped entry and captured gain require their observation successor"
+                .into(),
+        ));
+    }
+    crate::engine::validate_legacy_variable_cast_targets(state).map_err(RlContractError)?;
+    Ok(
+        build_policy_observation_storage_common_fishing_v39_ajani_v42(
+            (
+                PolicyObservationBuildV5 {
+                    state,
+                    surface,
+                    acting_player,
+                    step_index,
+                    physical_decision_id,
+                    substep_index,
+                    substep_count,
+                    text_mode: ObservationTextModeV2::FlatForbiddenElided,
+                },
+                CUBE_ACCEPTED_PLANES_V1,
+            ),
+            false,
+            false,
+            false,
+            false,
+            false,
+            CUBE_ACCEPTED_STATICS_V1,
+        )?
+        .into_legacy(),
+    )
 }
 
 fn build_policy_observation_v6(request: PolicyObservationBuildV5<'_>) -> Result<ObservationV6> {
@@ -6191,8 +6552,11 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
             london_mulligans: public_london_mulligans_v1(state),
             public_shroud: None,
             meddling_mage_names: None,
+            copy_entry: None,
+            text_color_changes: None,
             turn_schedule: None,
             ward_payments: None,
+            staged_escape: None,
         },
         own_hand: base.own_hand,
         known_library_cards: base.known_library_cards,
@@ -6281,6 +6645,32 @@ pub(crate) fn policy_observation_extensions_v6(
         state,
         acting_player,
         ObservationTextModeV2::FlatForbiddenElided,
+    )
+}
+
+pub(crate) fn policy_observation_extensions_cube_v1(
+    state: &GameState,
+    acting_player: PlayerId,
+) -> Result<PolicyObservationExtensionsV6> {
+    crate::elenda_public_v52::require_legacy_visible(state, Some(acting_player))
+        .map_err(RlContractError)?;
+    if crate::authority_of_the_consuls_v1::requires_successor(state) {
+        return Err(RlContractError(
+            "opposing-creature tapped entry and captured gain require their observation successor"
+                .into(),
+        ));
+    }
+    crate::engine::validate_legacy_variable_cast_targets(state).map_err(RlContractError)?;
+    let (_, accept_fishing) = CUBE_ACCEPTED_STATICS_V1;
+    let (accept_akroma, _, accept_faebloom, _, accept_hunter, _, accept_panda, _) =
+        CUBE_ACCEPTED_PLANES_V1;
+    policy_observation_extensions_union_inner_v40(
+        state,
+        acting_player,
+        ObservationTextModeV2::FlatForbiddenElided,
+        false,
+        accept_fishing,
+        (accept_akroma, accept_faebloom, accept_hunter, accept_panda),
     )
 }
 
@@ -7997,6 +8387,62 @@ fn core_surface_action_candidates_fake_scoped_v50(
                                 u16::try_from(option_index)
                                     .expect("five colors fit the u16 option contract"),
                             )),
+                        )?;
+                    }
+                } else if let Some(crate::effect::PendingEffectChoice::ChooseOption {
+                    player: word_player,
+                    options,
+                    purpose:
+                        crate::effect::EffectOptionChoicePurpose::ChooseTextColorWordV1 { stage, from },
+                    ..
+                }) = state
+                    .engine
+                    .pending_effect
+                    .as_ref()
+                    .and_then(|pending| pending.choice.as_ref())
+                {
+                    let Some(pending) = state.engine.pending_effect.as_ref() else {
+                        return Err(RlContractError(
+                            "text color-word decision lost its pending continuation".to_string(),
+                        ));
+                    };
+                    let Some(colors) = crate::text_color_change_v1::choice_colors(*stage, *from)
+                    else {
+                        return Err(RlContractError(
+                            "text color-word decision has inconsistent stage metadata".to_string(),
+                        ));
+                    };
+                    let Some(&raw_target) = pending.ctx.targets.first() else {
+                        return Err(RlContractError(
+                            "text color-word decision is missing its target".to_string(),
+                        ));
+                    };
+                    if word_player != player
+                        || options.len() != usize::from(*option_count)
+                        || colors.len() != options.len()
+                        || pending.resolving_item.source.0 != source.arena_id
+                    {
+                        return Err(RlContractError(
+                            "text color-word decision disagrees with its continuation".to_string(),
+                        ));
+                    }
+                    let target = target_ref(state, raw_target)?;
+                    for (option_index, color) in colors.into_iter().enumerate() {
+                        let option_index = u16::try_from(option_index)
+                            .expect("five colors fit the u16 option contract");
+                        push_action(
+                            &mut out,
+                            ActionSemanticV1::ChooseTextColorWordV1 {
+                                actor,
+                                source: source.clone(),
+                                target: target.clone(),
+                                stage: *stage,
+                                from: *from,
+                                color,
+                                option_index,
+                                option_count: *option_count,
+                            },
+                            SurfaceAction::Action(Action::ChooseEffectOption(option_index)),
                         )?;
                     }
                 } else if state.engine.spellbench_neutral_v1.choices
@@ -10297,6 +10743,15 @@ pub(crate) fn positionless_library_candidate_order(
     }
 }
 
+/// Typed projection of a pending noncast copy menu. The native Vial opening
+/// profile can use this projection without relaxing schema 5's opening gate.
+pub fn pending_copy_entry_v1(
+    state: &GameState,
+    viewer: PlayerId,
+) -> Option<crate::copy_entry_v1::PublicMenuV1> {
+    crate::copy_entry_v1::public_menu(state, viewer)
+}
+
 pub(crate) fn card_ref(state: &GameState, id: ObjectId) -> Result<CardStableRefV1> {
     let object = state
         .objects
@@ -11901,7 +12356,20 @@ fn validate_linked_exile_records_public_v4(state: &GameState) -> Result<()> {
             "Tidehollow Sculler" if cfg!(feature = "eternal-fixtures") => {
                 crate::engine::source_card_def_matches(state, record.source, source.card_def)
             }
-            _ => source.card_def == record.source.card_def,
+            // Becoming a copy is not a zone change (707.4, 400.7): the same
+            // battlefield incarnation keeps its linked exile while a copy
+            // effect it recorded (Saheeli's -2 on Portable Hole) changes its
+            // definition.
+            _ => {
+                source.card_def == record.source.card_def
+                    || (source.zone == Zone::Battlefield
+                        && source.zone_change_count == record.source.zone_change_count
+                        && crate::engine::source_card_def_matches(
+                            state,
+                            record.source,
+                            source.card_def,
+                        ))
+            }
         };
         if !source_matches
             || source.owner != record.source.owner

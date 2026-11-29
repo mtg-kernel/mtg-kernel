@@ -175,7 +175,15 @@ path = "src/bin/native_checkpoint_export_v1.rs"
 required-features = ["native-training-store-v2-production"]
 
 [[example]]
+name = "cube_b_census_v1"
+required-features = ["eternal-fixtures"]
+
+[[example]]
 name = "cube_census_v1"
+required-features = ["eternal-fixtures"]
+
+[[example]]
+name = "cube_deck_signal_v1"
 required-features = ["eternal-fixtures"]
 
 [[example]]
@@ -200,6 +208,18 @@ required-features = ["experimental-burn-net8-packed-cuda-v1"]
 
 [[example]]
 name = "cube_card_ids_v1"
+required-features = ["eternal-fixtures"]
+
+[[example]]
+name = "cube_owner_view_v1"
+required-features = ["eternal-fixtures"]
+
+[[example]]
+name = "cube_pod_runner_v1"
+required-features = ["eternal-fixtures"]
+
+[[example]]
+name = "cube_training_launcher_v1"
 required-features = ["eternal-fixtures"]
 
 [[example]]
@@ -230,6 +250,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 toml = "0.8"
+
+[[bin]]
+name = "cube_human_pod_v1"
+required-features = ["eternal-fixtures"]
 
 [dev-dependencies]
 semver = "1"

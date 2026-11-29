@@ -119,7 +119,10 @@ pub(super) fn return_targets(state: &mut GameState, ctx: &ExecCtx) -> ReturnBatc
     }
 }
 
-fn spell_source(state: &GameState, pending: &EffectContinuation) -> Option<StackSourceContractV4> {
+pub(crate) fn spell_source(
+    state: &GameState,
+    pending: &EffectContinuation,
+) -> Option<StackSourceContractV4> {
     let item = &pending.resolving_item;
     if item.kind != StackItemKind::Spell || item.inline_effect.is_some() {
         return None;
@@ -131,16 +134,6 @@ fn spell_source(state: &GameState, pending: &EffectContinuation) -> Option<Stack
         && StackSourceContractV4::capture(state, item.source, source.cast_method) == source
         && (def.spell_effect)().as_ref() == Some(&paradoxical_outcome()))
     .then_some(source)
-}
-
-pub(crate) fn physical_spell_source(
-    state: &GameState,
-    pending: &EffectContinuation,
-) -> Option<StackSourceContractV4> {
-    if pending.resolving_item.is_copy {
-        return None;
-    }
-    spell_source(state, pending)
 }
 
 pub(crate) fn native_return_count(
@@ -199,9 +192,7 @@ pub(crate) fn begin(
     {
         return Err("Paradoxical Outcome lost its original return stage".into());
     }
-    if !pending.resolving_item.is_copy {
-        owned_draws_v1::require_new_instruction(state, pending)?;
-    }
+    owned_draws_v1::require_new_instruction(state, pending)?;
     let returned = return_targets(state, &pending.ctx);
     if state.engine.halted.is_some() {
         return Err("Paradoxical Outcome return batch halted".into());
@@ -209,20 +200,9 @@ pub(crate) fn begin(
     if returned.arrivals.is_empty() {
         return Ok(());
     }
-    if !pending.resolving_item.is_copy {
-        let count = u32::try_from(returned.arrivals.len())
-            .map_err(|_| "Paradoxical Outcome draw count overflow")?;
-        owned_draws_v1::begin_outcome(state, pending, source, returned.start, count);
-    } else {
-        state.paradoxical_outcome_draw_progress_v1 = Some(DrawProgressV1 {
-            item: pending.resolving_item.v4.stack_item_id,
-            source,
-            controller: pending.resolving_item.controller,
-            returned,
-            completed: 0,
-        });
-        stage(pending, 0);
-    }
+    let count = u32::try_from(returned.arrivals.len())
+        .map_err(|_| "Paradoxical Outcome draw count overflow")?;
+    owned_draws_v1::begin_outcome(state, pending, source, returned.start, count);
     Ok(())
 }
 
@@ -286,7 +266,6 @@ pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Resul
     if owned_draws_v1::has_started(state, pending.resolving_item.v4.stack_item_id) {
         if state.eternal_owned_draw_progress_v1.is_some()
             && state.paradoxical_outcome_draw_progress_v1.is_none()
-            && !pending.resolving_item.is_copy
         {
             return Ok(()); // The shared owned-draw validator checks the native instruction.
         }
@@ -308,8 +287,13 @@ pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Resul
     if returned.arrivals != owned_arrivals(state, &pending.ctx, batch) {
         return Err("Paradoxical Outcome changed its actual hand arrivals".into());
     }
-    let (path, remaining) = crate::eternal_vintage_e7b_v1::dredge::draw_stage(pending)
-        .ok_or("Paradoxical Outcome lost its original draw stage")?;
+    let Some((path, remaining)) = crate::eternal_vintage_e7b_v1::dredge::draw_stage(pending) else {
+        // The staged next draw waits for a miracle reveal.
+        if miracle_draw_stage(state, pending) {
+            return Ok(());
+        }
+        return Err("Paradoxical Outcome lost its original draw stage".into());
+    };
     if !draw_stage_matches(state, pending, path, remaining) {
         return Err("Paradoxical Outcome draw changed its progress or remaining effects".into());
     }
@@ -321,6 +305,37 @@ pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Resul
         remaining,
         "Paradoxical Outcome draw",
     )
+}
+
+/// The next draw of a copied Paradoxical Outcome, staged with no
+/// replacement choice yet, while its controller's first draw this turn (a
+/// miracle card, drawn by an earlier draw of this copy after its return
+/// batch) waits for its reveal (702.94a). Its frames are exactly the stage
+/// `complete` leaves.
+pub(crate) fn miracle_draw_stage(state: &GameState, pending: &EffectContinuation) -> bool {
+    let Some(progress) = progress(state, pending) else {
+        return false;
+    };
+    let Some((
+        EffectFrame::Program {
+            op:
+                EffectOp::DrawCards {
+                    player: PlayerRef::Controller,
+                    count: 1,
+                },
+            path,
+        },
+        below,
+    )) = pending.frames.split_last()
+    else {
+        return false;
+    };
+    pending.choice.is_none()
+        && pending.answered_choice_guard.is_none()
+        && progress.completed > 0
+        && crate::eternal_legacy_e5b_v1::first_miracle_draw_at(state, progress.controller)
+            .is_some_and(|(at, _)| at >= progress.returned.end)
+        && draw_stage_matches(state, pending, path, below)
 }
 
 pub(crate) fn draw_stage_matches(

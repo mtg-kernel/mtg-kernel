@@ -1,9 +1,21 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+#[path = "eternal/card_semantics_e1_cube_v1.rs"]
+mod card_semantics_e1_cube_v1;
+#[path = "eternal/cube_b_census_v1.rs"]
+mod cube_b_census_v1;
+#[path = "eternal/cube_deck_signal_v1.rs"]
+mod cube_deck_signal_v1;
+#[path = "eternal/cube_draft_build_v1.rs"]
+mod cube_draft_build_v1;
 #[path = "eternal/cube_draft_v1.rs"]
 mod cube_draft_v1;
 #[path = "eternal/cube_foreign_adventure_v1.rs"]
 mod cube_foreign_adventure_v1;
+#[path = "eternal/cube_pod_runner_v1.rs"]
+mod cube_pod_runner_v1;
+#[path = "eternal/cube_training_driver_v1.rs"]
+mod cube_training_driver_v1;
 #[path = "eternal/eternal_bo3_v1.rs"]
 mod eternal_bo3_v1;
 #[path = "eternal/eternal_catalog_v1.rs"]
@@ -134,6 +146,8 @@ mod eternal_premodern_p3f_v1;
 mod eternal_premodern_p3g_v1;
 #[path = "eternal/eternal_premodern_p3h_v1.rs"]
 mod eternal_premodern_p3h_v1;
+#[path = "eternal/eternal_premodern_p3i_v1.rs"]
+mod eternal_premodern_p3i_v1;
 #[path = "eternal/eternal_public_extra_turns_v1.rs"]
 mod eternal_public_extra_turns_v1;
 #[path = "eternal/eternal_public_shroud_v1.rs"]
@@ -195,3 +209,6 @@ mod knowledge_owned_draws_v1;
 
 #[path = "eternal/denial_owned_draws_v1.rs"]
 mod denial_owned_draws_v1;
+
+#[path = "eternal/text_color_change_v1.rs"]
+mod text_color_change_v1;

@@ -500,6 +500,9 @@ pub enum StandardTargetV1 {
     C9aV1(crate::eternal_cube_c9a_v1::targets::C9aTargetV1),
     /// A filter of eternal wave C9c (`eternal_cube_c9c_v1::targets`).
     C9cV1(crate::eternal_cube_c9c_v1::targets::C9cTargetV1),
+    /// Alter Reality (Premodern wave P3i): "target spell or permanent".
+    /// Appended to preserve existing target discriminants.
+    SpellOrPermanentV1,
 }
 
 impl StandardTargetV1 {
@@ -667,17 +670,24 @@ mod kaito_target_prerequisite_tests {
             let filter = StandardTargetV1::UpToOneControlledCreatureV1;
             assert_eq!(filter.counts(), (1, 0));
             assert_eq!(
-                legal_targets(filter, actor, None, &[], &state),
+                legal_targets(filter, actor, None, None, &[], &state),
                 [Target::Object(controlled)]
             );
-            let old = legal_targets(StandardTargetV1::UpToOneCreature, actor, None, &[], &state);
+            let old = legal_targets(
+                StandardTargetV1::UpToOneCreature,
+                actor,
+                None,
+                None,
+                &[],
+                &state,
+            );
             assert_eq!(old.len(), 2);
             assert!(old.contains(&Target::Object(controlled)));
             assert!(old.contains(&Target::Object(opposing)));
             let restored: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             assert_eq!(
-                legal_targets(filter, actor, None, &[], &restored),
+                legal_targets(filter, actor, None, None, &[], &restored),
                 [Target::Object(controlled)]
             );
         }
@@ -788,7 +798,11 @@ pub(crate) fn target_zone_allows(target: StandardTargetV1, zone: Zone) -> bool {
         || crate::eternal_cube_c8c_v1::targets::zone_allows(target, zone)
         || crate::eternal_cube_c9a_v1::targets::zone_allows(target, zone)
         || crate::eternal_cube_c9c_v1::targets::zone_allows(target, zone)
-        || (target == StandardTargetV1::OpponentSpellOrNonlandPermanentV1 && zone == Zone::Stack)
+        || (matches!(
+            target,
+            StandardTargetV1::OpponentSpellOrNonlandPermanentV1
+                | StandardTargetV1::SpellOrPermanentV1
+        ) && zone == Zone::Stack)
         || (matches!(
             target,
             StandardTargetV1::PlayerThenGraveyardCardsV1
@@ -969,6 +983,7 @@ fn stack_spell_matches(
             crate::eternal_sideboard_s1a_v1::targets::spell_matches(state, item)
         }
         StandardTargetV1::OpponentSpellOrNonlandPermanentV1 => item.controller != controller,
+        StandardTargetV1::SpellOrPermanentV1 => true,
         StandardTargetV1::TriggeredAbilityOrColorlessSpellV1 => {
             // Painter's Servant colors every spell (eternal wave E9a).
             state.objects.get(source).v4.effective_color_mask == 0
@@ -984,6 +999,7 @@ pub(crate) fn legal_targets(
     target: StandardTargetV1,
     controller: PlayerId,
     source: Option<(ObjectId, u32)>,
+    text_color_origin: Option<crate::text_color_change_v1::TargetOriginV1>,
     prefix: &[Target],
     state: &GameState,
 ) -> Vec<Target> {
@@ -1053,9 +1069,12 @@ pub(crate) fn legal_targets(
     {
         return targets;
     }
-    if let Some(targets) =
-        crate::eternal_premodern_p3b_v1::targets::legal_targets(target, prefix, state)
-    {
+    if let Some(targets) = crate::eternal_premodern_p3b_v1::targets::legal_targets(
+        target,
+        text_color_origin,
+        prefix,
+        state,
+    ) {
         return targets;
     }
     if let Some(targets) =
@@ -1247,7 +1266,13 @@ pub(crate) fn legal_targets(
             .filter(|candidate| !prefix.contains(candidate))
             .collect();
     }
-    if target.on_stack() || target == StandardTargetV1::OpponentSpellOrNonlandPermanentV1 {
+    if target.on_stack()
+        || matches!(
+            target,
+            StandardTargetV1::OpponentSpellOrNonlandPermanentV1
+                | StandardTargetV1::SpellOrPermanentV1
+        )
+    {
         let spells = state
             .stack
             .iter()
@@ -1256,7 +1281,11 @@ pub(crate) fn legal_targets(
             .filter(|&spell| stack_spell_matches(target, controller, spell, state))
             .filter(|&spell| source.is_none_or(|(id, _)| id != spell))
             .map(Target::Object);
-        let permanents = if target == StandardTargetV1::OpponentSpellOrNonlandPermanentV1 {
+        let permanents = if matches!(
+            target,
+            StandardTargetV1::OpponentSpellOrNonlandPermanentV1
+                | StandardTargetV1::SpellOrPermanentV1
+        ) {
             [PlayerId::P0, PlayerId::P1]
                 .iter()
                 .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
@@ -1545,7 +1574,11 @@ pub(crate) fn target_matches(
     }
     if live.zone == Zone::Stack {
         return (target.on_stack()
-            || target == StandardTargetV1::OpponentSpellOrNonlandPermanentV1)
+            || matches!(
+                target,
+                StandardTargetV1::OpponentSpellOrNonlandPermanentV1
+                    | StandardTargetV1::SpellOrPermanentV1
+            ))
             && stack_spell_matches(target, controller, object, state);
     }
     if live.zone != Zone::Battlefield || target.on_stack() {
@@ -1781,6 +1814,7 @@ pub(crate) fn target_matches(
         | StandardTargetV1::C8cV1(_)
         | StandardTargetV1::C9aV1(_)
         | StandardTargetV1::C9cV1(_) => false,
+        StandardTargetV1::SpellOrPermanentV1 => true,
     }
 }
 
@@ -2182,7 +2216,9 @@ fn transformable_source(ctx: &ExecCtx, state: &GameState) -> bool {
 }
 
 fn transform_resolving_source(ctx: &ExecCtx, state: &mut GameState) {
-    if transformable_source(ctx, state) {
+    if transformable_source(ctx, state)
+        && !crate::copy_entry_v1::cannot_transform_in_place(state, ctx.source)
+    {
         let face = 1 - state.objects.get(ctx.source).v4.face_index.min(1);
         event::propose_and_commit(state, ProposedEvent::transform_in_place(ctx.source, face));
     }
@@ -3783,7 +3819,7 @@ pub fn blue_suns_twilight() -> EffectOp {
 
 /// "Target creature with mana value X or less": Blue Sun's Twilight, and
 /// Dominate in eternal builds (wave P3c).
-fn x_bounded_creature_target(def: &CardDef) -> bool {
+pub(crate) fn x_bounded_creature_target(def: &CardDef) -> bool {
     (def.cost.x_count != 0 && def.name == BLUE_SUNS_TWILIGHT)
         || (cfg!(feature = "eternal-fixtures")
             && crate::eternal_premodern_p3c_v1::statics::x_bounded_creature_target(def))
@@ -5922,6 +5958,41 @@ pub(crate) fn had_card_def(
         standard
             .copied_card_defs
             .contains(&(object, zone_change_count, card_def))
+    })
+}
+
+/// Whether `object`'s battlefield incarnation `zone_change_count` was ever any
+/// `card_def` matching `predicate` through a copy effect.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn had_card_def_matching(
+    state: &GameState,
+    object: ObjectId,
+    zone_change_count: u32,
+    mut predicate: impl FnMut(u16) -> bool,
+) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard
+            .copied_card_defs
+            .iter()
+            .any(|&(obj, zcc, def)| obj == object && zcc == zone_change_count && predicate(def))
+    })
+}
+
+/// First `card_def` recorded in `copied_card_defs` for `(object, zone_change_count)`
+/// where `f(card_def)` returns `Some(value)`.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn find_had_card_def<T>(
+    state: &GameState,
+    object: ObjectId,
+    zone_change_count: u32,
+    mut f: impl FnMut(u16) -> Option<T>,
+) -> Option<T> {
+    state.standard_v1.as_ref().and_then(|standard| {
+        standard
+            .copied_card_defs
+            .iter()
+            .filter(|&&(obj, zcc, _)| obj == object && zcc == zone_change_count)
+            .find_map(|&(_, _, def)| f(def))
     })
 }
 

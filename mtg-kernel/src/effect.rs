@@ -459,6 +459,7 @@ pub(crate) mod perforating_artist_v1 {
             controller: item.controller,
             targets: item.targets.clone(),
             target_contracts: item.v4.target_contracts.clone(),
+            copy_legal_targets_v1: Vec::new(),
             discarded: item.discarded.clone(),
             paid_cost_refs: item.v4.paid_cost_refs.clone(),
             hidden_ability_source: item.v4.hidden_ability_source,
@@ -765,6 +766,7 @@ pub(crate) mod alesha_optional_v1 {
             controller: item.controller,
             targets: item.targets.clone(),
             target_contracts: item.v4.target_contracts.clone(),
+            copy_legal_targets_v1: Vec::new(),
             discarded: item.discarded.clone(),
             paid_cost_refs: item.v4.paid_cost_refs.clone(),
             hidden_ability_source: item.v4.hidden_ability_source,
@@ -930,6 +932,13 @@ pub(crate) mod alesha_optional_v1 {
 }
 
 pub(crate) mod nonland_copy_v1;
+mod staged_draw_count;
+pub(crate) use staged_draw_count::begin_draw_input_batch;
+#[cfg(feature = "eternal-fixtures")]
+use staged_draw_count::{draw_total_at, restored_balance, validate_staged_draw_choice};
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) use staged_draw_count::{enter_printed_choice, retain_legacy_draw_offer};
+use staged_draw_count::{staged_batch_count, staged_dynamic_count};
 mod standard_discard;
 use standard_discard::DiscardDrawChoice;
 mod scavenging_ooze_v1;
@@ -3356,6 +3365,16 @@ pub enum EffectFrame {
         capture: u64,
         chosen: EffectObjectBinding,
     },
+    /// A draw instruction at `path` stopped after its drawer's first draw
+    /// this turn, a miracle card, with `remaining` attempts still to make.
+    /// The history marker `MiracleDrawSuspendedV1` of this resolution
+    /// records the same values when the interpreter stops there.
+    #[cfg(feature = "eternal-fixtures")]
+    MiracleDrawRemainderV1 {
+        path: Vec<u16>,
+        drawn: EffectObjectBinding,
+        remaining: u32,
+    },
 }
 
 /// Completed private scry stages. A subset is canonicalized into original
@@ -3945,6 +3964,10 @@ pub enum EffectOptionChoicePurpose {
     CrystalPreventionV1 {
         choice: Box<crystal_prevention_v1::ChoiceV1>,
     },
+    ChooseTextColorWordV1 {
+        stage: crate::text_color_change_v1::TextColorWordStageV1,
+        from: Option<ManaColor>,
+    },
 }
 
 /// Private actual exile capture, never a public or Human record.
@@ -4177,6 +4200,11 @@ pub struct ExecCtx {
     /// individually guarded multi-target leaf may act on that object.
     #[serde(default)]
     pub target_contracts: Vec<StackTargetContractV4>,
+    /// Target slots whose live permanent became a copy or stopped being one
+    /// before resolution (`live.card_def != contract.card_def`) and still met
+    /// the resolving stack item's targeting restriction (CR 608.2b, 707.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) copy_legal_targets_v1: Vec<u16>,
     /// Cards discarded to pay this cast's mandatory additional cost (Grab
     /// the Prize), if any. Empty for everything else. Read by
     /// `EffectCond::DiscardedNonLandForCost`.
@@ -4318,6 +4346,10 @@ impl std::hash::Hash for ExecCtx {
         if let Some(origin) = self.niv_damage_origin_v1 {
             std::hash::Hash::hash(&0x6e69_765f_646d_676f_u64, state);
             std::hash::Hash::hash(&origin, state);
+        }
+        if !self.copy_legal_targets_v1.is_empty() {
+            std::hash::Hash::hash(&0x636f_7079_6c65_6761_u64, state);
+            std::hash::Hash::hash(&self.copy_legal_targets_v1, state);
         }
     }
 }
@@ -5120,11 +5152,32 @@ pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Resu
                         return Err(err);
                     }
                     path.push(option_index);
+                    if matches!(
+                        pending.resolving_item.inline_effect,
+                        Some(EffectOp::StandardV1(
+                            crate::standard_cards_v1::StandardOpV1::EternalV1(
+                                crate::eternal_cards_v1::EternalOpV1::E9bV1(
+                                    crate::eternal_e9b_v1::E9bOpV1::DenialMayDrawV1 { .. }
+                                )
+                            )
+                        ))
+                    ) && matches!(selected, EffectOp::DrawCards { .. })
+                    {
+                        crate::eternal_cards_v1::owned_draws_v1::staged::enter_generated(
+                            state, &pending, &path, player,
+                        );
+                    }
                     if let Some(continuation) = state.engine.pending_effect.as_mut() {
                         continuation
                             .frames
                             .push(EffectFrame::Program { op: selected, path });
                     }
+                }
+                EffectOptionChoicePurpose::ChooseTextColorWordV1 { .. } => {
+                    path.push(option_index);
+                    continuation
+                        .frames
+                        .push(EffectFrame::Program { op: selected, path });
                 }
                 EffectOptionChoicePurpose::StandardManaCombinationV1 {
                     player: mana_player,
@@ -5326,7 +5379,7 @@ pub fn choose_resumable_target(state: &mut GameState, target: Target) -> Result<
     validate_effect_target_candidate(state, &legal[position])?;
     // A library search always ends in a shuffle: the shuffle must be
     // authorizable before this selection mutates. The token is discarded;
-    // the SearchLibraryToHand frame preflights again and commits.
+    // the search frame authorizes the shuffle after applying the move.
     if let EffectTargetSelectionPurpose::SearchLibraryToHand {
         player: search_player,
         ..
@@ -8210,73 +8263,19 @@ pub(crate) fn jace_draw_replacement_origin(
             );
     }
     let ctx = &pending.ctx;
-    let mut sibling_path = path;
-    let (player, count, staged_below) = match resolved_definition_op_at(&root, path, ctx, state) {
-        Some(EffectOp::DrawCards { player, count }) => (*player, *count, Vec::new()),
-        Some(EffectOp::DrawCardsDynamic { player, count }) => {
-            let evaluated = crate::engine::evaluate_dynamic_value(state, *count, ctx.controller);
-            (
-                *player,
-                u32::try_from(evaluated.max(0)).unwrap_or(0),
-                Vec::new(),
-            )
-        }
-        Some(EffectOp::DiscardUpToThenDraw { player, maximum }) => {
-            (*player, u32::from(*maximum), Vec::new())
-        }
-        Some(leaf) => match leaf_staged_draw(leaf, path, ctx, state) {
-            Some(staged) => staged,
-            None => return false,
-        },
-        None => {
-            let Some((&branch, parent)) = path.split_last() else {
-                return false;
-            };
-            sibling_path = parent;
-            match (branch, resolved_definition_op_at(&root, parent, ctx, state)) {
-                (
-                    1,
-                    Some(EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(
-                        crate::eternal_cards_v1::EternalOpV1::OutsideGameV1(
-                            crate::eternal_outside_game_v1::OutsideGameOpV1::LearnV1,
-                        ),
-                    ))),
-                ) => (PlayerRef::Controller, 1, Vec::new()),
-                (
-                    1 | 2,
-                    Some(EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(
-                        crate::eternal_cards_v1::EternalOpV1::E9bV1(
-                            crate::eternal_e9b_v1::E9bOpV1::DenialMayDrawV1 { player },
-                        ),
-                    ))),
-                ) => (
-                    crate::eternal_e9b_v1::denial_drawer(ctx.controller, *player),
-                    u32::from(branch),
-                    Vec::new(),
-                ),
-                (
-                    0,
-                    Some(EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(
-                        crate::eternal_cards_v1::EternalOpV1::Pf2aV1(
-                            crate::eternal_pauper_pf2a_v1::Pf2aOpV1::ThrillingDiscoveryV1,
-                        ),
-                    ))),
-                ) => (PlayerRef::Controller, 3, Vec::new()),
-                _ => return false,
-            }
-        }
-    };
-    if count == 0 || pending.ctx.resolve_player(player, state) != drawer {
+    let (first, _) =
+        crate::eternal_cards_v1::owned_draws_v1::staged::attempts(state, pending, path);
+    let start = first.unwrap_or(state.engine.event_history.len());
+    let Some((player, count, below)) = draw_site(state, pending, &root, path, start) else {
         return false;
-    }
-    nonland_sacrifice_payment_v1::remaining(&root, sibling_path).is_ok_and(|mut below| {
-        below.extend(staged_below);
-        draw_remainder_matches(remaining, &below, path, player, count)
-    })
+    };
+    count > 0
+        && ctx.resolve_player(player, state) == drawer
+        && draw_remainder_matches(remaining, &below, path, player, count)
 }
 
 /// The draw a definition-owned leaf stages at its own path when it resolves:
-/// its drawer, the most cards it draws, and the frames it pushes below the
+/// its drawer, its original count, and the frames it pushes below the
 /// draw. Only the leaf itself pushes a frame at its path, so a draw found
 /// there with these frames below it is that leaf's draw.
 fn leaf_staged_draw(
@@ -8284,6 +8283,7 @@ fn leaf_staged_draw(
     path: &[u16],
     ctx: &ExecCtx,
     state: &GameState,
+    start: usize,
 ) -> Option<(PlayerRef, u32, Vec<EffectFrame>)> {
     use crate::eternal_cards_v1::EternalOpV1 as E;
     use crate::eternal_cube_c1a_v1::C1aOpV1;
@@ -8294,6 +8294,21 @@ fn leaf_staged_draw(
     use crate::eternal_sideboard_s1b_v1::S1bOpV1;
     use crate::eternal_vintage_e7b_v1::E7bOpV1;
     use crate::standard_cards_v1::StandardOpV1;
+    if let EffectOp::DiscardUpToThenDraw { player, maximum } = leaf {
+        return Some((
+            *player,
+            staged_batch_count(
+                state,
+                ctx,
+                path,
+                start,
+                Zone::Hand,
+                Some(ctx.resolve_player(*player, state)),
+                u32::from(*maximum),
+            )?,
+            Vec::new(),
+        ));
+    }
     let EffectOp::StandardV1(standard) = leaf else {
         return None;
     };
@@ -8304,7 +8319,19 @@ fn leaf_staged_draw(
         } else {
             PlayerRef::Opponent
         };
-        return Some((framed, u32::from(*count), Vec::new()));
+        return Some((
+            framed,
+            staged_batch_count(
+                state,
+                ctx,
+                path,
+                start,
+                Zone::Hand,
+                Some(resolved),
+                u32::from(*count),
+            )?,
+            Vec::new(),
+        ));
     }
     let StandardOpV1::EternalV1(leaf) = standard else {
         return None;
@@ -8334,12 +8361,24 @@ fn leaf_staged_draw(
         // K'un-Lun Warrior stages one draw at the leaf after payment.
         E::Pf1aV1(Pf1aOpV1::KunLunV1) => Some((PlayerRef::Controller, 1, Vec::new())),
         // Keep Watch stages one draw per attacking creature at resolution.
-        E::Pf2aV1(crate::eternal_pauper_pf2a_v1::Pf2aOpV1::KeepWatchV1) => {
-            Some((PlayerRef::Controller, u32::MAX, Vec::new()))
-        }
+        E::Pf2aV1(crate::eternal_pauper_pf2a_v1::Pf2aOpV1::KeepWatchV1) => Some((
+            PlayerRef::Controller,
+            crate::eternal_pauper_pf2a_v1::attacking_creature_count(state),
+            Vec::new(),
+        )),
         // Flush Out stages two draws after its mandatory discard.
         E::Pf2bV1(crate::eternal_pauper_pf2b_v1::Pf2bOpV1::FlushOutV1) => {
             Some((PlayerRef::Controller, 2, Vec::new()))
+        }
+        E::P1bV1(crate::eternal_premodern_p1b_v1::P1bOpV1::StandstillV1 { caster }) => {
+            crate::eternal_cards_v1::owned_draws_v1::standstill::legacy_draw_start(
+                state, ctx, start,
+            )?;
+            Some((
+                crate::eternal_premodern_p1b_v1::standstill_drawer(ctx.controller, *caster),
+                3,
+                Vec::new(),
+            ))
         }
         // Sylvan Library stages two draws above its choose/put-back frame.
         E::P1aV1(P1aOpV1::SylvanDrawV1) => {
@@ -8366,18 +8405,8 @@ fn leaf_staged_draw(
             ))
         }
         E::P1aV1(P1aOpV1::GravebornMuseV1) => {
-            let zombies = state.players[ctx.controller.index()]
-                .battlefield
-                .iter()
-                .filter(|&&object| {
-                    crate::engine::has_effective_subtype(
-                        state,
-                        object,
-                        crate::card_def::Subtype::Zombie,
-                    )
-                })
-                .count();
-            let count = u32::try_from(zombies).unwrap_or(u32::MAX);
+            let count =
+                crate::eternal_premodern_p1a_v1::graveborn_draw_count(state, ctx.controller);
             let amount = i32::try_from(count).unwrap_or(i32::MAX);
             Some((
                 PlayerRef::Controller,
@@ -8387,14 +8416,24 @@ fn leaf_staged_draw(
                     .collect(),
             ))
         }
-        E::P3hV1(P3hOpV1::DecreeOfPainV1) => Some((PlayerRef::Controller, u32::MAX, Vec::new())),
+        E::P3hV1(P3hOpV1::DecreeOfPainV1) => Some((
+            PlayerRef::Controller,
+            staged_batch_count(state, ctx, path, start, Zone::Battlefield, None, u32::MAX)?,
+            Vec::new(),
+        )),
         E::S1bV1(S1bOpV1::PeerV1) => {
-            let target = ctx.resolve_player(PlayerRef::Target(0), state);
+            let Some(&Target::Player(target)) = ctx.targets.first() else {
+                return None;
+            };
             let life = state.players[target.index()].life;
             let lose = if life > 0 { (life + 1) / 2 } else { 0 };
             Some((
                 PlayerRef::Target(0),
-                u32::MAX,
+                crate::eternal_cards_v1::owned_draws_v1::half_library_count(
+                    crate::eternal_cards_v1::owned_draws_v1::initial_library_len(
+                        state, target, start,
+                    )?,
+                ),
                 lose_life_frame(PlayerRef::Target(0), lose)
                     .into_iter()
                     .collect(),
@@ -8580,7 +8619,7 @@ fn validate_sacrifice_chosen_creature_frame(
     if pending.ctx.resolve_player(*original_player, state) != *player || original_filter != filter {
         return Err("creature-sacrifice player or restriction changed".to_string());
     }
-    let expected = creature_sacrifice_bindings(state, *player, *filter)?;
+    let expected = creature_sacrifice_bindings(state, &pending.ctx, *player, *filter)?;
     if &expected != original_candidates || expected.is_empty() {
         return Err("creature-sacrifice candidates changed".to_string());
     }
@@ -10486,7 +10525,10 @@ fn validate_answered_choice_guard(
     Ok(())
 }
 
-fn definition_has_nonterminal_discard(state: &GameState, pending: &EffectContinuation) -> bool {
+pub(super) fn definition_has_nonterminal_discard(
+    state: &GameState,
+    pending: &EffectContinuation,
+) -> bool {
     let nonterminal = |op: &EffectOp| matches!(op, EffectOp::Sequence(ops) if ops.iter().take(ops.len().saturating_sub(1)).any(|op| matches!(op, EffectOp::DiscardCards { .. })));
     let Some(source) = state.objects.try_get(pending.resolving_item.source) else {
         return false;
@@ -10546,8 +10588,15 @@ fn validate_nonterminal_discard_other_stage(
             use crate::{
                 eternal_cards_v1::{e3::E3ChoiceKindV1, EternalOpV1 as E},
                 eternal_legacy_e7a_v1::{E7aChoiceV1, E7aOpV1},
+                eternal_vintage_e7b_v1::E7bChoiceV1,
                 standard_cards_v1::StandardOpV1 as S,
             };
+            if matches!(
+                choice.kind,
+                E3ChoiceKindV1::E7bV1(E7bChoiceV1::DredgeV1 | E7bChoiceV1::JaceOrHullbreacherV1)
+            ) {
+                return validate_nonterminal_discard_draw_choice(state, pending, choice);
+            }
             if choice.kind == E3ChoiceKindV1::E7aV1(E7aChoiceV1::ArchonSacrificeV1) {
                 let root = validated_definition_owned_root_effect(state, pending)?;
                 let EffectOp::Sequence(ops) = root.as_ref() else {
@@ -10593,6 +10642,123 @@ fn validate_nonterminal_discard_other_stage(
     #[cfg(not(feature = "eternal-fixtures"))]
     let _ = (state, pending);
     Err(err())
+}
+
+/// Records a draw replacement choice (a dredge, or Jace's empty-library
+/// replacement) of a draw inside a program with a nonterminal discard: its
+/// offer, which the interpreter makes only once every earlier instruction
+/// is done, and its answer, which spends that offer before the attempt is
+/// made. Nothing is recorded for any other program or for an owned draw
+/// stage, whose own progress authenticates it.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn record_draw_replacement_choice(
+    state: &mut GameState,
+    pending: &EffectContinuation,
+    choice: &crate::eternal_cards_v1::e3::E3ChoiceV1,
+    answered: bool,
+) {
+    if state.eternal_owned_draw_progress_v1.is_some()
+        || !definition_has_nonterminal_discard(state, pending)
+    {
+        return;
+    }
+    let stack_item_id = pending.resolving_item.v4.stack_item_id;
+    let path = choice.path.clone();
+    state.engine.event_history.push(if answered {
+        event::CommittedEvent::ResolutionDrawChoiceAnsweredV1 {
+            stack_item_id,
+            path,
+        }
+    } else {
+        event::CommittedEvent::ResolutionDrawChoiceOfferedV1 {
+            stack_item_id,
+            player: choice.player,
+            attempts: draw_choice_attempts(choice),
+            path,
+        }
+    });
+}
+
+/// The attempts of its draw a replacement choice leaves, counting its own:
+/// the rest of a printed draw of several cards is staged at the same path
+/// directly below the choice.
+#[cfg(feature = "eternal-fixtures")]
+fn draw_choice_attempts(choice: &crate::eternal_cards_v1::e3::E3ChoiceV1) -> u32 {
+    match choice.remaining.last() {
+        Some(EffectFrame::Program {
+            op: EffectOp::DrawCards { count, .. },
+            path,
+        }) if *path == choice.path => count.saturating_add(1),
+        _ => 1,
+    }
+}
+
+/// Authenticates a draw replacement choice, open or answered, inside a
+/// program with a nonterminal discard. The draw at its path is a printed
+/// draw of this definition-owned program with exactly the rest of the
+/// program below it; the prompt is the one the engine offers there now
+/// (`dredge::validate_draw_choice`: the drawer's dredge cards or Jace, min
+/// 0, max 1, unordered); and this resolution's history holds its offer for
+/// that drawer, path and number of attempts left, with no answer at that
+/// path after it. The offer proves the interpreter reached the draw with
+/// every earlier instruction (the discard among them) done; the missing
+/// answer proves the attempt was not already made.
+#[cfg(feature = "eternal-fixtures")]
+fn validate_nonterminal_discard_draw_choice(
+    state: &GameState,
+    pending: &EffectContinuation,
+    choice: &crate::eternal_cards_v1::e3::E3ChoiceV1,
+) -> Result<(), String> {
+    if !jace_draw_replacement_origin(
+        state,
+        pending,
+        choice.player,
+        &choice.path,
+        &choice.remaining,
+    ) {
+        return Err(
+            "draw replacement choice lost its printed draw or the rest of its program".into(),
+        );
+    }
+    crate::eternal_vintage_e7b_v1::dredge::validate_draw_choice(
+        state,
+        pending,
+        choice.player,
+        &choice.path,
+        &choice.remaining,
+        "draw replacement choice",
+    )?;
+    let stack_item_id = pending.resolving_item.v4.stack_item_id;
+    let attempts = draw_choice_attempts(choice);
+    let history = &state.engine.event_history;
+    let offered_at = history
+        .of_kinds_v2(&[EventKindV1::ResolutionDrawChoiceOfferedV1])
+        .filter(|(_, entry)| {
+            matches!(entry, event::CommittedEvent::ResolutionDrawChoiceOfferedV1 {
+                stack_item_id: item,
+                player,
+                path,
+                attempts: offered,
+            } if *item == stack_item_id
+                && *player == choice.player
+                && *path == choice.path
+                && *offered == attempts)
+        })
+        .map(|(at, _)| at)
+        .last()
+        .ok_or("draw replacement choice was not offered by this resolution")?;
+    let answered = history
+        .of_kinds_v2(&[EventKindV1::ResolutionDrawChoiceAnsweredV1])
+        .any(|(at, entry)| {
+            matches!(entry, event::CommittedEvent::ResolutionDrawChoiceAnsweredV1 {
+                stack_item_id: item,
+                path,
+            } if *item == stack_item_id && *path == choice.path && at > offered_at)
+        });
+    if answered {
+        return Err("draw replacement choice was already answered".into());
+    }
+    Ok(())
 }
 
 /// A spell-copy target candidate: objects carry their live incarnation.
@@ -11035,6 +11201,115 @@ fn validate_aberration_continuation_v1(
     }
 }
 
+pub(crate) fn validate_historical_copy_legal_targets_v1(
+    state: &GameState,
+    item: &StackItem,
+    slots: &[u16],
+) -> Result<(), String> {
+    if slots.is_empty() {
+        return Ok(());
+    }
+    if !cfg!(feature = "eternal-fixtures") {
+        return Err("copy-legal target slots require eternal fixtures".into());
+    }
+    if !slots.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err("copy-legal target slots must be strictly increasing".into());
+    }
+    for &slot in slots {
+        let index = usize::from(slot);
+        let (
+            Some(Target::Object(object)),
+            Some(StackTargetContractV4::Object {
+                object: bound,
+                card_def,
+                owner,
+                zone_change_count,
+                ..
+            }),
+        ) = (
+            item.targets.get(index).copied(),
+            item.v4.target_contracts.get(index).copied(),
+        )
+        else {
+            return Err("copy-legal target slot does not name an object target".into());
+        };
+        if bound != object {
+            return Err("copy-legal target slot contract mismatched its target".into());
+        }
+        let live = state
+            .objects
+            .try_get(object)
+            .ok_or("copy-legal target object is missing")?;
+        if live.owner != owner
+            || (live.zone_change_count == zone_change_count
+                && crate::standard_cards_v1::active_aegis_copy(state, object))
+            || !crate::standard_cards_v1::had_card_def(state, object, zone_change_count, card_def)
+        {
+            return Err("copy-legal target slot lacks a recorded copy definition".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_copy_legal_targets_v1(
+    state: &GameState,
+    pending: &EffectContinuation,
+) -> Result<(), String> {
+    let slots = &pending.ctx.copy_legal_targets_v1;
+    validate_historical_copy_legal_targets_v1(state, &pending.resolving_item, slots)?;
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let mut cached_legalities: Option<Vec<bool>> = None;
+    for &slot in slots {
+        let index = usize::from(slot);
+        let (
+            Some(Target::Object(object)),
+            Some(StackTargetContractV4::Object {
+                card_def,
+                zone,
+                zone_change_count,
+                ..
+            }),
+        ) = (
+            pending.resolving_item.targets.get(index).copied(),
+            pending
+                .resolving_item
+                .v4
+                .target_contracts
+                .get(index)
+                .copied(),
+        )
+        else {
+            return Err("copy-legal target slot does not name an object target".into());
+        };
+        let live = state
+            .objects
+            .try_get(object)
+            .ok_or("copy-legal target object is missing")?;
+        if live.zone == zone && live.zone_change_count == zone_change_count {
+            if live.card_def == card_def {
+                return Err("copy-legal target slot did not change card definition".into());
+            }
+            let legalities = match cached_legalities.as_ref() {
+                Some(legalities) => legalities,
+                None => {
+                    let computed =
+                        crate::engine::stack_target_legalities(&pending.resolving_item, state)?;
+                    cached_legalities.insert(computed)
+                }
+            };
+            if legalities.get(index).copied() != Some(true) {
+                return Err(
+                    "copy-legal target slot is not a legal target of the resolving stack item"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_pending_effect_choice(state: &GameState) -> Result<(), String> {
     crate::drake_hatcher_v1::custody::with_validation_replay_keys(
         state,
@@ -11198,6 +11473,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     }
     crate::engine::validated_stack_item_target_spec(&pending.resolving_item, state)
         .map_err(|error| format!("effect continuation has invalid stack provenance: {error}"))?;
+    validate_copy_legal_targets_v1(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_sideboard_s1d_v1::validate_circle_choice(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
@@ -11264,6 +11540,25 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     crate::frenzied_goblin_v1::validate_continuation(state, pending)?;
     validate_answered_choice_guard(state, pending)?;
     nonland_copy_v1::validate_boundary(state, pending)?;
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some((
+        EffectFrame::MiracleDrawRemainderV1 {
+            path,
+            drawn,
+            remaining,
+        },
+        tail,
+    )) = pending.frames.split_last()
+    {
+        if pending.choice.is_some()
+            || pending.answered_choice_guard.is_some()
+            || state.engine.pending_discard.is_some()
+        {
+            return Err("miracle draw overlaps another active resolution input".into());
+        }
+        miracle_draw_remainder(state, pending, path, *drawn, *remaining, tail)?;
+        return Ok(());
+    }
     if definition_has_nonterminal_discard(state, pending) {
         if let Some(discard) = state.engine.pending_discard.as_ref() {
             validate_resumable_discard_details(state, pending, discard)?;
@@ -11271,6 +11566,8 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
             validate_nonterminal_discard_other_stage(state, pending)?;
         }
     }
+    #[cfg(feature = "eternal-fixtures")]
+    validate_staged_draw_choice(state, pending)?;
     let Some(choice) = pending.choice.as_ref() else {
         return Ok(());
     };
@@ -12558,7 +12855,12 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
                             "creature-sacrifice prompt has a noncanonical shape".to_string()
                         );
                     }
-                    let expected = creature_sacrifice_bindings(state, *sacrifice_player, *filter)?;
+                    let expected = creature_sacrifice_bindings(
+                        state,
+                        &pending.ctx,
+                        *sacrifice_player,
+                        *filter,
+                    )?;
                     if &expected != original_candidates {
                         return Err("creature-sacrifice candidates changed".to_string());
                     }
@@ -13088,6 +13390,18 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
                     validate_resumable_program(option)?;
                 }
             }
+            EffectOptionChoicePurpose::ChooseTextColorWordV1 { stage, from } => {
+                let colors =
+                    crate::text_color_change_v1::choice_colors(*stage, *from).ok_or_else(|| {
+                        "text color-word choice stage and source color are inconsistent".to_string()
+                    })?;
+                if options.len() != colors.len() {
+                    return Err("text color-word choice option count is inconsistent".to_string());
+                }
+                for option in options {
+                    validate_resumable_program(option)?;
+                }
+            }
             EffectOptionChoicePurpose::StandardManaCombinationV1 {
                 player: mana_player,
                 canonical_path,
@@ -13343,8 +13657,413 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     Ok(())
 }
 
-/// Whether `op` may run in the resumable interpreter (the dredge of wave
-/// E7b moves a synchronous program there while a dredge choice exists).
+/// Checks whether a printed draw may need the resumable interpreter for miracle.
+pub(crate) fn program_may_draw_miracle(state: &GameState, op: &EffectOp, ctx: &ExecCtx) -> bool {
+    let player = match op {
+        EffectOp::DrawCards { player, count } if *count > 0 => *player,
+        EffectOp::DrawCardsDynamic { player, .. } => *player,
+        EffectOp::Sequence(ops) | EffectOp::Choice { options: ops, .. } => {
+            return ops
+                .iter()
+                .any(|op| program_may_draw_miracle(state, op, ctx));
+        }
+        EffectOp::Conditional { then, else_, .. } => {
+            return program_may_draw_miracle(state, then, ctx)
+                || program_may_draw_miracle(state, else_, ctx);
+        }
+        // These Premodern leaves normally execute synchronously. Their
+        // resumable implementations push the draw and any subsequent life loss.
+        EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(
+            crate::eternal_cards_v1::EternalOpV1::P1aV1(op),
+        )) => {
+            use crate::eternal_premodern_p1a_v1::P1aOpV1;
+            match op {
+                P1aOpV1::SkeletalScryingV1 | P1aOpV1::GravebornMuseV1 => PlayerRef::Controller,
+                P1aOpV1::IceV1 | P1aOpV1::PortentUpkeepDrawV1
+                    if event::draw_instruction_extra(state, ctx.controller, 1) != 0 =>
+                {
+                    PlayerRef::Controller
+                }
+                _ => return false,
+            }
+        }
+        _ => return false,
+    };
+    let drawer = match player {
+        PlayerRef::Controller => ctx.controller,
+        PlayerRef::Opponent => ctx.controller.opponent(),
+        PlayerRef::Target(index) => {
+            let Some(&Target::Player(drawer)) = ctx.targets.get(usize::from(index)) else {
+                return false;
+            };
+            drawer
+        }
+        // This is a speculative walk over unchosen branches. Do not dereference
+        // an unresolved effect object to guess its eventual controller.
+        PlayerRef::ObjectController(_) => return false,
+    };
+    crate::eternal_legacy_e5b_v1::next_draw_may_offer_miracle(state, drawer)
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn plain_draw_instruction(
+    state: &GameState,
+    op: &EffectOp,
+    ctx: &ExecCtx,
+) -> Option<(PlayerRef, u32)> {
+    let (player, count) = match *op {
+        EffectOp::DrawCards { player, count } => (player, count),
+        EffectOp::DrawCardsDynamic { player, count } => (
+            player,
+            crate::engine::evaluate_dynamic_value(state, count, ctx.controller).max(0) as u32,
+        ),
+        _ => return None,
+    };
+    Some((player, count))
+}
+
+/// The original count and following instructions of a generated draw at this site.
+pub(crate) fn staged_draw_site(
+    state: &GameState,
+    pending: &EffectContinuation,
+    root: &EffectOp,
+    path: &[u16],
+    start: usize,
+) -> Option<(PlayerRef, u32, Vec<EffectFrame>)> {
+    use crate::eternal_cards_v1::EternalOpV1 as Eternal;
+    use crate::standard_cards_v1::StandardOpV1 as Standard;
+    if let Some(selected) =
+        crate::eternal_cards_v1::owned_draws_v1::staged::generated_path(state, pending)
+    {
+        // An ordinary printed draw marks only its own instruction. Synthetic
+        // branches (including Denial) must still match the selected path.
+        let printed = pending.resolving_item.inline_effect.is_none()
+            && !crate::eternal_cards_v1::owned_draws_v1::staged::requires_generator_receipt(
+                state, pending,
+            )
+            && matches!(
+                resolved_definition_op_at(root, selected, &pending.ctx, state),
+                Some(EffectOp::DrawCards { .. } | EffectOp::DrawCardsDynamic { .. })
+            );
+        if selected != path && !printed {
+            return None;
+        }
+    }
+    let (parent, (player, limit, tail)) =
+        if let Some(leaf) = resolved_definition_op_at(root, path, &pending.ctx, state) {
+            let staged = match leaf {
+                // The native start fixes a dynamic count before dredge can change it.
+                EffectOp::DrawCardsDynamic { player, count } => (
+                    *player,
+                    staged_dynamic_count(state, &pending.ctx, *count, start)?,
+                    Vec::new(),
+                ),
+                EffectOp::DrawCards { player, count } if !path.is_empty() => {
+                    (*player, *count, Vec::new())
+                }
+                _ => leaf_staged_draw(leaf, path, &pending.ctx, state, start)?,
+            };
+            (path, staged)
+        } else {
+            let (&branch, parent) = path.split_last()?;
+            let staged = match (
+                branch,
+                resolved_definition_op_at(root, parent, &pending.ctx, state),
+            ) {
+                (
+                    1,
+                    Some(EffectOp::StandardV1(Standard::EternalV1(Eternal::OutsideGameV1(
+                        crate::eternal_outside_game_v1::OutsideGameOpV1::LearnV1,
+                    )))),
+                ) => (PlayerRef::Controller, 1, Vec::new()),
+                (
+                    1 | 2,
+                    Some(EffectOp::StandardV1(Standard::EternalV1(Eternal::E9bV1(
+                        crate::eternal_e9b_v1::E9bOpV1::DenialMayDrawV1 { player },
+                    )))),
+                ) => (
+                    crate::eternal_e9b_v1::denial_drawer(pending.ctx.controller, *player),
+                    u32::from(branch),
+                    Vec::new(),
+                ),
+                (
+                    0,
+                    Some(EffectOp::StandardV1(Standard::EternalV1(Eternal::Pf2aV1(
+                        crate::eternal_pauper_pf2a_v1::Pf2aOpV1::ThrillingDiscoveryV1,
+                    )))),
+                ) => (PlayerRef::Controller, 3, Vec::new()),
+                _ => return None,
+            };
+            (parent, staged)
+        };
+    let mut below = nonland_sacrifice_payment_v1::remaining(root, parent).ok()?;
+    below.extend(tail);
+    Some((player, limit, below))
+}
+
+fn occult_staged_draw(
+    leaf: &EffectOp,
+    path: &[u16],
+    pending: &EffectContinuation,
+    state: &GameState,
+) -> Option<(PlayerRef, u32, Vec<EffectFrame>)> {
+    use crate::eternal_cards_v1::EternalOpV1;
+    use crate::eternal_cube_c1a_v1::C1aOpV1;
+    use crate::standard_cards_v1::StandardOpV1;
+
+    let item = &pending.resolving_item;
+    if !path.is_empty()
+        || item.kind != StackItemKind::Spell
+        || item.inline_effect.is_some()
+        || !matches!(
+            leaf,
+            EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::C1aV1(
+                C1aOpV1::OccultEpiphanyV1
+            )))
+        )
+    {
+        return None;
+    }
+    leaf_staged_draw(
+        leaf,
+        path,
+        &pending.ctx,
+        state,
+        state.engine.event_history.len(),
+    )
+}
+
+pub(crate) fn occult_draw_root(
+    state: &GameState,
+    pending: &EffectContinuation,
+) -> Option<(PlayerRef, u32, Vec<EffectFrame>)> {
+    let root = validated_definition_owned_root_effect(state, pending).ok()?;
+    occult_staged_draw(&root, &[], pending, state)
+}
+
+/// The draw and its continuation, including siblings of enclosing sequences.
+pub(crate) fn draw_site(
+    state: &GameState,
+    pending: &EffectContinuation,
+    root: &EffectOp,
+    path: &[u16],
+    start: usize,
+) -> Option<(PlayerRef, u32, Vec<EffectFrame>)> {
+    if let Some(EffectOp::DrawCards { player, count }) =
+        resolved_definition_op_at(root, path, &pending.ctx, state)
+    {
+        let (player, count) = (*player, *count);
+        return Some((
+            player,
+            count,
+            nonland_sacrifice_payment_v1::remaining(root, path).ok()?,
+        ));
+    }
+    staged_draw_site(state, pending, root, path, start)
+}
+
+/// The attempts a draw leaf at `path` makes, when the interpreter can
+/// authenticate it against the definition-owned program: the printed draw
+/// itself (with its draw-count replacements, which see the hand before any
+/// attempt, 121.2b), or the rest of that printed draw after replaced
+/// attempts (a dredge, 702.52a), whose total was fixed before its first
+/// attempt. Its frames below must be exactly the program after `path`.
+#[cfg(feature = "eternal-fixtures")]
+fn authenticated_draw_attempts(
+    state: &GameState,
+    continuation: &EffectContinuation,
+    leaf: &EffectOp,
+    path: &[u16],
+    player: PlayerId,
+    count: u32,
+) -> Result<Option<u32>, String> {
+    let root = validated_definition_owned_root_effect(state, continuation)?;
+    let (first, spent) =
+        crate::eternal_cards_v1::owned_draws_v1::staged::attempts(state, continuation, path);
+    let start = first.unwrap_or(state.engine.event_history.len());
+    let Some((site_player, base, below)) = draw_site(state, continuation, &root, path, start)
+    else {
+        return Ok(None);
+    };
+    if continuation.ctx.resolve_player(site_player, state) != player || below != continuation.frames
+    {
+        return Ok(None);
+    }
+    let Some(total) = draw_total_at(state, player, base, start) else {
+        return Err("draw instruction lost its starting hand".into());
+    };
+    let retained = restored_balance(state, continuation, &root, path)?;
+    let remaining = retained
+        .or_else(|| total.checked_sub(spent))
+        .ok_or("draw instruction exceeded its original attempts")?;
+    if (spent == 0 && count == base)
+        || (spent > 0 && matches!(leaf, EffectOp::DrawCards { .. }) && count == remaining)
+    {
+        Ok(Some(remaining))
+    } else {
+        Err("draw frame changed its original count".into())
+    }
+}
+
+/// When the attempt just made drew its drawer's first card this turn and
+/// that card has miracle (702.94a), stops the printed draw at `path` with
+/// `remaining` attempts still to make, even none: commits this resolution's
+/// history marker and stages the remainder frame that its validator
+/// authenticates against the marker. The stop names this draw, so the rest
+/// of the program (an earlier discard already made, or a later one still to
+/// come) is authenticated with it. `false`, staging nothing, when no such
+/// card was drawn or the draw is not this definition-owned program's.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn suspend_miracle_draw(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    player: PlayerId,
+    path: &[u16],
+    remaining: u32,
+) -> bool {
+    let Some(card) = crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state) else {
+        return false;
+    };
+    let start =
+        crate::eternal_cards_v1::owned_draws_v1::staged::attempts(state, continuation, path)
+            .0
+            .unwrap_or(state.engine.event_history.len());
+    let authenticated = crate::eternal_legacy_e5b_v1::is_first_miracle_draw(state, player, card)
+        && validated_definition_owned_root_effect(state, continuation).is_ok_and(|root| {
+            draw_site(state, continuation, &root, path, start).is_some_and(
+                |(site_player, _, below)| {
+                    continuation.ctx.resolve_player(site_player, state) == player
+                        && below == continuation.frames
+                },
+            )
+        });
+    if !authenticated {
+        return false;
+    }
+    let link = crate::state::ObjectLinkV4 {
+        object: card,
+        zone_change_count: state.objects.get(card).zone_change_count,
+    };
+    state
+        .engine
+        .event_history
+        .push(event::CommittedEvent::MiracleDrawSuspendedV1 {
+            stack_item_id: continuation.resolving_item.v4.stack_item_id,
+            player,
+            path: path.to_vec(),
+            drawn: link,
+            remaining,
+        });
+    continuation
+        .frames
+        .push(EffectFrame::MiracleDrawRemainderV1 {
+            path: path.to_vec(),
+            drawn: EffectObjectBinding {
+                object: card,
+                expected_zone: Zone::Hand,
+                expected_zone_change_count: link.zone_change_count,
+            },
+            remaining,
+        });
+    true
+}
+
+/// Authenticates a suspended miracle draw remainder: the printed draw at
+/// `path` still exists with exactly its program below, its drawer's only
+/// draw this turn is the bound miracle card, and this resolution's history
+/// marker, committed after that draw, records the same path, card and
+/// remaining attempts, with no resumption of that stop committed after it.
+/// An earlier first draw of the turn, made before this stack item stopped
+/// at `path`, has no such marker, and a stop already resumed (its later
+/// attempts made, even when replaced or prevented without a draw) cannot
+/// be replayed. Returns the drawer and the printed draw's player.
+#[cfg(feature = "eternal-fixtures")]
+fn miracle_draw_remainder(
+    state: &GameState,
+    pending: &EffectContinuation,
+    path: &[u16],
+    drawn: EffectObjectBinding,
+    remaining: u32,
+    tail: &[EffectFrame],
+) -> Result<(PlayerId, PlayerRef), String> {
+    validate_effect_object_binding(state, drawn)?;
+    let root = validated_definition_owned_root_effect(state, pending)?;
+    let player = state.objects.get(drawn.object).owner;
+    let first = crate::eternal_legacy_e5b_v1::first_miracle_draw_at(state, player);
+    let Some((draw_at, _)) = first.filter(|&(_, card)| card == drawn.object) else {
+        return Err("miracle draw lost its first-draw receipt".into());
+    };
+    let (first_attempt, attempted) =
+        crate::eternal_cards_v1::owned_draws_v1::staged::attempts(state, pending, path);
+    let retained = restored_balance(state, pending, &root, path)?;
+    let journal =
+        crate::eternal_cards_v1::owned_draws_v1::staged::journal_attempts(state, pending, path);
+    if journal.entered && journal.charged == 0 {
+        return Err("miracle draw lost its charged attempt".into());
+    }
+    if retained.is_none()
+        && !journal.entered
+        && crate::eternal_cards_v1::owned_draws_v1::staged::requires_generator_receipt(
+            state, pending,
+        )
+    {
+        return Err("miracle draw lost its generator receipt".into());
+    }
+    let start = first_attempt.unwrap_or(draw_at);
+    let (player_ref, printed_count, below) = draw_site(state, pending, &root, path, start)
+        .ok_or("miracle draw lost its printed draw instruction")?;
+    let total = draw_total_at(state, player, printed_count, start)
+        .ok_or("miracle draw lost its starting hand")?;
+    if drawn.expected_zone != Zone::Hand
+        || pending.ctx.resolve_player(player_ref, state) != player
+        || state.players[player.index()].draws_this_turn != 1
+        || Some(remaining) != retained.or_else(|| total.checked_sub(attempted.max(1)))
+        || tail != below
+    {
+        return Err("miracle draw lost its first draw or the rest of its program".into());
+    }
+    let stack_item_id = pending.resolving_item.v4.stack_item_id;
+    let link = crate::state::ObjectLinkV4 {
+        object: drawn.object,
+        zone_change_count: drawn.expected_zone_change_count,
+    };
+    let history = &state.engine.event_history;
+    let marked_at = history
+        .of_kinds_v2(&[EventKindV1::MiracleDrawSuspendedV1])
+        .filter(|(at, entry)| {
+            matches!(entry, event::CommittedEvent::MiracleDrawSuspendedV1 {
+                stack_item_id: item,
+                player: drawer,
+                path: marked_path,
+                drawn: marked_link,
+                remaining: marked_remaining,
+            } if *item == stack_item_id
+                && *drawer == player
+                && marked_path.as_slice() == path
+                && *marked_link == link
+                && *marked_remaining == remaining
+                && *at > draw_at)
+        })
+        .map(|(at, _)| at)
+        .last();
+    let Some(marked_at) = marked_at else {
+        return Err("miracle draw is not this resolution's suspended draw".into());
+    };
+    let resumed = history
+        .of_kinds_v2(&[EventKindV1::MiracleDrawResumedV1])
+        .any(|(at, entry)| {
+            matches!(entry, event::CommittedEvent::MiracleDrawResumedV1 {
+                stack_item_id: item,
+                path: resumed_path,
+            } if *item == stack_item_id && resumed_path.as_slice() == path && at > marked_at)
+        });
+    if resumed {
+        return Err("miracle draw already resumed its suspended draw".into());
+    }
+    Ok((player, player_ref))
+}
+
+/// Whether this printed program can run in the resumable interpreter.
 pub(crate) fn resumable_program_supported(op: &EffectOp) -> bool {
     validate_resumable_program(op).is_ok()
 }
@@ -13542,6 +14261,24 @@ fn drive_resumable_inner_with_native_row_v1(
     result
 }
 
+/// CR 608.2c and 614.6: finish the replaced move before the search's
+/// trailing shuffle. The move may itself have consumed randomness, so the
+/// shuffle takes its authorization from the staged state. On a move failure,
+/// retain the halt reason while discarding the staged gameplay changes.
+fn shuffle_after_search_move(
+    state: &mut GameState,
+    staged: &mut GameState,
+    player: PlayerId,
+) -> Result<(), String> {
+    if staged.engine.halted.is_some() {
+        state.engine.halted = staged.engine.halted;
+        return Err("library search move halted".into());
+    }
+    staged
+        .shuffle_library(player)
+        .map_err(|error| error.to_string())
+}
+
 fn drive_resumable_in_departure_scope_v1(
     state: &mut GameState,
     supplied_owner: Option<&NativeExecutionOwnerV1>,
@@ -13571,7 +14308,39 @@ fn drive_resumable_in_departure_scope_v1(
     }
 
     let mut resolution_answer = None;
-    while let Some(frame) = continuation.frames.pop() {
+    loop {
+        // An owned draw instruction stops only between its attempts, where
+        // its next attempt is staged (its validator authenticates that stage).
+        // A program with nothing left to do does not stop: nothing else
+        // happens before its draws are collected, and the reveal is offered
+        // then.
+        #[cfg(feature = "eternal-fixtures")]
+        if crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state).is_some()
+            && state.coveted_jewel_draw_progress_v1.is_none()
+            && (state.paradoxical_outcome_draw_progress_v1.is_none()
+                || crate::eternal_vintage_v1::paradoxical_outcome_v1::miracle_draw_stage(
+                    state,
+                    &continuation,
+                ))
+            && (state.eternal_owned_draw_progress_v1.is_none()
+                || crate::eternal_cards_v1::owned_draws_v1::miracle_draw_stage(
+                    state,
+                    &continuation,
+                )
+                .is_some())
+            && (!continuation.frames.is_empty()
+                || continuation.choice.is_some()
+                || continuation.answered_choice_guard.is_some()
+                || state.eternal_owned_draw_progress_v1.is_some()
+                || state.paradoxical_outcome_draw_progress_v1.is_some())
+            && !crate::eternal_cards_v1::owned_draws_v1::program_stops_after_win(state)
+        {
+            state.engine.pending_effect = Some(continuation);
+            return Ok(ResumableProgress::Suspended);
+        }
+        let Some(frame) = continuation.frames.pop() else {
+            break;
+        };
         if state.engine.halted.is_some() {
             return Err("effect continuation halted".into());
         }
@@ -13631,6 +14400,57 @@ fn drive_resumable_in_departure_scope_v1(
         }
         let EffectFrame::Program { op, path } = frame else {
             match frame {
+                #[cfg(feature = "eternal-fixtures")]
+                EffectFrame::MiracleDrawRemainderV1 {
+                    path,
+                    drawn,
+                    remaining,
+                } => {
+                    let (player, player_ref) = miracle_draw_remainder(
+                        state,
+                        &continuation,
+                        &path,
+                        drawn,
+                        remaining,
+                        &continuation.frames,
+                    )?;
+                    // This suspension is spent: its remainder cannot be
+                    // replayed from a later stage of the same resolution.
+                    state
+                        .engine
+                        .event_history
+                        .push(event::CommittedEvent::MiracleDrawResumedV1 {
+                            stack_item_id: continuation.resolving_item.v4.stack_item_id,
+                            path: path.clone(),
+                        });
+                    // A replacement that needs its drawer's choice (a
+                    // dredge) keeps offering it for each later attempt.
+                    if remaining > 0
+                        && crate::eternal_vintage_e7b_v1::dredge::draw_may_need_choice(
+                            state,
+                            &continuation,
+                            player_ref,
+                        )
+                    {
+                        if crate::eternal_vintage_e7b_v1::dredge::drive_draws(
+                            state,
+                            &mut continuation,
+                            player_ref,
+                            remaining,
+                            path,
+                        )? {
+                            state.engine.pending_effect = Some(continuation);
+                            return Ok(ResumableProgress::Suspended);
+                        }
+                    } else {
+                        for _ in 0..remaining {
+                            event::propose_draw_attempt(state, player);
+                            if !event::draw_instruction_continues(state, player) {
+                                break;
+                            }
+                        }
+                    }
+                }
                 EffectFrame::EternalSelectionV1 { choice, selected } => {
                     if matches!(
                         &choice.kind,
@@ -13669,6 +14489,11 @@ fn drive_resumable_in_departure_scope_v1(
                         &selected,
                     )? {
                         state.engine.pending_effect = Some(continuation);
+                        return Ok(ResumableProgress::Suspended);
+                    }
+                    if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+                        || state.engine.halted.is_some()
+                    {
                         return Ok(ResumableProgress::Suspended);
                     }
                 }
@@ -14608,28 +15433,21 @@ fn drive_resumable_in_departure_scope_v1(
                                 .to_string());
                         }
                     }
-                    // The trailing shuffle must be authorized after all of
-                    // the read-only metadata/candidate validation above and
-                    // before the searched card moves or is revealed. The
-                    // token is a nonserialized stack local held across those
-                    // mutations and committed at the shuffle point below.
-                    let shuffle_token = state
-                        .preflight_library_shuffle(player)
-                        .map_err(|error| error.to_string())?;
+                    let mut staged = state.clone();
                     if let Some(binding) = selected {
                         // The search move itself is an ordinary replaceable
                         // zone change. Public reveal follows the successful
                         // move, then the remaining library is shuffled.
                         event::propose_and_commit(
-                            state,
+                            &mut staged,
                             event::ProposedEvent::zone_change(binding.object, Zone::Hand),
                         );
                         if filter.reveals_selected_card()
-                            && state.objects.get(binding.object).zone == Zone::Hand
+                            && staged.objects.get(binding.object).zone == Zone::Hand
                         {
                             // spellbench-public-reveal: hand card revealed by the card rules.
                             for observer in [PlayerId::P0, PlayerId::P1] {
-                                state
+                                staged
                                     .reveal_distinct_hand_card_with_meaning_v3(
                                         observer,
                                         player,
@@ -14640,9 +15458,8 @@ fn drive_resumable_in_departure_scope_v1(
                             }
                         }
                     }
-                    state
-                        .commit_library_shuffle(player, shuffle_token)
-                        .map_err(|error| error.to_string())?;
+                    shuffle_after_search_move(state, &mut staged, player)?;
+                    *state = staged;
                     #[cfg(feature = "eternal-fixtures")]
                     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
                 }
@@ -14685,12 +15502,10 @@ fn drive_resumable_in_departure_scope_v1(
                     }
                     let untapped =
                         search_to_battlefield_untapped(state, &continuation, &canonical_path)?;
-                    let shuffle_token = state
-                        .preflight_library_shuffle(player)
-                        .map_err(|error| error.to_string())?;
+                    let mut staged = state.clone();
                     if let Some(binding) = selected {
                         event::propose_and_commit(
-                            state,
+                            &mut staged,
                             if untapped {
                                 event::ProposedEvent::zone_change(binding.object, Zone::Battlefield)
                             } else {
@@ -14700,9 +15515,8 @@ fn drive_resumable_in_departure_scope_v1(
                             },
                         );
                     }
-                    state
-                        .commit_library_shuffle(player, shuffle_token)
-                        .map_err(|error| error.to_string())?;
+                    shuffle_after_search_move(state, &mut staged, player)?;
+                    *state = staged;
                     #[cfg(feature = "eternal-fixtures")]
                     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
                 }
@@ -14941,9 +15755,7 @@ fn drive_resumable_in_departure_scope_v1(
                         }
                         seen.push(binding.object);
                     }
-                    let shuffle_token = state
-                        .preflight_library_shuffle(player)
-                        .map_err(|error| error.to_string())?;
+                    let mut staged = state.clone();
                     match destination {
                         LibrarySearchDestinationV1::FirstBattlefieldTappedRestHand => {
                             let mut shown = Vec::new();
@@ -14955,11 +15767,11 @@ fn drive_resumable_in_departure_scope_v1(
                                 } else {
                                     event::ProposedEvent::zone_change(binding.object, Zone::Hand)
                                 };
-                                event::propose_and_commit(state, event);
-                                if state.objects.get(binding.object).zone == Zone::Hand {
+                                event::propose_and_commit(&mut staged, event);
+                                if staged.objects.get(binding.object).zone == Zone::Hand {
                                     // spellbench-public-reveal: hand card revealed by the card rules.
                                     for observer in [PlayerId::P0, PlayerId::P1] {
-                                        state
+                                        staged
                                             .reveal_distinct_hand_card_with_meaning_v3(
                                                 observer,
                                                 player,
@@ -14968,19 +15780,16 @@ fn drive_resumable_in_departure_scope_v1(
                                             )
                                             .map_err(|error| error.to_string())?;
                                     }
-                                    if state.reveal_meaning_v3_enabled() {
+                                    if staged.reveal_meaning_v3_enabled() {
                                         shown.push(binding.object);
                                     }
                                 }
                             }
-                            state.note_public_hand_reveal_group_v3(
+                            staged.note_public_hand_reveal_group_v3(
                                 player,
                                 shown,
                                 crate::reveal_meaning_v3::RevealV3::SearchReveal,
                             );
-                            state
-                                .commit_library_shuffle(player, shuffle_token)
-                                .map_err(|error| error.to_string())?;
                         }
                         LibrarySearchDestinationV1::Battlefield { tapped } => {
                             let fiend_owner = (state.fiend_artisan_receipts_v1
@@ -15008,10 +15817,7 @@ fn drive_resumable_in_departure_scope_v1(
                                     )
                                 })
                                 .collect();
-                            event::propose_and_commit_batch(state, events);
-                            state
-                                .commit_library_shuffle(player, shuffle_token)
-                                .map_err(|error| error.to_string())?;
+                            event::propose_and_commit_batch(&mut staged, events);
                         }
                         LibrarySearchDestinationV1::BattlefieldTappedUntapWithFourLandsV1 => {
                             for &binding in &selected {
@@ -15025,33 +15831,7 @@ fn drive_resumable_in_departure_scope_v1(
                                     )
                                 })
                                 .collect();
-                            event::propose_and_commit_batch(state, events);
-                            state
-                                .commit_library_shuffle(player, shuffle_token)
-                                .map_err(|error| error.to_string())?;
-                            // "Then if you control four or more lands, untap
-                            // that land." The land that was sacrificed as a
-                            // cost is already gone; the found land counts.
-                            let lands = state.players[player.index()]
-                                .battlefield
-                                .iter()
-                                .filter(|&&object| {
-                                    state.objects.get(object).controller == player
-                                        && crate::engine::object_has_type(
-                                            state,
-                                            object,
-                                            CardType::Land,
-                                        )
-                                })
-                                .count();
-                            if lands >= 4 {
-                                for binding in &selected {
-                                    let live = state.objects.get(binding.object);
-                                    if live.zone == Zone::Battlefield {
-                                        crate::engine::attempt_untap(state, binding.object);
-                                    }
-                                }
-                            }
+                            event::propose_and_commit_batch(&mut staged, events);
                         }
                         LibrarySearchDestinationV1::GraveyardV1 => {
                             for &binding in &selected {
@@ -15066,18 +15846,45 @@ fn drive_resumable_in_departure_scope_v1(
                                     )
                                 })
                                 .collect();
-                            event::propose_and_commit_batch(state, events);
-                            state
-                                .commit_library_shuffle(player, shuffle_token)
-                                .map_err(|error| error.to_string())?;
+                            event::propose_and_commit_batch(&mut staged, events);
+                        }
+                        LibrarySearchDestinationV1::LibraryTopAfterShuffle => {}
+                    }
+                    if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(&staged) {
+                        *state = staged;
+                        return Ok(ResumableProgress::Suspended);
+                    }
+                    shuffle_after_search_move(state, &mut staged, player)?;
+                    match destination {
+                        LibrarySearchDestinationV1::BattlefieldTappedUntapWithFourLandsV1 => {
+                            // "Then if you control four or more lands, untap
+                            // that land." The land that was sacrificed as a
+                            // cost is already gone; the found land counts.
+                            let lands = staged.players[player.index()]
+                                .battlefield
+                                .iter()
+                                .filter(|&&object| {
+                                    staged.objects.get(object).controller == player
+                                        && crate::engine::object_has_type(
+                                            &staged,
+                                            object,
+                                            CardType::Land,
+                                        )
+                                })
+                                .count();
+                            if lands >= 4 {
+                                for binding in &selected {
+                                    let live = staged.objects.get(binding.object);
+                                    if live.zone == Zone::Battlefield {
+                                        crate::engine::attempt_untap(&mut staged, binding.object);
+                                    }
+                                }
+                            }
                         }
                         LibrarySearchDestinationV1::LibraryTopAfterShuffle => {
-                            state
-                                .commit_library_shuffle(player, shuffle_token)
-                                .map_err(|error| error.to_string())?;
                             if let Some(binding) = selected.first() {
-                                validate_effect_object_binding(state, *binding)?;
-                                let library = &mut state.players[player.index()].library;
+                                validate_effect_object_binding(&staged, *binding)?;
+                                let library = &mut staged.players[player.index()].library;
                                 let position = library
                                     .iter()
                                     .position(|id| *id == binding.object)
@@ -15086,11 +15893,17 @@ fn drive_resumable_in_departure_scope_v1(
                                 library.insert(0, card);
                                 // spellbench-public-reveal: public reveal to both players.
                                 for observer in [PlayerId::P0, PlayerId::P1] {
-                                    state.reveal_library_position(observer, player, 0);
+                                    staged.reveal_library_position(observer, player, 0);
                                 }
+                                crate::flat_v9_history_v1::on_tutor_placement_v1(
+                                    &mut staged,
+                                    player,
+                                );
                             }
                         }
+                        _ => {}
                     }
+                    *state = staged;
                     if fiend_artisan_v1::selected(state, &continuation.resolving_item) {
                         fiend_artisan_v1::finish(state, &continuation.resolving_item);
                     }
@@ -15135,18 +15948,16 @@ fn drive_resumable_in_departure_scope_v1(
                         }
                         seen.push(binding.object);
                     }
-                    let shuffle_token = state
-                        .preflight_library_shuffle(player)
-                        .map_err(|error| error.to_string())?;
-                    commit_zone_change_batch(state, &selected, Zone::Hand, false)?;
+                    let mut staged = state.clone();
+                    commit_zone_change_batch(&mut staged, &selected, Zone::Hand, false)?;
                     let mut shown = Vec::new();
                     for binding in selected {
                         if filter.reveals_selected_card()
-                            && state.objects.get(binding.object).zone == Zone::Hand
+                            && staged.objects.get(binding.object).zone == Zone::Hand
                         {
                             // spellbench-public-reveal: hand card revealed by the card rules.
                             for observer in [PlayerId::P0, PlayerId::P1] {
-                                state
+                                staged
                                     .reveal_distinct_hand_card_with_meaning_v3(
                                         observer,
                                         player,
@@ -15155,19 +15966,18 @@ fn drive_resumable_in_departure_scope_v1(
                                     )
                                     .expect("a successful searched-card move is publicly revealed");
                             }
-                            if state.reveal_meaning_v3_enabled() {
+                            if staged.reveal_meaning_v3_enabled() {
                                 shown.push(binding.object);
                             }
                         }
                     }
-                    state.note_public_hand_reveal_group_v3(
+                    staged.note_public_hand_reveal_group_v3(
                         player,
                         shown,
                         crate::reveal_meaning_v3::RevealV3::SearchReveal,
                     );
-                    state
-                        .commit_library_shuffle(player, shuffle_token)
-                        .map_err(|error| error.to_string())?;
+                    shuffle_after_search_move(state, &mut staged, player)?;
+                    *state = staged;
                     #[cfg(feature = "eternal-fixtures")]
                     crate::eternal_cube_c8c_v1::note_library_searched(state, player);
                 }
@@ -15698,6 +16508,7 @@ fn drive_resumable_in_departure_scope_v1(
                     return Err("discard choice changed".to_string());
                 }
                 continuation.answered_choice_guard = None;
+                begin_draw_input_batch(state, &continuation, &path, player, cards.iter().map(|card| card.object));
                 let count = crate::standard_cards_v1::discard_chosen(state, player, &cards);
                 if count != 0 {
                     continuation.frames.push(EffectFrame::Program {
@@ -15940,6 +16751,11 @@ fn drive_resumable_in_departure_scope_v1(
                         state,
                         event::ProposedEvent::zone_change(object, Zone::Battlefield),
                     );
+                    if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+                        || state.engine.halted.is_some()
+                    {
+                        return Ok(ResumableProgress::Suspended);
+                    }
                     continue;
                 }
                 let candidates = returning_aura_hosts(state, aura)?;
@@ -17057,7 +17873,8 @@ fn drive_resumable_in_departure_scope_v1(
                 {
                     continue;
                 }
-                let candidates = creature_sacrifice_bindings(state, player, filter)?;
+                let candidates =
+                    creature_sacrifice_bindings(state, &continuation.ctx, player, filter)?;
                 match candidates.as_slice() {
                     [] => {}
                     [chosen] if !state.engine.spellbench_neutral_v1.choices => {
@@ -17707,7 +18524,9 @@ fn drive_resumable_in_departure_scope_v1(
                     return Ok(ResumableProgress::Suspended);
                 }
                 // The linked replay owns the checkpoint for an unanswered damage choice.
-                if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state) {
+                if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+                    || state.engine.halted.is_some()
+                {
                     return Ok(ResumableProgress::Suspended);
                 }
             }
@@ -17762,6 +18581,11 @@ fn drive_resumable_in_departure_scope_v1(
             }
             EffectOp::DrawCards { player, count }
                 if cfg!(feature = "eternal-fixtures")
+                    && crate::eternal_cards_v1::owned_draws_v1::staged::begin(
+                        state, &mut continuation, player, count, &path,
+                    )? => {}
+            EffectOp::DrawCards { player, count }
+                if cfg!(feature = "eternal-fixtures")
                     && (crate::eternal_cards_v1::owned_draws_v1::draw_stage_matches(
                         state,
                         &continuation,
@@ -17813,6 +18637,11 @@ fn drive_resumable_in_departure_scope_v1(
                     count,
                     continuation.ctx.controller,
                 );
+                if crate::eternal_cards_v1::owned_draws_v1::staged::begin(
+                    state, &mut continuation, player, count.max(0) as u32, &path,
+                )? {
+                    continue;
+                }
                 if crate::eternal_vintage_e7b_v1::dredge::drive_draws(
                     state,
                     &mut continuation,
@@ -17825,6 +18654,52 @@ fn drive_resumable_in_departure_scope_v1(
                 }
             }
             leaf => {
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some((player, count)) = plain_draw_instruction(state, &leaf, &continuation.ctx)
+                    .map(|(player, count)| (continuation.ctx.resolve_player(player, state), count))
+                    .filter(|&(player, count)| count > 0
+                        && crate::eternal_legacy_e5b_v1::next_draw_may_offer_miracle(state, player)
+                        // A copied Paradoxical Outcome stages its own draws.
+                        && !crate::eternal_vintage_v1::paradoxical_outcome_v1::draw_stage_matches(
+                            state,
+                            &continuation,
+                            &path,
+                            &continuation.frames,
+                        ))
+                {
+                    // Draw one attempt at a time so the drawer answers a
+                    // miracle reveal before any later card is drawn (702.94a).
+                    if let Some(attempts) = authenticated_draw_attempts(
+                        state,
+                        &continuation,
+                        &leaf,
+                        &path,
+                        player,
+                        count,
+                    )? {
+                        for attempt in 1..=attempts {
+                            crate::eternal_cards_v1::owned_draws_v1::staged::note_attempt(state,&continuation,&path,player);
+                            event::propose_draw_attempt(state, player);
+                            if !event::draw_instruction_continues(state, player) {
+                                break;
+                            }
+                            // Even after the last attempt, the stop names
+                            // this draw, so the rest of the program (a
+                            // discard already made, or still to come) is
+                            // authenticated against it.
+                            if suspend_miracle_draw(
+                                state,
+                                &mut continuation,
+                                player,
+                                &path,
+                                attempts - attempt,
+                            ) {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 if let EffectOp::DiscardCards { player, count } = &leaf {
                     let resolved_player = continuation.ctx.resolve_player(*player, state);
                     if cfg!(feature = "eternal-fixtures")
@@ -17836,12 +18711,37 @@ fn drive_resumable_in_departure_scope_v1(
                     {
                         continue;
                     }
-                    if !continuation.frames.is_empty() {
+                    // A terminal discard waits inside the resolution only
+                    // while a draw's captures are deferred, and only where
+                    // its validator can authenticate it.
+                    if !continuation.frames.is_empty()
+                        || (cfg!(feature = "eternal-fixtures")
+                            && crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state)
+                            && resumable_discard_below(state, &continuation, &leaf, &path)
+                                .is_ok_and(|below| below.is_empty()))
+                    {
                         let player = resolved_player;
                         let original_hand = bind_hand(state, player);
                         validate_bound_hand_exact(state, player, &original_hand)?;
                         if original_hand.is_empty() || *count == 0 {
                             continue;
+                        }
+                        #[cfg(feature = "eternal-fixtures")]
+                        if discard_wait_needs_receipt(
+                            state,
+                            &continuation,
+                            &leaf,
+                            &path,
+                            continuation.frames.is_empty(),
+                        ) {
+                            state.engine.event_history.push(
+                                event::CommittedEvent::ResolutionDiscardWaitsV1 {
+                                    stack_item_id: continuation.resolving_item.v4.stack_item_id,
+                                    path: path.clone(),
+                                    player,
+                                    hand: hand_links(&original_hand),
+                                },
+                            );
                         }
                         continuation.frames.push(EffectFrame::Program {
                             op: leaf.clone(),
@@ -17913,15 +18813,23 @@ fn validate_resumable_discard_details(
     {
         return Err("resumable discard continuation stage changed".to_string());
     }
-    let root = validated_definition_owned_root_effect(state, pending)?;
-    let (EffectOp::Sequence(ops), [index]) = (root.as_ref(), path.as_slice()) else {
-        return Err("nonterminal discard requires a root sequence leaf".to_string());
-    };
-    let index = usize::from(*index);
-    let Some(leaf @ EffectOp::DiscardCards { player, count }) = ops.get(index) else {
+    let Some((
+        EffectFrame::Program {
+            op: leaf @ EffectOp::DiscardCards { player, count },
+            path: staged,
+        },
+        below,
+    )) = pending.frames.split_last()
+    else {
         return Err("resumable discard lost its definition-owned leaf".to_string());
     };
-    if index + 1 >= ops.len()
+    if staged != path {
+        return Err("resumable discard lost its definition-owned leaf".to_string());
+    }
+    let expected = resumable_discard_below(state, pending, leaf, path)?;
+    if (expected.is_empty()
+        && !(cfg!(feature = "eternal-fixtures")
+            && crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state)))
         || pending.ctx.resolve_player(*player, state) != discard.player
         || *count != discard.count
         || original_hand.is_empty()
@@ -17929,38 +18837,131 @@ fn validate_resumable_discard_details(
         return Err("resumable discard player, count or stage changed".to_string());
     }
     validate_bound_hand_exact(state, discard.player, original_hand)?;
-    let mut expected = ops
-        .iter()
-        .enumerate()
-        .skip(index + 1)
-        .rev()
-        .map(|(index, op)| EffectFrame::Program {
-            op: op.clone(),
-            path: vec![index as u16],
-        })
-        .collect::<Vec<_>>();
-    expected.push(EffectFrame::Program {
-        op: leaf.clone(),
-        path: path.clone(),
-    });
-    if pending.frames != expected {
+    if below != expected.as_slice() {
         return Err("resumable discard remaining instructions changed".to_string());
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if discard_wait_needs_receipt(state, pending, leaf, path, expected.is_empty()) {
+        let hand = hand_links(original_hand);
+        let reached = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::ResolutionDiscardWaitsV1])
+            .any(|(_, entry)| {
+                matches!(entry, event::CommittedEvent::ResolutionDiscardWaitsV1 {
+                    stack_item_id: item,
+                    path: receipt_path,
+                    player: receipt_player,
+                    hand: receipt_hand,
+                } if item == stack_item_id
+                    && receipt_path == path
+                    && *receipt_player == discard.player
+                    && *receipt_hand == hand)
+            });
+        if !reached {
+            return Err("resumable discard was not reached by this resolution".to_string());
+        }
     }
     Ok(())
 }
 
+/// Whether a discard waiting at `path` inside an Eternal resolution must
+/// carry this resolution's receipt (`ResolutionDiscardWaitsV1`), committed
+/// when the interpreter reached it: a nested leaf (a chosen option, a
+/// condition's branch, an unpaid payment's branch, a loot's staged discard)
+/// or a `terminal` one, waiting only while a draw's captures are deferred.
+/// The program's shape does not prove that control reached either. A
+/// printed instruction of a root `Sequence` with more instructions after
+/// it keeps the shape-only rule that builds without Eternal programs share.
+/// The receipt binds the hand it waits on, so it is spent once that hand
+/// changes.
+#[cfg(feature = "eternal-fixtures")]
+fn discard_wait_needs_receipt(
+    state: &GameState,
+    pending: &EffectContinuation,
+    leaf: &EffectOp,
+    path: &[u16],
+    terminal: bool,
+) -> bool {
+    terminal
+        || !validated_definition_owned_root_effect(state, pending).is_ok_and(|root| {
+            matches!((root.as_ref(), path), (EffectOp::Sequence(ops), [index])
+                if ops.get(usize::from(*index)) == Some(leaf))
+        })
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn hand_links(hand: &[EffectObjectBinding]) -> Vec<crate::state::ObjectLinkV4> {
+    hand.iter()
+        .map(|binding| crate::state::ObjectLinkV4 {
+            object: binding.object,
+            zone_change_count: binding.expected_zone_change_count,
+        })
+        .collect()
+}
+
+/// The frames the interpreter holds below a discard leaf at `path`, from
+/// the definition-owned program alone: the rest of every structural parent
+/// (`Sequence`, `Choice`, `Conditional`, a payment's unpaid branch), plus,
+/// for a leaf that stages its own discard below its draw (a loot), that
+/// leaf's frames below the discard. Refuses a discard the program does not
+/// hold at `path`.
+fn resumable_discard_below(
+    state: &GameState,
+    pending: &EffectContinuation,
+    leaf: &EffectOp,
+    path: &[u16],
+) -> Result<Vec<EffectFrame>, String> {
+    let root = validated_definition_owned_root_effect(state, pending)?;
+    // Builds without Eternal programs keep the root sequence leaf only.
+    if !(cfg!(feature = "eternal-fixtures")
+        || matches!(root.as_ref(), EffectOp::Sequence(_)) && path.len() == 1)
+    {
+        return Err("nonterminal discard requires a root sequence leaf".to_string());
+    }
+    let mut below = nonland_sacrifice_payment_v1::remaining(&root, path)?;
+    match effect_op_at_structural_path(&root, path) {
+        Some(printed) if printed == leaf => {}
+        Some(printed) if cfg!(feature = "eternal-fixtures") => {
+            let discard = EffectFrame::Program {
+                op: leaf.clone(),
+                path: path.to_vec(),
+            };
+            let (_, _, staged) = leaf_staged_draw(
+                printed,
+                path,
+                &pending.ctx,
+                state,
+                state.engine.event_history.len(),
+            )
+            .ok_or("resumable discard lost its definition-owned leaf")?;
+            let at = staged
+                .iter()
+                .position(|frame| *frame == discard)
+                .ok_or("resumable discard lost its definition-owned leaf")?;
+            below.extend(staged[..at].iter().cloned());
+        }
+        _ => return Err("resumable discard lost its definition-owned leaf".to_string()),
+    }
+    Ok(below)
+}
+
 impl ExecCtx {
     /// Compare the semantic stack context while leaving the private Niv damage
-    /// handoff to its owning continuation validator. This token is checked
-    /// against the authentic saved stack row before effect execution.
+    /// handoff and resolution-time copy-legal target slots to their owning
+    /// continuation and boundary validators.
     pub(crate) fn same_except_niv_damage_origin_v1(&self, other: &Self) -> bool {
-        if self.niv_damage_origin_v1 == other.niv_damage_origin_v1 {
+        if self.niv_damage_origin_v1 == other.niv_damage_origin_v1
+            && self.copy_legal_targets_v1 == other.copy_legal_targets_v1
+        {
             return self == other;
         }
         let mut left = self.clone();
         let mut right = other.clone();
         left.niv_damage_origin_v1 = None;
         right.niv_damage_origin_v1 = None;
+        left.copy_legal_targets_v1.clear();
+        right.copy_legal_targets_v1.clear();
         left == right
     }
 
@@ -17973,6 +18974,7 @@ impl ExecCtx {
             controller,
             targets: Vec::new(),
             target_contracts: Vec::new(),
+            copy_legal_targets_v1: Vec::new(),
             discarded: Vec::new(),
             paid_cost_refs: Vec::new(),
             hidden_ability_source: None,
@@ -18029,7 +19031,18 @@ impl ExecCtx {
             ) => {
                 bound == object
                     && state.objects.try_get(*object).is_some_and(|live| {
-                        live.card_def == *card_def
+                        let same_definition = live.card_def == *card_def
+                            || (cfg!(feature = "eternal-fixtures")
+                                && u16::try_from(index)
+                                    .is_ok_and(|slot| self.copy_legal_targets_v1.contains(&slot))
+                                && !crate::standard_cards_v1::active_aegis_copy(state, *object)
+                                && crate::standard_cards_v1::had_card_def(
+                                    state,
+                                    *object,
+                                    *zone_change_count,
+                                    *card_def,
+                                ));
+                        same_definition
                             && live.owner == *owner
                             && live.zone_change_count == *zone_change_count
                     })
@@ -19679,6 +20692,7 @@ fn matching_graveyard_bindings(
 
 fn creature_sacrifice_bindings(
     state: &GameState,
+    ctx: &ExecCtx,
     player: PlayerId,
     filter: CreatureSacrificeFilter,
 ) -> Result<Vec<EffectObjectBinding>, String> {
@@ -19696,7 +20710,8 @@ fn creature_sacrifice_bindings(
                 crate::engine::object_has_type(state, object_id, card_type)
             }
             CreatureSacrificeFilter::PermanentColorsV1(mask) => {
-                crate::engine::object_color_mask(state, object_id) & mask != 0
+                let effective = crate::text_color_change_v1::resolving_color_mask(state, ctx, mask);
+                crate::engine::object_color_mask(state, object_id) & effective != 0
             }
             _ => {
                 crate::engine::object_has_type(state, object_id, CardType::Creature)
@@ -21132,9 +22147,8 @@ fn graveyard_ability_source_left_graveyard(
         })
 }
 
-/// Handles the return-and-tap pair without storing new resolution state.
-/// The original incarnation must be present before this pair's move, and
-/// only the battlefield incarnation created by that move can be tapped.
+/// A graveyard-source move-then-tap program taps only the battlefield
+/// incarnation created by its own move of the original graveyard object.
 fn execute_graveyard_return_tapped(
     ops: &[EffectOp],
     ctx: &ExecCtx,
@@ -22474,10 +23488,20 @@ fn execute_in_departure_scope_v1(
         EffectOp::ReturnSourceAsEnduringEnchantment => {
             let still_there = ctx.ability_source_contract.is_some_and(|contract| {
                 let object = state.objects.get(contract.source);
+                let same_graveyard_incarnation = match contract.zone {
+                    Zone::Graveyard => object.zone_change_count == contract.zone_change_count,
+                    Zone::Battlefield => {
+                        contract.zone_change_count.checked_add(1) == Some(object.zone_change_count)
+                    }
+                    _ => false,
+                };
                 contract.source == ctx.source
+                    && !object.v4.is_token
                     && object.zone == Zone::Graveyard
-                    && object.zone == contract.zone
-                    && object.zone_change_count == contract.zone_change_count
+                    && state.players[object.owner.index()]
+                        .graveyard
+                        .contains(&ctx.source)
+                    && same_graveyard_incarnation
             });
             if !still_there {
                 return;
@@ -23603,16 +24627,45 @@ fn execute_in_departure_scope_v1(
             let Some(source) = state.objects.try_get(ctx.source) else {
                 return;
             };
+            let Some(animation) = crate::card_def::CARD_DEFS[source.card_def as usize].animation
+            else {
+                return;
+            };
             if source.zone != Zone::Battlefield
                 || source.zone_change_count != contract.zone_change_count
-                || crate::card_def::CARD_DEFS[source.card_def as usize]
-                    .animation
-                    .is_none()
             {
                 return;
             }
+            #[cfg(feature = "eternal-fixtures")]
+            let source_card_def = source.card_def;
             let timestamp = crate::engine::next_timestamp(state);
             state.objects.get_mut(ctx.source).v4.animation_timestamp = Some(timestamp);
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(stack_item) = ctx.stack_item_id {
+                crate::copy_entry_v1::record_land_animated(
+                    state,
+                    crate::state::ObjectLinkV4 {
+                        object: ctx.source,
+                        zone_change_count: contract.zone_change_count,
+                    },
+                    source_card_def,
+                    animation.until_end_of_turn,
+                    stack_item,
+                    timestamp,
+                );
+            }
+            let printed_mask = crate::card_def::mana_colors_mask(animation.colors);
+            let mapped_mask =
+                crate::text_color_change_v1::resolving_color_mask(state, ctx, printed_mask);
+            crate::text_color_change_v1::clear_animation_color(state, ctx.source);
+            if mapped_mask != printed_mask {
+                crate::text_color_change_v1::record_animation_color(
+                    state,
+                    ctx.source,
+                    timestamp,
+                    mapped_mask,
+                );
+            }
         }
         EffectOp::SkipNextUntap { object } => {
             let object = ctx.resolve_object(*object);
@@ -23638,11 +24691,7 @@ fn execute_in_departure_scope_v1(
                 return;
             }
             let target = ctx.resolve_object(*object);
-            let target_live = state.objects.get(target);
-            let target_zone_change_count = target_live.zone_change_count;
-            let target_is_creature = target_live.zone == Zone::Battlefield
-                && crate::engine::object_has_type(state, target, CardType::Creature);
-            let source_is_equipment = state.objects.try_get(ctx.source).is_some_and(|live| {
+            let source_is_live = state.objects.try_get(ctx.source).is_some_and(|live| {
                 live.card_def == source.card_def
                     && live.owner == source.owner
                     && live.zone == Zone::Battlefield
@@ -23651,23 +24700,21 @@ fn execute_in_departure_scope_v1(
                         .equipment
                         .is_some()
             });
-            if !target_is_creature || !source_is_equipment {
+            // CR 702.6a allows a creature to target itself with equip. CR 301.5c,
+            // 701.3b, 702.151b, and 702.16d make impossible attachments a no-op
+            // without moving any existing attachment.
+            if !source_is_live
+                || !crate::engine::can_attach_equipment_to_host(state, ctx.source, target)
+            {
                 return;
             }
-            if state
-                .attach_object_exact(
-                    ctx.source,
-                    source.zone_change_count,
-                    target,
-                    target_zone_change_count,
-                )
-                .is_err()
-            {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    ctx.source,
-                ));
-            }
+            let target_zone_change_count = state.objects.get(target).zone_change_count;
+            let _ = state.attach_object_exact(
+                ctx.source,
+                source.zone_change_count,
+                target,
+                target_zone_change_count,
+            );
         }
         EffectOp::AddCountersToTarget {
             target_index,
@@ -23859,11 +24906,16 @@ fn execute_in_departure_scope_v1(
                             source.source,
                             crate::card_def::CardType::Artifact,
                         )
-                        && !crate::engine::object_has_type(
+                        && crate::engine::has_effective_subtype(
+                            state,
+                            source.source,
+                            Subtype::Equipment,
+                        )
+                        && (!crate::engine::object_has_type(
                             state,
                             source.source,
                             crate::card_def::CardType::Creature,
-                        )
+                        ) || crate::engine::equipment_has_reconfigure(state, source.source))
                         && live.zone_change_count == source.zone_change_count
                         && live.owner == source.owner
                         && live.card_def == source.card_def
@@ -23901,19 +24953,10 @@ fn execute_in_departure_scope_v1(
                     })
                     .collect::<Vec<_>>();
                 if creations.iter().all(|(_, candidate)| {
-                    !crate::engine::object_has_type(
-                        state,
-                        candidate.object,
-                        crate::card_def::CardType::Creature,
-                    )
-                }) {
-                    return;
-                }
-                if creations.iter().all(|(_, candidate)| {
-                    crate::engine::damage_is_prevented_by_protection(
+                    !crate::engine::can_attach_equipment_to_host(
                         state,
                         source.source,
-                        Target::Object(candidate.object),
+                        candidate.object,
                     )
                 }) {
                     return;
@@ -23956,12 +24999,15 @@ fn execute_in_departure_scope_v1(
                         _ => None,
                     })
                     .expect("genuine token attachment choice emits its input");
-                // Untargeted attachment still respects protection, but Shroud
-                // and the Equipment's present controller do not target-filter it.
-                if crate::engine::damage_is_prevented_by_protection(
+                // The outer admission check and `validate_choice` already
+                // establish attachment legality with no intervening priority;
+                // reaching an illegal host here indicates a forged or
+                // corrupted continuation, so halt consistently with
+                // `attach_object_exact` rather than leaving an unclosed journal.
+                if !crate::engine::can_attach_equipment_to_host(
                     state,
                     source.source,
-                    Target::Object(selected.object),
+                    selected.object,
                 ) {
                     state.engine.halted = Some((
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -24027,24 +25073,20 @@ fn execute_in_departure_scope_v1(
                         .equipment
                         .is_some()
             });
-            if !source_is_live {
+            // CR 301.5c / 701.3b / 702.151b / 702.16d: token creation still
+            // completes even when the Equipment cannot legally attach to it.
+            if !source_is_live
+                || !crate::engine::can_attach_equipment_to_host(state, ctx.source, object)
+            {
                 return;
             }
             let token_generation = state.objects.get(object).zone_change_count;
-            if state
-                .attach_object_exact(
-                    ctx.source,
-                    source.zone_change_count,
-                    object,
-                    token_generation,
-                )
-                .is_err()
-            {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    ctx.source,
-                ));
-            }
+            let _ = state.attach_object_exact(
+                ctx.source,
+                source.zone_change_count,
+                object,
+                token_generation,
+            );
         }
         EffectOp::AddMana { player, colors } => {
             let player = ctx.resolve_player(*player, state);
@@ -24104,11 +25146,36 @@ fn execute_in_departure_scope_v1(
                 token.capability,
                 token.is_token
             );
+            let printed_mask = crate::card_def::mana_colors_mask(token.colors);
+            let mapped_mask =
+                crate::text_color_change_v1::resolving_color_mask(state, ctx, printed_mask);
+            let start = (mapped_mask != printed_mask).then(|| state.engine.event_history.len());
             let controller = ctx.resolve_player(*controller, state);
             event::propose_and_commit(
                 state,
                 event::ProposedEvent::create_token(*token_def, controller),
             );
+            if let Some(start) = start {
+                let created = state
+                    .engine
+                    .event_history
+                    .range_v2(start..)
+                    .iter()
+                    .filter_map(|event| match event {
+                        event::CommittedEvent::CreateToken { object, .. } => Some(*object),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                for object in created {
+                    if state
+                        .objects
+                        .try_get(object)
+                        .is_some_and(|live| live.zone == Zone::Battlefield)
+                    {
+                        crate::text_color_change_v1::record_token_color(state, object, mapped_mask);
+                    }
+                }
+            }
         }
         EffectOp::AjaniLoyaltyV42 { .. } => {
             state.engine.halted = Some((
@@ -25389,6 +26456,7 @@ fn execute_in_departure_scope_v1(
                 || source.owner != source_contract.owner
                 || source.zone_change_count != source_contract.zone_change_count
                 || source.zone != Zone::Battlefield
+                || crate::copy_entry_v1::cannot_transform_in_place(state, ctx.source)
             {
                 return;
             }
@@ -25852,7 +26920,11 @@ fn eval_cond(cond: &EffectCond, ctx: &ExecCtx, state: &GameState) -> bool {
         }
         EffectCond::TargetIsColor(idx, color) => match ctx.targets.get(*idx as usize) {
             Some(Target::Object(id)) => {
-                let wanted = crate::card_def::mana_color_mask(*color);
+                let effective = crate::text_color_change_v1::resolving_color(state, ctx, *color);
+                let wanted = crate::card_def::mana_color_mask(effective);
+                if state.text_color_changes_v1.is_some() {
+                    return crate::engine::object_color_mask(state, *id) & wanted != 0;
+                }
                 // Wave P1a's color override (Wild Mongrel's chosen color, a
                 // split half's own colors on the stack) replaces the printed
                 // colors; an earlier Painter's addition is overwritten (613.7).
@@ -25870,7 +26942,7 @@ fn eval_cond(cond: &EffectCond, ctx: &ExecCtx, state: &GameState) -> bool {
                 // Painter's Servant's added color (eternal wave E9a).
                 crate::card_def::CARD_DEFS[def_idx as usize]
                     .colors
-                    .contains(color)
+                    .contains(&effective)
                     || crate::eternal_legacy_e9a_v1::statics::painter_mask(state) & wanted != 0
             }
             _ => false,
@@ -27233,6 +28305,7 @@ mod tests {
             controller: PlayerId::P0,
             targets: vec![Target::Player(PlayerId::P1)],
             target_contracts: vec![StackTargetContractV4::Player(PlayerId::P1)],
+            copy_legal_targets_v1: Vec::new(),
             discarded: Vec::new(),
             paid_cost_refs: Vec::new(),
             hidden_ability_source: None,
@@ -27273,6 +28346,7 @@ mod tests {
                 zone_change_count: state.objects.get(creature).zone_change_count,
                 spell_copy_origin: state.objects.get(creature).spell_copy_origin,
             }],
+            copy_legal_targets_v1: Vec::new(),
             discarded: Vec::new(),
             paid_cost_refs: Vec::new(),
             hidden_ability_source: None,
@@ -28726,6 +29800,7 @@ pub(crate) fn begin_owned_tutelage_v1(
         controller: item.controller,
         targets: item.targets.clone(),
         target_contracts: item.v4.target_contracts.clone(),
+        copy_legal_targets_v1: Vec::new(),
         discarded: item.discarded.clone(),
         paid_cost_refs: item.v4.paid_cost_refs.clone(),
         hidden_ability_source: item.v4.hidden_ability_source,
@@ -29042,9 +30117,11 @@ impl NativeExecutionOwnerV1 {
             .pending_effect
             .as_ref()
             .ok_or("native pending row lost")?;
+        validate_copy_legal_targets_v1(state, pending)?;
         let mut expected = crystal_prevention_v1::context(&pending.resolving_item);
         expected.niv_damage_origin_v1 =
             event::niv_damage_origin_for_saved_item_v1(state, &pending.resolving_item);
+        expected.copy_legal_targets_v1 = pending.ctx.copy_legal_targets_v1.clone();
         let root = validated_native_execution_root_v1(state, pending)?;
         if pending.ctx != expected
             || pending.frames.iter().any(|frame| {
@@ -29076,6 +30153,7 @@ pub(crate) fn acquire_native_execution_owner_v1(
         return Ok(None);
     }
     crate::engine::validated_stack_item_target_spec(item, state)?;
+    ctx.copy_legal_targets_v1 = crate::engine::copy_legal_targets_for_item_v1(state, item)?;
     if state.engine.pending_effect.is_some()
         || state.stack.last() != Some(item)
         || state
@@ -29879,6 +30957,7 @@ pub(crate) mod blasphemous_edict_v1 {
             controller: i.controller,
             targets: i.targets.clone(),
             target_contracts: i.v4.target_contracts.clone(),
+            copy_legal_targets_v1: Vec::new(),
             discarded: i.discarded.clone(),
             paid_cost_refs: i.v4.paid_cost_refs.clone(),
             hidden_ability_source: i.v4.hidden_ability_source,
@@ -30439,7 +31518,12 @@ fn spirit_copy_item_v1(state: &GameState, item: &StackItem) -> bool {
                 d.name == "Self-Reflection"
                     && (d.spell_effect)() == Some(EffectOp::CreateControlledCreatureTargetCopyV1)
             })
-    }) && spirit_copy_target_v1(state, &crystal_prevention_v1::context(item))
+    }) && {
+        let mut ctx = crystal_prevention_v1::context(item);
+        ctx.copy_legal_targets_v1 =
+            crate::engine::copy_legal_targets_for_item_v1(state, item).unwrap_or_default();
+        spirit_copy_target_v1(state, &ctx)
+    }
 }
 fn spirit_copy_proposal_v1(
     state: &GameState,

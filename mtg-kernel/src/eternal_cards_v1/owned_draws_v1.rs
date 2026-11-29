@@ -30,6 +30,7 @@ pub(crate) mod fixed;
 pub(crate) mod knowledge;
 pub(crate) mod portent;
 pub(crate) mod rooms;
+pub(crate) mod staged;
 pub(crate) mod standstill;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -98,6 +99,14 @@ enum InstructionV1 {
         drawer: PlayerId,
         count: u8,
     },
+    StagedRootV1 {
+        player: PlayerRef,
+        drawer: PlayerId,
+        count: u32,
+    },
+    LegacyCurie {
+        fallback: u32,
+    },
 }
 
 impl InstructionV1 {
@@ -145,6 +154,9 @@ impl InstructionV1 {
                 creature: *creature,
                 spec: *spec,
             }),
+            EternalOpV1::E7aV1(E7aOpV1::CurieDrawV1 { fallback }) => Some(Self::LegacyCurie {
+                fallback: *fallback,
+            }),
             EternalOpV1::E7aV1(E7aOpV1::CurieDrawBoundV1 { combat_at }) => Some(Self::Curie {
                 combat_at: *combat_at,
             }),
@@ -173,6 +185,16 @@ impl InstructionV1 {
         Self::from_op(op)
     }
 
+    fn curie_combat(self, state: &GameState, source: SourceV1) -> Option<usize> {
+        match (self, source) {
+            (Self::LegacyCurie { .. }, SourceV1::Ability(source)) => {
+                eternal_legacy_e7a_v1::curie::legacy_combat_at(state, source)
+            }
+            (Self::Curie { combat_at }, SourceV1::Ability(_)) => Some(combat_at),
+            _ => None,
+        }
+    }
+
     fn count(self, state: &GameState, ctx: &ExecCtx) -> u32 {
         match self {
             Self::Frog
@@ -195,13 +217,18 @@ impl InstructionV1 {
                 super::e3::opponent_cast_blue_or_black_spell_this_turn(state, ctx.controller),
             ),
             Self::DragonEngine | Self::Standstill { .. } | Self::JewelCombat => 3,
-            Self::FixedRoot { count, .. } | Self::Outcome { count, .. } => count,
+            Self::FixedRoot { count, .. }
+            | Self::Outcome { count, .. }
+            | Self::StagedRootV1 { count, .. } => count,
             Self::Minsc { sacrifice } => minsc::count(state, ctx, sacrifice).unwrap_or(0),
             Self::Echo { .. } => 7,
             Self::Bonder { .. } | Self::Portent { .. } => 1,
             Self::Room { kind, .. } => kind.count(),
             Self::Denial { count, .. } => u32::from(count),
             Self::Knowledge { second_at, .. } => knowledge::count(state, second_at).unwrap_or(0),
+            Self::LegacyCurie { fallback } => {
+                eternal_legacy_e7a_v1::curie::legacy_draw_count(state, ctx, fallback)
+            }
             Self::Curie { combat_at } => {
                 eternal_legacy_e7a_v1::curie::draw_count(state, ctx, combat_at).unwrap_or(0)
             }
@@ -218,7 +245,7 @@ impl InstructionV1 {
     fn draw_player(self, ctx: &ExecCtx) -> PlayerRef {
         match self {
             Self::FlameOfAnor { draw, .. } => PlayerRef::Target(draw),
-            Self::FixedRoot { player, .. } => player,
+            Self::FixedRoot { player, .. } | Self::StagedRootV1 { player, .. } => player,
             Self::JewelCombat => PlayerRef::Opponent,
             Self::Echo { drawer, .. }
             | Self::Bonder { drawer, .. }
@@ -239,6 +266,7 @@ impl InstructionV1 {
                 _ => None,
             },
             Self::FixedRoot { drawer, .. }
+            | Self::StagedRootV1 { drawer, .. }
             | Self::Echo { drawer, .. }
             | Self::Bonder { drawer, .. }
             | Self::Standstill { drawer, .. }
@@ -371,7 +399,7 @@ pub struct StartedV1 {
 
 /// Native resolution evidence. A completed attempt can produce no Draw or
 /// Treasure event because replacement can prevent both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum JournalV1 {
     Started(StartedV1),
@@ -457,29 +485,73 @@ pub enum JournalV1 {
     },
     KnowledgeV1(knowledge::JournalV1),
     DenialV1(denial::JournalV1),
+    /// The turn-based draw attempt that drew the first Miracle, and how
+    /// many attempts the original instruction still owes (possibly zero).
+    DrawStepMiracleV1 {
+        player: PlayerId,
+        draw_at: usize,
+        remaining: u32,
+    },
+    DrawStepMiracleResumedV1 {
+        player: PlayerId,
+        draw_at: usize,
+    },
+    /// The generated draw count and its definition path before replacements begin.
+    StartedLeafV1 {
+        started: StartedV1,
+        extra: u32,
+        path: Vec<u16>,
+    },
+    /// The committed discard or destruction batch immediately before a generated draw.
+    DrawInputBatchV1 {
+        item: StackItemId,
+        path: Vec<u16>,
+        objects: Vec<crate::ids::ObjectId>,
+    },
+    /// A non-native attempt at this site, recorded before applying its replacement.
+    DrawAttemptV1 {
+        item: StackItemId,
+        path: Vec<u16>,
+    },
+    /// Entry into a generated draw (including its actual choice branch).
+    GeneratedDrawV1 {
+        item: StackItemId,
+        path: Vec<u16>,
+    },
 }
 
 impl JournalV1 {
-    fn start(self) -> Option<(StartedV1, u32)> {
-        match self {
+    fn start(&self) -> Option<(StartedV1, u32)> {
+        match *self {
             Self::Started(started)
-                if matches!(started.instruction, InstructionV1::FixedRoot { .. }) =>
+                if matches!(
+                    started.instruction,
+                    InstructionV1::FixedRoot { .. } | InstructionV1::StagedRootV1 { .. }
+                ) =>
             {
                 None
             }
             Self::Started(started) => Some((started, started.total)),
-            Self::StartedWithRiddlerV1 { started, extra } if started.total != 0 && extra != 0 => {
+            Self::StartedLeafV1 { started, .. }
+                if !matches!(started.instruction, InstructionV1::StagedRootV1 { .. }) =>
+            {
+                None
+            }
+            Self::StartedLeafV1 { started, extra, .. }
+            | Self::StartedWithRiddlerV1 { started, extra }
+                if started.total != 0 && extra != 0 =>
+            {
                 Some((started, started.total.checked_add(extra)?))
             }
             _ => None,
         }
     }
 
-    fn started_item(self) -> Option<StackItemId> {
-        match self {
-            Self::Started(started) | Self::StartedWithRiddlerV1 { started, .. } => {
-                Some(started.item)
-            }
+    fn started_item(&self) -> Option<StackItemId> {
+        match *self {
+            Self::Started(started)
+            | Self::StartedWithRiddlerV1 { started, .. }
+            | Self::StartedLeafV1 { started, .. } => Some(started.item),
             Self::CurieDrawCount { item, .. }
             | Self::MinscDamageCompleted { item, .. }
             | Self::EchoShuffledV1 { item, .. }
@@ -490,8 +562,8 @@ impl JournalV1 {
         }
     }
 
-    fn room_tail_item(self) -> Option<StackItemId> {
-        match self {
+    fn room_tail_item(&self) -> Option<StackItemId> {
+        match *self {
             Self::RoomDrawRevealedV1 { item, .. }
             | Self::RoomDrawFinishedV1 { item, .. }
             | Self::RoomDrawAnsweredV1 { item, .. } => Some(item),
@@ -611,6 +683,11 @@ fn selected(state: &GameState, pending: &EffectContinuation) -> Option<(Instruct
                     .chandra_emblems
                     .contains(&(item.controller, source))
             }),
+            // Released triggers carry the captured ability source even when Curie
+            // copied another creature. They predate the CurieCombat receipt.
+            (InstructionV1::LegacyCurie { .. }, StackItemKind::TriggeredAbility, _) => {
+                eternal_legacy_e7a_v1::curie::legacy_combat_at(state, source).is_some()
+            }
             (InstructionV1::Curie { combat_at }, StackItemKind::TriggeredAbility, _) => {
                 eternal_legacy_e7a_v1::curie::combat_source(state, combat_at) == Some(source)
             }
@@ -700,7 +777,7 @@ pub(crate) fn begin_jewel_combat(
     require_new_instruction(state, pending)?;
     let drawer = pending.ctx.controller.opponent();
     let count = InstructionV1::JewelCombat.count(state, &pending.ctx);
-    if dredge::owned_draw_needs_choice(state, drawer, count) {
+    if dredge::owned_draw_needs_stage(state, drawer, count) {
         let extra = crate::event::draw_instruction_extra(state, drawer, count);
         start_instruction(
             state,
@@ -736,7 +813,7 @@ pub(crate) fn begin_outcome(
     count: u32,
 ) {
     let drawer = pending.ctx.controller;
-    if !dredge::owned_draw_needs_choice(state, drawer, count) {
+    if !dredge::owned_draw_needs_stage(state, drawer, count) {
         draw_uninterrupted(state, drawer, count);
         return;
     }
@@ -792,7 +869,7 @@ pub(crate) fn begin(
             return Err("Dragon Engine could not complete its discard".into());
         }
         let count = instruction.count(state, &pending.ctx);
-        if !dredge::owned_draw_needs_choice(state, player, count) {
+        if !dredge::owned_draw_needs_stage(state, player, count) {
             draw_uninterrupted(state, player, count);
             return Ok(());
         }
@@ -817,7 +894,8 @@ pub(crate) fn begin(
         finish_instruction(state, pending, instruction);
         return Ok(());
     }
-    if let InstructionV1::Curie { combat_at } = instruction {
+    // Freeze Curie's base power before a draw or dredge can change it.
+    if let Some(combat_at) = instruction.curie_combat(state, source) {
         record(
             state,
             JournalV1::CurieDrawCount {
@@ -843,6 +921,23 @@ fn start_instruction(
     total: u32,
     extra: u32,
 ) {
+    start_with(state, pending, instruction, source, total, |started| {
+        if extra == 0 {
+            JournalV1::Started(started)
+        } else {
+            JournalV1::StartedWithRiddlerV1 { started, extra }
+        }
+    });
+}
+
+fn start_with(
+    state: &mut GameState,
+    pending: &mut EffectContinuation,
+    instruction: InstructionV1,
+    source: SourceV1,
+    total: u32,
+    journal: impl FnOnce(StartedV1) -> JournalV1,
+) {
     let started_at = state.engine.event_history.len();
     let started = StartedV1 {
         item: pending.resolving_item.v4.stack_item_id,
@@ -853,12 +948,7 @@ fn start_instruction(
         initial_library_len: (instruction == InstructionV1::Tamiyo)
             .then_some(state.players[pending.ctx.controller.index()].library.len()),
     };
-    let journal = if extra == 0 {
-        JournalV1::Started(started)
-    } else {
-        JournalV1::StartedWithRiddlerV1 { started, extra }
-    };
-    record(state, journal);
+    record(state, journal(started));
     state.eternal_owned_draw_progress_v1 = Some(ProgressV1 {
         started_at,
         completed: 0,
@@ -879,7 +969,14 @@ fn progress(
     let (started, attempts) = journal.start()?;
     let actual = match started.instruction {
         InstructionV1::FixedRoot { .. } => fixed::selected(state, pending),
-        InstructionV1::Outcome { .. } => outcome::physical_spell_source(state, pending)
+        InstructionV1::StagedRootV1 { .. } => match journal.as_ref() {
+            JournalV1::StartedLeafV1 { path, .. } => {
+                staged::leaf(state, pending, path, progress.started_at)
+                    .map(|(instruction, source, _)| (instruction, source))
+            }
+            _ => staged::selected(state, pending),
+        },
+        InstructionV1::Outcome { .. } => outcome::spell_source(state, pending)
             .map(|source| (started.instruction, SourceV1::Spell(source))),
         InstructionV1::Denial { .. } => {
             denial::matches_start(state, pending, started, progress.started_at)
@@ -937,7 +1034,7 @@ pub(crate) fn complete(
         progress(state, pending).ok_or("Eternal draw lost its native start")?;
     if ordinal != progress.completed
         || path != started.instruction.completion_path()
-        || !pending.frames.is_empty()
+        || !draw_tail_matches(state, pending, started.instruction, &pending.frames)
     {
         return Err("Eternal draw completed the wrong attempt".into());
     }
@@ -956,7 +1053,9 @@ pub(crate) fn complete(
     let terminal = draw_won_game(state, drawer);
     if terminal || completed == attempts {
         state.eternal_owned_draw_progress_v1 = None;
-        if !terminal {
+        if terminal {
+            pending.frames.clear();
+        } else {
             match started.instruction {
                 InstructionV1::Knowledge {
                     paid_at,
@@ -1034,7 +1133,11 @@ fn finish_instruction(
     }
 }
 
-fn initial_library_len(state: &GameState, player: PlayerId, start: usize) -> Option<usize> {
+pub(crate) fn initial_library_len(
+    state: &GameState,
+    player: PlayerId,
+    start: usize,
+) -> Option<usize> {
     let current = state.players[player.index()].library.len();
     state
         .engine
@@ -1068,7 +1171,7 @@ fn initial_library_len(state: &GameState, player: PlayerId, start: usize) -> Opt
 
 // The native individual replacements move cards from library or graveyard,
 // or create Treasure. Triggered abilities wait until this instruction ends.
-fn initial_hand_len(state: &GameState, player: PlayerId, start: usize) -> Option<usize> {
+pub(crate) fn initial_hand_len(state: &GameState, player: PlayerId, start: usize) -> Option<usize> {
     state
         .engine
         .event_history
@@ -1131,7 +1234,10 @@ fn validate_native_progress(
             SourceV1::Ability(source) => Some(super::e3::ring_burden_count(state, source)),
             SourceV1::Spell(_) | SourceV1::FlameOfAnor { .. } => None,
         },
-        (InstructionV1::Curie { combat_at }, None) => {
+        (instruction @ (InstructionV1::LegacyCurie { .. } | InstructionV1::Curie { .. }), None) => {
+            let SourceV1::Ability(source) = started.source else {
+                return Err("Curie draw lost its original ability source".into());
+            };
             let count_at = progress
                 .started_at
                 .checked_sub(1)
@@ -1142,16 +1248,21 @@ fn validate_native_progress(
                         item,
                         combat_at: original,
                         count,
-                    } if item == started.item && original == combat_at => {
-                        let SourceV1::Ability(source) = started.source else {
-                            return Err("Curie draw lost its original ability source".into());
-                        };
-                        match eternal_legacy_e7a_v1::curie::departed_count_before(
-                            state, combat_at, source, count_at,
-                        ) {
-                            Some(None) => Some(count),
-                            Some(Some(power)) if power == count => Some(count),
-                            _ => None,
+                    } if item == started.item
+                        && instruction.curie_combat(state, started.source) == Some(original) =>
+                    {
+                        if let InstructionV1::LegacyCurie { .. } = instruction {
+                            // With no departure journal the released trigger carries
+                            // its own fallback. The count receipt freezes live power.
+                            Some(count)
+                        } else {
+                            match eternal_legacy_e7a_v1::curie::departed_count_before(
+                                state, original, source, count_at,
+                            ) {
+                                Some(None) => Some(count),
+                                Some(Some(power)) if power == count => Some(count),
+                                _ => None,
+                            }
                         }
                     }
                     _ => None,
@@ -1171,19 +1282,21 @@ fn validate_native_progress(
     if total != Some(started.total) {
         return Err("Eternal draw changed its original count".into());
     }
-    let vintage_instruction = match started.instruction {
-        InstructionV1::JewelCombat | InstructionV1::Outcome { .. } => true,
+    let reconstruct_starting_hand = match started.instruction {
+        InstructionV1::JewelCombat
+        | InstructionV1::Outcome { .. }
+        | InstructionV1::StagedRootV1 { .. } => true,
         InstructionV1::FixedRoot { player, count, .. } => {
             eternal_vintage_v1::is_coveted_jewel_entry_draw(ctx, player, count)
         }
         _ => false,
     };
-    if progress.completed == 0 || vintage_instruction {
+    if progress.completed == 0 || reconstruct_starting_hand {
         let drawer = started
             .instruction
             .drawer(ctx)
             .ok_or("Eternal draw lost its original drawer")?;
-        let hand_len = if vintage_instruction {
+        let hand_len = if reconstruct_starting_hand {
             initial_hand_len(state, drawer, tail)
                 .ok_or("Eternal draw lost its original hand size")?
         } else {
@@ -1228,6 +1341,30 @@ fn completed_attempts(events: &[CommittedEvent], start: usize) -> Option<u32> {
         })
 }
 
+fn draw_tail_matches(
+    state: &GameState,
+    pending: &EffectContinuation,
+    instruction: InstructionV1,
+    tail: &[EffectFrame],
+) -> bool {
+    if matches!(instruction, InstructionV1::StagedRootV1 { .. }) {
+        if let Some(progress) = state.eternal_owned_draw_progress_v1 {
+            if let Some(CommittedEvent::EternalOwnedDrawV1 { journal }) =
+                state.engine.event_history.get(progress.started_at)
+            {
+                if let JournalV1::StartedLeafV1 { path, .. } = journal.as_ref() {
+                    return staged::leaf(state, pending, path, progress.started_at)
+                        .is_some_and(|(_, _, expected)| tail == expected);
+                }
+            }
+        }
+        crate::effect::occult_draw_root(state, pending)
+            .is_some_and(|(_, _, expected)| tail == expected)
+    } else {
+        tail.is_empty()
+    }
+}
+
 pub(crate) fn draw_stage_matches(
     state: &GameState,
     pending: &EffectContinuation,
@@ -1238,8 +1375,42 @@ pub(crate) fn draw_stage_matches(
     progress(state, pending).is_some_and(|(progress, started, _)| {
         Some(drawer) == started.instruction.drawer(&pending.ctx)
             && path == started.instruction.draw_path()
-            && remaining == [completion(started.instruction, progress.completed)]
+            && remaining.split_last().is_some_and(|(last, tail)| {
+                *last == completion(started.instruction, progress.completed)
+                    && draw_tail_matches(state, pending, started.instruction, tail)
+            })
     })
+}
+
+/// The next attempt of an owned draw instruction, staged with no replacement
+/// choice yet, while its drawer's first draw this turn (a miracle card,
+/// drawn by an earlier attempt of this instruction) waits for its reveal
+/// (702.94a). Its frames are exactly the stage `complete` leaves.
+pub(crate) fn miracle_draw_stage<'a>(
+    state: &GameState,
+    pending: &'a EffectContinuation,
+) -> Option<(&'a [u16], &'a [EffectFrame])> {
+    let (progress, started, _) = progress(state, pending)?;
+    let drawer = started.instruction.drawer(&pending.ctx)?;
+    let (
+        EffectFrame::Program {
+            op: EffectOp::DrawCards { player, count: 1 },
+            path,
+        },
+        below,
+    ) = pending.frames.split_last()?
+    else {
+        return None;
+    };
+    let drawn_inside = crate::eternal_legacy_e5b_v1::first_miracle_draw_at(state, drawer)
+        .is_some_and(|(at, _)| at > progress.started_at);
+    (pending.choice.is_none()
+        && pending.answered_choice_guard.is_none()
+        && progress.completed > 0
+        && *player == started.instruction.draw_player(&pending.ctx)
+        && drawn_inside
+        && draw_stage_matches(state, pending, drawer, path, below))
+    .then_some((path.as_slice(), below))
 }
 
 fn dragon_before_start(pending: &EffectContinuation) -> bool {
@@ -1275,6 +1446,9 @@ fn dragon_before_start(pending: &EffectContinuation) -> bool {
 pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Result<(), String> {
     portent::validate_parent(state, pending)?;
     if state.eternal_owned_draw_progress_v1.is_none() {
+        if staged::validate_idle(state, pending)? {
+            return Ok(());
+        }
         if denial::validate_idle(state, pending)? {
             return Ok(());
         }
@@ -1312,9 +1486,11 @@ pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Resul
         }
     } else if selected(state, pending).is_none()
         && fixed::selected(state, pending).is_none()
+        && staged::selected(state, pending).is_none()
+        && staged::leaf_starts(state, pending).next().is_none()
         && echo::selected(state, pending).is_none()
         && bonder::selected(state, pending).is_none()
-        && outcome::physical_spell_source(state, pending).is_none()
+        && outcome::spell_source(state, pending).is_none()
         && knowledge::selected(state, pending).is_none()
         && denial::selected(state, pending).is_none()
     {
@@ -1323,8 +1499,12 @@ pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Resul
     let (progress, started, attempts) =
         progress(state, pending).ok_or("Eternal draw lost its native start")?;
     validate_native_progress(state, &pending.ctx, progress, started, attempts)?;
-    let (path, remaining) =
-        dredge::draw_stage(pending).ok_or("Eternal draw lost its original stage")?;
+    let (path, remaining) = match dredge::draw_stage(pending) {
+        Some(stage) => stage,
+        // The staged next attempt waits for a miracle reveal.
+        None if miracle_draw_stage(state, pending).is_some() => return Ok(()),
+        None => return Err("Eternal draw lost its original stage".into()),
+    };
     let drawer = started
         .instruction
         .drawer(&pending.ctx)

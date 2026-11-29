@@ -30,12 +30,16 @@ fn base_episode(seed: u64) -> ExpandedEpisodeV1 {
         postboard: false,
         max_physical_decisions: 100_000,
         max_policy_steps: 1_000_000,
+        cube_flat_action_contract: false,
+        flat_v9: false,
+        max_stack_objects: None,
         runtime_rules: Some(EpisodeRuntimeRulesV1::ResolutionBoundaryV1),
         reset: None,
         opening: None,
         mulligan_modes: None,
         priority_windows: None,
         london_keep_offset: None,
+        deck_format: None,
     }
 }
 

@@ -114,7 +114,7 @@ pub(crate) fn begin(
     let commits = eternal_legacy_e7a_v1::shuffle_echo_libraries(state)?;
     if ![first, first.opponent()]
         .into_iter()
-        .any(|drawer| dredge::owned_draw_needs_choice(state, drawer, 7))
+        .any(|drawer| dredge::owned_draw_needs_stage(state, drawer, 7))
     {
         eternal_legacy_e7a_v1::draw_echo_cards(state);
         return Ok(());
@@ -175,7 +175,7 @@ fn journal(state: &GameState, at: usize) -> Option<JournalV1> {
     let CommittedEvent::EternalOwnedDrawV1 { journal } = state.engine.event_history.get(at)? else {
         return None;
     };
-    Some(**journal)
+    Some((**journal).clone())
 }
 
 pub(super) fn matches_start(
@@ -245,14 +245,15 @@ pub(super) fn matches_start(
     if drawer == first {
         return started_at == first_at
             && journal(state, first_at)
-                .and_then(JournalV1::start)
+                .and_then(|journal| journal.start())
                 .map(|(_, count)| count)
                 == Some(expected_first_count);
     }
     if drawer != first.opponent() || started_at <= first_at {
         return false;
     }
-    let Some((first_start, first_count)) = journal(state, first_at).and_then(JournalV1::start)
+    let Some((first_start, first_count)) =
+        journal(state, first_at).and_then(|journal| journal.start())
     else {
         return false;
     };

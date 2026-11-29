@@ -331,5 +331,13 @@
 {"FiendArtisanConsumerReceiptV1":{"journal":{"SacrificeFace":{"input":44,"observed":{"object":241,"generation":2,"owner":"p0","controller":"p0","zone":"Battlefield","identity":{"Known":{"card_id":67}}}}}}},
 {"EtaliPrimalStormReceiptV1":{"journal":{"Attacked":{"source":{"source":6,"card_def":481,"owner":0,"controller":0,"zone":"Battlefield","zone_change_count":2}}}}},
 {"SpellCopyCostPaidV1":{"parent":1,"player":1}},
-{"LinkedExileDepartureV1":{"exiled":{"object":41,"zone_change_count":1},"owner":0,"card_def":78,"move_history_index":2}}
+{"LinkedExileDepartureV1":{"exiled":{"object":41,"zone_change_count":1},"owner":0,"card_def":78,"move_history_index":2}},
+{"MiracleDrawSuspendedV1":{"stack_item_id":3,"player":0,"path":[1,0],"drawn":{"object":12,"zone_change_count":1},"remaining":2}},
+{"MiracleDrawResumedV1":{"stack_item_id":3,"path":[1,0]}},
+{"ResolutionDiscardWaitsV1":{"stack_item_id":3,"path":[1,1],"player":0,"hand":[{"object":12,"zone_change_count":1}]}},
+{"ResolutionDrawChoiceOfferedV1":{"stack_item_id":3,"player":0,"path":[3],"attempts":1}},
+{"ResolutionDrawChoiceAnsweredV1":{"stack_item_id":3,"path":[3]}},
+{"CastLifeXPaidV1":{"spell":41,"stack_item":1,"player":0,"amount":3,"loss":[0,3]}},
+{"CopyEntryProvenanceV1":{"journal":{"LandAnimated":{"host":{"object":10,"zone_change_count":1},"card_def":100,"until_end_of_turn":true,"stack_item":1,"animation_timestamp":0}}}},
+{"CopyProducerAbilityPublishedV1":{"publication":{"item":1,"kind":"ActivatedAbility","source":{"source":0,"card_def":753,"owner":0,"controller":0,"zone":"Battlefield","zone_change_count":0},"targets":[{"Object":1},{"Object":2}],"evidence_at":0}}}
 ]

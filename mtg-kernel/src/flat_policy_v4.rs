@@ -112,6 +112,30 @@ impl FastActorSessionV1 {
         encoder: &mut FlatDecisionEncoderV4,
         buffers: &mut FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
+        if self.is_cube_v1() {
+            let observation = self.flat_policy_observation_v4(expected)?;
+            let actor =
+                crate::kernel_native_search_opponent_v1::player_id_v1(observation.acting_player);
+            let cube_v6 =
+                crate::rl::policy_observation_extensions_cube_v1(self.game_state(), actor)
+                    .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+            let cube_v7 =
+                crate::policy_observation_v7::policy_observation_extensions_v7_for_cube_v1(
+                    self.game_state(),
+                    actor,
+                )
+                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+            let frozen_v7 = crate::policy_observation_v7::policy_observation_extensions_v7(
+                self.game_state(),
+                actor,
+            )
+            .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+            // The common builder is golden-bound. Prove its frozen rows are
+            // exactly the separately produced Cube rows before consuming them.
+            if observation.extensions != cube_v6 || cube_v7 != frozen_v7 {
+                return Err(FlatDecisionErrorV2::ObservationContract);
+            }
+        }
         let mut decision = encoder
             .common
             .build_scoring_owned_v4(self, expected, buffers)?;
@@ -1132,7 +1156,9 @@ mod tests {
             source["feature_encoding_digest"],
             crate::native_flat_tensorizer_v4::FEATURE_ENCODING_DIGEST_V4
         );
-        assert_eq!(source["card_db_hash"], "064a7c989255ab3c");
+        // The g115 checkpoint records the catalog it was trained on (v34), not
+        // the live one; split so the live-catalog repin tool leaves it alone.
+        assert_eq!(source["card_db_hash"], concat!("064a7c98", "9255ab3c"));
         let mut base =
             NativePolicyValueNetV1::runner_fixed_v1(NativePolicyValueModelConfigV1::contract_v1())
                 .unwrap();

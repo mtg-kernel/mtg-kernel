@@ -135,8 +135,35 @@ pub(crate) fn owned_draw_needs_choice(state: &GameState, player: PlayerId, count
     }
 }
 
+/// Whether an owned draw instruction of `count` printed draws must make
+/// its attempts one at a time: an attempt may need its drawer's replacement
+/// choice, or its first attempt may draw the drawer's first card this turn,
+/// a miracle card, while a later attempt remains. That card is revealed as
+/// it is drawn, before any later card is drawn (702.94a).
+pub(crate) fn owned_draw_needs_stage(state: &GameState, player: PlayerId, count: u32) -> bool {
+    owned_draw_needs_choice(state, player, count)
+        || (count > 0
+            && count.saturating_add(event::draw_instruction_extra(state, player, count)) > 1
+            && crate::eternal_legacy_e5b_v1::next_draw_may_offer_miracle(state, player))
+}
+
+/// Whether `player` may draw a miracle card as their first draw this turn
+/// after their library is shuffled: they have drawn no card this turn and
+/// own a miracle card that the shuffle can put on top.
+fn may_draw_miracle_after_shuffle(state: &GameState, player: PlayerId) -> bool {
+    let owner = &state.players[player.index()];
+    owner.draws_this_turn == 0
+        && owner
+            .library
+            .iter()
+            .chain(&owner.hand)
+            .chain(&owner.graveyard)
+            .any(|&card| crate::eternal_legacy_e5b_v1::miracle_cost(state, card).is_some())
+}
+
 /// Whether a synchronous program should run in the resumable interpreter
-/// so the affected player can choose a draw replacement.
+/// so the affected player can choose a draw replacement, or answer a
+/// miracle reveal before a later card is drawn.
 pub(crate) fn forces_resumable(
     state: &GameState,
     program: &EffectOp,
@@ -166,7 +193,7 @@ pub(crate) fn forces_resumable(
         op if !is_copy && *op == coveted_jewel_changes_hands() => {
             Some((ctx.controller.opponent(), 3))
         }
-        op if !is_copy && *op == paradoxical_outcome() => {
+        op if *op == paradoxical_outcome() => {
             // A return can change which Riddlers apply. Route for a possible
             // second attempt, then check the actual count after the batch.
             let possible_attempts = if ctx.targets.is_empty() { 0 } else { 2 };
@@ -175,15 +202,21 @@ pub(crate) fn forces_resumable(
         _ => owned_draws_v1::starting_draws(state, program, ctx),
     };
     let needs_choice = match starting_draws {
-        Some((drawer, count)) => owned_draw_needs_choice(state, drawer, count),
+        Some((drawer, count)) => owned_draw_needs_stage(state, drawer, count),
         None => {
-            draws(program)
+            (draws(program)
                 && [PlayerId::P0, PlayerId::P1]
                     .into_iter()
-                    .any(|player| may_need_draw_choice(state, player))
+                    .any(|player| may_need_draw_choice(state, player)))
+                // Echo shuffles both libraries before drawing seven.
+                || (*program == crate::eternal_legacy_e7a_v1::echo_of_eons()
+                    && [PlayerId::P0, PlayerId::P1]
+                        .into_iter()
+                        .any(|player| may_draw_miracle_after_shuffle(state, player)))
         }
     };
-    needs_choice && crate::effect::resumable_program_supported(program)
+    (needs_choice || crate::effect::program_may_draw_miracle(state, program, ctx))
+        && crate::effect::resumable_program_supported(program)
 }
 
 pub(crate) fn draw_may_need_choice(
@@ -208,8 +241,31 @@ pub(crate) fn drive_draws(
         let Some((kind, cards)) =
             replacement_options(state, continuation, drawer, &path, &continuation.frames)
         else {
+            owned_draws_v1::staged::note_attempt(state, continuation, &path, drawer);
             commit_resolution_draw(state, continuation, drawer, &path);
             count -= 1;
+            if !owned_draws_v1::draw_stage_matches(
+                state,
+                continuation,
+                drawer,
+                &path,
+                &continuation.frames,
+            ) && crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state).is_some()
+            {
+                // A printed draw stops through its authenticated remainder,
+                // which offers each later attempt's replacement again.
+                #[cfg(feature = "eternal-fixtures")]
+                if crate::effect::suspend_miracle_draw(state, continuation, drawer, &path, count) {
+                    return Ok(true);
+                }
+                if count > 0 {
+                    continuation.frames.push(EffectFrame::Program {
+                        op: EffectOp::DrawCards { player, count },
+                        path,
+                    });
+                }
+                return Ok(true);
+            }
             continue;
         };
         if count > 1 {
@@ -229,6 +285,11 @@ pub(crate) fn drive_draws(
             path,
             continuation.frames.clone(),
         );
+        #[cfg(feature = "eternal-fixtures")]
+        {
+            crate::effect::enter_printed_choice(state, continuation, &choice);
+            crate::effect::record_draw_replacement_choice(state, continuation, &choice, false);
+        }
         crate::eternal_cards_v1::e3::offer(continuation, choice);
         return Ok(true);
     }
@@ -533,6 +594,11 @@ pub(crate) fn finish_jace_or_hullbreacher(
     chosen: Option<EffectObjectBinding>,
 ) -> Result<(), String> {
     validate_jace_choice(state, pending, choice, &pending.frames)?;
+    #[cfg(feature = "eternal-fixtures")]
+    crate::effect::retain_legacy_draw_offer(state, pending, choice);
+    owned_draws_v1::staged::note_attempt(state, pending, &choice.path, choice.player);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::effect::record_draw_replacement_choice(state, pending, choice, true);
     let player = choice.player;
     if chosen.is_some() {
         // The chooser selected the other replacement. The ordinary commit
@@ -655,6 +721,36 @@ pub(crate) fn finish(
     }
 }
 
+/// After a replacement choice's draw: when the card drawn is its drawer's
+/// first this turn and has miracle, a printed draw stops through its
+/// authenticated remainder (702.94a), which takes over the rest of the
+/// instruction that the choice staged below it. An owned draw stage stops
+/// at its own staged next attempt instead.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn stop_after_choice_draw(
+    state: &mut GameState,
+    pending: &mut EffectContinuation,
+    drawer: PlayerId,
+    path: &[u16],
+) {
+    if crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state).is_none()
+        || owned_draws_v1::draw_stage_matches(state, pending, drawer, path, &pending.frames)
+    {
+        return;
+    }
+    let rest = match pending.frames.last() {
+        Some(EffectFrame::Program {
+            op: EffectOp::DrawCards { count, .. },
+            path: rest_path,
+        }) if rest_path.as_slice() == path => Some(*count),
+        _ => None,
+    };
+    let staged = rest.and_then(|_| pending.frames.pop());
+    if !crate::effect::suspend_miracle_draw(state, pending, drawer, path, rest.unwrap_or(0)) {
+        pending.frames.extend(staged);
+    }
+}
+
 /// Mills the card's dredge number, then returns it from the graveyard to
 /// its owner's hand. `false` (and nothing happens) if it can no longer
 /// dredge. `resolving` is the spell or ability whose resolution draws, held
@@ -747,23 +843,349 @@ fn drive_draw_step_draws(state: &mut GameState, player: PlayerId, mut remaining:
         }
         event::propose_draw_attempt(state, player);
         remaining -= 1;
+        if wait_for_miracle(state, player, remaining) {
+            return;
+        }
     }
+}
+
+/// A miracle card drawn as its owner's first draw this turn is revealed as
+/// it is drawn (702.94a), so the rest of a multi-card turn-based draw (Quantum
+/// Riddler's) waits for that reveal. The wait is the remaining count without
+/// a replacement choice (`dredge_draw` is `None`).
+fn wait_for_miracle(state: &mut GameState, player: PlayerId, remaining: u32) -> bool {
+    let Some(drawn) = crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state) else {
+        return false;
+    };
+    let Some((draw_at, _)) = crate::eternal_legacy_e5b_v1::first_miracle_draw_at(state, player)
+        .filter(|&(_, card)| card == drawn)
+    else {
+        return false;
+    };
+    if draw_step_needs_count_receipt(state, player) {
+        owned_draws_v1::record(
+            state,
+            owned_draws_v1::JournalV1::DrawStepMiracleV1 {
+                player,
+                draw_at,
+                remaining,
+            },
+        );
+    }
+    if remaining == 0 {
+        return false;
+    }
+    e7b_state(state).draw_step_remaining = super::OptionalRemainingV1(Some(remaining));
+    true
+}
+
+fn draw_step_needs_count_receipt(state: &GameState, player: PlayerId) -> bool {
+    event::draw_instruction_extra_at_hand_size(state, player, 1, 0) > 0
+}
+
+/// The rest of a turn-based draw waiting for a miracle reveal, if any.
+fn miracle_draw_step_wait(state: &GameState) -> Option<u32> {
+    read_state(state)
+        .filter(|e7b| e7b.dredge_draw.is_none())
+        .and_then(|e7b| e7b.draw_step_remaining.0)
+}
+
+/// Whether `event_history` holds an unresumed `DrawStepMiracleV1` receipt for
+/// `(player, draw_at)`.
+fn has_unresumed_draw_step_miracle(state: &GameState, player: PlayerId, draw_at: usize) -> bool {
+    let mut found = false;
+    for (at, entry) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::EternalOwnedDrawV1])
+    {
+        if at <= draw_at {
+            continue;
+        }
+        let event::CommittedEvent::EternalOwnedDrawV1 { journal } = entry else {
+            continue;
+        };
+        match **journal {
+            owned_draws_v1::JournalV1::DrawStepMiracleV1 {
+                player: recorded,
+                draw_at: draw,
+                ..
+            } if recorded == player && draw == draw_at => found = true,
+            owned_draws_v1::JournalV1::DrawStepMiracleResumedV1 {
+                player: recorded,
+                draw_at: draw,
+            } if recorded == player && draw == draw_at => return false,
+            _ => {}
+        }
+    }
+    found
+}
+
+fn hand_changed_since_upkeep(state: &GameState, player: PlayerId, before: usize) -> Option<bool> {
+    let history = &state.engine.event_history[..before];
+    let upkeep = history.iter().rposition(|entry| {
+        matches!(
+            entry,
+            event::CommittedEvent::UpkeepBegan { player: began } if *began == player
+        )
+    })?;
+    Some(history[upkeep + 1..].iter().any(|entry| {
+        matches!(
+            entry,
+            event::CommittedEvent::Draw { player: drawn, .. } if *drawn == player
+        ) || matches!(
+            entry,
+            event::CommittedEvent::ZoneChange { object, from, to, .. }
+                if (*from == Zone::Hand || *to == Zone::Hand)
+                    && state.objects.try_get(*object).is_some_and(|card| card.owner == player)
+        )
+    }))
+}
+
+/// Old snapshots did not publish an exact count. Accept only a first-attempt
+/// wait with no earlier hand change this turn; dredges and other hand changes
+/// make the old layout ambiguous, so current receipts replace this inference.
+fn legacy_expected_miracle_wait(
+    state: &GameState,
+    player: PlayerId,
+    draw_at: usize,
+) -> Option<u32> {
+    if hand_changed_since_upkeep(state, player, draw_at)? {
+        return None;
+    }
+    let hand_before = state.players[player.index()].hand.len().checked_sub(1)?;
+    let expected = event::draw_instruction_extra_at_hand_size(state, player, 1, hand_before);
+    (expected != 0).then_some(expected)
+}
+
+/// Authenticates a turn-based wait against the active player's first drawn
+/// Miracle and the engine's record of how many attempts were outstanding.
+pub(crate) fn validate_miracle_draw_step_wait(state: &GameState) -> Result<(), String> {
+    let remaining = miracle_draw_step_wait(state);
+    let invalid = || String::from("the draw step's remaining draws lost their miracle reveal");
+    let player = state.active_player;
+    let max_extra = event::draw_instruction_extra_at_hand_size(state, player, 1, 0);
+    if let Some(dredge_player) = read_state(state).and_then(|e7b| e7b.dredge_draw) {
+        let raw_remaining = read_state(state).and_then(|e7b| e7b.draw_step_remaining.0);
+        if dredge_player != player || state.step != crate::state::Step::Draw {
+            return Err(invalid());
+        }
+        let hand_changed =
+            hand_changed_since_upkeep(state, dredge_player, state.engine.event_history.len());
+        if hand_changed == Some(false) {
+            let hand_len = state.players[dredge_player.index()].hand.len();
+            let expected_total =
+                1 + event::draw_instruction_extra_at_hand_size(state, dredge_player, 1, hand_len);
+            let expected = (expected_total > 1).then_some(expected_total);
+            if raw_remaining != expected {
+                return Err(invalid());
+            }
+        } else if let Some(count) = raw_remaining {
+            let dredge_max =
+                1 + event::draw_instruction_extra_at_hand_size(state, dredge_player, 1, 0);
+            if count < 2 || count > dredge_max {
+                return Err(invalid());
+            }
+        }
+    }
+
+    // Never allow a live Miracle offer whose draw-step Miracle receipt has
+    // already been answered/resumed, in any step of the turn (CR 702.94a).
+    if let Some(crate::engine::Decision::ChooseEffectOption {
+        player: owner,
+        source,
+        ..
+    }) = crate::eternal_legacy_e5b_v1::pending_decision(state)
+    {
+        if let Some((offer_draw_at, _)) =
+            crate::eternal_legacy_e5b_v1::first_miracle_draw_at(state, owner)
+                .filter(|&(_, card)| card == source)
+        {
+            let already_resumed = state
+                .engine
+                .event_history
+                .of_kinds_v2(&[crate::event_history_v1::EventKindV1::EternalOwnedDrawV1])
+                .any(|(at, entry)| {
+                    at > offer_draw_at
+                        && matches!(
+                            entry,
+                            event::CommittedEvent::EternalOwnedDrawV1 { journal }
+                                if matches!(
+                                    **journal,
+                                    owned_draws_v1::JournalV1::DrawStepMiracleResumedV1 {
+                                        player: recorded,
+                                        draw_at: draw,
+                                    } if recorded == owner && draw == offer_draw_at
+                                )
+                        )
+                });
+            if already_resumed {
+                return Err(invalid());
+            }
+        }
+    }
+    let idle_draw_step = state.step == crate::state::Step::Draw
+        && state.stack.is_empty()
+        && state.engine.pending_effect.is_none();
+    let reveal = if idle_draw_step {
+        crate::eternal_legacy_e5b_v1::pending_decision(state).and_then(|decision| {
+            let crate::engine::Decision::ChooseEffectOption {
+                player: owner,
+                source,
+                ..
+            } = decision
+            else {
+                return None;
+            };
+            (owner == player)
+                .then(|| crate::eternal_legacy_e5b_v1::first_miracle_draw_at(state, player))?
+                .filter(|&(_, card)| card == source)
+        })
+    } else {
+        None
+    };
+
+    // Any unresumed non-zero draw-step Miracle receipt requires its active reveal
+    // to still be pending; clearing both the offer and remaining count cannot
+    // drop mandatory draws.
+    let mut unresumed_nonzero: Vec<(PlayerId, usize)> = Vec::new();
+    for (_, entry) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::EternalOwnedDrawV1])
+    {
+        let event::CommittedEvent::EternalOwnedDrawV1 { journal } = entry else {
+            continue;
+        };
+        match **journal {
+            owned_draws_v1::JournalV1::DrawStepMiracleV1 {
+                player: recorded,
+                draw_at: draw,
+                remaining: rec_rem,
+            } if rec_rem != 0 => {
+                if !unresumed_nonzero.contains(&(recorded, draw)) {
+                    unresumed_nonzero.push((recorded, draw));
+                }
+            }
+            owned_draws_v1::JournalV1::DrawStepMiracleResumedV1 {
+                player: recorded,
+                draw_at: draw,
+            } => {
+                unresumed_nonzero.retain(|&pair| pair != (recorded, draw));
+            }
+            _ => {}
+        }
+    }
+
+    let Some((draw_at, _)) = reveal else {
+        return if remaining.is_some() || !unresumed_nonzero.is_empty() {
+            Err(invalid())
+        } else {
+            Ok(())
+        };
+    };
+    if unresumed_nonzero
+        .iter()
+        .any(|&(rec_player, rec_at)| rec_player != player || rec_at != draw_at)
+    {
+        return Err(invalid());
+    }
+    let mut receipt = None;
+    let mut duplicate_receipt = false;
+    let mut resumed = false;
+    for (at, entry) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::EternalOwnedDrawV1])
+    {
+        if at <= draw_at {
+            continue;
+        }
+        let event::CommittedEvent::EternalOwnedDrawV1 { journal } = entry else {
+            continue;
+        };
+        match **journal {
+            owned_draws_v1::JournalV1::DrawStepMiracleV1 {
+                player: recorded,
+                draw_at: draw,
+                remaining: rec_rem,
+            } if recorded == player && draw == draw_at => {
+                if rec_rem > max_extra {
+                    return Err(invalid());
+                }
+                duplicate_receipt |= receipt.replace(rec_rem).is_some();
+            }
+            owned_draws_v1::JournalV1::DrawStepMiracleResumedV1 {
+                player: recorded,
+                draw_at: draw,
+            } if recorded == player && draw == draw_at => resumed = true,
+            _ => {}
+        }
+    }
+    let replacement_pending = read_state(state).is_some_and(|e7b| e7b.dredge_draw.is_some());
+    if replacement_pending
+        || state.players[player.index()].draws_this_turn != 1
+        || duplicate_receipt
+        || resumed
+    {
+        return Err(invalid());
+    }
+    let valid = if let Some(recorded) = receipt {
+        remaining == (recorded != 0).then_some(recorded)
+    } else {
+        remaining == legacy_expected_miracle_wait(state, player, draw_at)
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Continues a turn-based draw once its miracle reveal is answered.
+pub(crate) fn resume_draw_step_after_miracle(state: &mut GameState) {
+    if crate::eternal_legacy_e5b_v1::pending_decision(state).is_some() {
+        return;
+    }
+    let player = state.active_player;
+    let remaining = miracle_draw_step_wait(state);
+    let draw_at = crate::eternal_legacy_e5b_v1::first_miracle_draw_at(state, player)
+        .map(|(draw_at, _)| draw_at);
+    if let Some(draw_at) = draw_at {
+        if remaining.is_some() || has_unresumed_draw_step_miracle(state, player, draw_at) {
+            owned_draws_v1::record(
+                state,
+                owned_draws_v1::JournalV1::DrawStepMiracleResumedV1 { player, draw_at },
+            );
+        }
+    }
+    let Some(remaining) = remaining else {
+        return;
+    };
+    e7b_state(state).draw_step_remaining = super::OptionalRemainingV1(None);
+    drive_draw_step_draws(state, player, remaining);
 }
 
 /// The draw step's draw: whether `player` has (or will reach across extra
 /// draws such as Quantum Riddler's) a dredge or competing draw-replacement
 /// choice, so the draw runs through the resumable turn-draw driver.
 pub(crate) fn defer_draw_step_draw(state: &mut GameState, player: PlayerId) -> bool {
-    if !owned_draw_needs_choice(state, player, 1) {
+    let total = 1 + event::draw_instruction_extra(state, player, 1);
+    if !(owned_draw_needs_choice(state, player, 1)
+        || (total > 1 || draw_step_needs_count_receipt(state, player))
+            && crate::eternal_legacy_e5b_v1::next_draw_may_offer_miracle(state, player))
+    {
         return false;
     }
-    let total = 1 + event::draw_instruction_extra(state, player, 1);
     drive_draw_step_draws(state, player, total);
     true
 }
 
+/// Whether the draw step's draw is waiting for a replacement choice or a
+/// miracle reveal.
 pub(crate) fn draw_step_pending(state: &GameState) -> bool {
-    read_state(state).is_some_and(|e7b| e7b.dredge_draw.is_some())
+    read_state(state)
+        .is_some_and(|e7b| e7b.dredge_draw.is_some() || e7b.draw_step_remaining.0.is_some())
 }
 
 /// The pending draw-step replacement choice (dredge or Jace vs Hullbreacher),
@@ -833,8 +1255,9 @@ pub(crate) fn answer_pending_decision(state: &mut GameState, option: u16) -> Res
             }
         }
     }
-    if remaining > 1 {
-        drive_draw_step_draws(state, player, remaining - 1);
+    let later = remaining.saturating_sub(1);
+    if !wait_for_miracle(state, player, later) && later != 0 {
+        drive_draw_step_draws(state, player, later);
     }
     Ok(true)
 }

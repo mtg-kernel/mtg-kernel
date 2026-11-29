@@ -119,12 +119,16 @@ fn inference_only_episode() -> Result<ExpandedEpisodeV1, String> {
         postboard: false,
         max_physical_decisions: 100,
         max_policy_steps: 100,
+        cube_flat_action_contract: false,
+        flat_v9: false,
+        max_stack_objects: None,
         runtime_rules: None,
         reset: None,
         opening: None,
         mulligan_modes: None,
         priority_windows: None,
         london_keep_offset: None,
+        deck_format: None,
     })
 }
 

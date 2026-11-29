@@ -1342,6 +1342,499 @@ fn sage_of_the_skies_copies_itself_if_you_cast_another_spell_this_turn() {
     );
 }
 
+/// Census stop `InvalidEffectContinuation` (cube fence, 2026-11-24): a spell
+/// or ability that targets the token the Sage's copy became halted the
+/// engine, because the token kept its spell-copy provenance, which the stack
+/// target contract accepts only on the stack.
+#[test]
+fn sage_of_the_skies_token_copy_is_an_ordinary_target() {
+    let mut state = plains();
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    cast_and_resolve(&mut state, bolt, &[ManaColor::R], 0, &[Target::Player(P1)]);
+    let sage = put(&mut state, P0, "Sage of the Skies", Zone::Hand);
+    cast_and_resolve(&mut state, sage, &[ManaColor::W], 2, &[]);
+    let token = named(&state, P0, "Sage of the Skies")
+        .into_iter()
+        .find(|&object| state.objects.get(object).v4.is_token)
+        .expect("the copy became a token");
+
+    // The opponent bolts the token: it dies and ceases to exist.
+    opponent_bolts(&mut state, Target::Object(token));
+    settled(&mut state);
+    assert_eq!(named(&state, P0, "Sage of the Skies"), vec![sage]);
+
+    // P0 bolts the Sage card itself as before.
+    let second = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    cast_and_resolve(
+        &mut state,
+        second,
+        &[ManaColor::R],
+        0,
+        &[Target::Object(sage)],
+    );
+    assert_eq!(zone(&state, sage), Zone::Graveyard);
+}
+
+/// The token copy as the target of a spell that resolves while it is still
+/// there, and of a spell whose target left before it resolved.
+#[test]
+fn sage_of_the_skies_token_copy_exiled_in_response_leaves_a_stale_target() {
+    let mut state = plains();
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    cast_and_resolve(&mut state, bolt, &[ManaColor::R], 0, &[Target::Player(P1)]);
+    let sage = put(&mut state, P0, "Sage of the Skies", Zone::Hand);
+    cast_and_resolve(&mut state, sage, &[ManaColor::W], 2, &[]);
+    let token = named(&state, P0, "Sage of the Skies")
+        .into_iter()
+        .find(|&object| state.objects.get(object).v4.is_token)
+        .expect("the copy became a token");
+    // The opponent's Bolt targets the token; in response P0 exiles it with
+    // Swords to Plowshares, so the Bolt's target is gone when it resolves.
+    let their_bolt = opponent_bolts(&mut state, Target::Object(token));
+    let swords = put(&mut state, P0, "Swords to Plowshares", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, swords, &[Target::Object(token)]);
+    settled(&mut state);
+    assert_eq!(named(&state, P0, "Sage of the Skies"), vec![sage]);
+    assert_eq!(zone(&state, their_bolt), Zone::Graveyard);
+    assert_eq!(life(&state, P0), 20 + 2, "the token's power, from Swords");
+}
+
+/// P0 casts a Lightning Bolt at P1, then Sage of the Skies: the Sage and its
+/// token copy are on the battlefield. Returns (the Sage card, the token).
+fn sage_and_token(state: &mut GameState) -> (ObjectId, ObjectId) {
+    let bolt = put(state, P0, "Lightning Bolt", Zone::Hand);
+    cast_and_resolve(state, bolt, &[ManaColor::R], 0, &[Target::Player(P1)]);
+    let sage = put(state, P0, "Sage of the Skies", Zone::Hand);
+    cast_and_resolve(state, sage, &[ManaColor::W], 2, &[]);
+    let token = named(state, P0, "Sage of the Skies")
+        .into_iter()
+        .find(|&object| state.objects.get(object).v4.is_token)
+        .expect("the copy became a token");
+    (sage, token)
+}
+
+/// Swift Reconfiguration makes either Sage an artifact that Saheeli can copy over.
+fn reconfigure_and_copy(state: &mut GameState, host: ObjectId) {
+    let swift = put(state, P0, "Swift Reconfiguration", Zone::Hand);
+    cast_and_resolve(state, swift, &[ManaColor::W], 0, &[Target::Object(host)]);
+    let saheeli = put(state, P0, "Saheeli, Sublime Artificer", Zone::Hand);
+    cast_and_resolve(state, saheeli, &[ManaColor::U, ManaColor::R], 1, &[]);
+    let creature = put(state, P0, "Jackal Pup", Zone::Battlefield);
+    activate(
+        state,
+        saheeli,
+        0,
+        &[Target::Object(host), Target::Object(creature)],
+    );
+    settled(state);
+    assert_eq!(state.objects.get(host).card_def, id("Jackal Pup"));
+}
+
+/// Review round 1, finding 3: Chain Lightning cast with escape through
+/// Underworld Breach offers its copy (the escape payment's exiled cards are
+/// the parent's own paid costs; the copy carries none).
+#[test]
+fn chain_lightning_escaped_through_underworld_breach_offers_its_copy() {
+    let mut state = plains();
+    put(&mut state, P0, "Underworld Breach", Zone::Battlefield);
+    let chain = put(&mut state, P0, "Chain Lightning", Zone::Graveyard);
+    for _ in 0..3 {
+        put(&mut state, P0, "Plains", Zone::Graveyard);
+    }
+    put(&mut state, P1, "Mountain", Zone::Battlefield);
+    put(&mut state, P1, "Mountain", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::R], 0);
+    assert!(castable(&mut state, chain));
+    act(&mut state, Action::CastSpell(chain));
+    let mut offered = false;
+    let mut copied = false;
+    settle_with(&mut state, |state, decision| match decision {
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Player(P1)) && !offered =>
+        {
+            Action::ChooseTarget(Target::Player(P1))
+        }
+        Decision::ChooseSpellCopyPayment { player, .. } if player == P1 => {
+            offered = true;
+            Action::ChooseSpellCopyPayment(true)
+        }
+        Decision::ChooseSpellCopyPayment { .. } => Action::ChooseSpellCopyPayment(false),
+        Decision::ChooseEffectOption { .. } if offered => Action::ChooseEffectOption(1),
+        Decision::ChooseSpellCopyRetarget { .. } => {
+            let copy = state.stack.last().expect("the copy");
+            assert!(copy.is_copy);
+            assert!(copy.v4.paid_cost_refs.is_empty(), "the copy paid nothing");
+            assert!(copy.discarded.is_empty());
+            copied = true;
+            Action::ChooseSpellCopyRetarget(true)
+        }
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Player(P0)) =>
+        {
+            Action::ChooseTarget(Target::Player(P0))
+        }
+        other => first_answer(other),
+    });
+    assert!(offered, "the copy was offered");
+    assert!(copied, "the copy was made");
+    assert_eq!(life(&state, P1), 17);
+    assert_eq!(life(&state, P0), 17, "the copy hit P0");
+    assert_eq!(state.exile.len(), 3, "the escape cost exiled three cards");
+}
+
+/// Wrenn and Six's emblem: "Instant and sorcery cards in your graveyard have
+/// retrace."
+fn retrace_emblem(state: &mut GameState) {
+    let player = state.active_player;
+    let wrenn = put(state, player, "Wrenn and Six", Zone::Hand);
+    pool(state, player, &[ManaColor::R, ManaColor::G], 0);
+    cast(state, wrenn, &[]);
+    settled(state);
+    mtg_kernel::planeswalker_v1::change_loyalty(state, wrenn, 4);
+    activate(state, wrenn, 2, &[]);
+    settled(state);
+}
+
+/// Chain Lightning cast with retrace (the discarded land is a route-owned
+/// paid cost) offers its copy.
+#[test]
+fn chain_lightning_retraced_with_the_wrenn_and_six_emblem_offers_its_copy() {
+    let mut state = plains();
+    retrace_emblem(&mut state);
+    let chain = put(&mut state, P0, "Chain Lightning", Zone::Graveyard);
+    let land = put(&mut state, P0, "Mountain", Zone::Hand);
+    put(&mut state, P1, "Mountain", Zone::Battlefield);
+    put(&mut state, P1, "Mountain", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::R], 0);
+    assert!(castable(&mut state, chain));
+    act(&mut state, Action::CastSpell(chain));
+    let mut offered = false;
+    let mut copied = false;
+    settle_with(&mut state, |state, decision| match decision {
+        // P1 pays for one copy, keeping its target (P1); the copy's own
+        // offer is declined.
+        Decision::ChooseSpellCopyPayment { player, .. } => {
+            assert_eq!(player, P1);
+            let pay = !offered;
+            offered = true;
+            Action::ChooseSpellCopyPayment(pay)
+        }
+        Decision::ChooseEffectOption { .. } if offered => Action::ChooseEffectOption(1),
+        Decision::ChooseSpellCopyRetarget { .. } => {
+            let copy = state.stack.last().expect("the copy");
+            assert!(copy.is_copy);
+            assert!(copy.v4.paid_cost_refs.is_empty(), "the copy paid nothing");
+            assert!(copy.discarded.is_empty());
+            copied = true;
+            Action::ChooseSpellCopyRetarget(false)
+        }
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Player(P1)) =>
+        {
+            Action::ChooseTarget(Target::Player(P1))
+        }
+        other => first_answer(other),
+    });
+    assert!(offered, "the copy was offered");
+    assert!(copied, "the copy was made");
+    assert_eq!(life(&state, P1), 14, "the spell and its copy");
+    assert_eq!(zone(&state, land), Zone::Graveyard, "discarded for retrace");
+    assert_eq!(zone(&state, chain), Zone::Graveyard);
+}
+
+/// Review round 3, finding 2: with an opponent's Dauthi Voidwalker, the land
+/// discarded for retrace is exiled instead of put into the graveyard (a
+/// replacement, 614.6). It is still the retrace cast's paid land, and Chain
+/// Lightning still offers its copy without halting the game.
+#[test]
+fn chain_lightning_retraced_under_dauthi_voidwalker_offers_its_copy() {
+    let mut state = plains();
+    retrace_emblem(&mut state);
+    put(&mut state, P1, "Dauthi Voidwalker", Zone::Battlefield);
+    let chain = put(&mut state, P0, "Chain Lightning", Zone::Graveyard);
+    let land = put(&mut state, P0, "Mountain", Zone::Hand);
+    put(&mut state, P1, "Mountain", Zone::Battlefield);
+    put(&mut state, P1, "Mountain", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::R], 0);
+    assert!(castable(&mut state, chain));
+    act(&mut state, Action::CastSpell(chain));
+    let mut offered = false;
+    let mut copied = false;
+    settle_with(&mut state, |state, decision| match decision {
+        Decision::ChooseSpellCopyPayment { player, .. } => {
+            assert_eq!(player, P1);
+            assert_eq!(zone(state, land), Zone::Exile, "Dauthi exiled the discard");
+            let pay = !offered;
+            offered = true;
+            Action::ChooseSpellCopyPayment(pay)
+        }
+        Decision::ChooseEffectOption { .. } if offered => Action::ChooseEffectOption(1),
+        Decision::ChooseSpellCopyRetarget { .. } => {
+            copied = true;
+            Action::ChooseSpellCopyRetarget(false)
+        }
+        Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Player(P1)) =>
+        {
+            Action::ChooseTarget(Target::Player(P1))
+        }
+        Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&land) => {
+            Action::ChooseCostTarget(land)
+        }
+        other => first_answer(other),
+    });
+    assert!(offered, "the copy was offered");
+    // `settle` refuses a halted game, so the game did not halt.
+    assert!(copied, "the copy was made");
+    assert_eq!(life(&state, P1), 14, "the spell and its copy");
+    assert_eq!(
+        zone(&state, land),
+        Zone::Exile,
+        "discarded for retrace, then exiled"
+    );
+    assert_eq!(
+        zone(&state, chain),
+        Zone::Exile,
+        "Dauthi exiles it as it leaves the stack"
+    );
+}
+
+/// Census stop `InvalidEffectContinuation` (cube fence, 2026-11-24, Chain
+/// Lightning games 4247, 9248): a Chain Lightning cast with flashback (here
+/// Snapcaster Mage's) halted as it offered its copy, because the copy
+/// continuation accepted only a parent cast from hand. The copy offer is the
+/// same whatever way the spell was cast (707.10), and the flashback card is
+/// exiled as it leaves the stack.
+#[test]
+fn chain_lightning_cast_with_flashback_offers_its_copy_and_is_exiled() {
+    for pay in [false, true] {
+        let mut state = plains();
+        let chain = put(&mut state, P0, "Chain Lightning", Zone::Graveyard);
+        let snapcaster = put(&mut state, P0, "Snapcaster Mage", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U], 1);
+        cast(&mut state, snapcaster, &[]);
+        settle_choosing(&mut state, chain);
+        pool(&mut state, P0, &[ManaColor::R], 0);
+        put(&mut state, P1, "Mountain", Zone::Battlefield);
+        put(&mut state, P1, "Mountain", Zone::Battlefield);
+        cast(&mut state, chain, &[Target::Player(P1)]);
+        let mut offered = false;
+        settle_with(&mut state, |_, decision| match decision {
+            Decision::ChooseSpellCopyPayment { player, .. } if player == P1 => {
+                offered = true;
+                Action::ChooseSpellCopyPayment(pay)
+            }
+            // P0 cannot pay for a copy of the copy.
+            Decision::ChooseSpellCopyPayment { .. } => Action::ChooseSpellCopyPayment(false),
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            Decision::ChooseSpellCopyRetarget { .. } => Action::ChooseSpellCopyRetarget(true),
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Player(P0)) =>
+            {
+                Action::ChooseTarget(Target::Player(P0))
+            }
+            other => first_answer(other),
+        });
+        assert!(offered, "the copy was offered");
+        assert_eq!(life(&state, P1), 17);
+        assert_eq!(zone(&state, chain), Zone::Exile, "flashback exiles it");
+        if pay {
+            assert_eq!(life(&state, P0), 17, "the copy hit P0");
+        } else {
+            assert_eq!(life(&state, P0), 20);
+        }
+    }
+}
+
+#[test]
+fn sage_of_the_skies_token_remains_a_bolt_target_after_saheeli_copies_over_its_parent() {
+    let mut state = plains();
+    let (sage, token) = sage_and_token(&mut state);
+    reconfigure_and_copy(&mut state, sage);
+    let bolt = opponent_bolts(&mut state, Target::Object(token));
+    settled(&mut state);
+    assert_eq!(zone(&state, bolt), Zone::Graveyard);
+    assert!(!state.players[0].battlefield.contains(&token));
+    assert_eq!(zone(&state, sage), Zone::Battlefield);
+}
+
+#[test]
+fn sage_of_the_skies_token_copied_by_saheeli_uses_its_current_target_types() {
+    let mut state = plains();
+    let (sage, token) = sage_and_token(&mut state);
+    reconfigure_and_copy(&mut state, token);
+    let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::R], 0);
+    let targets = cast_targets(&state, bolt);
+    assert!(targets.contains(&Target::Object(sage)));
+    assert!(
+        !targets.contains(&Target::Object(token)),
+        "the enchanted token is a noncreature Vehicle"
+    );
+    let disenchant = put(&mut state, P0, "Disenchant", Zone::Hand);
+    cast_and_resolve(
+        &mut state,
+        disenchant,
+        &[ManaColor::W],
+        1,
+        &[Target::Object(token)],
+    );
+    assert!(!state.players[0].battlefield.contains(&token));
+    assert_eq!(zone(&state, sage), Zone::Battlefield);
+}
+
+/// Attaches P0's `equipment` to `creature` through its equip ability, paying
+/// with `generic` colorless mana.
+fn equip(state: &mut GameState, equipment: ObjectId, creature: ObjectId, generic: u8) {
+    pool(state, P0, &[], generic);
+    let (_, abilities) = priority(state);
+    let index = abilities
+        .iter()
+        .filter(|(source, _)| *source == equipment)
+        .map(|&(_, index)| index)
+        .find(|&index| {
+            let mut probe = state.clone();
+            act(&mut probe, Action::ActivateAbility(equipment, index));
+            matches!(
+                next(&mut probe),
+                Decision::ChooseTargets { ref legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(creature))
+            )
+        })
+        .expect("an equip ability that can target the creature");
+    activate(state, equipment, index, &[Target::Object(creature)]);
+    settled(state);
+    assert_eq!(
+        state
+            .objects
+            .get(equipment)
+            .v4
+            .attached_to
+            .map(|link| link.object),
+        Some(creature),
+        "equipped"
+    );
+}
+
+/// Review round 1, finding 2: the Sage's token copy as the host of an
+/// Equipment's trigger. Skullclamp's "whenever equipped creature dies" draws
+/// two when the equipped token dies.
+#[test]
+fn sage_of_the_skies_token_copy_equipped_with_skullclamp_dies_and_draws_two() {
+    let mut state = plains();
+    let (_, token) = sage_and_token(&mut state);
+    let clamp = put(&mut state, P0, "Skullclamp", Zone::Battlefield);
+    equip(&mut state, clamp, token, 1);
+    assert_eq!(power_toughness(&state, token), (3, 2));
+    let hand = hand_size(&state, P0);
+    opponent_bolts(&mut state, Target::Object(token));
+    settled(&mut state);
+    assert!(
+        named(&state, P0, "Sage of the Skies").len() == 1,
+        "the token died"
+    );
+    assert_eq!(hand_size(&state, P0), hand + 2, "Skullclamp drew two");
+}
+
+/// The token copy as an attacker with lifelink and as the host of Umezawa's
+/// Jitte's combat damage trigger.
+#[test]
+fn sage_of_the_skies_token_copy_attacks_with_lifelink_and_charges_jitte() {
+    let mut state = plains();
+    let (_, token) = sage_and_token(&mut state);
+    state.objects.get_mut(token).summoning_sick = false;
+    let jitte = put(&mut state, P0, "Umezawa's Jitte", Zone::Battlefield);
+    equip(&mut state, jitte, token, 2);
+    let (p0_life, p1_life) = (life(&state, P0), life(&state, P1));
+    attack_with(&mut state, vec![token], |_, _| None);
+    assert_eq!(life(&state, P1), p1_life - 2, "the token's combat damage");
+    assert_eq!(life(&state, P0), p0_life + 2, "lifelink");
+    assert_eq!(state.objects.get(jitte).counters.charge, 2, "Jitte charged");
+}
+
+/// Review round 1, finding 2: the token copy as the SOURCE of an activated
+/// ability. Agatha's Soul Cauldron exiles a Devoted Druid card and puts its
+/// +1/+1 counter on the token, which then has the Druid's untap ability; its
+/// stack item names the token as its source incarnation.
+#[test]
+fn sage_of_the_skies_token_copy_activates_an_ability_from_agathas_soul_cauldron() {
+    let mut state = plains();
+    let (_, token) = sage_and_token(&mut state);
+    let cauldron = put(&mut state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
+    let card = put(&mut state, P1, "Devoted Druid", Zone::Graveyard);
+    next(&mut state);
+    act(&mut state, Action::ActivateAbility(cauldron, 0));
+    let mut wanted = [Target::Object(card), Target::Object(token)].into_iter();
+    for _ in 0..40 {
+        match next(&mut state) {
+            Decision::ChooseTargets { .. } => {
+                let target = wanted.next().expect("a target");
+                act(&mut state, Action::ChooseTarget(target));
+            }
+            Decision::ChooseEffectTargets { .. } => {
+                let target = wanted.next().expect("a target");
+                act(&mut state, Action::ChooseEffectTarget(target));
+            }
+            Decision::CastSpellOrPass { .. }
+                if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+            {
+                break
+            }
+            Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),
+            other => act(&mut state, first_answer(other)),
+        }
+    }
+    assert_eq!(zone(&state, card), Zone::Exile);
+    assert_eq!(state.objects.get(token).counters.plus1_plus1, 1);
+    state.priority_player = P0;
+    let borrowed = priority(&mut state)
+        .1
+        .into_iter()
+        .filter(|&(source, _)| source == token)
+        .map(|(_, index)| index)
+        .min()
+        .expect("the token has the Druid's untap ability");
+    state.objects.get_mut(token).tapped = true;
+    activate(&mut state, token, borrowed, &[]);
+    settle_first(&mut state);
+    assert!(
+        !state.objects.get(token).tapped,
+        "the borrowed ability untapped the token"
+    );
+    let counters = state.objects.get(token).counters;
+    assert!(
+        counters.minus1_minus1 == 1 || counters.plus1_plus1 == 0,
+        "the cost was paid: {counters:?}"
+    );
+}
+
+/// The Sage of the Skies token copy through the schema 5 public session: a
+/// white deck of Sages, Bolts and Swords to Plowshares, both seats, ranked and
+/// random policies; every game ends naturally.
+#[test]
+fn sage_of_the_skies_token_copies_finish_public_sessions_both_seats() {
+    let sages = deck(&[
+        ("Plateau", 8),
+        ("Plains", 5),
+        ("Mountain", 4),
+        ("Sage of the Skies", 8),
+        ("Lightning Bolt", 6),
+        ("Swords to Plowshares", 5),
+        ("Mox Pearl", 2),
+        ("Skullclamp", 2),
+    ]);
+    for (pair, first_seed) in [([sages.clone(), sages.clone()], 0x5A6E_0000_u64)] {
+        for seed in first_seed..first_seed + 6 {
+            for policy in [Policy::Ranked, Policy::Random(seed + 0x100)] {
+                let game = play_observed(pair.clone(), None, seed, policy, &mut |_, _| {});
+                let replay = play_observed(pair.clone(), None, seed, policy, &mut |_, _| {});
+                assert_eq!(game.transcript_sha256, replay.transcript_sha256);
+            }
+        }
+    }
+}
+
 #[test]
 fn sage_of_the_skies_does_not_copy_itself_as_your_first_spell_of_the_turn() {
     // Nothing cast before, and an opponent's spell does not count.

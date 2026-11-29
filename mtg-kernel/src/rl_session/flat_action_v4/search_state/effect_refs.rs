@@ -459,6 +459,8 @@ impl Scan<'_> {
     fn f(&self, f: &EffectFrame) -> bool {
         use EffectFrame::*;
         match f {
+            #[cfg(feature = "eternal-fixtures")]
+            MiracleDrawRemainderV1 { drawn, .. } => self.b(drawn),
             GenesisWaveV1 { choice, cards } => {
                 !matches!(
                     self.scope,
@@ -997,6 +999,7 @@ impl Scan<'_> {
                             ..
                         } => self.fs(expected_remaining_frames),
                         Generic => false,
+                        ChooseTextColorWordV1 { .. } => true,
                         CrystalPreventionV1 { .. } => true,
                         CreatureChoiceV1 {
                             kind,
@@ -1932,6 +1935,8 @@ fn conflicts_in_scope(
             | FiendArtisanSearchStartedV1 { .. }
             | FiendArtisanSearchFinishedV1 { .. }
             | FiendArtisanConsumerReceiptV1 { .. }
+            | CastLifeXPaidV1 { .. }
+            | CopyEntryProvenanceV1 { .. }
             | SpellCopyCostPaidV1 { .. } => true,
             DrakeJournalV1 { .. }
             | DrakeHistoryRefV1 { .. }
@@ -2120,6 +2125,12 @@ fn conflicts_in_scope(
                 s.raw(source.source) || source.attached_to.is_some_and(|link| s.raw(link.object))
             }
             InitiativeTrigger { binding } => s.raw(binding.source.source),
+            // The suspended draw's hand card, which its pending frame binds.
+            MiracleDrawSuspendedV1 { drawn, .. } => s.raw(drawn.object),
+            MiracleDrawResumedV1 { .. } => false,
+            // The waiting discard's bound hand, which its pending discard binds.
+            ResolutionDiscardWaitsV1 { hand, .. } => hand.iter().any(|link| s.raw(link.object)),
+            ResolutionDrawChoiceOfferedV1 { .. } | ResolutionDrawChoiceAnsweredV1 { .. } => false,
             MonarchTrigger { binding } => s.raw(binding.source.source),
             KrenkoPaidV1 { .. }
             | KrenkoPaymentInputV1 { .. }
@@ -2246,6 +2257,7 @@ fn conflicts_in_scope(
             | HarvesterCommitReceiptV1 { .. }
             | EtaliPrimalStormReceiptV1 { .. }
             | LinkedExileDepartureV1 { .. }
+            | CopyProducerAbilityPublishedV1 { .. }
             | TwinflameReplacementInputV38 {..} | TwinflameReplacementOperationV38 {..} | TwinflameDamagePreparationV38 {..} | TwinflameCombatPublishedV38 {..} | TwinflameCombatInputV38 {..} | TwinflameCombatOperationV38 {..} | TwinflameDynamicDamageSampleV38 {..} | TwinflameFieryCaptureV38 {..} | TwinflameFieryFinishedV38 {..}
             | InspirationResolutionInputV1 { .. } | InspirationResolutionOperationV1 { .. }
                 | InspirationEngineDepartureV1 { .. } | FaebloomJournalV43 { .. }

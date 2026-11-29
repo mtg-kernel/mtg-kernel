@@ -44,6 +44,17 @@ pub(crate) fn removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64
     removal_timestamp_with(state, host, true)
 }
 
+/// Whether `host` currently has a creature ability-removal effect other than
+/// Dress Down (Aura override, Standard creature removal, or Oko Elk).
+#[cfg_attr(not(feature = "standard-magezero-fixtures"), allow(dead_code))]
+pub(crate) fn has_non_dress_down_ability_removal(state: &GameState, host: ObjectId) -> bool {
+    creature_override(state, host)
+        .is_some_and(|(characteristics, _)| characteristics.loses_abilities)
+        || crate::standard_creatures_v1::removal_timestamp(state, host).is_some()
+        || (cfg!(feature = "eternal-fixtures")
+            && crate::eternal_e5a_v1::statics::removal_timestamp(state, host).is_some())
+}
+
 /// The latest effect that also removes abilities other effects granted
 /// `host`, those with earlier timestamps (613.7). A land-type setter
 /// (Harbinger of the Seas, the moons) is left out: under 305.7 the land loses
@@ -403,6 +414,32 @@ pub(crate) fn animation(
     own.into_iter()
         .chain(attached)
         .max_by_key(|(_, timestamp)| *timestamp)
+}
+
+/// Effective color mask of an active `CardDef::animation` at `timestamp`,
+/// honoring any color-word change captured when the animating ability resolved
+/// (Treetop Village, Ghitu Encampment, CR 611.2c).
+pub(crate) fn animation_color_mask(
+    state: &GameState,
+    id: ObjectId,
+    animation: crate::card_def::AnimationDef,
+    timestamp: u64,
+) -> Option<u8> {
+    if animation.colors.is_empty() {
+        return None;
+    }
+    if state
+        .objects
+        .try_get(id)
+        .and_then(|object| object.v4.animation_timestamp)
+        == Some(timestamp)
+    {
+        if let Some(mask) = crate::text_color_change_v1::animation_color_mask(state, id, timestamp)
+        {
+            return Some(mask);
+        }
+    }
+    Some(crate::card_def::mana_colors_mask(animation.colors))
 }
 
 /// Layer 7b settings use timestamps. Characteristic-defining abilities (7a)

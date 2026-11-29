@@ -165,8 +165,10 @@ pub(crate) fn copy_snapshot_legal_targets(
         .v4
         .source_contract
         .ok_or("copy snapshot source missing")?;
+    let spec = spell.v4.target_spec.ok_or("copy target spec missing")?;
+    let x_bounded = is_x_bounded_creature_slot(state, spell.source, spec, prefix.len());
     Ok(legal_targets_for_controller_from_source(
-        spell.v4.target_spec.ok_or("copy target spec missing")?,
+        spec,
         prefix,
         controller,
         Some(TargetingSource {
@@ -180,9 +182,19 @@ pub(crate) fn copy_snapshot_legal_targets(
             power_lki: None,
             other_than: None,
             original_source_incarnation_only: false,
+            text_color_origin: None,
         }),
         state,
-    ))
+    )
+    .into_iter()
+    .filter(|target| {
+        !x_bounded
+            || !matches!(
+                target,
+                Target::Object(o) if object_mana_value(state, *o) > spell.v4.x_value
+            )
+    })
+    .collect())
 }
 
 /// Target identity follows CR 400.7, not mutable controller metadata or just
@@ -503,6 +515,13 @@ fn materialize_validated_copy_snapshot(
     contracts: Vec<StackTargetContractV4>,
     owner: Option<effect::thousand_year_storm_v1::targets::CopyOwnerV1>,
 ) -> Result<(), String> {
+    if crate::text_color_change_v1::refuse_copied_capture(
+        state,
+        spell.v4.stack_item_id,
+        spell.source,
+    ) {
+        return Err("copying a stack item with a captured color-word change is unsupported".into());
+    }
     let origin = spell.v4.source_contract.ok_or("copy source missing")?;
     let source = state.objects.push(crate::state::GameObject {
         card_def: origin.card_def,

@@ -943,8 +943,9 @@ pub(crate) fn retrace_permission(state: &GameState, object: ObjectId, holder: Pl
 
 /// Whether casting the graveyard incarnation (`object`, `zone_change_count`)
 /// is a retrace cast: retrace allows it and no other permission does (a
-/// card another permission allows is cast without the land discard).
-fn retrace_cast(
+/// card another permission allows is cast without the land discard). Read
+/// at announcement; the cast then records `SpellCastRouteV4::RetraceV1`.
+pub(crate) fn retrace_cast(
     state: &GameState,
     object: ObjectId,
     holder: PlayerId,
@@ -2243,7 +2244,19 @@ pub(crate) fn finish_selection(
     }
     match kind {
         E7bChoiceV1::DredgeV1 => {
+            #[cfg(feature = "eternal-fixtures")]
+            crate::effect::retain_legacy_draw_offer(state, continuation, choice);
+            crate::eternal_cards_v1::owned_draws_v1::staged::note_attempt(
+                state,
+                continuation,
+                &choice.path,
+                player,
+            );
+            #[cfg(feature = "eternal-fixtures")]
+            crate::effect::record_draw_replacement_choice(state, continuation, choice, true);
             dredge::finish(state, continuation, choice, chosen);
+            #[cfg(feature = "eternal-fixtures")]
+            dredge::stop_after_choice_draw(state, continuation, player, &choice.path);
             Ok(false)
         }
         E7bChoiceV1::JaceOrHullbreacherV1 => {

@@ -18,13 +18,18 @@
 
 use crate::card_def::{card_id_by_name, CardDef, Subtype, CARD_DEFS};
 use crate::effect::{EffectOp, LibraryCardFilter};
-use crate::limited_session_v1::LimitedJsonlServerV1;
+use crate::limited_session_v1::{
+    CustomCardCountV1, CustomDeckV1, LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedRequestV1,
+};
 use crate::mana::{ManaColor, Pip};
+use crate::rl_session::RlSessionTerminalV1;
 use crate::state::{SplitMix64, Zone};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Seats at the table.
 pub const SEATS: usize = 8;
@@ -70,6 +75,8 @@ pub enum CubeDraftError {
     Json(String),
     /// A cube or basic land name the registry does not know.
     UnknownCard(String),
+    /// A fence record names a card that is not on the cube list.
+    FencedCardNotInCube(String),
     /// The draftable pool has fewer distinct cards than one draft opens.
     PoolTooSmall { have: usize, need: usize },
     /// A picker returned an index outside the pack in front of it.
@@ -91,6 +98,9 @@ impl fmt::Display for CubeDraftError {
         match self {
             CubeDraftError::Json(message) => write!(f, "invalid cube JSON: {message}"),
             CubeDraftError::UnknownCard(name) => write!(f, "unknown card {name:?}"),
+            CubeDraftError::FencedCardNotInCube(name) => {
+                write!(f, "fenced card {name:?} is not on the cube list")
+            }
             CubeDraftError::PoolTooSmall { have, need } => {
                 write!(f, "draftable pool has {have} distinct cards, a draft needs {need}")
             }
@@ -138,6 +148,8 @@ pub enum SeedStream {
     GameEnv = 7,
     /// A game's uniform action choices (parent: the game seed).
     GameActions = 8,
+    /// A halted game's retry deal seed (parent: the game seed; index: attempt 1..=3).
+    GameRetry = 9,
 }
 
 const SEED_DOMAIN_V1: u64 = 0x4355_4245_4452_4654;
@@ -179,7 +191,7 @@ pub fn game_seed(pod_seed: u64, game: usize) -> u64 {
 }
 
 /// An unbiased index in `0..bound` (`bound > 0`).
-fn uniform_index(rng: &mut SplitMix64, bound: usize) -> usize {
+pub(crate) fn uniform_index(rng: &mut SplitMix64, bound: usize) -> usize {
     let bound = bound as u64;
     let threshold = bound.wrapping_neg() % bound;
     loop {
@@ -367,7 +379,8 @@ fn add_colour_counts(counts: &mut [u32; 5], bits: u8) {
 // ---------------------------------------------------------------------------
 
 /// The draftable cube pool: the cube list minus every card the gap record
-/// lists, as registry card ids and cube names in cube-list order.
+/// lists and every card the fence record (if any) lists, as registry card ids
+/// and cube names in cube-list order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CubePool {
     ids: Vec<u16>,
@@ -376,14 +389,25 @@ pub struct CubePool {
 
 impl CubePool {
     /// Builds the pool from the texts of the cube list
-    /// (`{"cards": [{"name": ...}, ...]}`) and its gap record (every
+    /// (`{"cards": [{"name": ...}, ...]}`), its gap record (every
     /// top-level array of names, such as `partial`, `fdn_only` and
-    /// `missing`, is excluded). A name listed twice, or two names of one
-    /// registry card, enter the pool once, at the first position. A name
-    /// outside the gap record that the registry does not know is an error.
-    pub fn from_json_texts(cube_list: &str, gap_record: &str) -> Result<Self, CubeDraftError> {
+    /// `missing`, is excluded) and an optional fence record (see
+    /// [`parse_fence_record`]), whose cards are excluded too. `None` fences
+    /// nothing. A name listed twice, or two names of one registry card, enter
+    /// the pool once, at the first position. A name outside the gap record
+    /// and the fence that the registry does not know is an error, and so is a
+    /// fenced name that is not on the cube list.
+    pub fn from_json_texts(
+        cube_list: &str,
+        gap_record: &str,
+        fence_record: Option<&str>,
+    ) -> Result<Self, CubeDraftError> {
         let cube: Value = serde_json::from_str(cube_list)
             .map_err(|error| CubeDraftError::Json(format!("cube list: {error}")))?;
+        let fenced_names = match fence_record {
+            Some(text) => parse_fence_record(text)?,
+            None => BTreeSet::new(),
+        };
         let gaps: Value = serde_json::from_str(gap_record)
             .map_err(|error| CubeDraftError::Json(format!("gap record: {error}")))?;
         let gap_object = gaps
@@ -403,6 +427,20 @@ impl CubePool {
         let cards = cube["cards"]
             .as_array()
             .ok_or_else(|| CubeDraftError::Json("cube list has no cards array".to_owned()))?;
+        let cube_names: BTreeSet<&str> = cards
+            .iter()
+            .map(|card| {
+                card["name"]
+                    .as_str()
+                    .ok_or_else(|| CubeDraftError::Json("cube card without a name".to_owned()))
+            })
+            .collect::<Result<_, _>>()?;
+        if let Some(name) = fenced_names
+            .iter()
+            .find(|name| !cube_names.contains(name.as_str()))
+        {
+            return Err(CubeDraftError::FencedCardNotInCube(name.clone()));
+        }
         let mut seen: BTreeSet<u16> = BTreeSet::new();
         let mut pool = CubePool {
             ids: Vec::with_capacity(cards.len()),
@@ -412,7 +450,7 @@ impl CubePool {
             let name = card["name"]
                 .as_str()
                 .ok_or_else(|| CubeDraftError::Json("cube card without a name".to_owned()))?;
-            if gap_names.contains(name) {
+            if gap_names.contains(name) || fenced_names.contains(name) {
                 continue;
             }
             let id = card_id_by_name(name)
@@ -439,6 +477,51 @@ impl CubePool {
     pub fn card_count(&self) -> usize {
         self.ids.len()
     }
+}
+
+/// The fenced card names of a fence record: `{"cards": [{"name": ...,
+/// "reason": ...}, ...]}`, or the bare `[{"name": ..., "reason": ...}, ...]`
+/// list that `tools/cube_v1/pool.py` reads. Every entry needs a non-empty
+/// string `name` and a non-empty string `reason`; a name listed twice is an
+/// error. An empty list fences nothing.
+pub fn parse_fence_record(text: &str) -> Result<BTreeSet<String>, CubeDraftError> {
+    let record: Value = serde_json::from_str(text)
+        .map_err(|error| CubeDraftError::Json(format!("fence record: {error}")))?;
+    let entries = match &record {
+        Value::Array(entries) => entries,
+        Value::Object(object) => object
+            .get("cards")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CubeDraftError::Json("fence record has no cards array".to_owned()))?,
+        _ => {
+            return Err(CubeDraftError::Json(
+                "fence record is neither an object nor a list".to_owned(),
+            ))
+        }
+    };
+    let mut names = BTreeSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let name = entry["name"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                CubeDraftError::Json(format!("fence entry {index} has no non-empty string name"))
+            })?;
+        if entry["reason"]
+            .as_str()
+            .is_none_or(|reason| reason.trim().is_empty())
+        {
+            return Err(CubeDraftError::Json(format!(
+                "fence entry {index} ({name:?}) has no non-empty string reason"
+            )));
+        }
+        if !names.insert(name.to_owned()) {
+            return Err(CubeDraftError::Json(format!(
+                "fence record lists {name:?} twice"
+            )));
+        }
+    }
+    Ok(names)
 }
 
 // ---------------------------------------------------------------------------
@@ -986,11 +1069,12 @@ pub fn build_stated_rule_decks(record: &DraftRecord) -> Result<[Deck; SEATS], Cu
 
 /// Bounds of one game. The driver cap counts the driver's decisions; the
 /// session caps go into the reset request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameCaps {
     pub max_decisions: u64,
     pub max_physical_decisions: u64,
     pub max_policy_steps: u64,
+    pub max_stack_objects: Option<u32>,
 }
 
 impl Default for GameCaps {
@@ -999,12 +1083,13 @@ impl Default for GameCaps {
             max_decisions: 8000,
             max_physical_decisions: 65_536,
             max_policy_steps: 131_072,
+            max_stack_objects: None,
         }
     }
 }
 
 /// How a game ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GameEnd {
     /// A natural game over; the winning seat, if the game had one.
@@ -1062,6 +1147,113 @@ impl GameRecord {
     }
 }
 
+/// How many chosen actions back the earlier halt census looked for an action
+/// with a source card (its "last action's source" column).
+pub const RECENT_ACTIONS: u64 = 10;
+
+/// What a game's driver saw besides its end, for halt censuses: the
+/// session's own counts and the source cards of the actions it chose. A
+/// field the game never reached stays `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameTally {
+    /// The terminal reply's `policy_step_count`.
+    pub policy_steps: Option<u64>,
+    /// Largest exposed stack in a decision or terminal reply, or zero before any observation.
+    pub max_stack: u32,
+    /// The terminal reply's `physical_decision_count`.
+    pub physical_decisions: Option<u64>,
+    /// `step` of the last decision reply.
+    pub last_step: Option<u64>,
+    /// `physical_decision_id` of the last decision reply.
+    pub last_physical_decision_id: Option<u64>,
+    /// Registry id of the source card (`semantic.source.card_db_id`) of the
+    /// last action chosen, if it had one.
+    pub last_action_source: Option<u16>,
+    /// Actual starting seat (in the attempt's `seats` coordinates) once the
+    /// session opened; `None` if reset errored before starting.
+    pub first_player_seat: Option<usize>,
+    /// Actual seat (in the attempt's `seats` coordinates) that submitted the
+    /// last decision; `None` when nobody acted (`decisions == 0`).
+    pub last_acting_seat: Option<usize>,
+    /// Per-source-card offered and chosen counts when pilot-path sampling was
+    /// enabled for this attempt.
+    pub pilot_sample: Option<crate::cube_seat_v1::PilotSampleCounts>,
+    /// The source card of the latest chosen action that had one.
+    latest_source: Option<u16>,
+    /// Actions chosen after that one.
+    actions_after_latest_source: u64,
+}
+
+impl GameTally {
+    fn record_stack(&mut self, body: &Value) {
+        if let Some(stack) = body["observation"]["projection"]["stack"].as_array() {
+            self.record_stack_len(stack.len());
+        }
+    }
+
+    fn record_stack_len(&mut self, len: usize) {
+        self.max_stack = self.max_stack.max(u32::try_from(len).unwrap_or(u32::MAX));
+    }
+
+    fn record_action(&mut self, action: &Value) {
+        let source = action["semantic"]["source"]["card_db_id"]
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok());
+        self.record_source(source);
+    }
+
+    fn record_source(&mut self, source: Option<u16>) {
+        let source = source.filter(|&id| usize::from(id) < CARD_DEFS.len());
+        self.last_action_source = source;
+        if source.is_some() {
+            self.latest_source = source;
+            self.actions_after_latest_source = 0;
+        } else {
+            self.actions_after_latest_source += 1;
+        }
+    }
+
+    fn record_sampled_decision(
+        &mut self,
+        offered_sources: impl Iterator<Item = Option<u16>>,
+        chosen_source: Option<u16>,
+    ) {
+        let Some(sample) = self.pilot_sample.as_mut() else {
+            return;
+        };
+        sample.decisions += 1;
+        let mut seen_in_decision = std::collections::BTreeSet::new();
+        let mut saw_null = false;
+        for raw_source in offered_sources {
+            if let Some(card_id) = raw_source.filter(|&id| usize::from(id) < CARD_DEFS.len()) {
+                *sample.offered_actions_by_card.entry(card_id).or_insert(0) += 1;
+                if seen_in_decision.insert(card_id) {
+                    *sample.offered_decisions_by_card.entry(card_id).or_insert(0) += 1;
+                }
+            } else {
+                sample.offered_actions_null += 1;
+                if !saw_null {
+                    saw_null = true;
+                    sample.offered_decisions_null += 1;
+                }
+            }
+        }
+        if let Some(card_id) = chosen_source.filter(|&id| usize::from(id) < CARD_DEFS.len()) {
+            *sample.chosen_by_card.entry(card_id).or_insert(0) += 1;
+        } else {
+            sample.chosen_null += 1;
+        }
+    }
+
+    /// The source card of the latest of the last [`RECENT_ACTIONS`] chosen
+    /// actions that had one, as the earlier census's "last action's source"
+    /// column counted it.
+    pub fn recent_action_source(&self) -> Option<u16> {
+        self.latest_source
+            .filter(|_| self.actions_after_latest_source < RECENT_ACTIONS)
+    }
+}
+
 /// All games of a pod.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PodResult {
@@ -1108,7 +1300,7 @@ pub fn play_pod_round_robin_with_caps(
     caps: &GameCaps,
 ) -> PodResult {
     let games = (0..POD_GAMES)
-        .map(|game| play_pod_game_unchecked(decks, seed, game, caps))
+        .map(|game| play_pod_game_unchecked(decks, seed, game, caps).0)
         .collect();
     PodResult {
         pod_seed: seed,
@@ -1125,6 +1317,17 @@ pub fn play_pod_game(
     game: usize,
     caps: &GameCaps,
 ) -> Result<GameRecord, CubeDraftError> {
+    play_pod_game_tallied(decks, pod_seed, game, caps).map(|(record, _)| record)
+}
+
+/// [`play_pod_game`], also returning what the driver saw ([`GameTally`]).
+/// The game is the same: the tally draws no randomness.
+pub fn play_pod_game_tallied(
+    decks: &[Deck; SEATS],
+    pod_seed: u64,
+    game: usize,
+    caps: &GameCaps,
+) -> Result<(GameRecord, GameTally), CubeDraftError> {
     if game >= POD_GAMES {
         return Err(CubeDraftError::GameOutOfRange { game });
     }
@@ -1136,28 +1339,134 @@ fn play_pod_game_unchecked(
     pod_seed: u64,
     game: usize,
     caps: &GameCaps,
-) -> GameRecord {
+) -> (GameRecord, GameTally) {
+    let seats = pod_game_seats_unchecked(pod_seed, game);
+    play_seated_game(
+        [&decks[seats[0]], &decks[seats[1]]],
+        seats,
+        game_seed(pod_seed, game),
+        game,
+        caps,
+    )
+}
+
+/// The seats of pod game `game` as session players (p0 first): its pairing
+/// ([`pod_pairings`]) in the order of the game's seeded coin.
+pub fn pod_game_seats(pod_seed: u64, game: usize) -> Result<[usize; 2], CubeDraftError> {
+    if game >= POD_GAMES {
+        return Err(CubeDraftError::GameOutOfRange { game });
+    }
+    Ok(pod_game_seats_unchecked(pod_seed, game))
+}
+
+fn pod_game_seats_unchecked(pod_seed: u64, game: usize) -> [usize; 2] {
     let (low, high) = pod_pairings()[game];
     let seed = game_seed(pod_seed, game);
     let coin = SplitMix64::seed(derive_seed(seed, SeedStream::GameCoin, 0)).next_u64() & 1;
-    let seats = if coin == 0 { [low, high] } else { [high, low] };
-    let env_seed = derive_seed(seed, SeedStream::GameEnv, 0);
-    let action_seed = derive_seed(seed, SeedStream::GameActions, 0);
-    let setup = GameSetup {
-        decks: [&decks[seats[0]], &decks[seats[1]]],
+    if coin == 0 {
+        [low, high]
+    } else {
+        [high, low]
+    }
+}
+
+/// Plays `decks[0]` as session player p0 against `decks[1]` as p1 from one
+/// game seed, with uniform-random legal actions. The session's `env_seed`
+/// and the action stream derive from `seed` exactly as a pod game's derive
+/// from its [`game_seed`]; there is no seat coin, so the seats of the record
+/// are `[0, 1]` (deck indices). `episode` is the session episode id and the
+/// record's `game`.
+pub fn play_seeded_game_tallied(
+    decks: [&Deck; 2],
+    seed: u64,
+    episode: usize,
+    caps: &GameCaps,
+) -> (GameRecord, GameTally) {
+    play_seated_game(decks, [0, 1], seed, episode, caps)
+}
+
+/// Plays one game attempt with uniform-random legal actions through the
+/// Limited session, catching unwinding panics as [`GameEnd::Panic`].
+pub(crate) fn drive_uniform_attempt(
+    decks: [&Deck; 2],
+    seats: [usize; 2],
+    episode: u64,
+    env_seed: u64,
+    action_seed: u64,
+    caps: &GameCaps,
+) -> (u64, GameEnd, GameTally) {
+    drive_uniform_attempt_with_transport(decks, seats, episode, env_seed, action_seed, caps, false)
+}
+
+pub(crate) fn drive_uniform_attempt_with_transport(
+    decks: [&Deck; 2],
+    seats: [usize; 2],
+    episode: u64,
+    env_seed: u64,
+    action_seed: u64,
+    caps: &GameCaps,
+    typed: bool,
+) -> (u64, GameEnd, GameTally) {
+    drive_uniform_attempt_with_options(
+        decks,
         seats,
-        episode: game as u64,
+        episode,
+        env_seed,
+        action_seed,
+        caps,
+        typed,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_uniform_attempt_with_options(
+    decks: [&Deck; 2],
+    seats: [usize; 2],
+    episode: u64,
+    env_seed: u64,
+    action_seed: u64,
+    caps: &GameCaps,
+    typed: bool,
+    sample_pilot_path: bool,
+) -> (u64, GameEnd, GameTally) {
+    let setup = GameSetup {
+        decks,
+        seats,
+        episode,
         env_seed,
         action_seed,
     };
-    let (decisions, end) = catch_game_panic(|decisions| drive_game(&setup, caps, decisions));
-    GameRecord {
-        game,
-        seats,
-        env_seed,
-        decisions,
-        end,
+    let mut tally = GameTally::default();
+    if sample_pilot_path {
+        tally.pilot_sample = Some(crate::cube_seat_v1::PilotSampleCounts::default());
     }
+    let drive = if typed { drive_game_typed } else { drive_game };
+    let (decisions, end) = catch_game_panic(|decisions| drive(&setup, caps, decisions, &mut tally));
+    (decisions, end, tally)
+}
+
+fn play_seated_game(
+    decks: [&Deck; 2],
+    seats: [usize; 2],
+    seed: u64,
+    game: usize,
+    caps: &GameCaps,
+) -> (GameRecord, GameTally) {
+    let env_seed = derive_seed(seed, SeedStream::GameEnv, 0);
+    let action_seed = derive_seed(seed, SeedStream::GameActions, 0);
+    let (decisions, end, tally) =
+        drive_uniform_attempt(decks, seats, game as u64, env_seed, action_seed, caps);
+    (
+        GameRecord {
+            game,
+            seats,
+            env_seed,
+            decisions,
+            end,
+        },
+        tally,
+    )
 }
 
 /// Runs one game's `play`, which counts its decisions in the counter it is
@@ -1231,16 +1540,39 @@ fn terminal_end(terminal: &Value, seats: [usize; 2]) -> GameEnd {
     }
 }
 
-fn drive_game(setup: &GameSetup<'_>, caps: &GameCaps, decisions: &mut u64) -> GameEnd {
-    let mut rng = SplitMix64::seed(setup.action_seed);
-    let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+thread_local! {
+    static GAME_DECISIONS: Arc<AtomicU64> = Arc::default();
+}
+
+/// The calling game thread's driver decision count, for the census heartbeat.
+pub fn game_decision_counter() -> Arc<AtomicU64> {
+    GAME_DECISIONS.with(Arc::clone)
+}
+
+fn reset_request(setup: &GameSetup<'_>, caps: &GameCaps) -> String {
     let mut request = json!({"schema_version": SESSION_SCHEMA_VERSION, "request_type": "reset",
         "request_id": "reset",
         "decks": [setup.decks[0].to_session_json(), setup.decks[1].to_session_json()],
         "episode_id": setup.episode, "env_seed": setup.env_seed,
         "max_physical_decisions": caps.max_physical_decisions,
-        "max_policy_steps": caps.max_policy_steps})
-    .to_string();
+        "max_policy_steps": caps.max_policy_steps});
+    if let Some(limit) = caps.max_stack_objects {
+        request["max_stack_objects"] = json!(limit);
+    }
+    request.to_string()
+}
+
+fn drive_game(
+    setup: &GameSetup<'_>,
+    caps: &GameCaps,
+    decisions: &mut u64,
+    tally: &mut GameTally,
+) -> GameEnd {
+    let observed = game_decision_counter();
+    observed.store(0, Ordering::Relaxed);
+    let mut rng = SplitMix64::seed(setup.action_seed);
+    let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+    let mut request = reset_request(setup, caps);
     loop {
         let raw = server.handle_line(&request);
         let reply: Value = match serde_json::from_str(&raw) {
@@ -1259,10 +1591,42 @@ fn drive_game(setup: &GameSetup<'_>, caps: &GameCaps, decisions: &mut u64) -> Ga
                     message: text(&reply["error"]["message"]),
                 };
             }
-            Some("terminal") => return terminal_end(&reply["terminal"], setup.seats),
+            Some("terminal") => {
+                let terminal = &reply["terminal"];
+                tally.record_stack(terminal);
+                tally.policy_steps = terminal["policy_step_count"].as_u64();
+                tally.physical_decisions = terminal["physical_decision_count"].as_u64();
+                if tally.first_player_seat.is_none() {
+                    // LimitedJsonlServerV1 reset always starts session player 0.
+                    tally.first_player_seat = Some(setup.seats[0]);
+                }
+                return terminal_end(terminal, setup.seats);
+            }
             _ => {}
         }
+        // Reset succeeded; LimitedJsonlServerV1 starts session player 0 authoritatively.
+        if tally.first_player_seat.is_none() {
+            tally.first_player_seat = Some(setup.seats[0]);
+        }
         let decision = &reply["decision"];
+        tally.record_stack(decision);
+        let Some(acting_seat) =
+            winner_index(&decision["acting_player"]).map(|idx| setup.seats[idx])
+        else {
+            return GameEnd::SessionError {
+                code: "invalid_acting_player".to_owned(),
+                message: format!(
+                    "unparseable decision.acting_player: {}",
+                    decision["acting_player"]
+                ),
+            };
+        };
+        if let Some(step) = decision["step"].as_u64() {
+            tally.last_step = Some(step);
+        }
+        if let Some(id) = decision["physical_decision_id"].as_u64() {
+            tally.last_physical_decision_id = Some(id);
+        }
         let actions = match decision["legal_actions"].as_array() {
             Some(actions) if !actions.is_empty() => actions,
             _ => {
@@ -1277,6 +1641,22 @@ fn drive_game(setup: &GameSetup<'_>, caps: &GameCaps, decisions: &mut u64) -> Ga
         }
         let action = &actions[uniform_index(&mut rng, actions.len())];
         *decisions += 1;
+        observed.store(*decisions, Ordering::Relaxed);
+        tally.last_acting_seat = Some(acting_seat);
+        let chosen_source = action["semantic"]["source"]["card_db_id"]
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok());
+        if tally.pilot_sample.is_some() {
+            tally.record_sampled_decision(
+                actions.iter().map(|candidate| {
+                    candidate["semantic"]["source"]["card_db_id"]
+                        .as_u64()
+                        .and_then(|id| u16::try_from(id).ok())
+                }),
+                chosen_source,
+            );
+        }
+        tally.record_action(action);
         let step = *decisions;
         request = json!({"schema_version": SESSION_SCHEMA_VERSION, "request_type": "step",
             "request_id": format!("step-{step}"),
@@ -1284,5 +1664,298 @@ fn drive_game(setup: &GameSetup<'_>, caps: &GameCaps, decisions: &mut u64) -> Ga
             "selected_index": action["selected_index"],
             "selected_action_id": action["stable_id"]})
         .to_string();
+    }
+}
+
+/// The card under the semantic action's `source` field. Other card fields
+/// (such as a declared attacker or a card chosen for discard) are distinct.
+fn action_source(semantic: &crate::rl::ActionSemanticV1) -> Option<u16> {
+    use crate::rl::ActionSemanticV1::*;
+
+    match semantic {
+        PlayLand { source, .. }
+        | CastSpell { source, .. }
+        | ActivateManaAbility { source, .. }
+        | ActivateAbility { source, .. }
+        | PlotSpell { source, .. }
+        | ChooseTarget { source, .. }
+        | ChooseCostTarget { source, .. }
+        | ChooseCastMode { source, .. }
+        | ChooseKicker { source, .. }
+        | ChooseSpellMode { source, .. }
+        | ChooseEffectOption { source, .. }
+        | ChooseEffectTarget { source, .. }
+        | FinishEffectSelection { source, .. }
+        | ChooseEffectColor { source, .. }
+        | ChooseEffectNumber { source, .. }
+        | ChooseEffectBoolean { source, .. }
+        | FinishTargetSelection { source, .. }
+        | ChooseSpellCopyPayment { source, .. }
+        | ChooseSpellCopyRetarget { source, .. }
+        | ChooseCombatDamageRange { source, .. }
+        | TurnFaceUp { source, .. }
+        | ChooseDivineKickerV44 { source, .. }
+        | ChooseDivineTargetV44 { source, .. }
+        | FinishDivineTargetsV44 { source, .. }
+        | ChooseFullRangeCastXValueV59 { source, .. }
+        | ActivateManaAbilityWithTwoCostTargetsV1 { source, .. }
+        | ChooseTextColorWordV1 { source, .. } => Some(source.card_db_id),
+        #[cfg(feature = "limited-fdn-fixtures")]
+        ChooseTriggerOrderNext { source, .. } => Some(source.card_db_id),
+        Pass { .. }
+        | ChooseOptionalCostUse { .. }
+        | ChooseOptionalCostWhich { .. }
+        | ChooseMadnessCast { .. }
+        | Discard { .. }
+        | DeclareAttackers { .. }
+        | DeclareBlockersForAttacker { .. }
+        | ChooseAttackerInclusion { .. }
+        | ChooseBlockerInclusion { .. }
+        | OrderTriggers { .. }
+        | Ambiguous { .. }
+        | ChooseLegendPermanent { .. }
+        | ChooseLondonMulligan { .. }
+        | ChooseLondonBottom { .. }
+        | ChooseAttackTarget { .. }
+        | ChooseEntryColorV36 { .. }
+        | ChooseEntryCreatureTypeV60 { .. }
+        | ChooseMeddlingMageNameV1 { .. } => None,
+    }
+}
+
+fn typed_terminal_end(terminal: RlSessionTerminalV1, seats: [usize; 2]) -> GameEnd {
+    use crate::rl::{PlayerSeatV1, TerminalClassificationV1, TerminalSafeCodeV2};
+
+    let reason = terminal.terminal_reason;
+    let code = match terminal.terminal_code {
+        TerminalSafeCodeV2::NaturalGameOver => {
+            return GameEnd::Natural {
+                winner_seat: terminal.winner.map(|winner| match winner {
+                    PlayerSeatV1::P0 => seats[0],
+                    PlayerSeatV1::P1 => seats[1],
+                }),
+                reason,
+            };
+        }
+        TerminalSafeCodeV2::DecisionCap => "decision_cap",
+        TerminalSafeCodeV2::FailClosed => "fail_closed",
+    };
+    let classification = match terminal.terminal_classification {
+        TerminalClassificationV1::Natural => "natural",
+        TerminalClassificationV1::Truncated => "truncated",
+        TerminalClassificationV1::Halted => "halted",
+    };
+    GameEnd::Terminal {
+        code: code.to_owned(),
+        classification: classification.to_owned(),
+        reason,
+    }
+}
+
+fn drive_game_typed(
+    setup: &GameSetup<'_>,
+    caps: &GameCaps,
+    decisions: &mut u64,
+    tally: &mut GameTally,
+) -> GameEnd {
+    let observed = game_decision_counter();
+    observed.store(0, Ordering::Relaxed);
+    let mut rng = SplitMix64::seed(setup.action_seed);
+    let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+    let mut request = LimitedRequestV1::Reset {
+        schema_version: SESSION_SCHEMA_VERSION,
+        request_id: "reset".to_owned(),
+        decks: setup.decks.map(|deck| CustomDeckV1 {
+            cards: deck
+                .entries
+                .iter()
+                .map(|entry| CustomCardCountV1 {
+                    name: entry.name.clone(),
+                    count: entry.count,
+                })
+                .collect(),
+            companion: None,
+        }),
+        episode_id: setup.episode,
+        env_seed: setup.env_seed,
+        max_physical_decisions: caps.max_physical_decisions,
+        max_policy_steps: caps.max_policy_steps,
+        max_stack_objects: caps.max_stack_objects,
+        outside_the_game: None,
+    };
+    loop {
+        let decision = match server.handle_request(&request).body {
+            LimitedReplyBodyV1::Decision { decision } => decision,
+            LimitedReplyBodyV1::Error { error } => {
+                return GameEnd::SessionError {
+                    code: error.code,
+                    message: error.message,
+                }
+            }
+            LimitedReplyBodyV1::Terminal { terminal } => {
+                tally.policy_steps = Some(terminal.policy_step_count);
+                tally.physical_decisions = Some(terminal.physical_decision_count);
+                if tally.first_player_seat.is_none() {
+                    tally.first_player_seat = Some(setup.seats[0]);
+                }
+                return typed_terminal_end(terminal, setup.seats);
+            }
+        };
+        tally.record_stack_len(decision.observation.projection.surface.stack.len());
+        // Reset succeeded; LimitedJsonlServerV1 starts session player 0 authoritatively.
+        if tally.first_player_seat.is_none() {
+            tally.first_player_seat = Some(setup.seats[0]);
+        }
+        let acting_seat = match decision.acting_player {
+            crate::rl::PlayerSeatV1::P0 => setup.seats[0],
+            crate::rl::PlayerSeatV1::P1 => setup.seats[1],
+        };
+        tally.last_step = Some(decision.step);
+        tally.last_physical_decision_id = Some(decision.physical_decision_id);
+        let actions = &decision.legal_actions;
+        if actions.is_empty() {
+            return GameEnd::SessionError {
+                code: "no_legal_actions".to_owned(),
+                message: "decision without legal actions: \"decision\"".to_owned(),
+            };
+        }
+        if *decisions >= caps.max_decisions {
+            return GameEnd::DecisionCap;
+        }
+        let action = &actions[uniform_index(&mut rng, actions.len())];
+        *decisions += 1;
+        observed.store(*decisions, Ordering::Relaxed);
+        tally.last_acting_seat = Some(acting_seat);
+        let chosen_source = action_source(&action.semantic);
+        if tally.pilot_sample.is_some() {
+            tally.record_sampled_decision(
+                actions
+                    .iter()
+                    .map(|candidate| action_source(&candidate.semantic)),
+                chosen_source,
+            );
+        }
+        tally.record_source(chosen_source);
+        request = LimitedRequestV1::Step {
+            schema_version: SESSION_SCHEMA_VERSION,
+            request_id: format!("step-{decisions}"),
+            episode_id: decision.episode_id,
+            expected_step: decision.step,
+            selected_index: action.selected_index,
+            selected_action_id: action.stable_id.clone(),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_uniform_attempt_matches_jsonl() {
+        let mut deck = Deck::default();
+        deck.push(card_id_by_name("Forest").unwrap(), 40);
+        let mut invalid = deck.clone();
+        invalid.entries[0].name = "No such Cube card".to_owned();
+        let caps = GameCaps::default();
+        let driver_cap = GameCaps {
+            max_decisions: 3,
+            ..caps
+        };
+        let session_cap = GameCaps {
+            max_physical_decisions: 3,
+            ..caps
+        };
+        for (decks, caps) in [
+            ([&deck, &deck], caps),
+            ([&deck, &deck], driver_cap),
+            ([&deck, &deck], session_cap),
+            ([&invalid, &deck], caps),
+        ] {
+            for sample_pilot_path in [false, true] {
+                let jsonl = drive_uniform_attempt_with_options(
+                    decks,
+                    [1, 0],
+                    2,
+                    42,
+                    18,
+                    &caps,
+                    false,
+                    sample_pilot_path,
+                );
+                let typed = drive_uniform_attempt_with_options(
+                    decks,
+                    [1, 0],
+                    2,
+                    42,
+                    18,
+                    &caps,
+                    true,
+                    sample_pilot_path,
+                );
+                assert_eq!(
+                    typed, jsonl,
+                    "decks {decks:?}, caps {caps:?}, sample {sample_pilot_path}"
+                );
+                if jsonl.0 == 0 {
+                    assert_eq!(jsonl.2.last_acting_seat, None);
+                } else {
+                    assert_eq!(jsonl.2.first_player_seat, Some(1));
+                    assert!(matches!(jsonl.2.last_acting_seat, Some(0 | 1)));
+                    if sample_pilot_path {
+                        let sample = jsonl.2.pilot_sample.as_ref().expect("pilot sample present");
+                        assert_eq!(sample.decisions, jsonl.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_tally_keeps_the_peak_from_decision_and_terminal_replies() {
+        let mut tally = GameTally::default();
+        tally.record_stack(&json!({"observation": null}));
+        assert_eq!(tally.max_stack, 0);
+
+        tally.record_stack(&json!({
+            "legal_actions": [],
+            "observation": {"projection": {"stack": [{"id": 1}]}}
+        }));
+        assert_eq!(tally.max_stack, 1);
+
+        tally.record_stack(&json!({
+            "terminal_code": "engine_halted",
+            "observation": {"projection": {"stack": [{"id": 1}, {"id": 2}]}}
+        }));
+        assert_eq!(tally.max_stack, 2);
+
+        tally.record_stack(&json!({"terminal_code": "natural_game_over"}));
+        assert_eq!(tally.max_stack, 2);
+    }
+
+    #[test]
+    fn reset_bytes_with_and_without_a_stack_cap() {
+        let mut deck = Deck::default();
+        deck.push(card_id_by_name("Forest").unwrap(), 40);
+        let setup = GameSetup {
+            decks: [&deck, &deck],
+            seats: [0, 1],
+            episode: 2,
+            env_seed: 42,
+            action_seed: 0,
+        };
+        let legacy = concat!(
+            r#"{"decks":[{"cards":[{"count":40,"name":"Forest"}]},"#,
+            r#"{"cards":[{"count":40,"name":"Forest"}]}],"env_seed":42,"episode_id":2,"#,
+            r#""max_physical_decisions":65536,"max_policy_steps":131072,"#,
+            r#""request_id":"reset","request_type":"reset","schema_version":5}"#,
+        );
+        let mut caps = GameCaps::default();
+        assert_eq!(reset_request(&setup, &caps), legacy);
+        caps.max_stack_objects = Some(7);
+        assert_eq!(
+            reset_request(&setup, &caps),
+            legacy.replace(r#""request_id""#, r#""max_stack_objects":7,"request_id""#)
+        );
     }
 }

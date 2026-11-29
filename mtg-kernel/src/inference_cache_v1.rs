@@ -34,6 +34,7 @@ pub(crate) enum ForwardPathV1 {
     TransferV4 = 4,
     TransferV7 = 7,
     TransferV8 = 8,
+    TransferV9 = 9,
 }
 
 /// Cache byte budget from `MTG_KERNEL_INFERENCE_CACHE_MIB` (None when unset
@@ -119,9 +120,34 @@ pub(crate) fn write_key_v1(
     integers(key, view.action_ref_action_indices);
     integers(key, view.action_ref_node_indices);
     // FlatV8's pairing relation; every other path's key keeps its bytes.
-    if path == ForwardPathV1::TransferV8 {
+    if matches!(path, ForwardPathV1::TransferV8 | ForwardPathV1::TransferV9) {
         integers(key, view.pairing_node_indices);
     }
+}
+
+/// SHA-256 (hex) of one observation as a forward consumes it: the feature
+/// path, the schema and every consumed slice, framed as `write_key_v1`
+/// frames them, with the model identity zeroed and the activation tag fixed,
+/// so two models that read the same encoded inputs give the same digest
+/// (the screen's head comparison, collab LANES/lead/reviews/
+/// search-screen-20261125 section 5).
+pub(crate) fn observation_digest_v1(
+    path: ForwardPathV1,
+    view: &NativeEncodedDecisionViewV1<'_>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut key = Vec::new();
+    write_key_v1(
+        &mut key,
+        &[0; 32],
+        path,
+        ForwardActivationModeV1::LibmTanh,
+        view,
+    );
+    Sha256::digest(&key)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Bucketing hash (not an identity: hits compare keys in full).

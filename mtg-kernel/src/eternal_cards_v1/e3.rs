@@ -130,7 +130,7 @@ fn e3(state: &GameState) -> Option<&E3StateV1> {
     state.eternal_v1.as_ref()?.e3.as_deref()
 }
 
-fn e3_mut(state: &mut GameState) -> &mut E3StateV1 {
+pub(crate) fn e3_mut(state: &mut GameState) -> &mut E3StateV1 {
     state
         .eternal_v1
         .get_or_insert_with(Default::default)
@@ -1518,6 +1518,9 @@ pub(crate) fn drive(
             crate::eternal_pauper_pf2c_v1::execute(op, &continuation.ctx, state);
             Ok(false)
         }
+        EternalOpV1::P3iV1(op) => {
+            crate::eternal_premodern_p3i_v1::drive(state, continuation, op, path)
+        }
         EternalOpV1::DelayedUpkeepDrawV1 => crate::eternal_vintage_e7b_v1::dredge::drive_draws(
             state,
             continuation,
@@ -2255,10 +2258,6 @@ pub(crate) fn entry_choice_pending(state: &GameState) -> bool {
 
 /// Answers the pending as-enters choice.
 pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<(), String> {
-    if crate::eternal_legacy_e5b_v1::pending_decision(state).is_some() {
-        crate::eternal_legacy_e5b_v1::answer_pending_decision(state, option)?;
-        return Ok(());
-    }
     if crate::eternal_legacy_e7a_v1::answer_entry_choice(state, option)? {
         return Ok(());
     }

@@ -32,6 +32,11 @@ impl FastActorSessionV1 {
                 | FlatActionContractModeV1::KaitoV75
         )
     }
+
+    pub(crate) fn is_cube_v1(&self) -> bool {
+        self.flat_action_contract_mode == FlatActionContractModeV1::CubeV1
+    }
+
     #[cfg(all(
         test,
         feature = "limited-fdn-fixtures",
@@ -103,6 +108,7 @@ impl FastActorSessionV1 {
             episode_id,
             max_physical_decisions: limits.0,
             max_policy_steps: limits.1,
+            max_stack_objects: None,
             state,
             surface: PolicySurfaceV5::new_with_priority_mode_v1(
                 crate::surface_v2::PriorityModeV1::EngineWindowsV1,

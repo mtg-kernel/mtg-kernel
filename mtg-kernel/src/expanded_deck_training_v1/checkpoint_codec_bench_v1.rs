@@ -856,12 +856,16 @@ fn collect_v1(
             postboard: false,
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
+            cube_flat_action_contract: false,
+            flat_v9: false,
+            max_stack_objects: None,
             runtime_rules: None,
             reset: None,
             opening: None,
             mulligan_modes: None,
             priority_windows: None,
             london_keep_offset: None,
+            deck_format: None,
         })
         .collect();
     let collection = execute_v1(ExpandedTrainingCommandV1::Collect {

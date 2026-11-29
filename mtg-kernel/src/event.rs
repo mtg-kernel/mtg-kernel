@@ -2282,6 +2282,73 @@ pub enum CommittedEvent {
         card_def: u16,
         move_history_index: u64,
     },
+    /// A resolving draw instruction stopped after its drawer's first draw
+    /// this turn, a miracle card, with `remaining` attempts still to make
+    /// (CR 702.94a). History-only proof that this stack item reached the
+    /// draw at `path`.
+    MiracleDrawSuspendedV1 {
+        stack_item_id: StackItemId,
+        player: PlayerId,
+        path: Vec<u16>,
+        drawn: crate::state::ObjectLinkV4,
+        remaining: u32,
+    },
+    /// The stop of `MiracleDrawSuspendedV1` at `path` resumed: its later
+    /// attempts are made now. History-only proof that the stop is spent.
+    MiracleDrawResumedV1 {
+        stack_item_id: StackItemId,
+        path: Vec<u16>,
+    },
+    /// A resolving stack item's discard at `path` waits inside its
+    /// resolution for `player` to discard from `hand`, where the program's
+    /// shape alone cannot prove the interpreter reached it: a nested leaf,
+    /// or a last instruction waiting while a draw's captures are deferred.
+    /// History-only proof that this stack item reached that discard.
+    ResolutionDiscardWaitsV1 {
+        stack_item_id: StackItemId,
+        path: Vec<u16>,
+        player: PlayerId,
+        hand: Vec<crate::state::ObjectLinkV4>,
+    },
+    /// A resolving stack item's draw at `path`, inside a program with a
+    /// discard before its last instruction, offered `player` a replacement
+    /// choice (a dredge, or Jace's empty-library replacement) for one
+    /// attempt, with `attempts` attempts of that draw left counting it.
+    /// History-only proof that this stack item reached that attempt, every
+    /// earlier instruction done.
+    ResolutionDrawChoiceOfferedV1 {
+        stack_item_id: StackItemId,
+        player: PlayerId,
+        path: Vec<u16>,
+        attempts: u32,
+    },
+    /// The offer of `ResolutionDrawChoiceOfferedV1` at `path` was answered
+    /// and its draw is made now. History-only proof that the offer is spent.
+    ResolutionDrawChoiceAnsweredV1 {
+        stack_item_id: StackItemId,
+        path: Vec<u16>,
+    },
+    /// Nominal additional life payment for this stack incarnation (CR 118.11).
+    CastLifeXPaidV1 {
+        spell: ObjectId,
+        stack_item: StackItemId,
+        player: PlayerId,
+        amount: u16,
+        loss: Option<(u64, i32)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bloodletters: Vec<crate::state::ObjectLinkV4>,
+    },
+    /// History-only provenance receipts emitted in Eternal builds to bind
+    /// completed noncast copy validation to exact entry-time effects and lineage.
+    CopyEntryProvenanceV1 {
+        journal: Box<crate::copy_entry_v1::ProvenanceV1>,
+    },
+    /// Authenticated stack publication for a registered activated or triggered
+    /// copy-entry producer (Goblin Welder, Oath of Druids, Recurring Nightmare,
+    /// Animate Dead's return trigger).
+    CopyProducerAbilityPublishedV1 {
+        publication: Box<crate::copy_entry_v1::AbilityPublicationV1>,
+    },
 }
 
 pub use crate::fixed_source_damage_v3::OutcomeV3 as FixedDamageOutcomeV3;
@@ -3843,7 +3910,12 @@ pub fn propose_and_commit(state: &mut GameState, event: ProposedEvent) {
     crate::eternal_pauper_pf1c_v1::gain_hallow_life(state);
 }
 
-fn propose_event(state: &mut GameState, event: ProposedEvent, individual_draw: bool) {
+fn propose_event(state: &mut GameState, mut event: ProposedEvent, individual_draw: bool) {
+    if !crate::linked_aura_operation_v1::prepare_copy_batch(state, std::slice::from_mut(&mut event))
+        || crate::linked_aura_operation_v1::kept_in_graveyard(state, &event)
+    {
+        return;
+    }
     if refuse_unowned_donated_damage(state, &event) {
         return;
     }
@@ -3940,7 +4012,7 @@ pub(crate) fn draw_instruction_extra_at_hand_size(
     .min(u32::MAX - count)
 }
 
-fn draw_instruction_continues(state: &GameState, player: PlayerId) -> bool {
+pub(crate) fn draw_instruction_continues(state: &GameState, player: PlayerId) -> bool {
     state.engine.halted.is_none()
         && !crate::eternal_cards_v1::owned_draws_v1::draw_won_game(state, player)
 }
@@ -4768,7 +4840,9 @@ fn commit_with_entry_batch_and_source_color(
                 let live = state.objects.get(change.object);
                 let characteristics = entry_context.0.as_ref().map(|(_, entry)| entry);
                 (
-                    metamorph_mage_copy.map_or(live.card_def, |copy| copy.copied.card_def),
+                    metamorph_mage_copy
+                        .as_ref()
+                        .map_or(live.card_def, |copy| copy.copied.card_def),
                     live.zone == Zone::Stack
                         && state.engine.pending_kicked_source == Some(change.object),
                     characteristics.is_some_and(|entry| entry.face_down.is_some()),
@@ -5253,6 +5327,15 @@ fn commit_with_entry_batch_and_source_color(
             ..
         }
     );
+    // CR 614.6: a zone change redirected by a replacement never made the
+    // proposed battlefield entry. Both copy receipts follow the committed move.
+    let mut metamorph_mage_copy = metamorph_mage_copy.filter(|copy| {
+        matches!(&committed, CommittedEvent::ZoneChange { object, from, to: Zone::Battlefield, .. }
+            if *object == copy.physical.source && *from == copy.physical.zone)
+    });
+    if let Some(copy) = metamorph_mage_copy.as_mut() {
+        copy.record_prepared(state);
+    }
     let entry_history_index = state.engine.event_history.len();
     if let CommittedEvent::Damage { source, target, .. } = &committed {
         for (object, owner) in damage_public_owners {
@@ -5303,19 +5386,17 @@ fn commit_with_entry_batch_and_source_color(
         crate::full_text_v1::record_departure(state, entry_history_index, departure);
     }
     if let Some(copy) = metamorph_mage_copy {
-        if matches!(state.engine.event_history.get(entry_history_index),
-            Some(CommittedEvent::ZoneChange { object, from, to: Zone::Battlefield, .. })
-                if *object == copy.physical.source && *from == copy.physical.zone)
-            && crate::eternal_sideboard_s1b_v1::meddling_mage_entry::record_metamorph_copy(
-                state,
-                copy,
-                entry_history_index,
-            )
-            .is_err()
+        let physical = copy.physical.source;
+        if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::record_metamorph_copy(
+            state,
+            copy,
+            entry_history_index,
+        )
+        .is_err()
         {
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                copy.physical.source,
+                physical,
             ));
             return;
         }
@@ -6015,6 +6096,10 @@ impl FinalZonePtPlanV1 {
                 // against its real materialized row. Reuse the existing private
                 // constructor in this discarded scene; do not approximate that
                 // boost by merely writing v4.chosen_color.
+                let mut metamorph_mage_copy = metamorph_mage_copy;
+                if let Some(copy) = metamorph_mage_copy.as_mut() {
+                    copy.record_prepared(&mut scene);
+                }
                 let entry_index = scene.engine.event_history.len();
                 scene
                     .engine
@@ -7247,6 +7332,26 @@ fn pre_apply_batch_zone_replacements_v1(state: &mut GameState, events: &mut [Pro
 
 pub fn propose_and_commit_batch(state: &mut GameState, events: Vec<ProposedEvent>) {
     propose_and_commit_batch_unaudited(state, events);
+    finish_batch_audit(state);
+}
+
+/// Simultaneous batch that also sacrifices `sacrificed` (e.g., Goblin Welder).
+/// Runs the pre-batch copy hook before emitting `CommittedEvent::Sacrificed`
+/// so a suspended copy menu never snapshots a premature sacrifice marker.
+pub fn propose_and_commit_sacrifice_batch(
+    state: &mut GameState,
+    sacrificed: ObjectId,
+    mut events: Vec<ProposedEvent>,
+) {
+    if !crate::linked_aura_operation_v1::prepare_copy_batch(state, &mut events) {
+        return;
+    }
+    log_sacrifice(state, sacrificed);
+    commit_prepared_batch_unaudited(state, events);
+    finish_batch_audit(state);
+}
+
+fn finish_batch_audit(state: &mut GameState) {
     // Audited after the batch, once an owner order has selected its final
     // graveyard top (the check defers while the order is still open).
     let _ = crate::full_text_v1::donor_refusal_at(
@@ -7258,7 +7363,15 @@ pub fn propose_and_commit_batch(state: &mut GameState, events: Vec<ProposedEvent
     crate::eternal_pauper_pf1c_v1::gain_hallow_life(state);
 }
 
-fn propose_and_commit_batch_unaudited(state: &mut GameState, events: Vec<ProposedEvent>) {
+fn propose_and_commit_batch_unaudited(state: &mut GameState, mut events: Vec<ProposedEvent>) {
+    if !crate::linked_aura_operation_v1::prepare_copy_batch(state, &mut events) {
+        return;
+    }
+    commit_prepared_batch_unaudited(state, events);
+}
+
+fn commit_prepared_batch_unaudited(state: &mut GameState, mut events: Vec<ProposedEvent>) {
+    events.retain(|event| !crate::linked_aura_operation_v1::kept_in_graveyard(state, event));
     if events
         .iter()
         .any(|event| refuse_unowned_donated_damage(state, event))
@@ -9005,9 +9118,14 @@ fn materialize_zone_change_v1(
         .then(|| crate::linked_aura_operation_v1::metamorph_mage_copy(state, id))
         .flatten();
     let entry_definition = transformed_entry.map_or_else(
-        || metamorph_mage_copy.map_or(state.objects.get(id).card_def, |copy| copy.copied.card_def),
+        || {
+            metamorph_mage_copy
+                .as_ref()
+                .map_or(state.objects.get(id).card_def, |copy| copy.copied.card_def)
+        },
         |(definition, _)| definition,
     );
+    let physical_face = state.objects.get(id).v4.face_index;
     let source_face = state.objects.get(id).v4.face_down_v1;
     let source_face_down = source_face.is_some();
     let nine_lives_cast_entry = to_zone == Zone::Battlefield
@@ -9120,9 +9238,38 @@ fn materialize_zone_change_v1(
     // once the permanent is on the battlefield (below).
     let printed_entry_tapped = to_zone == Zone::Battlefield
         && entering_face_down.is_none()
-        && permanent_enters_battlefield_tapped(state, id, owner, entry_definition);
+        && !metamorph_mage_copy.as_ref().is_some_and(|copy| {
+            copy.values
+                .as_ref()
+                .is_some_and(|values| values.face_index != 0)
+        })
+        && permanent_enters_battlefield_tapped(
+            state,
+            id,
+            if metamorph_mage_copy
+                .as_ref()
+                .is_some_and(|copy| copy.physical.zone != Zone::Stack)
+            {
+                battlefield_controller.unwrap_or(owner)
+            } else {
+                owner
+            },
+            entry_definition,
+        );
     let enters_battlefield_tapped =
         to_zone == Zone::Battlefield && (force_battlefield_tapped || printed_entry_tapped);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_departing_discard_uses(
+        state, id, from_zone,
+    );
+    #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_departing_effect_discard_uses(
+        state, id, from_zone,
+    );
+    #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_departing_animate_uses(
+        state, id, from_zone,
+    );
     {
         let obj = state.objects.get_mut(id);
         obj.zone = to_zone;
@@ -9144,6 +9291,7 @@ fn materialize_zone_change_v1(
         // zone_change_generation` can tell "still sitting where it was granted"
         // apart from "moved since, for any reason" without needing a
         // zone-specific special case.
+        let old_zone_change_count = obj.zone_change_count;
         obj.zone_change_count += 1;
         if let Some(uses) = &mut state.trigger_uses_v1 {
             uses.retain(|entry| entry.source.object != id);
@@ -9151,6 +9299,14 @@ fn materialize_zone_change_v1(
                 state.trigger_uses_v1 = None;
             }
         }
+        crate::text_color_change_v1::on_zone_change_field(
+            &mut state.text_color_changes_v1,
+            id,
+            from_zone,
+            to_zone,
+            old_zone_change_count,
+            obj.zone_change_count,
+        );
         obj.card_def = entry_definition;
         obj.v4.reset_for_zone_change(obj.card_def, to_zone, turn);
         // CR 611.2e: this resolving entry effect belongs to the new incarnation
@@ -9208,8 +9364,8 @@ fn materialize_zone_change_v1(
             obj.summoning_sick = false;
         }
     }
-    if let Some(copy) = metamorph_mage_copy {
-        crate::eternal_vintage_v1::retain_mage_copy_on_entry(state, copy);
+    if let Some(copy) = &metamorph_mage_copy {
+        crate::eternal_vintage_v1::retain_mage_copy_on_entry(state, copy, physical_face);
     }
     #[cfg(feature = "eternal-fixtures")]
     if from_zone == Zone::Battlefield && to_zone != Zone::Battlefield {
@@ -9285,6 +9441,14 @@ fn materialize_zone_change_v1(
         let kicked = from_zone == Zone::Stack && state.engine.pending_kicked_source == Some(id);
         if entering_face_down.is_none() {
             initialize_entry_counters(state, id, kicked, counter_input);
+            if metamorph_mage_copy.as_ref().is_some_and(|copy| {
+                matches!(
+                    copy.entry_answer,
+                    Some(crate::copy_entry_v1::EntryAnswer::Discard(Some(_)))
+                )
+            }) {
+                crate::eternal_legacy_e7a_v1::clear_paid_mox_entry(state, id);
+            }
         }
         if to_zone == Zone::Battlefield && (nine_lives_cast_entry || requested_revival.is_some()) {
             if nine_lives_cast_entry && requested_revival.is_some() {
@@ -12517,6 +12681,11 @@ fn copied_token_entry_v1(
     state: &GameState,
     source: crate::state::AbilitySourceContractV4,
 ) -> Result<u32, String> {
+    if let Some(values) =
+        crate::copy_entry_v1::inherited_values(state, source, state.engine.event_history.len())
+    {
+        return Ok(values.copied_end_step_sacrifices_v1);
+    }
     let pick = |at: usize, e: &CommittedEvent| match e {
         CommittedEvent::CopiedTokenAbilitiesEnteredV1 {
             source: actual,
@@ -12586,7 +12755,15 @@ pub(crate) fn record_copied_token_end_step_v1(
         }
         let source = crate::state::AbilitySourceContractV4::capture(state, id);
         let count = copied_token_entry_v1(state, source)?;
-        if !o.v4.is_token || count != o.v4.copied_end_step_sacrifices_v1 {
+        if count != o.v4.copied_end_step_sacrifices_v1
+            || (!o.v4.is_token
+                && crate::copy_entry_v1::inherited_values(
+                    state,
+                    source,
+                    state.engine.event_history.len(),
+                )
+                .is_none())
+        {
             return Err("copied ability count differs from original entry".into());
         }
         sources.push((source, count));
@@ -12843,6 +13020,11 @@ pub(crate) fn historical_copiable_token_abilities_v1(
     state: &GameState,
     source: crate::state::AbilitySourceContractV4,
 ) -> Result<u32, String> {
+    if let Some(values) =
+        crate::copy_entry_v1::inherited_values(state, source, state.engine.event_history.len())
+    {
+        return Ok(values.copied_end_step_sacrifices_v1);
+    }
     if state.engine.event_history.iter().any(|e|matches!(e,CommittedEvent::CopiedTokenAbilitiesEnteredV1{source: original,..} if original.source==source.source && original.zone_change_count==source.zone_change_count)) {
         copied_token_entry_v1(state, source)
     } else {
@@ -12856,6 +13038,23 @@ pub(crate) fn copiable_token_abilities_v1(
     let live = state.objects.try_get(object).ok_or("copy source absent")?;
     if live.v4.face_down_v1.is_some() {
         return Ok(0);
+    }
+    if !live.v4.is_token {
+        if let Some(values) = crate::copy_entry_v1::inherited_values(
+            state,
+            crate::state::AbilitySourceContractV4::capture(state, object),
+            state.engine.event_history.len(),
+        ) {
+            let count = if crate::eternal_cube_c8b_v1::has_saheeli_copy(state, object) {
+                0
+            } else {
+                values.copied_end_step_sacrifices_v1
+            };
+            return (live.zone == Zone::Battlefield
+                && live.v4.copied_end_step_sacrifices_v1 == count)
+                .then_some(count)
+                .ok_or_else(|| "copy lost inherited end-step ability count".into());
+        }
     }
     if live.v4.copied_end_step_sacrifices_v1 == 0 {
         if state.engine.event_history.iter().any(|e|matches!(e,CommittedEvent::CopiedTokenAbilitiesEnteredV1{source,..} if source.source==object && source.zone_change_count==live.zone_change_count)) {
@@ -12920,7 +13119,13 @@ pub(crate) fn validate_copied_token_abilities_v1(state: &GameState) -> Result<()
                 state,
                 crate::state::AbilitySourceContractV4::capture(state, id),
             )? != live.v4.copied_end_step_sacrifices_v1
-                || !live.v4.is_token)
+                || (!live.v4.is_token
+                    && crate::copy_entry_v1::inherited_values(
+                        state,
+                        crate::state::AbilitySourceContractV4::capture(state, id),
+                        state.engine.event_history.len(),
+                    )
+                    .is_none()))
         {
             return Err("native copied token count lacks its actual entry".into());
         }

@@ -200,6 +200,8 @@ pub mod bounded_staleness_async_harness_v1;
 pub mod bounded_staleness_async_production_v1;
 pub mod bounded_staleness_async_v1;
 pub mod card_def;
+#[cfg(feature = "eternal-fixtures")]
+pub mod card_semantics_e1_cube_v1;
 pub mod combat_damage_v1;
 pub(crate) mod continuous_characteristics_v1;
 pub(crate) mod continuous_source_frame_v1;
@@ -207,7 +209,33 @@ mod creature_death_capture_v1;
 mod creature_stats_lki_v1;
 pub mod creature_types_v60;
 #[cfg(feature = "eternal-fixtures")]
+pub mod cube_b_census_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_deck_signal_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_draft_build_v1;
+#[cfg(feature = "eternal-fixtures")]
 pub mod cube_draft_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_human_draft_build_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_learned_seat_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_owner_view_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_pilot_adapter_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_pod_runner_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_read_plan_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_seat_package_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_seat_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_training_driver_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_worker_liveness_v1;
 pub mod elenda_observation_v52;
 pub mod elenda_public_v52;
 pub mod embercleave_consumer_v1;
@@ -279,6 +307,7 @@ mod authority_public_capture_v1;
 pub mod authority_public_v1;
 #[allow(dead_code)]
 pub(crate) mod common_model_snapshot_v1;
+mod copy_entry_v1;
 pub mod crystal_public_v1;
 mod divine_actions_v44;
 pub mod divine_observation_v44;
@@ -432,6 +461,9 @@ pub mod eternal_premodern_p3f_v1;
 pub mod eternal_premodern_p3g_v1;
 /// Premodern sideboard card programs of the eternal catalog (wave P3h).
 pub mod eternal_premodern_p3h_v1;
+/// Premodern sideboard card program of the eternal catalog (wave P3i: Alter
+/// Reality).
+pub mod eternal_premodern_p3i_v1;
 pub(crate) mod eternal_prevention_order_v1;
 /// Legacy sideboard card programs of the eternal catalog (wave S1a).
 pub mod eternal_sideboard_s1a_v1;
@@ -487,6 +519,8 @@ pub mod premodern_ordered_public_v1;
 pub mod rules_meaning_divine_v44;
 pub mod rules_meaning_zul_ashur_v1;
 mod sampled_history_v1;
+/// Layer-3 color-word text replacement for Alter Reality (issue #460).
+pub mod text_color_change_v1;
 pub mod zul_ashur_observation_v1;
 pub mod zul_ashur_public_v1;
 mod zul_ashur_v1;
@@ -516,6 +550,7 @@ pub(crate) mod vampire_gourmand_dispatch_v2;
 mod vampire_gourmand_v1;
 #[cfg(feature = "viewer-recording-v1")]
 pub mod viewer_capture_v1;
+pub(crate) mod waterbend_v1;
 pub mod wildwood_public_v1;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub use experimental_burn_net8_packed_v1::run_public_entropy_gradient_probe_v1;
@@ -527,11 +562,14 @@ pub mod flat_policy_v2;
 pub mod flat_policy_v3;
 pub mod flat_policy_v4;
 pub mod flat_policy_v5;
+pub(crate) mod flat_policy_v6;
+pub mod flat_v9_history_v1;
 pub mod heartfire_history_v1;
 pub mod heartfire_public_v1;
 pub mod ids;
 pub mod infoset_v1;
 pub mod line_b_teacher_target_v1;
+pub mod m4_sampler_v1;
 pub mod ooze_public_v1;
 pub mod phase1_agent_v1;
 pub mod phase1_bo3_collection_v1;
@@ -699,6 +737,7 @@ pub mod native_flat_tensorizer_v5;
 pub mod native_flat_tensorizer_v6;
 pub(crate) mod native_flat_tensorizer_v7;
 pub(crate) mod native_flat_tensorizer_v8;
+pub(crate) mod native_flat_tensorizer_v9;
 // Multi-buffer SHA-512 for the tensorizer digest tails (byte-identical to sha2).
 pub(crate) mod sha512_multi_v1;
 // Deterministic-CPU-forward audit probe (model-guided-searcher design v1,

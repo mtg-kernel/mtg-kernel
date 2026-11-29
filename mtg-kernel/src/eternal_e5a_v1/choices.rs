@@ -459,6 +459,7 @@ pub(crate) fn finish(
             library.insert(0, found);
             // Only the searcher knows the card on top.
             state.reveal_library_position(player, player, 0);
+            crate::flat_v9_history_v1::on_tutor_placement_v1(state, player);
             Ok(false)
         }
         E5aChoiceV1::FlashPutV1 => {
@@ -469,6 +470,11 @@ pub(crate) fn finish(
                 state,
                 ProposedEvent::zone_change_to_battlefield_under_controller(card.object, player),
             );
+            if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+                || state.engine.halted.is_some()
+            {
+                return Ok(false);
+            }
             if state.objects.get(card.object).zone != Zone::Battlefield {
                 return Ok(false);
             }
