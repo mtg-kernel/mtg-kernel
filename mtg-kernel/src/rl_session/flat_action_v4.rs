@@ -447,6 +447,23 @@ pub(super) fn frozen_pending_trigger_semantic_v4(
                 order,
             }
         }
+        #[cfg(feature = "limited-fdn-fixtures")]
+        ActionSemanticV1::ChooseTriggerOrderNext {
+            actor,
+            source,
+            trigger_index,
+            ordered_prefix,
+            pending_count,
+        } => {
+            let source = frozen_at(trigger_index, &source, actor);
+            ActionSemanticV1::ChooseTriggerOrderNext {
+                actor,
+                source,
+                trigger_index,
+                ordered_prefix,
+                pending_count,
+            }
+        }
         ActionSemanticV1::ChooseTarget {
             actor,
             source,
@@ -1096,7 +1113,9 @@ impl FastActorSessionV1 {
                 eprintln!("V4 current observation extension: {_error}");
             })
             .map_err(|_| FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)?;
-        validate_origin_decision_against_reordered_candidates_v4(self, current, &extension)?;
+        if !self.validate_trigger_order_next_origin_v1(current)? {
+            validate_origin_decision_against_reordered_candidates_v4(self, current, &extension)?;
+        }
         let actor: PlayerSeatV1 = current.actor.into();
         let mut actions_out: Vec<FlatActionCoreV1> = Vec::with_capacity(current.candidates.len());
         let mut unindexed_refs: Vec<FlatUnindexedActionRefV2> = Vec::new();
@@ -1106,63 +1125,81 @@ impl FastActorSessionV1 {
         // EXISTING entry's own resolution was position-sensitive.
         let mut resolved_objects: Vec<FlatResolvedActionObjectV4> = Vec::new();
         for (action_index, candidate) in current.candidates.iter().enumerate() {
-            flat_validate_semantic_policy_pair_v1(candidate)?;
+            if self.trigger_order_next_row_v1(&candidate.semantic) {
+                super::trigger_order_next_v1::validate_trigger_order_next_pair_v1(candidate)?;
+            } else {
+                flat_validate_semantic_policy_pair_v1(candidate)?;
+            }
             let action_index_u32 = u32::try_from(action_index)
                 .map_err(|_| FlatActionDecisionSliceErrorV1::CheckedIntegerRange)?;
             let ref_start = u32::try_from(unindexed_refs.len())
                 .map_err(|_| FlatActionDecisionSliceErrorV1::CheckedIntegerRange)?;
             let semantic =
                 frozen_pending_trigger_semantic_v4(&self.state, candidate.semantic.clone());
-            let core = flat_action_core_and_refs_mode_v1(
-                &semantic,
-                actor,
-                ref_start,
-                self.is_cube_v1(),
-                |role, order_index, associated_order, reference| {
-                    let position = u32::from(order_index);
-                    let (object, position_sensitive) =
-                        flat_visible_action_object_extension_aware_v4(
-                            &self.state,
-                            current.actor,
-                            position,
-                            role,
-                            reference,
-                            &extension,
-                        )?;
-                    if let Some(previous) = resolved_objects.iter().find(|candidate| {
-                        candidate.arena_id == reference.arena_id
-                            && candidate.reference == *reference
-                            && candidate.position_sensitive == position_sensitive
-                            && (!position_sensitive || candidate.position == position)
-                            && candidate.object.group == object.group
-                    }) {
-                        if previous.object != object {
-                            return Err(FlatActionDecisionSliceErrorV1::InvalidActionReference);
-                        }
-                    } else {
-                        if resolved_objects.iter().any(|candidate| {
-                            candidate.object.canonical_key() == object.canonical_key()
-                        }) {
-                            return Err(FlatActionDecisionSliceErrorV1::DuplicateCanonicalObject);
-                        }
-                        resolved_objects.push(FlatResolvedActionObjectV4 {
-                            arena_id: reference.arena_id,
-                            position,
-                            reference: reference.clone(),
-                            position_sensitive,
-                            object,
-                        });
+            let mut emit_ref = |role: FlatActionRefRoleV1,
+                                order_index: u16,
+                                associated_order: u16,
+                                reference: &CardStableRefV1|
+             -> Result<(), FlatActionDecisionSliceErrorV1> {
+                let position = u32::from(order_index);
+                let (object, position_sensitive) = flat_visible_action_object_extension_aware_v4(
+                    &self.state,
+                    current.actor,
+                    position,
+                    role,
+                    reference,
+                    &extension,
+                )?;
+                if let Some(previous) = resolved_objects.iter().find(|candidate| {
+                    candidate.arena_id == reference.arena_id
+                        && candidate.reference == *reference
+                        && candidate.position_sensitive == position_sensitive
+                        && (!position_sensitive || candidate.position == position)
+                        && candidate.object.group == object.group
+                }) {
+                    if previous.object != object {
+                        return Err(FlatActionDecisionSliceErrorV1::InvalidActionReference);
                     }
-                    unindexed_refs.push(FlatUnindexedActionRefV2 {
-                        action_index: action_index_u32,
-                        role,
-                        order_index,
-                        associated_order,
+                } else {
+                    if resolved_objects
+                        .iter()
+                        .any(|candidate| candidate.object.canonical_key() == object.canonical_key())
+                    {
+                        return Err(FlatActionDecisionSliceErrorV1::DuplicateCanonicalObject);
+                    }
+                    resolved_objects.push(FlatResolvedActionObjectV4 {
+                        arena_id: reference.arena_id,
+                        position,
+                        reference: reference.clone(),
+                        position_sensitive,
                         object,
                     });
-                    Ok(())
-                },
-            )?;
+                }
+                unindexed_refs.push(FlatUnindexedActionRefV2 {
+                    action_index: action_index_u32,
+                    role,
+                    order_index,
+                    associated_order,
+                    object,
+                });
+                Ok(())
+            };
+            let core = if self.trigger_order_next_row_v1(&semantic) {
+                super::trigger_order_next_v1::trigger_order_next_flat_core_v1(
+                    &semantic,
+                    actor,
+                    ref_start,
+                    &mut emit_ref,
+                )?
+            } else {
+                flat_action_core_and_refs_mode_v1(
+                    &semantic,
+                    actor,
+                    ref_start,
+                    self.is_cube_v1(),
+                    &mut emit_ref,
+                )?
+            };
             actions_out.push(core);
         }
         resolved_objects.sort_unstable_by_key(|candidate| candidate.object.canonical_key());

@@ -616,6 +616,8 @@ pub mod limited_rules_only_v1;
 pub mod limited_session_v1;
 pub mod london_mulligan_v1;
 pub mod mana;
+// Rules 104.4b / 731.4: a mandatory loop no player can break is a draw (#957).
+pub mod mandatory_loop_v1;
 // Model-guided searcher authority record SCHEMA ONLY (design item 4,
 // `CLAUDE-MODEL-GUIDED-SEARCHER-DESIGN-V1.md` Section 1.4 / 5.3). No
 // dispatch, no science-loop or scorer-bridge wiring; that is item 6, its own
@@ -1045,6 +1047,8 @@ pub mod sphinx_lore_consumer_v1;
 pub mod sphinx_lore_public_v1;
 pub mod standard_legends_v1;
 pub mod state;
+/// Deterministic bound on engine work between two decisions (T17).
+pub mod step_bound_v1;
 #[cfg(test)]
 mod store_v2_resume_walk_timing_harness_v1;
 /// Frozen committed-source-tree capture for science workload preflight and

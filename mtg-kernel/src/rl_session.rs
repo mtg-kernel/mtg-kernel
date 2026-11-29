@@ -257,6 +257,8 @@ pub(crate) mod game_outcome_v41;
 pub(crate) mod garruk_v30;
 pub(crate) mod gourmand_v29;
 pub(crate) mod hunter_v45;
+mod trigger_order_next_v1;
+use trigger_order_next_v1::{trigger_order_next_candidates_v1, trigger_order_next_gate_v1};
 pub(crate) mod inspiration_v37;
 pub(crate) mod krenko_v34;
 mod limited_common_v1;
@@ -866,12 +868,20 @@ mod flat_action_v4;
 mod flat_action_v5;
 pub(crate) mod heartfire_history_v1;
 pub(crate) mod heartfire_v12;
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+mod mandatory_loop_v1_tests;
 pub(crate) mod raid_entry_v21;
 mod raid_v9;
 mod soul_shackled_zombie_v13;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod stack_size_cap_v1_tests;
 pub(crate) use soul_shackled_zombie_v13::context_for_akroma_v40 as akroma_zombie_context_v40;
+#[cfg(test)]
+mod step_bound_v1_tests;
 pub mod variable_cast_v1;
 #[cfg(test)]
 pub(crate) use flat_action_v3::{
@@ -7947,6 +7957,9 @@ impl FastActorSessionV1 {
         surface
             .set_action_window_seats_v1(windows)
             .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
+        if trigger_order_next_gate_v1(deck_format) {
+            surface.set_limited40_trigger_order_next_v1();
+        }
         let mut session = FastActorSessionV1 {
             deck_ids,
             deck_hashes,
@@ -11023,6 +11036,17 @@ impl FastActorSessionV1 {
                 return;
             }
         };
+        if let Err(error) = self.open_trigger_order_next_v1(&surfaced) {
+            self.terminal = Some(halted_terminal(
+                &self.deck_ids,
+                self.deck_hashes,
+                self.episode_id,
+                format!("fail_closed:trigger_order_next_v1:{error}"),
+                self.policy_step_count,
+                self.physical_decision_count,
+            ));
+            return;
+        }
         if crate::banishing_light_v1::requires_successor(&self.state)
             && !matches!(
                 self.flat_action_contract_mode,
@@ -11120,7 +11144,7 @@ impl FastActorSessionV1 {
                             | FlatActionContractModeV1::LilianaV73
                             | FlatActionContractModeV1::ChandraV74
                             | FlatActionContractModeV1::KaitoV75
-                    ) =>
+                    ) || self.trigger_order_next_mode_v1() =>
                 {
                     substeps
                 }
@@ -11271,7 +11295,23 @@ impl FastActorSessionV1 {
             ));
             return;
         }
-        let raw = if self.flat_action_contract_mode == FlatActionContractModeV1::KaitoV75 {
+        // Open only in a gated session's V3/CubeV1 mode (#1036); `None` for
+        // every other session, mode and decision.
+        let trigger_order_next = if self.trigger_order_next_mode_v1() {
+            self.surface
+                .hunter_order_parts_v45(&self.state)
+                .map_err(RlContractError)
+                .transpose()
+        } else {
+            None
+        };
+        let raw = if let Some(parts) = trigger_order_next {
+            // #1036: the exact menu the JSON Limited session offers
+            // (`rl::limited_trigger_order_candidates_v1`), in pending order.
+            parts.and_then(|(player, pending, prefix)| {
+                trigger_order_next_candidates_v1(player, pending, prefix, &self.state)
+            })
+        } else if self.flat_action_contract_mode == FlatActionContractModeV1::KaitoV75 {
             kaito_candidates_v75(&surfaced, &self.state, &self.surface)
         } else if self.flat_action_contract_mode == FlatActionContractModeV1::ChandraV74 {
             chandra_candidates_v74(&surfaced, &self.state, &self.surface)

@@ -295,7 +295,7 @@ impl FastActorSessionV1 {
     ) -> Result<Self, RlSessionError> {
         use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
         let engine_windows = windows.contains(&EngineWindowsV1);
-        let (deck_hashes, mut state, surface) = if engine_windows {
+        let (deck_hashes, mut state, mut surface) = if engine_windows {
             if windows != [EngineWindowsV1; 2]
                 || deck_format != Some(crate::sideboard::DeckFormatV1::Limited40V1)
                 || !matches!(starting_player, PlayerId::P0 | PlayerId::P1)
@@ -345,6 +345,12 @@ impl FastActorSessionV1 {
         };
         london_mulligan_v1::enable_london_mulligans_v1(&mut state)
             .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
+        // Both branches (engine windows or not) are limited40-v1 when the
+        // gate holds; each orders a group above the cap one occurrence at a
+        // time (#1036), as the JSON Limited session does.
+        if trigger_order_next_gate_v1(deck_format) {
+            surface.set_limited40_trigger_order_next_v1();
+        }
         let mut session = FastActorSessionV1 {
             deck_ids,
             deck_hashes,
