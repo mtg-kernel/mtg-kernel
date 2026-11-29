@@ -242,6 +242,55 @@ class AcceptTests(CubeCase):
         code, receipt = self.receipt(args, "--production", "--cube-pins-sha256", trusted)
         self.assertEqual((code, receipt["failing_requirements"]), (1, ["gate1.segment_checkpoints"]))
 
+    def test_production_binds_native_encoder_retry_resume_to_the_same_completion(self):
+        docs = self.production_inputs()
+        policy = {"eligible_kinds": ["Action(UnsupportedLegalAction)", "UnsupportedVisibleObservation"],
+                  "max_voided_slots_per_update": 1, "max_retry_affected_slots_per_update": 2,
+                  "max_run_void_fraction": 0.005, "min_run_slots_for_fraction": 2000}
+        docs["base"]["encoder_refusal_voids"] = policy
+        docs["pins"]["config_segments"] = [
+            {"update_start": 0, "update_end": 1,
+             "checkpoint_sha256": docs["base"]["initial_source"]["checkpoint"]["sha256"]},
+            {"update_start": 1, "update_end": 2, "checkpoint_sha256": "9" * 64},
+        ]
+        proof_path = self.dir / "previous-complete.json"
+        proof = {"schema": "mtg-kernel-native-expanded-iteration/v1", "iteration": 0,
+                 "output_identity": {"adam_step": 1, "checkpoint_sha256": "9" * 64},
+                 "encoder_refusal_voids": {"config": dict(policy)}}
+        whole = rp.cube_segment_config(DEALER, docs["pool"], docs["constants"], docs["base"], docs["pins"])
+        first, second = copy.deepcopy(whole), copy.deepcopy(whole)
+        first["iterations"], second["iterations"] = whole["iterations"][:1], whole["iterations"][1:]
+        second["output_directory"] = "segment-1"
+        second["initial_source"]["checkpoint"] = {"path": "update-0.json", "sha256": "9" * 64}
+
+        for case in ("match", "missing_native_pin", "other_native_pin", "genesis_pin", "other_policy"):
+            with self.subTest(case=case):
+                saved = copy.deepcopy(proof)
+                if case == "other_policy":
+                    saved["encoder_refusal_voids"]["config"]["max_run_void_fraction"] = 0.01
+                proof_path.write_bytes(dump(saved))
+                pin = {"path": str(proof_path), "sha256": sha(proof_path.read_bytes())}
+                docs["pins"]["previous_update_receipts"] = {"1": pin}
+                first.pop("encoder_refusal_previous_iteration", None)
+                second["encoder_refusal_previous_iteration"] = pin
+                if case == "missing_native_pin":
+                    second.pop("encoder_refusal_previous_iteration")
+                elif case == "other_native_pin":
+                    second["encoder_refusal_previous_iteration"] = dict(pin, sha256="8" * 64)
+                elif case == "genesis_pin":
+                    first["encoder_refusal_previous_iteration"] = pin
+                args = self.write([first, second], docs)
+                trusted = sha((self.dir / NAMES["pins"]).read_bytes())
+                with patch.object(rr, "validate_cube_native_configs", return_value=[]) as validate:
+                    code, receipt = self.receipt(args, "--production", "--cube-pins-sha256", trusted)
+                self.assertEqual(receipt["raw_failures"], [])
+                if case == "match":
+                    self.assertEqual((code, receipt["failing_requirements"]), (0, []))
+                    validate.assert_called_once()
+                else:
+                    self.assertEqual((code, receipt["failing_requirements"]), (1, ["gate1.segment_checkpoints"]))
+                    validate.assert_not_called()
+
     def test_missing_flat_v9_refuses_even_with_the_exact_dealer_schedule(self):
         config = segment()
         del config["iterations"][0]["episodes"][0]["episode"]["flat_v9"]
