@@ -52,8 +52,12 @@ entry per item in `GATE1_ITEMS`, each `{fixture, owner, section, value}`; the va
 show. An entry with `fixture: true` is reported as `fixture` and listed under `gate1_to_fill`. Production requires
 all values filled, the ruled engine windows, a non-placeholder import hash, and `--cube-pins-sha256` from the
 trusted Gate 1 materialization. The chain can derive later segment pins from that materialization and verified
-update receipts. Production checks each checkpoint against `checkpoint_sha256_by_config` in input order (null
-for fresh, omitted if all are fresh) and calls the existing `--validate-config` mode of the executable pinned
+update receipts. Production requires `config_segments` in the trusted pins, one ordered record per config with
+`update_start`, exclusive `update_end` and `checkpoint_sha256`. At update zero, production verifies the
+native JSON genesis bytes against their pin and requires the pinned catalog and FlatV9 feature pair, Adam step zero and zero moments under portable-math-v1.
+For every resumed start, `previous_update_receipts` maps the decimal start to a pinned native iteration completion
+record. Its output checkpoint and Adam step must equal that segment's checkpoint and absolute start. Production
+also calls the existing `--validate-config` mode of the executable pinned
 as `trainer_sha256`. That mode validates config shape and registered cards. Model and checkpoint file contents
 are checked by the normal trainer when it loads them. Gate 1 must fill: the compiled `KERNEL_CARDDB_HASH`,
 the `cube_card_ids/v1` export SHA-256, the active pool SHA-256, T9's `pairs_per_update` (N / 2) and the
@@ -227,7 +231,7 @@ M3_ABSENT_RUN_KEYS = ("update_backend", "line_b", "e_supported", "soft_q", "sear
 M3_EPISODE_PROFILE = {
     "opening": "london-v1", "mulligan_modes": ["learned", "learned"], "runtime_rules": None,
     "priority_windows": ["engine-windows-v1"] * 2, "max_physical_decisions": 16384,
-    "max_policy_steps": 32768, "max_stack_objects": 128,
+    "max_policy_steps": 32768, "max_stack_objects": 128, "flat_v9": True,
 }
 GATE1_ITEMS = ("kernel_carddb_hash", "id_export_sha256", "pool_sha256", "pairs_per_update", "constants_sha256",
                "flatv9_play_import_sha256", "flatv9_feature_transfer", "card_semantics")
@@ -320,6 +324,75 @@ def cube_requirements(raw: dict, pins: dict, pool: dict, constants: dict, base: 
     return out
 
 
+def match_genesis_checkpoint(raw: dict, card_db: str, transfer: dict) -> bool:
+    segments = raw["schedule"]["config_segments"]
+    if not segments or segments[0]["update_start"] != 0:
+        return bool(segments)
+    pin = raw["per_segment_fields"][0]["initial_source"]["checkpoint"]
+    if not isinstance(pin, dict) or not rp.valid_pin_path(pin):
+        return False
+    try:
+        data = Path(pin["path"]).read_bytes()
+        if sha256_bytes(data) != segments[0]["checkpoint_sha256"]:
+            return False
+        checkpoint = rp.read_cube_json(data)
+    except (OSError, ValueError, rp.ParityError):
+        return False
+    if not (isinstance(checkpoint, dict)
+            and checkpoint.get("schema") == "mtg-kernel-expanded-deck-fresh-checkpoint/v1"
+            and checkpoint.get("training_math") == M3_RECIPE["training_math"]
+            and rp.same_json(checkpoint.get("adam_step"), 0)
+            and checkpoint.get("card_db_hash") == card_db
+            and isinstance(transfer, dict)
+            and all(checkpoint.get(member) == transfer.get(f"expected_{member}")
+                    for member in ("feature_contract_digest", "feature_encoding_digest"))):
+        return False
+    parameters = checkpoint.get("parameters")
+    if not isinstance(parameters, list) or len(parameters) != 37:
+        return False
+    for member in ("first_moments", "second_moments"):
+        moments = checkpoint.get(member)
+        if not isinstance(moments, list) or len(moments) != len(parameters):
+            return False
+        for parameter, moment in zip(parameters, moments):
+            if not isinstance(parameter, dict) or not isinstance(moment, dict):
+                return False
+            values = moment.get("values")
+            weights = parameter.get("values")
+            if not (isinstance(values, list) and isinstance(weights, list)
+                    and len(weights) == len(values) and values
+                    and moment.get("name") == parameter.get("name")
+                    and rp.same_json(moment.get("shape"), parameter.get("shape"))
+                    and all(type(value) is int and value == 0 for value in values)):
+                return False
+    return True
+
+
+def match_previous_update_receipts(pins: dict, segments: list[dict]) -> bool:
+    resumes = {str(segment["update_start"]): segment for segment in segments if segment["update_start"] != 0}
+    proofs = pins.get("previous_update_receipts", {})
+    if not isinstance(proofs, dict) or set(proofs) != set(resumes):
+        return False
+    for start, segment in resumes.items():
+        pin = proofs[start]
+        if not isinstance(pin, dict) or not rp.valid_pin_path(pin) or not rp.is_sha256(pin.get("sha256")):
+            return False
+        try:
+            raw = Path(pin["path"]).read_bytes()
+            if sha256_bytes(raw) != pin["sha256"]:
+                return False
+            complete = rp.read_cube_json(raw)
+        except (OSError, ValueError, rp.ParityError):
+            return False
+        if not isinstance(complete, dict) or complete.get("schema") != "mtg-kernel-native-expanded-iteration/v1":
+            return False
+        identity = complete.get("output_identity")
+        if not isinstance(identity, dict) or not rp.same_json(identity.get("adam_step"), segment["update_start"]) \
+                or identity.get("checkpoint_sha256") != segment["checkpoint_sha256"]:
+            return False
+    return True
+
+
 def validate_cube_native_configs(trainer, expected_sha, raw, configs) -> list[dict]:
     if trainer is None or not rp.is_sha256(expected_sha):
         raise ReceiptError("production requires --cube-trainer with a trusted trainer_sha256 pin")
@@ -377,7 +450,7 @@ def cube_main(args, parser) -> int:
                 or [c["sha256"] for c in raw["inputs"]["training_configs"]] != supplied \
                 or any(raw["inputs"][f"{name}_sha256"] != sha256_bytes(blob) for name, blob in data.items()):
             raise ReceiptError("the raw receipt was computed from other inputs")
-        docs = {name: json.loads(blob) for name, blob in data.items()}
+        docs = {name: rp.read_cube_json(blob) for name, blob in data.items()}
         requirements = cube_requirements(raw, docs["pins"], docs["pool"], docs["constants"], docs["base"])
     except (OSError, ReceiptError, rp.ParityError, KeyError, ValueError, TypeError, AttributeError) as exc:
         print(f"error: {exc!r}", file=sys.stderr)
@@ -392,26 +465,28 @@ def cube_main(args, parser) -> int:
         card_db = observed["kernel_carddb_hash"]
         model = base.get("initial_source") or {}
         profiles = raw["episode_runtime_profiles"]
-        checkpoints = []
-        for fields in raw["per_segment_fields"]:
-            source = fields.get("initial_source")
-            checkpoint = source.get("checkpoint") if isinstance(source, dict) else None
-            checkpoints.append(checkpoint.get("sha256") if isinstance(checkpoint, dict) else None)
-        expected_checkpoints = docs["pins"].get("checkpoint_sha256_by_config", [None] * len(args.training_config))
+        config_segments = raw["schedule"]["config_segments"]
+        expected_segments = docs["pins"].get("config_segments")
+        transfer = observed["flatv9_feature_transfer"]
+        transfer_keys = {"expected_feature_contract_digest", "expected_feature_encoding_digest"}
         requirements.extend([
             requirement("gate1.external_pins_sha256", "M3.10", trusted, raw["inputs"]["pins_sha256"],
                         rp.is_sha256(trusted) and trusted == raw["inputs"]["pins_sha256"]),
             requirement("gate1.non_placeholder_play_import", "M3.4 and M3.10", "nonzero SHA-256", import_sha,
                         rp.is_sha256(import_sha) and import_sha != "0" * 64),
-            requirement("gate1.segment_checkpoints", "M3.5 and M3.10", expected_checkpoints, checkpoints,
-                        rp.same_json(checkpoints, expected_checkpoints)),
+            requirement("gate1.segment_checkpoints", "M3.5 and M3.10", expected_segments, config_segments,
+                        all(item["checkpoint_sha256"] not in (None, "0" * 64) for item in config_segments)
+                        and rp.same_json(config_segments, expected_segments)
+                        and match_genesis_checkpoint(raw, card_db, transfer)
+                        and match_previous_update_receipts(docs["pins"], config_segments)),
             requirement("gate1.card_identifiers", "M3.4 and M3.10", "valid card database and export identities",
                         [card_db, observed["id_export_sha256"]],
                         isinstance(card_db, str) and re.fullmatch(r"[0-9a-f]{16}", card_db) is not None
                         and rp.is_sha256(observed["id_export_sha256"]) and observed["id_export_sha256"] != "0" * 64),
             requirement("gate1.model_transfer", "M3.4 and M3.10", "pinned transfer on the ordinary learner",
-                        observed["flatv9_feature_transfer"],
-                        observed["flatv9_feature_transfer"] is not None
+                        transfer,
+                        isinstance(transfer, dict) and set(transfer) == transfer_keys
+                        and all(rp.is_sha256(v) and v != "0" * 64 for v in transfer.values())
                         and not any(key in model for key in ("s_learner", "w_learner"))),
             requirement("recipe.episode_profile", "M3.4, M3.6 and DECISIONS-2", [M3_EPISODE_PROFILE], profiles,
                         rp.same_json(profiles, [M3_EPISODE_PROFILE])),

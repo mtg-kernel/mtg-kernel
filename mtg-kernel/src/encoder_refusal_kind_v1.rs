@@ -170,7 +170,7 @@ pub fn is_encoder_refusal_kind_v1(kind: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn every_error_v1() -> Vec<FlatDecisionErrorV2> {
+    pub(super) fn every_error_v1() -> Vec<FlatDecisionErrorV2> {
         use FlatActionDecisionSliceErrorV1 as A;
         use FlatDecisionErrorV2 as E;
         let c = (3, 2);
@@ -327,7 +327,7 @@ mod d9_contract_tests {
 
     struct FirstDecisionRefusal {
         pin: PilotPin,
-        kind: &'static str,
+        error: FlatDecisionErrorV2,
     }
 
     impl FastSessionCollector for FirstDecisionRefusal {
@@ -337,8 +337,8 @@ mod d9_contract_tests {
 
         fn play_attempt(&self, request: &FastSessionRequest) -> FastSessionOutcome {
             FastSessionOutcome::EncoderRefusal(FastSessionRefusal {
-                kind: self.kind.to_owned(),
-                reason: format!("V4 actor-visible encoding: {}", self.kind),
+                kind: encoder_refusal_kind_v1(&self.error).to_owned(),
+                reason: format!("V4 actor-visible encoding: {:?}", self.error),
                 decisions: 0,
                 physical_decisions: Some(0),
                 policy_steps: Some(0),
@@ -350,11 +350,7 @@ mod d9_contract_tests {
         }
     }
 
-    /// Fails today: `cube_pilot_adapter_v1::sanitize_refusal_kind` admits only
-    /// `[a-z0-9_]` and maps every typed kind to `unspecified`. The Cube program
-    /// lane owns that file; remove the ignore with its fix.
     #[test]
-    #[ignore = "D9 sanitize_refusal_kind maps typed T15 kinds to `unspecified` (Cube lane fix pending)"]
     fn d9_maps_every_typed_refusal_kind_once_including_a_first_decision_refusal() {
         let pin = PilotPin {
             checkpoint_sha256: "11".repeat(32),
@@ -374,7 +370,10 @@ mod d9_contract_tests {
             env_seed: 1,
             action_seed: 2,
         };
-        for kind in ENCODER_REFUSAL_KINDS_V1 {
+        for (error, kind) in tests::every_error_v1()
+            .into_iter()
+            .zip(ENCODER_REFUSAL_KINDS_V1)
+        {
             let config = D9PilotConfig::for_compiled_kernel(
                 pin.clone(),
                 D9DecodingMode::SampleTemp1Wide,
@@ -384,7 +383,7 @@ mod d9_contract_tests {
                 config,
                 FirstDecisionRefusal {
                     pin: pin.clone(),
-                    kind,
+                    error,
                 },
             )
             .unwrap();
