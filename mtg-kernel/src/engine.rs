@@ -4721,16 +4721,19 @@ fn storm_source_contract_is_structurally_valid(
                 && source.v4.spell_cast_origin == contract.spell_cast_origin))
 }
 
-/// The stack generation that the cast receipt published directly before the
-/// SpellCast marker at `marker` gives `spell`, or `None` when that marker
-/// has no such receipt.
-fn cast_receipt_stack_generation(state: &GameState, marker: usize, spell: ObjectId) -> Option<u32> {
-    match state.engine.event_history.get(marker.checked_sub(1)?)? {
+/// Original publication immediately preceding a physical spell's cast marker.
+fn storm_cast_receipt(
+    state: &GameState,
+    marker: usize,
+    spell: ObjectId,
+) -> Option<(usize, &crate::cast_identity_v1::ReceiptV1)> {
+    let at = marker.checked_sub(1)?;
+    match state.engine.event_history.get(at)? {
         CommittedEvent::PublishedCastIdentityV1 { receipt }
             if receipt.spell == spell
                 && usize::try_from(receipt.spell_cast_history_index) == Ok(marker) =>
         {
-            Some(receipt.stack_zone_change_count)
+            Some((at, receipt))
         }
         _ => None,
     }
@@ -4757,33 +4760,48 @@ fn storm_copy_count_from_binding(
     {
         return Err("Storm binding lost its exact SpellCast marker".to_string());
     }
-    let source_generation = binding.source_contract.zone_change_count;
-    let bound_generation =
-        cast_receipt_stack_generation(state, event_index, binding.source_contract.source);
-    if bound_generation.is_some_and(|generation| generation != source_generation) {
-        return Err("Storm binding names another incarnation's cast marker".to_string());
+    let contract = binding.source_contract;
+    let origin = contract
+        .spell_cast_origin
+        .ok_or("Storm origin disappeared after structural validation")?;
+    let bound = storm_cast_receipt(state, event_index, contract.source);
+    if let Some((at, receipt)) = bound {
+        if receipt.stack_item_id != binding.producing_stack_item
+            || receipt.stack_zone_change_count != contract.zone_change_count
+            || receipt.origin_zone_change_count != origin.origin_zone_change_count
+            || receipt.origin_zone != origin.origin_zone
+            || receipt.controller != contract.controller
+            || crate::cast_identity_v1::checked_printing(state, at, receipt, contract.owner)
+                != Ok(Some(contract.card_def))
+        {
+            return Err("Storm binding disagrees with its original cast receipt".into());
+        }
     }
-    // CR 400.7: a spell returned to hand (Remand, Reprieve) is a new object
-    // and may be cast again while this trigger waits. That later cast is
-    // its own, so it is accepted only when both markers carry their published
-    // cast receipts and the later one names a later stack generation.
-    if state
+
+    // Remand or Reprieve permits another cast of the arena object. Each
+    // subsequent marker must authenticate a strictly later stack incarnation.
+    let mut latest_generation = contract.zone_change_count;
+    for (at, event) in state
         .engine
         .event_history
         .iter()
         .enumerate()
         .skip(event_index + 1)
-        .any(|(at, event)| {
-            matches!(
-                event,
-                CommittedEvent::SpellCast { spell, .. }
-                    if *spell == binding.source_contract.source
-            ) && (bound_generation.is_none()
-                || cast_receipt_stack_generation(state, at, binding.source_contract.source)
-                    .is_none_or(|generation| generation <= source_generation))
-        })
     {
-        return Err("Storm source was cast again after the bound cast marker".to_string());
+        if !matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == contract.source) {
+            continue;
+        }
+        let Some((receipt_at, later)) = storm_cast_receipt(state, at, contract.source) else {
+            return Err("later Storm cast lost its publication".into());
+        };
+        if bound.is_none()
+            || later.stack_zone_change_count <= latest_generation
+            || crate::cast_identity_v1::checked_printing(state, receipt_at, later, contract.owner)
+                .is_err()
+        {
+            return Err("later Storm cast does not identify a new incarnation".into());
+        }
+        latest_generation = later.stack_zone_change_count;
     }
 
     let mut memberships = state
@@ -4817,14 +4835,11 @@ fn storm_copy_count_from_binding(
         if exact_source_memberships != 1 || appears_outside_stack {
             return Err("Storm producing spell has malformed stack membership".to_string());
         }
-    } else if state
-        .objects
-        .get(binding.source_contract.source)
-        .zone_change_count
-        <= binding.source_contract.zone_change_count
+    } else if bound.is_none()
+        || state.objects.get(contract.source).zone_change_count <= contract.zone_change_count
     {
         return Err(
-            "Storm binding has neither its producer nor a historical departure".to_string(),
+            "Storm binding lacks its live producer or a receipted historical departure".into(),
         );
     }
 
