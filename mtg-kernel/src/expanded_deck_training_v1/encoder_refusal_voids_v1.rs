@@ -437,9 +437,10 @@ pub(crate) fn void_summary_v1(
             .unwrap_or_else(|| "(none)".to_owned());
         charged.entry(card).or_default().insert(entry.slot);
     }
-    // Card denominators: scheduled slots whose two decks contain the card.
-    let mut deck_cards: Vec<BTreeSet<String>> = Vec::with_capacity(episodes.len());
-    for episode in episodes {
+    // Count every scheduled exposure, including clean slots and updates.
+    let mut exposures = BTreeMap::<String, u64>::new();
+    let mut in_deck = BTreeMap::<String, BTreeSet<usize>>::new();
+    for (slot, episode) in episodes.iter().enumerate() {
         let mut cards = BTreeSet::new();
         for config in episode.configurations()? {
             for &id in config.mainboard() {
@@ -448,15 +449,15 @@ pub(crate) fn void_summary_v1(
                 }
             }
         }
-        deck_cards.push(cards);
-    }
-    let slots_with = |card: &str| deck_cards.iter().filter(|c| c.contains(card)).count() as u64;
-    let mut in_deck: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-    for &slot in &voided {
-        for card in &deck_cards[slot] {
-            in_deck.entry(card.clone()).or_default().insert(slot);
+        for card in cards {
+            *exposures.entry(card.clone()).or_default() += 1;
+            let affected = in_deck.entry(card).or_default();
+            if voided.contains(&slot) {
+                affected.insert(slot);
+            }
         }
     }
+    let slots_with = |card: &str| exposures.get(card).copied().unwrap_or_default();
     let mut by_kind = rates(kinds, &|_| scheduled);
     for (kind, value) in &mut by_kind {
         value["attempts"] = json!(kind_attempts[kind]);

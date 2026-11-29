@@ -4207,12 +4207,7 @@ fn collect_episode_hooked_with_options_v1(
                             let injected =
                                 encoder_refusal_voids_v1::injected_refusal_v1(episode.seed, d.step);
                             let selection = match injected {
-                                Some(error) => Err(SelectionErrorV1::Encoding {
-                                    text: format!(
-                                        "V4 actor-visible encoding: {error:?}; decision={d:?}"
-                                    ),
-                                    error,
-                                }),
+                                Some(error) => Err(SelectionErrorV1::encoding_v1(error, "V4", d)),
                                 None => acting
                                     .select_with_training_tensor_offset_typed_v4(&session, offset),
                             };
@@ -4320,7 +4315,7 @@ fn encoder_refusal_record_v1(
         .unwrap_or_default()
         .to_owned();
     let (eligible, text) = match refusal {
-        SelectionErrorV1::Encoding { error, text } => (
+        SelectionErrorV1::Encoding { error, text, .. } => (
             crate::encoder_refusal_kind_v1::is_retry_eligible_encoder_refusal_v1(&error),
             text,
         ),
