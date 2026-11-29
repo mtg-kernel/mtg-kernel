@@ -79,6 +79,7 @@ const PER_SHARD_KEYS_V1: &[&str] = &[
     "collection_workers_started",
     "collection_initialization_seconds",
     "collection_elapsed_seconds",
+    "last_episode_finished_seconds",
     "collection_worker_timings",
     "non_natural_ledger",
     "shard",
