@@ -340,3 +340,157 @@ fn v9_and_v8_nets_refuse_each_others_inputs() {
         .forward_feature_transfer_v9_mode(v8_view, ForwardActivationModeV1::LibmTanh)
         .is_err());
 }
+
+/// The V8-to-FlatV9 conversion keeps every V8 coordinate's parameter and
+/// moments bit for bit, adds zero columns with zero moments, keeps the Adam
+/// step, computes the V8 net's outputs on rows whose FlatV9 columns are
+/// zero, and trains.
+#[test]
+fn v9_conversion_keeps_the_v8_state_and_its_function() {
+    use crate::native_policy_train_step_v1::v9_cube_v1::convert_v8_snapshot_to_v9_v1;
+    let v8_model = perturbed_dims_v1::<Net8DimsV1>(
+        NativePolicyValueNetV1::v8_inclusion_template_v1().unwrap(),
+        0x09_0C01,
+    );
+    let mut v8_state = NativePolicyValueTrainStateV1::new_v1(v8_model).unwrap();
+    // Live moments and a nonzero step: one V8 update first.
+    {
+        let decisions = v9_decisions_v1();
+        let v8_views: Vec<NativeEncodedDecisionViewV1<'_>> = decisions
+            .iter()
+            .map(|decision| {
+                NativeEncodedDecisionViewV1 {
+                    schema: schema_v8(),
+                    action_features: &decision.action_features,
+                    ..decision.base.view_v1(false)
+                }
+                .with_pairing_node_indices_v1(&decision.pairs)
+            })
+            .collect();
+        let recorded: Vec<RecordedV1> = v8_views
+            .iter()
+            .map(|view| {
+                recorded_v1(
+                    v8_state
+                        .model_v1()
+                        .forward_feature_transfer_v8_mode(*view, ForwardActivationModeV1::LibmTanh)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let steps: Vec<Vec<NativePolicySubstepV1<'_>>> = GRADIENT_BATCH_V1
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|&(decision, selected)| NativePolicySubstepV1 {
+                        forward: NativePolicyForwardInputV1::Encoded(Box::new(v8_views[decision])),
+                        selected_action_index: selected,
+                        expected_raw_action_logit_bits: &recorded[decision].logits,
+                        expected_value_bits: recorded[decision].value,
+                    })
+                    .collect()
+            })
+            .collect();
+        let groups = gradient_groups_v1(&steps);
+        v8_state
+            .train_step_gae_feature_transfer_v4(
+                &groups,
+                &GRADIENT_TARGETS_V1,
+                &GRADIENT_ADVANTAGES_V1,
+                VC,
+                LR,
+            )
+            .unwrap();
+    }
+    let parent = v8_state.snapshot_v1().unwrap();
+    assert!(parent.adam_step > 0);
+    let converted = convert_v8_snapshot_to_v9_v1(&parent).unwrap();
+    let child = converted.state.snapshot_v1().unwrap();
+    assert_eq!(child.adam_step, parent.adam_step);
+    assert_eq!(
+        child.scorer_bias_anchor_bits,
+        parent.scorer_bias_anchor_bits
+    );
+    assert_eq!(converted.provenance.adam_step, parent.adam_step);
+    for (tensors, old) in [
+        (&child.parameters, &parent.parameters),
+        (&child.first_moments, &parent.first_moments),
+        (&child.second_moments, &parent.second_moments),
+    ] {
+        for (tensor, (new, old)) in tensors.iter().zip(old.iter()).enumerate() {
+            let (old_width, at, extra) = match tensor {
+                OBJECT_FIRST_WEIGHT => (114, 98, FLAT_V9_OBJECT_EXTRA_DIM_V1),
+                STATE_FIRST_WEIGHT => (1499, 219, FLAT_V9_STATE_EXTRA_DIM_V1),
+                _ => {
+                    assert_eq!(
+                        new.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        old.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "{}",
+                        new.name
+                    );
+                    continue;
+                }
+            };
+            for (new_row, old_row) in new
+                .values
+                .chunks_exact(old_width + extra)
+                .zip(old.values.chunks_exact(old_width))
+            {
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&new_row[..at]), bits(&old_row[..at]));
+                assert!(new_row[at..at + extra].iter().all(|x| x.to_bits() == 0));
+                assert_eq!(bits(&new_row[at + extra..]), bits(&old_row[at..]));
+            }
+        }
+    }
+    // Rows whose FlatV9 columns are zero score as the V8 parent does.
+    let decisions = v9_decisions_v1();
+    for decision in &decisions {
+        let mut zeroed_state = decision.state.clone();
+        zeroed_state[STATE_DIM_V1..].fill(0.0);
+        let mut zeroed_objects = decision.object_features.clone();
+        for row in
+            zeroed_objects.chunks_exact_mut(OBJECT_FEATURE_DIM_V1 + FLAT_V9_OBJECT_EXTRA_DIM_V1)
+        {
+            row[OBJECT_FEATURE_DIM_V1..].fill(0.0);
+        }
+        let v9_view = NativeEncodedDecisionViewV1 {
+            state: &zeroed_state,
+            object_features: &zeroed_objects,
+            ..decision.view_v1()
+        };
+        let v8_view = NativeEncodedDecisionViewV1 {
+            schema: schema_v8(),
+            action_features: &decision.action_features,
+            ..decision.base.view_v1(false)
+        }
+        .with_pairing_node_indices_v1(&decision.pairs);
+        let child_out = converted
+            .state
+            .model_v1()
+            .forward_feature_transfer_v9_mode(v9_view, ForwardActivationModeV1::LibmTanh)
+            .unwrap();
+        let parent_out = v8_state
+            .model_v1()
+            .forward_feature_transfer_v8_mode(v8_view, ForwardActivationModeV1::LibmTanh)
+            .unwrap();
+        assert_eq!(child_out.logits, parent_out.logits);
+        assert_eq!(child_out.value, parent_out.value);
+    }
+    // The converted state trains.
+    let mut state = converted.state;
+    assert!(v9_update_v1(&mut state).loss.is_finite());
+    // Only a V8 inclusion parent converts.
+    let net8 = NativePolicyValueTrainStateV1::new_v1(narrow_model_v1())
+        .unwrap()
+        .snapshot_v1()
+        .unwrap();
+    assert!(convert_v8_snapshot_to_v9_v1(&net8).is_err());
+    assert!(convert_v8_snapshot_to_v9_v1(&child).is_err());
+}
+
+/// Arm E on the FlatV9 net (M2 T8b); a child module so it reuses this
+/// module's synthetic FlatV9 decisions.
+#[path = "v9_card_projection_e1_tests.rs"]
+mod card_projection_e1;
