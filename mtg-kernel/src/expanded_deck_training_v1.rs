@@ -103,6 +103,7 @@ pub(crate) use bootstrapped_advantage_v1::{
     GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1,
 };
 mod ordered_update_preparation;
+pub(crate) mod persistent_actors_v1;
 pub(crate) use ordered_update_preparation::validate_preparation_workers_v1;
 pub(crate) use ordered_update_preparation::{
     preparation_groups_bound_v1, trajectory_batch_bytes_v1,
@@ -845,6 +846,13 @@ impl OpponentCacheV1 {
     fn with_training_math_v1(mut self, math: TrainingMathV1) -> Self {
         self.training_math = math;
         self
+    }
+
+    fn rebind_verified_v1(&mut self, sources: &[ExpandedModelSourceV1], math: TrainingMathV1) {
+        self.entries
+            .retain(|entry| self.training_math == math && sources.contains(&entry.behavior.source));
+        self.verified_sources = sources.to_vec();
+        self.training_math = math;
     }
 
     fn contains(&self, source: &ExpandedModelSourceV1) -> bool {
@@ -4233,6 +4241,14 @@ pub enum ExpandedTrainingCommandV1 {
 }
 
 pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
+    execute_with_staging_v1(command, None, None)
+}
+
+pub(crate) fn execute_with_staging_v1(
+    command: ExpandedTrainingCommandV1,
+    staged_collection: Option<&mut persistent_actors_v1::StagedCollectionV1<'_>>,
+    staged_update: Option<persistent_actors_v1::StagedUpdateV1>,
+) -> Result<Value, String> {
     match command {
         ExpandedTrainingCommandV1::ESupportedUpdate {
             source,
@@ -4317,6 +4333,7 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
             CheckpointRecordFormatV1::V1,
             RecordEnvelopeV1::None,
             None,
+            None,
         ),
         ExpandedTrainingCommandV1::Ex1Update {
             source,
@@ -4346,6 +4363,7 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
             TrainingMathV1::PlatformLibm,
             CheckpointRecordFormatV1::V1,
             RecordEnvelopeV1::None,
+            None,
             None,
         ),
         ExpandedTrainingCommandV1::SoftQDiagnostic {
@@ -4471,6 +4489,7 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
             record_envelope,
             shard,
             output_directory,
+            staged_collection,
         ),
         ExpandedTrainingCommandV1::Collect {
             source,
@@ -4680,7 +4699,7 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
                     || max_trajectory_batch_mebibytes == DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
                 "max_trajectory_batch_mebibytes applies to prepared updates only (preparation_workers > 1)",
             )?;
-            execute_update_v1(
+            execute_update_inner_v1(
                 source,
                 trajectories,
                 learning_rate,
@@ -4695,9 +4714,13 @@ pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
                 line_b,
                 None,
                 None,
+                None,
+                None,
                 training_math,
                 record_format,
                 record_envelope,
+                staged_update,
+                None,
             )
         }
     }
@@ -5048,6 +5071,7 @@ fn execute_update_v1(
         record_format,
         record_envelope,
         None,
+        None,
     )
 }
 
@@ -5075,6 +5099,7 @@ fn execute_update_inner_v1(
     training_math: TrainingMathV1,
     record_format: CheckpointRecordFormatV1,
     record_envelope: RecordEnvelopeV1,
+    staged_update: Option<persistent_actors_v1::StagedUpdateV1>,
     staged: Option<resident_cpu_v1::UpdateInputV1<'_>>,
 ) -> Result<Value, String> {
     let update_started = std::time::Instant::now();
@@ -5472,7 +5497,10 @@ fn execute_update_inner_v1(
     let replay_started = std::time::Instant::now();
     // Recompute all actor-visible rows, including opponent decisions,
     // before constructing learner groups. No private state is decoded.
-    let (tensor_groups, preparation_telemetry) = if let Some(workers) = preparation_workers {
+    let (tensor_groups, preparation_telemetry) = if let Some(staged) = staged_update {
+        let (groups, telemetry) = staged.into_groups(&trajectories, &episodes, &learner)?;
+        (groups, Some(telemetry))
+    } else if let Some(workers) = preparation_workers {
         // Every CPU learner step below derives each learner row's outputs
         // again with its tape forward and refuses a bit that differs from
         // the stored row, so those rows may replay through the row cache.
@@ -5492,7 +5520,10 @@ fn execute_update_inner_v1(
             training_math,
             row_cache,
         )?;
-        (prepared.groups, Some(prepared.telemetry))
+        (
+            prepared.groups,
+            Some(serde_json::to_value(prepared.telemetry).map_err(err)?),
+        )
     } else {
         let mut tensor_groups = Vec::new();
         let mut opponent_cache = OpponentCacheV1::default().with_training_math_v1(training_math);
@@ -6528,7 +6559,7 @@ fn execute_update_inner_v1(
         });
     }
     if let Some(telemetry) = preparation_telemetry {
-        result["update_preparation"] = serde_json::to_value(telemetry).map_err(err)?;
+        result["update_preparation"] = telemetry;
     }
     result["input_read_seconds"] = json!(input_read_seconds);
     result["behavior_replay_seconds"] = json!(behavior_replay_seconds);

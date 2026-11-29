@@ -1,7 +1,7 @@
 # Resident CPU trajectories
 
 The native trainer exposes the experimental `--resident-cpu` path for an
-ordinary parallel CPU schedule on a fresh initialization source. It binds
+ordinary parallel CPU GAE schedule on a fresh initialization source. It binds
 the execution mode into the run manifest so a resumed invocation uses the
 same path. The option reads the same pinned schedule bytes as the file path.
 
@@ -24,11 +24,12 @@ guard.
 
 ## Integration and qualification
 
-- Step 1 owns the persistent actor and finished-game preparation pipeline.
-  Its `FinishedSlot` carries the numeric slot, owned trajectory and retry
-  entries. Integration must retain the finished-game preparation overlap
-  and pass its prepared groups in numeric order. The pinned-base adapter
-  currently uses the base parallel actor implementation.
+- Step 1 provides the persistent actor and finished-game preparation
+  pipeline in PR #1072. Its `FinishedSlot` carries the numeric slot, owned
+  trajectory and retry entries. The resident arm keeps that pipeline's
+  preparation overlap and consumes prepared groups in numeric order.
+  Supply `--persistent-actors ACTORS PREPARERS` to run both arms with the
+  same explicit worker counts.
 - Step 4 can frame `BinaryTrajectoryV1` as opaque bytes alongside its own
   iteration, state, slot, seed, retry and payload digest bindings.
   `OrderedTrajectoryBatchV1::verify_v1` admits the complete numeric batch
