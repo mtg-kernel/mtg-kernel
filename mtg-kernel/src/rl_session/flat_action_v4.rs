@@ -2528,7 +2528,7 @@ mod tests {
                 let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
                 assert!(matches!(
                     try_encoded_v4(&frozen),
-                    Err(FlatActionDecisionSliceErrorV1::InvalidActionRange)
+                    Err(FlatActionDecisionSliceErrorV1::UnsupportedLegalAction)
                 ));
 
                 let mut cube = FastActorSessionV1::from_cube_v1_fixture_state(state);

@@ -1104,6 +1104,65 @@ pub struct FlatActionDecisionSliceBuffersV1<'a> {
     pub objects: &'a mut [FlatActionObjectV1],
 }
 
+/// The registry id under a semantic action's `source` field, the card a
+/// stop is charged to (`last_action_source`). Other card fields, such as a
+/// declared attacker or a discarded card, are distinct. Same rule as the
+/// cube census's JSON path (`semantic.source.card_db_id`).
+pub(crate) fn action_source_card_db_id_v1(semantic: &ActionSemanticV1) -> Option<u16> {
+    use ActionSemanticV1::*;
+
+    let source = match semantic {
+        PlayLand { source, .. }
+        | CastSpell { source, .. }
+        | ActivateManaAbility { source, .. }
+        | ActivateAbility { source, .. }
+        | PlotSpell { source, .. }
+        | ChooseTarget { source, .. }
+        | ChooseCostTarget { source, .. }
+        | ChooseCastMode { source, .. }
+        | ChooseKicker { source, .. }
+        | ChooseSpellMode { source, .. }
+        | ChooseEffectOption { source, .. }
+        | ChooseEffectTarget { source, .. }
+        | FinishEffectSelection { source, .. }
+        | ChooseEffectColor { source, .. }
+        | ChooseEffectNumber { source, .. }
+        | ChooseEffectBoolean { source, .. }
+        | FinishTargetSelection { source, .. }
+        | ChooseSpellCopyPayment { source, .. }
+        | ChooseSpellCopyRetarget { source, .. }
+        | ChooseCombatDamageRange { source, .. }
+        | TurnFaceUp { source, .. }
+        | ChooseDivineKickerV44 { source, .. }
+        | ChooseDivineTargetV44 { source, .. }
+        | FinishDivineTargetsV44 { source, .. }
+        | ChooseFullRangeCastXValueV59 { source, .. }
+        | ActivateManaAbilityWithTwoCostTargetsV1 { source, .. }
+        | ChooseTextColorWordV1 { source, .. } => source,
+        #[cfg(feature = "limited-fdn-fixtures")]
+        ChooseTriggerOrderNext { source, .. } => source,
+        Pass { .. }
+        | ChooseOptionalCostUse { .. }
+        | ChooseOptionalCostWhich { .. }
+        | ChooseMadnessCast { .. }
+        | Discard { .. }
+        | DeclareAttackers { .. }
+        | DeclareBlockersForAttacker { .. }
+        | ChooseAttackerInclusion { .. }
+        | ChooseBlockerInclusion { .. }
+        | OrderTriggers { .. }
+        | Ambiguous { .. }
+        | ChooseLegendPermanent { .. }
+        | ChooseLondonMulligan { .. }
+        | ChooseLondonBottom { .. }
+        | ChooseAttackTarget { .. }
+        | ChooseEntryColorV36 { .. }
+        | ChooseEntryCreatureTypeV60 { .. }
+        | ChooseMeddlingMageNameV1 { .. } => return None,
+    };
+    Some(source.card_db_id).filter(|&id| usize::from(id) < crate::card_def::CARD_DEFS.len())
+}
+
 pub struct FlatActionDecisionSliceBuffersV2<'a> {
     pub actions: &'a mut [FlatActionCoreV1],
     pub refs: &'a mut [FlatActionRefV2],
@@ -1126,9 +1185,22 @@ pub enum FlatActionDecisionSliceErrorV1 {
     HiddenActionReference,
     CheckedIntegerRange,
     DuplicateCanonicalObject,
-    InsufficientActionCapacity { required: usize, available: usize },
-    InsufficientRefCapacity { required: usize, available: usize },
-    InsufficientObjectCapacity { required: usize, available: usize },
+    /// A confirmed legal decision shape that the flat action encoding has
+    /// no row for (T15 retry-eligible coverage gap). Returned only at
+    /// typed return sites, never inferred from diagnostic text.
+    UnsupportedLegalAction,
+    InsufficientActionCapacity {
+        required: usize,
+        available: usize,
+    },
+    InsufficientRefCapacity {
+        required: usize,
+        available: usize,
+    },
+    InsufficientObjectCapacity {
+        required: usize,
+        available: usize,
+    },
 }
 
 /// Non-wire response for [`FastActorSessionV1`].
@@ -1392,7 +1464,8 @@ where
 /// known. `cube_v1` (a CubeV1 session) admits exactly one more shape: an
 /// effect choice with a single option (Mox Diamond's entry choice with no
 /// land card in hand offers only "put it into the graveyard"), which every
-/// frozen mode refuses as `InvalidActionRange`. Every other row is unchanged.
+/// frozen mode refuses as the retry-eligible `UnsupportedLegalAction`. Every
+/// other row is unchanged.
 fn flat_action_core_and_refs_mode_v1<F>(
     semantic: &ActionSemanticV1,
     expected_actor: PlayerSeatV1,
@@ -1574,6 +1647,18 @@ where
             option_count,
         } => {
             check_actor(*actor)?;
+            // A single-option choice (Mox Diamond's entry with no land card
+            // in hand offers only "put it into the graveyard") is a legal
+            // decision the frozen flat encodings have no row for. CubeV1
+            // admits it as an ordinary row; every frozen mode reports it as
+            // the retry-eligible coverage gap. Its source is still validated
+            // first, so a stale or hidden source keeps its own fatal
+            // reference error. An empty or out-of-range option stays a fatal
+            // range fault.
+            if !cube_v1 && *option_count == 1 && *option_index == 0 {
+                push_ref(FlatActionRefRoleV1::Source, 0, 0, source)?;
+                return Err(FlatActionDecisionSliceErrorV1::UnsupportedLegalAction);
+            }
             let minimum_options = if cube_v1 { 1 } else { 2 };
             if *option_count < minimum_options || *option_index >= *option_count {
                 return Err(FlatActionDecisionSliceErrorV1::InvalidActionRange);
@@ -8670,6 +8755,37 @@ impl FastActorSessionV1 {
         }
         self.state.engine.runtime_rules = rules;
         Ok(())
+    }
+
+    /// T15 refusal attribution: the registry id of the source card of the
+    /// current decision's candidate `index`, by the cube census's rule
+    /// (`action_source_card_db_id_v1`). Reads only, allocates nothing.
+    pub(crate) fn current_action_source_card_v1(&self, index: u32) -> Option<u16> {
+        let candidate = self
+            .current
+            .as_ref()?
+            .candidates
+            .get(usize::try_from(index).ok()?)?;
+        action_source_card_db_id_v1(&candidate.semantic)
+    }
+
+    /// T15 refusal attribution: the sorted, deduplicated source cards of the
+    /// current decision's legal actions.
+    pub(crate) fn current_action_source_cards_v1(&self) -> Vec<u16> {
+        let mut cards: Vec<u16> = self
+            .current
+            .as_ref()
+            .map(|decision| {
+                decision
+                    .candidates
+                    .iter()
+                    .filter_map(|candidate| action_source_card_db_id_v1(&candidate.semantic))
+                    .collect()
+            })
+            .unwrap_or_default();
+        cards.sort_unstable();
+        cards.dedup();
+        cards
     }
 
     /// Audit-only copy of the current canonical semantic action order.
@@ -19368,6 +19484,86 @@ mod tests {
                 FLAT_ACTION_FLAG_INCLUDE_V1
             );
         }
+    }
+
+    /// T15: a single-option effect choice is a legal decision with no flat
+    /// row (`UnsupportedLegalAction`); an empty or out-of-range option is a
+    /// corrupt semantic and stays the fatal `InvalidActionRange`.
+    #[test]
+    fn flat_action_core_types_single_option_effect_choice_as_unsupported_legal_action() {
+        let session = FastActorSessionV1::reset_with_limits(81_004, 94, 128, 16_384);
+        let actor_id = session.current.as_ref().unwrap().actor;
+        let actor: PlayerSeatV1 = actor_id.into();
+        let source = flat_test_ref(
+            &session.state,
+            session.state.players[actor_id.index()].hand[0],
+        );
+        let core = |option_index: u16, option_count: u16| {
+            flat_action_core_and_refs_v1(
+                &ActionSemanticV1::ChooseEffectOption {
+                    actor,
+                    source: source.clone(),
+                    option_index,
+                    option_count,
+                },
+                actor,
+                0,
+                |_, _, _, _| Ok(()),
+            )
+        };
+        assert_eq!(
+            core(0, 1).map(|_| ()),
+            Err(FlatActionDecisionSliceErrorV1::UnsupportedLegalAction)
+        );
+        for (index, count) in [(0, 0), (1, 1), (2, 2), (5, 2)] {
+            assert_eq!(
+                core(index, count).map(|_| ()),
+                Err(FlatActionDecisionSliceErrorV1::InvalidActionRange),
+                "index={index} count={count}"
+            );
+        }
+        let encoded = core(1, 2).unwrap();
+        assert_eq!(encoded.kind, FlatActionKindV1::ChooseEffectOption);
+        assert_eq!((encoded.option_index, encoded.option_count), (1, 2));
+        // The source is validated before the coverage gap is reported: a bad
+        // source keeps its own fatal reference error.
+        for fault in [
+            FlatActionDecisionSliceErrorV1::HiddenActionReference,
+            FlatActionDecisionSliceErrorV1::InvalidActionReference,
+        ] {
+            assert_eq!(
+                flat_action_core_and_refs_v1(
+                    &ActionSemanticV1::ChooseEffectOption {
+                        actor,
+                        source: source.clone(),
+                        option_index: 0,
+                        option_count: 1,
+                    },
+                    actor,
+                    0,
+                    |_, _, _, _| Err(fault),
+                )
+                .map(|_| ()),
+                Err(fault)
+            );
+        }
+        // A wrong actor stays an actor fault.
+        let other: PlayerSeatV1 = actor_id.opponent().into();
+        assert_eq!(
+            flat_action_core_and_refs_v1(
+                &ActionSemanticV1::ChooseEffectOption {
+                    actor: other,
+                    source: source.clone(),
+                    option_index: 0,
+                    option_count: 1,
+                },
+                actor,
+                0,
+                |_, _, _, _| Ok(()),
+            )
+            .map(|_| ()),
+            Err(FlatActionDecisionSliceErrorV1::ActingPlayerMismatch)
+        );
     }
 
     #[test]
