@@ -460,6 +460,7 @@ pub(super) fn load_v1(
         feature_transfer: source.feature_transfer.clone(),
         checkpoint: source.checkpoint.clone(),
         s_learner: None,
+        w_learner: None,
     };
     let (mut policy, mut identity) = load_expanded_inference_any_math_v1(&base)?;
     install_v1(&mut policy, &conversion, check_enabled_v1())?;
@@ -761,6 +762,7 @@ fn initialize_v1(
         feature_transfer: source.feature_transfer.clone(),
         checkpoint: conversion.base_checkpoint.clone(),
         s_learner: None,
+        w_learner: None,
     };
     let base_bytes = read_pinned_bytes(&base.play_import)?;
     ensure(
@@ -1335,6 +1337,7 @@ pub fn convert_no_state_digest_v1(
         feature_transfer: source.feature_transfer.clone(),
         checkpoint: source.checkpoint.clone(),
         s_learner: None,
+        w_learner: None,
     };
     let source_pin = write_pinned_v1(
         out_dir,

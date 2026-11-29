@@ -245,3 +245,71 @@ fn a_fixed_tree_run_trains_one_state_at_every_worker_count_and_is_its_own_lineag
         );
     }
 }
+
+/// The width-128 actor plays through RT1, including a fresh replay of its
+/// published successor. The two updates use the same seeds as net-8.
+#[test]
+fn arithmetic_v2_width128_commits_and_recovers() {
+    use crate::expanded_deck_training_v1::w_learner_v1::{
+        encode_w_state_v1, WLearnerSourceV1, W_LEARNER_SOURCE_SCHEMA_V1,
+    };
+    use crate::native_policy_train_step_v1::NativePolicyValueTrainStateWideV1;
+    use crate::native_policy_value_net_v1::{
+        NativePolicyValueModelConfigV1, NativePolicyValueNetWideV1,
+    };
+    let mut config = real_two_iteration_config_v1(
+        "portable-width128",
+        gae_loss_v1(PregameAdvantageV1::Gae),
+        ExpandedUpdateBackendV1::Cpu,
+    );
+    let initial = NativePolicyValueTrainStateWideV1::new_wide_v1(
+        NativePolicyValueNetWideV1::runner_fixed_wide_v1(
+            NativePolicyValueModelConfigV1::contract_wide_v1(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let bytes = encode_w_state_v1(&initial).unwrap();
+    let path = config
+        .initial_source
+        .play_import
+        .path
+        .with_file_name("initial-wide.bin");
+    fs::write(&path, &bytes).unwrap();
+    config.initial_source.w_learner = Some(Box::new(WLearnerSourceV1 {
+        schema: W_LEARNER_SOURCE_SCHEMA_V1.into(),
+        initial: PinnedFileV1 {
+            path,
+            sha256: digest(&bytes),
+        },
+    }));
+    config.record_format = crate::expanded_deck_training_v1::CheckpointRecordFormatV1::V1;
+    config.training_math = TrainingMathV1::PortableV1;
+    config.update_backward_execution = UpdateBackwardExecutionV1::FixedTreeV1;
+    config.preparation_workers = 2;
+    let start = std::time::Instant::now();
+    run_native_expanded_training_v1(&config, Some(1)).unwrap();
+    let resumed = run_native_expanded_training_v1(&config, None).unwrap();
+    assert_eq!(resumed["complete"], true);
+    let states = after_states(&resumed);
+    for index in 0..2 {
+        let update = iteration_update_v1(&resumed, index);
+        assert_eq!(update["backward_execution"]["identity"], "arithmetic_v2");
+        assert_eq!(update["training_math"], "portable-math-v1");
+        assert_eq!(update["checkpoint_readback"], true);
+    }
+    let validated = run_native_expanded_training_v1(&config, None).unwrap();
+    assert_eq!(after_states(&validated), states);
+    eprintln!(
+        "width128 two-game CPU fixture with in-process recovery {:?} {:?}",
+        start.elapsed(),
+        states
+    );
+    let mut uninterrupted = config.clone();
+    uninterrupted.output_directory = config.output_directory.with_file_name("wide-uninterrupted");
+    uninterrupted.preparation_workers = 1;
+    assert_eq!(
+        after_states(&run_native_expanded_training_v1(&uninterrupted, None).unwrap()),
+        states
+    );
+}

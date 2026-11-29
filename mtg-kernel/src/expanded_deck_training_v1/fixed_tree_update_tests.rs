@@ -101,6 +101,7 @@ pub(super) fn fixture(tag: &str) -> (PathBuf, ExpandedModelSourceV1, Vec<PinnedF
         },
         checkpoint: None,
         s_learner: None,
+        w_learner: None,
     };
     let decks = [list("Affinity"), list("Terror")];
     let episodes = (0..3u64)
@@ -262,6 +263,7 @@ fn the_fixed_tree_is_refused_outside_the_plain_cpu_gae_update() {
         },
         checkpoint: None,
         s_learner: None,
+        w_learner: None,
     };
     let trajectories = vec![PinnedFileV1 {
         path: missing.join("trajectory.json"),
@@ -326,6 +328,7 @@ fn commands_name_the_fixed_tree_and_keep_their_bytes_without_it() {
         },
         checkpoint: None,
         s_learner: None,
+        w_learner: None,
     };
     for workers in [1, 4] {
         let command = |backward| update(&source, &[], gae(), backward, workers, "out".into());

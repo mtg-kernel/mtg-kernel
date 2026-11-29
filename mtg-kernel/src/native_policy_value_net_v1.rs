@@ -2501,8 +2501,19 @@ impl NativePolicyValueNetWideV1 {
         &self,
         encoded: NativeEncodedDecisionViewV1<'_>,
     ) -> Result<NativePolicyValueOutputV1, NativePolicyValueErrorV1> {
+        self.forward_feature_transfer_v4_wide_with_activation_v1(
+            encoded,
+            ForwardActivationModeV1::LibmTanh,
+        )
+    }
+
+    pub(crate) fn forward_feature_transfer_v4_wide_with_activation_v1(
+        &self,
+        encoded: NativeEncodedDecisionViewV1<'_>,
+        mode: ForwardActivationModeV1,
+    ) -> Result<NativePolicyValueOutputV1, NativePolicyValueErrorV1> {
         let counts = encoded.validate(self.feature_transfer_config_v4_wide_v1())?;
-        self.forward_wide_validated_rows_v1(encoded, counts, ForwardActivationModeV1::LibmTanh)
+        self.forward_wide_validated_rows_v1(encoded, counts, mode)
     }
 
     /// The wide rows after input validation; the wide forward goldens pin

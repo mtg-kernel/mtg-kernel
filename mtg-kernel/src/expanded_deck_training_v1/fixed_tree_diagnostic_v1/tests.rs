@@ -199,6 +199,7 @@ fn the_diagnostic_refuses_other_commands_and_options() {
         },
         checkpoint: None,
         s_learner: None,
+        w_learner: None,
     };
     let collect = ExpandedTrainingCommandV1::Collect {
         source: source.clone(),
