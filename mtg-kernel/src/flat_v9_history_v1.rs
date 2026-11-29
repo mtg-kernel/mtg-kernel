@@ -21,8 +21,8 @@
 //!   Tutor, Imperial Seal, Mystical Tutor, Enlightened Tutor, Sterling
 //!   Grove). It follows the card's public position only: a draw takes the
 //!   top card, so it marks the card drawn at depth 0 and moves it up
-//!   otherwise; every other removal from that library (a mill, an exile, a
-//!   search or a private pick, whose position may be secret) invalidates it;
+//!   otherwise. A completed public mill removes a known prefix. Other
+//!   removals may be private and invalidate the marker;
 //!   an insertion at or above it moves it down; a shuffle, a partial
 //!   randomization covering it, or a reorder or multi-card scry whose result
 //!   is private and covers it invalidates it; a one-card scry's public
@@ -91,6 +91,9 @@ pub struct FlatV9HistoryV1 {
 /// Actual turns begun so far, from the engine's own counters, when the
 /// record starts mid-game (fixtures, imported states).
 fn turns_begun_now_v1(state: &GameState) -> [u32; 2] {
+    if crate::london_mulligan_v1::has_pending(state) {
+        return [0, 0];
+    }
     if let Some(turn) = &state.extra_turn_v1 {
         return turn.own_turns_started;
     }
@@ -125,7 +128,7 @@ pub fn enable_v1(state: &mut GameState) {
     let mut history = FlatV9HistoryV1 {
         turn_sequence,
         turns_begun,
-        current_active: (state.turn > 0).then_some(active),
+        current_active: (turn_sequence > 0).then_some(active),
         previous_active,
         ..FlatV9HistoryV1::default()
     };
@@ -212,6 +215,17 @@ pub(crate) fn on_turn_begin_v1(state: &mut GameState) {
     state.flat_v9_history_v1 = Some(history);
 }
 
+/// Fast London completes the opening before the ordinary engine sees turn 1.
+pub(crate) fn on_london_completed_v1(state: &mut GameState) {
+    if state
+        .flat_v9_history_v1
+        .as_ref()
+        .is_some_and(|history| history.turn_sequence == 0)
+    {
+        on_turn_begin_v1(state);
+    }
+}
+
 /// `player` drew the top card of their library (`GameState::draw_card`,
 /// whose own removal note the record does not see).
 pub(crate) fn on_draw_v1(state: &mut GameState, player: PlayerId) {
@@ -285,6 +299,64 @@ pub(crate) fn on_tutor_placement_v1(state: &mut GameState, owner: PlayerId) {
             depth: 0,
             draws_at_placement: history.draws[owner.index()],
         };
+    }
+}
+
+/// Reconciles the identity-free marker after a completed public prefix mill.
+/// Unrelated moves or a replacement that changes the library sequence leave
+/// the conservative result of the ordinary observation notes in place.
+pub(crate) fn on_public_mill_completed_v1(
+    state: &mut GameState,
+    owner: PlayerId,
+    count: usize,
+    journal_start: usize,
+    previous: TutorMarkerV1,
+) {
+    use ObservationNoteKindV1 as K;
+    let Some(notes) = state.observation_journal.notes().get(journal_start..) else {
+        return;
+    };
+    let mut removed = 0;
+    for note in notes {
+        match &note.kind {
+            K::LibraryRemoval {
+                owner: seat,
+                position,
+            } if *seat == owner => {
+                if *position as usize >= count.saturating_sub(removed) {
+                    return;
+                }
+                removed += 1;
+            }
+            K::LibraryRandomized { owner: seat }
+            | K::LibraryReordered { owner: seat, .. }
+            | K::LibraryScried { owner: seat, .. }
+            | K::LibraryInsertion { owner: seat, .. }
+                if *seat == owner =>
+            {
+                return
+            }
+            _ => {}
+        }
+    }
+    if removed != count {
+        return;
+    }
+    let Some(history) = &mut state.flat_v9_history_v1 else {
+        return;
+    };
+    let marker = &mut history.tutor[owner.index()];
+    if marker.status != TutorStatusV1::Invalidated
+        || marker.draws_at_placement != previous.draws_at_placement
+    {
+        return;
+    }
+    *marker = previous;
+    if (marker.depth as usize) < count {
+        marker.status = TutorStatusV1::DrawnOrRemoved;
+        marker.depth = 0;
+    } else {
+        marker.depth -= count as u32;
     }
 }
 

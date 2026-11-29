@@ -471,7 +471,7 @@ fn check_origin_features_v1(
 /// (`ExpandedLossSelectionV1::validate_v1`: finite gamma and lambda in
 /// `0.0..=1.0`, entropy coefficient 0.0). The recovery loss's exact scalars
 /// are already checked there (`validate_exploration_checkpoint_v1`).
-fn check_loss_scalars_v1(saved: &ExpandedCheckpointV1) -> Result<(), String> {
+pub(super) fn check_loss_scalars_v1(saved: &ExpandedCheckpointV1) -> Result<(), String> {
     let scalars = (
         saved.gamma_bits,
         saved.gae_lambda_bits,
