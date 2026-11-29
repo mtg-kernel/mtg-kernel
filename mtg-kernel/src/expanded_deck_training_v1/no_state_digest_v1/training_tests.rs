@@ -98,6 +98,7 @@ fn checkpoint_of(
         rows.iter().map(ParameterBitsV1::from_native).collect()
     };
     ExpandedCheckpointV1 {
+        arithmetic: None,
         schema: ordinary_checkpoint_schema_v1(policy.identity_v1()).into(),
         feature_contract_digest: match &input_contract {
             Some(_) => converted_contract_digest_v1(identity.feature_contract_digest),

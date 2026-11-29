@@ -401,3 +401,34 @@ fn the_fixed_tree_is_refused_outside_the_plain_gae_step() {
         .unwrap();
     assert_ne!(state_bits(&state), state_bits(&base));
 }
+
+/// Run in its own process under the device guard. Two full 512-row panels
+/// and a ragged tail exercise both device and inter-panel reductions.
+#[cfg(feature = "gpu-exact-v1")]
+#[test]
+#[ignore = "requires an admitted CUDA ordinal and an isolated process"]
+fn arithmetic_v2_cpu_cuda_full_step() {
+    let ordinal = std::env::var("MTG_KERNEL_GPU_EXACT_TEST_ORDINAL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let base = model();
+    let fixture = Fixture::capture_mode(&base, ForwardActivationModeV1::KernelDeterministicTanh);
+    let steps = many_substeps(&fixture, 550);
+    let batch = physical_groups(&steps);
+    let mut start = NativePolicyValueTrainStateV1::new_v1(base).unwrap();
+    start.set_training_math_v1(TrainingMathV1::PortableV1);
+    let mut cpu = start.clone();
+    let expected = fixed_tree_step(&mut cpu, &batch, 1).unwrap();
+    crate::gpu_exact_v1::install_arithmetic_v2(ordinal).unwrap();
+    for workers in [1, 4] {
+        let mut gpu = start.clone();
+        let actual = fixed_tree_step(&mut gpu, &batch, workers).unwrap();
+        assert_eq!(gradient_bits(&actual), gradient_bits(&expected));
+        assert_eq!(
+            actual.scorer_bias_gauge.raw_gradient_residual.to_bits(),
+            expected.scorer_bias_gauge.raw_gradient_residual.to_bits()
+        );
+        assert_eq!(state_bits(&gpu), state_bits(&cpu));
+    }
+}

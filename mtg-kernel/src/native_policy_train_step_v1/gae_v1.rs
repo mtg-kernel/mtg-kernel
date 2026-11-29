@@ -781,9 +781,9 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             }
             // The sequential backward and the fixed tree route the second
             // buffer; the fixed-partition backward does not.
-            if matches!(
+            if !matches!(
                 backward_execution,
-                BackwardExecutionV1::FixedPartitions { .. }
+                BackwardExecutionV1::Sequential | BackwardExecutionV1::FixedTree
             ) {
                 return Err(NativePolicyTrainErrorV1::PregameAnnouncementStep {
                     code: "pregame-announcement-step-requires-sequential-backward",
@@ -879,7 +879,11 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                 });
             }
         }
-        let mxcsr = self.thread_mxcsr_check_dims_v1();
+        let mxcsr = if fixed_tree {
+            ThreadMxcsrCheckV1::VerifyArithmeticV2
+        } else {
+            self.thread_mxcsr_check_dims_v1()
+        };
         mxcsr.verify_v1()?;
         validate_gae_inputs_v1(groups, value_targets, advantages)?;
         if !value_coefficient.is_finite()
@@ -1190,6 +1194,22 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             })
             .transpose()?;
 
+        if let Some(capture) = phase_recorder.arithmetic_capture.as_mut() {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            for group in &group_tapes {
+                hash.update((group.tapes.len() as u64).to_le_bytes());
+                for selected in &group.tapes {
+                    let logits = selected.tape.logits_v1();
+                    hash.update((logits.len() as u64).to_le_bytes());
+                    for logit in logits {
+                        hash.update(logit.to_bits().to_le_bytes());
+                    }
+                    hash.update(selected.tape.value_v1().to_bits().to_le_bytes());
+                }
+            }
+            capture.logits_sha256 = hash.finalize().into();
+        }
         phase_recorder.finish_v1(forward_timer);
         let backward_timer = phase_recorder.start_v1(NativeTrainingPhaseV1::BackwardGauge);
         // The pregame announcement step scale (`pregame_announcement_step_v1`):
@@ -1239,6 +1259,9 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                         residual_bits: announcement_gauge_record.raw_gradient_residual.to_bits(),
                     });
                 });
+                if let Some(capture) = phase_recorder.arithmetic_capture.as_mut() {
+                    capture.announcement = Some(announcement_gradients.clone());
+                }
                 let _ = announcement_gauge_record;
                 announcement_gradients[SCORER_SECOND_BIAS][0] = 0.0;
                 Some((scale, announcement_gradients))

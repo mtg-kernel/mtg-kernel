@@ -648,7 +648,7 @@ impl NativeExpandedTrainingRunV1 {
                     && self.search_targets.is_none()
                     && self.ex1.is_none()
                     && self.initial_source.s_learner.is_none()),
-            "update_backward_execution fixed_tree_v1 requires the plain CPU GAE update of a net-8 \
+            "update_backward_execution arithmetic_v2 requires the plain CPU GAE update of a net-8 \
              learner, without line (b), E, SQ1, search targets, EX1 or an S learner",
         )?;
         // The E-supported, SQ1, TP1 Stage B and EX1 updates always write v1
@@ -1526,6 +1526,9 @@ fn validate_update(
         checkpoint: Some(checkpoint.clone()),
         ..source.clone()
     };
+    if next.s_learner.is_none() {
+        update_backward_execution.validate_source_arithmetic(&next)?;
+    }
     let after =
         load_expanded_update_inference_v1(&next, trajectories, learning_rate, value_coefficient)?;
     // An S checkpoint also binds the run's GAE settings (`s_learner_v1`).
@@ -1709,6 +1712,9 @@ fn record_loss_selection_execution(config: &NativeExpandedTrainingRunV1, documen
 fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &mut Value) {
     config.collection_sampler.record_v1(document);
     config.training_math.record_v1(document);
+    if let Some(arithmetic) = config.update_backward_execution.arithmetic_v2() {
+        document["arithmetic"] = json!(arithmetic);
+    }
     if let Some(line_b) = &config.line_b {
         document["line_b"] = json!(line_b);
     }
@@ -1919,6 +1925,11 @@ pub fn run_native_expanded_training_v1(
         max_new_iterations != Some(0),
         "iteration limit must be positive",
     )?;
+    if config.initial_source.s_learner.is_none() {
+        config
+            .update_backward_execution
+            .validate_source_arithmetic(&config.initial_source)?;
+    }
     reads.accept_v1();
     let root = &config.output_directory;
     fs::create_dir_all(root).map_err(err)?;

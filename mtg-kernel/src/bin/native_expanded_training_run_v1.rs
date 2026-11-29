@@ -66,7 +66,7 @@ fn run() -> Result<(), String> {
     }
     let usage = concat!(
         "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] ",
-        "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
+        "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL | --gpu-arithmetic-v2 ORDINAL] ",
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] ",
         "| CONFIG.json --follow SPOOL [--follow-driver-lock]"
     );
@@ -75,6 +75,7 @@ fn run() -> Result<(), String> {
     let mut limit = None;
     let mut gpu_inference: Option<usize> = None;
     let mut gpu_latency_us: Option<u64> = None;
+    let mut arithmetic_device = None;
     let mut gpu_learner: Option<usize> = None;
     let mut gpu_kernels: Option<String> = None;
     let mut gpu_wait: Option<String> = None;
@@ -102,6 +103,9 @@ fn run() -> Result<(), String> {
             }
             Some("--gpu-exact-inference") if gpu_inference.is_none() => {
                 gpu_inference = Some(number(args.next(), "GPU ordinal")? as usize);
+            }
+            Some("--gpu-arithmetic-v2") if arithmetic_device.is_none() => {
+                arithmetic_device = Some(number(args.next(), "GPU ordinal")? as usize);
             }
             Some("--gpu-exact-learner") if gpu_learner.is_none() => {
                 gpu_learner = Some(number(args.next(), "GPU ordinal")? as usize);
@@ -135,6 +139,7 @@ fn run() -> Result<(), String> {
         && (limit.is_some()
             || gpu_inference.is_some()
             || gpu_learner.is_some()
+            || arithmetic_device.is_some()
             || gpu_latency_us.is_some()
             || gpu_kernels.is_some()
             || gpu_wait.is_some()
@@ -169,6 +174,16 @@ fn run() -> Result<(), String> {
     }
     let config: NativeExpandedTrainingRunV1 =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Some(ordinal) = arithmetic_device {
+        if !config.update_backward_execution.is_fixed_tree_v1() || gpu_learner.is_some() {
+            return Err("--gpu-arithmetic-v2 requires update_backward_execution=arithmetic_v2 and exclusive learner selection".into());
+        }
+        config.validate_v1()?;
+        install_arithmetic_device(ordinal)?;
+    }
+    if gpu_learner.is_some() && config.update_backward_execution.is_fixed_tree_v1() {
+        return Err("--gpu-exact-learner requires sequential learner arithmetic".into());
+    }
     if let Some(spool) = follow {
         return follow_mode(config, &spool, follow_driver_lock);
     }
@@ -309,6 +324,15 @@ fn pooled_collection_mode_v1() -> Result<(), String> {
 /// the sequential order and under the fixed tree, and prints one JSON
 /// document (`expanded_deck_training_v1::fixed_tree_diagnostic_v1`). It
 /// reads the command's inputs and writes nothing.
+fn install_arithmetic_device(ordinal: usize) -> Result<(), String> {
+    #[cfg(feature = "gpu-exact-v1")]
+    return mtg_kernel::gpu_exact_v1::install_arithmetic_v2(ordinal);
+    #[cfg(not(feature = "gpu-exact-v1"))]
+    Err(format!(
+        "--gpu-arithmetic-v2 {ordinal} needs a build with gpu-exact-v1"
+    ))
+}
+
 fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     use mtg_kernel::expanded_deck_training_v1::fixed_tree_diagnostic_v1::{
         diagnose_fixed_tree_v1, FixedTreeDiagnosticOptionsV1,
@@ -319,7 +343,8 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
     let path = PathBuf::from(args.next().ok_or(usage)?);
     let mut options = FixedTreeDiagnosticOptionsV1::default();
-    let mut seen = [false; 3];
+    let mut ordinal = None;
+    let mut seen = [false; 4];
     while let Some(flag) = args.next() {
         let value = args
             .next()
@@ -329,6 +354,7 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
             Some("--threads") => (0, "--threads"),
             Some("--repeats") => (1, "--repeats"),
             Some("--relative-floor") => (2, "--relative-floor"),
+            Some("--gpu-arithmetic-v2") => (3, "--gpu-arithmetic-v2"),
             _ => return Err(format!("unknown option; {usage}")),
         };
         if std::mem::replace(&mut seen[index], true) {
@@ -346,6 +372,13 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
                 options.repeats = value
                     .parse::<usize>()
                     .map_err(|error| format!("{name}: {error}"))?;
+            }
+            3 => {
+                ordinal = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|error| format!("{name}: {error}"))?,
+                );
             }
             _ => {
                 options.relative_floor = value
@@ -372,7 +405,11 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     }
     let command: ExpandedTrainingCommandV1 =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if let Some(device) = ordinal {
+        install_arithmetic_device(device)?;
+    }
     let mut result = diagnose_fixed_tree_v1(command, options)?;
+    result["arithmetic_v2_device_ordinal"] = serde_json::json!(ordinal);
     result["update_command_sha256"] = serde_json::json!(format!("{:x}", Sha256::digest(&bytes)));
     result["runtime"] = serde_json::json!({
         "engine_commit": env!("MTG_KERNEL_BUILD_GIT_HEAD"),

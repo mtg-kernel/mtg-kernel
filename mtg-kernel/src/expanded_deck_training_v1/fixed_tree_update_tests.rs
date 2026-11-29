@@ -1,4 +1,4 @@
-//! The fixed-tree backward (`update_backward_execution: "fixed_tree_v1"`)
+//! The fixed-tree backward (`update_backward_execution: "arithmetic_v2"`)
 //! through the real Collect, Update and UpdatePrepared commands: the same
 //! state and checkpoint bytes at every worker count, another state than the
 //! sequential backward's, a receipt that names it, and commands and receipts
@@ -173,8 +173,8 @@ fn fixed_tree_updates_are_the_same_bytes_at_every_worker_count() {
         assert_eq!(
             result["backward_execution"],
             json!({
-                "identity": "fixed_tree_v1",
-                "numerical_backend": "rust-production-native-policy-train-step-v1-cpu-ieee754-binary32-fixed-tree-rows64-v1",
+                "identity": "arithmetic_v2",
+                "numerical_backend": "policy-train-arithmetic-v2-binary32-pairwise-64",
                 "chunk_rows": 64,
                 "rows": rows,
                 "chunks": rows.div_ceil(64),
@@ -257,7 +257,7 @@ fn the_fixed_tree_is_refused_outside_the_plain_cpu_gae_update() {
     let refused = |command: ExpandedTrainingCommandV1| {
         let error = execute_v1(command).unwrap_err();
         assert!(
-            error.contains("fixed_tree_v1 requires the plain CPU GAE update"),
+            error.contains("arithmetic_v2 requires the plain CPU GAE update"),
             "{error}"
         );
     };
@@ -321,7 +321,7 @@ fn commands_name_the_fixed_tree_and_keep_their_bytes_without_it() {
         assert!(sequential.get("update_backward_execution").is_none());
         let fixed_tree =
             serde_json::to_value(command(UpdateBackwardExecutionV1::FixedTreeV1)).unwrap();
-        assert_eq!(fixed_tree["update_backward_execution"], "fixed_tree_v1");
+        assert_eq!(fixed_tree["update_backward_execution"], "arithmetic_v2");
         // That member is the whole difference.
         let mut without = fixed_tree.clone();
         without
@@ -349,7 +349,7 @@ fn commands_name_the_fixed_tree_and_keep_their_bytes_without_it() {
     }
     assert_eq!(
         serde_json::to_string(&UpdateBackwardExecutionV1::FixedTreeV1).unwrap(),
-        "\"fixed_tree_v1\""
+        "\"arithmetic_v2\""
     );
     assert_eq!(
         serde_json::to_string(&UpdateBackwardExecutionV1::Sequential).unwrap(),

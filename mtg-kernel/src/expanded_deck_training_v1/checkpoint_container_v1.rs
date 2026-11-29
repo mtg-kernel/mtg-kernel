@@ -466,6 +466,7 @@ pub(crate) fn with_tensors_v1<T, U>(
     [parameters, first_moments, second_moments]: [Vec<U>; 3],
 ) -> ExpandedCheckpointV1<U> {
     let ExpandedCheckpointV1 {
+        arithmetic,
         schema,
         feature_contract_digest,
         feature_encoding_digest,
@@ -495,6 +496,7 @@ pub(crate) fn with_tensors_v1<T, U>(
         input_contract,
     } = saved;
     ExpandedCheckpointV1 {
+        arithmetic: *arithmetic,
         schema: schema.clone(),
         feature_contract_digest: feature_contract_digest.clone(),
         feature_encoding_digest: feature_encoding_digest.clone(),

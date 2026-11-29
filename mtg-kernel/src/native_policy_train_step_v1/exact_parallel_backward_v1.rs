@@ -28,6 +28,9 @@
 //! the blocks run, and failures are merged in visiting order, a substep's
 //! gauge observation ahead of its backward.
 
+#[cfg(feature = "gpu-exact-v1")]
+pub(crate) mod arithmetic_v2_device;
+
 use super::pregame_announcement_step_v1::BackwardPartV1;
 use super::*;
 use std::ops::Range;

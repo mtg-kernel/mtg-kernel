@@ -63,6 +63,9 @@ pub fn inference_receipt_v1() -> Option<serde_json::Value> {
     service::global_receipt_v1()
 }
 
+pub use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::install as install_arithmetic_v2;
+pub(crate) use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::installed as arithmetic_v2_installed;
+
 /// The process's exact learner device, installed by a run that declares it.
 struct InstalledLearnerV1 {
     device: ExactDeviceV1,

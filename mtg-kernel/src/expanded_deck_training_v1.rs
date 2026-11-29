@@ -471,7 +471,7 @@ impl ExpandedLossSelectionV1 {
 /// for the `#[cfg(test)]`-only override that lets tests exercise 1..=4
 /// workers through this same real entry point.
 ///
-/// `FixedTreeV1` (`"fixed_tree_v1"`) is an opt-in prototype for the plain CPU
+/// `FixedTreeV1` (`"arithmetic_v2"`) is an opt-in prototype for the plain CPU
 /// GAE update only (`native_policy_train_step_v1::fixed_tree_backward_v1`):
 /// the gradient's terms are added in fixed chunks of 64 learner rows and a
 /// fixed pairwise tree, on the update's preparation workers. Its states are
@@ -486,20 +486,20 @@ pub enum UpdateBackwardExecutionV1 {
     Sequential,
     #[serde(rename = "fixed_partition_4")]
     FixedPartition4,
-    #[serde(rename = "fixed_tree_v1")]
+    #[serde(rename = "arithmetic_v2")]
     FixedTreeV1,
 }
 
 /// The update receipt's `backward_execution.identity` under
 /// `UpdateBackwardExecutionV1::FixedTreeV1`.
-pub const FIXED_TREE_BACKWARD_EXECUTION_IDENTITY_V1: &str = "fixed_tree_v1";
+pub const FIXED_TREE_BACKWARD_EXECUTION_IDENTITY_V1: &str = "arithmetic_v2";
 
 impl UpdateBackwardExecutionV1 {
     pub(crate) fn is_sequential(&self) -> bool {
         matches!(self, Self::Sequential)
     }
 
-    pub(crate) fn is_fixed_tree_v1(&self) -> bool {
+    pub fn is_fixed_tree_v1(&self) -> bool {
         matches!(self, Self::FixedTreeV1)
     }
 
@@ -1897,6 +1897,44 @@ fn restore_parameters<T: CheckpointTensorV1>(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ArithmeticVersionV2 {
+    #[serde(rename = "arithmetic_v2")]
+    FixedTree,
+}
+
+fn present_arithmetic_v2<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ArithmeticVersionV2>, D::Error> {
+    ArithmeticVersionV2::deserialize(d).map(Some)
+}
+
+impl UpdateBackwardExecutionV1 {
+    pub(crate) fn arithmetic_v2(self) -> Option<ArithmeticVersionV2> {
+        self.is_fixed_tree_v1()
+            .then_some(ArithmeticVersionV2::FixedTree)
+    }
+
+    pub(crate) fn validate_source_arithmetic(
+        self,
+        source: &ExpandedModelSourceV1,
+    ) -> Result<(), String> {
+        if let Some(pin) = &source.checkpoint {
+            #[derive(Deserialize)]
+            struct Identity {
+                #[serde(default, deserialize_with = "present_arithmetic_v2")]
+                arithmetic: Option<ArithmeticVersionV2>,
+            }
+            let saved: Identity = read_checkpoint_metadata_v1(pin)?;
+            ensure(
+                saved.arithmetic == self.arithmetic_v2(),
+                "checkpoint learner arithmetic differs from the command's",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// A checkpoint record. `T` is how it holds its tensors
 /// (`checkpoint_container_v1::TensorBitsV1`): owned bits for every checkpoint
 /// read back, and borrowed snapshot tensors for the one an update publishes.
@@ -1904,6 +1942,12 @@ fn restore_parameters<T: CheckpointTensorV1>(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExpandedCheckpointV1<T = ParameterBitsV1> {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_arithmetic_v2"
+    )]
+    arithmetic: Option<ArithmeticVersionV2>,
     schema: String,
     feature_contract_digest: String,
     feature_encoding_digest: String,
@@ -1996,6 +2040,8 @@ fn identity_valid(contract: &str, encoding: &str, cards: &str) -> Result<(), Str
 /// `Some(Value::Null)`, as `Value::get` returned it.
 #[derive(Deserialize)]
 struct CheckpointESupportedProbeV1 {
+    #[serde(default, deserialize_with = "present_arithmetic_v2")]
+    arithmetic: Option<ArithmeticVersionV2>,
     #[serde(default, deserialize_with = "present_value_v1")]
     e_supported: Option<Value>,
     #[serde(default, deserialize_with = "present_value_v1")]
@@ -4803,7 +4849,7 @@ fn fixed_partition_backward_worker_limit_v1() -> usize {
 /// The error of a learner step the fixed-tree backward reached although
 /// `execute_update_inner_v1`'s guard admits it to the plain CPU GAE step only.
 const FIXED_TREE_NOT_THIS_STEP_V1: &str =
-    "update_backward_execution fixed_tree_v1 reached a learner step that does not run it";
+    "update_backward_execution arithmetic_v2 reached a learner step that does not run it";
 
 /// Pre-registered constant (the lead's decision; not tuned): the epsilon
 /// guard in `normalize_advantages_v1`'s `std + epsilon` denominator.
@@ -5148,6 +5194,12 @@ fn execute_update_inner_v1(
     diagnostic: Option<&fixed_tree_diagnostic_v1::FixedTreeDiagnosticOptionsV1>,
 ) -> Result<Value, String> {
     let update_started = std::time::Instant::now();
+    if diagnostic.is_some() {
+        ensure(
+            backward_execution.is_sequential(),
+            "diagnostic requires an archived sequential update",
+        )?;
+    }
     update_backend.require_compiled_v1()?;
     loss_selection.validate_v1()?;
     validate_update_training_math_v1(
@@ -5172,7 +5224,7 @@ fn execute_update_inner_v1(
                 && search_targets.is_none()
                 && ex1.is_none()
                 && source.s_learner.is_none(),
-            "update_backward_execution fixed_tree_v1 requires the plain CPU GAE update of a \
+            "update_backward_execution arithmetic_v2 requires the plain CPU GAE update of a \
              net-8 learner, without line (b), E, SQ1, search targets or EX1",
         )?;
     }
@@ -5274,6 +5326,10 @@ fn execute_update_inner_v1(
     }
     if let Some(pin) = &source.checkpoint {
         let saved: CheckpointESupportedProbeV1 = read_checkpoint_metadata_v1(pin)?;
+        ensure(
+            saved.arithmetic == backward_execution.arithmetic_v2(),
+            "checkpoint learner arithmetic differs from the command's",
+        )?;
         if let Some(identity) = &saved.e_supported {
             ensure(
                 e_supported
@@ -6427,6 +6483,7 @@ fn execute_update_inner_v1(
         _ => return Err("ex1 update lacks its auxiliary step".into()),
     };
     let checkpoint = ExpandedCheckpointV1 {
+        arithmetic: backward_execution.arithmetic_v2(),
         schema: match &transfer {
             Some(context) if context.is_fresh_v1() => {
                 fresh_registry_transfer_source::CHECKPOINT_SCHEMA_TRANSFER
@@ -8283,6 +8340,7 @@ pub(crate) mod tests {
             .unwrap()
             .values[16] = 0.4375;
         let saved = ExpandedCheckpointV1 {
+            arithmetic: None,
             schema: CHECKPOINT_SCHEMA.into(),
             feature_contract_digest: FEATURE_CONTRACT_DIGEST_V3.into(),
             feature_encoding_digest: FEATURE_ENCODING_DIGEST_V3.into(),

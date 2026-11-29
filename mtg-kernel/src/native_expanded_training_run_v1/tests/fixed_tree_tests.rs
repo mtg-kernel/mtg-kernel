@@ -1,4 +1,4 @@
-//! `update_backward_execution: "fixed_tree_v1"` in a run config and through
+//! `update_backward_execution: "arithmetic_v2"` in a run config and through
 //! the production run: every config without it keeps its bytes and identity,
 //! a config with it names it in the manifest, the update commands and the
 //! update receipts, trains one state at every worker count, and is its own
@@ -38,7 +38,7 @@ fn the_fixed_tree_value_keeps_every_other_config_byte() {
     fixed_tree.update_backward_execution = UpdateBackwardExecutionV1::FixedTreeV1;
     fixed_tree.validate_v1().unwrap();
     let wire = value(&fixed_tree).unwrap();
-    assert_eq!(wire["update_backward_execution"], "fixed_tree_v1");
+    assert_eq!(wire["update_backward_execution"], "arithmetic_v2");
     let mut without = wire.clone();
     without
         .as_object_mut()
@@ -81,7 +81,7 @@ fn the_fixed_tree_value_keeps_every_other_config_byte() {
             with.as_object_mut()
                 .unwrap()
                 .remove("update_backward_execution"),
-            Some(json!("fixed_tree_v1"))
+            Some(json!("arithmetic_v2"))
         );
         assert_eq!(with, command(&sequential));
         assert!(command(&sequential)
@@ -111,7 +111,7 @@ fn the_fixed_tree_is_refused_off_the_plain_cpu_gae_update() {
     let refused = |config: &NativeExpandedTrainingRunV1| {
         let error = config.validate_v1().unwrap_err();
         assert!(
-            error.contains("fixed_tree_v1 requires the plain CPU GAE update"),
+            error.contains("arithmetic_v2 requires the plain CPU GAE update"),
             "{error}"
         );
     };
@@ -188,12 +188,12 @@ fn a_fixed_tree_run_trains_one_state_at_every_worker_count_and_is_its_own_lineag
             read_json(&config.output_directory.join("run.json"), SMALL_CAP).unwrap();
         assert_eq!(
             manifest["config"]["update_backward_execution"],
-            "fixed_tree_v1"
+            "arithmetic_v2"
         );
         for index in 0..2 {
             let update = iteration_update_v1(&result, index);
             let record = &update["backward_execution"];
-            assert_eq!(record["identity"], "fixed_tree_v1", "{update}");
+            assert_eq!(record["identity"], "arithmetic_v2", "{update}");
             assert_eq!(record["chunk_rows"], 64);
             assert_eq!(record["rows"], update["policy_substeps"]);
             // Real games: more rows than one chunk.

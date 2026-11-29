@@ -32,6 +32,7 @@
 
 use super::*;
 use crate::native_policy_train_step_v1::NativePolicyTrainStepResultV1;
+use crate::native_training_phase_diagnostic_v1::ArithmeticCaptureV2;
 use crate::native_training_phase_diagnostic_v1::NativeTrainingPhaseV1;
 
 /// The relative difference's default floor. Adam's epsilon is 1e-8; a
@@ -212,6 +213,7 @@ struct StepSecondsV1 {
 /// The first repeat's result and state of one measurement, and every
 /// repeat's seconds.
 struct MeasuredV1 {
+    capture: ArithmeticCaptureV2,
     result: NativePolicyTrainStepResultV1,
     state: NativePolicyValueTrainStateV1,
     after_state_sha256: String,
@@ -236,6 +238,7 @@ fn step_v1(
         NativePolicyTrainStepResultV1,
         NativePolicyValueTrainStateV1,
         StepSecondsV1,
+        ArithmeticCaptureV2,
     ),
     String,
 > {
@@ -245,8 +248,10 @@ fn step_v1(
     let mut copy = state.clone();
     let mut profile = NativeTrainingPhaseProfileV1::default();
     let started = std::time::Instant::now();
+    let mut capture = ArithmeticCaptureV2::default();
     let stepped = {
         let mut recorder = NativeTrainingPhaseRecorderV1::enabled_v1(&mut profile);
+        recorder.arithmetic_capture = Some(&mut capture);
         match mode {
             ModeV1::Sequential => copy.train_step_gae_feature_transfer_profiled_v1(
                 generation,
@@ -285,6 +290,7 @@ fn step_v1(
             adam_math: phase(NativeTrainingPhaseV1::AdamMath),
             finalization: phase(NativeTrainingPhaseV1::FinalizationCloning),
         },
+        capture,
     ))
 }
 
@@ -319,6 +325,10 @@ impl DifferenceV1 {
             ..Self::default()
         };
         for (left, right) in left.iter().zip(right) {
+            ensure(
+                left.is_finite() && right.is_finite(),
+                "non-finite diagnostic tensor",
+            )?;
             difference.differing_elements += usize::from(left.to_bits() != right.to_bits());
             let (left, right) = (f64::from(*left), f64::from(*right));
             let magnitude = left.abs().max(right.abs());
@@ -356,6 +366,9 @@ fn tensor_differences_v1<'a>(
     right: impl Iterator<Item = (&'static str, &'a [f32])>,
     floor: f64,
 ) -> Result<Value, String> {
+    use sha2::{Digest, Sha256};
+    let mut hashes = [Sha256::new(), Sha256::new()];
+    let mut maximum_at = None;
     let mut total = DifferenceV1::default();
     let mut differing = Vec::new();
     let (mut left, mut right) = (left, right);
@@ -365,6 +378,23 @@ fn tensor_differences_v1<'a>(
             (Some((name, left)), Some((other, right))) => {
                 ensure(name == other, "compared tensors differ in name")?;
                 let difference = DifferenceV1::of_v1(left, right, floor)?;
+                if difference.max_abs > total.max_abs || maximum_at.is_none() {
+                    maximum_at = left
+                        .iter()
+                        .zip(right)
+                        .position(|(&a, &b)| {
+                            (f64::from(a) - f64::from(b)).abs() == difference.max_abs
+                        })
+                        .map(|i| (name, i));
+                }
+                for (hash, values) in hashes.iter_mut().zip([left, right]) {
+                    hash.update((name.len() as u64).to_le_bytes());
+                    hash.update(name.as_bytes());
+                    hash.update((values.len() as u64).to_le_bytes());
+                    for value in values {
+                        hash.update(value.to_le_bytes());
+                    }
+                }
                 total.merge_v1(&difference);
                 if difference.differing_elements > 0 {
                     let mut entry = difference.json_v1();
@@ -376,6 +406,8 @@ fn tensor_differences_v1<'a>(
         }
     }
     let mut document = total.json_v1();
+    document["maximum_tensor_and_index"] = json!(maximum_at);
+    document["buffer_sha256"] = json!(hashes.map(|h| format!("{:x}", h.finalize())));
     document["differing_tensors"] = json!(differing);
     Ok(document)
 }
@@ -454,7 +486,7 @@ pub(super) fn measure_v1(
     let mut measured: Vec<Option<MeasuredV1>> = plan.iter().map(|_| None).collect();
     for _ in 0..options.repeats {
         for ((mode, threads), slot) in plan.iter().zip(&mut measured) {
-            let (result, after, seconds) = step_v1(
+            let (result, after, seconds, capture) = step_v1(
                 *mode,
                 *threads,
                 state,
@@ -469,6 +501,7 @@ pub(super) fn measure_v1(
             match slot {
                 None => {
                     *slot = Some(MeasuredV1 {
+                        capture,
                         result,
                         state: after,
                         after_state_sha256: sha256,
@@ -477,7 +510,9 @@ pub(super) fn measure_v1(
                     });
                 }
                 Some(first) => {
-                    first.repeats_agree &= first.after_state_sha256 == sha256;
+                    first.repeats_agree &= first.after_state_sha256 == sha256
+                        && first.result == result
+                        && first.capture == capture;
                     first.seconds.push(seconds);
                 }
             }
@@ -494,15 +529,23 @@ pub(super) fn measure_v1(
     let rows = sequential.result.selected_outputs.len();
     let chunk_rows = crate::native_policy_train_step_v1::FIXED_TREE_CHUNK_ROWS_V1;
     let chunks = crate::native_policy_train_step_v1::fixed_tree_chunk_count_v1(rows);
+    // Restore the pre-projection bias from the gauge evidence.
+    let raw_gradients = |arm: &MeasuredV1| {
+        let mut gradients = arm.result.gradients.clone();
+        let bias = gradients
+            .iter_mut()
+            .find(|tensor| tensor.name == "scorer.2.bias")
+            .expect("scorer manifest");
+        bias.values[0] = arm.result.scorer_bias_gauge.raw_gradient_residual;
+        gradients
+    };
+    let left_raw = raw_gradients(&sequential);
+    let right_raw = raw_gradients(&fixed_tree);
     let gradient = tensor_differences_v1(
-        sequential
-            .result
-            .gradients
+        left_raw
             .iter()
             .map(|tensor| (tensor.name, tensor.values.as_slice())),
-        fixed_tree
-            .result
-            .gradients
+        right_raw
             .iter()
             .map(|tensor| (tensor.name, tensor.values.as_slice())),
         floor,
@@ -518,6 +561,25 @@ pub(super) fn measure_v1(
                 floor,
             )
         };
+    let announcement = match (
+        &sequential.capture.announcement,
+        &fixed_tree.capture.announcement,
+    ) {
+        (Some(a), Some(b)) => Some(tensor_differences_v1(
+            left_raw.iter().zip(a).map(|(p, v)| (p.name, v.as_slice())),
+            right_raw.iter().zip(b).map(|(p, v)| (p.name, v.as_slice())),
+            floor,
+        )?),
+        (None, None) => None,
+        _ => return Err("announcement routing differs between arms".into()),
+    };
+    let parameter_difference = section(&sequential_after.parameters, &fixed_tree_after.parameters)?;
+    let within = |value: &Value, limit: f64| value["max_abs"].as_f64().is_some_and(|x| x <= limit);
+    let envelope_passed = sequential.capture.logits_sha256 == fixed_tree.capture.logits_sha256
+        && sequential.result.loss.to_bits() == fixed_tree.result.loss.to_bits()
+        && within(&gradient, 1e-6)
+        && announcement.as_ref().is_none_or(|v| within(v, 1e-6))
+        && within(&parameter_difference, 3e-8);
     let gauge = |measured: &MeasuredV1| {
         let gauge = &measured.result.scorer_bias_gauge;
         json!({
@@ -577,15 +639,18 @@ pub(super) fn measure_v1(
         },
         "invariance": {
             "sequential_threads_agree":
-                sequential.after_state_sha256 == sequential_single_ref.after_state_sha256,
+                sequential.after_state_sha256 == sequential_single_ref.after_state_sha256 && sequential.result == sequential_single_ref.result && sequential.capture == sequential_single_ref.capture,
             "fixed_tree_threads_agree":
-                fixed_tree.after_state_sha256 == fixed_tree_single_ref.after_state_sha256,
+                fixed_tree.after_state_sha256 == fixed_tree_single_ref.after_state_sha256 && fixed_tree.result == fixed_tree_single_ref.result && fixed_tree.capture == fixed_tree_single_ref.capture,
             "repeats_agree": sequential.repeats_agree
                 && fixed_tree.repeats_agree
                 && sequential_single_ref.repeats_agree
                 && fixed_tree_single_ref.repeats_agree,
         },
+        "rounding_envelope_passed": envelope_passed,
+        "logits_and_values_sha256": [hex(&sequential.capture.logits_sha256),hex(&fixed_tree.capture.logits_sha256)],
         "difference": {
+            "announcement_raw_gradient": announcement,
             "between": "the sequential order and the fixed tree, both at `threads` threads",
             "relative_definition": "|a - b| / max(|a|, |b|, relative_floor)",
             "relative_floor": floor,
@@ -605,10 +670,7 @@ pub(super) fn measure_v1(
                 fixed_tree.result.value_sum,
                 floor,
             ),
-            "parameters_after_step": section(
-                &sequential_after.parameters,
-                &fixed_tree_after.parameters,
-            )?,
+            "parameters_after_step": parameter_difference,
             "first_moments_after_step": section(
                 &sequential_after.first_moments,
                 &fixed_tree_after.first_moments,

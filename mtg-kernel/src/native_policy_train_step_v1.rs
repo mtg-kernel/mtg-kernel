@@ -88,7 +88,7 @@ mod accumulate_transposed_v1;
 mod archive_distillation_v1;
 mod carryover_probe_v1;
 mod e_supported_policy_v1;
-mod exact_parallel_backward_v1;
+pub(crate) mod exact_parallel_backward_v1;
 pub(crate) mod exploration_v1;
 mod fixed_tree_backward_v1;
 mod gae_v1;
@@ -1824,6 +1824,7 @@ pub(crate) use live_train_state_v1::NativePolicyValueTrainStateDimsV1;
 pub(crate) enum ThreadMxcsrCheckV1 {
     Off,
     Verify,
+    VerifyArithmeticV2,
     /// Test-only: a spawned worker sets its own flush-to-zero bit first.
     #[cfg(test)]
     DirtyWorkersForTest,
@@ -1834,6 +1835,26 @@ impl ThreadMxcsrCheckV1 {
     pub(crate) fn verify_v1(self) -> Result<(), NativePolicyTrainErrorV1> {
         if self == Self::Off {
             return Ok(());
+        }
+        if self == Self::VerifyArithmeticV2 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let fpcr: u64;
+                // SAFETY: reading the current thread's floating-point control register.
+                unsafe {
+                    std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags))
+                };
+                // RN, gradual underflow, IEEE input handling (including FEAT_AFP).
+                if fpcr & ((3 << 22) | (1 << 24) | (1 << 19) | 3) != 0 {
+                    return Err(NativePolicyTrainErrorV1::FixedTreeBackward {
+                        code: "arithmetic-v2-requires-default-fpcr",
+                    });
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            return Err(NativePolicyTrainErrorV1::FixedTreeBackward {
+                code: "unsupported-arithmetic-v2-floating-point-environment",
+            });
         }
         crate::deterministic_math_v1::verify_pinned_mxcsr_state_v1().map_err(|error| {
             NativePolicyTrainErrorV1::MxcsrPinnedState {

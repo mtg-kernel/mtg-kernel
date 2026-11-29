@@ -71,7 +71,7 @@ pub(crate) const FIXED_TREE_CHUNK_ROWS_V1: usize = 64;
 /// `NATIVE_POLICY_TRAIN_STEP_NUMERICAL_BACKEND_IDENTITY_V1` and
 /// `FIXED_PARTITION_PARALLEL_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1`.
 pub(crate) const FIXED_TREE_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1: &str =
-    "rust-production-native-policy-train-step-v1-cpu-ieee754-binary32-fixed-tree-rows64-v1";
+    "policy-train-arithmetic-v2-binary32-pairwise-64";
 
 const _: () = assert!(FIXED_TREE_CHUNK_ROWS_V1 == 64);
 
@@ -473,6 +473,19 @@ pub(super) fn fixed_tree_backward_dims_v1<D: NetDimsV1>(
     math: TrainingMathV1,
     mxcsr: ThreadMxcsrCheckV1,
 ) -> BackwardResultV1 {
+    #[cfg(feature = "gpu-exact-v1")]
+    if crate::gpu_exact_v1::arithmetic_v2_installed() {
+        return super::exact_parallel_backward_v1::arithmetic_v2_device::backward::<D>(
+            parameters,
+            groups,
+            part,
+            group_count,
+            value_coefficient,
+            workers,
+            math,
+            mxcsr,
+        );
+    }
     let controls = ControlsV1::current_v1();
     // The sequential arm's coefficients and visiting order, for this part.
     let mut rows = Vec::new();
