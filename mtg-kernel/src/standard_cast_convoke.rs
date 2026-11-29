@@ -16,7 +16,19 @@ pub(super) fn printed_tap_payment(def: &card_def::CardDef) -> bool {
 fn escape(p: &PendingCast) -> bool {
     p.source_contract.cast_method == CastMethodV4::Escape
 }
+fn airbend_improvise(state: &GameState, p: &PendingCast) -> bool {
+    improvises(state, p)
+        && crate::eternal_cube_c9a_v1::is_airbent_exile_cast(state, p.spell, p.controller)
+}
+
+fn mana_only_payment_allowed(state: &GameState, p: &PendingCast) -> bool {
+    escape(p) || airbend_improvise(state, p)
+}
+
 pub(super) fn active(state: &GameState, p: &PendingCast) -> bool {
+    if airbend_improvise(state, p) {
+        return true;
+    }
     if escape(p) {
         let def = &card_def::CARD_DEFS[state.objects.get(p.spell).card_def as usize];
         return !(sphinx_lore_cast_v1::waiting(p)
@@ -119,6 +131,8 @@ fn selected(
 ) -> Option<spell_costs_v1::SelectedSpellManaCostsV1> {
     let method = if escape(p) {
         CastMethodV4::Escape
+    } else if airbend_improvise(state, p) {
+        CastMethodV4::Normal
     } else {
         CastMethodV4::Alternative
     };
@@ -172,7 +186,7 @@ pub(super) fn payment(
     p: &PendingCast,
     chosen: &[EffectObjectBinding],
 ) -> Option<SpellManaPaymentV1> {
-    if chosen.is_empty() && !escape(p) {
+    if chosen.is_empty() && !mana_only_payment_allowed(state, p) {
         return None;
     }
     if teamwork(state, p).is_some() {
@@ -388,7 +402,7 @@ pub(super) fn decision(state: &GameState, p: &PendingCast) -> Decision {
         player: p.controller,
         source: p.spell,
         selected_count: p.convoke_chosen.len() as u16,
-        min_targets: u16::from(!escape(p)),
+        min_targets: u16::from(!mana_only_payment_allowed(state, p)),
         max_targets: u16::try_from(max_targets).unwrap_or(u16::MAX),
         legal_targets: candidates(state, p)
             .into_iter()

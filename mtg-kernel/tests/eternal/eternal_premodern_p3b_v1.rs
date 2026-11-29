@@ -1079,6 +1079,32 @@ fn gloom_taxes_white_spells_and_abilities_of_white_enchantments() {
     assert!(!activatable(&mut state, seal, 0));
 }
 
+#[test]
+fn gloom_uses_spell_color_after_lattice_and_painter() {
+    let mut state = islands();
+    put(&mut state, P1, "Gloom", Zone::Battlefield);
+    let painter = put(&mut state, P1, "Painter's Servant", Zone::Battlefield);
+    state.objects.get_mut(painter).v4.chosen_color = Some(ManaColor::W);
+    state.objects.get_mut(painter).v4.layer_timestamp = Some(1);
+    let lattice = put(&mut state, P1, "Mycosynth Lattice", Zone::Battlefield);
+    state.objects.get_mut(lattice).v4.layer_timestamp = Some(2);
+    let mother = put(&mut state, P0, "Mother of Runes", Zone::Hand);
+    pool(&mut state, P0, &[], 1);
+    assert!(
+        castable(&mut state, mother),
+        "the newer Lattice makes the spell colorless"
+    );
+    state.objects.get_mut(painter).v4.layer_timestamp = Some(3);
+    assert!(
+        !castable(&mut state, mother),
+        "the newer Painter makes the spell white"
+    );
+    pool(&mut state, P0, &[], 3);
+    cast(&mut state, mother, &[]);
+    settled(&mut state);
+    assert_eq!(state.players[P0.index()].mana_pool, [0; 6]);
+}
+
 // ---- Spells -------------------------------------------------------------------------
 
 #[test]
