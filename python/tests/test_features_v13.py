@@ -81,7 +81,7 @@ class SuccessorTests(unittest.TestCase):
         self.assertEqual(encoded.action_ref_action_indices.tolist(), list(range(256)))
         self.assertEqual(encoded.action_ref_features[-1, -2:].tolist(), [255 / 32, 0])
 
-    def test_rust_staged_action_rows_match_bit_for_bit(self):
+    def test_rust_flat_v9_staged_tensors_match_bit_for_bit(self):
         path = os.environ.get("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT")
         if not path:
             self.skipTest("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT is not set")

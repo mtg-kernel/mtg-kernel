@@ -583,4 +583,4 @@ impl crate::rl_session::FastActorSessionV1 {
 
 #[cfg(test)]
 #[path = "flat_policy_v6_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -375,6 +375,7 @@ fn the_native_scorer_accepts_a_group_of_256_occurrences() {
         .unwrap();
     policy.reset_sampling_v1([5, 6]);
 
+    session.enable_flat_v9_history_v1().unwrap();
     let parity_path = std::env::var_os("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT");
     let mut cases = Vec::new();
     for expected in [256, 255] {
@@ -393,9 +394,13 @@ fn the_native_scorer_accepts_a_group_of_256_occurrences() {
         assert_eq!(u8::try_from(remaining).is_err(), expected == 256);
         let (selected, scores, _) = policy.select_with_training_tensor_v4(&session).unwrap();
         assert_eq!(scores.logits.len(), expected as usize);
+        let (_, tensor, pairing) = crate::flat_policy_v6::tests::v9_tensors_v1(&session).unwrap();
+        assert_eq!(
+            tensor.action_features.len(),
+            expected as usize * crate::native_flat_tensorizer_v9::schema_v9().action_feature_dim
+        );
+        let observation = session.flat_v9_observation_json_v1(d).unwrap();
         if parity_path.is_some() {
-            let tensor = &policy.last_scored_training_tensor_v4().unwrap().common;
-            let observation = session.flat_v9_observation_json_v1(d).unwrap();
             let legal_actions: Vec<_> = candidates(&session)
                 .iter()
                 .enumerate()
@@ -413,11 +418,20 @@ fn the_native_scorer_accepts_a_group_of_256_occurrences() {
                 "observation": observation,
                 "legal_actions": legal_actions,
                 "tensor": {
+                    "state": tensor.state,
+                    "object_features": tensor.object_features,
+                    "object_card_ids": tensor.object_card_ids,
+                    "object_groups": tensor.object_groups,
+                    "object_node_ids": tensor.object_node_ids,
+                    "edge_features": tensor.edge_features,
+                    "edge_source_indices": tensor.edge_source_indices,
+                    "edge_target_indices": tensor.edge_target_indices,
                     "action_features": tensor.action_features,
                     "action_ref_features": tensor.action_ref_features,
                     "action_ref_card_ids": tensor.action_ref_card_ids,
                     "action_ref_action_indices": tensor.action_ref_action_indices,
                     "action_ref_node_indices": tensor.action_ref_node_indices,
+                    "pairing_node_indices": pairing,
                 },
             }));
         }
