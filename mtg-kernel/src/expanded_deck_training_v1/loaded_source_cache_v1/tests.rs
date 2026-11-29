@@ -100,6 +100,7 @@ fn write_checkpoint(
     let identity = policy.feature_identity_v1();
     let saved = ExpandedCheckpointV1 {
         card_semantics: None,
+        model_architecture_version: None,
         schema: ordinary_checkpoint_schema_v1(policy.identity_v1()).into(),
         feature_contract_digest: identity.feature_contract_digest.into(),
         feature_encoding_digest: identity.feature_encoding_digest.into(),

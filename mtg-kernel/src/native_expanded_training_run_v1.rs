@@ -5087,6 +5087,7 @@ mod tests {
     /// P step per update, P moves, and the paused run ends bit for bit where
     /// an uninterrupted run ends.
     #[test]
+    #[cfg(not(feature = "eternal-fixtures"))]
     fn flat_v9_card_semantics_run_attaches_trains_p_and_resumes() {
         use crate::native_flat_tensorizer_v7::{
             FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7,
@@ -5244,6 +5245,198 @@ mod tests {
                 "first_moments",
                 "second_moments",
                 "card_semantics",
+            ] {
+                assert_eq!(
+                    checkpoint[member], straight[member],
+                    "iteration {index}: {member} (differing members {differing:?})"
+                );
+            }
+        }
+    }
+
+    /// Arm E on FlatV9 (M2 T8b): T6's FlatV9 genesis gains a zero P through
+    /// Attach Arm E to a portable FlatV9 genesis and collect, update,
+    /// saves (binary v2 containers), pauses and resumes. Every checkpoint
+    /// carries the 37 FlatV9 tensors and P under the table's binding with one
+    /// P step per update, P moves, and the paused run ends bit for bit where
+    /// an uninterrupted run ends.
+    #[test]
+    #[cfg(feature = "eternal-fixtures")]
+    fn flat_v9_portable_arm_e_checkpoint_roundtrips() {
+        use crate::card_semantics_e1_cube_v1::{declared_config_v1, PROVISIONAL_TABLE_PATH_V1};
+        use crate::expanded_deck_training_v1::flat_v9_conversion_v1::{
+            write_flat_v9_portable_genesis_v1, FlatV9PortableGenesisRequestV1,
+            V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1,
+        };
+        use crate::expanded_deck_training_v1::CheckpointRecordFormatV1;
+        use crate::native_flat_tensorizer_v9::{
+            FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
+        };
+        let gae = ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+            gamma: 1.0,
+            lambda: 0.9,
+            entropy_coefficient: 0.0,
+            pregame_advantage: crate::expanded_deck_training_v1::PregameAdvantageV1::default(),
+        };
+        let transfer = |contract: &str, encoding: &str| {
+            crate::sideboard_play_policy_v1::FrozenPlayObservationTransferV3 {
+                expected_feature_contract_digest: contract.into(),
+                expected_feature_encoding_digest: encoding.into(),
+            }
+        };
+        let (root, mut run) =
+            real_two_iteration_config_v1("flat-v9-e", gae, ExpandedUpdateBackendV1::Cpu);
+        let v9 = write_flat_v9_portable_genesis_v1(&FlatV9PortableGenesisRequestV1 {
+            schema: V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1.into(),
+            source: run.initial_source.clone(),
+            output_checkpoint: root.join("v9-start.json"),
+        })
+        .unwrap();
+        let genesis = ExpandedModelSourceV1 {
+            feature_transfer: transfer(FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9),
+            checkpoint: Some(serde_json::from_value(v9["checkpoint"].clone()).unwrap()),
+            ..run.initial_source.clone()
+        };
+        let genesis_doc = checkpoint_document_v1(genesis.checkpoint.as_ref().unwrap());
+        assert_eq!(genesis_doc["adam_step"], 0);
+        assert_eq!(genesis_doc["training_math"], "portable-math-v1");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let semantics = declared_config_v1(repo);
+        let table_path = repo.join(PROVISIONAL_TABLE_PATH_V1);
+        let provisional = crate::expanded_deck_training_v1::CardSemanticsConfigV1 {
+            table_sha256: digest(&fs::read(&table_path).unwrap()),
+            table_path,
+        };
+        provisional.load_v1().unwrap();
+        run.initial_source = genesis.clone();
+        run.training_math = TrainingMathV1::PortableV1;
+        run.record_format = CheckpointRecordFormatV1::V2;
+        for iteration in &mut run.iterations {
+            for planned in &mut iteration.episodes {
+                planned.episode.flat_v9 = true;
+            }
+        }
+        run.collection_workers = 2;
+        run.preparation_workers = 2;
+        run.card_semantics = Some(provisional.clone());
+        assert!(run
+            .validate_v1()
+            .unwrap_err()
+            .contains("declared cube table"));
+        let attach = |config: &crate::expanded_deck_training_v1::CardSemanticsConfigV1| {
+            crate::expanded_deck_training_v1::card_semantics_tool_json_v1(
+                &json!({"mode":"attach", "source":genesis, "card_semantics":config,
+                    "output_directory":root.join("attached")})
+                .to_string(),
+            )
+        };
+        assert!(attach(&provisional)
+            .unwrap_err()
+            .contains("declared cube table"));
+        run.card_semantics = None;
+        let mut id_only = run.clone();
+        id_only.output_directory = root.join("id-only");
+        let off = run_native_expanded_training_v1(&id_only, Some(1)).unwrap();
+        let off_pin = iteration_checkpoint_v1(&off, 0);
+        let off_record = checkpoint_document_v1(&off_pin);
+        assert_eq!(off_record["adam_step"], 1);
+        assert_eq!(off_record["training_math"], "portable-math-v1");
+        assert!(off_record.get("card_semantics").is_none());
+        assert!(
+            crate::expanded_deck_training_v1::checkpoint_container_v1::is_container_v1(
+                &fs::read(&off_pin.path).unwrap()
+            )
+        );
+        let binding = semantics.load_v1().unwrap().binding_v1().to_owned();
+        let attached = attach(&semantics).unwrap();
+        let effective = "kernel-policy-value-net-8-v9-cube+cse1";
+        assert_eq!(attached["model_architecture_version"], effective);
+        let attached_pin: PinnedFileV1 =
+            serde_json::from_value(attached["card_semantics"].clone()).unwrap();
+        let attached_doc = checkpoint_document_v1(&attached_pin);
+        for member in [
+            "adam_step",
+            "parameters",
+            "first_moments",
+            "second_moments",
+            "training_math",
+        ] {
+            assert_eq!(attached_doc[member], genesis_doc[member], "{member}");
+        }
+        assert_eq!(attached_doc["model_architecture_version"], effective);
+        assert_eq!(attached_doc["card_semantics"]["p_step"], 0);
+        assert!(attached_doc["card_semantics"]["weight"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|value| value == 0));
+        let export = crate::expanded_deck_training_v1::card_semantics_tool_json_v1(
+            &json!({"mode":"export", "source": ExpandedModelSourceV1 {
+                checkpoint: Some(attached_pin.clone()), ..genesis.clone()
+            }, "output_directory":root.join("export")})
+            .to_string(),
+        )
+        .unwrap();
+        let exported_pin = serde_json::from_value(export["checkpoint"].clone()).unwrap();
+        assert_eq!(checkpoint_document_v1(&exported_pin), genesis_doc);
+        run.initial_source.checkpoint = Some(attached_pin);
+        run.card_semantics = Some(semantics);
+        run.validate_v1().unwrap();
+        let mut straight = run.clone();
+        straight.output_directory = run.output_directory.with_extension("straight");
+        run_native_expanded_training_v1(&run, Some(1)).unwrap();
+        let result = run_native_expanded_training_v1(&run, None).unwrap();
+        let uninterrupted = run_native_expanded_training_v1(&straight, None).unwrap();
+        let mut last_weight = None;
+        for index in 0..2 {
+            let pin = iteration_checkpoint_v1(&result, index);
+            let bytes = fs::read(&pin.path).unwrap();
+            assert!(
+                crate::expanded_deck_training_v1::checkpoint_container_v1::is_container_v1(&bytes),
+                "flag-on FlatV9 checkpoints are binary containers"
+            );
+            // Version 2 (P in its own sections), not the legacy version 1
+            // container with P inline, which the loader still accepts.
+            assert_eq!(bytes[8..12], 2u32.to_le_bytes(), "container version");
+            assert_eq!(
+                bytes[8..12],
+                2u32.to_le_bytes(),
+                "P section container version"
+            );
+            let checkpoint = checkpoint_document_v1(&pin);
+            assert_eq!(
+                checkpoint["feature_contract_digest"],
+                FEATURE_CONTRACT_DIGEST_V9
+            );
+            assert_eq!(checkpoint["model_architecture_version"], effective);
+            assert_eq!(checkpoint["training_math"], "portable-math-v1");
+            assert_eq!(checkpoint["adam_step"], 1 + index as u64);
+            assert_eq!(checkpoint["parameters"].as_array().unwrap().len(), 37);
+            let section = &checkpoint["card_semantics"];
+            assert_eq!(section["schema"], "card_semantics_e1");
+            assert_eq!(section["binding"], binding);
+            assert_eq!(section["p_step"], index as u64 + 1);
+            let weight: Vec<u32> = serde_json::from_value(section["weight"].clone()).unwrap();
+            assert!(weight.iter().any(|&bits| f32::from_bits(bits) != 0.0));
+            assert_ne!(last_weight.as_ref(), Some(&weight), "P moves every update");
+            last_weight = Some(weight);
+            // The resumed run ends where the uninterrupted one does: the same
+            // state, tensors, moments and P (run paths aside).
+            let straight = checkpoint_document_v1(&iteration_checkpoint_v1(&uninterrupted, index));
+            let differing: Vec<&String> = checkpoint
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|key| checkpoint[key.as_str()] != straight[key.as_str()])
+                .collect();
+            for member in [
+                "state_sha256",
+                "adam_step",
+                "parameters",
+                "first_moments",
+                "second_moments",
+                "card_semantics",
+                "model_architecture_version",
             ] {
                 assert_eq!(
                     checkpoint[member], straight[member],

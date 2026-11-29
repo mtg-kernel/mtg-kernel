@@ -169,8 +169,8 @@ pub(super) struct SelectedSpellManaCostsV1 {
     pub(super) own_generic_increase: u32,
     pub(super) delve: bool,
     pub(super) convoke: bool,
-    // Escape permits an empty tap selection when mana pays the entire cost.
-    escape_convoke: bool,
+    // A separate alternative cost can also be paid entirely with mana.
+    tap_payment_allows_empty: bool,
     /// Improvise (Kappa Cannoneer): the convoke payment taps artifacts, each
     /// for one generic mana.
     pub(super) improvise: bool,
@@ -664,7 +664,7 @@ impl SelectedSpellManaCostsV1 {
                     self.types.contains(&CardType::Artifact),
                     self.colorless_eldrazi,
                     self.improvise,
-                    !self.escape_convoke,
+                    !self.tap_payment_allows_empty,
                 )?;
             return Some(SpellManaPaymentV1 {
                 mana,
@@ -868,7 +868,7 @@ fn selected_spell_mana_costs_with_escape(
         own_generic_increase: 0,
         delve: false,
         convoke: false,
-        escape_convoke: false,
+        tap_payment_allows_empty: false,
         improvise: cfg!(feature = "eternal-fixtures")
             && crate::eternal_legacy_e7a_v1::improvise_definition(definition.name),
         // Multikicker (wave C2c) is paid like replicate, once per kick.
@@ -916,9 +916,8 @@ fn selected_spell_mana_costs_with_escape(
                 selected.types = types;
             } else {
                 selected.components(escape_cost_v1(definition, breach_escape)?);
-                selected.escape_convoke =
-                    super::standard_cast_convoke::printed_tap_payment(definition);
-                selected.convoke = selected.escape_convoke;
+                selected.convoke = super::standard_cast_convoke::printed_tap_payment(definition);
+                selected.tap_payment_allows_empty = selected.convoke;
                 selected.delve = definition.delve;
                 if let Some(reducer) = definition.generic_cost_reduction {
                     selected.own_generic_reduction =
@@ -1339,6 +1338,10 @@ fn selected_spell_mana_costs_for_source_grant_v1(
             selected
                 .costs
                 .insert(0, crate::eternal_cube_c9a_v1::AIRBEND_CAST_COST);
+        }
+        if method == CastMethodV4::Normal && selected.improvise {
+            selected.convoke = true;
+            selected.tap_payment_allows_empty = true;
         }
     }
     if crate::eternal_premodern_p2b_v1::is_thornscape(definition)
