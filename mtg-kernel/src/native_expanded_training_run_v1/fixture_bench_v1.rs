@@ -198,6 +198,8 @@ fn config_v1(
         collection_workers: options.collection_workers,
         preparation_workers: options.preparation_workers,
         max_non_natural_episode_fraction: 0.0,
+        encoder_refusal_voids: None,
+        encoder_refusal_previous_iteration: None,
         max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
         max_trajectory_batch_mebibytes: DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
         collection_sampler: CollectionSamplerV1::Legacy,
