@@ -169,9 +169,12 @@ def snapshot(root, config, *, opponent_models=None):
                             opponent_models[opponent["play_import"]["sha256"]],
                             "fixed-opponent installed model or contract differs")
                 else:
+                    learner_seat = expected["episode"]["learner_seat"]
+                    seats = episode["seat_behaviors"]
                     require(expected["opponent"]["kind"] == "current"
-                            and episode["episode"].get("opponent") is None
-                            and "seat_behaviors" not in episode,
+                            and episode["episode"]["opponent"] == collection["source"]
+                            and seats[learner_seat] == seats[1 - learner_seat]
+                            and seats[learner_seat]["source"] == collection["source"],
                             "current-self opponent behavior differs")
                 provenance_wall += time.monotonic() - started
     manifest = read(root / "run.json")
