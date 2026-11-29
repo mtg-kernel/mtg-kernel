@@ -1,46 +1,60 @@
-//! Converts FlatV8 checkpoints to the FlatV9 net
-//! (`mtg_kernel::expanded_deck_training_v1::flat_v9_conversion_v1`). With
-//! `v8_inclusion_convert_v1` first, this makes a FlatV9 genesis from a V4
-//! fresh-lineage checkpoint.
+//! Converts saved FlatV8 state, or creates a portable FlatV9 genesis from
+//! a fresh V4 import without taking an update.
 //!
-//! Usage: `flat_v9_convert_v1 <requests.json> <receipt.json>`, where
-//! `requests.json` is a JSON array of
-//! `mtg-kernel-flat-v9-conversion-request/v1` objects. The receipt is written
-//! once every conversion has succeeded; the first failure stops the run.
+//! Usage: `flat_v9_convert_v1 <requests.json> <receipt.json>`
+//! or `flat_v9_convert_v1 --portable-genesis <request.json> <receipt.json>`.
 
 use mtg_kernel::expanded_deck_training_v1::flat_v9_conversion_v1::{
-    convert_checkpoint_to_flat_v9_v1, FlatV9ConversionRequestV1,
+    convert_checkpoint_to_flat_v9_v1, write_flat_v9_portable_genesis_v1, write_flat_v9_receipt_v1,
+    FlatV9ConversionRequestV1, FlatV9PortableGenesisRequestV1,
 };
+use std::path::Path;
+
+fn run(requests: &str, receipt: &Path, portable_genesis: bool) -> Result<(), String> {
+    if receipt.exists() {
+        return Err("the FlatV9 receipt output already exists".into());
+    }
+    let text = std::fs::read_to_string(requests).map_err(|error| error.to_string())?;
+    let document = if portable_genesis {
+        let request: FlatV9PortableGenesisRequestV1 =
+            serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        write_flat_v9_portable_genesis_v1(&request)?
+    } else {
+        let requests: Vec<FlatV9ConversionRequestV1> =
+            serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        let entries = requests
+            .iter()
+            .map(|request| {
+                convert_checkpoint_to_flat_v9_v1(request).map_err(|error| {
+                    format!(
+                        "conversion of {} failed: {error}",
+                        request.parent_checkpoint.path.display()
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        serde_json::json!({
+            "schema": "mtg-kernel-flat-v9-conversion-receipts/v1",
+            "entries": entries,
+        })
+    };
+    write_flat_v9_receipt_v1(receipt, &document)
+}
 
 fn main() {
-    let arguments: Vec<String> = std::env::args().collect();
-    let [_, requests, receipt] = arguments.as_slice() else {
-        eprintln!("usage: flat_v9_convert_v1 <requests.json> <receipt.json>");
-        std::process::exit(2);
-    };
-    let text = std::fs::read_to_string(requests).expect("read the requests");
-    let requests: Vec<FlatV9ConversionRequestV1> =
-        serde_json::from_str(&text).expect("parse the requests");
-    let mut entries = Vec::with_capacity(requests.len());
-    for request in &requests {
-        match convert_checkpoint_to_flat_v9_v1(request) {
-            Ok(entry) => entries.push(entry),
-            Err(error) => {
-                eprintln!(
-                    "conversion of {} failed: {error}",
-                    request.parent_checkpoint.path.display()
-                );
-                std::process::exit(1);
-            }
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let (requests, receipt, portable_genesis) = match arguments.as_slice() {
+        [requests, receipt] => (requests, receipt, false),
+        [mode, request, receipt] if mode == "--portable-genesis" => (request, receipt, true),
+        _ => {
+            eprintln!(
+                "usage: flat_v9_convert_v1 [--portable-genesis] <requests.json> <receipt.json>"
+            );
+            std::process::exit(2);
         }
+    };
+    if let Err(error) = run(requests, Path::new(receipt), portable_genesis) {
+        eprintln!("{error}");
+        std::process::exit(1);
     }
-    let document = serde_json::json!({
-        "schema": "mtg-kernel-flat-v9-conversion-receipts/v1",
-        "entries": entries,
-    });
-    std::fs::write(
-        receipt,
-        serde_json::to_vec_pretty(&document).expect("serialize the receipt"),
-    )
-    .expect("write the receipt");
 }

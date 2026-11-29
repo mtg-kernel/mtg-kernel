@@ -7761,6 +7761,55 @@ pub fn policy_legal_action_candidates_v5(
     surface: &PolicySurfaceV5,
     state: &GameState,
 ) -> Result<Vec<PolicyLegalActionCandidateV5>> {
+    legal_action_records_v5(feasible_core_policy_action_candidates_v5(
+        decision, surface, state,
+    )?)
+}
+
+/// [`policy_legal_action_candidates_v5`] with its effect rows in the canonical
+/// form ([`canonical_effect_rows_v1`]) that the fast session's CubeV1 (V3)
+/// preparation gives them. Only effect rows change: combat-scan filtering and
+/// trigger ordering stay as in schema 5. Where that preparation refuses the state (its
+/// observation extension or the normalization fails), the fast session keeps
+/// the engine rows and its encoder records a typed refusal, so these rows stay
+/// in the engine form too. Used by the opt-in Limited schema 6 only.
+pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
+    decision: &PolicyDecisionV5,
+    surface: &PolicySurfaceV5,
+    state: &GameState,
+) -> Result<Vec<PolicyLegalActionCandidateV5>> {
+    let mut core = feasible_core_policy_action_candidates_v5(decision, surface, state)?;
+    // Only a pending effect's menu has rows to rewrite (a library search's
+    // rows are effect targets too); every other menu is already canonical.
+    let has_effect_rows = core.iter().any(|candidate| {
+        matches!(
+            candidate.semantic,
+            ActionSemanticV1::ChooseEffectOption { .. }
+                | ActionSemanticV1::ChooseEffectTarget { .. }
+                | ActionSemanticV1::FinishEffectSelection { .. }
+                | ActionSemanticV1::ChooseEffectColor { .. }
+                | ActionSemanticV1::ChooseEffectNumber { .. }
+                | ActionSemanticV1::ChooseEffectBoolean { .. }
+        )
+    });
+    // The Cube trainer's extension authority, as the CubeV1 menu uses it.
+    if let Some(extension) = has_effect_rows
+        .then(|| decision.actor(state))
+        .flatten()
+        .and_then(|actor| policy_observation_extensions_cube_v1(state, actor).ok())
+    {
+        // On error the rows are left unchanged, as in the fast session. The
+        // extension is CubeV1's, so the CubeV1 graveyard order applies.
+        let _ = canonical_effect_rows_v1(&mut core, &extension, true);
+    }
+    legal_action_records_v5(core)
+}
+
+fn feasible_core_policy_action_candidates_v5(
+    decision: &PolicyDecisionV5,
+    surface: &PolicySurfaceV5,
+    state: &GameState,
+) -> Result<Vec<CorePolicyActionCandidateV1>> {
     let mut core = core_policy_action_candidates_v5(decision, state)?;
     if !matches!(decision, PolicyDecisionV5::Surface(_)) {
         let feasible = surface
@@ -7774,7 +7823,7 @@ pub fn policy_legal_action_candidates_v5(
             PolicyActionV5::Surface(_) => true,
         });
     }
-    legal_action_records_v5(core)
+    Ok(core)
 }
 
 fn legal_action_records_v5(
@@ -11069,6 +11118,110 @@ pub(crate) fn positionless_library_candidate_order(
             "library candidate changed semantic family".into(),
         )),
     }
+}
+
+/// Why [`canonical_effect_rows_v1`] refused a menu. Each caller maps these to
+/// its own error vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CanonicalEffectRowsErrorV1 {
+    /// A pending-effect row names a source other than the resolving one.
+    SourceMismatch,
+    /// A decision-local library search offers a row outside its two families.
+    NonLibraryRow,
+    /// A library row's card is not in the positionless visible search list.
+    HiddenLibraryRow,
+}
+
+fn effect_source_mut_v1(semantic: &mut ActionSemanticV1) -> Option<&mut CardStableRefV1> {
+    match semantic {
+        ActionSemanticV1::ChooseEffectOption { source, .. }
+        | ActionSemanticV1::ChooseEffectTarget { source, .. }
+        | ActionSemanticV1::FinishEffectSelection { source, .. }
+        | ActionSemanticV1::ChooseEffectColor { source, .. }
+        | ActionSemanticV1::ChooseEffectNumber { source, .. }
+        | ActionSemanticV1::ChooseEffectBoolean { source, .. } => Some(source),
+        _ => None,
+    }
+}
+
+/// The canonical effect-row form (the fast session's V3 normalization, shared
+/// with the opt-in Limited schema 6). A pending effect's rows name its source
+/// as the resolving stack record captured it (`HistoricalSourceContextV6::
+/// PendingEffect`), not a later incarnation after a zone change. A
+/// decision-local library search orders its rows by the positionless visible
+/// card list (card, owner, controller, selected prefix, arena id) with
+/// `FinishEffectSelection` last, never by hidden library position. With
+/// `cube_v1` (a CubeV1 menu, whose decision-local library
+/// `cube_v1_decision_local_library` holds only the library part of a
+/// library-and-graveyard pile such as Doomsday's), a public graveyard card
+/// outside that list sorts after the library cards in its raw, graveyard
+/// order (the sort is stable) instead of refusing. On error `candidates` is
+/// left unchanged.
+pub(crate) fn canonical_effect_rows_v1(
+    candidates: &mut Vec<CorePolicyActionCandidateV1>,
+    extension: &PolicyObservationExtensionsV6,
+    cube_v1: bool,
+) -> std::result::Result<(), CanonicalEffectRowsErrorV1> {
+    let pending_source = extension
+        .historical_public_sources
+        .iter()
+        .any(|row| row.context == HistoricalSourceContextV6::PendingEffect);
+    if !pending_source && extension.decision_local_library.is_none() {
+        return Ok(());
+    }
+    let mut normalized = candidates.clone();
+    if let Some(historical) = extension
+        .historical_public_sources
+        .iter()
+        .find(|row| row.context == HistoricalSourceContextV6::PendingEffect)
+    {
+        for candidate in normalized.iter_mut() {
+            if let Some(source) = effect_source_mut_v1(&mut candidate.semantic) {
+                if source.arena_id != historical.source.arena_id {
+                    return Err(CanonicalEffectRowsErrorV1::SourceMismatch);
+                }
+                *source = historical.source.clone();
+            }
+        }
+    }
+    if let Some(search) = &extension.decision_local_library {
+        let mut ordered = Vec::with_capacity(normalized.len());
+        for candidate in normalized.drain(..) {
+            if !matches!(
+                candidate.semantic,
+                ActionSemanticV1::ChooseEffectTarget {
+                    target: TargetRefV1::Object { .. },
+                    ..
+                } | ActionSemanticV1::FinishEffectSelection { .. }
+            ) {
+                return Err(CanonicalEffectRowsErrorV1::NonLibraryRow);
+            }
+            let order = match positionless_library_candidate_order(&candidate.semantic, search) {
+                Ok(order) => order,
+                Err(_)
+                    if cube_v1
+                        && matches!(
+                            &candidate.semantic,
+                            ActionSemanticV1::ChooseEffectTarget {
+                                target: TargetRefV1::Object { object },
+                                ..
+                            } if object.zone == Zone::Graveyard
+                        ) =>
+                {
+                    search.cards.len()
+                }
+                Err(_) => return Err(CanonicalEffectRowsErrorV1::HiddenLibraryRow),
+            };
+            ordered.push((order, candidate));
+        }
+        ordered.sort_by_key(|(order, _)| *order);
+        normalized = ordered
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect();
+    }
+    *candidates = normalized;
+    Ok(())
 }
 
 /// Typed projection of a pending noncast copy menu. The native Vial opening
