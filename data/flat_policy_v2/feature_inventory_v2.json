@@ -8,8 +8,8 @@
   "typed_layout": {
     "domain": "mtg-kernel-flat-policy-typed-layout-v2\u0000",
     "base_sha256": "b93c39b91ccff7483a66d43232027a0598cedaa233603db208328071ca117a1d",
-    "overlay_sha256": "0a3e533634daad1efc91c01e6e32289dda57632daef9e1141a7e1448725df148",
-    "composite_sha256": "ff69ea205c64cbf79edcc81123d1af41f495628ff6e8ed1a5aea149bd97ae248"
+    "overlay_sha256": "6108fda578a49a054fc03e446e068a0c71b9bcbfa010890858a53977f07f1c04",
+    "composite_sha256": "2b6db216c94007df66063193279fdeb33f0cf364c165feb2d74d9ded6b797df1"
   },
   "action_contract": {
     "path": "data/flat_policy_v2/action_contract_v2.json",

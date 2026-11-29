@@ -8370,6 +8370,16 @@ fn leaf_staged_draw(
         E::Pf2bV1(crate::eternal_pauper_pf2b_v1::Pf2bOpV1::FlushOutV1) => {
             Some((PlayerRef::Controller, 2, Vec::new()))
         }
+        E::P1bV1(crate::eternal_premodern_p1b_v1::P1bOpV1::StandstillV1 { caster }) => {
+            crate::eternal_cards_v1::owned_draws_v1::standstill::legacy_draw_start(
+                state, ctx, start,
+            )?;
+            Some((
+                crate::eternal_premodern_p1b_v1::standstill_drawer(ctx.controller, *caster),
+                3,
+                Vec::new(),
+            ))
+        }
         // Sylvan Library stages two draws above its choose/put-back frame.
         E::P1aV1(P1aOpV1::SylvanDrawV1) => {
             let below = EffectFrame::Program {
@@ -15885,6 +15895,10 @@ fn drive_resumable_in_departure_scope_v1(
                                 for observer in [PlayerId::P0, PlayerId::P1] {
                                     staged.reveal_library_position(observer, player, 0);
                                 }
+                                crate::flat_v9_history_v1::on_tutor_placement_v1(
+                                    &mut staged,
+                                    player,
+                                );
                             }
                         }
                         _ => {}

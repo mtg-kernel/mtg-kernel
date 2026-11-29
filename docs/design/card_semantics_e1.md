@@ -39,6 +39,15 @@ same groups and GAE targets, including terminal pregame advantage. In
 preparation_workers; either existing backward execution mode is supported.
 CUDA, exact-GPU learner installation, wide/S nets, FlatV8, terminal/recovery losses,
 auxiliary teachers and distillation are refused.
+
+Learners (M2 T8b): the ordinary 33-tensor net-8 and the FlatV9 net
+(`native_policy_value_net_v1::v9_cube_v1`, 37 tensors), each with P beside it
+(34 and 38 tensors in all, M3 amendment 1). The V8 inclusion net, also 37
+tensors, stays refused: the GAE core tells the variants apart by their
+manifest (`NetVariantV1::of_manifest_v1`), and the update, run-start and run
+admissions by the model (`card_semantics_e1::admitted_learner_v1`). FlatV9 uses
+the same folded card table (token `t` reads row `t - 1`), the same Adam and the
+same fold; only the admission changed.
 Other command schemas reject the configuration as an unknown field. The run
 validates the table and pin, initial checkpoint section and binding, v1 writer
 selection (auto resolves to v1), and GPU exact learner exclusion before any
@@ -107,6 +116,17 @@ not already exist. Neither operation changes source files.
   identical to a flag-off v1 checkpoint with these tensors, optimizer and metadata.
   Loads the published file through the ordinary flag-off loader and compares tensors,
   moments and Adam step bit for bit.
+* Attach (FlatV9): `{"mode":"attach","source":{...},"card_semantics":{...},
+  "output_directory":"..."}`. Switches arm E on for a FlatV9 checkpoint, such
+  as a genesis from `v8_inclusion_convert_v1` then `flat_v9_convert_v1` (both
+  refuse a parent with a section, so the order is convert, then attach). The
+  source must declare FlatV9 and its checkpoint must carry the 37 FlatV9
+  tensors and no optional training section; the learner must have no
+  registry transfer or input contract. Writes `card_semantics.json`: the same
+  tensors, moments, Adam step and gauge anchor with a zero P section (p_step
+  0) under the table's binding, and the section-covering state digest; reads
+  it back through the normal loader with the configuration. Export removes
+  the section again and restores the genesis digest.
 * Fork: `{"mode":"fork-import","source":{...},"initial_source":{...},
   "tokens":[1,2],"card_semantics":{...},"output_directory":"..."}`.
   Admission requires an ordinary 33-tensor checkpoint. It refuses archive
@@ -145,3 +165,12 @@ tests check refusal before collection, including flag-off converted checkpoints
 with a section. Update and run entry points exercise S-learner, wide-learner,
 FlatV8, input-contract and registry-transfer refusals; the GAE core separately
 refuses a 37-tensor FlatV8 model.
+
+FlatV9 (M2 T8b): the train step's first flag-on update on the FlatV9 net
+changes exactly the flag-off step plus the folded P delta, and a second
+update keeps folding (`v9_card_projection_e1_tests.rs`); the admission takes
+net-8 and FlatV9 and refuses the V8 inclusion net; `attach` on T6's genesis
+chain is checked for tensor identity, a zero section, run admission, export
+and every refusal; and a FlatV9 production run with card semantics attaches,
+collects, updates, writes binary v2 containers, pauses and resumes, with one P
+step per update, a moving P, and the paused run equal to an uninterrupted one.

@@ -2010,6 +2010,10 @@ fn flat_identity_declared_v1(
             crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8,
             crate::native_flat_tensorizer_v8::FEATURE_ENCODING_DIGEST_V8,
         ),
+        (
+            crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
+            crate::native_flat_tensorizer_v9::FEATURE_ENCODING_DIGEST_V9,
+        ),
     ]
     .into_iter()
     .find(|(contract, encoding)| {
@@ -2826,6 +2830,7 @@ mod tests {
                         max_physical_decisions: 4000,
                         max_policy_steps: 40000,
                         cube_flat_action_contract: false,
+                        flat_v9: false,
                         max_stack_objects: None,
                         opponent: None,
                         opponent_kind: None,
@@ -4575,6 +4580,7 @@ mod tests {
                         max_physical_decisions: 100_000,
                         max_policy_steps: 1_000_000,
                         cube_flat_action_contract: false,
+                        flat_v9: false,
                         max_stack_objects: None,
                         runtime_rules: None,
                         reset: None,
@@ -4797,6 +4803,236 @@ mod tests {
                 assert_eq!(
                     resumed[field], straight[field],
                     "update {index} {field} bits"
+                );
+            }
+        }
+    }
+
+    /// FlatV9 (M2 task T6) through the production run: the FlatV8 path's
+    /// conversion chain continues to FlatV9 (`flat_v9_conversion_v1`), and a
+    /// FlatV9 run on `flat_v9` episodes, London openings included, collects,
+    /// updates, saves, pauses and resumes with every checkpoint under the
+    /// FlatV9 identity, one Adam step per update.
+    #[test]
+    fn flat_v9_run_collects_updates_saves_and_resumes() {
+        use crate::native_flat_tensorizer_v7::{
+            FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7,
+        };
+        use crate::native_flat_tensorizer_v9::{
+            FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
+        };
+        use crate::rl_session::pauper_london_v1::{PauperMulliganModeV1, PauperOpeningV1};
+        let gae = ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+            gamma: 1.0,
+            lambda: 0.9,
+            entropy_coefficient: 0.0,
+            pregame_advantage: crate::expanded_deck_training_v1::PregameAdvantageV1::default(),
+        };
+        let transfer = |contract: &str, encoding: &str| {
+            crate::sideboard_play_policy_v1::FrozenPlayObservationTransferV3 {
+                expected_feature_contract_digest: contract.into(),
+                expected_feature_encoding_digest: encoding.into(),
+            }
+        };
+        // A FlatV7 parent checkpoint, as the FlatV8 test makes one.
+        let (_v7_root, mut v7) =
+            real_two_iteration_config_v1("flat-v9-parent", gae, ExpandedUpdateBackendV1::Cpu);
+        v7.initial_source.feature_transfer =
+            transfer(FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7);
+        v7.validate_v1().unwrap();
+        let parent = run_native_expanded_training_v1(&v7, Some(1)).unwrap();
+        let first = iteration_checkpoint_v1(&parent, 0);
+        let (_, _, first_step) = checkpoint_identity_v1(&first);
+        let v8 =
+            crate::expanded_deck_training_v1::v8_inclusion_conversion_v1::write_v8_checkpoint_v1(
+                &first,
+                &v7.output_directory.join("v8-start.json"),
+                0x0009_0000_0000_0008,
+            )
+            .unwrap();
+        let v9 = crate::expanded_deck_training_v1::flat_v9_conversion_v1::write_v9_checkpoint_v1(
+            &v8.pin,
+            &v7.output_directory.join("v9-start.json"),
+        )
+        .unwrap();
+        let (_v9_root, mut run) =
+            real_two_iteration_config_v1("flat-v9", gae, ExpandedUpdateBackendV1::Cpu);
+        run.initial_source = ExpandedModelSourceV1 {
+            play_import: v7.initial_source.play_import.clone(),
+            feature_transfer: transfer(FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9),
+            checkpoint: Some(v9.pin.clone()),
+            s_learner: None,
+            w_learner: None,
+        };
+        for iteration in &mut run.iterations {
+            for planned in &mut iteration.episodes {
+                planned.episode.flat_v9 = true;
+            }
+        }
+        let episode = &mut run.iterations[1].episodes[0].episode;
+        episode.opening = Some(PauperOpeningV1::LondonV1);
+        episode.mulligan_modes =
+            Some([PauperMulliganModeV1::Learned, PauperMulliganModeV1::Learned]);
+        run.collection_workers = 2;
+        run.preparation_workers = 2;
+        run.update_backward_execution = UpdateBackwardExecutionV1::FixedPartition4;
+        run.validate_v1().unwrap();
+        run_native_expanded_training_v1(&run, Some(1)).unwrap();
+        let result = run_native_expanded_training_v1(&run, None).unwrap();
+        let manifest: Value = read_json(&run.output_directory.join("run.json"), SMALL_CAP).unwrap();
+        assert_eq!(
+            manifest["feature_contract_digest"],
+            FEATURE_CONTRACT_DIGEST_V9
+        );
+        for (index, step) in [(0, first_step + 1), (1, first_step + 2)] {
+            let (contract, encoding, adam_step) =
+                checkpoint_identity_v1(&iteration_checkpoint_v1(&result, index));
+            assert_eq!(
+                (contract.as_str(), encoding.as_str()),
+                (FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9)
+            );
+            assert_eq!(adam_step, step);
+        }
+    }
+
+    /// Arm E on FlatV9 (M2 T8b): T6's FlatV9 genesis gains a zero P through
+    /// `attach`, and a FlatV9 run with card semantics collects, updates,
+    /// saves (binary v2 containers), pauses and resumes. Every checkpoint
+    /// carries the 37 FlatV9 tensors and P under the table's binding with one
+    /// P step per update, P moves, and the paused run ends bit for bit where
+    /// an uninterrupted run ends.
+    #[test]
+    fn flat_v9_card_semantics_run_attaches_trains_p_and_resumes() {
+        use crate::native_flat_tensorizer_v7::{
+            FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7,
+        };
+        use crate::native_flat_tensorizer_v9::{
+            FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
+        };
+        let gae = ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+            gamma: 1.0,
+            lambda: 0.9,
+            entropy_coefficient: 0.0,
+            pregame_advantage: crate::expanded_deck_training_v1::PregameAdvantageV1::default(),
+        };
+        let transfer = |contract: &str, encoding: &str| {
+            crate::sideboard_play_policy_v1::FrozenPlayObservationTransferV3 {
+                expected_feature_contract_digest: contract.into(),
+                expected_feature_encoding_digest: encoding.into(),
+            }
+        };
+        let (_v7_root, mut v7) =
+            real_two_iteration_config_v1("flat-v9-e-parent", gae, ExpandedUpdateBackendV1::Cpu);
+        v7.initial_source.feature_transfer =
+            transfer(FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7);
+        v7.validate_v1().unwrap();
+        let parent = run_native_expanded_training_v1(&v7, Some(1)).unwrap();
+        let first = iteration_checkpoint_v1(&parent, 0);
+        let (_, _, first_step) = checkpoint_identity_v1(&first);
+        let v8 =
+            crate::expanded_deck_training_v1::v8_inclusion_conversion_v1::write_v8_checkpoint_v1(
+                &first,
+                &v7.output_directory.join("v8-start.json"),
+                0x0009_00E1_0000_0008,
+            )
+            .unwrap();
+        let v9 = crate::expanded_deck_training_v1::flat_v9_conversion_v1::write_v9_checkpoint_v1(
+            &v8.pin,
+            &v7.output_directory.join("v9-start.json"),
+        )
+        .unwrap();
+        let genesis = ExpandedModelSourceV1 {
+            play_import: v7.initial_source.play_import.clone(),
+            feature_transfer: transfer(FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9),
+            checkpoint: Some(v9.pin.clone()),
+            s_learner: None,
+            w_learner: None,
+        };
+        // A table row for every card the engine defines, so P meets every
+        // card the games read.
+        let rows: Vec<Value> = (0..crate::card_def::CARD_DEFS.len())
+            .map(|id| json!({"card_id": id, "vector": [1 + (id % 3) as i32, (id % 2) as i32]}))
+            .collect();
+        let table = json!({"schema":"card_semantics_table/v1",
+            "kernel_carddb_hash": format!("{:016x}", crate::card_def::KERNEL_CARDDB_HASH),
+            "vector_width": 2, "card_count": rows.len(), "cards": rows});
+        let table_bytes = serde_json::to_vec(&table).unwrap();
+        let table_path = v7.output_directory.join("card-table.json");
+        fs::write(&table_path, &table_bytes).unwrap();
+        let semantics = crate::expanded_deck_training_v1::CardSemanticsConfigV1 {
+            table_path: table_path.canonicalize().unwrap(),
+            table_sha256: format!("{:x}", Sha256::digest(&table_bytes)),
+        };
+        let binding = semantics.load_v1().unwrap().binding_v1().to_owned();
+        let attached = crate::expanded_deck_training_v1::card_semantics_tool_json_v1(
+            &json!({"mode":"attach", "source":genesis, "card_semantics":semantics,
+                "output_directory":v7.output_directory.join("attached")})
+            .to_string(),
+        )
+        .unwrap();
+        let (_v9_root, mut run) =
+            real_two_iteration_config_v1("flat-v9-e", gae, ExpandedUpdateBackendV1::Cpu);
+        run.initial_source = ExpandedModelSourceV1 {
+            checkpoint: Some(serde_json::from_value(attached["card_semantics"].clone()).unwrap()),
+            ..genesis.clone()
+        };
+        run.card_semantics = Some(semantics.clone());
+        for iteration in &mut run.iterations {
+            for planned in &mut iteration.episodes {
+                planned.episode.flat_v9 = true;
+            }
+        }
+        run.collection_workers = 2;
+        run.preparation_workers = 2;
+        run.validate_v1().unwrap();
+        let mut straight = run.clone();
+        straight.output_directory = run.output_directory.with_extension("straight");
+        run_native_expanded_training_v1(&run, Some(1)).unwrap();
+        let result = run_native_expanded_training_v1(&run, None).unwrap();
+        let uninterrupted = run_native_expanded_training_v1(&straight, None).unwrap();
+        let mut last_weight = None;
+        for index in 0..2 {
+            let pin = iteration_checkpoint_v1(&result, index);
+            let bytes = fs::read(&pin.path).unwrap();
+            assert!(
+                crate::expanded_deck_training_v1::checkpoint_container_v1::is_container_v1(&bytes),
+                "flag-on FlatV9 checkpoints are binary v2 containers"
+            );
+            let checkpoint = checkpoint_document_v1(&pin);
+            assert_eq!(
+                checkpoint["feature_contract_digest"],
+                FEATURE_CONTRACT_DIGEST_V9
+            );
+            assert_eq!(checkpoint["adam_step"], first_step + 1 + index as u64);
+            assert_eq!(checkpoint["parameters"].as_array().unwrap().len(), 37);
+            let section = &checkpoint["card_semantics"];
+            assert_eq!(section["schema"], "card_semantics_e1");
+            assert_eq!(section["binding"], binding);
+            assert_eq!(section["p_step"], index as u64 + 1);
+            let weight: Vec<u32> = serde_json::from_value(section["weight"].clone()).unwrap();
+            assert!(weight.iter().any(|&bits| f32::from_bits(bits) != 0.0));
+            assert_ne!(last_weight.as_ref(), Some(&weight), "P moves every update");
+            last_weight = Some(weight);
+            // The resumed run ends where the uninterrupted one does: the same
+            // state, tensors, moments and P (run paths aside).
+            let straight = checkpoint_document_v1(&iteration_checkpoint_v1(&uninterrupted, index));
+            let differing: Vec<&String> = checkpoint
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|key| checkpoint[key.as_str()] != straight[key.as_str()])
+                .collect();
+            for member in [
+                "state_sha256",
+                "adam_step",
+                "parameters",
+                "first_moments",
+                "second_moments",
+                "card_semantics",
+            ] {
+                assert_eq!(
+                    checkpoint[member], straight[member],
+                    "iteration {index}: {member} (differing members {differing:?})"
                 );
             }
         }

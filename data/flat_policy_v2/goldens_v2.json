@@ -1,6 +1,6 @@
 {
   "schema": "flat-policy-v2-independent-goldens-v1",
-  "inventory_sha256": "8d76cc86630d8fc642a01f986b355bbc9714a5dec75ab58b2326eb0865ddb49a",
+  "inventory_sha256": "cb988d89830f676dc01d91d3e64db41667eb1c434189e3eac95b6857a081d5e2",
   "action_contract_binding": {
     "source_sha256": "946f495d6ba029f01b781e05b6ee70f1fe2a83f4a13167d02363ad383fe64a75",
     "canonical_sha256": "bbac470c2352819c53ea5772314d1966ba88c8235e918f8678cc78b27ec1a10f"
@@ -869,5 +869,5 @@
     "u16_max_v2_token": 65536,
     "v1_u16_max_card_db_id_disposition": "reject_checked_integer_range"
   },
-  "payload_sha256": "5feae1cca20a2e6feda9b8264a20e2e4405e6fef03a775bba8bf9e26d4ca6f70"
+  "payload_sha256": "f5dc835c4f700dabd34899b89da54d97e8ed41135401059720e78fd79d3e7c6c"
 }
