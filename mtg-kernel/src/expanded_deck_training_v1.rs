@@ -131,6 +131,7 @@ fn is_default_max_trajectory_batch_mebibytes(value: &usize) -> bool {
 #[cfg(feature = "checkpoint-codec-bench-v1")]
 pub mod checkpoint_codec_bench_v1;
 pub(crate) mod checkpoint_container_v1;
+pub mod flat_v9_conversion_v1;
 mod fresh_initialization_source;
 mod fresh_registry_transfer_source;
 mod line_b_root_selection_v1;
@@ -2971,7 +2972,13 @@ fn load_update_identity_from_source_bytes_v1(
     inputs: &CheckpointInputExpectationV1<'_>,
 ) -> Result<loaded_source_cache_v1::IdentityAndSectionV1, String> {
     check_net8_learner_source_v1(source)?;
-    let loaded = if flat_v8_requested_v1(source)? {
+    let loaded = if flat_v9_requested_v1(source)? {
+        let pin = source
+            .checkpoint
+            .as_ref()
+            .ok_or("a FlatV9 source requires its V9 checkpoint")?;
+        load_flat_v9_uncached_v1(source, pin, bytes, Some(inputs))?
+    } else if flat_v8_requested_v1(source)? {
         let pin = source
             .checkpoint
             .as_ref()
@@ -4001,15 +4008,17 @@ pub(crate) fn require_opening_feature_identity_v1(
 pub(crate) fn require_london_feature_identity_v1(
     seats: &[Option<&FrozenPlayPolicyV1>],
 ) -> Result<(), String> {
-    // FlatV8 is built on FlatV7 and keeps its pregame rows.
+    // FlatV8 is built on FlatV7 and keeps its pregame rows, as FlatV9 keeps
+    // FlatV8's.
     for policy in seats.iter().flatten() {
         ensure(
             [
                 crate::native_flat_tensorizer_v7::FEATURE_CONTRACT_DIGEST_V7,
                 crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8,
+                crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
             ]
             .contains(&policy.feature_identity_v1().feature_contract_digest),
-            "london-v1 requires the FlatV7 (or FlatV8) feature identity on every seat",
+            "london-v1 requires the FlatV7, FlatV8 or FlatV9 feature identity on every seat",
         )?;
     }
     Ok(())

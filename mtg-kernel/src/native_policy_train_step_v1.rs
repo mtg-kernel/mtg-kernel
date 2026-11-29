@@ -128,6 +128,7 @@ pub(crate) mod retention_v1;
 pub(crate) mod screen_fit_v1;
 mod state_digest_memo_v1;
 pub(crate) mod v8_inclusion_v1;
+pub(crate) mod v9_cube_v1;
 mod weighted_v3;
 pub(crate) mod widening_v1;
 
