@@ -238,7 +238,11 @@ fn replay(
         invalid: false,
     }));
     let result = match operation {
-        OperationV1::Advance => Ok(Some(crate::engine::advance_until_decision(&mut staged))),
+        // The staged world continues the driver call's step budget
+        // (`step_bound_v1`): it replaces the live state with the work done.
+        OperationV1::Advance => Ok(Some(crate::engine::advance_until_decision_in_driver_v1(
+            &mut staged,
+        ))),
         OperationV1::Step(action) => {
             crate::engine::step(&mut staged, action.clone()).map(|()| None)
         }

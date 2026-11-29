@@ -106,6 +106,43 @@ impl PolicySurfaceV5 {
     pub(crate) fn enable_hunter_order_v45(&mut self) {
         self.hunter_order_enabled_v45 = true;
     }
+    /// Marks a `limited40-v1` session's surface (#1036). Nothing else reads
+    /// or hashes the mark; it changes no decision by itself.
+    pub(crate) fn set_limited40_trigger_order_next_v1(&mut self) {
+        self.limited40_trigger_order_next_v1 = true;
+    }
+    pub(crate) fn limited40_trigger_order_next_v1(&self) -> bool {
+        self.limited40_trigger_order_next_v1
+    }
+    pub(crate) fn has_hunter_order_v45(&self) -> bool {
+        self.hunter_order_v45.is_some()
+    }
+    #[cfg(all(test, feature = "limited-fdn-fixtures"))]
+    pub(crate) fn hunter_order_enabled_for_test_v45(&self) -> bool {
+        self.hunter_order_enabled_v45
+    }
+    /// Opens the Hunter-v45 prefix for exactly one surfaced group above the
+    /// cap (#1036). The opt-in lasts until that group commits, so every other
+    /// decision, and the session context carried with it, keeps its bytes.
+    pub(crate) fn open_trigger_order_next_v1(
+        &mut self,
+        state: &GameState,
+        origin: &PolicyDecisionV5,
+        revision: u64,
+    ) -> Result<(), String> {
+        if self.hunter_order_enabled_v45 || self.hunter_order_v45.is_some() {
+            return Err("sequential trigger ordering overlaps an existing opt-in".into());
+        }
+        self.hunter_order_enabled_v45 = true;
+        self.trigger_order_next_open_v1 = true;
+        let opened = self.initialize_hunter_order_v45(state, origin, revision);
+        if opened.is_err() || self.hunter_order_v45.is_none() {
+            self.hunter_order_enabled_v45 = false;
+            self.trigger_order_next_open_v1 = false;
+            return opened.and(Err("sequential trigger ordering did not open".into()));
+        }
+        Ok(())
+    }
     pub(crate) fn initialize_hunter_order_v45(
         &mut self,
         state: &GameState,
@@ -285,6 +322,10 @@ impl PolicySurfaceV5 {
         self.inner
             .apply(state, SurfaceAction::Action(Action::OrderTriggers(next)))?;
         self.hunter_order_v45 = None;
+        if self.trigger_order_next_open_v1 {
+            self.hunter_order_enabled_v45 = false;
+            self.trigger_order_next_open_v1 = false;
+        }
         Ok(())
     }
 }

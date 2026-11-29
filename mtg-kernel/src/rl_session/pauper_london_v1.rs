@@ -305,6 +305,9 @@ impl FastActorSessionV1 {
         surface
             .set_action_window_seats_v1(windows)
             .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
+        if trigger_order_next_gate_v1(deck_format) {
+            surface.set_limited40_trigger_order_next_v1();
+        }
         let mut session = FastActorSessionV1 {
             deck_ids,
             deck_hashes,

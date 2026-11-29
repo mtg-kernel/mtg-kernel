@@ -1000,6 +1000,7 @@ pub(crate) use inspiration_resolution_v1::{
 pub(crate) mod library_choice_search_v2;
 mod standard_payment_v1;
 pub mod standard_selection_v1;
+pub(crate) mod standard_staged_draws_v1;
 pub use inspiration_resolution_v1::{
     InspirationDepartureV1, InspirationInputKindV1, InspirationInputV1, InspirationOperationV1,
     InspirationResolutionReceiptV1,
@@ -7310,11 +7311,12 @@ fn validate_owner_library_target_binding(
     }
     validate_effect_object_binding(state, object)?;
     let live = state.objects.get(object.object);
+    // CR 608.2b: the target's current characteristics, as its selection
+    // used. A face-down manifested land is a nonland 2/2 (CR 708.2a).
     if live.owner != owner
         || live.card_def != *card_def
         || (recipe.target_spec == crate::card_def::TargetSpec::NonlandPermanent
-            && crate::card_def::CARD_DEFS[live.card_def as usize]
-                .has_type(crate::card_def::CardType::Land))
+            && crate::engine::object_has_type(state, object.object, CardType::Land))
         || (recipe.target_spec == crate::card_def::TargetSpec::Creature
             && !crate::engine::object_has_type(state, object.object, CardType::Creature))
     {
@@ -8111,9 +8113,15 @@ pub(crate) fn validated_definition_owned_root_effect(
                 crate::card_def::CARD_DEFS[card_def as usize].name,
                 &root,
             );
+        // Ertai Resurrected's chosen mode resolves as its own program; stack
+        // placement already matches it against the printed modes.
+        let is_ertai_mode = crate::card_def::CARD_DEFS[card_def as usize].name
+            == "Ertai Resurrected"
+            && crate::trigger::trigger_effect_matches(card_def, &root);
         if crate::standard_creature_choices_v1::trigger_target_spec(card_def, &root).is_none()
             && !is_saga_chapter
             && !is_eternal_delayed
+            && !is_ertai_mode
             && !crate::trigger::triggers_for(card_def)
                 .iter()
                 .any(|trigger| {
@@ -8308,6 +8316,9 @@ fn leaf_staged_draw(
             )?,
             Vec::new(),
         ));
+    }
+    if standard_staged_draws_v1::draws(leaf) {
+        return standard_staged_draws_v1::leaf_draw(leaf, path, ctx, state, start);
     }
     let EffectOp::StandardV1(standard) = leaf else {
         return None;
@@ -14349,7 +14360,9 @@ fn drive_resumable_in_departure_scope_v1(
         let Some(frame) = continuation.frames.pop() else {
             break;
         };
-        if state.engine.halted.is_some() {
+        // Frames can push frames, so this loop is bounded by the driver
+        // call's step budget (`step_bound_v1`), which records the halt.
+        if crate::step_bound_v1::inner_pass(state) || state.engine.halted.is_some() {
             return Err("effect continuation halted".into());
         }
         if crate::eternal_cards_v1::owned_draws_v1::program_stops_after_win(state) {
@@ -15996,7 +16009,7 @@ fn drive_resumable_in_departure_scope_v1(
                 } => {
                     standard_payment_v1::pay_and_draw(
                         state,
-                        &continuation,
+                        &mut continuation,
                         amount,
                         &path,
                         &expected_remaining_frames,
@@ -18668,6 +18681,12 @@ fn drive_resumable_in_departure_scope_v1(
                     return Ok(ResumableProgress::Suspended);
                 }
             }
+            // Standard leaves whose draws may need a replacement choice
+            // stage them after their own effects (#926).
+            leaf if cfg!(feature = "eternal-fixtures")
+                && native_row.is_none()
+                && standard_staged_draws_v1::draws(&leaf)
+                && standard_staged_draws_v1::drive(state, &mut continuation, &leaf, &path)? => {}
             leaf => {
                 #[cfg(feature = "eternal-fixtures")]
                 if let Some((player, count)) = plain_draw_instruction(state, &leaf, &continuation.ctx)
