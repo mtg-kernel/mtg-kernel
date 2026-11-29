@@ -648,6 +648,7 @@ fn rl_contract_ceased_objects_leave_live_effects_but_remain_historical_stack_tar
             v4
         },
     });
+    crate::publish_fixture_cast(&mut state);
     assert!(mtg_kernel::event::cease_to_exist(&mut state, token));
 
     let observation = observe_for_test(&state, PlayerId::P0, 0);
@@ -1399,6 +1400,9 @@ fn rl_contract_stack_items_expose_explicit_public_kind() {
             kicked: false,
             v4,
         });
+        if kind == StackItemKind::Spell {
+            crate::publish_fixture_cast(&mut state);
+        }
     }
 
     let obs = observe_for_test(&state, PlayerId::P0, 0);
@@ -1447,6 +1451,7 @@ fn rl_contract_spell_copy_state_and_binary_actions_are_explicit() {
             v4
         },
     });
+    crate::publish_fixture_cast(&mut state);
     state.engine.next_stack_item_id = 1;
     state.engine.pending_spell_copy = Some(PendingSpellCopy {
         resolving_stack_item: mtg_kernel::ids::StackItemId(1),
@@ -1625,6 +1630,7 @@ fn rl_contract_chain_copy_keeps_historical_target_through_same_generation_contro
         kicked: false,
         v4: parent_v4,
     });
+    crate::publish_fixture_cast(&mut state);
     state.engine.next_stack_item_id = 1;
 
     state.players[PlayerId::P1.index()]

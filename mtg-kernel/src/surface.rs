@@ -851,6 +851,11 @@ mod tests {
                 ..crate::state::StackStateV4::spell(crate::state::CastMethodV4::Normal)
             },
         });
+        crate::cast_identity_v1::publish_fixture_cast(
+            &mut state,
+            source_contract,
+            crate::ids::StackItemId(1),
+        );
 
         // The very next suppression recorded must be P0's forced Pass --
         // not P1 getting asked first, not a real re-surfaced window. What

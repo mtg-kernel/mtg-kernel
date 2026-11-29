@@ -134,6 +134,7 @@ fn put_stack_spell(
             ..StackStateV4::spell(CastMethodV4::Normal)
         },
     });
+    crate::publish_fixture_cast(state);
     source
 }
 

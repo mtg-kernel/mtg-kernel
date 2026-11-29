@@ -2402,6 +2402,11 @@ mod tests {
                 ..crate::state::StackStateV4::spell(crate::state::CastMethodV4::Normal)
             },
         });
+        crate::cast_identity_v1::publish_fixture_cast(
+            &mut state,
+            source_contract,
+            crate::ids::StackItemId(1),
+        );
 
         let second = surface.next_decision(&mut state);
         assert!(

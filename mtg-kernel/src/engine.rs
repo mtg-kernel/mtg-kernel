@@ -3205,32 +3205,6 @@ fn object_in_any_zone_list(state: &GameState, object: ObjectId) -> bool {
         || state.stack.iter().any(|item| item.source == object)
 }
 
-/// The history index of the `SpellCast` that published `spell`'s current
-/// incarnation: one naming it after its last recorded move (`ZoneChange` or
-/// `Draw`). A cast announcement moves the card to the stack without a move
-/// event, and every departure from the stack records one, so an earlier
-/// incarnation's `SpellCast` always precedes a later move. Same anchor as
-/// `cast_identity_v1::archived_battlefield_cast`.
-fn current_stack_incarnation_cast_at(state: &GameState, spell: ObjectId) -> Option<usize> {
-    let mut cast_at = None;
-    for (at, event) in state.engine.event_history.of_kinds_v2(&[
-        EventKindV1::ZoneChange,
-        EventKindV1::Draw,
-        EventKindV1::SpellCast,
-    ]) {
-        match event {
-            CommittedEvent::ZoneChange { object, .. } if *object == spell => cast_at = None,
-            CommittedEvent::Draw {
-                object: Some(drawn),
-                ..
-            } if *drawn == spell => cast_at = None,
-            CommittedEvent::SpellCast { spell: cast, .. } if *cast == spell => cast_at = Some(at),
-            _ => {}
-        }
-    }
-    cast_at
-}
-
 /// Authenticates a physical stack spell's unique `PublishedCastIdentityV1`
 /// receipt and checks `e7b.casters` against the receipt's controller (caster).
 /// Returns `Ok(Some((receipt_index, caster)))` when published, `Ok(None)` when
@@ -3260,23 +3234,6 @@ fn authenticated_spell_cast_receipt(
             })
         {
             return Err("spell caster record disagrees with unpublished spell controller".into());
-        }
-        // Issue #1030: a receipt retargeted to another stack item must not
-        // make a published spell read as unpublished. `cast_identity_v1::
-        // publish` writes the receipt directly before the `SpellCast` that
-        // publishes the current incarnation, so a receipt there that names
-        // another stack item is this spell's, forged. A history from before
-        // receipts publishes with no receipt there and stays accepted.
-        if current_stack_incarnation_cast_at(state, item.source)
-            .and_then(|cast_at| cast_at.checked_sub(1))
-            .is_some_and(|at| {
-                matches!(
-                    history.get(at),
-                    Some(CommittedEvent::PublishedCastIdentityV1 { .. })
-                )
-            })
-        {
-            return Err("published spell lost its cast identity receipt".into());
         }
         return Ok(None);
     };
@@ -3330,6 +3287,9 @@ fn authenticated_spell_cast_receipt(
         && state.objects.try_get(receipt.spell).is_some_and(|tomb| {
             tomb.owner == source.owner
                 && !tomb.v4.is_token
+                && card_def::CARD_DEFS
+                    .get(usize::from(tomb.card_def))
+                    .is_some()
                 && *tomb
                     == crate::infoset_v1::export::template_object_v1(
                         tomb.owner,
@@ -3352,6 +3312,18 @@ fn authenticated_spell_cast_receipt(
             != Some(&CommittedEvent::SpellCast {
                 spell: item.source,
                 controller: receipt.controller,
+            })
+        || history
+            .range_v2((cast_at + 1)..)
+            .iter()
+            .any(|event| match event {
+                CommittedEvent::ZoneChange { object, .. }
+                | CommittedEvent::Draw {
+                    object: Some(object),
+                    ..
+                }
+                | CommittedEvent::SpellCast { spell: object, .. } => *object == item.source,
+                _ => false,
             })
     {
         return Err("spell cast identity receipt disagrees with its stack incarnation".into());
@@ -3396,10 +3368,8 @@ fn validate_physical_spell_cast_origin(
     // Commandeer (eternal wave E7b) changes a spell's controller; its cast
     // route still belongs to the player who cast it, authenticated against the
     // cast receipt once published.
-    let caster = match authenticated_spell_cast_receipt(state, item)? {
-        Some((_, caster)) => caster,
-        None => item.controller,
-    };
+    let publication = authenticated_spell_cast_receipt(state, item)?;
+    let caster = publication.map_or(item.controller, |(_, caster)| caster);
     let source = state.objects.get(item.source);
     let origin = source
         .v4
@@ -3422,6 +3392,12 @@ fn validate_physical_spell_cast_origin(
         .as_ref()
         .is_some_and(|pending| pending.spell == item.source)
         || mandatory_cast_cost_v1::linked_placeholder(state, item)?;
+    // Receipt absence cannot distinguish an old save from an edited current
+    // save. Only the pending cast and the private pre-publication check may
+    // validate a physical spell without its publication.
+    if require_publication && !is_pending_placeholder && publication.is_none() {
+        return Err("published spell lost its cast identity receipt".into());
+    }
     if if is_pending_placeholder {
         origin.finalized_method.is_some()
     } else {
@@ -40700,6 +40676,7 @@ mod tests {
                 ..StackStateV4::spell(cast_method)
             },
         });
+        crate::cast_identity_v1::publish_fixture_cast(state, source_contract, stack_item_id);
         obj_id
     }
 
@@ -43179,7 +43156,7 @@ mod tests {
                 CommittedEvent::PublishedCastIdentityV1 { receipt };
             forged
         };
-        let refused: [(&str, Edit); 15] = [
+        let refused: [(&str, Edit); 16] = [
             ("placeholder controller", |s, p, _| {
                 s.objects.get_mut(p).controller = PlayerId::P1
             }),
@@ -43216,6 +43193,9 @@ mod tests {
             }),
             ("placeholder name", |s, p, _| {
                 s.objects.get_mut(p).name = "Forged".into()
+            }),
+            ("placeholder printing outside catalog", |s, p, _| {
+                s.objects.get_mut(p).card_def = u16::MAX
             }),
             ("placeholder counters", |s, p, _| {
                 s.objects.get_mut(p).counters.stun = 1
@@ -43254,6 +43234,36 @@ mod tests {
         assert!(step(&mut retargeted, Action::ChooseSpellCopyPayment(false)).is_err());
         assert_eq!(retargeted, before);
 
+        for move_receipt in [false, true] {
+            let mut edited = state.clone();
+            let receipt = edited.engine.event_history.remove(receipt_at);
+            if move_receipt {
+                edited.engine.event_history.push(receipt);
+            }
+            let before = edited.clone();
+            assert!(validate_spell_stack_source(&edited, edited.stack.last().unwrap()).is_err());
+            assert!(step(&mut edited, Action::ChooseSpellCopyPayment(false)).is_err());
+            assert_eq!(edited, before);
+        }
+
+        // A matching pair from an earlier incarnation is insufficient even
+        // when its receipt names a valid export placeholder.
+        let mut stale = placeholder_state(chain_def, |_, _, _| {});
+        stale.engine.event_history.push(CommittedEvent::ZoneChange {
+            object: chain,
+            from: Zone::Stack,
+            to: Zone::Graveyard,
+            controller_before: PlayerId::P0,
+        });
+        stale.engine.event_history.push(CommittedEvent::SpellCast {
+            spell: chain,
+            controller: PlayerId::P0,
+        });
+        let before = stale.clone();
+        assert!(validate_spell_stack_source(&stale, stale.stack.last().unwrap()).is_err());
+        assert!(step(&mut stale, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert_eq!(stale, before);
+
         // A template placeholder for the spell's printing, or for another
         // printing (an unobserved reference's), is accepted.
         for def in [chain_def, mountain_def] {
@@ -43268,6 +43278,55 @@ mod tests {
         // The genuine offer stays accepted.
         step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert_eq!(state.engine.halted, None);
+    }
+
+    #[test]
+    fn chain_copy_receipt_survives_infoset_export_restore_and_continue() {
+        use crate::infoset_v1::{export_v3, ExportInputV1};
+
+        let mut state = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { spell, .. } if spell == chain
+        ));
+
+        let p0 = [
+            card_id_by_name("Mountain").unwrap(),
+            state.objects.get(chain).card_def,
+        ];
+        let export = export_v3(&ExportInputV1 {
+            state: &state,
+            journal: state.observation_journal.notes(),
+            viewer: PlayerId::P1,
+            decklists: [&p0, &[]],
+            marks: None,
+        })
+        .expect("export the opponent's cast from hidden hand");
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&export.state).unwrap()).unwrap();
+        let spell = restored.stack.last().unwrap();
+        let (receipt_at, _) = authenticated_spell_cast_receipt(&restored, spell)
+            .unwrap()
+            .expect("the restored live cast keeps its receipt");
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+            &restored.engine.event_history[receipt_at]
+        else {
+            unreachable!();
+        };
+        assert_ne!(
+            receipt.spell, spell.source,
+            "export must exercise a tombstone"
+        );
+        step(&mut restored, Action::ChooseSpellCopyPayment(false)).unwrap();
+        assert!(restored.engine.pending_spell_copy.is_none());
+        assert_eq!(restored.engine.halted, None);
     }
 
     #[test]

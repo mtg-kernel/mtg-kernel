@@ -250,6 +250,14 @@ impl PayloadV1 {
         if self.envelope_digest() != self.sha256 {
             return Err("payload digest differs from its envelope".into());
         }
+        for item in state
+            .stack
+            .iter()
+            .filter(|item| item.kind == crate::state::StackItemKind::Spell)
+        {
+            crate::engine::validate_spell_stack_source(&state, item)
+                .map_err(|error| format!("payload stack spell: {error}"))?;
+        }
         let template = FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(
             0,
             0,

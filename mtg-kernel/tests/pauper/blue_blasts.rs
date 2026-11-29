@@ -230,6 +230,7 @@ fn put_spell_on_stack(
             ..StackStateV4::spell(cast_method)
         },
     });
+    crate::publish_fixture_cast(state);
     id
 }
 
