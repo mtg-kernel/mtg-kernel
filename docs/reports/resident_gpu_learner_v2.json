@@ -301,15 +301,15 @@
         },
         "config_and_trainer_pins": {
           "trainer": {
-            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/target/debug/native_expanded_training_run_v1",
+            "path": "target/debug/native_expanded_training_run_v1",
             "sha256": "5560c2ab52c7f73465ea6a9c10967bd9317b2a3862832a2965666f91fa5e93a5"
           },
           "sequential_config": {
-            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/small-cpu-replay-17a4/net8-sequential.json",
+            "path": "small-cpu-replay-17a4/net8-sequential.json",
             "sha256": "3aa184cc08dd2feba9fd935f6b5778275af11efed6e9ebc96cc1edf7c7efe716"
           },
           "config": {
-            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/small-cpu-replay-17a4/net8-v2.json",
+            "path": "small-cpu-replay-17a4/net8-v2.json",
             "sha256": "3c6b999ced70ff6f1cb3b9e6aae512434a03feb36a7db4e68e096ac01df1dac8"
           }
         },
@@ -352,15 +352,15 @@
         },
         "config_and_trainer_pins": {
           "trainer": {
-            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/target/debug/native_expanded_training_run_v1",
+            "path": "target/debug/native_expanded_training_run_v1",
             "sha256": "5560c2ab52c7f73465ea6a9c10967bd9317b2a3862832a2965666f91fa5e93a5"
           },
           "sequential_config": {
-            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/small-cpu-replay-17a4/width128-sequential.json",
+            "path": "small-cpu-replay-17a4/width128-sequential.json",
             "sha256": "0dc650b3d916e808b0b3bb2855d814e2b72496444f6b6d59597e342aae903609"
           },
           "config": {
-            "path": "/Users/jackmaiorino/gpu-scale-step5-20261129/small-cpu-replay-17a4/width128-v2.json",
+            "path": "small-cpu-replay-17a4/width128-v2.json",
             "sha256": "8699d059624fa81480d5d22a4ac7c48ebcb22c0b4d643929c128997818678145"
           }
         },
@@ -409,6 +409,8 @@
       "log": "mac-final-17a4.log"
     },
     "windows": {
+      "source": "17a4e04b6224bb7f95aee29966938709a038ac2e",
+      "source_log_line": 3,
       "claim": "23639b1f322b415a86786bbdddaa79c1",
       "cores": [
         22,
