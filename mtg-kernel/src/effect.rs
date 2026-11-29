@@ -14351,7 +14351,9 @@ fn drive_resumable_in_departure_scope_v1(
         let Some(frame) = continuation.frames.pop() else {
             break;
         };
-        if state.engine.halted.is_some() {
+        // Frames can push frames, so this loop is bounded by the driver
+        // call's step budget (`step_bound_v1`), which records the halt.
+        if crate::step_bound_v1::inner_pass(state) || state.engine.halted.is_some() {
             return Err("effect continuation halted".into());
         }
         if crate::eternal_cards_v1::owned_draws_v1::program_stops_after_win(state) {
