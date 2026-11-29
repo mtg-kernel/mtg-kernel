@@ -6985,10 +6985,33 @@ fn triggers_from_events(
             .iter()
             .any(|event| matches!(event, CommittedEvent::BeginningEndStep { .. }))
         {
-            // A delayed ability still triggers at its due step if the card
-            // is phased out. Its effect checks battlefield presence later.
-            for row in crate::eternal_e5a_v1::phasing::records(state) {
-                let object = row.object.object;
+            // Unearth creates a delayed ability. Phasing and ability loss do
+            // not prevent it from triggering at the due step. The effect
+            // checks battlefield presence and incarnation on resolution.
+            let phased = crate::eternal_e5a_v1::phasing::records(state)
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.object.object,
+                        row.object.zone_change_count,
+                        row.controller,
+                    )
+                });
+            let without_abilities = state.players.iter().flat_map(|player| {
+                player.battlefield.iter().copied().filter_map(|object| {
+                    let card = state.objects.get(object);
+                    (card.v4.unearthed_v1
+                        && !crate::continuous_characteristics_v1::printed_abilities_active(
+                            state, object,
+                        ))
+                    .then_some((
+                        object,
+                        card.zone_change_count,
+                        card.controller,
+                    ))
+                })
+            });
+            for (object, zone_change_count, controller) in phased.chain(without_abilities) {
                 if state.objects.get(object).v4.unearthed_v1
                     && first_unearth_end_step(state, object)
                 {
@@ -6996,12 +7019,12 @@ fn triggers_from_events(
                     source.zone = Zone::Battlefield;
                     new_triggers.push(crate::eternal_cards_v1::delayed_trigger(
                         source,
-                        row.controller,
+                        controller,
                         EffectOp::WarpExileBoundObject {
                             object: EffectObjectBinding {
                                 object,
                                 expected_zone: Zone::Battlefield,
-                                expected_zone_change_count: row.object.zone_change_count,
+                                expected_zone_change_count: zone_change_count,
                             },
                         },
                     ));
