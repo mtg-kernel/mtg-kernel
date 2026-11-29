@@ -1083,12 +1083,18 @@ fn collect_games_hooked_v1(
                     stored: None,
                     failure: None,
                 },
-                Err(CollectEpisodeErrorV1::Other(error)) if record_failures => CollectedGameV1 {
+                Err(
+                    error @ (CollectEpisodeErrorV1::Other(_)
+                    | CollectEpisodeErrorV1::EncoderRefusal(_)),
+                ) if record_failures => CollectedGameV1 {
                     terminal: None,
                     stored: None,
-                    failure: Some(error),
+                    failure: Some(error.to_string()),
                 },
-                Err(CollectEpisodeErrorV1::Other(error)) => return Err(error),
+                Err(
+                    error @ (CollectEpisodeErrorV1::Other(_)
+                    | CollectEpisodeErrorV1::EncoderRefusal(_)),
+                ) => return Err(error.to_string()),
             };
             hook(index, Some(&collected))?;
             Ok(collected)

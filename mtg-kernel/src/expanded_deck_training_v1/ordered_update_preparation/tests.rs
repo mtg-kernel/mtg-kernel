@@ -1121,6 +1121,7 @@ fn net8_prepared_gae_update_defers_learner_replay_bit_exact_with_error_fallback_
         source: source.clone(),
         episodes,
         workers: 2,
+        encoder_refusal_voids: None,
         output_directory: root.join("collect"),
         max_non_natural_episode_fraction: 0.0,
         collection_sampler: CollectionSamplerV1::Legacy,
