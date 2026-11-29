@@ -15,7 +15,7 @@
   "constants": {"sha256": "9c9d10326dececc9a332999c9ee8210a4d6e6dc40ceaa1211590968016e168ef"},
   "base": {"sha256": "ae7bf5dd672bf99585073cd449855722172de6bcf5b9c5cbb79e0cc631074f38"},
   "segment": {"namespace": "m2-t12-fixture", "run": "seg0", "update_start": 0, "update_end": 2},
-  "episode": {"deck_format": "limited40-v1", "cube_flat_action_contract": true},
+  "episode": {"deck_format": "limited40-v1", "cube_flat_action_contract": true, "flat_v9": true},
   "gate1": {
     "kernel_carddb_hash": {"fixture": true, "owner": "Gate 1 build", "section": "M3.4, M3.10", "value": "362918055ae24c1d"},
     "id_export_sha256": {"fixture": true, "owner": "Gate 1 build (cube_card_ids/v1 export)", "section": "M3.4, M3.10", "value": "323a3b88e0c13040a32993d8de627d474d07a3db0fb8146536d9f89e93b66b12"},

@@ -475,6 +475,7 @@ impl FastActorSessionV1 {
                     }
                     self.state.engine.event_log.clear();
                     self.state.london_mulligans_v1 = None;
+                    crate::flat_v9_history_v1::on_london_completed_v1(&mut self.state);
                     london.record = Some(PauperOpeningRecordV1 {
                         opening: PauperOpeningV1::LondonV1,
                         seats,
