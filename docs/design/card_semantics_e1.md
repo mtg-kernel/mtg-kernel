@@ -46,7 +46,8 @@ Learners (M2 T8b): the ordinary 33-tensor net-8 and the FlatV9 net
 tensors, stays refused: the GAE core tells the variants apart by their
 manifest (`NetVariantV1::of_manifest_v1`), and the update, run-start and run
 admissions by the model (`card_semantics_e1::admitted_learner_v1`). FlatV9 uses
-the same folded card table (token `t` reads row `t - 1`), the same Adam and the
+the same folded card table (the fold for token `t` reads semantic feature row
+`t - 1` and updates embedding row `t`; row 0 is padding), the same Adam and the
 same fold; only the admission changed.
 Other command schemas reject the configuration as an unknown field. The run
 validates the table and pin, initial checkpoint section and binding, v1 writer
@@ -61,11 +62,14 @@ resuming; flag-off training refuses a section. Fresh starts without a checkpoint
 create P at zero. Enabled checkpoint `state_sha256` hashes the domain bytes
 `card_semantics_e1` plus NUL, the ordinary 32-byte tensor/optimizer digest,
 and compact serde JSON of the section, in that order. Without the section,
-the existing digest and serialization are unchanged. Enabled checkpoints use
-v1 JSON (auto falls back; explicit v2 is refused pending container qualification).
+the existing digest and serialization are unchanged. Enabled checkpoints are
+written as binary container version 2 (T14, `checkpoint_container_v1`: P and
+its moments in their own sections after the tensors), under `auto` and an
+explicit `v2`; `v1` JSON remains available and every reader accepts both.
 
 Ordinary expanded collection and evaluators accept and ignore the section after checking this
-integrity digest; they use the folded 33 tensors. Their inference state identity
+integrity digest; they use the folded network tensors (33 for net-8, 37 for
+FlatV9). Their inference state identity
 remains the ordinary tensor/optimizer digest, as do update before/after receipts.
 Enabled `update.json` receipts also record `card_semantics: {"binding":"..."}`;
 flag-off receipts omit the member. Every recovered and completed update checks

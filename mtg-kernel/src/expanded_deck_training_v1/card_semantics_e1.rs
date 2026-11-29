@@ -326,17 +326,59 @@ fn attach_v1(
         !output_directory.exists(),
         "output directory already exists",
     )?;
-    fs::create_dir(output_directory).map_err(err)?;
-    let on = publish_json(output_directory, "card_semantics.json", &enabled)?;
-    let back = readback_v1(source, &on, Some(card_semantics))?;
-    ensure(
-        same_tensors_v1(&saved, &back) && back.card_semantics == enabled.card_semantics,
-        "attach readback differs",
-    )?;
+    // Publish and verify in a sibling staging directory; only a verified
+    // output is moved into place, so a failure leaves no output behind and a
+    // retry is not refused.
+    let name = output_directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("attach output directory needs a final path component")?;
+    let staging =
+        output_directory.with_file_name(format!("{name}.attach-staging-{}", std::process::id()));
+    ensure(!staging.exists(), "attach staging directory already exists")?;
+    fs::create_dir(&staging).map_err(err)?;
+    let staged = (|| -> Result<PinnedFileV1, String> {
+        let on = publish_json(&staging, ATTACH_OUTPUT_FILE_V1, &enabled)?;
+        #[cfg(test)]
+        if FAIL_ATTACH_READBACK_FOR_TEST.with(std::cell::Cell::get) {
+            return Err("injected attach readback failure".into());
+        }
+        let back = readback_v1(source, &on, Some(card_semantics))?;
+        ensure(
+            same_tensors_v1(&saved, &back) && back.card_semantics == enabled.card_semantics,
+            "attach readback differs",
+        )?;
+        // No overwrite: an output that appeared meanwhile is refused.
+        ensure(
+            !output_directory.exists(),
+            "output directory already exists",
+        )?;
+        fs::rename(&staging, output_directory).map_err(err)?;
+        Ok(PinnedFileV1 {
+            path: output_directory.join(ATTACH_OUTPUT_FILE_V1),
+            sha256: on.sha256,
+        })
+    })();
+    let on = match staged {
+        Ok(on) => on,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
     Ok(
         json!({"card_semantics":on, "binding": semantics.binding_v1(),
         "state_sha256": enabled.state_sha256, "tensors_and_moments_identical": true}),
     )
+}
+
+/// The checkpoint file `attach` writes in its output directory.
+const ATTACH_OUTPUT_FILE_V1: &str = "card_semantics.json";
+
+#[cfg(test)]
+thread_local! {
+    /// Fails `attach` after its staged publication, before readback.
+    static FAIL_ATTACH_READBACK_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Deserialize)]
@@ -1491,6 +1533,28 @@ mod tests {
             assert!(!output.exists(), "{label}");
         }
         assert!(attach_json_v1(&v9, &config, &root.join("attached")).is_err());
+
+        // A failure after the staged publication leaves no output and no
+        // staging directory, and a retry succeeds.
+        let retried = root.join("retried");
+        FAIL_ATTACH_READBACK_FOR_TEST.with(|fail| fail.set(true));
+        let failed = attach_json_v1(&v9, &config, &retried);
+        FAIL_ATTACH_READBACK_FOR_TEST.with(|fail| fail.set(false));
+        assert_eq!(failed.unwrap_err(), "injected attach readback failure");
+        let leftovers = |root: &Path| -> Vec<String> {
+            fs::read_dir(root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("retried"))
+                .collect()
+        };
+        assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+        let ok = attach_json_v1(&v9, &config, &retried).unwrap();
+        assert_eq!(
+            ok["card_semantics"]["path"],
+            json!(retried.join("card_semantics.json"))
+        );
+        assert_eq!(leftovers(&root), ["retried"]);
         fs::remove_dir_all(root).unwrap();
     }
 }
