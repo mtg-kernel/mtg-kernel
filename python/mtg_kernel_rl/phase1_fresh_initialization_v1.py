@@ -379,7 +379,18 @@ def _select_generation_v1(target: dict, root: Path):
         "requested target feature identity matches neither the V3 nor V4 contract")
 
 
-def generate_initialization_v1(request: dict, repo_root: Path | None = None) -> tuple[bytes, bytes]:
+def _catalog_card_count_v1(census: dict, card_db_hash: str, prefix_count: int) -> int:
+    """Bind the appended registry count to the request's compiled catalog."""
+    _require(type(census) is dict and census.get("mode") == "census"
+             and census.get("card_db_hash") == card_db_hash,
+             "compiled catalog census differs from requested card database")
+    count = census.get("registry_cards")
+    _integer(count, prefix_count, 65536, "compiled registry count")
+    return count
+
+
+def generate_initialization_v1(request: dict, repo_root: Path | None = None, *,
+                               catalog_census: dict | None = None) -> tuple[bytes, bytes]:
     """Generate one explicit CPU seed. No outcome selection or training occurs."""
     request = validate_request_v1(request)
     root = (Path(__file__).resolve().parents[2] if repo_root is None else Path(repo_root).resolve())
@@ -417,7 +428,9 @@ def generate_initialization_v1(request: dict, repo_root: Path | None = None) -> 
              == descriptor.get("features_source_sha256")
              and target["feature_descriptor_sha256"] == hashlib.sha256(descriptor_bytes).hexdigest(),
              "requested target differs from actual source/descriptor")
-    target.update(registry_card_count=len(cards), card_token_rule=TOKEN_RULE)
+    card_count = len(cards) if catalog_census is None else _catalog_card_count_v1(
+        catalog_census, target["card_db_hash"], len(cards))
+    target.update(registry_card_count=card_count, card_token_rule=TOKEN_RULE)
     config = model.ModelConfig()
     config.validate()
     initializer = _initializer(request["base_seed"])
@@ -488,11 +501,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--catalog-census", type=Path,
+                        help="cube_census_v1 census JSON from the compiled catalog")
     args = parser.parse_args()
     _require(args.request.is_absolute(), "request path must be absolute")
     _require(args.output.is_absolute() and not args.output.exists(), "output must be fresh and absolute")
     request = parse_json_v1(_read(args.request, JSON_CAP))
-    manifest, payload = generate_initialization_v1(request)
+    catalog_census = None
+    if args.catalog_census is not None:
+        _require(args.catalog_census.is_absolute(), "catalog census path must be absolute")
+        catalog_census = parse_json_v1(_read(args.catalog_census, JSON_CAP))
+        _require(type(catalog_census) is dict, "catalog census must be an object")
+    manifest, payload = generate_initialization_v1(request, catalog_census=catalog_census)
     print(json.dumps(write_initialization_v1(args.output, manifest, payload), sort_keys=True))
     return 0
 
