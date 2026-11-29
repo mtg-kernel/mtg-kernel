@@ -2032,7 +2032,6 @@ mod tests {
             actor: PlayerId,
             swap: bool,
         ) -> (GameState, Vec<crate::ids::ObjectId>) {
-            use crate::engine::{advance_until_decision, step, Action, Decision};
             let mut state = ready_state_for(actor);
             state.active_player = actor;
             state.priority_player = actor;
@@ -2043,17 +2042,23 @@ mod tests {
             if swap {
                 state.players[actor.index()].library.swap(0, 1);
             }
-            let tutor = put(&mut state, actor, "Vampiric Tutor", Zone::Hand);
+            resolve_vampiric_tutor_search(&mut state, actor);
+            assert!(state.library_knowledge[actor.index()][actor.index()].is_empty());
+            (state, library)
+        }
+
+        fn resolve_vampiric_tutor_search(state: &mut GameState, actor: PlayerId) {
+            use crate::engine::{advance_until_decision, step, Decision};
+            let tutor = put(state, actor, "Vampiric Tutor", Zone::Hand);
             state.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] += 1;
-            step(&mut state, Action::CastSpell(tutor)).unwrap();
+            step(state, Action::CastSpell(tutor)).unwrap();
             for _ in 0..16 {
-                match advance_until_decision(&mut state) {
+                match advance_until_decision(state) {
                     Decision::ChooseEffectTargets { player, .. } => {
                         assert_eq!(player, actor);
-                        assert!(state.library_knowledge[actor.index()][actor.index()].is_empty());
-                        return (state, library);
+                        return;
                     }
-                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => step(state, Action::Pass).unwrap(),
                     other => panic!("Vampiric Tutor fixture reached {other:?}"),
                 }
             }
@@ -2169,6 +2174,117 @@ mod tests {
                 );
                 assert_eq!(scored_rows(&sessions[0]), scored_rows(&sessions[1]));
             }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_tutor_known_and_unknown_copies_keep_their_tensor_rows_after_relabeling() {
+            use crate::flat_policy_v2::FlatScoringDecisionViewV2;
+            use crate::flat_policy_v4::FlatScoringDecisionViewV4;
+            use crate::native_flat_tensorizer_v2::NativeFlatDecisionTensorV2;
+            use crate::native_flat_tensorizer_v8::NativeFlatTensorizerV8;
+
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let mut seed = ready_state_for(actor);
+                let island0 = put(&mut seed, actor, "Island", Zone::Library);
+                let lightning = put(&mut seed, actor, "Lightning Bolt", Zone::Library);
+                let island1 = put(&mut seed, actor, "Island", Zone::Library);
+                let tensors =
+                    [[island0, lightning, island1], [island1, lightning, island0]].map(|library| {
+                        let mut state = seed.clone();
+                        state.players[actor.index()].library = library.to_vec();
+                        state.reveal_library_top(actor, actor, 1);
+                        resolve_vampiric_tutor_search(&mut state, actor);
+                        let session = FastActorSessionV1::from_cube_v1_fixture_state(state);
+                        let mut rows = CubeScoringRows::default();
+                        let decision = session
+                            .encode_current_flat_scoring_decision_owned_v4(
+                                expected(&session),
+                                &mut FlatDecisionEncoderV4::default(),
+                                &mut rows.buffers(),
+                            )
+                            .unwrap();
+                        let view = FlatScoringDecisionViewV4::new(
+                            FlatScoringDecisionViewV2::new(
+                                &decision.globals,
+                                &rows.objects,
+                                &rows.relations,
+                                &rows.object_subtypes,
+                                &rows.ability_uses,
+                                &rows.goads,
+                                &rows.completed_dungeons,
+                                &rows.effect_subtype_changes,
+                                &rows.context_path_elements,
+                                &rows.actions,
+                                &rows.action_refs,
+                            ),
+                            &decision.extensions,
+                        );
+                        let mut tensor = NativeFlatDecisionTensorV2::default();
+                        let mut pairing = Vec::new();
+                        NativeFlatTensorizerV8::default()
+                            .fill(view, &mut tensor, &mut pairing)
+                            .unwrap();
+                        assert!(tensor.action_ref_node_indices.len() >= library.len());
+                        (tensor, pairing)
+                    });
+                assert_eq!(tensors[0], tensors[1]);
+            }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn cube_portent_keeps_its_ordered_look_out_of_positionless_search() {
+            use crate::engine::{advance_until_decision, step, Decision};
+
+            let actor = PlayerId::P0;
+            let mut state = ready_state_for(actor);
+            for name in ["Lightning Bolt", "Island", "Sol Ring"] {
+                put(&mut state, actor, name, Zone::Library);
+            }
+            let portent = put(&mut state, actor, "Portent", Zone::Hand);
+            state.players[actor.index()].mana_pool[crate::mana::ManaColor::U.pool_index()] = 1;
+            step(&mut state, Action::CastSpell(portent)).unwrap();
+            let mut found = false;
+            for _ in 0..16 {
+                match advance_until_decision(&mut state) {
+                    Decision::ChooseTargets { .. } => {
+                        step(&mut state, Action::ChooseTarget(Target::Player(actor))).unwrap()
+                    }
+                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    Decision::ChooseEffectTargets { player, .. } => {
+                        assert_eq!(player, actor);
+                        found = true;
+                        break;
+                    }
+                    other => panic!("Portent fixture reached {other:?}"),
+                }
+            }
+            assert!(found);
+            let Some(crate::effect::PendingEffectChoice::SelectTargets {
+                purpose: crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice },
+                ..
+            }) = state
+                .engine
+                .pending_effect
+                .as_ref()
+                .unwrap()
+                .choice
+                .as_ref()
+            else {
+                panic!("Portent lost its ordered library choice");
+            };
+            assert!(
+                choice.library_search(),
+                "the chooser can see the looked-at cards"
+            );
+            assert!(!choice.cube_positionless_library_search_v1());
+            assert!(
+                crate::rl::policy_observation_extensions_cube_v1(&state, actor)
+                    .unwrap()
+                    .decision_local_library
+                    .is_none()
+            );
         }
 
         /// Thassa's Oracle looks at the top cards without searching: even

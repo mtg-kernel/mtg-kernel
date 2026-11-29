@@ -1795,7 +1795,7 @@ pub enum ActionSemanticV1 {
         option_count: u16,
         option_text: String,
     },
-    /// One option of Alter Reality's color-word replacement menu (design §4.5):
+    /// One option of Alter Reality's color-word replacement menu (design Â§4.5):
     /// `stage` is `from` (five colors in WUBRG order) or `to` (the four other
     /// colors in WUBRG order, with `from` naming the chosen old color word).
     ChooseTextColorWordV1 {
@@ -6884,8 +6884,8 @@ pub(crate) fn policy_observation_extensions_cube_v1(
 ///
 /// Applies only when no decision-local library was built, the pending choice
 /// is the acting player's own Eternal selection that the engine marks as a
-/// library search (`E3ChoiceV1::library_search`, the predicate the observation
-/// already uses to show a search's targets to its chooser), every candidate (selected or
+/// positionless library search (`E3ChoiceV1::cube_positionless_library_search_v1`),
+/// every candidate (selected or
 /// legal) is a live, bound, face-up card of the acting player's own library or
 /// graveyard (Doomsday's pile draws on both), and at least one library card
 /// has no library-knowledge entry for the actor (the condition under which the
@@ -6918,7 +6918,10 @@ fn cube_v1_decision_local_library(
     else {
         return false;
     };
-    if *player != acting_player || choice.player != acting_player || !choice.library_search() {
+    if *player != acting_player
+        || choice.player != acting_player
+        || !choice.cube_positionless_library_search_v1()
+    {
         return false;
     }
     let library = &state.players[acting_player.index()].library;
@@ -6977,8 +6980,9 @@ fn cube_v1_decision_local_library(
             Err(_) => return false,
         }
     }
-    // The frozen builder's order: observable identity, then the visible
-    // selected prefix, then the private arena-id tie-break scorers erase.
+    // Order by visible class, the selected prefix and the chooser's existing
+    // known library rows. The arena ID only breaks ties between copies with
+    // the same visible features and no previously resolved row.
     cards.sort_by_key(|card| {
         (
             card.stable.card_db_id,
@@ -6991,6 +6995,13 @@ fn cube_v1_decision_local_library(
                         Target::Object(id) if id.0 == card.stable.arena_id)
                 })
                 .unwrap_or(usize::MAX),
+            knowledge
+                .iter()
+                .find(|entry| {
+                    entry.object.0 == card.stable.arena_id
+                        && entry.zone_change_count == card.stable.zone_change_count
+                })
+                .map_or(u32::MAX, |entry| entry.position),
             card.stable.arena_id,
         )
     });
