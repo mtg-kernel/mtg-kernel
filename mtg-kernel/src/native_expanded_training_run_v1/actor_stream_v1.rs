@@ -2,7 +2,7 @@
 //! Each request pins the *current* verified state. The synchronous response
 //! must cover this update before the normal validation, replay and Adam step.
 use super::*;
-use crate::expanded_deck_training_v1::pooled_collection_v1::merge_shards_v1;
+use crate::expanded_deck_training_v1::pooled_collection_v1::merge_actor_shards_v1;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -84,6 +84,6 @@ pub(super) fn collect(
         reply.batch == batch && !reply.directories.is_empty() && reply.directories.len() <= 1024,
         "actor dispatcher batch differs",
     )?;
-    merge_shards_v1(command, &reply.directories)?;
+    merge_actor_shards_v1(command, &reply.directories, Some(state), batch_bytes)?;
     Ok(true)
 }

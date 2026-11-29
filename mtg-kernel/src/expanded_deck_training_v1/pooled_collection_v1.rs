@@ -227,6 +227,16 @@ pub fn merge_shards_v1(
     command: &ExpandedTrainingCommandV1,
     shard_directories: &[PathBuf],
 ) -> Result<Value, String> {
+    merge_actor_shards_v1(command, shard_directories, None, u64::MAX)
+}
+
+pub(crate) fn merge_actor_shards_v1(
+    command: &ExpandedTrainingCommandV1,
+    shard_directories: &[PathBuf],
+    expected_state: Option<&str>,
+    batch_bound: u64,
+) -> Result<Value, String> {
+    let mut remaining = batch_bound;
     let whole = whole_command_v1(command)?;
     ensure(
         !shard_directories.is_empty(),
@@ -273,6 +283,12 @@ pub fn merge_shards_v1(
             shard.first_slot == first_slot && shard.schedule_episodes == schedule,
             "shards are not contiguous in schedule order",
         )?;
+        if let Some(expected) = expected_state {
+            ensure(
+                document["behavior_state_sha256"] == expected,
+                "actor shard state differs",
+            )?;
+        }
         match &state_hash {
             None => state_hash = Some(document["behavior_state_sha256"].clone()),
             Some(hash) => ensure(
@@ -301,7 +317,12 @@ pub fn merge_shards_v1(
         )?;
         for (offset, pin) in pins.iter().enumerate() {
             let name = format!("episode-{:04}.json", first_slot + offset);
-            trajectory_bytes.push(read_shard_file_v1(directory, pin, &name)?);
+            let bytes = read_shard_file_v1(directory, pin, &name)?;
+            let decoded = record_envelope_v1::record_length_v1(&bytes, MAX_FILE_BYTES)?;
+            remaining = remaining
+                .checked_sub(decoded.max(bytes.len() as u64))
+                .ok_or_else(|| record_envelope_v1::batch_bound_error_v1(batch_bound))?;
+            trajectory_bytes.push(bytes);
         }
         match document.get("non_natural_ledger") {
             None | Some(Value::Null) => ensure(
@@ -386,7 +407,12 @@ pub fn merge_shards_v1(
         Some(pin) => ledgered_retry_seed_overrides_v1(pin, whole.episodes)?,
         None => vec![None; schedule],
     };
-    check_trajectories_against_schedule_v1(&trajectory_bytes, &whole, &seed_overrides)?;
+    check_trajectories_against_schedule_v1(
+        &trajectory_bytes,
+        &whole,
+        &seed_overrides,
+        expected_state,
+    )?;
     let mut outputs = Vec::with_capacity(schedule);
     for (slot, bytes) in trajectory_bytes.into_iter().enumerate() {
         let name = format!("episode-{slot:04}.json");
@@ -439,6 +465,7 @@ fn check_trajectories_against_schedule_v1(
     trajectories: &[Vec<u8>],
     whole: &WholeCommandV1<'_>,
     seed_overrides: &[Option<u64>],
+    expected_state: Option<&str>,
 ) -> Result<(), String> {
     let (episodes, envelope) = (whole.episodes, whole.record_envelope);
     ensure(
@@ -453,6 +480,12 @@ fn check_trajectories_against_schedule_v1(
         )?;
         let record = record_envelope_v1::open_v1(bytes, MAX_FILE_BYTES)?;
         let document: Value = serde_json::from_slice(&record).map_err(err)?;
+        if let Some(state) = expected_state {
+            ensure(
+                document["behavior_state_sha256"] == state,
+                &format!("actor trajectory {slot} carries a different state"),
+            )?;
+        }
         let mut expected = episodes[slot].clone();
         if let Some(seed) = seed_overrides[slot] {
             expected.seed = seed;
