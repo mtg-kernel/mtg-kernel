@@ -66,14 +66,19 @@ pub fn declared_config_v1(repo_root: &Path) -> CardSemanticsConfigV1 {
 /// dimensions and integers checked), so the pin names exactly the table the
 /// trainer reads.
 pub fn pilot_table_sha256_v1(config: &CardSemanticsConfigV1) -> Result<String, String> {
+    validate_table_pin_v1(config)?;
+    config.load_v1()?;
+    Ok(config.table_sha256.clone())
+}
+
+pub(crate) fn validate_table_pin_v1(config: &CardSemanticsConfigV1) -> Result<(), String> {
     if config.table_sha256 != TABLE_SHA256_V1 {
         return Err(format!(
             "arm E pins the declared cube table {TABLE_SHA256_V1}, not {}",
             config.table_sha256
         ));
     }
-    config.load_v1()?;
-    Ok(config.table_sha256.clone())
+    Ok(())
 }
 
 /// Loads `config` through the arm E reader and returns its binding digest

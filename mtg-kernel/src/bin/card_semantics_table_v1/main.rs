@@ -1811,6 +1811,17 @@ mod tests {
             "python/tools/rust_integration_module_seconds.json",
             "{\"note\": \"bonder, card_semantics_e1_cube_v1, cube\", \"card_semantics_e1_cube_v1\": 1}\n",
         );
+        let pin_validator = "mtg-kernel/src/expanded_deck_training_v1/card_semantics_e1.rs";
+        let pin_check = "crate::card_semantics_e1_cube_v1::validate_table_pin_v1(_config)?;\n";
+        write(pin_validator, pin_check);
+        write(
+            "mtg-kernel/src/native_expanded_training_run_v1.rs",
+            "use crate::card_semantics_e1_cube_v1::{declared_config_v1, PROVISIONAL_TABLE_PATH_V1};\n",
+        );
+        write(
+            "tools/ci/ci_scope.py",
+            "\"card_semantics_e1_cube_v1\": \"Eternal Cube table admission covered by the required eternal_integration suite\",\n",
+        );
         let consumer = "mtg-kernel/src/undeclared_reader_v1.rs";
         write(
             consumer,
@@ -1848,6 +1859,11 @@ mod tests {
             .into_iter()
             .map(PathBuf::from)
             .collect();
+        // A second reference in a declared file is still checked.
+        write(
+            pin_validator,
+            &format!("{pin_check}use crate::card_semantics_e1_cube_v1::TABLE_PATH_V1;\n"),
+        );
         // The declarations alone are not hits; a second line in lib.rs is.
         write(
             "mtg-kernel/src/lib.rs",
@@ -1857,10 +1873,11 @@ mod tests {
             .into_iter()
             .map(PathBuf::from)
             .collect();
-        std::fs::remove_dir_all(temp).unwrap();
+        std::fs::remove_dir_all(&temp).unwrap();
         let mut hits_sorted = hits;
         hits_sorted.sort();
         assert_eq!(hits_sorted, expected);
+        assert!(with_lib.contains(&temp.join(pin_validator)), "{with_lib:?}");
         assert!(
             with_lib.iter().any(|p| p.ends_with("lib.rs")),
             "{with_lib:?}"

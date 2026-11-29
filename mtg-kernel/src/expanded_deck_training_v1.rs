@@ -2466,6 +2466,9 @@ pub(crate) struct ExpandedCheckpointV1<T = ParameterBitsV1> {
         deserialize_with = "card_semantics_e1::deserialize_present_v1"
     )]
     card_semantics: Option<CardSemanticsSectionV1>,
+    /// Effective training architecture for FlatV9 with Arm E enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_architecture_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     e_supported: Option<Value>,
     /// SQ1's continuation identity and packet pin; absent otherwise.
@@ -3681,6 +3684,14 @@ fn restore_checkpoint_fields_v1<T: CheckpointTensorV1>(
     model: NativePolicyValueNetV1,
 ) -> Result<NativePolicyValueTrainStateV1, String> {
     check_checkpoint_fields_v1(saved, policy)?;
+    let architecture =
+        card_semantics_e1::model_architecture_version_v1(&model, saved.card_semantics.is_some());
+    ensure(
+        saved.model_architecture_version == architecture
+            || (saved.model_architecture_version.is_none()
+                && saved.training_math.is_platform_libm()),
+        "checkpoint model architecture differs",
+    )?;
     // The checkpoint's tensors, borrowed in place of a restored snapshot:
     // the snapshot's refusals, then its validation and digest of the same
     // stream, before the state is built from them (milestone 3 of #596).
@@ -8264,6 +8275,10 @@ fn execute_update_inner_v1(
             )?,
         },
         card_semantics: semantics.as_ref().map(CardSemanticsV1::section_v1),
+        model_architecture_version: card_semantics_e1::model_architecture_version_v1(
+            state.model_v1(),
+            semantics.is_some(),
+        ),
         e_supported:e_supported.as_ref().map(|options|json!({
             "continuation":e_supported_teacher_v1::continuation_identity(options),"packet":e_packet_pin})),
         soft_q:soft_q.as_ref().map(|options|json!({
@@ -10404,6 +10419,7 @@ pub(crate) mod tests {
             .values[16] = 0.4375;
         let saved = ExpandedCheckpointV1 {
             card_semantics: None,
+            model_architecture_version: None,
             schema: CHECKPOINT_SCHEMA.into(),
             feature_contract_digest: FEATURE_CONTRACT_DIGEST_V3.into(),
             feature_encoding_digest: FEATURE_ENCODING_DIGEST_V3.into(),

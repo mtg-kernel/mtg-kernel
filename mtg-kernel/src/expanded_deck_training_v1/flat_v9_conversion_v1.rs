@@ -276,6 +276,7 @@ pub fn write_flat_v9_portable_genesis_v1(
         source_import: policy.identity_v1().clone(),
         state_sha256: v9.provenance.child_state_sha256.clone(),
         card_semantics: None,
+        model_architecture_version: None,
         e_supported: None,
         soft_q: None,
         search_targets: None,

@@ -41,7 +41,7 @@ fn run(requests: &str, receipt: &Path, portable_genesis: bool) -> Result<(), Str
     write_flat_v9_receipt_v1(receipt, &document)
 }
 
-fn main() {
+fn run_cli() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let (requests, receipt, portable_genesis) = match arguments.as_slice() {
         [requests, receipt] => (requests, receipt, false),
@@ -53,7 +53,22 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(error) = run(requests, Path::new(receipt), portable_genesis) {
+    run(requests, Path::new(receipt), portable_genesis)
+}
+
+fn main() {
+    // Loading and widening the native model needs more stack than the
+    // default Windows executable stack provides.
+    let result = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_cli)
+        .map_err(|error| error.to_string())
+        .and_then(|handle| {
+            handle
+                .join()
+                .map_err(|_| "checkpoint conversion worker panicked".to_owned())?
+        });
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }
