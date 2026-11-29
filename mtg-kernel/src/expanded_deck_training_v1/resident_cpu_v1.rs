@@ -10,7 +10,7 @@ pub(crate) struct ResidentCpuV1 {
     pub(super) learner: Option<LearnerStateV1>,
 }
 
-pub(super) struct LearnerStateV1 {
+pub(crate) struct LearnerStateV1 {
     pub(super) source: ExpandedModelSourceV1,
     pub(super) state_sha256: String,
     pub(super) policy: FrozenPlayPolicyV1,
@@ -89,12 +89,41 @@ impl OrderedTrajectoryBatchV1 {
 }
 
 pub(crate) struct StagedCollectionV1 {
-    pub(crate) batch: OrderedTrajectoryBatchV1,
-    pub(super) receipt: Value,
-    pub(super) directory: PathBuf,
-    pub(super) workers: usize,
-    pub(super) envelope: RecordEnvelopeV1,
-    pub(super) max_batch_bytes: u64,
+    batch: OrderedTrajectoryBatchV1,
+    prepared: Option<persistent_actors_v1::StagedUpdateV1>,
+    receipt: Value,
+    directory: PathBuf,
+    workers: usize,
+    envelope: RecordEnvelopeV1,
+    max_batch_bytes: u64,
+}
+
+impl StagedCollectionV1 {
+    /// Builds the publication input for a verified numeric batch received
+    /// from external actors. The learner will prepare and replay its rows.
+    pub(crate) fn from_verified_records_v1(
+        batch: OrderedTrajectoryBatchV1,
+        receipt: Value,
+        directory: PathBuf,
+        workers: usize,
+        envelope: RecordEnvelopeV1,
+        max_batch_bytes: u64,
+    ) -> Result<Self, String> {
+        phase1_parallel_collection::validate_collection_workers_v1(workers)?;
+        Ok(Self {
+            batch,
+            prepared: None,
+            receipt,
+            directory,
+            workers,
+            envelope,
+            max_batch_bytes,
+        })
+    }
+
+    pub(crate) fn last_finished_v1(&self) -> Option<f64> {
+        self.receipt["last_episode_finished_seconds"].as_f64()
+    }
 }
 
 impl ResidentCpuV1 {
@@ -102,46 +131,46 @@ impl ResidentCpuV1 {
         &self,
         command: ExpandedTrainingCommandV1,
         behavior_state_sha256: &str,
-        max_batch_bytes: u64,
+        mut staging: persistent_actors_v1::StagedCollectionV1<'_>,
     ) -> Result<StagedCollectionV1, String> {
         let ExpandedTrainingCommandV1::CollectParallel {
-            source,
             episodes,
-            workers,
-            max_non_natural_episode_fraction,
             collection_sampler,
             training_math,
             ex1: None,
             record_envelope,
             shard: None,
             output_directory,
-        } = command
+            ..
+        } = &command
         else {
             return Err("resident CPU collection needs ordinary parallel actors".into());
         };
-        let (receipt, records) = phase1_parallel_collection::collect_parallel_inner_v1(
-            source,
+        let directory = output_directory.clone();
+        let (episodes, collection_sampler, training_math, envelope) = (
             episodes.clone(),
-            workers,
-            max_non_natural_episode_fraction,
-            collection_sampler,
-            training_math,
-            None,
-            record_envelope,
-            None,
-            output_directory.clone(),
-            Some(phase1_parallel_collection::MemoryCollectionV1 {
-                learner: self.learner.as_ref(),
-                max_batch_bytes,
-            }),
-            None,
-        )?;
+            *collection_sampler,
+            *training_math,
+            *record_envelope,
+        );
+        let max_batch_bytes = staging.max_batch_bytes;
+        let workers = staging.workers.preparer_count();
+        staging.deferred_records = Some(Vec::new());
+        let receipt = execute_with_staging_v1(command, Some(&mut staging), None)?;
+        let records = staging
+            .deferred_records
+            .take()
+            .ok_or("deferred records are missing")?;
+        let prepared = staging
+            .update
+            .take()
+            .ok_or("staged preparation is missing")?;
         let ledger = receipt
             .get("non_natural_ledger")
             .map(|pin| serde_json::from_value(pin.clone()).map_err(err))
             .transpose()?;
         let batch = OrderedTrajectoryBatchV1::verify_v1(
-            records.into_iter().map(BinaryTrajectoryV1).collect(),
+            records,
             &episodes,
             behavior_state_sha256,
             collection_sampler,
@@ -151,14 +180,16 @@ impl ResidentCpuV1 {
         )?;
         #[cfg(test)]
         interrupt_v1(InterruptionV1::Staged)?;
-        Ok(StagedCollectionV1 {
+        let mut collection = StagedCollectionV1::from_verified_records_v1(
             batch,
             receipt,
-            directory: output_directory,
+            directory,
             workers,
-            envelope: record_envelope,
+            envelope,
             max_batch_bytes,
-        })
+        )?;
+        collection.prepared = Some(prepared);
+        Ok(collection)
     }
 
     pub(crate) fn update_v1(
@@ -196,6 +227,7 @@ impl ResidentCpuV1 {
         )?;
         let StagedCollectionV1 {
             batch,
+            prepared,
             mut receipt,
             directory,
             workers,
@@ -247,6 +279,7 @@ impl ResidentCpuV1 {
             training_math,
             record_format,
             record_envelope,
+            prepared,
             Some(UpdateInputV1 {
                 batch: batch.0,
                 publish: Box::new(publish),

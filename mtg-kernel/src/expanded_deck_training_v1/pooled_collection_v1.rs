@@ -79,6 +79,7 @@ const PER_SHARD_KEYS_V1: &[&str] = &[
     "collection_workers_started",
     "collection_initialization_seconds",
     "collection_elapsed_seconds",
+    "last_episode_finished_seconds",
     "collection_worker_timings",
     "non_natural_ledger",
     "shard",
@@ -238,14 +239,14 @@ pub(crate) fn merge_actor_shards_v1(
 ) -> Result<resident_cpu_v1::StagedCollectionV1, String> {
     let whole = whole_command_v1(command)?;
     let (receipt, batch) = merge_inner_v1(command, shard_directories, Some(state), batch_bound)?;
-    Ok(resident_cpu_v1::StagedCollectionV1 {
-        batch: batch.ok_or("missing verified actor batch")?,
+    resident_cpu_v1::StagedCollectionV1::from_verified_records_v1(
+        batch.ok_or("missing verified actor batch")?,
         receipt,
-        directory: whole.output_directory.to_owned(),
-        workers: whole.workers,
-        envelope: whole.record_envelope,
-        max_batch_bytes: batch_bound,
-    })
+        whole.output_directory.to_owned(),
+        whole.workers,
+        whole.record_envelope,
+        batch_bound,
+    )
 }
 
 fn merge_inner_v1(

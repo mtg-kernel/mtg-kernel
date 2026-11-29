@@ -1,7 +1,8 @@
 mtg_kernel::fast_global_allocator!();
 
 use mtg_kernel::native_expanded_training_run_v1::{
-    run_native_expanded_training_v1, run_resident_cpu_training_v1, NativeExpandedTrainingRunV1,
+    run_resident_cpu_training_v1, run_with_persistent_workers_v1, NativeExpandedTrainingRunV1,
+    PersistentWorkersV1,
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -56,8 +57,8 @@ fn run() -> Result<(), String> {
     let usage = concat!(
         "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] [--resident-cpu] ",
         "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
-        "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] [--actor-stream PROGRAM --gradient-workers N] ",
-        "| CONFIG.json --follow SPOOL [--follow-driver-lock]"
+        "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] [--actor-stream PROGRAM --gradient-workers N] [--persistent-actors ACTORS PREPARERS] ",
+        "| CONFIG.json --follow SPOOL [--follow-driver-lock] [--persistent-actors ACTORS PREPARERS]"
     );
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or(usage)?);
@@ -68,11 +69,12 @@ fn run() -> Result<(), String> {
     let mut gpu_learner: Option<usize> = None;
     let mut gpu_kernels: Option<String> = None;
     let mut gpu_wait: Option<String> = None;
-    let mut collect_external: Option<PathBuf> = None;
     let mut actor_stream = None;
     let mut gradient_workers = None;
+    let mut collect_external: Option<PathBuf> = None;
     let mut follow: Option<PathBuf> = None;
     let mut follow_driver_lock = false;
+    let mut persistent = None;
     let number = |value: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
         value
             .ok_or(format!("missing {what}"))?
@@ -119,6 +121,11 @@ fn run() -> Result<(), String> {
                     usize::try_from(number(args.next(), "gradient workers")?)
                         .map_err(|e| e.to_string())?,
                 );
+            }
+            Some("--persistent-actors") if persistent.is_none() => {
+                let actors = number(args.next(), "persistent actor count")?;
+                let preparers = number(args.next(), "persistent preparer count")?;
+                persistent = Some((actors, preparers));
             }
             Some("--follow") if follow.is_none() => {
                 follow = Some(PathBuf::from(text(args.next(), "spool directory")?));
@@ -181,16 +188,41 @@ fn run() -> Result<(), String> {
         return Err("--actor-stream and --gradient-workers must be supplied together".into());
     }
     if let (Some(program), Some(workers)) = (actor_stream, gradient_workers) {
-        if collect_external.is_some() || gpu_inference.is_some() || gpu_learner.is_some() {
+        if resident_cpu
+            || persistent.is_some()
+            || collect_external.is_some()
+            || gpu_inference.is_some()
+            || gpu_learner.is_some()
+        {
             return Err("actor streaming requires the CPU learner and a single collector".into());
         }
         mtg_kernel::native_expanded_training_run_v1::actor_stream_v1::install(&program, workers)?;
     }
+    let mut workers = persistent
+        .map(|(actors, preparers)| {
+            if gpu_inference.is_some() || gpu_learner.is_some() || collect_external.is_some() {
+                return Err("--persistent-actors requires local CPU execution".to_string());
+            }
+            let actors = usize::try_from(actors).map_err(|_| "invalid persistent actor count")?;
+            let preparers =
+                usize::try_from(preparers).map_err(|_| "invalid persistent preparer count")?;
+            if actors > config.collection_workers || preparers > config.preparation_workers {
+                return Err("persistent worker counts exceed the configured counts".into());
+            }
+            PersistentWorkersV1::new(actors, preparers)
+        })
+        .transpose()?;
     if let Some(spool) = follow {
-        return follow_mode(config, &spool, follow_driver_lock);
+        return follow_mode(config, &spool, follow_driver_lock, workers.as_mut());
     }
     if resident_cpu {
-        let result = run_resident_cpu_training_v1(&config, limit)?;
+        let mut workers = match workers {
+            Some(workers) => workers,
+            None => {
+                PersistentWorkersV1::new(config.collection_workers, config.preparation_workers)?
+            }
+        };
+        let result = run_resident_cpu_training_v1(&config, limit, &mut workers)?;
         println!(
             "{}",
             serde_json::to_string(&result).map_err(|e| e.to_string())?
@@ -231,7 +263,7 @@ fn run() -> Result<(), String> {
     if let Some(program) = collect_external {
         mtg_kernel::native_expanded_training_run_v1::install_external_collector_v1(program)?;
     }
-    let result = run_native_expanded_training_v1(&config, limit);
+    let result = run_with_persistent_workers_v1(&config, limit, workers.as_mut());
     #[cfg(feature = "gpu-exact-v1")]
     if gpu_inference.is_some() || gpu_learner.is_some() {
         // Written for failed invocations too: which backend ran is provenance.
@@ -262,9 +294,10 @@ fn follow_mode(
     config: NativeExpandedTrainingRunV1,
     spool: &std::path::Path,
     driver_lock: bool,
+    workers: Option<&mut PersistentWorkersV1>,
 ) -> Result<(), String> {
     use mtg_kernel::native_expanded_training_run_v1::follow_v1::{
-        follow_v1, FollowErrorV1, SpoolV1, REFUSED_EXIT_CODE,
+        follow_with_persistent_workers_v1, FollowErrorV1, SpoolV1, REFUSED_EXIT_CODE,
     };
     let spool = if driver_lock {
         let spool = SpoolV1::open_managed_v1(spool)?;
@@ -275,8 +308,9 @@ fn follow_mode(
     } else {
         SpoolV1::open_v1(spool)?
     };
-    let ended = follow_v1(
+    let ended = follow_with_persistent_workers_v1(
         config,
+        workers,
         |_| spool.wait_v1(),
         |result| {
             println!(

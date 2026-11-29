@@ -15,6 +15,8 @@ use crate::expanded_deck_training_v1::ex1_update_v1::{
 use crate::expanded_deck_training_v1::no_state_digest_v1::{
     is_converted_source_v1, policy_contract_record_v1,
 };
+pub use crate::expanded_deck_training_v1::persistent_actors_v1::PersistentWorkersV1;
+use crate::expanded_deck_training_v1::persistent_actors_v1::StagedCollectionV1;
 use crate::expanded_deck_training_v1::resident_cpu_v1::{verify_fresh_import_v1, ResidentCpuV1};
 use crate::expanded_deck_training_v1::search_targets_v1::{
     continuation_identity as search_targets_continuation_identity_v1, SearchTargetsOpponentV1,
@@ -25,7 +27,7 @@ use crate::expanded_deck_training_v1::soft_q_teacher_v1::{
 };
 use crate::expanded_deck_training_v1::verified_bytes_cache_v1;
 use crate::expanded_deck_training_v1::{
-    execute_v1, line_b_frozen_sha256_v1, load_expanded_inference_bound_v1,
+    execute_v1, execute_with_staging_v1, line_b_frozen_sha256_v1, load_expanded_inference_bound_v1,
     load_expanded_update_inference_v1, take_collection_fields_v1, CollectionSamplerV1,
     CollectionTrajectoryFieldsV1, ExpandedEpisodeV1, ExpandedInferenceIdentityV1,
     ExpandedLossSelectionV1, ExpandedModelSourceV1, ExpandedTrainingCommandV1,
@@ -1419,11 +1421,19 @@ fn validate_preparation_execution(
     let jobs = telemetry["physical_group_jobs"]
         .as_u64()
         .ok_or("missing preparation job count")?;
+    let workers_match = match telemetry["schema"].as_str() {
+        Some("mtg-kernel-ordered-update-preparation/v1") => {
+            telemetry["started_workers"] == (workers as u64).min(jobs)
+        }
+        Some("mtg-kernel-staged-update-preparation/v1") => telemetry["started_workers"]
+            .as_u64()
+            .is_some_and(|actual| (1..=workers as u64).contains(&actual)),
+        _ => false,
+    };
     check(
-        telemetry["schema"] == "mtg-kernel-ordered-update-preparation/v1"
+        workers_match
             && telemetry["requested_workers"] == workers
-            && (1..=max_preparation_groups as u64).contains(&jobs)
-            && telemetry["started_workers"] == (workers as u64).min(jobs),
+            && (1..=max_preparation_groups as u64).contains(&jobs),
         "recovered update preparation differs from run configuration",
     )?;
     // Receipts written before the bound became config-driven carry no
@@ -1877,43 +1887,63 @@ pub fn run_native_expanded_training_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
 ) -> Result<Value, String> {
+    run_with_persistent_workers_v1(config, max_new_iterations, None)
+}
+
+/// The same resume and publication path with an optional single-host actor pool.
+pub fn run_with_persistent_workers_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    workers: Option<&mut PersistentWorkersV1>,
+) -> Result<Value, String> {
     run_training_v1(
         config,
         max_new_iterations,
+        workers,
         actor_stream_v1::installed().then(ResidentCpuV1::default),
     )
 }
 
-/// Opt-in runner with owned full-seat records and one resident CPU learner.
-/// Select it separately from the pinned schedule so commands, canonical
-/// task paths and behavior identity can be compared with the file path.
+/// Resident arithmetic-v1 CPU training with the same workers as the
+/// persistent-actor file path.
 pub fn run_resident_cpu_training_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
+    workers: &mut PersistentWorkersV1,
 ) -> Result<Value, String> {
-    run_training_v1(config, max_new_iterations, Some(ResidentCpuV1::default()))
+    run_training_v1(
+        config,
+        max_new_iterations,
+        Some(workers),
+        Some(ResidentCpuV1::default()),
+    )
 }
 
 fn run_training_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
+    mut workers: Option<&mut PersistentWorkersV1>,
     mut resident_cpu: Option<ResidentCpuV1>,
 ) -> Result<Value, String> {
     config.validate_v1()?;
+    if workers.is_some() || actor_stream_v1::installed() {
+        check(
+            config.collection_workers > 1 && config.preparation_workers > 1
+                && workers.as_ref().is_none_or(|pool| pool.actor_count() <= config.collection_workers && pool.preparer_count() <= config.preparation_workers)
+                && config.update_backend.is_cpu()
+                && matches!(config.loss_selection, ExpandedLossSelectionV1::GaeAdvantageValueV1 { .. })
+                && config.line_b.is_none() && config.ex1.is_none()
+                && config.e_supported.is_none() && config.soft_q.is_none()
+                && config.search_targets.is_none() && config.initial_source.s_learner.is_none()
+                && EXTERNAL_COLLECTOR_V1.get().is_none(),
+            "persistent actors need an ordinary prepared CPU GAE run and worker counts within the config",
+        )?;
+    }
     config.update_backend.require_compiled_v1()?;
     if resident_cpu.is_some() {
         check(
-            config.collection_workers > 1
-                && config.preparation_workers > 1
-                && config.update_backend.is_cpu()
-                && config.update_backward_execution.is_sequential()
-                && config.initial_source.s_learner.is_none()
-                && config.line_b.is_none()
-                && config.e_supported.is_none()
-                && config.soft_q.is_none()
-                && config.search_targets.is_none()
-                && config.ex1.is_none(),
-            "resident CPU requires ordinary parallel collection and ordered CPU preparation",
+            config.update_backward_execution.is_sequential(),
+            "resident CPU requires sequential arithmetic",
         )?;
         verify_fresh_import_v1(&config.initial_source)?;
     }
@@ -2124,6 +2154,7 @@ fn run_training_v1(
         // Invocation telemetry stays outside immutable iteration receipts. It
         // measures wall time, including verification, and never claims CPU use.
         let iteration_started = Instant::now();
+        let mut last_episode_finished = None;
         let mut collection_validation_seconds = 0.0;
         let mut update_validation_seconds = 0.0;
         let mut collection_execution_seconds = 0.0;
@@ -2249,25 +2280,67 @@ fn run_training_v1(
             let collect_command =
                 collection_command(config, index, &current, &episodes, attempt.join("collect"));
             publish(&attempt, "collect-command.json", &collect_command)?;
-            let mut used_staged = false;
-            if let Some(resident) = resident_cpu.as_mut().filter(|_| collection_pin.is_none()) {
+            let mut deferred = None;
+            let mut staged_update = None;
+            if collection_pin.is_none() {
                 let started = Instant::now();
-                let staged = if actor_stream_v1::installed() {
-                    actor_stream_v1::collect(
+                let collection_offset = iteration_started.elapsed().as_secs_f64();
+                if actor_stream_v1::installed() {
+                    deferred = Some(actor_stream_v1::collect(
                         &collect_command,
                         &attempt,
                         index,
                         &current_identity.state_sha256,
                         config.trajectory_batch_bytes_v1(),
-                    )?
+                    )?);
+                } else if let Some(workers) = workers.as_deref_mut() {
+                    let mut staging = StagedCollectionV1 {
+                        workers,
+                        update: None,
+                        requested_preparers: config.preparation_workers,
+                        max_tensor_bytes: config.max_prepared_tensor_mebibytes * 1024 * 1024,
+                        max_groups: crate::expanded_deck_training_v1::preparation_groups_bound_v1(
+                            config.trajectory_batch_bytes_v1(),
+                        ),
+                        max_batch_bytes: config.trajectory_batch_bytes_v1(),
+                        deferred_records: None,
+                        resident_learner: resident_cpu.as_ref().and_then(|r| r.learner.as_ref()),
+                    };
+                    if let Some(resident) = resident_cpu.as_ref() {
+                        let staged = resident.collect_v1(
+                            collect_command,
+                            &current_identity.state_sha256,
+                            staging,
+                        )?;
+                        last_episode_finished = staged
+                            .last_finished_v1()
+                            .map(|seconds| collection_offset + seconds);
+                        deferred = Some(staged);
+                    } else {
+                        let receipt =
+                            execute_with_staging_v1(collect_command, Some(&mut staging), None)?;
+                        last_episode_finished = receipt["last_episode_finished_seconds"]
+                            .as_f64()
+                            .map(|seconds| collection_offset + seconds);
+                        staged_update = staging.update;
+                    }
+                } else if EXTERNAL_COLLECTOR_V1.get().is_none() {
+                    let receipt = execute_v1(collect_command)?;
+                    last_episode_finished = receipt["last_episode_finished_seconds"]
+                        .as_f64()
+                        .map(|seconds| collection_offset + seconds);
                 } else {
-                    resident.collect_v1(
-                        collect_command.clone(),
-                        &current_identity.state_sha256,
-                        config.trajectory_batch_bytes_v1(),
-                    )?
-                };
+                    execute_collection_v1(collect_command, &attempt)?;
+                }
                 collection_execution_seconds += started.elapsed().as_secs_f64();
+                if deferred.is_none() {
+                    collection_pin = Some(pin(&attempt.join("collect/collection.json"))?);
+                }
+            }
+            if let Some(staged) = deferred {
+                let resident = resident_cpu
+                    .as_mut()
+                    .ok_or("deferred update lacks a resident learner")?;
                 let command =
                     update_command(config, index, &current, Vec::new(), attempt.join("update"));
                 let started = Instant::now();
@@ -2290,15 +2363,7 @@ fn run_training_v1(
                     Ok(())
                 })?;
                 update_execution_seconds += started.elapsed().as_secs_f64();
-                used_staged = true;
-            }
-            if !used_staged {
-                if collection_pin.is_none() {
-                    let started = Instant::now();
-                    execute_collection_v1(collect_command, &attempt)?;
-                    collection_execution_seconds += started.elapsed().as_secs_f64();
-                    collection_pin = Some(pin(&attempt.join("collect/collection.json"))?);
-                }
+            } else {
                 let collection = collection_pin.as_ref().unwrap();
                 let started = Instant::now();
                 let trajectories = validate_collection(
@@ -2347,7 +2412,7 @@ fn run_training_v1(
                 };
                 publish(&attempt, "update-command.json", &update_command)?;
                 let started = Instant::now();
-                execute_v1(update_command)?;
+                execute_with_staging_v1(update_command, None, staged_update)?;
                 update_execution_seconds += started.elapsed().as_secs_f64();
             }
             update_pin = Some(pin(&attempt.join("update/update.json"))?);
@@ -2428,6 +2493,8 @@ fn run_training_v1(
                 "available":sq["available"]});
         }
         receipts.push(publish(&directory, "complete.json", &receipt)?);
+        let final_slot_to_commit_seconds = last_episode_finished
+            .map(|finished| iteration_started.elapsed().as_secs_f64() - finished);
         current = next;
         current_identity = after;
         history.push(current.clone());
@@ -2447,6 +2514,7 @@ fn run_training_v1(
                 "scope":"newly_completed_iteration_excludes_initialization_and_completed_prefix_validation",
                 "iteration_wall_seconds":iteration_started.elapsed().as_secs_f64(),
                 "collection_execution_seconds":collection_execution_seconds,
+                "final_slot_to_commit_seconds":final_slot_to_commit_seconds,
                 "update_execution_seconds":update_execution_seconds,
                 "collection_validation_seconds":collection_validation_seconds,
                 "update_validation_seconds":update_validation_seconds,
@@ -5226,7 +5294,8 @@ mod tests {
             }
             records
         };
-        let legacy = run_native_expanded_training_v1(&config, None).unwrap();
+        let mut workers = PersistentWorkersV1::new(2, 2).unwrap();
+        let legacy = run_with_persistent_workers_v1(&config, None, Some(&mut workers)).unwrap();
         let expected = artifacts(&legacy);
         let canonical = &expected[0].3[0];
         let record = BinaryTrajectoryV1::from_canonical_record_v1(canonical).unwrap();
@@ -5239,7 +5308,7 @@ mod tests {
         assert!(BinaryTrajectoryV1::decode_v1(&trailing).is_err());
         fs::remove_dir_all(root).unwrap();
 
-        let resident = run_resident_cpu_training_v1(&config, None).unwrap();
+        let resident = run_resident_fixture_v1(&config, None).unwrap();
         assert_eq!(resident["actual_identity"], legacy["actual_identity"]);
         assert!(artifacts(&resident) == expected);
         assert!(run_native_expanded_training_v1(&config, None).is_err());
@@ -5251,10 +5320,10 @@ mod tests {
             InterruptionV1::Updated,
         ] {
             INTERRUPT_V1.with(|slot| slot.set(Some(point)));
-            let error = run_resident_cpu_training_v1(&config, None).unwrap_err();
+            let error = run_resident_fixture_v1(&config, None).unwrap_err();
             assert!(error.contains("resident CPU interruption"), "{error}");
             assert!(!root.join("iterations/000000/complete.json").exists());
-            let resumed = run_resident_cpu_training_v1(&config, None).unwrap();
+            let resumed = run_resident_fixture_v1(&config, None).unwrap();
             for field in ["state_sha256", "model", "adam_step"] {
                 assert_eq!(
                     resumed["actual_identity"][field],
@@ -5270,9 +5339,9 @@ mod tests {
             fs::remove_dir_all(root).unwrap();
         }
         crate::expanded_deck_training_v1::arm_crash_point_for_test_v1();
-        let error = run_resident_cpu_training_v1(&config, None).unwrap_err();
+        let error = run_resident_fixture_v1(&config, None).unwrap_err();
         assert!(error.contains("checkpoint is published"), "{error}");
-        let resumed = run_resident_cpu_training_v1(&config, None).unwrap();
+        let resumed = run_resident_fixture_v1(&config, None).unwrap();
         assert_eq!(
             resumed["actual_identity"]["state_sha256"],
             legacy["actual_identity"]["state_sha256"]
@@ -5282,6 +5351,15 @@ mod tests {
             .zip(&expected)
             .all(|(got, want)| (&got.0, &got.1) == (&want.0, &want.1)));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn run_resident_fixture_v1(
+        config: &NativeExpandedTrainingRunV1,
+        limit: Option<usize>,
+    ) -> Result<Value, String> {
+        let mut workers =
+            PersistentWorkersV1::new(config.collection_workers, config.preparation_workers)?;
+        run_resident_cpu_training_v1(config, limit, &mut workers)
     }
 
     /// B5 through the run driver: a run under `portable-math-v1` with
@@ -5410,18 +5488,30 @@ mod tests {
     #[test]
     #[ignore = "slow: one crashed run and its resume per crash point; run before shipping a stage 1 change"]
     fn a_crash_at_any_publication_resumes_to_the_uninterrupted_result() {
+        assert_publication_recovery_v1("crash-points", run_native_expanded_training_v1);
+    }
+
+    #[test]
+    #[ignore = "slow: runs and resumes both sides of every publication"]
+    fn resident_cpu_publication_sweep_v1() {
+        assert_publication_recovery_v1("resident-crash-points", run_resident_fixture_v1);
+    }
+
+    fn assert_publication_recovery_v1(
+        label: &str,
+        run: fn(&NativeExpandedTrainingRunV1, Option<usize>) -> Result<Value, String>,
+    ) {
         use crate::durable_publication_v1::crash_points_for_test_v1::{
             with_crash_point_v1, CrashPointV1,
         };
-        let config = parallel_two_iteration_config_v1("crash-points");
+        let config = parallel_two_iteration_config_v1(label);
         config.validate_v1().unwrap();
         let directory = config.output_directory.clone();
         let reference_directory = directory.with_file_name("uninterrupted");
         let _ = fs::remove_dir_all(&directory);
         let _ = fs::remove_dir_all(&reference_directory);
-        let (reference, publications, crashed) = with_crash_point_v1(&directory, None, || {
-            run_native_expanded_training_v1(&config, None)
-        });
+        let (reference, publications, crashed) =
+            with_crash_point_v1(&directory, None, || run(&config, None));
         let reference = reference.unwrap();
         assert!(!crashed);
         assert_eq!(reference["complete"], true);
@@ -5444,9 +5534,7 @@ mod tests {
             for point in [CrashPointV1::BeforeFinal, CrashPointV1::AfterFinal] {
                 let case = format!("publication {index} {point:?}");
                 let (crashed_run, _, crashed) =
-                    with_crash_point_v1(&directory, Some((index, point)), || {
-                        run_native_expanded_training_v1(&config, None)
-                    });
+                    with_crash_point_v1(&directory, Some((index, point)), || run(&config, None));
                 assert!(crashed, "{case}: never reached");
                 let error = crashed_run.unwrap_err();
                 assert!(error.contains("injected crash"), "{case}: {error}");
@@ -5466,7 +5554,7 @@ mod tests {
                         );
                     }
                 }
-                let resumed = run_native_expanded_training_v1(&config, None)
+                let resumed = run(&config, None)
                     .unwrap_or_else(|error| panic!("{case}: resume failed: {error}"));
                 assert_eq!(resumed["complete"], true, "{case}");
                 for field in ["state_sha256", "adam_step"] {

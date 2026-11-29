@@ -114,6 +114,7 @@ pub fn serve_v1(root: &Path) -> Result<(), String> {
             record_envelope,
             Some(shard),
             dir.clone(),
+            None,
             Some(&writer),
         )?;
         let ledger = if receipt.get("non_natural_ledger").is_some() {
