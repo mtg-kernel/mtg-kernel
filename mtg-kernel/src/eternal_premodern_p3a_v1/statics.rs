@@ -121,8 +121,11 @@ pub(crate) fn chill_tax(state: &GameState, definition: &CardDef, method: CastMet
 
 /// The colors of the spell `definition` becomes when cast as `method`'s form
 /// (601.2a): a split half's or an Adventure's own cost's, none face down
-/// (disguise and morph), with Painter's Servant's color.
+/// (disguise and morph), with the applicable layer 5 effects.
 pub(crate) fn form_colors(state: &GameState, definition: &CardDef, method: CastMethodV4) -> u8 {
+    if let Some(lattice) = crate::eternal_sideboard_s1f_v1::lattice_timestamp(state) {
+        return crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, Some(lattice));
+    }
     let face_down = method == CastMethodV4::Alternative
         && definition
             .alt_cost

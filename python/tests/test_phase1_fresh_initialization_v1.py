@@ -70,6 +70,15 @@ class FreshInitializationV1Tests(unittest.TestCase):
         manifest["target"]["feature_descriptor_sha256"] = sources[6]["sha256"]
         return manifest
 
+    def test_catalog_census_binds_the_compiled_count_to_the_request(self) -> None:
+        card_db_hash = "362918055ae24c1d"
+        census = {"mode": "census", "card_db_hash": card_db_hash, "registry_cards": 1245}
+        self.assertEqual(fresh._catalog_card_count_v1(census, card_db_hash, 192), 1245)
+        for bad in (dict(census, card_db_hash="0" * 16), dict(census, registry_cards=191),
+                    dict(census, registry_cards=True), dict(census, mode="run")):
+            with self.assertRaises(fresh.FreshInitializationErrorV1):
+                fresh._catalog_card_count_v1(bad, card_db_hash, 192)
+
     def test_v4_source_paths_are_admitted_alongside_v3(self) -> None:
         # Dual admission (the maintainer's ruling): V4 is a new arm, never a cutover.
         manifest = self.manifest_for_source_paths(fresh.SOURCE_PATHS_V4)

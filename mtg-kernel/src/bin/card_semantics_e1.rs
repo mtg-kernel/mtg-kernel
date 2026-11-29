@@ -1,6 +1,17 @@
 //! Offline checkpoint export and paired fork import. Takes one JSON request path.
 fn main() {
-    if let Err(error) = run() {
+    // Attach and export load the same large native training state as the
+    // checkpoint converter, including both optimizer moment arrays.
+    let result = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run)
+        .map_err(|error| error.to_string())
+        .and_then(|handle| {
+            handle
+                .join()
+                .map_err(|_| "card semantics worker panicked".to_owned())?
+        });
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }
