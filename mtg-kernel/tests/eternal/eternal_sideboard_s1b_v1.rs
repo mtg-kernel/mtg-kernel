@@ -920,6 +920,15 @@ fn released_draw_choices_accept_only_counts_their_history_allows() {
         .contains("released draw choice changed its remaining draw count"));
 }
 
+fn generator_for_draw_offer(row: &serde_json::Value) -> serde_json::Value {
+    let offer = &row["ResolutionDrawChoiceOfferedV1"];
+    serde_json::json!({
+        "EternalOwnedDrawV1": {"journal": {"GeneratedDrawV1": {
+            "item": offer["stack_item_id"], "path": offer["path"]
+        }}}
+    })
+}
+
 /// Once a released choice resumes, its retained offer binds every later
 /// stop of that draw. Without the offer, no count restores.
 #[test]
@@ -948,10 +957,30 @@ fn resaved_released_draws_require_their_retained_offer() {
             let accepted = accepted_counts(&state, &action);
             if let (Some(at), [outstanding]) = (offer, accepted.as_slice()) {
                 let mut snapshot = serde_json::to_value(&state).unwrap();
-                snapshot["engine"]["event_history"]
-                    .as_array_mut()
-                    .unwrap()
-                    .remove(at);
+                let history = snapshot["engine"]["event_history"].as_array_mut().unwrap();
+                let retained_offer = history.remove(at);
+                if name == "printed" {
+                    // A marker cannot replace the retained offer and erase the
+                    // completed Dredge that precedes the current journal.
+                    let cast = snapshot["engine"]["event_history"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .rposition(|row| row.get("SpellCast").is_some())
+                        .unwrap();
+                    for position in [at, cast + 1] {
+                        let mut marked = snapshot.clone();
+                        marked["engine"]["event_history"]
+                            .as_array_mut()
+                            .unwrap()
+                            .insert(position, generator_for_draw_offer(&retained_offer));
+                        let marked = serde_json::from_value(marked).unwrap();
+                        let inflated = forge_outstanding(&marked, outstanding + 1).unwrap();
+                        assert!(restore_error(&inflated, &action)
+                            .unwrap()
+                            .contains("draw journal omitted an earlier released attempt"));
+                    }
+                }
                 let stripped: GameState = serde_json::from_value(snapshot).unwrap();
                 assert!(accepted_counts(&stripped, &action).is_empty(), "{name}");
                 let forged = forge_outstanding(&stripped, *outstanding).unwrap();
@@ -1011,23 +1040,20 @@ fn a_released_first_dredge_retains_its_offer_and_rejects_a_late_generator() {
         .iter()
         .position(|row| row.get("ResolutionDrawChoiceOfferedV1").is_some())
         .expect("a released first Dredge retains its original offer");
-    history.remove(offer);
-    let attempt = history
-        .iter()
-        .find_map(|row| {
-            row.get("EternalOwnedDrawV1")?
-                .get("journal")?
-                .get("DrawAttemptV1")
-        })
-        .unwrap()
-        .clone();
-    history.push(serde_json::json!({
-        "EternalOwnedDrawV1": {"journal": {"GeneratedDrawV1": attempt}}
-    }));
-    let forged = serde_json::from_value(snapshot).unwrap();
-    assert!(restore_error(&forged, &decline)
+    let marker = generator_for_draw_offer(&history[offer]);
+    history.push(marker.clone());
+    let late = serde_json::from_value(snapshot.clone()).unwrap();
+    assert!(restore_error(&late, &decline)
         .unwrap()
         .contains("generator follows its first attempt"));
+
+    let history = snapshot["engine"]["event_history"].as_array_mut().unwrap();
+    history.pop();
+    history.insert(offer + 1, marker);
+    let early = serde_json::from_value(snapshot).unwrap();
+    assert!(restore_error(&early, &decline)
+        .unwrap()
+        .contains("generator conflicts with its retained replacement offer"));
 }
 
 pub(super) fn without_draw_journal(state: &GameState) -> GameState {
