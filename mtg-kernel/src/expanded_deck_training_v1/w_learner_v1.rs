@@ -28,13 +28,9 @@
 //! forward. The receipt has the net-8 update's fields, so the run driver
 //! validates and chains it unchanged.
 //!
-//! **Platform libm only** (the wide net has no other math). **Refused**
-//! (explicit errors): portable math, line (b), E supervision, SQ1, TP1
-//! search targets, EX1 and W5 search, the CUDA backend, fixed-partition
-//! backward, the terminal and recovery losses, checkpoint record format v2,
-//! verified replay, FlatV7 and FlatV8, the no-state-digest contract,
-//! registry-transfer and registry-evolution shells, the line (b) collection
-//! sampler, and every net-8-only command.
+//! Sequential updates use platform libm. The explicit arithmetic_v2 recipe
+//! uses portable math for actors, replay and GAE training, and binds that
+//! choice to its checkpoint. Both routes use the wide state container.
 
 use super::record_envelope_v1::open_v1;
 use super::{
@@ -446,7 +442,7 @@ pub(super) fn w_identity_v1(
 }
 
 /// `load_expanded_inference_any_math_v1` for a wide source: the policy plays
-/// under the platform libm.
+/// under its checkpoint math. A fresh source takes the collection command math.
 pub(super) fn load_inference_v1(
     source: &ExpandedModelSourceV1,
 ) -> Result<(FrozenPlayPolicyV1, ExpandedInferenceIdentityV1), String> {

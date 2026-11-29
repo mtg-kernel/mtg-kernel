@@ -322,7 +322,7 @@ pub struct FrozenPlayPolicyV1 {
     /// FlatV4 policy shell as native S is: the shell's encoder, tensorizer,
     /// samplers and RNG streams are used unchanged, and every V4 forward of
     /// this policy (collection and the update's replay checks) is the wide
-    /// net's, under the platform libm (the wide net has no other math). None
+    /// net's, using the selected training math. None
     /// unless `install_wide_model_v1` sets it; forks keep it.
     w_model: Option<std::sync::Arc<NativePolicyValueNetWideV1>>,
 }
@@ -2871,7 +2871,7 @@ impl FrozenPlayPolicyV1 {
     /// Installs the wide net (`w_model`) on a plain FlatV4 policy, with
     /// native S's preconditions (fresh-initialization FlatV4 shell, not FlatV7
     /// or FlatV8, no no-state-digest contract or check model, before any
-    /// prediction cache or probe), under the platform libm and the ordinary
+    /// prediction cache or probe), under the ordinary
     /// forward. A cache attached later is keyed by the wide parameters.
     pub(crate) fn install_wide_model_v1(
         &mut self,
@@ -2918,9 +2918,9 @@ impl FrozenPlayPolicyV1 {
     }
 
     /// The wide net's V4 forward of `view`: the reference rows
-    /// (`forward_feature_transfer_v4_wide_v1`, platform libm), which the wide
+    /// with the selected training activation, which the wide
     /// train step's tape forward reproduces bit for bit. Refused under any
-    /// other math or the search-only fast forward, which the wide net lacks.
+    /// search-only fast forward, which the wide net lacks.
     fn wide_forward_v1(
         &self,
         model: &NativePolicyValueNetWideV1,
@@ -3327,7 +3327,7 @@ fn s_search_digest_skip_v1() -> bool {
 }
 
 /// [`cached_forward_v1`] for the wide net: the same key (namespace = the
-/// wide parameters' digest, the V4 path, the platform libm activation) and
+/// wide parameters' digest, the V4 path, the selected activation) and
 /// the same hit, miss and probe accounting.
 fn cached_w_forward_v1(
     model: &NativePolicyValueNetWideV1,

@@ -1,0 +1,201 @@
+{
+  "base": "46f7ecfec16dd0483f14865ff5a1af37fe6c3420",
+  "preregistration": "7a96fec442d75d0e1d833d05829f4a88cd4bdc3e",
+  "archive": {
+    "segment": 9624,
+    "update": 153984,
+    "math": "platform-libm",
+    "batch": {
+      "chunk_rows": 64,
+      "chunks": 216,
+      "episodes": 120,
+      "physical_decisions": 13055,
+      "rows": 13815
+    },
+    "runtime": {
+      "available_parallelism": 2,
+      "engine_commit": "5aac487c404776ee4b32169313e09814ebbaf23f",
+      "target_arch": "x86_64",
+      "target_os": "linux",
+      "tracked_tree_sha256": "1cb37a665b048a0ef18c9bcd84fa84bc88d9a784e92ab1788209a4d0b030695e"
+    },
+    "rustc": "1.94.1 (e408947bf), LLVM 21.1.8",
+    "linker": "GNU ld 2.38",
+    "rustflags": "-C target-cpu=x86-64-v3",
+    "binary_sha256": "a450cf915af41c2e157ca45a7876e960cd9d1e21d218d6dfdca9ac9d62bf99dd",
+    "host_slots": {
+      "claim": "779112c0dada4242b5bb63695b9e418a",
+      "cores": [
+        18,
+        19
+      ]
+    },
+    "scratch": "N:\\gpu-scale-step5-20261129",
+    "artifacts_sha256": {
+      "namespace-pins.json": "385d06595f533345dc6de2511392016d7ee1533b66c9379fc32044a553020f76",
+      "host-alias-measure.json": "eeba1b415d564118d4420cca07ff7a0da0ef34e4e0f54eac5a8310053f85a852",
+      "q3c-cpu.json": "e2e7bd8ff9876e72f5fceb18fc5eb36dde85e26dbb3ecd09fed2c9b3fdceeeb8",
+      "q3c-cpu.log": "6b3331695737d7214fdcd5daf02c0db1904b448bf0757493c2a681cc359b1484",
+      "archive-5aac.log": "f309feb933e595a6dcc13837aa7365dfc54b7e1b9a7cb0486b386736707e900a"
+    },
+    "command_sha256": "81b9928ea1d76e3dda1c653beaa3a99e7c93b76cba43c72ef3304faa6e2c34bf",
+    "before": "a3622cc585f54ab56e635b7d37def2de4b89b6b114463571c5671756c9048f53",
+    "after": [
+      "c751c0ca98591eda3714bde21455ee6dff3c8cd06aeeafed9edab1994f1b14eb",
+      "8e009797366c04e8edbd9631457647219b7a28f0c91ea19a84ddb2e859852e49"
+    ],
+    "logits_and_values": [
+      "0fa5e798090724b43009e7612170c21c10273a7826d4f610994a6595e83c00e0",
+      "0fa5e798090724b43009e7612170c21c10273a7826d4f610994a6595e83c00e0"
+    ],
+    "loss": {
+      "abs": 0.0,
+      "fixed_tree": 0.016280708834528923,
+      "rel": 0.0,
+      "same_bits": true,
+      "sequential": 0.016280708834528923
+    },
+    "gradient": {
+      "buffer_sha256": [
+        "251722ad16341bdc4e1218919a3e39d557a5b53e52d0439145ca4e5c8e23799e",
+        "b6b1cd2b23ed2c36726429a816301dc57cc7c52fb714ffdf4dc9b243d6ff417e"
+      ],
+      "differing_elements": 147260,
+      "elements": 1230994,
+      "max_abs": 8.456408977508545e-07,
+      "max_magnitude": 0.029539167881011963,
+      "max_rel": 0.19926967503834356,
+      "maximum_tensor_and_index": [
+        "node_update.0.bias",
+        31
+      ]
+    },
+    "parameters": {
+      "buffer_sha256": [
+        "81bccd3c1ba9eed1f91d8cc04ae41d936ea12bd06bcbeb1f7fbe04c8fbccffcf",
+        "4133d6a15ee3b359639182bd05177cf2b1af4949f4ec445bf789db95fa51cff2"
+      ],
+      "differing_elements": 1303,
+      "elements": 1230994,
+      "max_abs": 2.9802322387695312e-08,
+      "max_magnitude": 4.57744026184082,
+      "max_rel": 7.320251231022249e-05,
+      "maximum_tensor_and_index": [
+        "object_encoder.0.weight",
+        4776
+      ]
+    },
+    "first_moments": {
+      "buffer_sha256": [
+        "c5d592b5577b689db2a0b428f122c7c2ccf0f32a614d6cbf6eb6d6e790e18c44",
+        "229312a52d9f37f5b22343f3a279d163954c18ab5de9ddb28e6f725d4632680c"
+      ],
+      "differing_elements": 122938,
+      "elements": 1230994,
+      "max_abs": 8.42846930027008e-08,
+      "max_magnitude": 0.006206186953932047,
+      "max_rel": 0.030947170990934667,
+      "maximum_tensor_and_index": [
+        "node_update.0.bias",
+        31
+      ]
+    },
+    "second_moments": {
+      "buffer_sha256": [
+        "df8cf3a2d46c660fbf51fbfca1ba004bfef230c514931c4ae69268678fc473c2",
+        "ffd926051a0f298882535104bf6ced4e4735f5d16481364a381041d007765ebb"
+      ],
+      "differing_elements": 4225,
+      "elements": 1230994,
+      "max_abs": 2.9103830456733704e-11,
+      "max_magnitude": 0.0005776286125183105,
+      "max_rel": 3.476984967255494e-07,
+      "maximum_tensor_and_index": [
+        "object_encoder.0.weight",
+        3537
+      ]
+    },
+    "gauge": {
+      "fixed_tree": {
+        "derived_absolute_bound": 0.0010074563144707321,
+        "high_precision_residual": 1.1152736926984942e-18,
+        "raw_gradient_residual": 4.094768135676219e-10
+      },
+      "sequential": {
+        "derived_absolute_bound": 0.0010074563144707321,
+        "high_precision_residual": 1.1152736926984942e-18,
+        "raw_gradient_residual": 4.284126664533261e-10
+      }
+    },
+    "invariance": {
+      "fixed_tree_threads_agree": true,
+      "repeats_agree": true,
+      "sequential_threads_agree": true
+    },
+    "workers": [
+      1,
+      4
+    ],
+    "repeats": 2,
+    "gradient_abs_bound": 1e-06,
+    "parameter_abs_bound": 3e-08,
+    "passed": true
+  },
+  "portable_cpu": {
+    "net8": {
+      "first": "1def3777c2bddc142347891f30c749b56e5fafe74c80af89dd1e8b72b4390fd4",
+      "gradient": "01f7f81d24672720b7bcd35e982bfc78b4816d4d66c2338b3eb41159252ae922",
+      "logits": "726c250afc35d7cebb17ea9ebea79e48c4333e6e0d0315beecd7adf217c7abce",
+      "parameters": "a5c95da9a3e0ab6695f5138df57677dd5e2e68e806d97c836e811ffd65a8aae6",
+      "second": "36d6e4069eec0645432d8742eb8a09f1f2f1bdfd820a883f6a8514fa0147a997",
+      "state": "42c965789e410581ed6ab2cc0d3763cb6ccb2e2f8a5dc4db7aea5d52e5e9769e"
+    },
+    "source_arm64": "50f0b7946034a754e553c520138a37dfc7f7d1be",
+    "apple_linker": "ld-27106.1",
+    "arm64_maclock_slot": 2,
+    "windows_claim": "c8729cd4a9034d2e8d76d2fa09f0d3c9",
+    "net8_seed_start": 2026111900,
+    "net8_episodes": 3,
+    "width128": {
+      "logits_and_values": "5bd5662dd14643f87bef0bb6d24b4a2b64bd228891c8609291fe3d3e86fd9864",
+      "raw_gradient": "c6cae018eb2de7e5420c0ddc73f9527723a85539391e73c508bf9f9ed8054cf3",
+      "state": "bc6e0d430219257d9e36638654b36efd427d54c14cc982666146b0141490eceb",
+      "payload": "e6180811befc87087f12aa6707b0b4c0f16135e84eb9e1c910c2f7009b37959e"
+    },
+    "checkpoint_sha256": {
+      "json": "8ca2a591685e259bbe1d33173a2f0b5e5f6a39503e862808b10218a0b035a4da",
+      "binary": "b41c3137cd1f499833730e1a4b553dffff09079b13539dc892c10ee63e087a34"
+    }
+  },
+  "device": {
+    "guard": {
+      "utc": "2026-11-29T16:08:18.514327+00:00",
+      "claim": "bbb61e708dd14178b5fc5584c5cdaea8",
+      "cores": [
+        23
+      ],
+      "name": "NVIDIA GeForce RTX 3050",
+      "uuid": "GPU-0642d3ca-e3d4-ba16-96ab-c561c6da90e3",
+      "pids": [
+        4,
+        17612
+      ],
+      "eligible": false
+    },
+    "run": null,
+    "ptx_nvrtc_12_8_sha256": {
+      "portable64": "ba1ea2ca87b1ef22751883e978628a0d9edeaa7bbf378e4761319dd3faae7ad7",
+      "portable128": "47278f1d7a1c540915a198f0a187d013efc719616c1be3e062af5ca3bec7e6aa",
+      "adam_tree": "66190860b1080ec300204bb9c009fe4f6dd30dd6d68e861d595021fee0f1117c"
+    }
+  },
+  "committed_elapsed": {
+    "net8": null,
+    "width128": null,
+    "gate": "Requires admitted matched GPU and CPU runs, durable publication and restart."
+  },
+  "strength": {
+    "status": "awaiting separately authorized equal-games comparison",
+    "synthetic_analyzer_only": true
+  }
+}

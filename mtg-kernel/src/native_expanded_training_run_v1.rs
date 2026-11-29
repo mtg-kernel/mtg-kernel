@@ -744,9 +744,7 @@ impl NativeExpandedTrainingRunV1 {
         // W5's native S learner (`s_learner_v1`) runs the ordinary CPU GAE
         // update and collection, with or without EX1/W5; its own update and
         // loader refuse the rest too, this check refuses them before any work.
-        // The wide learner (`w_learner_v1`, net-8w128): the ordinary CPU GAE
-        // update and collection under the platform libm, without EX1/W5 or a
-        // record envelope; its own update and loader refuse the rest too.
+        // The wide learner accepts its two defined GAE arithmetic recipes.
         if self.initial_source.w_learner.is_some() {
             check(
                 self.initial_source.s_learner.is_none()
