@@ -2026,6 +2026,9 @@ impl FrozenPlayPolicyV1 {
                     let (logits, value) = s_model.score_tensor_v1(common)?;
                     return Ok(FrozenPlayDecisionScoresV1 { logits, value });
                 }
+                if let Some(wide) = &self.w_model {
+                    return self.wide_forward_v1(wide, view);
+                }
                 self.forward_replay_view_v1(ReplayForwardPathV1::V4, view, rows)
             }
         }
