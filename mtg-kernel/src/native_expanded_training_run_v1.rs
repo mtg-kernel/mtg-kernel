@@ -2290,7 +2290,7 @@ fn run_training_v1(
                         ),
                         max_batch_bytes: config.trajectory_batch_bytes_v1(),
                         deferred_records: None,
-                        resident_learner: resident_cpu.as_ref().and_then(|r| r.learner.as_ref()),
+                        resident_learner: None,
                     };
                     if let Some(resident) = resident_cpu.as_ref() {
                         let staged = resident.collect_v1(
