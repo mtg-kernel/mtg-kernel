@@ -3,6 +3,8 @@
 //! a worker's header and record together and supplies transport backpressure.
 use super::*;
 use std::io::{BufRead, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +16,7 @@ struct Request {
 }
 
 pub(super) struct ShardWriterV1 {
+    send_ns: AtomicU64,
     update: usize,
     batch: String,
     state: String,
@@ -38,18 +41,22 @@ impl ShardWriterV1 {
         let seed = trajectory.episode.seed;
         let record = binary_trajectory_v1::BinaryTrajectoryV1(trajectory);
         let canonical = record.canonical_record_v1(envelope)?;
-        let mut payload = Sha256::digest(&canonical).to_vec();
+        let canonical_sha = Sha256::digest(&canonical);
         drop(canonical);
-        payload.extend(record.encode_v1()?);
+        let mut payload = record.encode_v1()?;
+        payload.extend_from_slice(&canonical_sha);
         let bytes = envelope.seal_owned_v1(payload)?;
         let digest = sha(&bytes);
         let header = json!({"type":"record-v1", "update":self.update, "batch":self.batch,
             "state":self.state, "slot":slot, "seed":seed, "retry":retry,
             "sha256":digest, "length":bytes.len()});
+        let send_start = Instant::now();
         let mut out = std::io::stdout().lock();
         writeln!(out, "{header}").map_err(err)?;
         out.write_all(&bytes).map_err(err)?;
         out.flush().map_err(err)?;
+        self.send_ns
+            .fetch_add(send_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(PinnedFileV1 {
             path: PathBuf::from(name),
             sha256: digest,
@@ -97,6 +104,7 @@ pub fn serve_v1(root: &Path) -> Result<(), String> {
             return Err("actor needs a shard command".into());
         };
         let writer = ShardWriterV1 {
+            send_ns: AtomicU64::new(0),
             update: req.update,
             batch: req.batch,
             state: req.state,
@@ -123,7 +131,8 @@ pub fn serve_v1(root: &Path) -> Result<(), String> {
             None
         };
         let complete = json!({"type":"complete-v1","batch":writer.batch,"update":writer.update,
-            "state":writer.state,"receipt":receipt,"ledger":ledger});
+            "state":writer.state,"receipt":receipt,"ledger":ledger,
+            "worker_send_seconds":writer.send_ns.load(Ordering::Relaxed) as f64 * 1e-9});
         fs::remove_file(dir.join("collection.json")).map_err(err)?;
         if ledger.is_some() {
             fs::remove_file(dir.join("non-natural.json")).map_err(err)?;

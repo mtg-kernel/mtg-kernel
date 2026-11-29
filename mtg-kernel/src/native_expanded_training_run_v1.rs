@@ -2286,13 +2286,15 @@ fn run_training_v1(
                 let started = Instant::now();
                 let collection_offset = iteration_started.elapsed().as_secs_f64();
                 if actor_stream_v1::installed() {
-                    deferred = Some(actor_stream_v1::collect(
+                    let (staged, tail) = actor_stream_v1::collect(
                         &collect_command,
                         &attempt,
                         index,
                         &current_identity.state_sha256,
                         config.trajectory_batch_bytes_v1(),
-                    )?);
+                    )?;
+                    last_episode_finished = Some(iteration_started.elapsed().as_secs_f64() - tail);
+                    deferred = Some(staged);
                 } else if let Some(workers) = workers.as_deref_mut() {
                     let mut staging = StagedCollectionV1 {
                         workers,

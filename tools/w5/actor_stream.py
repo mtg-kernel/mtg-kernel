@@ -72,6 +72,9 @@ class Stage:
         self.budget = budget
         self.done = {}
         self.received = 0
+        self.input_bytes = 0
+        self.input_seconds = 0.0
+        self.worker_send_seconds = 0.0
         self.last_slot_at = None
 
     def record(self, stream, frame):
@@ -165,7 +168,10 @@ class Peer:
 
     def close(self):
         if self.process is not None:
-            self.process.stdin.close()
+            try:
+                self.process.stdin.close()
+            except BrokenPipeError:
+                pass
             try:
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -183,7 +189,17 @@ class Peer:
             try:
                 if self.process is None:
                     self.start()
-                pushed = self.distributor.distribute(self.host, command)
+                if self.process.poll() is not None:
+                    raise EOFError("resident actor exited between requests")
+                pin_start = time.monotonic()
+                try:
+                    pushed = self.distributor.distribute(self.host, command)
+                except RuntimeError as error:
+                    if self.process.poll() is not None:
+                        raise EOFError("resident actor exited during pin transfer") from error
+                    raise
+                stage.input_bytes += pushed
+                stage.input_seconds += time.monotonic() - pin_start
                 deadline = threading.Timer(self.timeout, self.process.kill)
                 deadline.start()
                 try:
@@ -194,6 +210,7 @@ class Peer:
                             raise ValueError("actor frame belongs to another state or update")
                         if frame["type"] == "complete-v1":
                             stage.finish(frame)
+                            stage.worker_send_seconds += frame["worker_send_seconds"]
                             return pushed
                         if frame["type"] != "record-v1":
                             raise ValueError("unknown actor frame")
@@ -228,11 +245,12 @@ def dispatch(request, peers, root):
         for offset in range(len(peers)):
             peer = peers[(index + offset) % len(peers)]
             try:
-                pushed = peer.play(binding, whole, stage)
+                peer.play(binding, whole, stage)
             except EOFError as error:
                 losses.append(str(error))
                 continue
-            return {"host": peer.host.name, "lost": losses, "input_bytes": pushed,
+            return {"host": peer.host.name, "lost": losses, "input_bytes": stage.input_bytes,
+                    "input_seconds": stage.input_seconds, "worker_send_seconds": stage.worker_send_seconds,
                     "wire_payload_bytes": stage.received, "slots": len(stage.done)}
         raise RuntimeError(f"no surviving admitted actor for shard {stage.slots}: {losses}")
 
@@ -240,10 +258,12 @@ def dispatch(request, peers, root):
     with ThreadPoolExecutor(max_workers=len(stages)) as pool:
         results = list(pool.map(run, stages))
     end = time.monotonic()
+    last_slot_tail = end - max(s.last_slot_at for _, s in stages)
     print(json.dumps(dict(binding, actors=results, collection_seconds=end-started,
-                          last_slot_tail_seconds=end-max(s.last_slot_at for _, s in stages))),
+                          last_slot_tail_seconds=last_slot_tail)),
           file=sys.stderr, flush=True)
-    return {"batch": binding["batch"], "directories": [str(s.directory) for _, s in stages]}
+    return {"batch": binding["batch"], "directories": [str(s.directory) for _, s in stages],
+            "last_slot_tail_seconds": last_slot_tail}
 
 
 def main():

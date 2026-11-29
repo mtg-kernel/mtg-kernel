@@ -46,6 +46,7 @@ pub fn install(program: &Path, workers: usize) -> Result<(), String> {
 struct Reply {
     batch: String,
     directories: Vec<PathBuf>,
+    last_slot_tail_seconds: f64,
 }
 
 pub(super) fn installed() -> bool {
@@ -58,7 +59,13 @@ pub(super) fn collect(
     index: usize,
     state: &str,
     batch_bytes: u64,
-) -> Result<crate::expanded_deck_training_v1::resident_cpu_v1::StagedCollectionV1, String> {
+) -> Result<
+    (
+        crate::expanded_deck_training_v1::resident_cpu_v1::StagedCollectionV1,
+        f64,
+    ),
+    String,
+> {
     let dispatcher = DISPATCHER.get().ok_or("actor dispatcher missing")?;
     let mut peer = dispatcher.lock().map_err(err)?;
     let path = attempt.join("collect-command.json");
@@ -86,5 +93,16 @@ pub(super) fn collect(
         reply.batch == batch && !reply.directories.is_empty() && reply.directories.len() <= 1024,
         "actor dispatcher batch differs",
     )?;
-    merge_actor_shards_v1(command, &reply.directories, state, batch_bytes)
+    check(
+        reply.last_slot_tail_seconds.is_finite() && reply.last_slot_tail_seconds >= 0.0,
+        "invalid last actor slot timing",
+    )?;
+    let start = Instant::now();
+    let staged = merge_actor_shards_v1(command, &reply.directories, state, batch_bytes)?;
+    let verify = start.elapsed().as_secs_f64();
+    eprintln!(
+        "{}",
+        json!({"actor_batch": batch, "verify_seconds": verify})
+    );
+    Ok((staged, reply.last_slot_tail_seconds + verify))
 }

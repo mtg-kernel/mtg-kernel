@@ -348,8 +348,8 @@ fn merge_inner_v1(
                     "actor binary envelope differs",
                 )?;
                 let frame = record_envelope_v1::open_v1(&bytes, MAX_FILE_BYTES)?;
-                let (canonical_sha, binary) =
-                    frame.split_at_checked(32).ok_or("truncated actor frame")?;
+                let trailer = frame.len().checked_sub(32).ok_or("truncated actor frame")?;
+                let (binary, canonical_sha) = frame.split_at(trailer);
                 let record = binary_trajectory_v1::BinaryTrajectoryV1::decode_v1(binary)?;
                 let canonical = record.canonical_record_v1(whole.record_envelope)?;
                 ensure(
@@ -391,6 +391,15 @@ fn merge_inner_v1(
             for timing in timings {
                 let mut timing = timing.clone();
                 timing["worker"] = json!(worker_timings.len());
+                if let Some(rows) = timing["episode_seconds"].as_array_mut() {
+                    for row in rows {
+                        let local = row[0]
+                            .as_u64()
+                            .filter(|i| *i < pins.len() as u64)
+                            .ok_or("worker timing names a slot outside its shard")?;
+                        row[0] = json!(first_slot + local as usize);
+                    }
+                }
                 worker_timings.push(timing);
             }
         }
