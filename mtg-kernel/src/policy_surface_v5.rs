@@ -466,6 +466,13 @@ pub struct PolicySurfaceV5 {
     scan: Option<CombatScanV5>,
     hunter_order_enabled_v45: bool,
     hunter_order_v45: Option<hunter_order_v45::TriggerOrderV45>,
+    /// The owning session's decks use `limited40-v1` (#1036): its flat
+    /// session may open the Hunter-v45 ordering prefix for one trigger group
+    /// above `MAX_TRIGGER_ORDER_OBJECTS`. Read by the session only.
+    limited40_trigger_order_next_v1: bool,
+    /// The Hunter-v45 opt-in was switched on for exactly the open group
+    /// (#1036) and switches off again when that group commits.
+    trigger_order_next_open_v1: bool,
     limited_appendix_v1: LimitedAppendixV1,
     /// W1 producer (lead ruling 7 (a)): where each presented decision fell
     /// in the committed stream, as (seat, event-history length, observation
@@ -1102,6 +1109,8 @@ impl PolicySurfaceV5 {
             scan: None,
             hunter_order_enabled_v45: false,
             hunter_order_v45: None,
+            limited40_trigger_order_next_v1: false,
+            trigger_order_next_open_v1: false,
             limited_appendix_v1: LimitedAppendixV1::Legacy,
             infoset_marks_v1: Default::default(),
         }
@@ -1116,6 +1125,8 @@ impl PolicySurfaceV5 {
             scan: None,
             hunter_order_enabled_v45: false,
             hunter_order_v45: None,
+            limited40_trigger_order_next_v1: false,
+            trigger_order_next_open_v1: false,
             limited_appendix_v1: LimitedAppendixV1::Legacy,
             infoset_marks_v1: Default::default(),
         }
