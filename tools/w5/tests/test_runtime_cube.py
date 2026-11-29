@@ -159,8 +159,12 @@ class AcceptTests(CubeCase):
         source["feature_transfer"] = {"expected_feature_contract_digest": "6" * 64,
                                       "expected_feature_encoding_digest": "7" * 64}
         path = self.dir / "native-genesis.json"
+        tensors = [{"name": f"fixture-{index}", "shape": [1], "values": [0]} for index in range(37)]
         path.write_bytes(dump({"schema": "mtg-kernel-expanded-deck-fresh-checkpoint/v1",
-                               "training_math": "portable-math-v1", "adam_step": 0}))
+                               "training_math": "portable-math-v1", "adam_step": 0,
+                               "card_db_hash": docs["pool"]["kernel_carddb_hash"],
+                               "feature_contract_digest": "6" * 64, "feature_encoding_digest": "7" * 64,
+                               "parameters": tensors, "first_moments": tensors, "second_moments": tensors}))
         digest = sha(path.read_bytes())
         source["checkpoint"] = {"path": str(path), "sha256": digest}
         docs["pins"]["config_segments"] = [
@@ -263,6 +267,28 @@ class AcceptTests(CubeCase):
         self.assertEqual(receipt["raw_failures"], [])
         self.assertEqual((code, receipt["failing_requirements"]), (1, ["gate1.segment_checkpoints"]))
         validate.assert_not_called()
+
+    def test_update_zero_rejects_nonzero_moments_and_the_wrong_feature_pair(self):
+        for field in ("first_moments", "feature_contract_digest"):
+            with self.subTest(field=field):
+                docs = self.production_inputs()
+                genesis = docs["base"]["initial_source"]["checkpoint"]
+                path = Path(genesis["path"])
+                checkpoint = json.loads(path.read_bytes())
+                if field == "first_moments":
+                    checkpoint[field][0]["values"][0] = 1
+                else:
+                    checkpoint[field] = "f" * 64
+                path.write_bytes(dump(checkpoint))
+                genesis["sha256"] = sha(path.read_bytes())
+                docs["pins"]["config_segments"][0]["checkpoint_sha256"] = genesis["sha256"]
+                config = rp.cube_segment_config(DEALER, docs["pool"], docs["constants"], docs["base"], docs["pins"])
+                args = self.write([config], docs)
+                trusted = sha((self.dir / NAMES["pins"]).read_bytes())
+                with patch.object(rr, "validate_cube_native_configs") as validate:
+                    code, receipt = self.receipt(args, "--production", "--cube-pins-sha256", trusted)
+                self.assertEqual((code, receipt["failing_requirements"]), (1, ["gate1.segment_checkpoints"]))
+                validate.assert_not_called()
 
     def test_native_validation_must_bind_exact_config_bytes_and_carddb(self):
         trainer = self.dir / "pinned-trainer"

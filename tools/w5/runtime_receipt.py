@@ -54,7 +54,7 @@ all values filled, the ruled engine windows, a non-placeholder import hash, and 
 trusted Gate 1 materialization. The chain can derive later segment pins from that materialization and verified
 update receipts. Production requires `config_segments` in the trusted pins, one ordered record per config with
 `update_start`, exclusive `update_end` and `checkpoint_sha256`. At update zero, production verifies the
-native JSON genesis bytes against their pin and requires Adam step zero under portable-math-v1.
+native JSON genesis bytes against their pin and requires the pinned catalog and FlatV9 feature pair, Adam step zero and zero moments under portable-math-v1.
 For every resumed start, `previous_update_receipts` maps the decimal start to a pinned native iteration completion
 record. Its output checkpoint and Adam step must equal that segment's checkpoint and absolute start. Production
 also calls the existing `--validate-config` mode of the executable pinned
@@ -324,7 +324,7 @@ def cube_requirements(raw: dict, pins: dict, pool: dict, constants: dict, base: 
     return out
 
 
-def match_genesis_checkpoint(raw: dict) -> bool:
+def match_genesis_checkpoint(raw: dict, card_db: str, transfer: dict) -> bool:
     segments = raw["schedule"]["config_segments"]
     if not segments or segments[0]["update_start"] != 0:
         return bool(segments)
@@ -338,10 +338,34 @@ def match_genesis_checkpoint(raw: dict) -> bool:
         checkpoint = rp.read_cube_json(data)
     except (OSError, ValueError, rp.ParityError):
         return False
-    return (isinstance(checkpoint, dict)
+    if not (isinstance(checkpoint, dict)
             and checkpoint.get("schema") == "mtg-kernel-expanded-deck-fresh-checkpoint/v1"
             and checkpoint.get("training_math") == M3_RECIPE["training_math"]
-            and rp.same_json(checkpoint.get("adam_step"), 0))
+            and rp.same_json(checkpoint.get("adam_step"), 0)
+            and checkpoint.get("card_db_hash") == card_db
+            and isinstance(transfer, dict)
+            and all(checkpoint.get(member) == transfer.get(f"expected_{member}")
+                    for member in ("feature_contract_digest", "feature_encoding_digest"))):
+        return False
+    parameters = checkpoint.get("parameters")
+    if not isinstance(parameters, list) or len(parameters) != 37:
+        return False
+    for member in ("first_moments", "second_moments"):
+        moments = checkpoint.get(member)
+        if not isinstance(moments, list) or len(moments) != len(parameters):
+            return False
+        for parameter, moment in zip(parameters, moments):
+            if not isinstance(parameter, dict) or not isinstance(moment, dict):
+                return False
+            values = moment.get("values")
+            weights = parameter.get("values")
+            if not (isinstance(values, list) and isinstance(weights, list)
+                    and len(weights) == len(values) and values
+                    and moment.get("name") == parameter.get("name")
+                    and rp.same_json(moment.get("shape"), parameter.get("shape"))
+                    and all(type(value) is int and value == 0 for value in values)):
+                return False
+    return True
 
 
 def match_previous_update_receipts(pins: dict, segments: list[dict]) -> bool:
@@ -453,7 +477,7 @@ def cube_main(args, parser) -> int:
             requirement("gate1.segment_checkpoints", "M3.5 and M3.10", expected_segments, config_segments,
                         all(item["checkpoint_sha256"] not in (None, "0" * 64) for item in config_segments)
                         and rp.same_json(config_segments, expected_segments)
-                        and match_genesis_checkpoint(raw)
+                        and match_genesis_checkpoint(raw, card_db, transfer)
                         and match_previous_update_receipts(docs["pins"], config_segments)),
             requirement("gate1.card_identifiers", "M3.4 and M3.10", "valid card database and export identities",
                         [card_db, observed["id_export_sha256"]],
