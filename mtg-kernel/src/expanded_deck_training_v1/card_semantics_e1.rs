@@ -13,6 +13,7 @@ pub(crate) fn validate_update_v1(
             source.s_learner.is_none()
                 && source.w_learner.is_none()
                 && !flat_v8_requested_v1(source)?
+                && !flat_v9_requested_v1(source)?
                 && matches!(backend, ExpandedUpdateBackendV1::Cpu)
                 && matches!(loss, ExpandedLossSelectionV1::GaeAdvantageValueV1 { .. })
                 && !auxiliary,
@@ -129,7 +130,8 @@ pub fn tool_json_v1(text: &str) -> Result<Value, String> {
             ensure(
                 source.s_learner.is_none()
                     && source.w_learner.is_none()
-                    && !flat_v8_requested_v1(&source)?,
+                    && !flat_v8_requested_v1(&source)?
+                    && !flat_v9_requested_v1(&source)?,
                 "fork-import requires an ordinary 33-tensor source",
             )?;
             let (policy, state, transfer) = initialize_with_transfer_context(&source)?;
