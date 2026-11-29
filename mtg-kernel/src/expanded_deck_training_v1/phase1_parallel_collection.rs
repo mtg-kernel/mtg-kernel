@@ -32,6 +32,22 @@ struct CollectorV1 {
     opponent_cache: OpponentCacheV1,
 }
 
+fn collection_phase_profile_enabled_v1() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MTG_KERNEL_PROFILE_COLLECTION_V1").is_some())
+}
+
+#[derive(Debug, Serialize)]
+struct CollectionEpisodePhaseV1 {
+    slot: usize,
+    decisions: usize,
+    trajectory_bytes: usize,
+    actor_setup_seconds: f64,
+    engine_seconds: f64,
+    record_serialization_seconds: f64,
+    publication_seconds: f64,
+}
+
 /// Bounded dynamic scheduling with no shared model lock and no worker left
 /// alive on return. A failed job or panic cancels new dispatch; already active
 /// jobs join before the caller can attempt an update or publish completion.
@@ -256,10 +272,13 @@ pub(super) fn collect_parallel_v1(
     // `ordered_parallel_jobs_v1` turns into a fatal `Err` that discards
     // every worker's normal `T` return value).
     let ledger: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
+    let phase_profiles: Mutex<Vec<CollectionEpisodePhaseV1>> = Mutex::new(Vec::new());
+    let profile_enabled = collection_phase_profile_enabled_v1();
     let collection_result = ordered_parallel_jobs_v1(
         contexts,
         episodes.len(),
         |collector, index| {
+            let job_started = profile_enabled.then(Instant::now);
             let episode = &episodes[index];
             eprintln!(
                 "collect parallel episode {}/{} {}",
@@ -290,6 +309,7 @@ pub(super) fn collect_parallel_v1(
                 .transpose()?;
             // The schedule index: equal to `index` unless this is a shard.
             let slot = first_slot + index;
+            let engine_started = profile_enabled.then(Instant::now);
             let (trajectory, entries, ex1_record) = collect_episode_tolerant_v1(
                 &mut collector.policy,
                 &learner,
@@ -310,6 +330,7 @@ pub(super) fn collect_parallel_v1(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(entries);
+            let serialization_started = profile_enabled.then(Instant::now);
             // Publish directly from each private worker. The published bytes,
             // at most one batch of them, are kept with the trajectory they were
             // serialized from for validation and the update
@@ -320,6 +341,9 @@ pub(super) fn collect_parallel_v1(
             let bytes = std::sync::Arc::new(
                 record_envelope.seal_owned_v1(serialize_json_v1(&name, &trajectory)?)?,
             );
+            let publication_started = profile_enabled.then(Instant::now);
+            let decision_count = trajectory.decisions.len();
+            let trajectory_bytes = bytes.len();
             let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
             trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
             let ex1_pin = ex1_record
@@ -327,6 +351,32 @@ pub(super) fn collect_parallel_v1(
                     publish_json(&output_directory, &format!("ex1-{index:04}.json"), &record)
                 })
                 .transpose()?;
+            if let (
+                Some(job_started),
+                Some(engine_started),
+                Some(serialization_started),
+                Some(publication_started),
+            ) = (
+                job_started,
+                engine_started,
+                serialization_started,
+                publication_started,
+            ) {
+                let finished = Instant::now();
+                phase_profiles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(CollectionEpisodePhaseV1 {
+                        slot,
+                        decisions: decision_count,
+                        trajectory_bytes,
+                        actor_setup_seconds: (engine_started - job_started).as_secs_f64(),
+                        engine_seconds: (serialization_started - engine_started).as_secs_f64(),
+                        record_serialization_seconds: (publication_started - serialization_started)
+                            .as_secs_f64(),
+                        publication_seconds: (finished - publication_started).as_secs_f64(),
+                    });
+            }
             Ok((pin, ex1_pin))
         },
         trajectory_parse_ahead_v1::start_helper_v1,
@@ -379,6 +429,16 @@ pub(super) fn collect_parallel_v1(
     });
     collection_sampler.record_v1(&mut result);
     training_math.record_v1(&mut result);
+    if profile_enabled {
+        let mut episodes = phase_profiles
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        episodes.sort_by_key(|episode| episode.slot);
+        result["collection_phase_profile"] = json!({
+            "schema":"mtg-kernel-collection-phase-profile/v1",
+            "episodes":episodes,
+        });
+    }
     if let Some(record) = &input_contract {
         result["input_contract"] = json!(record);
     }

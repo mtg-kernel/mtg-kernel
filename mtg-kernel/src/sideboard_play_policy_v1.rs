@@ -2128,10 +2128,10 @@ impl FrozenPlayPolicyV1 {
         ))
     }
 
-    pub(crate) fn select_with_training_tensor_v3(
+    pub(crate) fn select_for_training_record_v3(
         &mut self,
         session: &FastActorSessionV1,
-    ) -> Result<(u32, FrozenPlayDecisionScoresV1, NativeFlatDecisionTensorV3), String> {
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1), String> {
         require(
             self.successor.is_some(),
             "training requires explicit successor features",
@@ -2145,12 +2145,15 @@ impl FrozenPlayPolicyV1 {
             decision.acting_player,
             decision.legal_action_count,
         )?;
-        let tensor = self
-            .successor
-            .as_ref()
-            .ok_or("missing successor tensor")?
-            .tensor
-            .clone();
+        Ok((selected, scores))
+    }
+
+    pub(crate) fn select_with_training_tensor_v3(
+        &mut self,
+        session: &FastActorSessionV1,
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1, NativeFlatDecisionTensorV3), String> {
+        let (selected, scores) = self.select_for_training_record_v3(session)?;
+        let tensor = self.last_scored_training_tensor_v3()?.clone();
         Ok((selected, scores, tensor))
     }
 
@@ -2166,20 +2169,14 @@ impl FrozenPlayPolicyV1 {
         self.select_with_training_tensor_offset_v4(session, None, None)
     }
 
-    /// [`Self::select_with_training_tensor_v4`] with an optional London keep
-    /// offset (`london_keep_offset_v1`) and an optional priority pass offset
-    /// (`priority_pass_offset_v1`: the Pass row of this decision and the
-    /// constant added to it, present only at a new priority window): the
-    /// draw uses the offset logits, the returned scores stay the raw scorer
-    /// output. `None` for both is exactly the plain selection.
-    pub(crate) fn select_with_training_tensor_offset_v4(
+    pub(crate) fn select_for_training_record_offset_v4(
         &mut self,
         session: &FastActorSessionV1,
         london_keep_offset: Option<
             crate::expanded_deck_training_v1::london_keep_offset_v1::OffsetVectorV1,
         >,
         priority_pass_offset: Option<(u32, f32)>,
-    ) -> Result<(u32, FrozenPlayDecisionScoresV1, NativeFlatDecisionTensorV4), String> {
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1), String> {
         require(
             self.fresh_successor.is_some(),
             "training requires explicit V4 successor features",
@@ -2188,14 +2185,9 @@ impl FrozenPlayPolicyV1 {
             return Err("cannot collect a terminal decision".into());
         };
         let scores = self.score_fast_session_v1(session)?;
-        let tensor = self
-            .fresh_successor
-            .as_ref()
-            .ok_or("missing fresh successor tensor")?
-            .tensor
-            .clone();
         let adjusted = match london_keep_offset {
             Some(offset) => {
+                let tensor = self.last_scored_training_tensor_v4()?;
                 crate::expanded_deck_training_v1::london_keep_offset_v1::offset_logits_v1(
                     &scores.logits,
                     &tensor.common.state,
@@ -2223,6 +2215,29 @@ impl FrozenPlayPolicyV1 {
             decision.legal_action_count,
             adjusted.is_some(),
         )?;
+        Ok((selected, scores))
+    }
+
+    /// [`Self::select_with_training_tensor_v4`] with an optional London keep
+    /// offset (`london_keep_offset_v1`) and an optional priority pass offset
+    /// (`priority_pass_offset_v1`: the Pass row of this decision and the
+    /// constant added to it, present only at a new priority window): the
+    /// draw uses the offset logits, the returned scores stay the raw scorer
+    /// output. `None` for both is exactly the plain selection.
+    pub(crate) fn select_with_training_tensor_offset_v4(
+        &mut self,
+        session: &FastActorSessionV1,
+        london_keep_offset: Option<
+            crate::expanded_deck_training_v1::london_keep_offset_v1::OffsetVectorV1,
+        >,
+        priority_pass_offset: Option<(u32, f32)>,
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1, NativeFlatDecisionTensorV4), String> {
+        let (selected, scores) = self.select_for_training_record_offset_v4(
+            session,
+            london_keep_offset,
+            priority_pass_offset,
+        )?;
+        let tensor = self.last_scored_training_tensor_v4()?.clone();
         Ok((selected, scores, tensor))
     }
     pub fn embedding_rows_v1(&self) -> &[f32] {
@@ -4212,7 +4227,7 @@ mod tests {
     }
 
     #[test]
-    fn select_with_training_tensor_v4_replays_through_score_and_last_scored_training_tensor_v4() {
+    fn training_record_selection_v4_replays_through_score_and_last_scored_tensor() {
         let (mut state, hunter, _goaded, _ordinary) =
             crate::rl_session::avenging_hunter_undercity_arena_choose_targets_state_v1(false);
         crate::rl_session::shuffle_trigger_source_into_library_v1(
@@ -4222,13 +4237,52 @@ mod tests {
         );
         let session = FastActorSessionV1::from_v3_fixture_state(state);
         let mut policy = FrozenPlayPolicyV1::training_fixture_v4();
+        let mut recording = FrozenPlayPolicyV1::training_fixture_v4();
         policy.reset_sampling_v1([55, 66]);
+        recording.reset_sampling_v1([55, 66]);
         let (selected, scores, tensor) = policy.select_with_training_tensor_v4(&session).unwrap();
+        let (recorded_selected, recorded_scores) = recording
+            .select_for_training_record_offset_v4(&session, None, None)
+            .unwrap();
+        assert_eq!(recorded_selected, selected);
+        assert_eq!(recorded_scores, scores);
+        assert_eq!(recording.last_scored_training_tensor_v4().unwrap(), &tensor);
+        assert_eq!(
+            recording.sampling_stream_snapshot_for_test_v1(),
+            policy.sampling_stream_snapshot_for_test_v1()
+        );
         assert!((selected as usize) < scores.logits.len());
         assert_eq!(policy.last_scored_training_tensor_v4().unwrap(), &tensor);
         let replayed = policy.score_training_tensor_v4(&tensor).unwrap();
         assert_eq!(replayed.logits, scores.logits);
         assert_eq!(replayed.value, scores.value);
+    }
+
+    #[test]
+    fn training_record_selection_v3_matches_the_tensor_cloning_api() {
+        let (mut state, hunter, _goaded, _ordinary) =
+            crate::rl_session::avenging_hunter_undercity_arena_choose_targets_state_v1(false);
+        crate::rl_session::shuffle_trigger_source_into_library_v1(
+            &mut state,
+            hunter,
+            crate::ids::PlayerId::P0,
+        );
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let mut policy = FrozenPlayPolicyV1::training_fixture_v3();
+        let mut recording = FrozenPlayPolicyV1::training_fixture_v3();
+        policy.reset_sampling_v1([55, 66]);
+        recording.reset_sampling_v1([55, 66]);
+        let expected = policy.select_with_training_tensor_v3(&session).unwrap();
+        let (selected, scores) = recording.select_for_training_record_v3(&session).unwrap();
+        assert_eq!((selected, scores), (expected.0, expected.1));
+        assert_eq!(
+            recording.last_scored_training_tensor_v3().unwrap(),
+            &expected.2
+        );
+        assert_eq!(
+            recording.sampling_stream_snapshot_for_test_v1(),
+            policy.sampling_stream_snapshot_for_test_v1()
+        );
     }
 
     /// The registry-level proof the action-slice tests in
