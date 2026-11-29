@@ -1873,7 +1873,7 @@ mod tests {
             .into_iter()
             .map(PathBuf::from)
             .collect();
-        std::fs::remove_dir_all(temp).unwrap();
+        std::fs::remove_dir_all(&temp).unwrap();
         let mut hits_sorted = hits;
         hits_sorted.sort();
         assert_eq!(hits_sorted, expected);
