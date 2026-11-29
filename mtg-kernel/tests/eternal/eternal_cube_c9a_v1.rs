@@ -627,8 +627,8 @@ fn an_airbent_kappa_can_improvise_the_two_generic_mana() {
     assert_eq!(mana_only.players[P1.index()].mana_pool, [0; 6]);
 
     assert!(!castable(&mut state, kappa));
-    let first = put(&mut state, P1, "Ornithopter", Zone::Battlefield);
-    let second = put(&mut state, P1, "Spellskite", Zone::Battlefield);
+    let first = put(&mut state, P1, "Skullclamp", Zone::Battlefield);
+    let second = put(&mut state, P1, "Umezawa's Jitte", Zone::Battlefield);
     assert!(castable(&mut state, kappa));
     act(&mut state, Action::CastSpell(kappa));
     let decision = engine::advance_until_decision(&mut state);
