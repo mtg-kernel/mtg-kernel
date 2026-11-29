@@ -878,9 +878,18 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         ),
         NativePolicyTrainErrorV1,
     > {
+        // Arm E trains the 33-tensor net-8 and the FlatV9 net (M2 T8b); the
+        // V8 inclusion net is refused.
         if semantics.is_some()
             && (!is_net8_dims_v1::<D>()
-                || self.model.parameter_snapshot_v1().len() != 33
+                || !{
+                    let parameters = self.model.parameter_snapshot_v1();
+                    match NetVariantV1::of_manifest_v1(&parameters) {
+                        NetVariantV1::Net8 => parameters.len() == 33,
+                        NetVariantV1::V9Cube => true,
+                        NetVariantV1::V8Inclusion => false,
+                    }
+                }
                 || imitation
                 || line_b.is_some()
                 || exploration.is_some())
