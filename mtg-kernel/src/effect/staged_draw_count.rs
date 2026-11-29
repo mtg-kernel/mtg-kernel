@@ -282,13 +282,6 @@ fn legacy_choice_matches(
     let mut starts = Vec::new();
     let (_, spent) = staged::visit_attempts(state, pending, path, end, true, |at| starts.push(at));
     let item = &pending.resolving_item;
-    if !(site.batch
-        || site.generated
-        || (site.printed
-            && (spent > 0 || event::draw_instruction_extra_at_hand_size(state, drawer, 1, 0) > 0)))
-    {
-        return None;
-    }
     if offered == 0 {
         return Some(false);
     }
@@ -332,6 +325,9 @@ pub(super) fn restored_balance(
 ) -> Result<Option<u32>, String> {
     use crate::eternal_cards_v1::owned_draws_v1::staged;
     let journal = staged::journal_attempts(state, pending, path);
+    if journal.entered_after_attempt {
+        return Err("draw generator follows its first attempt".into());
+    }
     let Some(first) = journal.first else {
         return Ok(None);
     };
@@ -394,7 +390,7 @@ fn resumed_released_choice(
     let Some(site) = legacy_site(state, pending, root, path) else {
         return false;
     };
-    if site.batch || (site.generated && !site.standstill) {
+    if site.batch || site.generated {
         return true;
     }
     if staged::visit_attempts(state, pending, path, first, true, |_| {}).1 > 0 {

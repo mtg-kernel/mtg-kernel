@@ -978,6 +978,58 @@ fn resaved_released_draws_require_their_retained_offer() {
     }
 }
 
+#[test]
+fn a_released_first_dredge_retains_its_offer_and_rejects_a_late_generator() {
+    let mut state = game(&[
+        "Shenanigans",
+        "Island",
+        "Island",
+        "Island",
+        "Terminus",
+        "Island",
+        "Island",
+    ]);
+    let thug = put(&mut state, P0, "Golgari Thug", Zone::Graveyard);
+    let spell = put(&mut state, P0, "Brainstorm", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    cast(&mut state, spell, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectTargets { .. })
+    ));
+    let mut state = without_draw_journal(&state);
+    act(&mut state, Action::ChooseEffectTarget(Target::Object(thug)));
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectTargets { .. })
+    ));
+    let decline = Action::FinishEffectSelection;
+    assert_eq!(restore_error(&state, &decline), None);
+    let mut snapshot = serde_json::to_value(&state).unwrap();
+    let history = snapshot["engine"]["event_history"].as_array_mut().unwrap();
+    let offer = history
+        .iter()
+        .position(|row| row.get("ResolutionDrawChoiceOfferedV1").is_some())
+        .expect("a released first Dredge retains its original offer");
+    history.remove(offer);
+    let attempt = history
+        .iter()
+        .find_map(|row| {
+            row.get("EternalOwnedDrawV1")?
+                .get("journal")?
+                .get("DrawAttemptV1")
+        })
+        .unwrap()
+        .clone();
+    history.push(serde_json::json!({
+        "EternalOwnedDrawV1": {"journal": {"GeneratedDrawV1": attempt}}
+    }));
+    let forged = serde_json::from_value(snapshot).unwrap();
+    assert!(restore_error(&forged, &decline)
+        .unwrap()
+        .contains("generator follows its first attempt"));
+}
+
 pub(super) fn without_draw_journal(state: &GameState) -> GameState {
     let mut snapshot = serde_json::to_value(state).unwrap();
     snapshot["engine"]["event_history"]

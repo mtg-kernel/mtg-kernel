@@ -230,6 +230,7 @@ pub(crate) struct AttemptJournal {
     pub first: Option<usize>,
     pub charged: u32,
     pub entered: bool,
+    pub entered_after_attempt: bool,
 }
 
 pub(crate) fn journal_attempts(
@@ -239,6 +240,7 @@ pub(crate) fn journal_attempts(
 ) -> AttemptJournal {
     let mut first = None;
     let mut entered = false;
+    let mut entered_after_attempt = false;
     let mut count = 0;
     for (at, row) in state
         .engine
@@ -257,14 +259,16 @@ pub(crate) fn journal_attempts(
                 // This marker is after any cost, discard, or other generator
                 // and before the first individual draw or replacement.
                 first.get_or_insert(at);
-                entered = true;
+                entered |= count == 0;
+                entered_after_attempt |= count > 0;
             }
             JournalV1::DrawInputBatchV1 {
                 item: owner,
                 path: site,
                 ..
             } if *owner == item && site == path => {
-                entered = true;
+                entered |= count == 0;
+                entered_after_attempt |= count > 0;
             }
             JournalV1::DrawAttemptV1 {
                 item: owner,
@@ -280,6 +284,7 @@ pub(crate) fn journal_attempts(
         first,
         charged: count,
         entered,
+        entered_after_attempt,
     }
 }
 
@@ -292,8 +297,9 @@ pub(crate) fn attempts(
         first,
         charged: count,
         entered,
+        entered_after_attempt,
     } = journal_attempts(state, pending, path);
-    if entered {
+    if entered && !entered_after_attempt {
         return (first, count);
     }
     let before = first.unwrap_or(state.engine.event_history.len());
