@@ -96,6 +96,7 @@ fn fixture_v1(label: &str, base_seed: u64, count: u64) -> FixtureV1 {
             london_keep_offset: None,
             deck_format: None,
             cube_flat_action_contract: false,
+            flat_v9: false,
         })
         .collect();
     FixtureV1 {

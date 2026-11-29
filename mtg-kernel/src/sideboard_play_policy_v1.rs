@@ -2787,9 +2787,9 @@ impl FrozenPlayPolicyV1 {
             fresh.extensions = encoded.v4.extensions;
             fresh.columns_v9 = encoded.columns;
             drop(span);
-            return self
-                .score_owned()
-                .map_err(|error| format!("{error}; decision={decision:?}"));
+            return self.score_owned().map_err(|error| {
+                SelectionErrorV1::Other(format!("{error}; decision={decision:?}"))
+            });
         }
         if let Some(fresh) = &mut self.fresh_successor {
             let span =
