@@ -3396,6 +3396,9 @@ fn validate_physical_spell_cast_origin(
         .as_ref()
         .is_some_and(|pending| pending.spell == item.source)
         || mandatory_cast_cost_v1::linked_placeholder(state, item)?;
+    if is_pending_placeholder && publication.is_some() {
+        return Err("pending spell already has a cast identity receipt".into());
+    }
     // Receipt absence cannot distinguish an old save from an edited current
     // save. Only the pending cast and the private pre-publication check may
     // validate a physical spell without its publication.
@@ -43324,6 +43327,40 @@ mod tests {
         // The genuine offer stays accepted.
         step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert_eq!(state.engine.halted, None);
+    }
+
+    #[test]
+    fn a_pending_cast_cannot_publish_twice() {
+        let mut pending = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut pending, PlayerId::P0, "Chain Lightning");
+        step(&mut pending, Action::CastSpell(chain)).unwrap();
+        let mut finalized = pending.clone();
+        let target = Action::ChooseTarget(Target::Player(PlayerId::P1));
+        step(&mut finalized, target.clone()).unwrap();
+        let (at, _) = authenticated_spell_cast_receipt(&finalized, finalized.stack.last().unwrap())
+            .unwrap()
+            .unwrap();
+        let CommittedEvent::PublishedCastIdentityV1 { mut receipt } =
+            finalized.engine.event_history[at]
+        else {
+            unreachable!();
+        };
+        receipt.spell_cast_history_index = (pending.engine.event_history.len() + 1) as u64;
+        pending
+            .engine
+            .event_history
+            .push(CommittedEvent::PublishedCastIdentityV1 { receipt });
+        pending
+            .engine
+            .event_history
+            .push(CommittedEvent::SpellCast {
+                spell: chain,
+                controller: PlayerId::P0,
+            });
+        assert!(validate_spell_stack_source(&pending, pending.stack.last().unwrap()).is_err());
+        let before = pending.clone();
+        assert!(step(&mut pending, target).is_err());
+        assert_eq!(pending, before);
     }
 
     #[test]
