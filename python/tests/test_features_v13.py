@@ -1,0 +1,92 @@
+"""The staged Cube encoder is additive over the frozen Python contracts."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+import unittest
+
+import torch
+
+from fixtures import legal_actions
+from mtg_kernel_rl import features_v10 as v10, features_v12 as v12, features_v13 as v13
+from test_features_v10 import TENSORS, in_game, pregame
+from test_features_v12 import with_extension
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def staged(count: int, prefix: list[int]) -> tuple[dict, list[dict]]:
+    obs = with_extension(in_game())
+    actor = obs["acting_player"]
+    p = obs["projection"]
+    source = p["battlefield"][0][0]["stable"]
+    obs["substep_index"] = len(prefix)
+    obs["substep_count"] = count
+    p["engine_context"]["current_stage"] = "pending_triggers"
+    p["engine_context"]["pending_triggers"] = [
+        {"source": source, "controller": actor, "kicked": False, "trigger_kind": "triggered_ability"}
+        for _ in range(count)
+    ]
+    candidates = [index for index in range(count) if index not in prefix]
+    actions = [
+        {"schema_version": 5, "selected_index": selected, "stable_id": f"legal-action-v5:{selected}",
+         "display_text": None,
+         "semantic": {"action_kind": v13.NEXT, "actor": actor, "source": source,
+                      "pending_count": count, "ordered_prefix": prefix[:], "trigger_index": occurrence}}
+        for selected, occurrence in enumerate(candidates)
+    ]
+    return obs, actions
+
+
+class SuccessorTests(unittest.TestCase):
+    def test_frozen_v7_source_and_identity(self):
+        descriptor = json.loads((ROOT / "data/flat_policy_v7/feature_contract_v7.json").read_text())
+        self.assertEqual(v10.feature_contract_fingerprint(), descriptor["feature_contract_digest"])
+        self.assertEqual(v10.encoding_contract_fingerprint(), descriptor["feature_encoding_digest"])
+        self.assertEqual(hashlib.sha256((ROOT / descriptor["features_source_path"]).read_bytes()).hexdigest(),
+                         descriptor["features_source_sha256"])
+
+    def test_old_cube_observations_have_identical_tensor_bytes(self):
+        london = [
+            {"schema_version": 5, "selected_index": i, "stable_id": f"legal-action-v5:{i}",
+             "display_text": None,
+             "semantic": {"action_kind": "choose_london_mulligan", "actor": "p0",
+                          "mulligan_count": 0, "mulligan": value}}
+            for i, value in enumerate((False, True))
+        ]
+        for obs, actions in ((with_extension(in_game()), legal_actions()),
+                             (with_extension(pregame()), london)):
+            before = v12.encode_decision(obs, actions)
+            after = v13.encode_decision(obs, actions)
+            self.assertNotEqual(before.schema.contract_digest, after.schema.contract_digest)
+            for name in (*TENSORS, "pairing_node_indices"):
+                self.assertEqual(getattr(before, name).numpy().tobytes(),
+                                 getattr(after, name).numpy().tobytes(), name)
+
+    def test_staged_rows_were_refused_and_256_are_now_encodable(self):
+        obs, actions = staged(256, [])
+        with self.assertRaises(v13.FeatureSchemaError):
+            v12.encode_decision(obs, actions)
+        with self.assertRaises(v13.FeatureSchemaError):
+            v10.encode_decision(v12.split_extension(obs)[0], actions)
+        encoded = v13.encode_decision(obs, actions)
+        self.assertEqual(encoded.action_features.shape[0], 256)
+        self.assertTrue(torch.all(encoded.action_features[:, 26] == 1))
+        self.assertEqual(encoded.action_features[255, 49].item(), 255 / 8)
+        self.assertEqual(encoded.action_features[255, 52:54].tolist(), [255 / 16, 256 / 16])
+        self.assertEqual(encoded.action_ref_action_indices.tolist(), list(range(256)))
+        self.assertEqual(encoded.action_ref_features[-1, -2:].tolist(), [255 / 32, 0])
+
+    def test_same_mask_cannot_mix_ordered_prefixes(self):
+        obs, actions = staged(8, [5, 0])
+        other_obs, other_actions = staged(8, [0, 5])
+        first = v13.encode_decision(obs, actions)
+        second = v13.encode_decision(other_obs, other_actions)
+        self.assertTrue(torch.equal(first.action_features, second.action_features))
+        bad = copy.deepcopy(actions)
+        bad[0] = other_actions[0]
+        with self.assertRaisesRegex(v13.FeatureSchemaError, "exact prefix"):
+            v13.encode_decision(obs, bad)
