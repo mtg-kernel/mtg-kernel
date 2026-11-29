@@ -361,6 +361,31 @@ fn tutor_marker_counts_draws_and_sees_the_draw_of_the_card() {
     );
 }
 
+#[test]
+fn public_mill_follows_the_marker_without_counting_as_a_draw() {
+    for (depth, expected) in [
+        (0, TutorStatusV1::DrawnOrRemoved),
+        (2, TutorStatusV1::Tracked),
+    ] {
+        let mut state = tutored_game_v1(P0, 5);
+        state.flat_v9_history_v1.as_deref_mut().unwrap().tutor[0].depth = depth;
+        let ctx = crate::effect::ExecCtx::no_targets(state.players[0].library[0], P0);
+        crate::effect::execute(
+            &crate::effect::EffectOp::MillCards {
+                player: crate::effect::PlayerRef::Controller,
+                count: 1,
+            },
+            &ctx,
+            &mut state,
+        );
+        assert_eq!(state.players[0].library.len(), 4);
+        let facts = history_v1(&state).facts_v1(&state).tutor[0];
+        assert_eq!(facts.status, expected);
+        assert_eq!(facts.depth, depth.saturating_sub(1));
+        assert_eq!(facts.draws_since, 0);
+    }
+}
+
 /// The ruling's hidden-world test: two worlds with the same public history,
 /// where a private library operation moves the marked card in only one of
 /// them, have the same marker.
