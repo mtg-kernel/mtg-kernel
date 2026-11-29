@@ -43284,8 +43284,17 @@ mod tests {
     fn chain_copy_receipt_survives_infoset_export_restore_and_continue() {
         use crate::infoset_v1::{export_v3, ExportInputV1};
 
-        let mut state = ready_game_in_main1(1);
-        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        let p0 = [card_id_by_name("Chain Lightning").unwrap()];
+        let mut state = GameState::new_from_libraries(
+            &p0,
+            &[],
+            |def| card_def::CARD_DEFS[usize::from(def)].name.to_owned(),
+            1,
+        );
+        state.step = Step::Main1;
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        event::commit(&mut state, ProposedEvent::draw(PlayerId::P0));
+        let chain = state.players[0].hand[0];
         step(&mut state, Action::CastSpell(chain)).unwrap();
         step(
             &mut state,
@@ -43297,10 +43306,6 @@ mod tests {
             Decision::ChooseSpellCopyPayment { spell, .. } if spell == chain
         ));
 
-        let p0 = [
-            card_id_by_name("Mountain").unwrap(),
-            state.objects.get(chain).card_def,
-        ];
         let export = export_v3(&ExportInputV1 {
             state: &state,
             journal: state.observation_journal.notes(),
