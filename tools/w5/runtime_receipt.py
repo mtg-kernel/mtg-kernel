@@ -53,7 +53,8 @@ show. An entry with `fixture: true` is reported as `fixture` and listed under `g
 all values filled, the ruled engine windows, a non-placeholder import hash, and `--cube-pins-sha256` from the
 trusted Gate 1 materialization. The chain can derive later segment pins from that materialization and verified
 update receipts. Production requires `config_segments` in the trusted pins, one ordered record per config with
-`update_start`, exclusive `update_end` and `checkpoint_sha256`, including the native genesis for update zero.
+`update_start`, exclusive `update_end` and `checkpoint_sha256`. At update zero, production verifies the
+native JSON genesis bytes against their pin and requires Adam step zero under portable-math-v1.
 For every resumed start, `previous_update_receipts` maps the decimal start to a pinned native iteration completion
 record. Its output checkpoint and Adam step must equal that segment's checkpoint and absolute start. Production
 also calls the existing `--validate-config` mode of the executable pinned
@@ -323,6 +324,26 @@ def cube_requirements(raw: dict, pins: dict, pool: dict, constants: dict, base: 
     return out
 
 
+def match_genesis_checkpoint(raw: dict) -> bool:
+    segments = raw["schedule"]["config_segments"]
+    if not segments or segments[0]["update_start"] != 0:
+        return bool(segments)
+    pin = raw["per_segment_fields"][0]["initial_source"]["checkpoint"]
+    if not isinstance(pin, dict) or not rp.valid_pin_path(pin):
+        return False
+    try:
+        data = Path(pin["path"]).read_bytes()
+        if sha256_bytes(data) != segments[0]["checkpoint_sha256"]:
+            return False
+        checkpoint = rp.read_cube_json(data)
+    except (OSError, ValueError, rp.ParityError):
+        return False
+    return (isinstance(checkpoint, dict)
+            and checkpoint.get("schema") == "mtg-kernel-expanded-deck-fresh-checkpoint/v1"
+            and checkpoint.get("training_math") == M3_RECIPE["training_math"]
+            and rp.same_json(checkpoint.get("adam_step"), 0))
+
+
 def match_previous_update_receipts(pins: dict, segments: list[dict]) -> bool:
     resumes = {str(segment["update_start"]): segment for segment in segments if segment["update_start"] != 0}
     proofs = pins.get("previous_update_receipts", {})
@@ -432,6 +453,7 @@ def cube_main(args, parser) -> int:
             requirement("gate1.segment_checkpoints", "M3.5 and M3.10", expected_segments, config_segments,
                         all(item["checkpoint_sha256"] not in (None, "0" * 64) for item in config_segments)
                         and rp.same_json(config_segments, expected_segments)
+                        and match_genesis_checkpoint(raw)
                         and match_previous_update_receipts(docs["pins"], config_segments)),
             requirement("gate1.card_identifiers", "M3.4 and M3.10", "valid card database and export identities",
                         [card_db, observed["id_export_sha256"]],
