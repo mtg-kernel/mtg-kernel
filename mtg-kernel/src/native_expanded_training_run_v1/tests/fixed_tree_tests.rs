@@ -262,13 +262,14 @@ fn arithmetic_v2_width128_commits_and_recovers() {
         gae_loss_v1(PregameAdvantageV1::Gae),
         ExpandedUpdateBackendV1::Cpu,
     );
-    let initial = NativePolicyValueTrainStateWideV1::new_wide_v1(
+    let mut initial = NativePolicyValueTrainStateWideV1::new_wide_v1(
         NativePolicyValueNetWideV1::runner_fixed_wide_v1(
             NativePolicyValueModelConfigV1::contract_wide_v1(),
         )
         .unwrap(),
     )
     .unwrap();
+    initial.set_training_math_dims_v1(TrainingMathV1::PortableV1);
     let bytes = encode_w_state_v1(&initial).unwrap();
     let path = config
         .initial_source

@@ -76,12 +76,14 @@ pub(super) const W_LEARNER_NET8_REFUSAL_V1: &str =
     "a wide (net-8w128) learner source loads only through the wide learner paths (Collect, \
      CollectParallel, Update, UpdatePrepared and inference); this command is net-8's";
 
-/// The wide train-state container: this magic, then `u32` version 1, the
+/// The wide train-state container: this magic, then its `u32` arithmetic version, the
 /// `u32` scorer-bias anchor bits, the `u64` Adam step (all little-endian),
 /// then the wide payload (`encode_native_train_state_payload_wide_v1`:
 /// parameters, first and second moments, f32le, no header).
 pub const W_STATE_MAGIC_V1: &[u8; 8] = b"MTGW128\0";
 const W_STATE_VERSION_V1: u32 = 1;
+/// The same tensor payload with the portable arithmetic_v2 learner identity.
+const W_STATE_PORTABLE_ARITHMETIC_V2: u32 = 2;
 const W_STATE_HEADER_BYTES_V1: usize = 24;
 
 /// Encodes a wide train state as its container.
@@ -92,7 +94,11 @@ pub(crate) fn encode_w_state_v1(
     let payload = encode_native_train_state_payload_wide_v1(&snapshot).map_err(err)?;
     let mut bytes = Vec::with_capacity(W_STATE_HEADER_BYTES_V1 + payload.bytes.len());
     bytes.extend_from_slice(W_STATE_MAGIC_V1);
-    bytes.extend_from_slice(&W_STATE_VERSION_V1.to_le_bytes());
+    let version = match state.training_math_dims_v1() {
+        TrainingMathV1::PlatformLibm => W_STATE_VERSION_V1,
+        TrainingMathV1::PortableV1 => W_STATE_PORTABLE_ARITHMETIC_V2,
+    };
+    bytes.extend_from_slice(&version.to_le_bytes());
     bytes.extend_from_slice(&snapshot.scorer_bias_anchor_bits.to_le_bytes());
     bytes.extend_from_slice(&snapshot.adam_step.to_le_bytes());
     bytes.extend_from_slice(&payload.bytes);
@@ -108,10 +114,11 @@ pub(crate) fn decode_w_state_v1(bytes: &[u8]) -> Result<NativePolicyValueTrainSt
         "not a wide (net-8w128) train-state container",
     )?;
     let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    ensure(
-        word(8) == W_STATE_VERSION_V1,
-        "unknown wide train-state container version",
-    )?;
+    let math = match word(8) {
+        W_STATE_VERSION_V1 => TrainingMathV1::PlatformLibm,
+        W_STATE_PORTABLE_ARITHMETIC_V2 => TrainingMathV1::PortableV1,
+        _ => return Err("unknown wide train-state container version".into()),
+    };
     let anchor = word(12);
     let adam_step = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
     let decoded = decode_native_train_state_payload_wide_v1(
@@ -129,9 +136,10 @@ pub(crate) fn decode_w_state_v1(bytes: &[u8]) -> Result<NativePolicyValueTrainSt
     template
         .replace_parameter_snapshot_wide_v1(&decoded.snapshot.parameters)
         .map_err(err)?;
-    let state =
+    let mut state =
         NativePolicyValueTrainStateWideV1::from_snapshot_wide_v1(template, &decoded.snapshot)
             .map_err(err)?;
+    state.set_training_math_dims_v1(math);
     ensure(
         encode_w_state_v1(&state)? == bytes,
         "wide train-state container is not its state's encoding",
@@ -360,7 +368,7 @@ fn load_w_fresh_v1(
             && policy.input_contract_v1().is_none(),
         "a wide learner's shell must load with the plain FlatV4 identity",
     )?;
-    let (mut state, state_sha256, checkpoint) = match &source.checkpoint {
+    let (state, state_sha256, checkpoint) = match &source.checkpoint {
         None => {
             ensure(inputs.is_none(), "update requires checkpoint")?;
             let (initial, initial_sha256) = decode_pinned_w_state_v1(&member.initial, fresh)?;
@@ -403,12 +411,12 @@ fn load_w_fresh_v1(
     };
     if let Some(record) = &checkpoint {
         ensure(
-            record.arithmetic.is_some() == !record.training_math.is_platform_libm(),
+            record.arithmetic.is_none() == record.training_math.is_platform_libm()
+                && record.training_math == state.training_math_dims_v1(),
             "wide checkpoint arithmetic and math differ",
         )?;
-        policy.set_training_math_v1(record.training_math);
-        state.set_training_math_dims_v1(record.training_math);
     }
+    policy.set_training_math_v1(state.training_math_dims_v1());
     policy.install_wide_model_v1(Arc::new(state.model_v1().clone()))?;
     Ok(LoadedWV1 {
         policy,
@@ -507,15 +515,11 @@ pub(super) fn collection_learner_v1(
         collection_sampler.is_legacy(),
         "a wide learner collects with the legacy sampler; the line (b) sampler is refused",
     )?;
-    let mut loaded = load_w_v1(source, None)?;
+    let loaded = load_w_v1(source, None)?;
     ensure(
-        loaded
-            .checkpoint
-            .as_ref()
-            .is_none_or(|record| record.training_math == training_math),
-        "wide collection math differs from checkpoint",
+        loaded.state.training_math_dims_v1() == training_math,
+        "wide collection math differs from the pinned state",
     )?;
-    loaded.policy.set_training_math_v1(training_math);
     let identity = w_identity_v1(source, &loaded.policy, &loaded.state, &loaded.state_sha256)?;
     let state_hash = identity.state_sha256.clone();
     Ok((
@@ -633,7 +637,7 @@ pub(super) fn execute_w_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     } = inputs;
     backward_execution.validate_source_arithmetic(&source)?;
     let LoadedWV1 {
-        mut policy,
+        policy,
         mut state,
         state_sha256: before,
         checkpoint,
@@ -644,8 +648,10 @@ pub(super) fn execute_w_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
             "wide continuation must keep the lineage's gamma and lambda",
         )?;
     }
-    policy.set_training_math_v1(training_math);
-    state.set_training_math_dims_v1(training_math);
+    ensure(
+        state.training_math_dims_v1() == training_math,
+        "wide update math differs from the pinned state",
+    )?;
     let identity = w_identity_v1(&source, &policy, &state, &before)?;
     let learner = ExpandedSeatBehaviorV1 {
         source: source.clone(),

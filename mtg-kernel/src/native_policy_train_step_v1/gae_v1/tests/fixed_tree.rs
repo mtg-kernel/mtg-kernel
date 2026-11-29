@@ -445,7 +445,6 @@ fn arithmetic_v2_all_32_worker_counts() {
     let batch = physical_groups(&steps);
     let mut start = NativePolicyValueTrainStateV1::new_v1(base).unwrap();
     start.set_training_math_v1(TrainingMathV1::PortableV1);
-    let mut expected = None;
     for workers in 1..=32 {
         let mut cpu = start.clone();
         let result = fixed_tree_step(&mut cpu, &batch, workers).unwrap();
@@ -463,11 +462,9 @@ fn arithmetic_v2_all_32_worker_counts() {
         hash.update(result.loss.to_le_bytes());
         hash.update(cpu.state_sha256_v1().unwrap());
         let observed = format!("{:x}", hash.finalize());
-        if let Some(reference) = &expected {
-            assert_eq!(reference, &observed, "{workers} workers");
-        } else {
-            eprintln!("arithmetic_v2 all-32 fingerprint {observed}");
-            expected = Some(observed);
-        }
+        assert_eq!(
+            observed, "d022cce64d64f2f3ce32fd4e3aef608a813517e917a59369748100222d85b5a4",
+            "{workers} workers"
+        );
     }
 }

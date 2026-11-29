@@ -2716,7 +2716,7 @@ fn bind_opponent_math_v1(
     policy: &mut FrozenPlayPolicyV1,
     math: TrainingMathV1,
 ) -> Result<(), String> {
-    if source.checkpoint.is_some() {
+    if source.checkpoint.is_some() || source.w_learner.is_some() {
         ensure(
             policy.training_math_v1() == math,
             "opponent checkpoint training math differs from the command's",

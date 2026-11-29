@@ -433,6 +433,10 @@ fn wide_state_container_round_trips_and_refuses_other_bytes() {
     assert!(decode_w_state_v1(&bad).is_err());
     let mut version = bytes.clone();
     version[8] = 2;
+    let portable = decode_w_state_v1(&version).unwrap();
+    assert_eq!(portable.training_math_dims_v1(), TrainingMathV1::PortableV1);
+    assert_eq!(encode_w_state_v1(&portable).unwrap(), version);
+    version[8] = 3;
     assert!(decode_w_state_v1(&version).is_err());
     assert!(decode_w_state_v1(&bytes[..bytes.len() - 4]).is_err());
 }
