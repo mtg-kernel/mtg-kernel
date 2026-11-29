@@ -381,15 +381,20 @@ impl HarnessSurfaceV1 {
     /// Drives `engine::advance_until_decision`, silently auto-resolving
     /// every window the reference harness never asks about (recording a
     /// [`Suppression`] for each), and returns the next decision actually
-    /// worth surfacing.
+    /// worth surfacing. One call is one decision-driver call, bounded as a
+    /// whole by `step_bound_v1`.
     pub fn next_decision(&mut self, state: &mut GameState) -> SurfaceDecision {
+        crate::step_bound_v1::drive(state, |state| self.next_decision_inner(state))
+    }
+
+    fn next_decision_inner(&mut self, state: &mut GameState) -> SurfaceDecision {
         loop {
             if let Some(sd) = self.next_blockers_subdecision() {
                 return sd;
             }
 
             let before = state.state_hash();
-            let decision = engine::advance_until_decision(state);
+            let decision = engine::advance_until_decision_in_driver_v1(state);
 
             match &decision {
                 Decision::CastSpellOrPass {

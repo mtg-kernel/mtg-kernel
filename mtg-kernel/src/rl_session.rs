@@ -878,6 +878,8 @@ mod soul_shackled_zombie_v13;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod stack_size_cap_v1_tests;
 pub(crate) use soul_shackled_zombie_v13::context_for_akroma_v40 as akroma_zombie_context_v40;
+#[cfg(test)]
+mod step_bound_v1_tests;
 pub mod variable_cast_v1;
 #[cfg(test)]
 pub(crate) use flat_action_v3::{
