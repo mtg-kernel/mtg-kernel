@@ -947,6 +947,12 @@ pub enum UnsupportedMechanic {
     /// play). The source is the source of the first item beyond the cap.
     /// Appended to preserve prior unsupported-state discriminants.
     StackSizeCapExceeded,
+    /// One decision-driver call took more than `step_bound_v1::STEP_BOUND_V1`
+    /// internal steps (advance-loop passes plus committed events) without
+    /// reaching a decision: the engine is repeating work. The source is the
+    /// item being processed (`step_bound_v1`). Appended to preserve prior
+    /// unsupported-state discriminants.
+    StepBoundExceeded,
 }
 
 /// Applies a session's optional `max_stack_objects` cap to a decision leaving
@@ -16871,7 +16877,18 @@ fn native_validation_stage<T, E>(_stage: &'static str, result: Result<T, E>) -> 
 /// state-based actions that set `has_lost` and then fall through to a later
 /// decision in the same pass (issue #433). Default rules keep that
 /// historical transition.
+///
+/// One call is one decision-driver call: its internal work is bounded by
+/// `step_bound_v1`. The harness surfaces, which may answer several engine
+/// decisions themselves before returning one, bound their whole call instead
+/// and use `advance_until_decision_in_driver_v1`.
 pub fn advance_until_decision(state: &mut GameState) -> Decision {
+    crate::step_bound_v1::drive(state, advance_until_decision_in_driver_v1)
+}
+
+/// [`advance_until_decision`] inside an enclosing driver call, whose step
+/// budget it continues.
+pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Decision {
     use crate::full_text_v1::{donor_refusal_at, DonorCheckSiteV1};
 
     // A game drawn by a mandatory loop (104.4b) is over: no automatic work
@@ -17219,6 +17236,17 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
     }
     refresh_face_down_lookers(state);
     loop {
+        // Every pass counts against the driver call's step budget.
+        if let Some(decision) = crate::step_bound_v1::pass(state) {
+            return decision;
+        }
+        #[cfg(test)]
+        if crate::step_bound_v1::injected_loop_v1(
+            state,
+            crate::step_bound_v1::InjectedLoopV1::AdvancePass,
+        ) {
+            continue;
+        }
         if let Some(decision) = crate::graveyard_order_v1::paused_decision(state) {
             return decision;
         }
@@ -22122,6 +22150,12 @@ fn validate_trigger_placement_group(state: &GameState) -> Result<(), String> {
 /// Place a checkpoint's triggers in APNAP order, pausing for its choices.
 fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
     loop {
+        // Placing triggers can collect more without returning to the advance
+        // loop, so each placement pass counts against the driver call's step
+        // budget (`step_bound_v1`).
+        if let Some(decision) = crate::step_bound_v1::pass(state) {
+            return Some(decision);
+        }
         if state.engine.pending_triggers.is_empty() {
             // CR 603.3b: targets announced during placement can generate
             // immediate captures and event-matched triggers (such as Ward).

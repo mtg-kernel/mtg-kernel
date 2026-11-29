@@ -489,3 +489,8 @@ fn v9_conversion_keeps_the_v8_state_and_its_function() {
     assert!(convert_v8_snapshot_to_v9_v1(&net8).is_err());
     assert!(convert_v8_snapshot_to_v9_v1(&child).is_err());
 }
+
+/// Arm E on the FlatV9 net (M2 T8b); a child module so it reuses this
+/// module's synthetic FlatV9 decisions.
+#[path = "v9_card_projection_e1_tests.rs"]
+mod card_projection_e1;
