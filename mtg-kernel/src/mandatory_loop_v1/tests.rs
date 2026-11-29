@@ -91,7 +91,7 @@ fn stack_item_ids_hash_by_age_only_under_the_guard() {
                 plain_hash(&Some(7u64.wrapping_sub(10)))
             );
         }
-        assert_eq!(plain_hash(&StackItemId(17)), plain_hash(&7u64));
+        assert_eq!(plain_hash(&StackItemId(17)), plain_hash(&Some(7u64)));
     }
     assert_eq!(plain_hash(&StackItemId(7)), plain_hash(&7u64));
 }
