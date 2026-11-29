@@ -759,7 +759,18 @@ jobs:
           # the test build and the small targets.
           cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures -- -D warnings
-          python python/tools/run_rust_lib_filters.py --features eternal-fixtures card_def:: issue567_ has_a_fixed_seat_human_prompt full_text_v1::tests:: graveyard_order_v1::tests:: premodern_ordered_public_v1:: eternal_actor_ eternal_cost_choice_v1:: two_forty_card_cube_decks cube_draft_build_v1:: flat_policy_v6:: flat_v9_history_v1:: native_flat_tensorizer_v9:: flat_v9_portable_arm_e_checkpoint_roundtrips
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures card_def:: issue567_ has_a_fixed_seat_human_prompt full_text_v1::tests:: graveyard_order_v1::tests:: premodern_ordered_public_v1:: eternal_actor_ eternal_cost_choice_v1:: two_forty_card_cube_decks cube_draft_build_v1:: flat_policy_v6:: flat_v9_history_v1:: native_flat_tensorizer_v9:: rl::cube_flat_observation_tests:: flat_v9_portable_arm_e_checkpoint_roundtrips
+
+      - name: Check FlatV9 Cube Rust to Python parity
+        if: matrix.group == 'eternal' && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check uv==0.11.29
+          uv sync --locked --extra test
+          export MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT="$PWD/flat-v9-cube-parity.json"
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures flat_v9_reads_cube_shroud_and_the_extra_turn_schedule
+          test -s "$MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT"
+          PYTHONPATH=python:python/tests uv run --no-sync python -m unittest -v test_features_v12.RustParityTests.test_cube_rust_cases_match_bit_for_bit
 
       # The library tests and all other targets are disjoint, so the two
       # halves of the workspace suite run as parallel jobs: this group runs
