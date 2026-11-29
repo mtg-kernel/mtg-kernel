@@ -42,21 +42,22 @@ parent and keep the same fixed-opponent lineage and slot schedule. The
 treatment converts the learner and every fixed opponent with the versioned
 converter. Keep the seed namespace separate from the delay ladder and all prior
 training. Derive seed roots from the first eight little-endian bytes of
-SHA-256 of `q3c-step-e-nsd-v1/train/<0..15>`, with the high bit cleared.
+SHA-256 of `q3c-step-e-nsd-v1/train/<0..15>` shifted right one bit. Derive
+each scheduled seed the same way from the namespace, root, zero-based update
+and zero-based slot separated by slashes.
 Freeze and hash all scheduled games and the matching seed map before training.
 Use the same record format in both arms.
 
-For each seed, prepare the two native configs from the frozen schedule and
-write the original and converted source pins. The preparation command runs only
-conversion and native config validation. Set `--updates` to the count in the
-frozen seed config. The resulting configs are the inputs to the existing
-guarded native trainer:
+For each seed, prepare the two native configs from the frozen schedule template
+and write the original and converted source pins. The preparation command runs
+conversion and native config validation. The resulting configs are the inputs to
+the existing guarded native trainer.
 
 ```sh
 python3 python/tools/no_state_digest_scratch_v1.py prepare \
-  --config "$FROZEN_SEED_CONFIG" --config-sha256 "$FROZEN_SEED_CONFIG_SHA256" \
+  --config "$FROZEN_TEMPLATE" --config-sha256 "$FROZEN_TEMPLATE_SHA256" \
   --converter "$CONVERTER" --trainer "$TRAINER" --scratch "$FRESH_PAIR" \
-  --updates "$CONFIG_UPDATES" --record-format v1
+  --seed-index "$SEED_INDEX" --updates 16 --record-format v1
 ```
 
 At the frozen endpoint, read each arm against one common frozen independent

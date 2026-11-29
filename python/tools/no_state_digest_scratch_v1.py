@@ -98,6 +98,20 @@ def entered(args):
     return config
 
 
+def seed_schedule(config, index):
+    namespace = f"q3c-step-e-nsd-v1/train/{index}"
+    root_seed = int.from_bytes(hashlib.sha256(namespace.encode()).digest()[:8], "little") >> 1
+    seeds = set()
+    for update, row in enumerate(config["iterations"]):
+        for slot, scheduled in enumerate(row["episodes"]):
+            key = f"{namespace}/{root_seed}/{update}/{slot}"
+            seed = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "little") >> 1
+            require(seed not in seeds, "training schedule seed collision")
+            seeds.add(seed)
+            scheduled["episode"]["seed"] = seed
+    return root_seed
+
+
 def document(path):
     payload = path.read_bytes()
     if payload.startswith(b"\x28\xb5\x2f\xfd"):
@@ -133,9 +147,12 @@ def snapshot(root, config, *, opponent_models=None):
                 started = time.monotonic()
                 episode = document(path)
                 require(episode["episode"]["id"] == expected["episode"]["id"], "slot order differs")
+                require(episode["input_contract"] == collection["input_contract"]
+                        and episode["behavior_state_sha256"] == update["before_state_sha256"],
+                        "trajectory contract or learner behavior differs")
                 if expected["opponent"]["kind"] == "fixed":
-                    physical_seat = 1 - expected["episode"]["learner_seat"]
-                    behavior = episode["seat_behaviors"][physical_seat]
+                    learner_seat = expected["episode"]["learner_seat"]
+                    behavior = episode["seat_behaviors"][1 - learner_seat]
                     opponent = by_id[expected["opponent"]["id"]]
                     require(behavior["source"] == opponent, "fixed-opponent source pin differs")
                     model = behavior["identity"]["model"]
@@ -143,10 +160,17 @@ def snapshot(root, config, *, opponent_models=None):
                             and model["model_parameter_sha256"] ==
                             opponent_models[opponent["play_import"]["sha256"]],
                             "fixed-opponent installed model or contract differs")
+                else:
+                    require(expected["opponent"]["kind"] == "current"
+                            and episode["episode"].get("opponent") is None
+                            and "seat_behaviors" not in episode,
+                            "current-self opponent behavior differs")
                 provenance_wall += time.monotonic() - started
+    manifest = read(root / "run.json")
     return {"artifacts": files, "state_pairs": states, "collection_initialization_seconds": source_wall,
             "guard_seconds": time.monotonic() - guard_started - provenance_wall,
-            "provenance_seconds": provenance_wall}
+            "provenance_seconds": provenance_wall, "git_commit": manifest["git_commit"],
+            "tracked_tree_sha256": manifest["tracked_tree_sha256"]}
 
 
 def run_arm(args, config, root, label, *, recover=False, opponent_models=None, trainer=None):
@@ -172,9 +196,14 @@ def run_arm(args, config, root, label, *, recover=False, opponent_models=None, t
                 child.wait(timeout=10)
             require(child.returncode == -signal.SIGKILL and not (stage / "collection.json").exists(),
                     "kill did not interrupt a staged batch")
-    meter = timed(command, root / f"{label}.log")
+    log = root / f"{label}.log"
+    meter = timed(command, log)
     require(meter["exit"] == 0, f"trainer failed: {label}.log")
     observed = snapshot(output, config, opponent_models=opponent_models)
+    with log.open() as stream:
+        events = (json.loads(line) for line in stream if line.startswith('{"adam_step"'))
+        observed["scheduler"] = [event["scheduler_timing"] for event in events if "scheduler_timing" in event]
+    require(len(observed["scheduler"]) == len(config["iterations"]), "scheduler timing is incomplete")
     games = len(config["iterations"]) * 120
     observed["meter"] = meter | {"committed_games": games, "cpu_seconds_per_game":
         (meter["user_seconds"] + meter["system_seconds"]) / games,
@@ -244,20 +273,28 @@ def main():
     parser.add_argument("--actors", type=int, default=12)
     parser.add_argument("--preparers", type=int, default=12)
     parser.add_argument("--cpus", type=lambda value: [int(x) for x in value.split(",")])
+    parser.add_argument("--seed-index", type=int, choices=range(16))
     args = parser.parse_args()
     require(bool(args.legacy_trainer) == bool(args.legacy_sha256), "legacy binary requires a pin")
     root = args.scratch.resolve()
     if args.mode == "bench":
         require(sorted(os.sched_getaffinity(0)) == args.cpus, "guest affinity differs from guarded claim")
+        require(args.seed_index is None, "benchmark must preserve the archived seeds")
     legacy = entered(args)
+    root_seed = seed_schedule(legacy, args.seed_index) if args.seed_index is not None else None
     root.mkdir()
     converted, receipts = convert(legacy, root, args.converter.resolve(strict=True))
     write(root / "conversions.json", receipts)
     if args.mode == "prepare":
+        pins = {}
         for name, config in (("legacy", legacy), ("converted", converted)):
             path = root / f"{name}.json"
             write(path, dict(config, output_directory=str(root / name)))
             subprocess.run([str(args.trainer), "--validate-config", str(path)], check=True)
+            pins[name] = {"path": str(path), "sha256": sha(path)}
+        write(root / "prepared.json", {"configs": pins, "seed_index": args.seed_index,
+                                       "root_seed": root_seed, "trainer_sha256": sha(args.trainer),
+                                       "converter_sha256": sha(args.converter)})
     else:
         bench(args, legacy, converted, root, receipts)
 
