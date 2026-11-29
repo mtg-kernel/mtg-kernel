@@ -323,78 +323,73 @@ fn attach_v1(
     enabled.card_semantics = Some(semantics.section_v1());
     enabled.state_sha256 = checkpoint_hash_v1(&tensor_hash, enabled.card_semantics.as_ref())?;
     let bytes = serde_json::to_vec(&enabled).map_err(err)?;
-    // Claim the output directory atomically (an existing one is refused,
-    // never replaced) and make its entry durable. Inside it, publish a
-    // verification copy, read it back through the normal loader, and only
-    // then publish the final checkpoint by an atomic no-replace move with a
-    // parent sync. Any failure removes the claimed directory, so nothing is
-    // left behind and a retry is not refused; a cleanup failure is reported
-    // with its path.
-    let parent = output_directory
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or("attach output directory needs a parent")?;
-    let parent = crate::durable_publication_v1::capture_existing_publication_parent_v1(parent)
-        .map_err(|error| error.to_string())?;
-    match fs::create_dir(output_directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err("output directory already exists".into())
-        }
-        Err(error) => return Err(err(error)),
-    }
-    let published = (|| -> Result<PinnedFileV1, String> {
-        crate::durable_publication_v1::sync_parent_namespace_v1(&parent)
+    // Write and verify the checkpoint in a fresh hidden staging directory
+    // beside the output, then publish the verified directory with one atomic
+    // no-replace move and a parent sync. The output never exists unverified
+    // and is never replaced (an existing one, even empty, is refused); an
+    // interrupted attach leaves only its staging directory, so a retry is
+    // not refused. A failure removes the staging directory and syncs the
+    // parent; a cleanup failure is reported with its path.
+    let paths = AttachPathsV1::new_v1(output_directory)?;
+    ensure(
+        !output_directory.exists(),
+        "output directory already exists",
+    )?;
+    let parent =
+        crate::durable_publication_v1::capture_existing_publication_parent_v1(&paths.parent)
             .map_err(|error| error.to_string())?;
-        let verify = publish_json_bytes_v1(output_directory, ATTACH_VERIFY_FILE_V1, &bytes)?;
+    let stage_name = attach_stage_name_v1();
+    let stage = paths.parent.join(&stage_name);
+    fs::create_dir(&stage).map_err(|error| format!("{}: {error}", stage.display()))?;
+    let published = (|| -> Result<String, String> {
+        let staged = publish_json_bytes_v1(&stage, ATTACH_OUTPUT_FILE_V1, &bytes)?;
         #[cfg(test)]
-        if FAIL_ATTACH_READBACK_FOR_TEST.with(std::cell::Cell::get) {
+        if ATTACH_HOOK_FOR_TEST.with(std::cell::Cell::get) == AttachHookV1::FailReadback {
             return Err("injected attach readback failure".into());
         }
-        let back = readback_v1(source, &verify, Some(card_semantics))?;
+        let back = readback_v1(source, &staged, Some(card_semantics))?;
         ensure(
             same_tensors_v1(&saved, &back) && back.card_semantics == enabled.card_semantics,
             "attach readback differs",
         )?;
-        let output =
-            crate::durable_publication_v1::capture_existing_publication_parent_v1(output_directory)
-                .map_err(|error| error.to_string())?;
-        let expectation =
-            crate::durable_publication_v1::DurableFileExpectationV1::from_bytes(&bytes)
-                .map_err(|error| error.to_string())?;
-        let receipt = crate::durable_move_publication_v2::publish_immutable_file_by_move_v2(
-            &output,
-            ATTACH_STAGE_FILE_V1,
-            ATTACH_OUTPUT_FILE_V1,
-            &bytes,
-            expectation,
-        )
-        .map_err(|error| error.to_string())?;
-        fs::remove_file(&verify.path)
-            .map_err(|error| format!("{}: {error}", verify.path.display()))?;
-        crate::durable_publication_v1::sync_parent_namespace_v1(&output)
-            .map_err(|error| error.to_string())?;
-        ensure(
-            receipt.final_path().file_name() == Some(std::ffi::OsStr::new(ATTACH_OUTPUT_FILE_V1))
-                && hex(&receipt.sha256()) == verify.sha256,
-            "attach published an unexpected file",
-        )?;
-        Ok(PinnedFileV1 {
-            path: output_directory.join(ATTACH_OUTPUT_FILE_V1),
-            sha256: verify.sha256,
-        })
-    })();
-    let on = match published {
-        Ok(on) => on,
-        Err(error) => {
-            return Err(match fs::remove_dir_all(output_directory) {
-                Ok(()) => error,
-                Err(cleanup) => format!(
-                    "{error}; cleanup of {} also failed: {cleanup}",
-                    output_directory.display()
-                ),
-            })
+        #[cfg(test)]
+        if ATTACH_HOOK_FOR_TEST.with(std::cell::Cell::get) == AttachHookV1::CompeteBeforeMove {
+            fs::create_dir(output_directory).map_err(err)?;
         }
+        crate::durable_move_publication_v2::publish_directory_by_move_no_replace_v2(
+            &parent,
+            std::ffi::OsStr::new(&stage_name),
+            &paths.name,
+        )
+        .map_err(|error| {
+            if error.kind()
+                == crate::durable_publication_v1::DurablePublicationErrorKindV1::FinalCollision
+            {
+                "output directory already exists".to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
+        Ok(staged.sha256)
+    })();
+    let sha256 = match published {
+        Ok(sha256) => sha256,
+        Err(error) => {
+            let cleanup = fs::remove_dir_all(&stage)
+                .map_err(|cleanup| format!("cleanup of {} failed: {cleanup}", stage.display()))
+                .and_then(|()| {
+                    crate::durable_publication_v1::sync_parent_namespace_v1(&parent)
+                        .map_err(|sync| format!("cleanup parent sync failed: {sync}"))
+                });
+            return Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; {cleanup}"),
+            });
+        }
+    };
+    let on = PinnedFileV1 {
+        path: output_directory.join(ATTACH_OUTPUT_FILE_V1),
+        sha256,
     };
     Ok(
         json!({"card_semantics":on, "binding": semantics.binding_v1(),
@@ -404,16 +399,61 @@ fn attach_v1(
 
 /// The checkpoint file `attach` writes in its output directory.
 const ATTACH_OUTPUT_FILE_V1: &str = "card_semantics.json";
-/// The verification copy `attach` reads back before publishing; removed
-/// after the final checkpoint is published.
-const ATTACH_VERIFY_FILE_V1: &str = "verify.json";
-/// The staging name of the final no-replace move.
-const ATTACH_STAGE_FILE_V1: &str = ".card_semantics.json.stage";
+/// Prefix of `attach`'s hidden staging directories beside the output. One
+/// left by an interrupted attach is never reused and may be deleted by hand.
+const ATTACH_STAGE_PREFIX_V1: &str = ".cse1-attach-";
+
+/// Where `attach` publishes: the output's parent (`.` for a single-component
+/// output) and its final component.
+#[derive(Debug, PartialEq, Eq)]
+struct AttachPathsV1 {
+    parent: PathBuf,
+    name: std::ffi::OsString,
+}
+
+impl AttachPathsV1 {
+    fn new_v1(output_directory: &Path) -> Result<Self, String> {
+        let name = output_directory
+            .file_name()
+            .ok_or("attach output directory needs a final path component")?
+            .to_owned();
+        let parent = match output_directory.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        Ok(Self { parent, name })
+    }
+}
+
+/// A staging name no earlier attempt used: the prefix, the process id and
+/// a process-wide counter with the wall clock (short, so output names near
+/// the component-length limit still work).
+fn attach_stage_name_v1() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "{ATTACH_STAGE_PREFIX_V1}{}-{}-{nanos:x}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachHookV1 {
+    None,
+    /// Fails after the staged publication, before readback.
+    FailReadback,
+    /// Creates an empty output directory just before the final move.
+    CompeteBeforeMove,
+}
 
 #[cfg(test)]
 thread_local! {
-    /// Fails `attach` after its verification copy is published, before readback.
-    static FAIL_ATTACH_READBACK_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ATTACH_HOOK_FOR_TEST: std::cell::Cell<AttachHookV1> = const { std::cell::Cell::new(AttachHookV1::None) };
 }
 
 #[derive(Deserialize)]
@@ -1569,42 +1609,92 @@ mod tests {
         }
         assert!(attach_json_v1(&v9, &config, &root.join("attached")).is_err());
 
-        // A failure after the verification copy is published leaves no
-        // output directory, and a retry succeeds.
-        let retried = root.join("retried");
-        FAIL_ATTACH_READBACK_FOR_TEST.with(|fail| fail.set(true));
-        let failed = attach_json_v1(&v9, &config, &retried);
-        FAIL_ATTACH_READBACK_FOR_TEST.with(|fail| fail.set(false));
-        assert_eq!(failed.unwrap_err(), "injected attach readback failure");
-        let leftovers = |root: &Path| -> Vec<String> {
-            fs::read_dir(root)
+        // Entries of `root` other than the fixture's: outputs and stages.
+        let entries = |root: &Path, prefix: &str| -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(root)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("retried"))
-                .collect()
+                .filter(|name| name.starts_with(prefix))
+                .collect();
+            names.sort();
+            names
         };
-        assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+        let with_hook = |hook: AttachHookV1, output: &Path| {
+            ATTACH_HOOK_FOR_TEST.with(|cell| cell.set(hook));
+            let result = attach_json_v1(&v9, &config, output);
+            ATTACH_HOOK_FOR_TEST.with(|cell| cell.set(AttachHookV1::None));
+            result
+        };
+        // A failure after the staged publication leaves no output and no
+        // stage (the parent is synced after cleanup).
+        let retried = root.join("retried");
+        assert_eq!(
+            with_hook(AttachHookV1::FailReadback, &retried).unwrap_err(),
+            "injected attach readback failure"
+        );
+        assert!(entries(&root, "retried").is_empty());
+        assert!(entries(&root, ATTACH_STAGE_PREFIX_V1).is_empty());
+        // A stage left by an interrupted attach (here planted by hand) blocks
+        // nothing: each attempt stages under a fresh name.
+        let interrupted = root.join(format!("{ATTACH_STAGE_PREFIX_V1}interrupted"));
+        fs::create_dir(&interrupted).unwrap();
         let ok = attach_json_v1(&v9, &config, &retried).unwrap();
         assert_eq!(
             ok["card_semantics"]["path"],
             json!(retried.join("card_semantics.json"))
         );
-        assert_eq!(leftovers(&root), ["retried"]);
-        // Only the final checkpoint remains: no verification copy or stage.
-        let published: Vec<String> = fs::read_dir(&retried)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(published, ["card_semantics.json"]);
-        // A competing empty output directory is refused, never replaced.
-        let competing = root.join("competing");
-        fs::create_dir(&competing).unwrap();
+        assert_eq!(entries(&root, "retried"), ["retried"]);
         assert_eq!(
-            attach_json_v1(&v9, &config, &competing).unwrap_err(),
-            "output directory already exists"
+            entries(&root, ATTACH_STAGE_PREFIX_V1),
+            [format!("{ATTACH_STAGE_PREFIX_V1}interrupted")]
         );
-        assert!(competing.is_dir());
-        assert_eq!(fs::read_dir(&competing).unwrap().count(), 0);
+        assert_eq!(entries(&retried, ""), ["card_semantics.json"]);
+        // A competing empty output directory is refused, never replaced:
+        // present before attach, or created just before its final move.
+        for (label, hook) in [
+            ("competing-before", AttachHookV1::None),
+            ("competing-at-move", AttachHookV1::CompeteBeforeMove),
+        ] {
+            let competing = root.join(label);
+            if hook == AttachHookV1::None {
+                fs::create_dir(&competing).unwrap();
+            }
+            assert_eq!(
+                with_hook(hook, &competing).unwrap_err(),
+                "output directory already exists",
+                "{label}"
+            );
+            assert!(competing.is_dir(), "{label}");
+            assert_eq!(fs::read_dir(&competing).unwrap().count(), 0, "{label}");
+            assert_eq!(
+                entries(&root, ATTACH_STAGE_PREFIX_V1),
+                [format!("{ATTACH_STAGE_PREFIX_V1}interrupted")],
+                "{label}"
+            );
+        }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A single-component output publishes beneath `.`, under the caller's
+    /// spelling; an output without a final component is refused.
+    #[test]
+    fn attach_paths_take_dot_for_a_single_component_output() {
+        assert_eq!(
+            AttachPathsV1::new_v1(Path::new("attached")).unwrap(),
+            AttachPathsV1 {
+                parent: PathBuf::from("."),
+                name: "attached".into(),
+            }
+        );
+        assert_eq!(
+            AttachPathsV1::new_v1(Path::new("runs/attached")).unwrap(),
+            AttachPathsV1 {
+                parent: PathBuf::from("runs"),
+                name: "attached".into(),
+            }
+        );
+        assert!(AttachPathsV1::new_v1(Path::new("/")).is_err());
+        assert!(AttachPathsV1::new_v1(Path::new("runs/..")).is_err());
+        assert_ne!(attach_stage_name_v1(), attach_stage_name_v1());
     }
 }

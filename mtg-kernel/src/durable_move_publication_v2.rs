@@ -454,6 +454,49 @@ fn publish_file_by_move_with_hook_v2(
     Ok(PublishedMoveV2 { final_path })
 }
 
+/// Moves the caller's fully written stage directory `stage_name` to the
+/// absent `final_name`, both single components beneath `parent`, with the
+/// platform's no-replace rename (the operation immutable file publication
+/// uses: `MoveFileExW` write-through without replace,
+/// `renameat2(RENAME_NOREPLACE)` or `renamex_np(RENAME_EXCL)`), then syncs the
+/// parent namespace. Any existing final, even an empty directory, is a
+/// [`DurablePublicationErrorKindV1::FinalCollision`] and is left untouched.
+/// The caller owns the stage and has synced its contents. Returns the final
+/// path beneath the canonical parent.
+pub(crate) fn publish_directory_by_move_no_replace_v2(
+    parent: &ValidatedPublicationParentV1,
+    stage_name: &OsStr,
+    final_name: &OsStr,
+) -> Result<PathBuf, DurablePublicationErrorV1> {
+    let stage = child_path_v1(parent, stage_name)?;
+    let final_path = child_path_v1(parent, final_name)?;
+    if stage == final_path {
+        return Err(DurablePublicationErrorV1::new(
+            DurablePublicationErrorKindV1::InvalidChildName,
+            "directory stage and final names must differ",
+        ));
+    }
+    if !fs::symlink_metadata(&stage).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(DurablePublicationErrorV1::new(
+            DurablePublicationErrorKindV1::InputContentMismatch,
+            "directory stage is not a directory",
+        ));
+    }
+    revalidate_parent_v1(parent)?;
+    move_no_replace_platform_v2(&stage, &final_path).map_err(|error| {
+        DurablePublicationErrorV1::with_io(
+            immutable_move_error_kind_v2(&final_path, &error),
+            format!(
+                "cannot move directory {} without replacing",
+                final_path.display()
+            ),
+            error,
+        )
+    })?;
+    sync_parent_namespace_v1(parent)?;
+    Ok(final_path)
+}
+
 fn reject_final_stage_alias_v2(
     final_path: &Path,
     stage_identity: ObjectIdentityV1,
