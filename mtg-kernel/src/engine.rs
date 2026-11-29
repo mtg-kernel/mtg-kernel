@@ -16880,7 +16880,7 @@ pub(crate) fn legal_blockers_for(state: &GameState, attacker: ObjectId) -> Vec<O
     }
 }
 
-fn check_game_over(state: &GameState) -> Option<Decision> {
+pub(crate) fn check_game_over(state: &GameState) -> Option<Decision> {
     // 104.4b: a mandatory loop no player can break made the game a draw.
     if state.mandatory_loop_draw_v1.is_some() {
         return Some(Decision::GameOver { winner: None });
@@ -31217,6 +31217,23 @@ fn action_matches_pending_activation_stage(
 /// `advance_until_decision`. Returns `Err` for an action that isn't
 /// currently legal (caller bug); never silently no-ops.
 pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
+    if matches!(
+        state.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, _))
+    ) {
+        return Err("the decision driver already halted at its work bound".into());
+    }
+    let result = step_inner(state, action);
+    // A valid answer whose automatic work crosses the driver budget still
+    // consumes its decision. Surface and session callers see the typed halt
+    // on advance, rather than treating the result as a rejected action.
+    if result.is_err() && crate::step_bound_v1::answer_reached_terminal_v1(state) {
+        return Ok(());
+    }
+    result
+}
+
+fn step_inner(state: &mut GameState, action: Action) -> Result<(), String> {
     if state.mandatory_loop_draw_v1.is_some() {
         return Err("the game is over: a mandatory loop made it a draw (rule 104.4b)".into());
     }

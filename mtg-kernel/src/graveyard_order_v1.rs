@@ -216,6 +216,7 @@ fn replay(
     original: &GameState,
     operation: &OperationV1,
     answers: &[AnswerV1],
+    budget: crate::event_history_v1::StepBudgetV1,
 ) -> Result<(GameState, Option<Decision>), String> {
     if !enabled(original)
         || !original.engine.graveyard_order_v1.is_empty()
@@ -229,6 +230,9 @@ fn replay(
         return Err("graveyard order cannot replay an unresolved linked entry operation".into());
     }
     let mut staged = original.clone();
+    // The retained origin is serialized without runtime bookkeeping. Seed the
+    // replay from the live decision, including after an ordinary restore.
+    staged.engine.event_history.set_step_budget_v1(budget);
     staged.engine.graveyard_order_v1.runner = Some(Box::new(RunnerV1 {
         answers: answers.to_vec(),
         consumed: 0,
@@ -261,10 +265,23 @@ fn replay(
         .runner
         .take()
         .ok_or("graveyard order lost its private operation owner")?;
+    if let Some(source) = crate::step_bound_v1::record_overrun_v1(&mut staged) {
+        return Ok((
+            staged,
+            Some(Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source,
+            }),
+        ));
+    }
     if runner.consumed != answers.len() {
         return Err("graveyard order replay did not consume every exact answer".into());
     }
     if let Some((mut snapshot, choice)) = runner.checkpoint {
+        snapshot
+            .engine
+            .event_history
+            .set_step_budget_v1(staged.engine.event_history.step_budget_v1());
         let decision = choice.decision();
         snapshot.engine.graveyard_order_v1.pending = Some(Box::new(PendingV1 {
             original: Box::new(original.clone()),
@@ -281,7 +298,12 @@ fn replay(
 }
 
 fn validate_pending(state: &GameState, pending: &PendingV1) -> Result<(), String> {
-    let (rebuilt, _) = replay(&pending.original, &pending.operation, &pending.answers)?;
+    let (rebuilt, _) = replay(
+        &pending.original,
+        &pending.operation,
+        &pending.answers,
+        crate::event_history_v1::StepBudgetV1::default(),
+    )?;
     if rebuilt != *state {
         return Err("graveyard order checkpoint differs from its native replay".into());
     }
@@ -344,7 +366,13 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
     let result = if let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() {
         validate_pending(state, pending).map(|()| pending.choice.decision())
     } else {
-        replay(state, &OperationV1::Advance, &[]).map(|(next, decision)| {
+        replay(
+            state,
+            &OperationV1::Advance,
+            &[],
+            state.engine.event_history.step_budget_v1(),
+        )
+        .map(|(next, decision)| {
             *state = next;
             decision.expect("native advance returns a decision")
         })
@@ -372,9 +400,19 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
             choice: pending.choice.clone(),
             card: *card,
         });
-        replay(&pending.original, &pending.operation, &answers)?
+        replay(
+            &pending.original,
+            &pending.operation,
+            &answers,
+            state.engine.event_history.step_budget_v1(),
+        )?
     } else {
-        replay(state, &OperationV1::Step(action), &[])?
+        replay(
+            state,
+            &OperationV1::Step(action),
+            &[],
+            state.engine.event_history.step_budget_v1(),
+        )?
     };
     *state = next;
     Ok(())
@@ -393,7 +431,12 @@ fn direct(state: &mut GameState, operation: OperationV1) {
     if !state.engine.graveyard_order_v1.is_empty() {
         return;
     }
-    match replay(state, &operation, &[]) {
+    match replay(
+        state,
+        &operation,
+        &[],
+        state.engine.event_history.step_budget_v1(),
+    ) {
         Ok((next, _)) => *state = next,
         Err(_) => {
             halt(state);

@@ -1510,6 +1510,12 @@ impl EventHistoryV1 {
         self.step_budget_v1.halt_source = Some(source);
     }
 
+    /// Transfer the caller's transient budget into a staged replay.
+    #[inline]
+    pub(crate) fn set_step_budget_v1(&mut self, budget: StepBudgetV1) {
+        self.step_budget_v1 = budget;
+    }
+
     /// Returns the budget and starts a new one at zero.
     #[inline]
     pub(crate) fn take_step_budget_v1(&mut self) -> StepBudgetV1 {

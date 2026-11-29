@@ -613,7 +613,7 @@ fn drive(state: &mut GameState) -> Result<(), String> {
         perform(state, kind, false)?;
         // An inner loop of the decision driver: bounded by `step_bound_v1`.
         if crate::step_bound_v1::inner_pass(state) {
-            return Err("step bound exceeded".to_string());
+            break; // The next driver boundary returns the recorded halt.
         }
     }
     Ok(())
