@@ -871,6 +871,43 @@ pub struct NativeCheckpointInferenceWideV1 {
     generation_index: u64,
 }
 
+#[cfg(feature = "gpu-exact-v1")]
+pub use crate::training_math_v1::TrainingMathV1 as WideActorMath;
+
+/// Actor RNG and sampling stay with the caller.
+#[cfg(feature = "gpu-exact-v1")]
+pub struct WideFlatV4LayerScorer(
+    crate::native_policy_value_net_v1::wide_layer_batch::WideLayerScorer,
+);
+
+#[cfg(feature = "gpu-exact-v1")]
+impl WideFlatV4LayerScorer {
+    pub fn counters(&self) -> serde_json::Value {
+        self.0.counters()
+    }
+
+    pub fn score_decision_v4(
+        &self,
+        decision: crate::flat_policy_v4::FlatScoringDecisionViewV4<'_>,
+    ) -> std::result::Result<NativeCheckpointInferenceOutputV1, String> {
+        use crate::native_flat_tensorizer_v4::{
+            encoded_decision_view_v4, NativeFlatDecisionTensorV4, NativeFlatTensorizerV4,
+        };
+        let mut tensor = NativeFlatDecisionTensorV4::default();
+        NativeFlatTensorizerV4::default()
+            .fill(decision, &mut tensor)
+            .map_err(|e| format!("{e:?}"))?;
+        let output = self
+            .0
+            .score(encoded_decision_view_v4(&tensor))
+            .map_err(|e| e.to_string())?;
+        Ok(NativeCheckpointInferenceOutputV1 {
+            action_logits: output.logits,
+            value: output.value,
+        })
+    }
+}
+
 impl Debug for NativeCheckpointInferenceWideV1 {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -898,6 +935,25 @@ impl Debug for NativeCheckpointInferenceWideV1 {
 }
 
 impl NativeCheckpointInferenceWideV1 {
+    /// Explicit FlatV4 feature transfer to a frozen, host-local actor group.
+    /// None selects the queued CPU reference and an ordinal selects CUDA.
+    #[cfg(feature = "gpu-exact-v1")]
+    pub fn flat_v4_layer_scorer(
+        &self,
+        math: WideActorMath,
+        ordinal: Option<usize>,
+        latency: std::time::Duration,
+    ) -> std::result::Result<WideFlatV4LayerScorer, String> {
+        use crate::native_policy_value_net_v1::wide_layer_batch::{Backend, WideLayerScorer};
+        let backend = ordinal.map_or(Backend::Cpu, Backend::Cuda);
+        let scorer = WideLayerScorer::start(
+            std::sync::Arc::new(self.model.clone()),
+            math,
+            backend,
+            latency,
+        )?;
+        Ok(WideFlatV4LayerScorer(scorer))
+    }
     pub const fn run_sha256(&self) -> [u8; 32] {
         self.run_sha256
     }
