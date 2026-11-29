@@ -32,6 +32,12 @@ use crate::expanded_deck_training_v1::{
     PendingCarriedLearnerV1, PinnedFileV1, UpdateBackwardExecutionV1,
     DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES, DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
 };
+use crate::expanded_deck_training_v1::{
+    validate_completed_void_collection_v1, COLLECTION_STOP_FILE_V1,
+};
+use crate::expanded_deck_training_v1::{
+    EncoderRefusalVoidContextV1, EncoderRefusalVoidsCommandV1, EncoderRefusalVoidsV1,
+};
 use crate::native_flat_tensorizer_v3::{FEATURE_CONTRACT_DIGEST_V3, FEATURE_ENCODING_DIGEST_V3};
 use crate::native_policy_train_step_v1::card_projection_e1::CardSemanticsV1;
 use crate::sideboard::RegisteredDeckV1;
@@ -464,6 +470,12 @@ pub struct NativeExpandedTrainingRunV1 {
     /// `expanded_deck_training_v1::collect_episode_tolerant_v1`.
     #[serde(default, skip_serializing_if = "is_zero_non_natural_fraction")]
     pub max_non_natural_episode_fraction: f32,
+    /// Enables typed retries and their ledger for this entire run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_refusal_voids: Option<EncoderRefusalVoidsV1>,
+    /// The prior segment's last committed iteration on its exact checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_refusal_previous_iteration: Option<PinnedFileV1>,
     /// Config-driven bound (MiB) on the decoded tensor payload of one
     /// prepared update; default 256 keeps every existing config byte-identical
     /// on the wire and every prepared update's bound unchanged. Raising it
@@ -654,6 +666,29 @@ impl NativeExpandedTrainingRunV1 {
             )?;
         }
         check(self.schema == SCHEMA, "unknown successor run schema")?;
+        check(
+            self.encoder_refusal_previous_iteration
+                .as_ref()
+                .is_none_or(|pin| {
+                    self.encoder_refusal_voids.is_some()
+                        && self.initial_source.checkpoint.is_some()
+                        && pin.path.is_absolute()
+                }),
+            "encoder_refusal_previous_iteration requires a pinned checkpoint and void policy",
+        )?;
+        if let Some(voids) = &self.encoder_refusal_voids {
+            voids.validate_v1()?;
+            check(
+                self.collection_workers > 1
+                    && self.ex1.is_none()
+                    && self
+                        .iterations
+                        .iter()
+                        .flat_map(|iteration| &iteration.episodes)
+                        .all(|planned| planned.episode.reset.is_none()),
+                "encoder_refusal_voids requires parallel collection without EX1 or resets",
+            )?;
+        }
         // Line (b) teacher seeds are explicit per update and come from the
         // launcher's manifest (CODEX #572); this driver invents no schedule.
         check(
@@ -1257,8 +1292,12 @@ fn reverify_validated_collection(
     collection: &PinnedFileV1,
     trajectories: &[PinnedFileV1],
 ) -> Result<(), String> {
-    if let Some(ledger) = collection_non_natural_ledger_pin(collection)? {
-        verify_pin(&ledger)?;
+    let document = read_pin(collection)?;
+    for member in ["non_natural_ledger", "encoder_refusal_void_ledger"] {
+        if let Some(ledger) = document.get(member).filter(|value| !value.is_null()) {
+            let pin = serde_json::from_value(ledger.clone()).map_err(err)?;
+            verify_pin(&pin)?;
+        }
     }
     let checked: Vec<Result<(), String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = trajectories
@@ -1292,6 +1331,7 @@ fn validate_collection(
     collection_sampler: CollectionSamplerV1,
     training_math: TrainingMathV1,
     input_contract: Option<&Value>,
+    voids: Option<(&EncoderRefusalVoidsCommandV1, f32)>,
     batch_bytes: u64,
 ) -> Result<Vec<PinnedFileV1>, String> {
     let document = read_pin(collection)?;
@@ -1320,6 +1360,7 @@ fn validate_collection(
         collection_sampler.identity_v1(),
         training_math,
         input_contract,
+        voids,
         batch_bytes,
     )
 }
@@ -1363,6 +1404,7 @@ fn validate_collection_episodes_with_sampler_v1(
         learner_sampler,
         training_math,
         input_contract,
+        None,
         ARTIFACT_CAP,
     )
 }
@@ -1377,6 +1419,7 @@ fn validate_collection_episodes_bounded_v1(
     learner_sampler: Option<&str>,
     training_math: TrainingMathV1,
     input_contract: Option<&Value>,
+    voids: Option<(&EncoderRefusalVoidsCommandV1, f32)>,
     batch_bytes: u64,
 ) -> Result<Vec<PinnedFileV1>, String> {
     let trajectories: Vec<PinnedFileV1> =
@@ -1385,25 +1428,31 @@ fn validate_collection_episodes_bounded_v1(
         trajectories.len() == episodes.len(),
         "collection episode count differs",
     )?;
-    // T15 voids are produced only by a collect_parallel command that carries
-    // `encoder_refusal_voids`, which this driver never issues yet; their
-    // ledger needs the union verifier, never the non-natural one alone.
-    check(
-        [
-            "encoder_refusal_void_ledger",
-            "encoder_refusal_attempts",
-            "encoder_refusal_voids",
-            "encoder_refusal_void_summary",
-        ]
-        .iter()
-        .all(|key| document.get(*key).is_none()),
-        "collection carries encoder refusal void metadata the run did not declare",
-    )?;
-    let seed_overrides = match document.get("non_natural_ledger") {
-        None | Some(Value::Null) => vec![None; episodes.len()],
-        Some(pin) => {
-            let pin: PinnedFileV1 = serde_json::from_value(pin.clone()).map_err(err)?;
-            crate::expanded_deck_training_v1::ledgered_retry_seed_overrides_v1(&pin, episodes)?
+    let seed_overrides = if let Some((command, max_non_natural_fraction)) = voids {
+        validate_completed_void_collection_v1(
+            document,
+            command,
+            episodes,
+            max_non_natural_fraction,
+        )?
+    } else {
+        check(
+            [
+                "encoder_refusal_void_ledger",
+                "encoder_refusal_attempts",
+                "encoder_refusal_voids",
+                "encoder_refusal_void_summary",
+            ]
+            .iter()
+            .all(|key| document.get(*key).is_none()),
+            "collection carries encoder refusal void metadata the run did not declare",
+        )?;
+        match document.get("non_natural_ledger") {
+            None | Some(Value::Null) => vec![None; episodes.len()],
+            Some(pin) => {
+                let pin: PinnedFileV1 = serde_json::from_value(pin.clone()).map_err(err)?;
+                crate::expanded_deck_training_v1::ledgered_retry_seed_overrides_v1(&pin, episodes)?
+            }
         }
     };
     // Hash and parse the trajectory files on a bounded worker pool instead of
@@ -1808,11 +1857,77 @@ fn validate_ex1_update(
     read_pin_bounded(&parse_pin(receipt, "receipt")?, ARTIFACT_CAP).map(|_| ())
 }
 
+fn initial_void_context_v1(
+    config: &NativeExpandedTrainingRunV1,
+    identity_at_start: &ExpandedInferenceIdentityV1,
+    policy: &EncoderRefusalVoidsV1,
+) -> Result<EncoderRefusalVoidContextV1, String> {
+    let mut context = EncoderRefusalVoidContextV1 {
+        run_config_sha256: identity(config)?,
+        iteration: 0,
+        prior_voided_slots: 0,
+        prior_scheduled_slots: 0,
+    };
+    if let Some(pin) = &config.encoder_refusal_previous_iteration {
+        let record = read_pin(pin)?;
+        check(
+            record["schema"] == "mtg-kernel-native-expanded-iteration/v1"
+                && record["output_identity"] == value(identity_at_start)?,
+            "previous encoder refusal iteration does not match the start checkpoint",
+        )?;
+        let predecessor: EncoderRefusalVoidsCommandV1 =
+            serde_json::from_value(record["encoder_refusal_voids"].clone()).map_err(err)?;
+        predecessor.validate_v1()?;
+        check(
+            predecessor.config == *policy,
+            "encoder refusal policy differs from the previous segment",
+        )?;
+        let cumulative = &record["encoder_refusal_void_summary"]["cumulative"];
+        context.iteration = predecessor
+            .context
+            .iteration
+            .checked_add(1)
+            .ok_or("encoder refusal iteration index overflow")?;
+        context.prior_voided_slots = cumulative["voided_slots"]
+            .as_u64()
+            .ok_or("missing previous cumulative voided slots")?;
+        context.prior_scheduled_slots = cumulative["scheduled_slots"]
+            .as_u64()
+            .ok_or("missing previous cumulative scheduled slots")?;
+        check(
+            context.prior_scheduled_slots > predecessor.context.prior_scheduled_slots
+                && context.prior_voided_slots >= predecessor.context.prior_voided_slots,
+            "previous encoder refusal cumulative counters did not advance consistently",
+        )?;
+    }
+    context.validate_v1()?;
+    Ok(context)
+}
+
+fn advance_void_context_v1(
+    command: &mut EncoderRefusalVoidsCommandV1,
+    collection: &PinnedFileV1,
+) -> Result<Value, String> {
+    // Both callers have verified this exact pin against the schedule and caps.
+    let document = read_pin(collection)?;
+    let summary = document["encoder_refusal_void_summary"].clone();
+    let cumulative = &summary["cumulative"];
+    command.context.prior_voided_slots = cumulative["voided_slots"]
+        .as_u64()
+        .ok_or("missing cumulative voided slots")?;
+    command.context.prior_scheduled_slots = cumulative["scheduled_slots"]
+        .as_u64()
+        .ok_or("missing cumulative scheduled slots")?;
+    command.context.iteration += 1;
+    Ok(summary)
+}
+
 fn collection_command(
     config: &NativeExpandedTrainingRunV1,
     index: usize,
     source: &ExpandedModelSourceV1,
     episodes: &[ExpandedEpisodeV1],
+    voids: Option<&EncoderRefusalVoidsCommandV1>,
     output_directory: PathBuf,
 ) -> ExpandedTrainingCommandV1 {
     let ex1 = config
@@ -1840,7 +1955,7 @@ fn collection_command(
             ex1,
             record_envelope: config.record_envelope,
             trajectory_format: config.trajectory_format,
-            encoder_refusal_voids: None,
+            encoder_refusal_voids: voids.cloned(),
             output_directory,
         }
     }
@@ -2202,6 +2317,16 @@ fn run_native_expanded_training_noting_v1(
             "fixed opponent and learner use different no-state-digest contracts",
         )?;
     }
+    let mut voids = config
+        .encoder_refusal_voids
+        .as_ref()
+        .map(|policy| -> Result<_, String> {
+            Ok(EncoderRefusalVoidsCommandV1 {
+                config: policy.clone(),
+                context: initial_void_context_v1(config, &current_identity, policy)?,
+            })
+        })
+        .transpose()?;
     let mut current = config.initial_source.clone();
     let mut history = Vec::new();
     let mut receipts = Vec::new();
@@ -2240,6 +2365,9 @@ fn run_native_expanded_training_noting_v1(
         }
         let episodes = resolve_episodes(config, index, &current, &history)?;
         let episode_digest = identity(&episodes)?;
+        let void_validation = voids
+            .as_ref()
+            .map(|command| (command, config.max_non_natural_episode_fraction));
         let e_options = config
             .e_supported
             .as_ref()
@@ -2265,6 +2393,7 @@ fn run_native_expanded_training_noting_v1(
                 config.collection_sampler,
                 config.training_math,
                 input_contract.as_ref(),
+                void_validation,
                 config.trajectory_batch_bytes_v1(),
             )?;
             let update = parse_pin(&receipt, "update")?;
@@ -2308,6 +2437,17 @@ fn run_native_expanded_training_noting_v1(
             current = next;
             current_identity = after;
             history.push(current.clone());
+            if let Some(command) = &mut voids {
+                check(
+                    receipt.get("encoder_refusal_voids") == Some(&value(command)?),
+                    "committed encoder refusal void policy or context differs",
+                )?;
+                let summary = advance_void_context_v1(command, &collection)?;
+                check(
+                    receipt.get("encoder_refusal_void_summary") == Some(&summary),
+                    "committed encoder refusal void summary differs",
+                )?;
+            }
             receipts.push(pin(&complete_path)?);
             cache_diagnostics_v1::append_iteration_v1(index, false)?;
             continue;
@@ -2353,9 +2493,26 @@ fn run_native_expanded_training_noting_v1(
             if !saved_command.exists() {
                 continue;
             }
-            let collect_command =
-                collection_command(config, index, &current, &episodes, attempt.join("collect"));
+            let collect_command = collection_command(
+                config,
+                index,
+                &current,
+                &episodes,
+                voids.as_ref(),
+                attempt.join("collect"),
+            );
             check_saved_collect_command(&saved_command, &collect_command)?;
+            if voids.is_some()
+                && attempt
+                    .join("collect")
+                    .join(COLLECTION_STOP_FILE_V1)
+                    .exists()
+            {
+                return Err(format!(
+                    "iteration {index} has a terminal collection stop in {}",
+                    attempt.display()
+                ));
+            }
             let path = attempt.join("collect/collection.json");
             if path.exists() {
                 let candidate = pin(&path)?;
@@ -2368,6 +2525,7 @@ fn run_native_expanded_training_noting_v1(
                     config.collection_sampler,
                     config.training_math,
                     input_contract.as_ref(),
+                    void_validation,
                     config.trajectory_batch_bytes_v1(),
                 )?;
                 collection_validation_seconds += started.elapsed().as_secs_f64();
@@ -2390,6 +2548,7 @@ fn run_native_expanded_training_noting_v1(
                     config.collection_sampler,
                     config.training_math,
                     input_contract.as_ref(),
+                    void_validation,
                     config.trajectory_batch_bytes_v1(),
                 )?;
                 collection_validation_seconds += started.elapsed().as_secs_f64();
@@ -2442,8 +2601,14 @@ fn run_native_expanded_training_noting_v1(
                 writeln!(log, "iteration {index}: restart incomplete phase in attempt {number} from the same input state").map_err(err)?;
                 log.sync_all().map_err(err)?;
             }
-            let collect_command =
-                collection_command(config, index, &current, &episodes, attempt.join("collect"));
+            let collect_command = collection_command(
+                config,
+                index,
+                &current,
+                &episodes,
+                voids.as_ref(),
+                attempt.join("collect"),
+            );
             publish(&attempt, "collect-command.json", &collect_command)?;
             if collection_pin.is_none() {
                 let started = Instant::now();
@@ -2461,6 +2626,7 @@ fn run_native_expanded_training_noting_v1(
                 config.collection_sampler,
                 config.training_math,
                 input_contract.as_ref(),
+                void_validation,
                 config.trajectory_batch_bytes_v1(),
             )?;
             collection_validation_seconds += started.elapsed().as_secs_f64();
@@ -2531,6 +2697,7 @@ fn run_native_expanded_training_noting_v1(
                 config.collection_sampler,
                 config.training_math,
                 input_contract.as_ref(),
+                void_validation,
                 config.trajectory_batch_bytes_v1(),
             )?
         };
@@ -2589,6 +2756,11 @@ fn run_native_expanded_training_noting_v1(
             let sq = &document["soft_q"];
             receipt["soft_q"] = json!({"packet":sq["packet"],"scheduled":sq["scheduled"],
                 "available":sq["available"]});
+        }
+        if let Some(command) = &mut voids {
+            receipt["encoder_refusal_voids"] = value(command)?;
+            receipt["encoder_refusal_void_summary"] =
+                advance_void_context_v1(command, &collection)?;
         }
         #[cfg(test)]
         if take_fail_before_complete_for_test_v1(index) {
@@ -2859,6 +3031,8 @@ mod tests {
             collection_workers: 1,
             preparation_workers: 1,
             max_non_natural_episode_fraction: 0.0,
+            encoder_refusal_voids: None,
+            encoder_refusal_previous_iteration: None,
             max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
             max_trajectory_batch_mebibytes: DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
             collection_sampler: CollectionSamplerV1::Legacy,
@@ -3044,6 +3218,7 @@ mod tests {
             0,
             &serial.initial_source,
             &episodes,
+            None,
             output.clone(),
         ))
         .unwrap();
@@ -3058,6 +3233,7 @@ mod tests {
             0,
             &parallel.initial_source,
             &episodes,
+            None,
             output,
         ))
         .unwrap();
@@ -3094,6 +3270,7 @@ mod tests {
             0,
             &config.initial_source,
             &episodes,
+            None,
             attempt.join("collect"),
         );
         publish(&attempt, "collect-command.json", &command).unwrap();
@@ -3112,6 +3289,7 @@ mod tests {
             0,
             &config.initial_source,
             &episodes,
+            None,
             attempt.join("collect"),
         );
         assert!(check_saved_collect_command(&saved, &changed).is_err());
@@ -3359,6 +3537,7 @@ mod tests {
                 None,
                 TrainingMathV1::PlatformLibm,
                 None,
+                None,
                 ARTIFACT_CAP,
             )
             .unwrap_err(),
@@ -3371,6 +3550,7 @@ mod tests {
                 None,
                 TrainingMathV1::PlatformLibm,
                 None,
+                None,
                 500 << 20,
             )
             .unwrap_err(),
@@ -3381,6 +3561,7 @@ mod tests {
             &episodes,
             None,
             TrainingMathV1::PlatformLibm,
+            None,
             None,
             600 << 20,
         )
@@ -3575,6 +3756,7 @@ mod tests {
                 &before,
                 config.collection_sampler,
                 config.training_math,
+                None,
                 None,
                 batch_bytes,
             )
@@ -4021,6 +4203,7 @@ mod tests {
             0,
             &tolerant.initial_source,
             &episodes,
+            None,
             tolerant.output_directory.join("collect"),
         ))
         .unwrap();
@@ -4614,6 +4797,8 @@ mod tests {
                 collection_workers: 1,
                 preparation_workers: 1,
                 max_non_natural_episode_fraction: 0.0,
+                encoder_refusal_voids: None,
+                encoder_refusal_previous_iteration: None,
                 max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
                 max_trajectory_batch_mebibytes: DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
                 collection_sampler: CollectionSamplerV1::Legacy,
@@ -5066,6 +5251,121 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn encoder_refusal_run_flat_v9_verifies_union_and_cumulative_limits_on_resume() {
+        use crate::expanded_deck_training_v1::flat_v9_conversion_v1::{
+            write_flat_v9_portable_genesis_v1, FlatV9PortableGenesisRequestV1,
+            V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1,
+        };
+        use crate::expanded_deck_training_v1::{
+            clear_force_non_natural_seeds_for_test_v1, derived_retry_seed_v1,
+            set_force_non_natural_seeds_for_test_v1,
+        };
+        use crate::expanded_deck_training_v1::{
+            inject_refusal_for_test_v1, RecordEnvelopeV1, TrajectoryRecordFormatV1,
+        };
+        use crate::flat_policy_v2::FlatDecisionErrorV2;
+        use crate::native_flat_tensorizer_v9::{
+            FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
+        };
+
+        let (root, mut config) = real_two_iteration_config_v1(
+            "typed-void-resume",
+            ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+                gamma: 1.0,
+                lambda: 0.9,
+                entropy_coefficient: 0.0,
+                pregame_advantage: crate::expanded_deck_training_v1::PregameAdvantageV1::Gae,
+            },
+            ExpandedUpdateBackendV1::Cpu,
+        );
+        let genesis = write_flat_v9_portable_genesis_v1(&FlatV9PortableGenesisRequestV1 {
+            schema: V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1.into(),
+            source: config.initial_source.clone(),
+            output_checkpoint: root.join("flatv9-genesis.json"),
+        })
+        .unwrap();
+        config.initial_source.checkpoint =
+            Some(serde_json::from_value(genesis["checkpoint"].clone()).unwrap());
+        config.initial_source.feature_transfer =
+            crate::sideboard_play_policy_v1::FrozenPlayObservationTransferV3 {
+                expected_feature_contract_digest: FEATURE_CONTRACT_DIGEST_V9.into(),
+                expected_feature_encoding_digest: FEATURE_ENCODING_DIGEST_V9.into(),
+            };
+        config.training_math = TrainingMathV1::PortableV1;
+        config.trajectory_format = TrajectoryRecordFormatV1::BinaryV1;
+        config.record_envelope = RecordEnvelopeV1::Zstd1;
+        config.collection_workers = 2;
+        config.preparation_workers = 2;
+        config.max_non_natural_episode_fraction = 0.5;
+        config.encoder_refusal_voids = Some(EncoderRefusalVoidsV1 {
+            eligible_kinds: vec!["UnsupportedVisibleObservation".into()],
+            max_voided_slots_per_update: 1,
+            max_retry_affected_slots_per_update: 1,
+            max_run_void_fraction: 0.4,
+            min_run_slots_for_fraction: 4,
+        });
+        let mut serial = config.clone();
+        serial.collection_workers = 1;
+        assert!(serial
+            .validate_v1()
+            .unwrap_err()
+            .contains("requires parallel"));
+        for (index, iteration) in config.iterations.iter_mut().enumerate() {
+            iteration.episodes[0].episode.flat_v9 = true;
+            iteration.episodes[0].episode.seed = 2_026_112_901 + index as u64;
+            let mut clean = iteration.episodes[0].clone();
+            clean.episode.id.push_str("-clean");
+            clean.episode.seed += 100;
+            clean.episode.learner_seat ^= 1;
+            iteration.episodes.push(clean);
+        }
+        let first = &config.iterations[0].episodes[0].episode;
+        let second_attempt = derived_retry_seed_v1(&first.id, first.seed, 1);
+        inject_refusal_for_test_v1(
+            first.seed,
+            0,
+            FlatDecisionErrorV2::UnsupportedVisibleObservation,
+        );
+        set_force_non_natural_seeds_for_test_v1([second_attempt]);
+        let paused = run_native_expanded_training_v1(&config, Some(1));
+        clear_force_non_natural_seeds_for_test_v1([second_attempt]);
+        paused.unwrap();
+        let first_path = config
+            .output_directory
+            .join("iterations/000000/complete.json");
+        let first_receipt = read_json(&first_path, SMALL_CAP).unwrap();
+        let first_summary = &first_receipt["encoder_refusal_void_summary"];
+        assert_eq!(first_summary["voided_slots"], json!([0]));
+        assert_eq!(first_summary["non_natural_slots"], json!([0]));
+        assert_eq!(first_summary["retry_affected_union_slots"], json!([0]));
+        let second = &config.iterations[1].episodes[0].episode;
+        inject_refusal_for_test_v1(
+            second.seed,
+            0,
+            FlatDecisionErrorV2::UnsupportedVisibleObservation,
+        );
+        assert!(run_native_expanded_training_v1(&config, None)
+            .unwrap_err()
+            .contains("cumulative voided-slot fraction"));
+        assert!(!config
+            .output_directory
+            .join("iterations/000001/complete.json")
+            .exists());
+        assert!(run_native_expanded_training_v1(&config, None)
+            .unwrap_err()
+            .contains("terminal collection stop"));
+        let mut segment = config.clone();
+        segment.iterations.remove(0);
+        segment.output_directory = config.output_directory.with_extension("segment");
+        let first_update = read_pin(&parse_pin(&first_receipt, "update").unwrap()).unwrap();
+        segment.initial_source.checkpoint = Some(parse_pin(&first_update, "checkpoint").unwrap());
+        segment.encoder_refusal_previous_iteration = Some(pin(&first_path).unwrap());
+        assert!(run_native_expanded_training_v1(&segment, None)
+            .unwrap_err()
+            .contains("cumulative voided-slot fraction"));
     }
 
     /// A two-iteration FlatV7 run whose every episode has a London opening
