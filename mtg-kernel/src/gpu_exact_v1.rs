@@ -15,7 +15,7 @@ pub(crate) mod service;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use device::{DeviceIdentityV1, ExactDeviceV1};
+pub(crate) use device::{load_or_compile_v1, DeviceIdentityV1, ExactDeviceV1};
 
 /// The fault-injection trigger for `kind` (`inference` or `learner`):
 /// `MTG_KERNEL_GPU_EXACT_FAULT=inference:N` faults the Nth inference batch,

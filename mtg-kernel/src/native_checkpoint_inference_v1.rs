@@ -842,6 +842,10 @@ fn map_tensor_error_v1(_error: NativeFlatTensorErrorV2) -> NativeCheckpointInfer
 
 fn map_scoring_error_v1(error: NativePolicyValueErrorV1) -> NativeCheckpointInferenceErrorV1 {
     let kind = match error {
+        #[cfg(any(test, feature = "gpu-exact-v1"))]
+        NativePolicyValueErrorV1::WideLayerService(_) => {
+            NativeCheckpointInferenceErrorKindV1::ScoringInvalid
+        }
         NativePolicyValueErrorV1::NonFiniteOutput { .. }
         | NativePolicyValueErrorV1::ParameterInvariant(_) => {
             NativeCheckpointInferenceErrorKindV1::ScoringInvalid
@@ -876,35 +880,39 @@ pub use crate::training_math_v1::TrainingMathV1 as WideActorMath;
 
 /// Actor RNG and sampling stay with the caller.
 #[cfg(feature = "gpu-exact-v1")]
-pub struct WideFlatV4LayerScorer(
-    crate::native_policy_value_net_v1::wide_layer_batch::WideLayerScorer,
-);
+pub struct WideFlatV4LayerScorer {
+    scorer: crate::native_policy_value_net_v1::wide_layer_batch::WideLayerScorer,
+    checkpoint_payload_sha256: [u8; 32],
+    model_parameter_sha256: [u8; 32],
+}
 
 #[cfg(feature = "gpu-exact-v1")]
 impl WideFlatV4LayerScorer {
     pub fn counters(&self) -> serde_json::Value {
-        self.0.counters()
+        let mut counters = self.scorer.counters();
+        counters["checkpoint_payload_sha256"] =
+            lower_hex_raw32_v1(&self.checkpoint_payload_sha256).into();
+        counters["model_parameter_sha256"] =
+            lower_hex_raw32_v1(&self.model_parameter_sha256).into();
+        counters
     }
 
     pub fn score_decision_v4(
         &self,
         decision: crate::flat_policy_v4::FlatScoringDecisionViewV4<'_>,
-    ) -> std::result::Result<NativeCheckpointInferenceOutputV1, String> {
+    ) -> Result<NativeCheckpointInferenceOutputV1> {
         use crate::native_flat_tensorizer_v4::{
             encoded_decision_view_v4, NativeFlatDecisionTensorV4, NativeFlatTensorizerV4,
         };
         let mut tensor = NativeFlatDecisionTensorV4::default();
         NativeFlatTensorizerV4::default()
             .fill(decision, &mut tensor)
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(map_tensor_error_v1)?;
         let output = self
-            .0
+            .scorer
             .score(encoded_decision_view_v4(&tensor))
-            .map_err(|e| e.to_string())?;
-        Ok(NativeCheckpointInferenceOutputV1 {
-            action_logits: output.logits,
-            value: output.value,
-        })
+            .map_err(map_scoring_error_v1)?;
+        checked_wide_output_v1(output, decision.common().actions().len())
     }
 }
 
@@ -952,7 +960,11 @@ impl NativeCheckpointInferenceWideV1 {
             backend,
             latency,
         )?;
-        Ok(WideFlatV4LayerScorer(scorer))
+        Ok(WideFlatV4LayerScorer {
+            scorer,
+            checkpoint_payload_sha256: self.checkpoint_payload_sha256,
+            model_parameter_sha256: self.model_parameter_sha256,
+        })
     }
     pub const fn run_sha256(&self) -> [u8; 32] {
         self.run_sha256
@@ -1006,20 +1018,27 @@ impl NativeCheckpointInferenceWideV1 {
             .model
             .forward_wide_v1(encoded_decision_view_v1(tensor))
             .map_err(map_scoring_error_v1)?;
-        if output.logits.len() != decision.actions().len()
-            || output.logits.is_empty()
-            || output.logits.iter().any(|value| !value.is_finite())
-            || !output.value.is_finite()
-        {
-            return Err(NativeCheckpointInferenceErrorV1::new(
-                NativeCheckpointInferenceErrorKindV1::ScoringInvalid,
-            ));
-        }
-        Ok(NativeCheckpointInferenceOutputV1 {
-            action_logits: output.logits,
-            value: output.value,
-        })
+        checked_wide_output_v1(output, decision.actions().len())
     }
+}
+
+fn checked_wide_output_v1(
+    output: crate::native_policy_value_net_v1::NativePolicyValueOutputV1,
+    action_count: usize,
+) -> Result<NativeCheckpointInferenceOutputV1> {
+    if output.logits.len() != action_count
+        || output.logits.is_empty()
+        || output.logits.iter().any(|value| !value.is_finite())
+        || !output.value.is_finite()
+    {
+        return Err(NativeCheckpointInferenceErrorV1::new(
+            NativeCheckpointInferenceErrorKindV1::ScoringInvalid,
+        ));
+    }
+    Ok(NativeCheckpointInferenceOutputV1 {
+        action_logits: output.logits,
+        value: output.value,
+    })
 }
 
 /// Wide-net sibling of [`NativeCheckpointBatchScorerV1`].
@@ -1795,6 +1814,61 @@ mod tests {
                 .kind(),
             NativeCheckpointInferenceErrorKindV1::PayloadExactLength
         );
+    }
+
+    #[cfg(feature = "gpu-exact-v1")]
+    #[test]
+    fn wide_layer_public_wrapper_matches_v4_and_refuses_invalid_decisions() {
+        use crate::flat_policy_v4::{FlatScoringDecisionViewV4, FlatScoringExtensionsV4};
+        use crate::native_flat_tensorizer_v4::{
+            encoded_decision_view_v4, NativeFlatDecisionTensorV4, NativeFlatTensorizerV4,
+        };
+        let (run, checkpoint, payload) = wide_authorities_v1();
+        let handle = load_native_checkpoint_inference_wide_v1(&run, &checkpoint, &payload).unwrap();
+        let scorer = handle
+            .flat_v4_layer_scorer(WideActorMath::PlatformLibm, None, std::time::Duration::ZERO)
+            .unwrap();
+        let (globals, actions) = decision_parts_v1();
+        let extensions = FlatScoringExtensionsV4::default();
+        let decision =
+            FlatScoringDecisionViewV4::new(decision_view_v1(&globals, &actions), &extensions);
+        let mut tensor = NativeFlatDecisionTensorV4::default();
+        NativeFlatTensorizerV4::default()
+            .fill(decision, &mut tensor)
+            .unwrap();
+        let expected = handle
+            .model
+            .forward_feature_transfer_v4_wide_v1(encoded_decision_view_v4(&tensor))
+            .unwrap();
+        let actual = scorer.score_decision_v4(decision).unwrap();
+        assert_eq!(
+            actual
+                .action_logits()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            expected
+                .logits
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(actual.value().to_bits(), expected.value.to_bits());
+        let empty = FlatScoringDecisionViewV4::new(decision_view_v1(&globals, &[]), &extensions);
+        assert_eq!(
+            scorer.score_decision_v4(empty).unwrap_err().kind(),
+            NativeCheckpointInferenceErrorKindV1::DecisionInvalid
+        );
+        let receipt = scorer.counters();
+        assert_eq!(
+            receipt["checkpoint_payload_sha256"],
+            lower_hex_raw32_v1(&handle.checkpoint_payload_sha256)
+        );
+        assert_eq!(
+            receipt["model_parameter_sha256"],
+            lower_hex_raw32_v1(&handle.model_parameter_sha256)
+        );
+        assert!(receipt["device"].is_null());
     }
 
     #[test]

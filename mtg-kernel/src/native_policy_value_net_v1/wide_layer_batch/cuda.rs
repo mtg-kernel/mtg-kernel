@@ -1,8 +1,8 @@
 use super::*;
+use crate::gpu_exact_v1::{load_or_compile_v1, DeviceIdentityV1};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
-use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 
 const SOURCE: &str = concat!(
     "#define MTG_HIDDEN 128\n",
@@ -19,6 +19,7 @@ struct Weights {
 }
 
 pub(super) struct DenseDevice {
+    pub(super) identity: DeviceIdentityV1,
     stream: Arc<CudaStream>,
     dense: CudaFunction,
     layers: Vec<[Weights; 2]>,
@@ -33,19 +34,21 @@ impl DenseDevice {
         )
         .map_err(|e| e.to_string())?;
         let stream = ctx.default_stream();
-        let ptx = compile_ptx_with_opts(
+        let options = vec![
+            "--fmad=false".into(),
+            "--ftz=false".into(),
+            "--prec-div=true".into(),
+            "--prec-sqrt=true".into(),
+        ];
+        let identity = DeviceIdentityV1::for_program(
+            ordinal,
+            ctx.name().map_err(|e| e.to_string())?,
+            ctx.compute_capability().map_err(|e| e.to_string())?,
+            "mtg-wide-flat-v4-layer-batch-v1",
             SOURCE,
-            CompileOptions {
-                options: vec![
-                    "--fmad=false".into(),
-                    "--ftz=false".into(),
-                    "--prec-div=true".into(),
-                    "--prec-sqrt=true".into(),
-                ],
-                ..Default::default()
-            },
-        )
-        .map_err(|e| e.to_string())?;
+            &options,
+        )?;
+        let ptx = load_or_compile_v1(&identity, SOURCE, &options)?;
         let dense = ctx
             .load_module(ptx)
             .and_then(|m| m.load_function("wide_dense"))
@@ -71,6 +74,7 @@ impl DenseDevice {
             layers.push([upload(&encoder.first)?, upload(&encoder.second)?]);
         }
         Ok(Self {
+            identity,
             stream,
             dense,
             layers,

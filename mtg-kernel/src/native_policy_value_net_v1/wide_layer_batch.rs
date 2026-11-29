@@ -5,11 +5,17 @@ use crate::training_math_v1::TrainingMathV1;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod grouping_tests;
+
 #[cfg(feature = "gpu-exact-v1")]
 mod cuda;
 
 const MAX_REQUESTS: usize = 8;
-// Eight requests bound an upload to 2 MiB. Larger individual shapes run locally.
+// Each queued request owns at most 65,536 f32 inputs. A dispatched group
+// packs at most 8 * 256 KiB = 2 MiB of input data. Queue storage, requests
+// blocked at send, resident weights, activation/output and device buffers
+// are additional. This is not a cap on process or device memory.
 const MAX_FLOATS: usize = 65536;
 
 type Reply = Result<Vec<f32>, String>;
@@ -27,6 +33,7 @@ pub(crate) struct WideLayerScorer {
     sender: Option<mpsc::SyncSender<Request>>,
     worker: Option<std::thread::JoinHandle<()>>,
     stats: Arc<Stats>,
+    device: serde_json::Value,
 }
 
 #[derive(Default)]
@@ -66,91 +73,31 @@ impl WideLayerScorer {
             return Err("wide encoder batch window exceeds 1 ms".into());
         }
         let (sender, receiver) = mpsc::sync_channel::<Request>(MAX_REQUESTS);
-        let (ready, started) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (ready, started) = mpsc::sync_channel::<Result<serde_json::Value, String>>(1);
         let resident = model.clone();
         let stats = Arc::new(Stats::default());
         let counters = stats.clone();
         let worker = std::thread::Builder::new()
             .name("wide-layer-batch".into())
             .spawn(move || {
-                #[cfg(feature = "gpu-exact-v1")]
-                let mut device = match backend {
-                    Backend::Cpu => None,
-                    Backend::Cuda(ordinal) => match cuda::DenseDevice::open(ordinal, &resident) {
-                        Ok(device) => Some(device),
-                        Err(error) => {
-                            let _ = ready.send(Err(error));
-                            return;
-                        }
-                    },
-                };
-                #[cfg(not(feature = "gpu-exact-v1"))]
-                let Backend::Cpu = backend;
                 if !default_fp() {
                     let _ = ready.send(Err(
                         "wide service needs default floating point controls".into()
                     ));
                     return;
                 }
-                let _ = ready.send(Ok(()));
-                while let Ok(first) = receiver.recv() {
-                    let deadline = Instant::now() + latency;
-                    let mut pending = vec![first];
-                    while pending.len() < MAX_REQUESTS {
-                        match receiver.try_recv().or_else(|_| {
-                            receiver
-                                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        }) {
-                            Ok(req) => pending.push(req),
-                            Err(_) => break,
-                        }
+                match Executor::open(backend, &resident) {
+                    Ok(executor) => {
+                        let _ = ready.send(Ok(executor.identity()));
+                        serve(&receiver, latency, &resident, math, &executor, &counters);
                     }
-                    // A layer can only share weights with requests at that same stage.
-                    while let Some(first) = pending.pop() {
-                        let stage = first.stage;
-                        let mut group = vec![first];
-                        let mut index = 0;
-                        while index < pending.len() {
-                            if pending[index].stage == stage {
-                                group.push(pending.swap_remove(index));
-                            } else {
-                                index += 1;
-                            }
-                        }
-                        counters.groups.fetch_add(1, Relaxed);
-                        counters.requests.fetch_add(group.len() as u64, Relaxed);
-                        counters.max_group.fetch_max(group.len(), Relaxed);
-                        let rows = group.iter().map(|r| r.rows).sum();
-                        let mut input = Vec::new();
-                        for req in &mut group {
-                            input.append(&mut req.input);
-                        }
-                        let encoder = stage.encoder(&resident);
-                        #[cfg(feature = "gpu-exact-v1")]
-                        if let Some(device) = &mut device {
-                            match device.encode(stage, encoder, &input, rows, math) {
-                                Ok(output) => scatter(group, &output),
-                                Err(error) => {
-                                    for req in group {
-                                        let _ = req.reply.send(Err(error.clone()));
-                                    }
-                                    return; // disconnect queued and blocked callers
-                                }
-                            }
-                            continue;
-                        }
-                        let output = apply_two_layer_tanh_rows_wide_v1(
-                            encoder,
-                            &input,
-                            rows,
-                            math.forward_activation_v1(),
-                        );
-                        scatter(group, &output);
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
                     }
                 }
             })
             .map_err(|e| e.to_string())?;
-        started
+        let device = started
             .recv()
             .map_err(|_| "wide encoder startup disconnected")??;
         Ok(Self {
@@ -158,12 +105,14 @@ impl WideLayerScorer {
             math,
             sender: Some(sender),
             worker: Some(worker),
+            device,
             stats,
         })
     }
 
     pub(crate) fn counters(&self) -> serde_json::Value {
         serde_json::json!({
+            "device": self.device, "training_math": self.math,
             "encoder_groups": self.stats.groups.load(Relaxed),
             "encoder_requests": self.stats.requests.load(Relaxed),
             "max_requests_per_group": self.stats.max_group.load(Relaxed),
@@ -217,6 +166,103 @@ impl WideLayerScorer {
                     .fetch_max(start.elapsed().as_micros() as u64, Relaxed);
                 result
             })
+    }
+}
+
+enum Executor {
+    Cpu,
+    #[cfg(feature = "gpu-exact-v1")]
+    Cuda(cuda::DenseDevice),
+}
+
+impl Executor {
+    fn open(backend: Backend, _model: &NativePolicyValueNetWideV1) -> Result<Self, String> {
+        match backend {
+            Backend::Cpu => Ok(Self::Cpu),
+            #[cfg(feature = "gpu-exact-v1")]
+            Backend::Cuda(ordinal) => cuda::DenseDevice::open(ordinal, _model).map(Self::Cuda),
+        }
+    }
+
+    fn identity(&self) -> serde_json::Value {
+        match self {
+            Self::Cpu => serde_json::Value::Null,
+            #[cfg(feature = "gpu-exact-v1")]
+            Self::Cuda(device) => serde_json::json!(device.identity),
+        }
+    }
+
+    fn encode(
+        &self,
+        model: &NativePolicyValueNetWideV1,
+        math: TrainingMathV1,
+        stage: WideEncoder,
+        input: &[f32],
+        rows: usize,
+    ) -> Reply {
+        let encoder = stage.encoder(model);
+        match self {
+            Self::Cpu => Ok(apply_two_layer_tanh_rows_wide_v1(
+                encoder,
+                input,
+                rows,
+                math.forward_activation_v1(),
+            )),
+            #[cfg(feature = "gpu-exact-v1")]
+            Self::Cuda(device) => device.encode(stage, encoder, input, rows, math),
+        }
+    }
+}
+
+fn serve(
+    receiver: &mpsc::Receiver<Request>,
+    latency: Duration,
+    model: &NativePolicyValueNetWideV1,
+    math: TrainingMathV1,
+    executor: &Executor,
+    counters: &Stats,
+) {
+    while let Ok(first) = receiver.recv() {
+        let deadline = Instant::now() + latency;
+        let mut pending = vec![first];
+        while pending.len() < MAX_REQUESTS {
+            match receiver.try_recv().or_else(|_| {
+                receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            }) {
+                Ok(req) => pending.push(req),
+                Err(_) => break,
+            }
+        }
+        // A layer can only share weights with requests at that same stage.
+        while let Some(first) = pending.pop() {
+            let stage = first.stage;
+            let mut group = vec![first];
+            let mut index = 0;
+            while index < pending.len() {
+                if pending[index].stage == stage {
+                    group.push(pending.swap_remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            counters.groups.fetch_add(1, Relaxed);
+            counters.requests.fetch_add(group.len() as u64, Relaxed);
+            counters.max_group.fetch_max(group.len(), Relaxed);
+            let rows = group.iter().map(|r| r.rows).sum();
+            let mut input = Vec::new();
+            for req in &mut group {
+                input.append(&mut req.input);
+            }
+            match executor.encode(model, math, stage, &input, rows) {
+                Ok(output) => scatter(group, &output),
+                Err(error) => {
+                    for req in group {
+                        let _ = req.reply.send(Err(error.clone()));
+                    }
+                    return;
+                }
+            }
+        }
     }
 }
 
