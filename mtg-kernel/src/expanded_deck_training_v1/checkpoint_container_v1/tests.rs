@@ -921,6 +921,7 @@ fn borrowed_decode_borrows_aligned_sections_and_copies_unaligned_slices() {
 
 #[test]
 fn arithmetic_v2_survives_both_checkpoint_formats() {
+    use sha2::Digest;
     let mut saved = fixture_v1();
     assert!(serde_json::to_value(&saved)
         .unwrap()
@@ -931,6 +932,11 @@ fn arithmetic_v2_survives_both_checkpoint_formats() {
     saved.loss_identity = super::super::GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1.into();
     let json = json_v1(&saved);
     let binary = encode_v1(&saved).unwrap();
+    eprintln!(
+        "arithmetic_v2 fixture checkpoint JSON {:x} binary {:x}",
+        sha2::Sha256::digest(&json),
+        sha2::Sha256::digest(&binary)
+    );
     for bytes in [&json, &binary] {
         assert_eq!(
             parse_checkpoint_v1(bytes).unwrap().arithmetic,

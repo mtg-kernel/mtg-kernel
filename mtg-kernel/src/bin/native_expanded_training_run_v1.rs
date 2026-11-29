@@ -339,7 +339,7 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     };
     use mtg_kernel::expanded_deck_training_v1::ExpandedTrainingCommandV1;
     let usage = "usage: native_expanded_training_run_v1 --fixed-tree-diagnostic \
-                 ABS_UPDATE_COMMAND.json [--threads N] [--repeats N] [--relative-floor X]";
+                 ABS_UPDATE_COMMAND.json [--threads N] [--repeats N] [--relative-floor X] [--gpu-arithmetic-v2 ORDINAL]";
     let mut args = std::env::args_os().skip(2);
     let path = PathBuf::from(args.next().ok_or(usage)?);
     let mut options = FixedTreeDiagnosticOptionsV1::default();

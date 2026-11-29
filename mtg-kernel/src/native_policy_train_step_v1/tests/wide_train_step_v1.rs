@@ -4055,6 +4055,73 @@ fn wide_torch_authority_grouped_loss_backward_and_multistep_adam_match_declared_
     assert!(high_precision_shrink_witness);
 }
 
+fn arithmetic_v2_wide_step(
+    state: &mut NativePolicyValueTrainStateWideV1,
+    workers: usize,
+    recorder: &mut NativeTrainingPhaseRecorderV1<'_>,
+) -> NativePolicyTrainStepResultV1 {
+    state.set_training_math_dims_v1(TrainingMathV1::PortableV1);
+    let mut fixture = ManyFixtureV1::of_v1(state.model_v1());
+    fixture.recorded = fixture.tensors.each_ref().map(|t| {
+        recorded_v1(
+            state
+                .model_v1()
+                .forward_feature_transfer_v3_wide_with_activation_v1(
+                    encoded_decision_view_v3(t),
+                    TrainingMathV1::PortableV1.forward_activation_v1(),
+                )
+                .unwrap(),
+        )
+    });
+    let steps = fixture.substeps_v1(65);
+    let groups = many_groups_v1(&steps);
+    let (targets, advantages) = many_targets_v1(groups.len());
+    state
+        .train_step_gae_feature_transfer_fixed_tree_dims_v1(
+            FreshLineageGenerationV1::V3,
+            &groups,
+            &targets,
+            &advantages,
+            VC,
+            LR,
+            workers,
+            recorder,
+        )
+        .unwrap()
+}
+
+#[test]
+fn arithmetic_v2_width128_cpu_reference() {
+    let mut cpu = wide_perturbed_state_v1();
+    let mut capture = crate::native_training_phase_diagnostic_v1::ArithmeticCaptureV2::default();
+    let mut recorder = NativeTrainingPhaseRecorderV1::disabled_v1();
+    recorder.arithmetic_capture = Some(&mut capture);
+    let result = arithmetic_v2_wide_step(&mut cpu, 1, &mut recorder);
+    let mut grad = Sha256::new();
+    for tensor in &result.gradients {
+        grad.update((tensor.name.len() as u64).to_le_bytes());
+        grad.update(tensor.name.as_bytes());
+        grad.update((tensor.values.len() as u64).to_le_bytes());
+        for &value in &tensor.values {
+            let raw = if tensor.name == "scorer.2.bias" {
+                result.scorer_bias_gauge.raw_gradient_residual
+            } else {
+                value
+            };
+            grad.update(raw.to_le_bytes());
+        }
+    }
+    let snapshot = cpu.snapshot_v1().unwrap();
+    let payload = encode_native_train_state_payload_wide_v1(&snapshot).unwrap();
+    eprintln!(
+        "arithmetic_v2 width128 logits {:?} gradient {:x} state {:?} payload {:x}",
+        capture.logits_sha256,
+        grad.finalize(),
+        cpu.state_sha256_v1().unwrap(),
+        Sha256::digest(&payload.bytes)
+    );
+}
+
 #[cfg(feature = "gpu-exact-v1")]
 #[test]
 #[ignore = "requires an admitted CUDA ordinal and an isolated process"]
@@ -4066,34 +4133,11 @@ fn arithmetic_v2_width128_cpu_cuda_and_resumed_bits() {
     let start = wide_perturbed_state_v1();
     let template = start.model_v1().clone();
     let run = |state: &mut NativePolicyValueTrainStateWideV1, workers| {
-        state.set_training_math_dims_v1(TrainingMathV1::PortableV1);
-        let mut fixture = ManyFixtureV1::of_v1(state.model_v1());
-        fixture.recorded = fixture.tensors.each_ref().map(|t| {
-            recorded_v1(
-                state
-                    .model_v1()
-                    .forward_feature_transfer_v3_wide_with_activation_v1(
-                        encoded_decision_view_v3(t),
-                        TrainingMathV1::PortableV1.forward_activation_v1(),
-                    )
-                    .unwrap(),
-            )
-        });
-        let steps = fixture.substeps_v1(65);
-        let groups = many_groups_v1(&steps);
-        let (targets, advantages) = many_targets_v1(groups.len());
-        state
-            .train_step_gae_feature_transfer_fixed_tree_dims_v1(
-                FreshLineageGenerationV1::V3,
-                &groups,
-                &targets,
-                &advantages,
-                VC,
-                LR,
-                workers,
-                &mut NativeTrainingPhaseRecorderV1::disabled_v1(),
-            )
-            .unwrap()
+        arithmetic_v2_wide_step(
+            state,
+            workers,
+            &mut NativeTrainingPhaseRecorderV1::disabled_v1(),
+        )
     };
     let mut cpu = start.clone();
     let first = run(&mut cpu, 1);

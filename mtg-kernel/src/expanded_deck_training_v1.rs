@@ -2602,6 +2602,19 @@ fn check_checkpoint_fields_v1<T: CheckpointTensorV1>(
     saved: &ExpandedCheckpointV1<T>,
     policy: &FrozenPlayPolicyV1,
 ) -> Result<(), String> {
+    if saved.arithmetic.is_some() {
+        ensure(
+            saved.training_math == TrainingMathV1::PortableV1
+                && saved.loss_identity == GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1
+                && saved.e_supported.is_none()
+                && saved.soft_q.is_none()
+                && saved.search_targets.is_none()
+                && saved.ex1.is_none()
+                && saved.exploration.is_none()
+                && saved.archive_distillation.is_none(),
+            "arithmetic_v2 checkpoint requires portable plain GAE",
+        )?;
+    }
     // An ordinary source refuses a converted checkpoint, and a converted
     // source an unconverted one or another conversion's.
     no_state_digest_v1::resolve_contract_v1(
