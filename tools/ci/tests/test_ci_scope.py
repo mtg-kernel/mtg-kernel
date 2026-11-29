@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools" / "ci"))
 import ci_scope  # noqa: E402
+import rust_tokens  # noqa: E402
 
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
@@ -87,6 +88,19 @@ class TableTests(unittest.TestCase):
         self.assertIn("not mergeable", record)
 
 
+def trainer_references(text):
+    roots = set(ci_scope.TRAINER_ROOTS)
+    if not any(root in text for root in roots):
+        return set()
+    tokens = rust_tokens.tokens(text)
+    references = set()
+    for i, root in enumerate(tokens):
+        if root in roots:
+            item = tokens[i + 3] if tokens[i + 1:i + 3] == [":", ":"] and i + 3 < len(tokens) else ""
+            references.add((root, item if re.fullmatch(r"[a-z_0-9]+", item) else ""))
+    return references
+
+
 class ScopeTests(unittest.TestCase):
     def scope(self, *paths):
         return ci_scope.scope_of_files(list(paths))
@@ -134,6 +148,14 @@ class ScopeTests(unittest.TestCase):
                 self.assertEqual(ci_scope.scope_of(shared), "shared")
                 self.assertEqual(self.scope("mtg-kernel/src/native_expanded_training_run_v1.rs", shared), "pr")
 
+    def test_trainer_reference_scan_ignores_path_strings_and_comments(self):
+        metadata = 'const FILE: &str = "mtg-kernel/src/native_expanded_training_run_v1.rs";'
+        comment = '// use crate::native_expanded_training_run_v1::run_native_expanded_training_v1;'
+        self.assertEqual(trainer_references(f"{metadata}\n{comment}\n"), set())
+        reference = 'use crate::native_expanded_training_run_v1::run_native_expanded_training_v1;'
+        self.assertEqual(trainer_references(f"{metadata}\n{reference}\n"),
+                         {("native_expanded_training_run_v1", "run_native_expanded_training_v1")})
+
     def test_no_trainer_scoped_module_is_read_from_outside_the_trainer(self):
         # A file maps to trainer only while code outside the trainer modules cannot reach it.
         src = ROOT / "mtg-kernel" / "src"
@@ -147,8 +169,7 @@ class ScopeTests(unittest.TestCase):
             if rel == "lib.rs":
                 # The crate root declares every module; only its declarations are exempt.
                 text = re.sub(r"^\s*(pub(\([a-z]+\))? )?mod [a-z_0-9]+;\s*$", "", text, flags=re.MULTILINE)
-            for root, item in re.findall(r"(" + "|".join(roots) + r")(?:::([a-z_0-9]+))?", text):
-                refs.add((root, item))
+            refs.update(trainer_references(text))
         for root, item in refs:
             # An item of the module root (not a submodule file) is the root file itself.
             sub = src / root / item

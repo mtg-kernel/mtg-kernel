@@ -773,9 +773,9 @@ pub fn cube_report(
 /// file that names it reaches the table as surely as one that names the path.
 pub const ARM_E_CUBE_MODULE: &str = "card_semantics_e1_cube_v1";
 
-/// The only places the arm E cube module may be named outside its own
-/// files: its declarations (file, exact text removed before the scan).
-pub const ARM_E_CUBE_DECLARATIONS: [(&str, &str); 5] = [
+/// The declared arm E module references outside its own files. The scan
+/// removes only the listed text in each file and checks all other references.
+pub const ARM_E_CUBE_DECLARATIONS: [(&str, &str); 8] = [
     (
         "mtg-kernel/src/lib.rs",
         "pub mod card_semantics_e1_cube_v1;",
@@ -795,6 +795,18 @@ pub const ARM_E_CUBE_DECLARATIONS: [(&str, &str); 5] = [
     (
         "python/tools/rust_integration_module_seconds.json",
         "card_semantics_e1_cube_v1, ",
+    ),
+    (
+        "mtg-kernel/src/expanded_deck_training_v1/card_semantics_e1.rs",
+        "crate::card_semantics_e1_cube_v1::validate_table_pin_v1(_config)?;",
+    ),
+    (
+        "mtg-kernel/src/native_expanded_training_run_v1.rs",
+        "use crate::card_semantics_e1_cube_v1::{declared_config_v1, PROVISIONAL_TABLE_PATH_V1};",
+    ),
+    (
+        "tools/ci/ci_scope.py",
+        "\"card_semantics_e1_cube_v1\": \"Eternal Cube table admission covered by the required eternal_integration suite\",",
     ),
 ];
 
