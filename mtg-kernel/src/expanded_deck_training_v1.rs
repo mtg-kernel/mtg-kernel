@@ -6626,6 +6626,9 @@ fn execute_update_inner_v1(
         checkpoint: Some(checkpoint_pin.clone()),
         ..source.clone()
     };
+    if backward_execution.is_fixed_tree_v1() {
+        backward_execution.validate_source_arithmetic(&resumed_source)?;
+    }
     let (_, restored) = initialize_any_math_v1(&resumed_source)?;
     ensure(
         hex(&restored.state_sha256_v1().map_err(err)?) == after
@@ -6642,8 +6645,7 @@ fn execute_update_inner_v1(
         let back = restored.tensors_v1().map_err(err)?;
         let same = checkpoint_container_v1::same_tensors_v1;
         ensure(
-            back.arithmetic == checkpoint.arithmetic
-                && back.adam_step == checkpoint.adam_step
+            back.adam_step == checkpoint.adam_step
                 && back.scorer_bias_anchor_bits == checkpoint.scorer_bias_anchor_bits
                 && same(&back.parameters, &checkpoint.parameters)
                 && same(&back.first_moments, &checkpoint.first_moments)
