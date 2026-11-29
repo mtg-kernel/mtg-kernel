@@ -91,7 +91,7 @@ const FRESH_CHECKPOINT_SCHEMA: &str = "mtg-kernel-expanded-deck-fresh-checkpoint
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BATCH_BYTES: u64 = 512 * 1024 * 1024;
 
-mod encoder_refusal_voids_v1;
+pub(crate) mod encoder_refusal_voids_v1;
 #[cfg(test)]
 mod engine_ceiling_probe_v1;
 pub use encoder_refusal_voids_v1::{

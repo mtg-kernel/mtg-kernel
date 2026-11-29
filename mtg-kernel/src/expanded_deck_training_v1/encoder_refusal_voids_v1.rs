@@ -543,6 +543,36 @@ pub fn voided_retry_seed_overrides_v1(
     eligible_kinds: &[String],
     episodes: &[ExpandedEpisodeV1],
 ) -> Result<Vec<Option<u64>>, String> {
+    let ledger: EncoderRefusalVoidLedgerV1 =
+        serde_json::from_slice(&read_pinned_bytes(void_pin)?).map_err(err)?;
+    let non_natural = match non_natural_pin {
+        Some(pin) => {
+            let ledger: NonNaturalLedgerV1 =
+                serde_json::from_slice(&read_pinned_bytes(pin)?).map_err(err)?;
+            ensure(
+                ledger.schema == NON_NATURAL_LEDGER_SCHEMA_V1,
+                "non-natural ledger schema differs",
+            )?;
+            ledger.entries
+        }
+        None => Vec::new(),
+    };
+    verify_retry_seed_overrides_v1(
+        &ledger,
+        void_attempts,
+        &non_natural,
+        eligible_kinds,
+        episodes,
+    )
+}
+
+fn verify_retry_seed_overrides_v1(
+    ledger: &EncoderRefusalVoidLedgerV1,
+    void_attempts: u64,
+    non_natural: &[NonNaturalLedgerEntryV1],
+    eligible_kinds: &[String],
+    episodes: &[ExpandedEpisodeV1],
+) -> Result<Vec<Option<u64>>, String> {
     ensure(
         !eligible_kinds.is_empty()
             && eligible_kinds.windows(2).all(|pair| pair[0] < pair[1])
@@ -555,8 +585,6 @@ pub fn voided_retry_seed_overrides_v1(
         episodes.iter().all(|episode| episode.reset.is_none()),
         "a voided collection cannot hold reset episodes",
     )?;
-    let bytes = read_pinned_bytes(void_pin)?;
-    let ledger: EncoderRefusalVoidLedgerV1 = serde_json::from_slice(&bytes).map_err(err)?;
     ensure(
         ledger.schema == ENCODER_REFUSAL_VOID_LEDGER_SCHEMA_V1,
         "encoder refusal void ledger schema differs",
@@ -565,18 +593,6 @@ pub fn voided_retry_seed_overrides_v1(
         ledger.entries.len() as u64 == void_attempts,
         "encoder refusal void attempt count differs from its ledger",
     )?;
-    let non_natural = match non_natural_pin {
-        Some(pin) => {
-            let bytes = read_pinned_bytes(pin)?;
-            let ledger: NonNaturalLedgerV1 = serde_json::from_slice(&bytes).map_err(err)?;
-            ensure(
-                ledger.schema == NON_NATURAL_LEDGER_SCHEMA_V1,
-                "non-natural ledger schema differs",
-            )?;
-            ledger.entries
-        }
-        None => Vec::new(),
-    };
     // (slot, attempt) -> attempt seed, from both ledgers.
     let mut attempts: BTreeMap<(usize, u32), u64> = BTreeMap::new();
     for entry in &ledger.entries {
@@ -611,7 +627,7 @@ pub fn voided_retry_seed_overrides_v1(
             "encoder refusal void ledger repeats a slot attempt",
         )?;
     }
-    for entry in &non_natural {
+    for entry in non_natural {
         let episode = episodes
             .get(entry.slot)
             .ok_or("non-natural ledger slot is outside the schedule")?;
@@ -657,6 +673,69 @@ pub fn voided_retry_seed_overrides_v1(
             (*failed > 0).then(|| derived_retry_seed_v1(&episode.id, episode.seed, *failed))
         })
         .collect())
+}
+
+/// Re-derive both the shared retry chain and the cumulative counts before
+/// accepting a saved collection or reusing it across a restart.
+pub(crate) fn validate_completed_void_collection_v1(
+    document: &Value,
+    command: &EncoderRefusalVoidsCommandV1,
+    episodes: &[ExpandedEpisodeV1],
+    max_non_natural_episode_fraction: f32,
+) -> Result<Vec<Option<u64>>, String> {
+    ensure(
+        document.get("encoder_refusal_voids") == Some(&json!(command)),
+        "collection encoder refusal void context differs from the run",
+    )?;
+    let void_pin: PinnedFileV1 =
+        serde_json::from_value(document["encoder_refusal_void_ledger"].clone()).map_err(err)?;
+    let voids: EncoderRefusalVoidLedgerV1 =
+        serde_json::from_slice(&read_pinned_bytes(&void_pin)?).map_err(err)?;
+    let attempts = document["encoder_refusal_attempts"]
+        .as_u64()
+        .ok_or("collection encoder refusal attempt count is missing")?;
+    let non_natural = match document.get("non_natural_ledger") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(pin) => {
+            let pin: PinnedFileV1 = serde_json::from_value(pin.clone()).map_err(err)?;
+            let ledger: NonNaturalLedgerV1 =
+                serde_json::from_slice(&read_pinned_bytes(&pin)?).map_err(err)?;
+            ensure(
+                ledger.schema == NON_NATURAL_LEDGER_SCHEMA_V1,
+                "non-natural ledger schema differs",
+            )?;
+            ledger.entries
+        }
+    };
+    let seeds = verify_retry_seed_overrides_v1(
+        &voids,
+        attempts,
+        &non_natural,
+        &command.config.eligible_kinds,
+        episodes,
+    )?;
+    ensure(
+        max_non_natural_episode_fraction > 0.0 || non_natural.is_empty(),
+        "void collection has undeclared non-natural retries",
+    )?;
+    ensure(
+        collection_stop_v1(
+            command,
+            episodes.len(),
+            &BTreeMap::new(),
+            &voids.entries,
+            &non_natural,
+            max_non_natural_episode_fraction,
+        )
+        .is_none(),
+        "saved collection exceeded its retry limits",
+    )?;
+    let summary = void_summary_v1(command, episodes, &voids.entries, &non_natural)?;
+    ensure(
+        document.get("encoder_refusal_void_summary") == Some(&summary),
+        "collection encoder refusal void summary differs from its ledger",
+    )?;
+    Ok(seeds)
 }
 
 // ---- Test-only injection ------------------------------------------------------
