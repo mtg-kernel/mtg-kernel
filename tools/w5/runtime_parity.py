@@ -110,7 +110,7 @@ CUBE_PINS_SCHEMA = "w5-cube-segment-pins/v1"
 CUBE_DEALER = Path(__file__).resolve().parents[1] / "cube_v1" / "deal.py"
 CUBE_SEGMENT_KEYS = ("namespace", "run", "update_start", "update_end")
 CUBE_OPT_INS = {"deck_format": "limited40-v1", "cube_flat_action_contract": True, "flat_v9": True}
-CUBE_PER_SEGMENT_KEYS = ("output_directory", "initial_source")  # set per segment by the chain; recorded
+CUBE_PER_SEGMENT_KEYS = ("output_directory", "initial_source", "encoder_refusal_previous_iteration")
 POOL_INPUTS = ("cube_list", "gaps", "id_export", "fence")
 
 
