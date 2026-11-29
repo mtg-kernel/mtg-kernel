@@ -273,6 +273,21 @@ class RustParityTests(unittest.TestCase):
         if not path:
             self.skipTest("MTG_KERNEL_FLAT_V9_PARITY_OUT is not set")
         fixture = json.loads(Path(path).read_text())
+        self.assertEqual(fixture["schema"], "flat-policy-v9-parity-cases-1")
+        self.assert_rust_matches(fixture)
+
+    def test_cube_rust_cases_match_bit_for_bit(self):
+        import os
+        path = os.environ.get("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT")
+        if not path:
+            self.skipTest("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT is not set")
+        fixture = json.loads(Path(path).read_text())
+        self.assertEqual(fixture["schema"], "flat-policy-v9-cube-parity-cases-1")
+        self.assertEqual([case["label"] for case in fixture["cases"]],
+                         ["shroud-p0", "shroud-p1", "queued-copy", "extra-consecutive", "extra-other-seat"])
+        self.assert_rust_matches(fixture)
+
+    def assert_rust_matches(self, fixture):
         self.assertEqual(fixture["feature_contract_digest"], v12.feature_contract_fingerprint())
         self.assertTrue(fixture["cases"])
         for index, case in enumerate(fixture["cases"]):

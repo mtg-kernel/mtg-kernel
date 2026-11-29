@@ -150,35 +150,35 @@ fn charge_fixture_v1(actor: PlayerId, charge: i32) -> (FastActorSessionV1, Objec
     (FastActorSessionV1::from_v3_fixture_state(state), petal)
 }
 
-/// The FlatV9 object columns of the node whose public card is `arena_id`.
-fn object_columns_v1(
-    decision: &FlatDecisionV9,
-    tensor: &NativeFlatDecisionTensorV2,
+/// Locate a unique public card by its token and actor-relative group.
+fn object_row_v1<'a>(
+    tensor: &'a NativeFlatDecisionTensorV2,
     group: FlatObjectGroupV2,
-    ordinal: usize,
-) -> Vec<f32> {
-    let rows = &decision.columns.public_rows[match group {
-        FlatObjectGroupV2::SelfBattlefield => 0,
-        FlatObjectGroupV2::OpponentBattlefield => 1,
-        FlatObjectGroupV2::SelfGraveyard => 2,
-        FlatObjectGroupV2::OpponentGraveyard => 3,
-        _ => 4,
-    }];
-    let wanted = rows[ordinal];
-    let matches: Vec<_> = tensor
-        .object_features
-        .chunks_exact(V9_O)
-        .filter(|row| row[O..] == wanted)
-        .collect();
-    assert!(!matches.is_empty(), "no node carries the card's columns");
-    matches[0][O..].to_vec()
+    card_name: &str,
+) -> &'a [f32] {
+    let token = i64::from(crate::card_def::card_id_by_name(card_name).unwrap()) + 1;
+    let mut nodes = tensor
+        .object_card_ids
+        .iter()
+        .zip(&tensor.object_groups)
+        .enumerate()
+        .filter_map(|(node, (&card, &row_group))| {
+            (card == token && row_group == i64::from(group as u8)).then_some(node)
+        });
+    let node = nodes.next().expect("the fixture card has no tensor node");
+    assert_eq!(
+        nodes.next(),
+        None,
+        "the fixture card must have a unique tensor node"
+    );
+    &tensor.object_features[node * V9_O..(node + 1) * V9_O]
 }
 
 #[test]
 fn flat_v9_relaxes_charge_counters_and_keeps_the_relaxed_v8_tensors() {
     for actor in [PlayerId::P0, PlayerId::P1] {
         let (plain, _) = charge_fixture_v1(actor, 0);
-        let (charged, petal) = charge_fixture_v1(actor, 3);
+        let (charged, _) = charge_fixture_v1(actor, 3);
         // FlatV8 refuses the charged state (T15: the typed, retry-eligible
         // coverage gap) and encodes the plain one.
         assert_eq!(
@@ -197,18 +197,8 @@ fn flat_v9_relaxes_charge_counters_and_keeps_the_relaxed_v8_tensors() {
             crate::native_flat_tensorizer_v9::V9_STATE_FEATURE_DIM_V1
         );
         // The charge column is the only difference, on the Petal's row.
-        let petal_ordinal = charged.game_state().players[actor.opponent().index()]
-            .battlefield
-            .iter()
-            .position(|&id| id == petal)
-            .unwrap();
-        let row = object_columns_v1(
-            &decision,
-            &v9,
-            FlatObjectGroupV2::OpponentBattlefield,
-            petal_ordinal,
-        );
-        assert_eq!(row[2], 0.3_f32);
+        let row = object_row_v1(&v9, FlatObjectGroupV2::OpponentBattlefield, "Lotus Petal");
+        assert_eq!(row[O + 2], 0.3_f32);
         let differing: Vec<_> = v9
             .object_features
             .iter()
@@ -608,7 +598,7 @@ fn flat_v9_policy_scores_and_replays_relaxed_states() {
 fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     use crate::engine::{self, Action, Decision};
     use crate::policy_observation_v6::tests::{advance_to_next_main_for, ready_state_for};
-    let case = |session: &FastActorSessionV1| {
+    let case = |session: &FastActorSessionV1, label: &str| {
         let d = decision_v1(session);
         let (_, t, pairs) = v9_tensors_v1(session).unwrap();
         let observation = session.flat_v9_observation_json_v1(d).unwrap();
@@ -623,7 +613,7 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
             })
             .collect();
         let value = serde_json::json!({
-            "observation": observation, "legal_actions": actions,
+            "label": label, "observation": observation, "legal_actions": actions,
             "tensor": {"state": t.state, "object_features": t.object_features,
                 "object_card_ids": t.object_card_ids, "object_groups": t.object_groups,
                 "object_node_ids": t.object_node_ids, "edge_features": t.edge_features,
@@ -640,49 +630,44 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     let mut cases = Vec::new();
     let s = crate::native_flat_tensorizer_v2::NATIVE_FLAT_STATE_FEATURE_DIM_V2;
 
-    // Shroud: True Believer's player shroud and Argothian Enchantress's own.
-    let mut state = ready_state_for(PlayerId::P0);
-    for owner in [PlayerId::P0, PlayerId::P1] {
-        for _ in 0..6 {
-            put(&mut state, owner, "Forest", Zone::Library);
+    for (index, actor) in [PlayerId::P0, PlayerId::P1].into_iter().enumerate() {
+        let mut state = ready_state_for(actor);
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..6 {
+                put(&mut state, owner, "Forest", Zone::Library);
+            }
         }
+        put(&mut state, PlayerId::P0, "True Believer", Zone::Battlefield);
+        put(
+            &mut state,
+            PlayerId::P1,
+            "Argothian Enchantress",
+            Zone::Battlefield,
+        );
+        crate::flat_v9_history_v1::enable_v1(&mut state);
+        let session = FastActorSessionV1::from_cube_v1_fixture_state(state);
+        assert!(matches!(
+            v8_tensors_v1(&session),
+            Err(FlatDecisionErrorV2::ObservationContract)
+        ));
+        let (t, value) = case(&session, if index == 0 { "shroud-p0" } else { "shroud-p1" });
+        let mut shroud = [0.0; 2];
+        shroud[index] = 1.0;
+        assert_eq!(t.state[s + 23..s + 25], shroud);
+        let own = FlatObjectGroupV2::SelfBattlefield;
+        let other = FlatObjectGroupV2::OpponentBattlefield;
+        let (believer, enchantress) = if index == 0 {
+            (own, other)
+        } else {
+            (other, own)
+        };
+        assert_eq!(
+            object_row_v1(&t, enchantress, "Argothian Enchantress")[O + 7],
+            1.0
+        );
+        assert_eq!(object_row_v1(&t, believer, "True Believer")[O + 7], 0.0);
+        cases.push(value);
     }
-    put(&mut state, PlayerId::P0, "True Believer", Zone::Battlefield);
-    let enchantress = put(
-        &mut state,
-        PlayerId::P1,
-        "Argothian Enchantress",
-        Zone::Battlefield,
-    );
-    crate::flat_v9_history_v1::enable_v1(&mut state);
-    let session = FastActorSessionV1::from_cube_v1_fixture_state(state);
-    let (t, value) = case(&session);
-    assert_eq!(
-        t.state[s + 23..s + 25],
-        [1.0, 0.0],
-        "self shroud, opponent none"
-    );
-    let observation: ObservationV6 = {
-        let mut plain = value["observation"].clone();
-        plain["extensions"]
-            .as_object_mut()
-            .unwrap()
-            .remove("flat_v9");
-        serde_json::from_value(plain).unwrap()
-    };
-    let ordinal = observation.projection.surface.battlefield[1]
-        .iter()
-        .position(|card| card.stable.arena_id == enchantress.0)
-        .unwrap();
-    let (decision, tensor, _) = v9_tensors_v1(&session).unwrap();
-    let row = object_columns_v1(
-        &decision,
-        &tensor,
-        FlatObjectGroupV2::OpponentBattlefield,
-        ordinal,
-    );
-    assert_eq!(row[3 + 4], 1.0, "the Enchantress's shroud keyword bit");
-    cases.push(value);
 
     // The extra-turn schedule: a land, then Time Walk; the queued turn, then
     // the extra turn itself, whose entry stamps read through the occurrence.
@@ -698,6 +683,11 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     let walk = put(&mut state, PlayerId::P0, "Time Walk", Zone::Hand);
     state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 2;
     engine::step(&mut state, Action::CastSpell(walk)).unwrap();
+    let (copy_source, copy_id) = engine::copy_spell_for(&mut state, walk, PlayerId::P0).unwrap();
+    assert_eq!(
+        engine::gain_control_of_spell_v1(&mut state, copy_source, PlayerId::P1),
+        Some(copy_id)
+    );
     for _ in 0..32 {
         if state.extra_turn_v1.is_some() && state.stack.is_empty() {
             break;
@@ -711,50 +701,45 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
         panic!("expected a priority decision after Time Walk");
     };
     let queued = FastActorSessionV1::from_cube_v1_fixture_state(state.clone());
-    let (t, value) = case(&queued);
-    assert_eq!(t.state[s + 25], 0.0, "the extra turn has not begun");
+    let (t, value) = case(&queued, "queued-copy");
+    assert_eq!(t.state[s + 23..s + 28], [0.0, 0.0, 0.0, 0.25, 0.25]);
+    assert_eq!(t.state[s + 31], 0.0);
+    let copy = &value["observation"]["projection"]["turn_schedule"]["queued_next_first"][1];
+    assert_eq!(copy["spell_copy"], true);
+    assert_eq!(copy["captured_controller"], "p1");
+    assert_eq!(copy["physical_owner"], "p0");
+    cases.push(value);
+
+    advance_to_next_main_for(&mut state, PlayerId::P0);
+    let extra = FastActorSessionV1::from_cube_v1_fixture_state(state.clone());
+    let (t, value) = case(&extra, "extra-consecutive");
+    assert_eq!(t.state[s + 23..s + 28], [0.0, 0.0, 1.0, 0.0, 0.25]);
+    assert_eq!(t.state[s + 31], 1.0);
+    let row = object_row_v1(&t, FlatObjectGroupV2::SelfBattlefield, "Mountain");
     assert_eq!(
-        t.state[s + 26..s + 28],
-        [0.25, 0.0],
-        "one extra turn queued for self"
+        row[34..37],
+        [0.0, 0.0, 1.0],
+        "inherited earlier-turn relation"
+    );
+    assert_eq!(
+        row[O + 25..O + 28],
+        [1.0, 0.0, 1.0],
+        "appended previous-turn age"
     );
     cases.push(value);
-    advance_to_next_main_for(&mut state, PlayerId::P0);
+
+    advance_to_next_main_for(&mut state, PlayerId::P1);
     let extra = FastActorSessionV1::from_cube_v1_fixture_state(state);
-    let (t, value) = case(&extra);
-    assert_eq!(t.state[s + 25], 1.0, "an extra turn is in progress");
-    assert_eq!(t.state[s + 31], 1.0, "a consecutive turn");
-    let observation: ObservationV6 = {
-        let mut plain = value["observation"].clone();
-        plain["extensions"]
-            .as_object_mut()
-            .unwrap()
-            .remove("flat_v9");
-        serde_json::from_value(plain).unwrap()
-    };
-    let ordinal = observation.projection.surface.battlefield[0]
-        .iter()
-        .position(|card| card.stable.arena_id == land.0)
-        .unwrap();
-    let (decision, tensor, _) = v9_tensors_v1(&extra).unwrap();
-    let row = object_columns_v1(
-        &decision,
-        &tensor,
-        FlatObjectGroupV2::SelfBattlefield,
-        ordinal,
-    );
-    assert_eq!(
-        row[25..28],
-        [1.0, 0.0, 1.0],
-        "the land entered the previous turn"
-    );
+    let (t, value) = case(&extra, "extra-other-seat");
+    assert_eq!(t.state[s + 23..s + 28], [0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(t.state[s + 31], 0.0);
     cases.push(value);
 
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT") {
         std::fs::write(
             path,
             serde_json::to_vec_pretty(&serde_json::json!({
-                "schema": "flat-policy-v9-parity-cases-1",
+                "schema": "flat-policy-v9-cube-parity-cases-1",
                 "feature_contract_digest": crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
                 "cases": cases,
             }))
