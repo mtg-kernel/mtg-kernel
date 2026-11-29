@@ -2111,7 +2111,7 @@ impl TensorBitsV1 {
     /// generation produced `tensor`, and this type never needs a V4 sibling.
     fn from_tensor(t: &NativeFlatDecisionTensorV2) -> Self {
         #[cfg(feature = "engine-ir-counters")]
-        let _record_tensor = crate::engine_ir_counters::Region::start(2);
+        let _record_tensor = crate::engine_ir_counters::Phase::TensorCopy.measure();
         Self {
             state: bits(&t.state),
             object_features: bits(&t.object_features),
@@ -4209,7 +4209,7 @@ fn collect_episode_hooked_with_options_v1(
                     "policy step limit",
                 )?;
                 #[cfg(feature = "engine-ir-counters")]
-                let select_record = crate::engine_ir_counters::Region::start(0);
+                let select_record = crate::engine_ir_counters::Phase::SelectRecord.measure();
                 let acting = acting_policy_v1(
                     policy,
                     opponent.as_mut().map(|other| &mut other.policy),
@@ -4328,7 +4328,7 @@ fn collect_episode_hooked_with_options_v1(
                 #[cfg(feature = "engine-ir-counters")]
                 drop(select_record);
                 #[cfg(feature = "engine-ir-counters")]
-                let step = crate::engine_ir_counters::Region::start(1);
+                let step = crate::engine_ir_counters::Phase::EngineStep.measure();
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
                 #[cfg(feature = "engine-ir-counters")]
                 drop(step);

@@ -61,6 +61,7 @@ struct Site {
     objects_at_clone: u64,
     clone_ns: u128,
     first_detaches: u64,
+    ambiguous_original_writes: u64,
     detaches: u64,
     copied: u64,
     detach_ns: u128,
@@ -115,17 +116,25 @@ impl Origin {
     pub(crate) fn detached(&mut self, backing: usize, objects: usize, elapsed: Duration) {
         // If the original is written while a backup is alive, charge the newest
         // outstanding share of that backing. Consume exactly one share per detach.
-        let key = ACTIVE.with_borrow_mut(|v| {
-            let index = v
+        let (key, ambiguous) = ACTIVE.with_borrow_mut(|shares| {
+            let writer = shares
                 .iter()
-                .position(|entry| entry.0 == self.0 && entry.1 == backing)
-                .or_else(|| v.iter().rposition(|entry| entry.1 == backing));
-            index.map(|i| v.remove(i).2)
+                .position(|entry| entry.0 == self.0 && entry.1 == backing);
+            let mut others = shares
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, entry)| entry.1 == backing);
+            let newest = others.next().map(|(index, _)| index);
+            let ambiguous = writer.is_none() && others.next().is_some();
+            let key = writer.or(newest).map(|index| shares.remove(index).2);
+            (key, ambiguous)
         });
         MUTE.with(|m| m.set(true));
         SITES.with_borrow_mut(|sites| {
             let s = sites.entry(key.unwrap_or(("unattributed", 0))).or_default();
             s.first_detaches += u64::from(key.is_some());
+            s.ambiguous_original_writes += u64::from(ambiguous);
             s.detaches += 1;
             s.copied += objects as u64;
             s.detach_ns += elapsed.as_nanos();
@@ -144,20 +153,29 @@ impl Drop for Origin {
         }
     }
 }
-/// Two nonoverlapping phases per scored decision: select+record and engine step.
-pub(crate) struct Region {
-    index: usize,
-    before: [u64; 4],
-    start: Instant,
+/// The first two regions are disjoint. The other three are inclusive child costs.
+#[derive(Clone, Copy)]
+pub(crate) enum Phase {
+    SelectRecord,
+    EngineStep,
+    TensorCopy,
+    PriorityMenu,
+    Observation,
 }
-impl Region {
-    pub(crate) fn start(index: usize) -> Self {
-        Self {
-            index,
+impl Phase {
+    pub(crate) fn measure(self) -> Region {
+        Region {
+            index: self as usize,
             before: allocations(),
             start: Instant::now(),
         }
     }
+}
+
+pub(crate) struct Region {
+    index: usize,
+    before: [u64; 4],
+    start: Instant,
 }
 impl Drop for Region {
     fn drop(&mut self) {
