@@ -112,7 +112,13 @@ fn fast_at_group(
         ),
     }
     .unwrap();
-    session.state = group_state(&session.state, hordes, tokens);
+    let board_tokens = if tokens == 256 { 8 } else { tokens };
+    session.state = group_state(&session.state, hordes, board_tokens);
+    if tokens == 256 {
+        // Keep the projected board small while exercising the engine-sized menu.
+        let base = session.state.engine.pending_triggers.clone();
+        session.state.engine.pending_triggers = (0..32).flat_map(|_| base.clone()).collect();
+    }
     let mut surface = PolicySurfaceV5::new_for_session();
     if trigger_order_next_gate_v1(format) {
         surface.set_limited40_trigger_order_next_v1();
@@ -338,6 +344,45 @@ fn stale_or_out_of_range_answers_do_not_mutate() {
         }
         other => panic!("unexpected row {other:?}"),
     }
+}
+
+#[test]
+fn staged_search_token_commits_to_prefix_order() {
+    let a = fast_at_group(ModeV1::V3, Some(DeckFormatV1::Limited40V1), 4, 4, 16384);
+    let mut b = a.clone();
+    let mut a = a;
+    pick(&mut a, 5);
+    pick(&mut a, 0);
+    pick(&mut b, 0);
+    pick(&mut b, 5);
+
+    let d = decision(&a);
+    assert_eq!(d, decision(&b));
+    assert_eq!(a.state, b.state);
+    let token = a.kernel_search_action_token_v4(d).unwrap();
+    assert_ne!(token, b.kernel_search_action_token_v4(d).unwrap());
+    assert!(b.kernel_search_consume_v4(d, token, 0).is_err());
+    assert_eq!(d, decision(&b));
+}
+
+#[test]
+fn the_native_scorer_accepts_a_group_of_256_occurrences() {
+    let mut session = fast_at_group(ModeV1::V3, Some(DeckFormatV1::Limited40V1), 0, 256, 16384);
+    let mut policy = crate::sideboard_play_policy_v1::FrozenPlayPolicyV1::training_fixture_v4()
+        .into_flat_v7_transfer_v1()
+        .unwrap()
+        .fork_for_collection_v3()
+        .unwrap();
+    policy.reset_sampling_v1([5, 6]);
+
+    for expected in [256, 255] {
+        let d = decision(&session);
+        assert_eq!(d.legal_action_count, expected);
+        let (selected, scores, _) = policy.select_with_training_tensor_v4(&session).unwrap();
+        assert_eq!(scores.logits.len(), expected as usize);
+        session.step(d.episode_id, d.step, selected).unwrap();
+    }
+    assert_eq!(session.physical_decision_count(), 0);
 }
 
 #[test]
