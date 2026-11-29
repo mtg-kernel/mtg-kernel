@@ -2,6 +2,7 @@
 
 use super::binary_trajectory_v1::BinaryTrajectoryV1;
 use super::*;
+pub use crate::training_math_v1::TrainingMathV1;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
@@ -29,7 +30,7 @@ impl LearnerStateV1 {
 }
 
 pub(crate) fn verify_fresh_import_v1(source: &ExpandedModelSourceV1) -> Result<(), String> {
-    let bytes = read_pinned_bytes_shared_v1(&source.play_import)?;
+    let bytes = read_pinned_shared_v1(&source.play_import)?;
     let descriptor = fresh_initialization_source::parse_source_v1(&bytes).map_err(|error| {
         format!("resident CPU learner requires a fresh initialization source: {error}")
     })?;
