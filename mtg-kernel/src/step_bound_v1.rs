@@ -39,11 +39,11 @@
 //! budget. Nothing here reads a clock or a thread in production.
 //!
 //! **Mandatory loops.** A mandatory loop that is real under the rules is a
-//! draw (rule 104.4b). The surface's forced-loop detector (#957) watches the
-//! forced transitions of one surface call after 1,024 of them; the bound is
-//! set so that detector adjudicates a loop long before the bound would stop
-//! it (see [`STEP_BOUND_V1`]). A loop the detector does not adjudicate (its
-//! positions change) is halted here.
+//! draw (rule 104.4b). The surface's detector (#957) tracks consecutive
+//! forced transitions across surface calls. An engine-legal alternative
+//! resets the proof, even if the harness suppresses that option. A loop
+//! that keeps doing work within one decision interval without a proved
+//! draw can exhaust the T17 budget.
 
 use crate::engine::{Decision, UnsupportedMechanic};
 use crate::ids::ObjectId;
@@ -64,10 +64,10 @@ use crate::state::GameState;
 /// were measured).
 ///
 /// **Mandatory-loop draws.** The forced-loop detector (#957) hashes nothing
-/// for its first 1,024 forced transitions in one surface call, then finds a
-/// loop of period `p` within about `4p` more. The bound leaves it 64 steps
-/// per forced transition over the gate, and an average of `(2^16 - 1,024 s)
-/// / 4` steps per loop period for a loop costing `s` steps per transition.
+/// for its first 1,024 consecutive forced transitions, then finds a loop
+/// of period `p` within about `4p` more. The detector preserves its proof
+/// across exposed pass-only windows. T17 meters each decision interval
+/// separately.
 pub const STEP_BOUND_V1: u64 = 1 << 16;
 
 #[cfg(test)]
