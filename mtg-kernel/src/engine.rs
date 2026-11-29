@@ -3199,30 +3199,30 @@ fn object_in_any_zone_list(state: &GameState, object: ObjectId) -> bool {
         || state.stack.iter().any(|item| item.source == object)
 }
 
-/// Whether history publishes `spell`'s current incarnation: a `SpellCast`
-/// naming it after its last recorded move (`ZoneChange` or `Draw`). A cast
-/// announcement moves the card to the stack without a move event, and
-/// every departure from the stack records one, so an earlier incarnation's
-/// `SpellCast` always precedes a later move. Same anchor as
+/// The history index of the `SpellCast` that published `spell`'s current
+/// incarnation: one naming it after its last recorded move (`ZoneChange` or
+/// `Draw`). A cast announcement moves the card to the stack without a move
+/// event, and every departure from the stack records one, so an earlier
+/// incarnation's `SpellCast` always precedes a later move. Same anchor as
 /// `cast_identity_v1::archived_battlefield_cast`.
-fn current_stack_incarnation_published(state: &GameState, spell: ObjectId) -> bool {
-    let mut published = false;
-    for (_, event) in state.engine.event_history.of_kinds_v2(&[
+fn current_stack_incarnation_cast_at(state: &GameState, spell: ObjectId) -> Option<usize> {
+    let mut cast_at = None;
+    for (at, event) in state.engine.event_history.of_kinds_v2(&[
         EventKindV1::ZoneChange,
         EventKindV1::Draw,
         EventKindV1::SpellCast,
     ]) {
         match event {
-            CommittedEvent::ZoneChange { object, .. } if *object == spell => published = false,
+            CommittedEvent::ZoneChange { object, .. } if *object == spell => cast_at = None,
             CommittedEvent::Draw {
                 object: Some(drawn),
                 ..
-            } if *drawn == spell => published = false,
-            CommittedEvent::SpellCast { spell: cast, .. } if *cast == spell => published = true,
+            } if *drawn == spell => cast_at = None,
+            CommittedEvent::SpellCast { spell: cast, .. } if *cast == spell => cast_at = Some(at),
             _ => {}
         }
     }
-    published
+    cast_at
 }
 
 /// Authenticates a physical stack spell's unique `PublishedCastIdentityV1`
@@ -3256,11 +3256,20 @@ fn authenticated_spell_cast_receipt(
             return Err("spell caster record disagrees with unpublished spell controller".into());
         }
         // Issue #1030: a receipt retargeted to another stack item must not
-        // make a published spell read as unpublished. Leaving the stack
-        // records a move, so a `SpellCast` naming the source after its last
-        // recorded move published its current incarnation, and that
-        // publication wrote this spell's receipt directly before it.
-        if current_stack_incarnation_published(state, item.source) {
+        // make a published spell read as unpublished. `cast_identity_v1::
+        // publish` writes the receipt directly before the `SpellCast` that
+        // publishes the current incarnation, so a receipt there that names
+        // another stack item is this spell's, forged. A history from before
+        // receipts publishes with no receipt there and stays accepted.
+        if current_stack_incarnation_cast_at(state, item.source)
+            .and_then(|cast_at| cast_at.checked_sub(1))
+            .is_some_and(|at| {
+                matches!(
+                    history.get(at),
+                    Some(CommittedEvent::PublishedCastIdentityV1 { .. })
+                )
+            })
+        {
             return Err("published spell lost its cast identity receipt".into());
         }
         return Ok(None);
