@@ -87,9 +87,9 @@ const FRESH_CHECKPOINT_SCHEMA: &str = "mtg-kernel-expanded-deck-fresh-checkpoint
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BATCH_BYTES: u64 = 512 * 1024 * 1024;
 
+pub mod actor_stream_v1;
 #[cfg(test)]
 mod engine_ceiling_probe_v1;
-pub mod actor_stream_v1;
 mod phase1_parallel_collection;
 pub mod pooled_collection_v1;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
