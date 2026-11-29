@@ -5155,10 +5155,37 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        // Across the attach boundary every tensor and both moment arrays of
+        // the trained parent are kept bit for bit; only P is new (and zero).
+        let attached_pin: PinnedFileV1 =
+            serde_json::from_value(attached["card_semantics"].clone()).unwrap();
+        let parent_document = checkpoint_document_v1(&v9.pin);
+        let attached_document = checkpoint_document_v1(&attached_pin);
+        assert!(parent_document["first_moments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tensor| tensor["values"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|bits| bits != 0))));
+        for member in [
+            "parameters",
+            "first_moments",
+            "second_moments",
+            "adam_step",
+            "scorer_bias_anchor_bits",
+        ] {
+            assert_eq!(
+                attached_document[member], parent_document[member],
+                "attach keeps {member}"
+            );
+        }
+        assert!(parent_document.get("card_semantics").is_none());
+        assert_eq!(attached_document["card_semantics"]["p_step"], 0);
         let (_v9_root, mut run) =
             real_two_iteration_config_v1("flat-v9-e", gae, ExpandedUpdateBackendV1::Cpu);
         run.initial_source = ExpandedModelSourceV1 {
-            checkpoint: Some(serde_json::from_value(attached["card_semantics"].clone()).unwrap()),
+            checkpoint: Some(attached_pin),
             ..genesis.clone()
         };
         run.card_semantics = Some(semantics.clone());
@@ -5181,8 +5208,11 @@ mod tests {
             let bytes = fs::read(&pin.path).unwrap();
             assert!(
                 crate::expanded_deck_training_v1::checkpoint_container_v1::is_container_v1(&bytes),
-                "flag-on FlatV9 checkpoints are binary v2 containers"
+                "flag-on FlatV9 checkpoints are binary containers"
             );
+            // Version 2 (P in its own sections), not the legacy version 1
+            // container with P inline, which the loader still accepts.
+            assert_eq!(bytes[8..12], 2u32.to_le_bytes(), "container version");
             let checkpoint = checkpoint_document_v1(&pin);
             assert_eq!(
                 checkpoint["feature_contract_digest"],
