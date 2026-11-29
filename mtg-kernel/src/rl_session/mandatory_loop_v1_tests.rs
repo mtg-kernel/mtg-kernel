@@ -284,6 +284,68 @@ fn the_hand_built_two_permanent_loop_is_a_draw_at_the_surface() {
 }
 
 #[test]
+fn engine_windows_keep_pass_only_decisions_and_adjudicate_the_loop() {
+    bounded(|| {
+        let _triggers = hand_built_triggers();
+        let (mut state, barrens) = board(&[HOST], &[HOST]);
+        let mut surface = HarnessSurfaceV2::new_with_priority_mode_v1(
+            PriorityModeV1::EngineWindowsV1,
+            SuppressionAuditMode::Off,
+        );
+        play_barrens(&mut surface, &mut state, barrens);
+        for answered in 0..UNCHECKED_FORCED_TRANSITIONS_V1 + 64 {
+            let decision = surface.next_decision(&mut state);
+            if decision == SurfaceDecision::Decision(Decision::GameOver { winner: None }) {
+                assert!(answered >= UNCHECKED_FORCED_TRANSITIONS_V1);
+                assert_stays_drawn(&state);
+                return;
+            }
+            assert!(matches!(
+                decision,
+                SurfaceDecision::Decision(Decision::CastSpellOrPass { .. })
+            ));
+            if answered == 0 {
+                // Polling the same unanswered window cannot prove a cycle.
+                for _ in 0..UNCHECKED_FORCED_TRANSITIONS_V1 + 8 {
+                    assert_eq!(surface.next_decision(&mut state), decision);
+                }
+            }
+            surface
+                .apply(&mut state, SurfaceAction::Action(Action::Pass))
+                .unwrap();
+        }
+        panic!("pass-only engine windows did not adjudicate the loop");
+    });
+}
+
+#[test]
+fn a_step_gated_mana_option_keeps_a_loop_optional() {
+    bounded(|| {
+        let _triggers = hand_built_triggers();
+        let (mut state, barrens) = board(&[HOST], &[HOST, "Forest"]);
+        let mut surface = counting_surface();
+        surface.set_engine_window_seats_v1([true, false]).unwrap();
+        play_barrens(&mut surface, &mut state, barrens);
+        // Enter a combat window the Harness V2 policy suppresses for P1.
+        state.step = Step::BeginCombat;
+        for _ in 0..UNCHECKED_FORCED_TRANSITIONS_V1 + 64 {
+            assert!(matches!(
+                surface.next_decision(&mut state),
+                SurfaceDecision::Decision(Decision::CastSpellOrPass {
+                    player: PlayerId::P0,
+                    ..
+                })
+            ));
+            surface
+                .apply(&mut state, SurfaceAction::Action(Action::Pass))
+                .unwrap();
+        }
+        assert!(surface.suppression_counts().step_gated > 0);
+        assert_eq!(state.mandatory_loop_draw_v1, None);
+    });
+}
+
+#[test]
 fn every_session_reports_the_loop_as_a_natural_draw() {
     bounded(|| {
         let _triggers = hand_built_triggers();
