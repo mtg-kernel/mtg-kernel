@@ -6922,7 +6922,7 @@ fn execute_update_inner_v1(
         ensure(
             transfer.is_none()
                 && policy.input_contract_v1().is_none()
-                && state.model_v1().parameter_snapshot_v1().len() == 33,
+                && card_semantics_e1::admitted_learner_v1(state.model_v1()),
             "card semantics requires an ordinary 33-tensor learner",
         )?;
     }
