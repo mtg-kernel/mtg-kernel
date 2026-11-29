@@ -258,7 +258,7 @@ pub(crate) fn drive<T: BoundHaltV1>(
             finish(state);
             return T::natural_terminal_v1(decision);
         }
-        if let Some(source) = record_overrun_v1(state).or_else(|| match state.engine.halted {
+        if let Some(source) = record_overrun_v1(state).or(match state.engine.halted {
             Some((UnsupportedMechanic::StepBoundExceeded, source)) => Some(source),
             _ => None,
         }) {
