@@ -599,3 +599,167 @@ fn flat_v9_policy_scores_and_replays_relaxed_states() {
             .is_err());
     }
 }
+
+/// FlatV9 on the Cube flat observation (M2 T3b: public shroud and the
+/// extra-turn schedule), on real states. Writes the Rust cases for the
+/// Python parity check to `MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT` when set.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
+    use crate::engine::{self, Action, Decision};
+    use crate::policy_observation_v6::tests::{advance_to_next_main_for, ready_state_for};
+    let case = |session: &FastActorSessionV1| {
+        let d = decision_v1(session);
+        let (_, t, pairs) = v9_tensors_v1(session).unwrap();
+        let observation = session.flat_v9_observation_json_v1(d).unwrap();
+        let (_, semantics) = session.diagnostic_current_decision_input_v4(d).unwrap();
+        let actions: Vec<_> = semantics
+            .iter()
+            .enumerate()
+            .map(|(index, semantic)| {
+                serde_json::json!({"schema_version": 5, "selected_index": index,
+                    "stable_id": format!("legal-action-v5:v9-cube-{index}"),
+                    "display_text": null, "semantic": semantic})
+            })
+            .collect();
+        let value = serde_json::json!({
+            "observation": observation, "legal_actions": actions,
+            "tensor": {"state": t.state, "object_features": t.object_features,
+                "object_card_ids": t.object_card_ids, "object_groups": t.object_groups,
+                "object_node_ids": t.object_node_ids, "edge_features": t.edge_features,
+                "edge_source_indices": t.edge_source_indices,
+                "edge_target_indices": t.edge_target_indices,
+                "action_features": t.action_features,
+                "action_ref_features": t.action_ref_features,
+                "action_ref_card_ids": t.action_ref_card_ids,
+                "action_ref_action_indices": t.action_ref_action_indices,
+                "action_ref_node_indices": t.action_ref_node_indices,
+                "pairing_node_indices": pairs}});
+        (t, value)
+    };
+    let mut cases = Vec::new();
+    let s = crate::native_flat_tensorizer_v2::NATIVE_FLAT_STATE_FEATURE_DIM_V2;
+
+    // Shroud: True Believer's player shroud and Argothian Enchantress's own.
+    let mut state = ready_state_for(PlayerId::P0);
+    for owner in [PlayerId::P0, PlayerId::P1] {
+        for _ in 0..6 {
+            put(&mut state, owner, "Forest", Zone::Library);
+        }
+    }
+    put(&mut state, PlayerId::P0, "True Believer", Zone::Battlefield);
+    let enchantress = put(
+        &mut state,
+        PlayerId::P1,
+        "Argothian Enchantress",
+        Zone::Battlefield,
+    );
+    crate::flat_v9_history_v1::enable_v1(&mut state);
+    let session = FastActorSessionV1::from_cube_v1_fixture_state(state);
+    let (t, value) = case(&session);
+    assert_eq!(
+        t.state[s + 23..s + 25],
+        [1.0, 0.0],
+        "self shroud, opponent none"
+    );
+    let observation: ObservationV6 = {
+        let mut plain = value["observation"].clone();
+        plain["extensions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("flat_v9");
+        serde_json::from_value(plain).unwrap()
+    };
+    let ordinal = observation.projection.surface.battlefield[1]
+        .iter()
+        .position(|card| card.stable.arena_id == enchantress.0)
+        .unwrap();
+    let (decision, tensor, _) = v9_tensors_v1(&session).unwrap();
+    let row = object_columns_v1(
+        &decision,
+        &tensor,
+        FlatObjectGroupV2::OpponentBattlefield,
+        ordinal,
+    );
+    assert_eq!(row[3 + 4], 1.0, "the Enchantress's shroud keyword bit");
+    cases.push(value);
+
+    // The extra-turn schedule: a land, then Time Walk; the queued turn, then
+    // the extra turn itself, whose entry stamps read through the occurrence.
+    let mut state = ready_state_for(PlayerId::P0);
+    for owner in [PlayerId::P0, PlayerId::P1] {
+        for _ in 0..6 {
+            put(&mut state, owner, "Forest", Zone::Library);
+        }
+    }
+    crate::flat_v9_history_v1::enable_v1(&mut state);
+    let land = put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
+    engine::step(&mut state, Action::PlayLand(land)).unwrap();
+    let walk = put(&mut state, PlayerId::P0, "Time Walk", Zone::Hand);
+    state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 2;
+    engine::step(&mut state, Action::CastSpell(walk)).unwrap();
+    for _ in 0..32 {
+        if state.extra_turn_v1.is_some() && state.stack.is_empty() {
+            break;
+        }
+        match engine::advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            other => panic!("expected Time Walk to resolve, got {other:?}"),
+        }
+    }
+    let Decision::CastSpellOrPass { .. } = engine::advance_until_decision(&mut state) else {
+        panic!("expected a priority decision after Time Walk");
+    };
+    let queued = FastActorSessionV1::from_cube_v1_fixture_state(state.clone());
+    let (t, value) = case(&queued);
+    assert_eq!(t.state[s + 25], 0.0, "the extra turn has not begun");
+    assert_eq!(
+        t.state[s + 26..s + 28],
+        [0.25, 0.0],
+        "one extra turn queued for self"
+    );
+    cases.push(value);
+    advance_to_next_main_for(&mut state, PlayerId::P0);
+    let extra = FastActorSessionV1::from_cube_v1_fixture_state(state);
+    let (t, value) = case(&extra);
+    assert_eq!(t.state[s + 25], 1.0, "an extra turn is in progress");
+    assert_eq!(t.state[s + 31], 1.0, "a consecutive turn");
+    let observation: ObservationV6 = {
+        let mut plain = value["observation"].clone();
+        plain["extensions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("flat_v9");
+        serde_json::from_value(plain).unwrap()
+    };
+    let ordinal = observation.projection.surface.battlefield[0]
+        .iter()
+        .position(|card| card.stable.arena_id == land.0)
+        .unwrap();
+    let (decision, tensor, _) = v9_tensors_v1(&extra).unwrap();
+    let row = object_columns_v1(
+        &decision,
+        &tensor,
+        FlatObjectGroupV2::SelfBattlefield,
+        ordinal,
+    );
+    assert_eq!(
+        row[25..28],
+        [1.0, 0.0, 1.0],
+        "the land entered the previous turn"
+    );
+    cases.push(value);
+
+    if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT") {
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "flat-policy-v9-parity-cases-1",
+                "feature_contract_digest": crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
+                "cases": cases,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+}
