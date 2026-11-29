@@ -553,6 +553,88 @@ mod tests {
         assert!(state.engine.halted.is_none());
     }
 
+    /// Deterministic receipt for the signed production bound. Run on each
+    /// build of a matched pair with this test name and `--nocapture`.
+    #[test]
+    fn step_bound_production_edge_fixture_v1() {
+        use crate::ids::PlayerId;
+
+        assert_eq!(bound(), 65_536);
+        let mut control = opening_state();
+        let mut allowed = control.clone();
+        take_driver_counts_v1();
+        let expected = engine::advance_until_decision(&mut control);
+        assert!(!matches!(
+            expected,
+            Decision::GameOver { .. } | Decision::Halted { .. }
+        ));
+        let ordinary = take_driver_counts_v1();
+        assert_eq!(ordinary.len(), 1);
+        assert!((1..STEP_BOUND_V1).contains(&ordinary[0]));
+
+        // Answer-side work carries into the ordinary engine driver. Its last
+        // step lands exactly at the bound and still exposes the same decision.
+        for _ in 0..STEP_BOUND_V1 - ordinary[0] {
+            allowed.engine.event_history.note_step_v1();
+        }
+        assert_eq!(engine::advance_until_decision(&mut allowed), expected);
+        assert_eq!(allowed, control);
+        let allowed_steps = take_driver_counts_v1();
+        assert_eq!(allowed_steps, [65_536]);
+
+        let source = ObjectId(17);
+        let mut over = allowed.clone();
+        for _ in 0..STEP_BOUND_V1 {
+            assert!(!effect_frame(&mut over, source));
+        }
+        let mut terminal = over.clone();
+        let halted = drive(&mut over, |state| {
+            assert!(effect_frame(state, source));
+            expected
+        });
+        assert_eq!(
+            halted,
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source,
+            }
+        );
+        assert_eq!(
+            over.engine.halted,
+            Some((UnsupportedMechanic::StepBoundExceeded, source))
+        );
+        let halt_steps = take_driver_counts_v1();
+        assert_eq!(halt_steps, [65_537]);
+
+        // At the same edge a natural outcome is already established before
+        // the next charged pass. The administrative halt cannot replace it.
+        terminal.players[0].has_lost = true;
+        let finished = drive(&mut terminal, |state| {
+            pass(state).expect("natural terminal")
+        });
+        assert_eq!(
+            finished,
+            Decision::GameOver {
+                winner: Some(PlayerId::P1)
+            }
+        );
+        assert_eq!(terminal.engine.halted, None);
+        let terminal_steps = take_driver_counts_v1();
+        assert_eq!(terminal_steps, [65_537]);
+        assert!([&allowed, &over, &terminal]
+            .into_iter()
+            .all(|state| steps_since_decision_v1(state) == 0));
+
+        println!(
+            "T17_BOUNDARY_FIXTURE {}",
+            serde_json::json!({
+                "allowed": {"steps": allowed_steps[0], "outcome": "decision"},
+                "crossed": {"steps": halt_steps[0], "outcome": "StepBoundExceeded", "source": source.0},
+                "established_terminal": {"steps": terminal_steps[0], "outcome": "natural", "winner_seat": PlayerId::P1.0},
+            })
+        );
+    }
+
     #[test]
     fn a_driver_call_past_the_bound_records_an_ordinary_halt() {
         let mut ordinary = opening_state();
