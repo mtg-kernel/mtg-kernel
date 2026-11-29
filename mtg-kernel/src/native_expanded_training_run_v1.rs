@@ -7,9 +7,6 @@ use crate::expanded_deck_training_v1::e_supported_teacher_v1::{
     continuation_identity as e_supported_continuation_identity_v1, ESupportedSlotV1,
     ESupportedTeacherOptionsV1,
 };
-use crate::expanded_deck_training_v1::encoder_refusal_voids_v1::{
-    validate_completed_void_collection_v1, COLLECTION_STOP_FILE_V1,
-};
 use crate::expanded_deck_training_v1::ex1_collect_v1::{
     Ex1CollectOptionsV1, W5CollectOptionsV1, EX1_BUDGET_V1,
 };
@@ -34,6 +31,9 @@ use crate::expanded_deck_training_v1::{
     ExpandedTrainingCommandV1, ExpandedUpdateBackendV1, LineBUpdateOptionsV1,
     PendingCarriedLearnerV1, PinnedFileV1, UpdateBackwardExecutionV1,
     DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES, DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
+};
+use crate::expanded_deck_training_v1::{
+    validate_completed_void_collection_v1, COLLECTION_STOP_FILE_V1,
 };
 use crate::expanded_deck_training_v1::{
     EncoderRefusalVoidContextV1, EncoderRefusalVoidsCommandV1, EncoderRefusalVoidsV1,
@@ -5254,15 +5254,24 @@ mod tests {
     }
 
     #[test]
-    fn encoder_refusal_run_verifies_union_and_cumulative_limits_on_resume() {
-        use crate::expanded_deck_training_v1::encoder_refusal_voids_v1::inject_refusal_for_test_v1;
+    fn encoder_refusal_run_flat_v9_verifies_union_and_cumulative_limits_on_resume() {
+        use crate::expanded_deck_training_v1::flat_v9_conversion_v1::{
+            write_flat_v9_portable_genesis_v1, FlatV9PortableGenesisRequestV1,
+            V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1,
+        };
         use crate::expanded_deck_training_v1::{
             clear_force_non_natural_seeds_for_test_v1, derived_retry_seed_v1,
             set_force_non_natural_seeds_for_test_v1,
         };
+        use crate::expanded_deck_training_v1::{
+            inject_refusal_for_test_v1, RecordEnvelopeV1, TrajectoryRecordFormatV1,
+        };
         use crate::flat_policy_v2::FlatDecisionErrorV2;
+        use crate::native_flat_tensorizer_v9::{
+            FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
+        };
 
-        let (_root, mut config) = real_two_iteration_config_v1(
+        let (root, mut config) = real_two_iteration_config_v1(
             "typed-void-resume",
             ExpandedLossSelectionV1::GaeAdvantageValueV1 {
                 gamma: 1.0,
@@ -5272,6 +5281,22 @@ mod tests {
             },
             ExpandedUpdateBackendV1::Cpu,
         );
+        let genesis = write_flat_v9_portable_genesis_v1(&FlatV9PortableGenesisRequestV1 {
+            schema: V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1.into(),
+            source: config.initial_source.clone(),
+            output_checkpoint: root.join("flatv9-genesis.json"),
+        })
+        .unwrap();
+        config.initial_source.checkpoint =
+            Some(serde_json::from_value(genesis["checkpoint"].clone()).unwrap());
+        config.initial_source.feature_transfer =
+            crate::sideboard_play_policy_v1::FrozenPlayObservationTransferV3 {
+                expected_feature_contract_digest: FEATURE_CONTRACT_DIGEST_V9.into(),
+                expected_feature_encoding_digest: FEATURE_ENCODING_DIGEST_V9.into(),
+            };
+        config.training_math = TrainingMathV1::PortableV1;
+        config.trajectory_format = TrajectoryRecordFormatV1::BinaryV1;
+        config.record_envelope = RecordEnvelopeV1::Zstd1;
         config.collection_workers = 2;
         config.preparation_workers = 2;
         config.max_non_natural_episode_fraction = 0.5;
@@ -5289,10 +5314,12 @@ mod tests {
             .unwrap_err()
             .contains("requires parallel"));
         for (index, iteration) in config.iterations.iter_mut().enumerate() {
+            iteration.episodes[0].episode.flat_v9 = true;
             iteration.episodes[0].episode.seed = 2_026_112_901 + index as u64;
             let mut clean = iteration.episodes[0].clone();
             clean.episode.id.push_str("-clean");
             clean.episode.seed += 100;
+            clean.episode.learner_seat ^= 1;
             iteration.episodes.push(clean);
         }
         let first = &config.iterations[0].episodes[0].episode;
