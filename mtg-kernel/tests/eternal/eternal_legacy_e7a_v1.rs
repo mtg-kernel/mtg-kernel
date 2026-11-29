@@ -1676,6 +1676,40 @@ fn phyrexian_dragon_engine_rummages_when_unearthed() {
 }
 
 #[test]
+fn unearth_exiles_at_the_first_end_step_through_dress_down() {
+    let mut state = islands();
+    let dragon = put(&mut state, P0, "Phyrexian Dragon Engine", Zone::Graveyard);
+    let dress = put(&mut state, P1, "Dress Down", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::R, ManaColor::R], 3);
+    pool(&mut state, P1, &[ManaColor::U], 1);
+    activate(&mut state, dragon, 0, &[]);
+    settle_first(&mut state);
+    assert_eq!(zone(&state, dragon), Zone::Battlefield);
+    assert!(keyword(&state, dragon, Keywords::DOUBLE_STRIKE));
+
+    pass_until(&mut state, |state| state.priority_player == P1);
+    cast(&mut state, dress, &[]);
+    settled(&mut state);
+    assert_eq!(zone(&state, dress), Zone::Battlefield);
+    assert!(!keyword(&state, dragon, Keywords::DOUBLE_STRIKE));
+
+    pass_until(&mut state, |state| state.step == Step::End);
+    assert_eq!(
+        state
+            .stack
+            .iter()
+            .filter(|item| item.source == dragon)
+            .count(),
+        1,
+        "Unearth triggers once while Dress Down is still on the battlefield"
+    );
+    assert_eq!(zone(&state, dress), Zone::Battlefield);
+    pass_until(&mut state, |state| state.active_player == P1);
+    assert_eq!(zone(&state, dragon), Zone::Exile);
+    assert_eq!(zone(&state, dress), Zone::Graveyard);
+}
+
+#[test]
 fn abhorrent_oculus_exiles_six_and_manifests_dread_each_opponent_upkeep() {
     let mut state = islands();
     let fodder: Vec<ObjectId> = (0..6)
