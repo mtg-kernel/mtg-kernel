@@ -20,6 +20,7 @@ use crate::cube_seat_v1::{
     AttemptOutcome, AttemptSpec, GamePilot, PilotSampleCounts, UniformPilot,
 };
 use crate::cube_training_driver_v1::{PilotPin, PilotProvider, TrainingDriverError};
+use crate::encoder_refusal_kind_v1::is_encoder_refusal_kind_v1;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -264,8 +265,8 @@ pub struct FastSessionRequest {
 /// Structured encoder refusal reported by an M2 collector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FastSessionRefusal {
-    /// Short snake_case refusal category (e.g. `unsupported_zone`,
-    /// `feature_overflow`), mapped into `encoder_refusal:<kind>`.
+    /// Exact T15 kind or a legacy lowercase refusal category such as
+    /// `unsupported_zone`, mapped into `encoder_refusal:<kind>`.
     pub kind: String,
     pub reason: String,
     pub decisions: u64,
@@ -311,16 +312,19 @@ pub trait FastSessionCollector: Send + Sync {
     fn play_attempt(&self, request: &FastSessionRequest) -> FastSessionOutcome;
 }
 
-fn sanitize_refusal_kind(kind: &str) -> String {
+fn sanitize_refusal_kind(kind: &str) -> &str {
+    if is_encoder_refusal_kind_v1(kind) {
+        return kind;
+    }
     let trimmed = kind.trim();
     if !trimmed.is_empty()
         && trimmed
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
-        trimmed.to_owned()
+        trimmed
     } else {
-        "unspecified".to_owned()
+        "unspecified"
     }
 }
 
@@ -909,6 +913,33 @@ mod tests {
             "advancing decision counter must satisfy per-decision-v1 liveness"
         );
         assert_eq!(outcome.decisions, 6);
+    }
+
+    #[test]
+    fn d9_untyped_refusal_kinds_cannot_resemble_typed_kinds_or_inject_stop_segments() {
+        for kind in [
+            "",
+            "  ",
+            "UnknownKind",
+            "UnsupportedLegalAction",
+            "Action(UnknownKind)",
+            " UnsupportedVisibleObservation ",
+            "unsupported_zone:source:42",
+            "unsupported\nzone",
+        ] {
+            let end = encoder_refusal_game_end(kind, "diagnostic".into());
+            assert!(is_halted(&end), "{kind:?}");
+            assert_eq!(
+                stop_kind(&end).as_deref(),
+                Some("terminal:encoder_refusal:unspecified"),
+                "{kind:?}"
+            );
+            assert_eq!(
+                crate::cube_b_census_v1::stop_kind(&end).as_deref(),
+                Some("encoder_refusal:unspecified"),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

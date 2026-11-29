@@ -124,18 +124,20 @@ class AcceptTests(CubeCase):
             else:
                 self.assertEqual(receipt["schema"], rr.CUBE_SCHEMA)
                 expected = ["gate1.external_pins_sha256", "gate1.non_placeholder_play_import",
-                            "gate1.model_transfer", "recipe.episode_profile", "recipe.prepared_update"] if extra else []
+                            "gate1.segment_checkpoints", "gate1.model_transfer",
+                            "recipe.episode_profile", "recipe.prepared_update"] if extra else []
                 self.assertEqual(receipt["failing_requirements"], expected)
                 self.assertFalse(receipt["production"])
                 self.assertEqual(receipt["gate1_to_fill"], [f"gate1.{item}" for item in rr.GATE1_ITEMS])
                 self.assertEqual(receipt["pass"], not extra)
 
-    def test_every_dealt_deck_is_a_forty_card_disjoint_cube_deck_with_both_opt_ins(self):
+    def test_every_dealt_deck_is_a_forty_card_disjoint_flat_v9_cube_deck(self):
         config = segment()
         episodes = list(rp.episodes(config))
         self.assertEqual(len(episodes), 2 * 2 * 8)
         for ep in episodes:
-            self.assertEqual((ep["deck_format"], ep["cube_flat_action_contract"]), ("limited40-v1", True))
+            self.assertEqual((ep["deck_format"], ep["cube_flat_action_contract"], ep["flat_v9"]),
+                             ("limited40-v1", True, True))
             self.assertEqual([len(d["mainboard"]) for d in ep["registered"]], [40, 40])
         self.assertEqual(rp.cube_decks([config], self.docs["pool"], 40)["violating_episodes"], 0)
 
@@ -154,7 +156,20 @@ class AcceptTests(CubeCase):
         docs = copy.deepcopy(self.docs)
         source = docs["base"]["initial_source"]
         source["play_import"]["sha256"] = "3" * 64
-        source["feature_transfer"] = "flat-v9-test-profile"
+        source["feature_transfer"] = {"expected_feature_contract_digest": "6" * 64,
+                                      "expected_feature_encoding_digest": "7" * 64}
+        path = self.dir / "native-genesis.json"
+        tensors = [{"name": f"fixture-{index}", "shape": [1], "values": [0]} for index in range(37)]
+        path.write_bytes(dump({"schema": "mtg-kernel-expanded-deck-fresh-checkpoint/v1",
+                               "training_math": "portable-math-v1", "adam_step": 0,
+                               "card_db_hash": docs["pool"]["kernel_carddb_hash"],
+                               "feature_contract_digest": "6" * 64, "feature_encoding_digest": "7" * 64,
+                               "parameters": tensors, "first_moments": tensors, "second_moments": tensors}))
+        digest = sha(path.read_bytes())
+        source["checkpoint"] = {"path": str(path), "sha256": digest}
+        docs["pins"]["config_segments"] = [
+            {"update_start": 0, "update_end": 2, "checkpoint_sha256": digest},
+        ]
         docs["base"]["collection_workers"] = 2
         docs["base"]["preparation_workers"] = 2
         docs["base"]["card_semantics"] = {"table_path": "t.json", "table_sha256": "2" * 64}
@@ -185,6 +200,95 @@ class AcceptTests(CubeCase):
         self.assertEqual(code, 1)
         self.assertIn("raw_cube_parity", receipt["failing_requirements"])
         self.assertIn("gate1.segment_checkpoints", receipt["failing_requirements"])
+
+    def test_production_binds_a_checkpoint_to_its_absolute_update_split(self):
+        docs = self.production_inputs()
+        docs["pins"]["segment"]["update_end"] = 3
+        docs["pins"]["config_segments"] = [
+            {"update_start": 0, "update_end": 1,
+             "checkpoint_sha256": docs["base"]["initial_source"]["checkpoint"]["sha256"]},
+            {"update_start": 1, "update_end": 3, "checkpoint_sha256": "9" * 64},
+        ]
+        proof = self.dir / "previous-complete.json"
+        proof.write_bytes(dump({"schema": "mtg-kernel-native-expanded-iteration/v1",
+                               "iteration": 0,
+                               "output_identity": {"adam_step": 1, "checkpoint_sha256": "9" * 64}}))
+        docs["pins"]["previous_update_receipts"] = {"1": {"path": str(proof), "sha256": sha(proof.read_bytes())}}
+        whole = rp.cube_segment_config(DEALER, docs["pool"], docs["constants"], docs["base"], docs["pins"])
+        first, second = copy.deepcopy(whole), copy.deepcopy(whole)
+        second["output_directory"] = "segment-1"
+        second["initial_source"]["checkpoint"] = {"path": "update-0.json", "sha256": "9" * 64}
+        for split in (1, 2):
+            first["iterations"], second["iterations"] = whole["iterations"][:split], whole["iterations"][split:]
+            args = self.write([first, second], docs)
+            trusted = sha((self.dir / NAMES["pins"]).read_bytes())
+            with patch.object(rr, "validate_cube_native_configs", return_value=[]) as validate:
+                code, receipt = self.receipt(args, "--production", "--cube-pins-sha256", trusted)
+            self.assertEqual(receipt["raw_failures"], [])
+            if split == 1:
+                self.assertEqual(code, 0)
+                validate.assert_called_once()
+            else:
+                self.assertEqual((code, receipt["failing_requirements"]), (1, ["gate1.segment_checkpoints"]))
+                validate.assert_not_called()
+
+        first["iterations"], second["iterations"] = whole["iterations"][:1], whole["iterations"][1:]
+        counterfeit = {"schema": "mtg-kernel-native-expanded-iteration/v1", "iteration": 0,
+                       "output_identity": {"adam_step": 2, "checkpoint_sha256": "9" * 64}}
+        proof.write_bytes(dump(counterfeit))
+        docs["pins"]["previous_update_receipts"]["1"]["sha256"] = sha(proof.read_bytes())
+        args = self.write([first, second], docs)
+        trusted = sha((self.dir / NAMES["pins"]).read_bytes())
+        code, receipt = self.receipt(args, "--production", "--cube-pins-sha256", trusted)
+        self.assertEqual((code, receipt["failing_requirements"]), (1, ["gate1.segment_checkpoints"]))
+
+    def test_missing_flat_v9_refuses_even_with_the_exact_dealer_schedule(self):
+        config = segment()
+        del config["iterations"][0]["episodes"][0]["episode"]["flat_v9"]
+        code, receipt = self.parity(self.write([config]))
+        self.assertEqual((code, self.failed(receipt)),
+                         (1, ["episodes_carry_the_pinned_opt_ins", "schedule_equals_the_dealer"]))
+        self.assertEqual(receipt["schedule"]["first_difference"]["fields"], ["episode.flat_v9"])
+
+    def test_update_zero_rejects_a_consistently_repinned_trained_checkpoint(self):
+        docs = self.production_inputs()
+        genesis = docs["base"]["initial_source"]["checkpoint"]
+        path = Path(genesis["path"])
+        trained = json.loads(path.read_bytes())
+        trained["adam_step"] = 3
+        path.write_bytes(dump(trained))
+        genesis["sha256"] = sha(path.read_bytes())
+        docs["pins"]["config_segments"][0]["checkpoint_sha256"] = genesis["sha256"]
+        config = rp.cube_segment_config(DEALER, docs["pool"], docs["constants"], docs["base"], docs["pins"])
+        args = self.write([config], docs)
+        trusted = sha((self.dir / NAMES["pins"]).read_bytes())
+        with patch.object(rr, "validate_cube_native_configs") as validate:
+            code, receipt = self.receipt(args, "--production", "--cube-pins-sha256", trusted)
+        self.assertEqual(receipt["raw_failures"], [])
+        self.assertEqual((code, receipt["failing_requirements"]), (1, ["gate1.segment_checkpoints"]))
+        validate.assert_not_called()
+
+    def test_update_zero_rejects_nonzero_moments_and_the_wrong_feature_pair(self):
+        for field in ("first_moments", "feature_contract_digest"):
+            with self.subTest(field=field):
+                docs = self.production_inputs()
+                genesis = docs["base"]["initial_source"]["checkpoint"]
+                path = Path(genesis["path"])
+                checkpoint = json.loads(path.read_bytes())
+                if field == "first_moments":
+                    checkpoint[field][0]["values"][0] = 1
+                else:
+                    checkpoint[field] = "f" * 64
+                path.write_bytes(dump(checkpoint))
+                genesis["sha256"] = sha(path.read_bytes())
+                docs["pins"]["config_segments"][0]["checkpoint_sha256"] = genesis["sha256"]
+                config = rp.cube_segment_config(DEALER, docs["pool"], docs["constants"], docs["base"], docs["pins"])
+                args = self.write([config], docs)
+                trusted = sha((self.dir / NAMES["pins"]).read_bytes())
+                with patch.object(rr, "validate_cube_native_configs") as validate:
+                    code, receipt = self.receipt(args, "--production", "--cube-pins-sha256", trusted)
+                self.assertEqual((code, receipt["failing_requirements"]), (1, ["gate1.segment_checkpoints"]))
+                validate.assert_not_called()
 
     def test_native_validation_must_bind_exact_config_bytes_and_carddb(self):
         trainer = self.dir / "pinned-trainer"
@@ -310,6 +414,30 @@ class ScheduleIdentityTests(CubeCase):
             self.assertEqual(code, 1, overrides)
             self.assertEqual(self.failed(receipt), ["schedule_equals_the_dealer"], overrides)
             self.assertEqual(receipt["schedule"]["first_difference"]["slot"], 0)
+
+    def test_corrupt_range_refuses_before_dealer_replay(self):
+        docs = copy.deepcopy(self.docs)
+        docs["pins"]["segment"]["update_end"] = 10**12
+        args = self.write([segment()], docs)
+        with patch.object(rp, "cube_segment_config") as build:
+            code, receipt = self.parity(args)
+        self.assertEqual((code, self.failed(receipt)), (1, ["schedule_equals_the_dealer"]))
+        self.assertEqual(receipt["schedule"]["first_difference"],
+                         {"iterations": 2, "expected_iterations": 10**12})
+        build.assert_not_called()
+
+    def test_cube_parity_refuses_missing_source_path_and_duplicate_json_members(self):
+        config = segment()
+        del config["initial_source"]["play_import"]["path"]
+        code, receipt = self.parity(self.write([config]))
+        self.assertEqual((code, self.failed(receipt)), (1, ["run_fields_equal_the_base"]))
+
+        args = self.write([segment()])
+        payload = Path(args[1])
+        encoded = payload.read_bytes()
+        payload.write_bytes(b'{"schema":"wrong-schema",' + encoded[1:])
+        code, receipt = self.parity(args)
+        self.assertEqual((code, receipt), (1, None))
 
     def test_a_changed_seed_seat_or_opponent_is_located(self):
         cases = {"episode.seed": lambda e: e["episode"].update(seed=e["episode"]["seed"] + 1),
