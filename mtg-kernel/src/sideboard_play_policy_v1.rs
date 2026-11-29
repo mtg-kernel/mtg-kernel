@@ -95,11 +95,36 @@ pub(crate) enum SelectionErrorV1 {
     Encoding {
         error: FlatDecisionErrorV2,
         text: String,
+        legacy_text: Option<String>,
     },
     Other(String),
 }
 
 impl SelectionErrorV1 {
+    pub(crate) fn encoding_v1(
+        error: FlatDecisionErrorV2,
+        generation: &str,
+        decision: crate::rl_session::FastActorDecisionV1,
+    ) -> Self {
+        use crate::rl_session::FlatActionDecisionSliceErrorV1 as ActionError;
+        let legacy = match &error {
+            FlatDecisionErrorV2::UnsupportedVisibleObservation => Some("ObservationContract"),
+            FlatDecisionErrorV2::Action(ActionError::UnsupportedLegalAction) => {
+                Some("Action(InvalidActionRange)")
+            }
+            _ => None,
+        };
+        let text = format!("{generation} actor-visible encoding: {error:?}; decision={decision:?}");
+        let legacy_text = legacy.map(|legacy| {
+            format!("{generation} actor-visible encoding: {legacy}; decision={decision:?}")
+        });
+        Self::Encoding {
+            error,
+            text,
+            legacy_text,
+        }
+    }
+
     /// The stable kind string (`encoder_refusal_kind_v1`) of a typed V4
     /// encoder refusal; `None` for every other selection failure.
     pub(crate) fn encoder_refusal_kind(&self) -> Option<&'static str> {
@@ -115,7 +140,10 @@ impl SelectionErrorV1 {
 impl From<SelectionErrorV1> for String {
     fn from(error: SelectionErrorV1) -> Self {
         match error {
-            SelectionErrorV1::Encoding { text, .. } | SelectionErrorV1::Other(text) => text,
+            SelectionErrorV1::Encoding {
+                text, legacy_text, ..
+            } => legacy_text.unwrap_or(text),
+            SelectionErrorV1::Other(text) => text,
         }
     }
 }
@@ -2782,7 +2810,7 @@ impl FrozenPlayPolicyV1 {
                     &mut fresh.encoder,
                     &mut self.owned.buffers(),
                 )
-                .map_err(|e| format!("V9 actor-visible encoding: {e:?}; decision={decision:?}"))?;
+                .map_err(|error| SelectionErrorV1::encoding_v1(error, "V9", decision))?;
             self.owned.globals = encoded.v4.globals;
             fresh.extensions = encoded.v4.extensions;
             fresh.columns_v9 = encoded.columns;
@@ -2800,10 +2828,7 @@ impl FrozenPlayPolicyV1 {
                     &mut fresh.encoder,
                     &mut self.owned.buffers(),
                 )
-                .map_err(|error| SelectionErrorV1::Encoding {
-                    text: format!("V4 actor-visible encoding: {error:?}; decision={decision:?}"),
-                    error,
-                })?;
+                .map_err(|error| SelectionErrorV1::encoding_v1(error, "V4", decision))?;
             self.owned.globals = encoded.globals;
             fresh.extensions = encoded.extensions;
             drop(span);
@@ -4905,6 +4930,7 @@ mod tests {
             let error = SelectionErrorV1::Encoding {
                 error,
                 text: text.to_owned(),
+                legacy_text: None,
             };
             assert_eq!(error.encoder_refusal_kind(), Some(expected));
         }

@@ -550,6 +550,41 @@ fn eligible_refusal_is_voided_retried_and_worker_invariant() {
     assert_eq!(overrides[3], None);
 }
 
+#[test]
+fn clean_update_keeps_card_exposure_in_aggregate_denominators() {
+    let fixture = fixture_v1("t15-clean-exposure", 2_026_112_950, 3);
+    let command = both_kinds_v1();
+    let clean = void_summary_v1(&command, &fixture.episodes[..2], &[], &[]).unwrap();
+    let card = clean["by_deck_card"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, rate)| rate["scheduled_slots"] == 2)
+        .map(|(name, _)| name)
+        .expect("the first two episodes share their decks");
+    let affected_episode = &fixture.episodes[2..];
+    inject_refusal_for_test_v1(affected_episode[0].seed, 0, UVO);
+    let affected = collect_v1(
+        &fixture,
+        affected_episode.to_vec(),
+        2,
+        0.5,
+        Some(command),
+        "affected",
+    )
+    .unwrap();
+    let affected = &affected["encoder_refusal_void_summary"]["by_deck_card"][card];
+    assert_eq!(clean["by_deck_card"][card]["voided_slots"], 0);
+    assert_eq!(affected["voided_slots"], 1);
+    assert_eq!(
+        clean["by_deck_card"][card]["scheduled_slots"]
+            .as_u64()
+            .unwrap()
+            + affected["scheduled_slots"].as_u64().unwrap(),
+        3
+    );
+}
+
 /// Slot 2 halts non-naturally at attempt 1 and is refused at attempt 2;
 /// attempt 3 uses the chain's third seed. Each entry sits in its own ledger,
 /// the union verifier accepts them, and the slot counts once in the union.
