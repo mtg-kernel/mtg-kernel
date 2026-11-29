@@ -4896,16 +4896,20 @@ mod tests {
     }
 
     /// Arm E on FlatV9 (M2 T8b): T6's FlatV9 genesis gains a zero P through
-    /// `attach`, and a FlatV9 run with card semantics collects, updates,
+    /// Attach Arm E to a portable FlatV9 genesis and collect, update,
     /// saves (binary v2 containers), pauses and resumes. Every checkpoint
     /// carries the 37 FlatV9 tensors and P under the table's binding with one
     /// P step per update, P moves, and the paused run ends bit for bit where
     /// an uninterrupted run ends.
     #[test]
+    #[cfg(feature = "eternal-fixtures")]
     fn flat_v9_card_semantics_run_attaches_trains_p_and_resumes() {
-        use crate::native_flat_tensorizer_v7::{
-            FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7,
+        use crate::card_semantics_e1_cube_v1::{declared_config_v1, PROVISIONAL_TABLE_PATH_V1};
+        use crate::expanded_deck_training_v1::flat_v9_conversion_v1::{
+            write_flat_v9_portable_genesis_v1, FlatV9PortableGenesisRequestV1,
+            V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1,
         };
+        use crate::expanded_deck_training_v1::CheckpointRecordFormatV1;
         use crate::native_flat_tensorizer_v9::{
             FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
         };
@@ -4921,62 +4925,33 @@ mod tests {
                 expected_feature_encoding_digest: encoding.into(),
             }
         };
-        let (_v7_root, mut v7) =
-            real_two_iteration_config_v1("flat-v9-e-parent", gae, ExpandedUpdateBackendV1::Cpu);
-        v7.initial_source.feature_transfer =
-            transfer(FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7);
-        v7.validate_v1().unwrap();
-        let parent = run_native_expanded_training_v1(&v7, Some(1)).unwrap();
-        let first = iteration_checkpoint_v1(&parent, 0);
-        let (_, _, first_step) = checkpoint_identity_v1(&first);
-        let v8 =
-            crate::expanded_deck_training_v1::v8_inclusion_conversion_v1::write_v8_checkpoint_v1(
-                &first,
-                &v7.output_directory.join("v8-start.json"),
-                0x0009_00E1_0000_0008,
-            )
-            .unwrap();
-        let v9 = crate::expanded_deck_training_v1::flat_v9_conversion_v1::write_v9_checkpoint_v1(
-            &v8.pin,
-            &v7.output_directory.join("v9-start.json"),
-        )
+        let (root, mut run) =
+            real_two_iteration_config_v1("flat-v9-e", gae, ExpandedUpdateBackendV1::Cpu);
+        let v9 = write_flat_v9_portable_genesis_v1(&FlatV9PortableGenesisRequestV1 {
+            schema: V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1.into(),
+            source: run.initial_source.clone(),
+            output_checkpoint: root.join("v9-start.json"),
+        })
         .unwrap();
         let genesis = ExpandedModelSourceV1 {
-            play_import: v7.initial_source.play_import.clone(),
             feature_transfer: transfer(FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9),
-            checkpoint: Some(v9.pin.clone()),
-            s_learner: None,
-            w_learner: None,
+            checkpoint: Some(serde_json::from_value(v9["checkpoint"].clone()).unwrap()),
+            ..run.initial_source.clone()
         };
-        // A table row for every card the engine defines, so P meets every
-        // card the games read.
-        let rows: Vec<Value> = (0..crate::card_def::CARD_DEFS.len())
-            .map(|id| json!({"card_id": id, "vector": [1 + (id % 3) as i32, (id % 2) as i32]}))
-            .collect();
-        let table = json!({"schema":"card_semantics_table/v1",
-            "kernel_carddb_hash": format!("{:016x}", crate::card_def::KERNEL_CARDDB_HASH),
-            "vector_width": 2, "card_count": rows.len(), "cards": rows});
-        let table_bytes = serde_json::to_vec(&table).unwrap();
-        let table_path = v7.output_directory.join("card-table.json");
-        fs::write(&table_path, &table_bytes).unwrap();
-        let semantics = crate::expanded_deck_training_v1::CardSemanticsConfigV1 {
-            table_path: table_path.canonicalize().unwrap(),
-            table_sha256: format!("{:x}", Sha256::digest(&table_bytes)),
+        let genesis_doc = checkpoint_document_v1(genesis.checkpoint.as_ref().unwrap());
+        assert_eq!(genesis_doc["adam_step"], 0);
+        assert_eq!(genesis_doc["training_math"], "portable-math-v1");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let semantics = declared_config_v1(repo);
+        let table_path = repo.join(PROVISIONAL_TABLE_PATH_V1);
+        let provisional = crate::expanded_deck_training_v1::CardSemanticsConfigV1 {
+            table_sha256: digest(&fs::read(&table_path).unwrap()),
+            table_path,
         };
-        let binding = semantics.load_v1().unwrap().binding_v1().to_owned();
-        let attached = crate::expanded_deck_training_v1::card_semantics_tool_json_v1(
-            &json!({"mode":"attach", "source":genesis, "card_semantics":semantics,
-                "output_directory":v7.output_directory.join("attached")})
-            .to_string(),
-        )
-        .unwrap();
-        let (_v9_root, mut run) =
-            real_two_iteration_config_v1("flat-v9-e", gae, ExpandedUpdateBackendV1::Cpu);
-        run.initial_source = ExpandedModelSourceV1 {
-            checkpoint: Some(serde_json::from_value(attached["card_semantics"].clone()).unwrap()),
-            ..genesis.clone()
-        };
-        run.card_semantics = Some(semantics.clone());
+        provisional.load_v1().unwrap();
+        run.initial_source = genesis.clone();
+        run.training_math = TrainingMathV1::PortableV1;
+        run.record_format = CheckpointRecordFormatV1::V2;
         for iteration in &mut run.iterations {
             for planned in &mut iteration.episodes {
                 planned.episode.flat_v9 = true;
@@ -4984,6 +4959,69 @@ mod tests {
         }
         run.collection_workers = 2;
         run.preparation_workers = 2;
+        run.card_semantics = Some(provisional.clone());
+        assert!(run
+            .validate_v1()
+            .unwrap_err()
+            .contains("declared cube table"));
+        let attach = |config: &crate::expanded_deck_training_v1::CardSemanticsConfigV1| {
+            crate::expanded_deck_training_v1::card_semantics_tool_json_v1(
+                &json!({"mode":"attach", "source":genesis, "card_semantics":config,
+                    "output_directory":root.join("attached")})
+                .to_string(),
+            )
+        };
+        assert!(attach(&provisional)
+            .unwrap_err()
+            .contains("declared cube table"));
+        run.card_semantics = None;
+        let mut id_only = run.clone();
+        id_only.output_directory = root.join("id-only");
+        let off = run_native_expanded_training_v1(&id_only, Some(1)).unwrap();
+        let off_pin = iteration_checkpoint_v1(&off, 0);
+        let off_record = checkpoint_document_v1(&off_pin);
+        assert_eq!(off_record["adam_step"], 1);
+        assert_eq!(off_record["training_math"], "portable-math-v1");
+        assert!(off_record.get("card_semantics").is_none());
+        assert!(
+            crate::expanded_deck_training_v1::checkpoint_container_v1::is_container_v1(
+                &fs::read(&off_pin.path).unwrap()
+            )
+        );
+        let binding = semantics.load_v1().unwrap().binding_v1().to_owned();
+        let attached = attach(&semantics).unwrap();
+        let effective = "kernel-policy-value-net-8-v9-cube+cse1";
+        assert_eq!(attached["model_architecture_version"], effective);
+        let attached_pin: PinnedFileV1 =
+            serde_json::from_value(attached["card_semantics"].clone()).unwrap();
+        let attached_doc = checkpoint_document_v1(&attached_pin);
+        for member in [
+            "adam_step",
+            "parameters",
+            "first_moments",
+            "second_moments",
+            "training_math",
+        ] {
+            assert_eq!(attached_doc[member], genesis_doc[member], "{member}");
+        }
+        assert_eq!(attached_doc["model_architecture_version"], effective);
+        assert_eq!(attached_doc["card_semantics"]["p_step"], 0);
+        assert!(attached_doc["card_semantics"]["weight"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|value| value == 0));
+        let export = crate::expanded_deck_training_v1::card_semantics_tool_json_v1(
+            &json!({"mode":"export", "source": ExpandedModelSourceV1 {
+                checkpoint: Some(attached_pin.clone()), ..genesis.clone()
+            }, "output_directory":root.join("export")})
+            .to_string(),
+        )
+        .unwrap();
+        let exported_pin = serde_json::from_value(export["checkpoint"].clone()).unwrap();
+        assert_eq!(checkpoint_document_v1(&exported_pin), genesis_doc);
+        run.initial_source.checkpoint = Some(attached_pin);
+        run.card_semantics = Some(semantics);
         run.validate_v1().unwrap();
         let mut straight = run.clone();
         straight.output_directory = run.output_directory.with_extension("straight");
@@ -5003,7 +5041,9 @@ mod tests {
                 checkpoint["feature_contract_digest"],
                 FEATURE_CONTRACT_DIGEST_V9
             );
-            assert_eq!(checkpoint["adam_step"], first_step + 1 + index as u64);
+            assert_eq!(checkpoint["model_architecture_version"], effective);
+            assert_eq!(checkpoint["training_math"], "portable-math-v1");
+            assert_eq!(checkpoint["adam_step"], 1 + index as u64);
             assert_eq!(checkpoint["parameters"].as_array().unwrap().len(), 37);
             let section = &checkpoint["card_semantics"];
             assert_eq!(section["schema"], "card_semantics_e1");
@@ -5029,6 +5069,7 @@ mod tests {
                 "first_moments",
                 "second_moments",
                 "card_semantics",
+                "model_architecture_version",
             ] {
                 assert_eq!(
                     checkpoint[member], straight[member],

@@ -182,7 +182,7 @@ impl CheckpointRecordFormatV1 {
 /// The v2 writer's scope gate (design 2.1): a whitelist of checkpoint kinds
 /// that have passed a v2 identity replay. Today that is the ordinary fresh
 /// checkpoint under the V4, FlatV7 or FlatV8 identity, with the terminal or
-/// GAE loss, the platform's math, and none of the optional continuation,
+/// GAE loss, platform math (or portable GAE for FlatV9), and none of the optional continuation,
 /// transfer, distillation or input-contract members. A card-semantics
 /// section is admitted: the container carries it in its own sections
 /// (version 2), and the update's readback compares it with the published
@@ -220,12 +220,15 @@ pub(crate) fn admit_writer_v1<T>(saved: &ExpandedCheckpointV1<T>) -> Result<(), 
         && saved.exploration.is_none()
         && saved.registry_transfer.is_none()
         && saved.archive_distillation.is_none()
-        && saved.input_contract.is_none()
-        && saved.training_math.is_platform_libm();
-    if saved.schema == super::FRESH_CHECKPOINT_SCHEMA && identity && loss && plain {
+        && saved.input_contract.is_none();
+    let math = saved.training_math.is_platform_libm()
+        || (saved.training_math == crate::training_math_v1::TrainingMathV1::PortableV1
+            && digests == (FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9)
+            && saved.loss_identity == super::GAE_ADVANTAGE_VALUE_LOSS_IDENTITY_V1);
+    if saved.schema == super::FRESH_CHECKPOINT_SCHEMA && identity && loss && plain && math {
         Ok(())
     } else {
-        Err("the v2 checkpoint writer admits only ordinary fresh V4, FlatV7 or FlatV8 checkpoints with the terminal or GAE loss; this kind has no v2 identity replay and keeps record_format v1".into())
+        Err("the v2 checkpoint writer admits only ordinary fresh V4, FlatV7, FlatV8 or FlatV9 checkpoints with the supported math and loss; this kind has no v2 identity replay and keeps record_format v1".into())
     }
 }
 
@@ -635,6 +638,7 @@ pub(crate) fn with_tensors_v1<T, U>(
         source_import,
         state_sha256,
         card_semantics,
+        model_architecture_version,
         e_supported,
         soft_q,
         search_targets,
@@ -665,6 +669,7 @@ pub(crate) fn with_tensors_v1<T, U>(
         source_import: source_import.clone(),
         state_sha256: state_sha256.clone(),
         card_semantics: card_semantics.clone(),
+        model_architecture_version: model_architecture_version.clone(),
         e_supported: e_supported.clone(),
         soft_q: soft_q.clone(),
         search_targets: search_targets.clone(),
