@@ -638,6 +638,12 @@ impl NativeExpandedTrainingRunV1 {
 
     fn validate_with_projection_v1(&self) -> Result<Option<CardSemanticsV1>, String> {
         let mut projection = None;
+        // Uniform chairs are measurement-only (Cube M2 T9 `bytes-v1`, T13):
+        // they collect through collect_parallel and never train.
+        check(
+            !self.collection_sampler.is_encoder_checked_uniform_v1(),
+            "the encoder-checked uniform selector is measurement-only; a training run refuses it",
+        )?;
         crate::expanded_deck_training_v1::validate_card_semantics_run_v1(
             self.card_semantics.as_ref(),
             &self.initial_source,
@@ -3091,6 +3097,16 @@ mod tests {
             trajectory_format: Default::default(),
             output_directory: std::env::temp_dir().join("native-expanded-validation-only"),
         }
+    }
+
+    /// Cube M2: the encoder-checked uniform selector collects only; a
+    /// training run refuses it before any work.
+    #[test]
+    fn training_runs_refuse_the_encoder_checked_uniform_selector() {
+        let mut run = schedule();
+        run.collection_sampler = CollectionSamplerV1::EncoderCheckedUniformV1;
+        let error = run.validate_v1().unwrap_err();
+        assert!(error.contains("measurement-only"), "{error}");
     }
 
     /// `schedule()` with both seats' registered and selected lists replaced

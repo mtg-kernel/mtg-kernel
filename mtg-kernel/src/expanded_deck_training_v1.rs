@@ -25,6 +25,7 @@ use soft_q_teacher_v1::{SoftQDiagnosticCaseV1, SoftQTeacherOptionsV1};
 
 use crate::card_def::KERNEL_CARDDB_HASH;
 use crate::durable_publication_v1::{capture_existing_publication_parent_v1, publish_new_bytes_v1};
+use crate::encoder_checked_uniform_v1::{self, ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1};
 use crate::fast_sampler::{
     WideCategoricalScratchV1, FAST_CATEGORICAL_MAX_ACTIONS, WIDE_CATEGORICAL_SAMPLER_VERSION_V1,
 };
@@ -2186,6 +2187,12 @@ pub enum CollectionSamplerV1 {
     Legacy,
     #[serde(rename = "unclamped-softmax-f64-icdf-u53-v1")]
     UnclampedSoftmaxF64IcdfU53V1,
+    /// Cube M2 (T9 `bytes-v1`, T13 uniform arm): the FlatV9 learner plays
+    /// every chair of a self-play episode by encoder-checked uniform
+    /// selection (`encoder_checked_uniform_v1`). Collection only: a training
+    /// run and an update refuse it.
+    #[serde(rename = "flat-v9-encoder-checked-uniform-u53-v1")]
+    EncoderCheckedUniformV1,
 }
 
 impl CollectionSamplerV1 {
@@ -2193,17 +2200,30 @@ impl CollectionSamplerV1 {
         *self == Self::Legacy
     }
 
+    pub(crate) fn is_encoder_checked_uniform_v1(&self) -> bool {
+        *self == Self::EncoderCheckedUniformV1
+    }
+
     pub(crate) fn identity_v1(&self) -> Option<&'static str> {
         match self {
             Self::Legacy => None,
             Self::UnclampedSoftmaxF64IcdfU53V1 => Some(UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1),
+            Self::EncoderCheckedUniformV1 => Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1),
         }
     }
 
     /// Applies the mode to the learner policy only.
-    pub(crate) fn apply_to_learner_v1(&self, policy: &mut FrozenPlayPolicyV1) {
-        if *self == Self::UnclampedSoftmaxF64IcdfU53V1 {
-            policy.enable_unclamped_collection_sampler_v1();
+    pub(crate) fn apply_to_learner_v1(
+        &self,
+        policy: &mut FrozenPlayPolicyV1,
+    ) -> Result<(), String> {
+        match self {
+            Self::Legacy => Ok(()),
+            Self::UnclampedSoftmaxF64IcdfU53V1 => {
+                policy.enable_unclamped_collection_sampler_v1();
+                Ok(())
+            }
+            Self::EncoderCheckedUniformV1 => policy.enable_encoder_checked_uniform_v1(),
         }
     }
 
@@ -4107,6 +4127,13 @@ fn collect_episode_hooked_with_options_v1(
                 == crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9),
         "flat_v9 episodes require a FlatV9 learner, and a FlatV9 learner requires them",
     )?;
+    // Encoder-checked uniform selection: the one FlatV9 policy plays every
+    // chair, and every row is its own uniform draw.
+    ensure(
+        policy.uniform_selection_counts_v1().is_none()
+            || (opponent.is_none() && hook.is_none() && episode.london_keep_offset.is_none()),
+        "encoder-checked uniform collection plays both chairs itself and refuses an opponent, a collection hook and the London keep offset",
+    )?;
     if let Some(other) = &opponent {
         // Strict whole-generation equality (never a flag): a trajectory
         // stamps one feature-contract identity from the learner alone
@@ -5008,6 +5035,19 @@ fn validate_trajectory(t: &ExpandedTrajectoryV1) -> Result<(), String> {
             )?;
         }
     }
+    if t.learner_sampler.as_deref() == Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1) {
+        ensure(
+            t.feature_contract_digest
+                == crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9
+                && t.feature_encoding_digest
+                    == crate::native_flat_tensorizer_v9::FEATURE_ENCODING_DIGEST_V9,
+            "an encoder-checked uniform trajectory requires the FlatV9 feature identity",
+        )?;
+        ensure(
+            t.search_played.is_none(),
+            "an encoder-checked uniform trajectory refuses search-played rows",
+        )?;
+    }
     // W5: a row the search played replays the learner's own draw; the
     // update authenticates the played action against q.
     let replayed;
@@ -5138,9 +5178,25 @@ fn validate_episode_records_with_search_v1(
     mut search: Option<(u8, SeatRowCheckV1<'_>)>,
 ) -> Result<(), String> {
     ensure(
-        learner_sampler.is_none_or(|identity| identity == UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1),
+        learner_sampler.is_none_or(|identity| {
+            identity == UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1
+                || identity == ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1
+        }),
         "unsupported learner collection sampler",
     )?;
+    if learner_sampler == Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1) {
+        // One FlatV9 policy plays every chair uniformly: no opponent, search
+        // hook or London keep offset.
+        ensure(
+            episode.flat_v9
+                && episode.opponent.is_none()
+                && episode.opponent_kind.is_none()
+                && episode.opponent_search.is_none()
+                && episode.london_keep_offset.is_none()
+                && search.is_none(),
+            "an encoder-checked uniform trajectory is FlatV9 self-play with no opponent, search or London keep offset",
+        )?;
+    }
     ensure(
         search.as_ref().is_none_or(|(seat, _)| {
             *seat < 2 && !(learner_sampler.is_some() && *seat == episode.learner_seat)
@@ -5198,6 +5254,7 @@ fn validate_episode_records_with_search_v1(
     let mut rng = paired_policy_seeds_v1(episode.seed).map(SplitMix64::seed);
     let mut sampler = WideCategoricalScratchV1::default();
     let mut unclamped = UnclampedSoftmaxScratchV1::default();
+    let mut uniform_zeros = Vec::new();
     while index < decisions.len() {
         let first = &decisions[index];
         ensure(
@@ -5230,6 +5287,7 @@ fn validate_episode_records_with_search_v1(
                 )
             };
             let mut use_unclamped = false;
+            let mut use_uniform = false;
             let draw = match search.as_mut().filter(|(seat, _)| *seat == row.actor) {
                 Some((_, check)) => {
                     let draw = check(row)?;
@@ -5250,6 +5308,8 @@ fn validate_episode_records_with_search_v1(
                         "stored decision sampler identity differs from action width",
                     )?;
                     use_unclamped = expected_identity == Some(UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1);
+                    use_uniform =
+                        expected_identity == Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1);
                     SeatRowDrawV1::Logits
                 }
             };
@@ -5288,7 +5348,14 @@ fn validate_episode_records_with_search_v1(
                 SeatRowDrawV1::Singleton => vec![0.0],
             };
             let bits = rng[row.actor as usize].next_u64();
-            let selected = if use_unclamped {
+            let selected = if use_uniform {
+                encoder_checked_uniform_v1::uniform_index_v1(
+                    &mut unclamped,
+                    &mut uniform_zeros,
+                    logits.len(),
+                    bits,
+                )?
+            } else if use_unclamped {
                 unclamped.sample(&logits, bits).map_err(err)?
             } else {
                 sampler.sample(&logits, bits).map_err(err)?
@@ -6232,7 +6299,11 @@ fn execute_command_v1(
                     training_math,
                     &mut policy,
                 )?;
-                collection_sampler.apply_to_learner_v1(&mut policy);
+                ensure(
+                    !collection_sampler.is_encoder_checked_uniform_v1(),
+                    "encoder-checked uniform collection runs as collect_parallel, which records its counts",
+                )?;
+                collection_sampler.apply_to_learner_v1(&mut policy)?;
                 let state_hash = identity.state_sha256.clone();
                 let learner = ExpandedSeatBehaviorV1 {
                     source: source.clone(),
@@ -8649,6 +8720,10 @@ fn read_trajectory_batch_bounded_v1(
     let mut total = 0u64;
     let mut episodes = Vec::with_capacity(decoded.len());
     for (bytes, episode) in decoded {
+        ensure(
+            episode.learner_sampler.as_deref() != Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1),
+            "an encoder-checked uniform trajectory is measurement-only and never enters an update",
+        )?;
         total = total.checked_add(bytes).ok_or("batch size overflow")?;
         if total > max_batch_bytes {
             return Err(record_envelope_v1::batch_bound_error_v1(max_batch_bytes));
@@ -16963,6 +17038,7 @@ pub(crate) mod tests {
     mod pregame_advantage_tests;
     mod priority_windows_tests;
     mod reset_start_tests;
+    mod uniform_selector_tests;
     mod v8_inclusion_tests;
     mod widening_b512_tests;
 }

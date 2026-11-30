@@ -193,6 +193,16 @@ pub(super) fn collect_parallel_v1(
     carried: Option<&super::CarriedLearnerV1>,
 ) -> Result<Value, String> {
     let started = Instant::now();
+    if collection_sampler.is_encoder_checked_uniform_v1() {
+        ensure(
+            max_non_natural_episode_fraction == 0.0 && encoder_refusal_voids.is_none(),
+            "encoder-checked uniform measurement refuses retries",
+        )?;
+        ensure(
+            ex1.is_none(),
+            "encoder-checked uniform measurement refuses search hooks",
+        )?;
+    }
     if let Some(voids) = &encoder_refusal_voids {
         voids.validate_v1()?;
         super::encoder_refusal_voids_v1::validate_voiding_batch_v1(&episodes, ex1.is_some())?;
@@ -238,7 +248,7 @@ pub(super) fn collect_parallel_v1(
             training_math,
             &mut policy,
         )?;
-        collection_sampler.apply_to_learner_v1(&mut policy);
+        collection_sampler.apply_to_learner_v1(&mut policy)?;
         if let Some(context) = &transfer {
             context.validate_batch(&episodes)?;
         }
@@ -374,6 +384,12 @@ pub(super) fn collect_parallel_v1(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(entries);
+            // Encoder-checked uniform collection: the published game's own
+            // counts by chair, which must equal its stored rows by actor.
+            let uniform = collector.policy.uniform_selection_counts_v1().transpose()?;
+            if let Some(counts) = &uniform {
+                counts.matches_rows_v1(trajectory.decisions.iter().map(|row| row.actor))?;
+            }
             // Publish directly from each private worker. The published bytes,
             // at most one batch of them, are kept with the trajectory they were
             // serialized from for validation and the update
@@ -398,7 +414,7 @@ pub(super) fn collect_parallel_v1(
                     publish_json_shared_v1(&output_directory, &ex1_name, &ex1_bytes)
                 })
                 .transpose()?;
-            Ok((pin, ex1_pin))
+            Ok((pin, ex1_pin, uniform))
         },
         trajectory_parse_ahead_v1::start_helper_v1,
     );
@@ -422,8 +438,16 @@ pub(super) fn collect_parallel_v1(
         None
     };
     let (outputs, worker_timings) = collection_result?;
-    let (outputs, ex1_outputs): (Vec<PinnedFileV1>, Vec<Option<PinnedFileV1>>) =
-        outputs.into_iter().unzip();
+    let mut ex1_outputs: Vec<Option<PinnedFileV1>> = Vec::with_capacity(outputs.len());
+    let mut uniform_outputs = Vec::with_capacity(outputs.len());
+    let outputs: Vec<PinnedFileV1> = outputs
+        .into_iter()
+        .map(|(pin, ex1_pin, uniform)| {
+            ex1_outputs.push(ex1_pin);
+            uniform_outputs.push(uniform);
+            pin
+        })
+        .collect();
     if max_non_natural_episode_fraction > 0.0 {
         ensure(
             failed_fraction <= max_non_natural_episode_fraction,
@@ -447,6 +471,9 @@ pub(super) fn collect_parallel_v1(
         "collection_worker_timings":worker_timings,
     });
     collection_sampler.record_v1(&mut result);
+    if collection_sampler.is_encoder_checked_uniform_v1() {
+        result["uniform_selection"] = uniform_selection_record_v1(uniform_outputs)?;
+    }
     training_math.record_v1(&mut result);
     if let Some(record) = &input_contract {
         result["input_contract"] = json!(record);
@@ -460,6 +487,31 @@ pub(super) fn collect_parallel_v1(
     }
     publish_json(&output_directory, "collection.json", &result)?;
     Ok(result)
+}
+
+/// The collection receipt's `uniform_selection` member: each published
+/// game's checked and selected decisions by chair, in schedule order, and
+/// their sum. Every game must carry its counts.
+fn uniform_selection_record_v1(
+    episodes: Vec<Option<crate::encoder_checked_uniform_v1::UniformSelectionCountsV1>>,
+) -> Result<Value, String> {
+    let episodes = episodes
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or("an encoder-checked uniform game is missing its counts")?;
+    let mut total = crate::encoder_checked_uniform_v1::UniformSelectionCountsV1::default();
+    for counts in &episodes {
+        ensure(
+            counts.every_selection_checked_v1(),
+            "an encoder-checked uniform game has an unchecked selection",
+        )?;
+        total = total.checked_add_v1(counts)?;
+    }
+    Ok(json!({
+        "selector": crate::encoder_checked_uniform_v1::ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1,
+        "episodes": episodes,
+        "total": total,
+    }))
 }
 
 /// A voiding worker: its collector and a pristine fork to recover from.
