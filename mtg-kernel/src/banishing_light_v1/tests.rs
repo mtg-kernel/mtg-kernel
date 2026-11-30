@@ -380,6 +380,78 @@ fn step_bound_linked_host_answer_uses_the_live_budget_after_restore() {
 }
 
 #[test]
+fn step_bound_linked_host_rejects_invalid_answers_without_spending_the_interval() {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    let actor = PlayerId::P0;
+    let (mut original, source, aura, host) = linked_aura(actor);
+    event::propose_and_commit(
+        &mut original,
+        ProposedEvent::zone_change(source, Zone::Hand),
+    );
+    assert_owner_choice(&mut original, actor.opponent(), aura, host);
+    assert_eq!(steps_since_decision_v1(&original), 0);
+    let legal = Action::ChooseEffectTarget(Target::Object(host));
+    let mut control = original.clone();
+    engine::step(&mut control, legal.clone()).unwrap();
+    let answer_steps = steps_since_decision_v1(&control);
+    assert!((1..STEP_BOUND_V1).contains(&answer_steps));
+
+    // This is an offered target, but the captured world no longer matches.
+    // Refusing after the replay must also roll its meter back.
+    let mut changed = replay(&original);
+    changed.players[actor.index()].life += 1;
+    assert!(engine::step(&mut changed, legal.clone()).is_err());
+    assert_eq!(steps_since_decision_v1(&changed), 0);
+    assert!(changed.engine.halted.is_none());
+
+    for checkpoint in [original.clone(), replay(&original)] {
+        for prior_steps in [
+            STEP_BOUND_V1 - answer_steps,
+            STEP_BOUND_V1 + 1 - answer_steps,
+            STEP_BOUND_V1,
+        ] {
+            let mut branch = checkpoint.clone();
+            for _ in 0..prior_steps {
+                branch.engine.event_history.note_step_v1();
+            }
+            let budget = branch.engine.event_history.step_budget_v1();
+            for _ in 0..=answer_steps {
+                for invalid in [
+                    Action::Pass,
+                    Action::FinishEffectSelection,
+                    Action::ChooseEffectOption(0),
+                    Action::ChooseEffectTarget(Target::Object(source)),
+                ] {
+                    assert!(engine::step(&mut branch, invalid).is_err());
+                    assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
+                    assert_eq!(branch, checkpoint);
+                }
+            }
+
+            engine::step(&mut branch, legal.clone()).unwrap();
+            if prior_steps + answer_steps == STEP_BOUND_V1 {
+                assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1);
+                assert_eq!(branch, control);
+            } else {
+                if prior_steps == STEP_BOUND_V1 {
+                    assert_eq!(branch.objects.get(aura).zone, Zone::Exile);
+                } else {
+                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                }
+                assert!(matches!(
+                    engine::advance_until_decision(&mut branch),
+                    Decision::Halted {
+                        mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn real_broken_wings_resolution_is_owned_until_attachment_and_departure_then_restores_exactly() {
     use crate::mana::ManaColor;
     for actor in [PlayerId::P0, PlayerId::P1] {

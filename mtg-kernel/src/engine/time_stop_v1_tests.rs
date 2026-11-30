@@ -179,6 +179,35 @@ fn step_bound_preserves_an_overrun_in_the_staged_time_stop_transaction() {
     begin(&mut ordinary, &item).unwrap();
     assert_eq!(ordinary.objects.get(source).zone, Zone::Exile);
     assert!(ordinary.engine.halted.is_none());
+    assert!(matches!(
+        ordinary.engine.event_history.last(),
+        Some(CommittedEvent::TimeStopJournalV1 { .. })
+    ));
+    let steps_with_journal = steps_since_decision_v1(&ordinary);
+    assert!((2..STEP_BOUND_V1).contains(&steps_with_journal));
+    let mut allowed = state.clone();
+    for _ in 0..(STEP_BOUND_V1 - steps_with_journal) {
+        allowed.engine.event_history.note_step_v1();
+    }
+    let mut journal_overrun = allowed.clone();
+    begin(&mut allowed, &item).unwrap();
+    assert_eq!(steps_since_decision_v1(&allowed), STEP_BOUND_V1);
+    assert_eq!(allowed, ordinary);
+
+    // Disposal fits. The journal is the only step past the bound, and its
+    // source is the resolving spell even though the staged stack is empty.
+    journal_overrun.engine.event_history.note_step_v1();
+    begin(&mut journal_overrun, &item).unwrap();
+    assert_eq!(steps_since_decision_v1(&journal_overrun), STEP_BOUND_V1 + 1);
+    assert_eq!(
+        journal_overrun.engine.event_history,
+        state.engine.event_history
+    );
+    let expected = Decision::Halted {
+        mechanic: UnsupportedMechanic::StepBoundExceeded,
+        source,
+    };
+    assert_eq!(advance_until_decision(&mut journal_overrun), expected);
 
     for _ in 0..STEP_BOUND_V1 {
         state.engine.event_history.note_step_v1();
@@ -186,13 +215,7 @@ fn step_bound_preserves_an_overrun_in_the_staged_time_stop_transaction() {
     begin(&mut state, &item).unwrap();
     assert_eq!(state.objects.get(source).zone, Zone::Stack);
     assert!(steps_since_decision_v1(&state) > STEP_BOUND_V1);
-    assert_eq!(
-        advance_until_decision(&mut state),
-        Decision::Halted {
-            mechanic: UnsupportedMechanic::StepBoundExceeded,
-            source,
-        }
-    );
+    assert_eq!(advance_until_decision(&mut state), expected);
 }
 
 #[test]

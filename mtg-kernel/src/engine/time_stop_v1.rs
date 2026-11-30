@@ -149,6 +149,11 @@ fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
                 output,
             }),
         });
+    // Disposal has removed the spell from the staged stack. Settle the
+    // journal's charge while the original stack still identifies its source.
+    if crate::step_bound_v1::carry_staged_work_v1(state, &mut prepared) {
+        return Ok(());
+    }
     *state = prepared;
     Ok(())
 }

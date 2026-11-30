@@ -2486,8 +2486,36 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
     if !has_pending(state) {
         return step_in_order(state, action, None);
     }
+    // An unoffered action cannot consume the interval, even if authenticating
+    // the checkpoint would cross the limit before replay sees the answer.
+    let offered = match (&action, decision(state)?) {
+        (
+            Action::ChooseEffectTarget(target),
+            Decision::ChooseEffectTargets { legal_targets, .. },
+        ) => legal_targets.contains(target),
+        (Action::FinishEffectSelection, Decision::ChooseEffectTargets { can_finish, .. }) => {
+            can_finish
+        }
+        (Action::ChooseEffectOption(index), Decision::ChooseEffectOption { option_count, .. }) => {
+            *index < option_count
+        }
+        (Action::ChooseEffectOption(index), Decision::ChooseEntryColorV36 { colors, .. }) => {
+            usize::from(*index) < colors.len()
+        }
+        (Action::ChooseEffectOption(index), Decision::ChooseEntryCreatureTypeV1 { types, .. }) => {
+            types.iter().any(|kind| kind.choice_index() == *index)
+        }
+        (Action::ChooseEffectOption(index), Decision::ChooseMeddlingMageNameV1 { options, .. }) => {
+            usize::from(*index) < options.len()
+        }
+        _ => false,
+    };
+    if !offered {
+        return Err("answer is outside the current linked operation menu".into());
+    }
+    let budget = state.engine.event_history.step_budget_v1();
     let marker = state.engine.linked_aura_operation_v1.damage_order;
-    marker
+    let result = marker
         .unwrap_or(hallow_replay::Order::Expanded)
         .with(marker, || {
             let order = validate_for_driver(state);
@@ -2495,7 +2523,13 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
                 return Ok(());
             }
             step_in_order(state, action, order?)
-        })
+        });
+    // Membership precedes authentication, which can still refuse a damaged
+    // checkpoint. A rejected replay leaves the same decision open.
+    if result.is_err() {
+        state.engine.event_history.set_step_budget_v1(budget);
+    }
+    result
 }
 
 fn step_in_order(
