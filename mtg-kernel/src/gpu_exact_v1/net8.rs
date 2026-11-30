@@ -621,7 +621,7 @@ fn forward_v1(
                 .memcpy_htod(&batch.ints, &mut ints.slice_mut(..batch.ints.len()))
                 .map_err(upload)?;
         }
-        Ok(())
+        Ok::<(), String>(())
     })?;
     let packing = timing::host(Phase::HostPack);
     // One launch per model: descriptors are uploaded grouped by slot (a
