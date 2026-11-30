@@ -248,8 +248,10 @@ fn uniform_chairs_keep_typed_encoder_refusals_and_refuse_opponents() {
         None,
         &episode,
         None,
-        false,
-        true,
+        CollectionEpisodeOptionsV1 {
+            typed_refusals: true,
+            ..Default::default()
+        },
     )
     .unwrap_err();
     let CollectEpisodeErrorV1::EncoderRefusal(refusal) = error else {
