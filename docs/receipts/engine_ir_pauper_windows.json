@@ -1,0 +1,616 @@
+{
+  "manifest": {
+    "baseline": "a7a5196944946ea57805847f12937122c6e434ac",
+    "source_commit": "0a7c0e2be8c83b21043048972c8bf0d004347bb6",
+    "physical_budget_GiB": 8,
+    "required_free_GiB": 60,
+    "cold": "E:/engine-ir-pauper-20261129",
+    "source": "repository fixtures",
+    "gpu": null,
+    "seeds": [
+      2026091601,
+      2026091602,
+      2026091603,
+      2026091604
+    ],
+    "prefix_counts": [
+      1,
+      4
+    ],
+    "priority": "BelowNormal",
+    "cargo_lock_sha256": "fa9d3bfa9120b1a06452b5c9111ecfb9796aef0448de97dfc451e4fd8735a9fe",
+    "toolchain": "rustc 1.94.1 (e408947bf 2026-03-25)\nbinary: rustc\ncommit-hash: e408947bfd200af42db322daf0fadfe7e26d3bd1\ncommit-date: 2026-03-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.94.1\nLLVM version: 21.1.8",
+    "release": {
+      "opt": 3,
+      "lto": "thin",
+      "codegen_units": 1
+    },
+    "validation": "small serial CPU diagnostic; timing and instrumented counts",
+    "claims": {
+      "clean_build": [
+        "19cc31216981465a95f7cf5305569fed",
+        "16-17"
+      ],
+      "meter_build": [
+        "ce670e1b4c814aa29336345a2d792ec6",
+        "4-5"
+      ],
+      "matched_profile": [
+        "03763dc0cdc942e9a9610e9db2189710",
+        "0-1"
+      ]
+    },
+    "linker": {
+      "version": "MSVC 14.50.35725.0",
+      "pe_linker_version": "14.50",
+      "sha256": "ee9b29be652eee20affa6963a7ce54d01271b0f1b2443e315ea86469cbb95694"
+    },
+    "cargo": "1.94.1 (29ea6fb6a 2026-03-24)",
+    "inputs": {
+      "Cargo.lock": "fa9d3bfa9120b1a06452b5c9111ecfb9796aef0448de97dfc451e4fd8735a9fe",
+      "data/pauper_pool_v1.json": "f7d6e129a83ee32874a567b47346a66af52c7a7d98fa41cc7ce284ddff8d91c9",
+      "mtg-kernel/examples/bench_kernel.rs": "d8242d77b08a99bfe7e8158b7b0c003846084746fe8bd426462a705e06ddf6a8"
+    },
+    "binary_sha256": {
+      "reference": "88f7b2e9eafac0d0ad58c7a848e29a9a98b8fdb2f14d6a1f248c5da064d9a9e9",
+      "meter": "221124f21ff88f57f2cbeae565ccf5e99bdcde43fd8c9dbc685e8c863312bc19"
+    },
+    "cold_root": "E:/engine-ir-pauper-20261129",
+    "attempts": [
+      "Abandoned provisional reference compilation after the instrumentation source was finalized. No binary or measurement was used.",
+      "Committed meter emitted all eight natural-terminal and audit JSONs. Its orphan launcher was released after outputs were read back and the process had no children.",
+      "Initial meter N=1 collector incurred a 12 s stall. Five warmed interleaved pairs on one affinity supplied wall timing."
+    ],
+    "peak_estimated_bytes": 8589934592,
+    "scratch_bytes_at_seal": 3248017212
+  },
+  "raw_counts_and_scopes": {
+    "raw": {
+      "1": {
+        "metrics": {
+          "allocation": [
+            42005,
+            8035553,
+            1199,
+            769176
+          ],
+          "attribution": {
+            "arena_handle_clones": 27,
+            "collector_regions": [
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                17227,
+                546189,
+                768,
+                44800,
+                847,
+                2417200
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            ],
+            "sites": {
+              "mtg-kernel\\src\\spell_costs_v1.rs:2393": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 74400,
+                "clones": 9,
+                "copied": 1090,
+                "detach_ns": 258500,
+                "detaches": 9,
+                "first_detaches": 9,
+                "objects_at_clone": 1090
+              },
+              "mtg-kernel\\src\\spell_costs_v1.rs:90": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 56400,
+                "clones": 18,
+                "copied": 1090,
+                "detach_ns": 327300,
+                "detaches": 9,
+                "first_detaches": 9,
+                "objects_at_clone": 2180
+              }
+            }
+          }
+        },
+        "result": {
+          "audit": [],
+          "forced": 747,
+          "games": 1,
+          "posed": 937
+        },
+        "wall_ns": 17200800
+      },
+      "4": {
+        "metrics": {
+          "allocation": [
+            112113,
+            21712998,
+            3765,
+            2556948
+          ],
+          "attribution": {
+            "arena_handle_clones": 75,
+            "collector_regions": [
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                35443,
+                1063978,
+                2282,
+                136736,
+                2275,
+                6879100
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            ],
+            "sites": {
+              "mtg-kernel\\src\\spell_costs_v1.rs:2302": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 15900,
+                "clones": 2,
+                "copied": 245,
+                "detach_ns": 98100,
+                "detaches": 2,
+                "first_detaches": 2,
+                "objects_at_clone": 245
+              },
+              "mtg-kernel\\src\\spell_costs_v1.rs:2393": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 195800,
+                "clones": 23,
+                "copied": 2797,
+                "detach_ns": 866600,
+                "detaches": 23,
+                "first_detaches": 23,
+                "objects_at_clone": 2797
+              },
+              "mtg-kernel\\src\\spell_costs_v1.rs:90": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 176800,
+                "clones": 50,
+                "copied": 2797,
+                "detach_ns": 1056300,
+                "detaches": 23,
+                "first_detaches": 23,
+                "objects_at_clone": 6084
+              }
+            }
+          }
+        },
+        "result": {
+          "audit": [],
+          "forced": 1931,
+          "games": 4,
+          "posed": 2508
+        },
+        "wall_ns": 56954600
+      }
+    },
+    "collector": {
+      "1": {
+        "metrics": {
+          "allocation": [
+            45159,
+            118786524,
+            3935,
+            10134640
+          ],
+          "attribution": {
+            "arena_handle_clones": 18,
+            "collector_regions": [
+              [
+                14054,
+                78613872,
+                3303,
+                9350100,
+                109,
+                73640100
+              ],
+              [
+                29236,
+                4794729,
+                488,
+                610856,
+                109,
+                10444700
+              ],
+              [
+                1172,
+                1458580,
+                0,
+                0,
+                109,
+                198100
+              ],
+              [
+                13535,
+                455093,
+                304,
+                17600,
+                547,
+                1652100
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            ],
+            "sites": {
+              "mtg-kernel\\src\\spell_costs_v1.rs:2393": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 25400,
+                "clones": 6,
+                "copied": 721,
+                "detach_ns": 53200,
+                "detaches": 6,
+                "first_detaches": 6,
+                "objects_at_clone": 721
+              },
+              "mtg-kernel\\src\\spell_costs_v1.rs:90": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 21100,
+                "clones": 12,
+                "copied": 721,
+                "detach_ns": 204200,
+                "detaches": 6,
+                "first_detaches": 6,
+                "objects_at_clone": 1442
+              }
+            }
+          }
+        },
+        "result": {
+          "collect_ns": 85345100,
+          "games": 1,
+          "substeps": 109,
+          "trajectory_sha256": []
+        },
+        "wall_ns": 116722300
+      },
+      "4": {
+        "metrics": {
+          "allocation": [
+            216101,
+            166272416,
+            23452,
+            49151496
+          ],
+          "attribution": {
+            "arena_handle_clones": 90,
+            "collector_regions": [
+              [
+                81860,
+                107278999,
+                17635,
+                45229992,
+                566,
+                166119700
+              ],
+              [
+                129945,
+                23150503,
+                5508,
+                3156624,
+                566,
+                63543700
+              ],
+              [
+                6260,
+                9219376,
+                0,
+                0,
+                566,
+                1892600
+              ],
+              [
+                42994,
+                1278986,
+                3476,
+                250720,
+                2191,
+                8151800
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            ],
+            "sites": {
+              "mtg-kernel\\src\\spell_costs_v1.rs:2302": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 43300,
+                "clones": 6,
+                "copied": 728,
+                "detach_ns": 128900,
+                "detaches": 6,
+                "first_detaches": 6,
+                "objects_at_clone": 728
+              },
+              "mtg-kernel\\src\\spell_costs_v1.rs:2393": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 187800,
+                "clones": 24,
+                "copied": 2898,
+                "detach_ns": 297600,
+                "detaches": 24,
+                "first_detaches": 24,
+                "objects_at_clone": 2898
+              },
+              "mtg-kernel\\src\\spell_costs_v1.rs:90": {
+                "ambiguous_original_writes": 0,
+                "clone_ns": 192800,
+                "clones": 60,
+                "copied": 2533,
+                "detach_ns": 642300,
+                "detaches": 21,
+                "first_detaches": 21,
+                "objects_at_clone": 7252
+              }
+            }
+          }
+        },
+        "result": {
+          "collect_ns": 231987100,
+          "games": 4,
+          "substeps": 566,
+          "trajectory_sha256": []
+        },
+        "wall_ns": 266542000
+      }
+    }
+  },
+  "audit": {
+    "raw": [
+      {
+        "canonical": "fcd82c9b76422727",
+        "rng": {
+          "state": 6739090270565299706
+        },
+        "seed": 2026091601,
+        "state_sha256": "75ad78bb50314c7cc6eec20fd09d44a2fd715309808526e633b2a97e96b8ddee",
+        "steps": 937,
+        "trajectory_sha256": "49ed8c41abd92837bc7a011aa9aa58a07b87381c5b21a3eab2e4e32a96b958a1",
+        "winner": 1
+      },
+      {
+        "canonical": "07bd2bed8588e5c6",
+        "rng": {
+          "state": 1620963490234146392
+        },
+        "seed": 2026091602,
+        "state_sha256": "56628bfe398ea6ccf63e578ef278e72624d2db96902cf879c3c4cd1abaab5183",
+        "steps": 572,
+        "trajectory_sha256": "a82d8498ad8d6354bf4ee054c7f16e2ae1f11418d40b6a91d8c585760ab09b76",
+        "winner": 1
+      },
+      {
+        "canonical": "ba381ad002c3e776",
+        "rng": {
+          "state": 6032937632780503729
+        },
+        "seed": 2026091603,
+        "state_sha256": "39d8ed819ec3d387363ffd81172288f4f6dfb8fd1cf34db49286569d8209b6ce",
+        "steps": 433,
+        "trajectory_sha256": "6aa801cdc0bfe8e30fb74edf87373d1b9e03dbd51bb8df0eb4969ea402b76814",
+        "winner": 0
+      },
+      {
+        "canonical": "269b1638a14d7f6a",
+        "rng": {
+          "state": 12386338248032177502
+        },
+        "seed": 2026091604,
+        "state_sha256": "da43797e8eaf28bcdc50236b31a935a7fe185baf0ef097b38b454d5ecf46affd",
+        "steps": 566,
+        "trajectory_sha256": "27ec644aaad4641bf24a3a86419118117fb68d728b4746c9cfc42d96e4d8f5f1",
+        "winner": 1
+      }
+    ],
+    "collector": [
+      "1eaff09e7e19e662d4c10725bf8f5a7a35b8fbb7e9cc5cdfa981f5a77982a9d9",
+      "4c2768c90372e2c7b38188f09fbad091b2cb5f52a78029c35dcaa3f8f989c638",
+      "c9f98ee1fc2efc55cb86cc0783dbdccfedfaaaec27523d7918b42aebc6989751",
+      "13027f9fddd18d24d9b285caf84f2815c1b0dbdaa8c95cb262b76ee2c9e40166"
+    ]
+  },
+  "paired_wall_time": {
+    "raw": [
+      {
+        "trial": 1,
+        "reference1_ns": 16638700,
+        "reference4_ns": 44020200,
+        "meter1_ns": 17875200,
+        "meter4_ns": 45454500,
+        "priority_menu_delta_ns": 3024600,
+        "tensor_copy_delta_ns": 0,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 189800,
+        "detach_ns_delta": 1041700
+      },
+      {
+        "trial": 2,
+        "reference1_ns": 28423200,
+        "reference4_ns": 41131100,
+        "meter1_ns": 16352500,
+        "meter4_ns": 40222400,
+        "priority_menu_delta_ns": 2727200,
+        "tensor_copy_delta_ns": 0,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 119100,
+        "detach_ns_delta": 977300
+      },
+      {
+        "trial": 3,
+        "reference1_ns": 16776800,
+        "reference4_ns": 52038500,
+        "meter1_ns": 17200800,
+        "meter4_ns": 56954600,
+        "priority_menu_delta_ns": 4461900,
+        "tensor_copy_delta_ns": 0,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 257700,
+        "detach_ns_delta": 1435200
+      },
+      {
+        "trial": 4,
+        "reference1_ns": 17634200,
+        "reference4_ns": 42741400,
+        "meter1_ns": 17911700,
+        "meter4_ns": 44846200,
+        "priority_menu_delta_ns": 3003400,
+        "tensor_copy_delta_ns": 0,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 181700,
+        "detach_ns_delta": 745200
+      },
+      {
+        "trial": 5,
+        "reference1_ns": 15819000,
+        "reference4_ns": 39879000,
+        "meter1_ns": 17198400,
+        "meter4_ns": 47247700,
+        "priority_menu_delta_ns": 3397000,
+        "tensor_copy_delta_ns": 0,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 195400,
+        "detach_ns_delta": 1206100
+      }
+    ],
+    "collector": [
+      {
+        "trial": 1,
+        "reference1_ns": 95586800,
+        "reference4_ns": 213817200,
+        "meter1_ns": 95340900,
+        "meter4_ns": 215758100,
+        "priority_menu_delta_ns": 5652400,
+        "tensor_copy_delta_ns": 1624200,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 299400,
+        "detach_ns_delta": 786600
+      },
+      {
+        "trial": 2,
+        "reference1_ns": 89897400,
+        "reference4_ns": 215490100,
+        "meter1_ns": 111805400,
+        "meter4_ns": 217288400,
+        "priority_menu_delta_ns": 4205900,
+        "tensor_copy_delta_ns": 1494200,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 314600,
+        "detach_ns_delta": 616700
+      },
+      {
+        "trial": 3,
+        "reference1_ns": 88909300,
+        "reference4_ns": 207156300,
+        "meter1_ns": 85345100,
+        "meter4_ns": 231987100,
+        "priority_menu_delta_ns": 6499700,
+        "tensor_copy_delta_ns": 1694500,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 377400,
+        "detach_ns_delta": 811400
+      },
+      {
+        "trial": 4,
+        "reference1_ns": 86149700,
+        "reference4_ns": 233845500,
+        "meter1_ns": 90183600,
+        "meter4_ns": 222220300,
+        "priority_menu_delta_ns": 5767500,
+        "tensor_copy_delta_ns": 1585300,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 333900,
+        "detach_ns_delta": 800000
+      },
+      {
+        "trial": 5,
+        "reference1_ns": 88303700,
+        "reference4_ns": 208498300,
+        "meter1_ns": 89301800,
+        "meter4_ns": 208498100,
+        "priority_menu_delta_ns": 5388900,
+        "tensor_copy_delta_ns": 1534100,
+        "observation_delta_ns": 0,
+        "clone_ns_delta": 272200,
+        "detach_ns_delta": 742600
+      }
+    ]
+  },
+  "Ir": null,
+  "wsl_preflight": {
+    "hcs_hresult": "0x8037011b",
+    "process_access_error": 5,
+    "package": "valgrind 1:3.18.1-1ubuntu2",
+    "qualified": false
+  }
+}

@@ -19,3 +19,55 @@ The instrumented image times ordinary GameState clones at the caller and records
 ## Placement
 
 Desktop WSL2 read-only host preflight on 2026-11-29 returned HCS `0x8037011b` for CpuGroup, ProcessorTopology, QoSCapabilities and VM access. Query and control of vmmemWSL returned Windows error 5. Guest Valgrind is 3.18.1, Ubuntu package `1:3.18.1-1ubuntu2`. The fleet Mac has an arm64 Colima guest and a separate signed delay-stage container. Mac use requires release of the signed reservation and fresh admission.
+
+## Native result on the four seeded Burn mirrors
+
+The first measurement used commit `0a7c0e2be8c83b21043048972c8bf0d004347bb6`. All four seeds matched between clean and instrumented binaries on ordered action/RNG traces, canonical terminal states, winners and full collector trajectory hashes. The smaller run reproduced the prefix. The native measurement has no Callgrind Ir count. Ir/game and Ir/posed remain unavailable pending Linux admission. [Machine-readable raw counts, per-site times, hashes and toolchain](receipts/engine_ir_pauper_windows.json)
+
+| Raw engine and random legal policy | N=1 | M=4 | M minus N |
+|---|---:|---:|---:|
+| Natural games | 1 | 4 | 3 |
+| Posed decisions | 937 | 2,508 | 1,571 |
+| Forced one-legal decisions | 747 | 1,931 | 1,184 |
+| Alloc calls | 42,005 | 112,113 | 70,108 |
+| Realloc calls | 1,199 | 3,765 | 2,566 |
+| Alloc requested bytes | 8,035,553 | 21,712,998 | 13,677,445 |
+| Realloc requested bytes | 769,176 | 2,556,948 | 1,787,772 |
+
+The suffix has **24,224.7 allocation/reallocation calls per game**, **46.26 per posed decision** and **75.37% forced decisions**. Each rate uses `(counter_M - counter_N) / (denominator_M - denominator_N)`.
+
+| Real collector (fixed two-seat V4 inference) | N=1 | M=4 | M minus N |
+|---|---:|---:|---:|
+| Natural games | 1 | 4 | 3 |
+| Recorded policy substeps | 109 | 566 | 457 |
+| Alloc calls | 45,159 | 216,101 | 170,942 |
+| Realloc calls | 3,935 | 23,452 | 19,517 |
+| Alloc requested bytes | 118,786,524 | 166,272,416 | 47,485,892 |
+| Realloc requested bytes | 10,134,640 | 49,151,496 | 39,016,856 |
+
+Across the full collector fixture this is **416.76 calls and 189,284 requested bytes per substep**. The actual select-and-record scope accounts for **179.73 calls and 141,236 bytes/substep**. Engine step separately accounts for **231.35 calls and 45,736 bytes/substep**. The select-and-record scope includes the tensor copy, at 11.13 calls and 16,982 bytes/substep. Its inclusive wall share is about 63% in the published sample pair. Only a portion is attributable to record copying.
+
+| Workload and spell_costs_v1.rs baseline line | Clones | With / without first detach | Objects at clone / copied | Clone / detach ms |
+|---|---:|---:|---:|---:|
+| Raw 90 | 32 | 14 / 18 | 3,904 / 1,707 | 0.120 / 0.729 |
+| Raw 2302 | 2 | 2 / 0 | 245 / 245 | 0.016 / 0.098 |
+| Raw 2393 | 14 | 14 / 0 | 1,707 / 1,707 | 0.121 / 0.608 |
+| Collector 90 | 48 | 15 / 33 | 5,810 / 1,812 | 0.172 / 0.438 |
+| Collector 2302 | 6 | 6 / 0 | 728 / 728 | 0.043 / 0.129 |
+| Collector 2393 | 18 | 18 / 0 | 2,177 / 2,177 | 0.162 / 0.244 |
+
+These are differenced counts and times from the middle of five warmed pairs. All 48 raw and 72 collector arena-handle clones reconcile to those three sites. All 30 raw and 39 collector detach events matched a live share, with zero ambiguous original writes. The four named engine.rs sites at baseline lines 10282, 12377, 33271 and 36523 each recorded zero clones and zero copies in both workloads. Their cost in decks that exercise them remains unknown.
+
+### Measured opportunity bounds
+
+One warmup and five alternating clean/meter, N/M pairs ran on desktop logical CPUs 0 and 1. For each pair, divide the difference in scope time by the difference in metered collector episode time, then take the median. These are conditional ceilings: a change removing a fraction `f` of a scope could save at most that share times `f` before its own costs. They describe this fixture and exclude training, trajectory serialization and compression. Scope shares can overlap.
+
+| Candidate, ranked on the measured collector work | Measured share of collection wall | Range across paired runs |
+|---|---:|---:|
+| Priority-menu construction | 4.43% | 3.99% to 4.69% |
+| Tensor-to-record buffer copy | 1.29% | 1.16% to 1.42% |
+| First shared arena detach | 0.61% | 0.55% to 0.65% |
+
+The menu row covers 1,644 differenced constructions. Observation V1/V2 hooks had **zero invocations** on the typed V4 path, so this result bounds priority-menu construction alone. The clone-plus-detach ceiling is 0.86% of collector time. Clone and detach have disjoint timers. The raw driver spends 11.22% in the menu and 3.78% in detaches, each normalized to its own metered wall. The two workloads have different decision distributions.
+
+The paired median overhead `meter/clean - 1` was +12.74% for raw and -0.83% for collector episode time. Ranges were +0.72% to +87.84% and -16.01% to +24.01%, respectively. Timing noise swamps a small collector overhead. The first single-game collector profile had a 12-second wall stall and was retained outside the five-pair timing sample. All six same-CPU passes, including warmup, reproduced the allocation counts above.
