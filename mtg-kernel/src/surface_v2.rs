@@ -1165,6 +1165,13 @@ impl HarnessSurfaceV2 {
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
         self.engine_window = None;
+        // Cached subdecisions can bypass engine advance entirely. Ordinary
+        // engine decisions still run their established validation order.
+        if self.blockers.is_some() || self.discard.is_some() || self.optional_cost.is_some() {
+            if let Some(halt) = engine::restored_cast_receipt_halt_v1(state) {
+                return SurfaceDecision::Decision(halt);
+            }
+        }
         'decisions: loop {
             if let Some(sd) = self.next_blockers_subdecision(state) {
                 return sd;
@@ -1577,6 +1584,7 @@ impl HarnessSurfaceV2 {
 
     /// See `HarnessSurfaceV1::apply`.
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        engine::validate_restored_cast_receipts_v1(state).map_err(|(_, error)| error)?;
         let forced_pass =
             self.awaiting_loop_pass && matches!(action, SurfaceAction::Action(Action::Pass));
         self.apply_inner(state, action)?;

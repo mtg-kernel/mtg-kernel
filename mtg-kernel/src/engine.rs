@@ -3205,6 +3205,41 @@ fn object_in_any_zone_list(state: &GameState, object: ObjectId) -> bool {
         || state.stack.iter().any(|item| item.source == object)
 }
 
+fn ends_cast_incarnation(event: &CommittedEvent, spell: ObjectId) -> bool {
+    match event {
+        CommittedEvent::ZoneChange { object, .. }
+        | CommittedEvent::Draw {
+            object: Some(object),
+            ..
+        } => *object == spell,
+        CommittedEvent::HarvesterCastReversedV1 { restored, .. }
+        | CommittedEvent::PaidCostCardCastAbortedV1 { restored } => restored.object == spell,
+        _ => false,
+    }
+}
+
+/// Physical cast announcement moves directly onto the stack. A SpellCast
+/// after the object's last recorded movement belongs to its current cast,
+/// even if that event's publication receipt is absent or names another item.
+fn has_current_spell_cast_marker(state: &GameState, spell: ObjectId) -> bool {
+    let history = &state.engine.event_history;
+    let last_cast = history
+        .of_kinds_v2(&[EventKindV1::SpellCast])
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::SpellCast {
+                spell: recorded, ..
+            } if *recorded == spell => Some(at),
+            _ => None,
+        })
+        .last();
+    last_cast.is_some_and(|at| {
+        !history
+            .range_v2((at + 1)..)
+            .iter()
+            .any(|event| ends_cast_incarnation(event, spell))
+    })
+}
+
 /// Authenticates a physical stack spell's unique `PublishedCastIdentityV1`
 /// receipt and checks `e7b.casters` against the receipt's controller (caster).
 /// Returns `Ok(Some((receipt_index, caster)))` when published, `Ok(None)` when
@@ -3313,22 +3348,10 @@ fn authenticated_spell_cast_receipt(
                 spell: item.source,
                 controller: receipt.controller,
             })
-        || history
-            .range_v2((cast_at + 1)..)
-            .iter()
-            .any(|event| match event {
-                CommittedEvent::ZoneChange { object, .. }
-                | CommittedEvent::Draw {
-                    object: Some(object),
-                    ..
-                }
-                | CommittedEvent::SpellCast { spell: object, .. } => *object == item.source,
-                CommittedEvent::HarvesterCastReversedV1 { restored, .. }
-                | CommittedEvent::PaidCostCardCastAbortedV1 { restored } => {
-                    restored.object == item.source
-                }
-                _ => false,
-            })
+        || history.range_v2((cast_at + 1)..).iter().any(|event| {
+            ends_cast_incarnation(event, item.source)
+                || matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == item.source)
+        })
     {
         return Err("spell cast identity receipt disagrees with its stack incarnation".into());
     }
@@ -3396,8 +3419,13 @@ fn validate_physical_spell_cast_origin(
         .as_ref()
         .is_some_and(|pending| pending.spell == item.source)
         || mandatory_cast_cost_v1::linked_placeholder(state, item)?;
-    if is_pending_placeholder && publication.is_some() {
-        return Err("pending spell already has a cast identity receipt".into());
+    if is_pending_placeholder {
+        if publication.is_some() {
+            return Err("pending spell already has a cast identity receipt".into());
+        }
+        if has_current_spell_cast_marker(state, item.source) {
+            return Err("pending spell already has a cast occurrence".into());
+        }
     }
     // Receipt absence cannot distinguish an old save from an edited current
     // save. Only the pending cast and the private pre-publication check may
@@ -5123,13 +5151,18 @@ pub(crate) fn validate_restored_cast_receipts_v1(
     if state.restored_cast_receipts_v1.0 {
         // Use resolution order when several spells fail validation. A later
         // cast can claim an earlier spell's receipt and invalidate both.
-        for item in state
-            .stack
-            .iter()
-            .rev()
-            .filter(|item| item.kind == StackItemKind::Spell)
-        {
-            validate_spell_stack_source(state, item).map_err(|error| (item.source, error))?;
+        for item in state.stack.iter().rev() {
+            if item.kind == StackItemKind::Spell {
+                validate_spell_stack_source(state, item).map_err(|error| (item.source, error))?;
+            } else if state.objects.try_get(item.source).is_some_and(|source| {
+                source.zone == Zone::Stack && source.spell_copy_origin.is_none()
+            }) && !state.stack.iter().any(|candidate| {
+                candidate.source == item.source && candidate.kind == StackItemKind::Spell
+            }) {
+                // A real cast trigger can share its live producer's source.
+                // The physical card still needs its own spell row.
+                return Err((item.source, "physical stack source has no spell row".into()));
+            }
         }
         state.restored_cast_receipts_v1.0 = false;
     }
@@ -16987,7 +17020,7 @@ pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Deci
     }
 }
 
-fn restored_cast_receipt_halt_v1(state: &mut GameState) -> Option<Decision> {
+pub(crate) fn restored_cast_receipt_halt_v1(state: &mut GameState) -> Option<Decision> {
     validate_restored_cast_receipts_v1(state)
         .err()
         .map(|(source, _)| Decision::Halted {
@@ -43341,7 +43374,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_cast_cannot_publish_twice() {
+    fn cast_receipt_pending_spell_cannot_publish_twice() {
         let mut pending = ready_game_in_main1(1);
         let chain = put_in_hand(&mut pending, PlayerId::P0, "Chain Lightning");
         step(&mut pending, Action::CastSpell(chain)).unwrap();
@@ -43361,25 +43394,174 @@ mod tests {
             unreachable!();
         };
         receipt.spell_cast_history_index = (pending.engine.event_history.len() + 1) as u64;
-        pending
-            .engine
-            .event_history
-            .push(CommittedEvent::PublishedCastIdentityV1 { receipt });
-        pending
-            .engine
-            .event_history
-            .push(CommittedEvent::SpellCast {
-                spell: chain,
-                controller: PlayerId::P0,
-            });
-        assert!(validate_spell_stack_source(&pending, pending.stack.last().unwrap()).is_err());
-        let before = pending.clone();
-        assert!(step(&mut pending, target).is_err());
-        assert_eq!(pending, before);
+        let wrong_producer = crate::cast_identity_v1::ReceiptV1 {
+            stack_item_id: StackItemId(receipt.stack_item_id.0 + 1),
+            ..receipt
+        };
+        for publication in [Some(receipt), None, Some(wrong_producer)] {
+            let mut malformed = pending.clone();
+            if let Some(receipt) = publication {
+                malformed
+                    .engine
+                    .event_history
+                    .push(CommittedEvent::PublishedCastIdentityV1 { receipt });
+            }
+            malformed
+                .engine
+                .event_history
+                .push(CommittedEvent::SpellCast {
+                    spell: chain,
+                    controller: PlayerId::P0,
+                });
+            assert!(
+                validate_spell_stack_source(&malformed, malformed.stack.last().unwrap()).is_err()
+            );
+            let mut restored: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&malformed).unwrap()).unwrap();
+            assert!(step(&mut restored, target.clone()).is_err());
+            assert_eq!(restored, malformed);
+        }
     }
 
     #[test]
-    fn receipt_stripped_restore_refuses_priority_and_pass() {
+    fn cast_receipt_pending_recast_accepts_an_earlier_occurrence() {
+        let mut state = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        let target = Action::ChooseTarget(Target::Player(PlayerId::P1));
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        step(&mut state, target.clone()).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseSpellCopyPayment { spell, .. } if spell == chain
+        ));
+        step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
+        assert_eq!(state.objects.get(chain).zone, Zone::Graveyard);
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(chain, Zone::Hand));
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        step(&mut restored, target).unwrap();
+        assert_eq!(
+            restored
+                .engine
+                .event_history
+                .of_kinds_v2(&[EventKindV1::SpellCast])
+                .filter(|(_, event)| {
+                    matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == chain)
+                })
+                .count(),
+            2
+        );
+        assert!(
+            authenticated_spell_cast_receipt(&restored, restored.stack.last().unwrap())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn cast_receipt_restore_refuses_retyped_spell_before_priority() {
+        let mut state = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        state.stack.last_mut().unwrap().kind = StackItemKind::TriggeredAbility;
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(step(&mut restored, Action::Pass)
+            .unwrap_err()
+            .contains("no spell row"));
+        assert_eq!(restored, state);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == chain
+        ));
+        assert_eq!(restored, state);
+    }
+
+    #[test]
+    fn cast_receipt_restore_refuses_a_cached_discard_before_any_pick() {
+        use crate::surface_v2::{HarnessSurfaceV2, SurfaceAction, SurfaceDecision};
+
+        let mut state = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        let picked = put_in_hand(&mut state, PlayerId::P0, "Mountain");
+        put_in_hand(&mut state, PlayerId::P0, "Mountain");
+        put_in_hand(&mut state, PlayerId::P0, "Mountain");
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        effect::execute(
+            &EffectOp::DiscardCards {
+                player: PlayerRef::Controller,
+                count: 2,
+            },
+            &ExecCtx::no_targets(chain, PlayerId::P0),
+            &mut state,
+        );
+
+        let mut surface = HarnessSurfaceV2::new();
+        assert!(matches!(
+            surface.next_decision(&mut state),
+            SurfaceDecision::Decision(Decision::Discard { count: 1, .. })
+        ));
+        let before_surface = surface.public_context();
+        let action = SurfaceAction::Action(Action::Discard(vec![picked]));
+        let mut valid = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut valid_surface = surface.clone();
+        valid_surface.apply(&mut valid, action.clone()).unwrap();
+        assert_eq!(
+            valid_surface
+                .public_context()
+                .discard
+                .unwrap()
+                .remaining_needed,
+            1
+        );
+
+        let (at, _) = authenticated_spell_cast_receipt(&state, state.stack.last().unwrap())
+            .unwrap()
+            .unwrap();
+        state.engine.event_history.remove(at);
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(surface.apply(&mut restored, action).is_err());
+        assert_eq!(surface.public_context(), before_surface);
+        assert_eq!(restored, state);
+        assert!(matches!(
+            surface.next_decision(&mut restored),
+            SurfaceDecision::Decision(Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source })
+                if source == chain
+        ));
+        assert_eq!(surface.public_context(), before_surface);
+        assert_eq!(restored, state);
+    }
+
+    #[test]
+    fn cast_receipt_stripped_restore_refuses_priority_and_pass() {
         let mut state = ready_game_in_main1(1);
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
         step(&mut state, Action::CastSpell(chain)).unwrap();
