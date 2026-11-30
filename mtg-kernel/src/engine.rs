@@ -4716,9 +4716,8 @@ fn storm_source_contract_is_structurally_valid(
                 && source.v4.spell_cast_origin == contract.spell_cast_origin))
 }
 
-/// Publication immediately preceding a cast marker. Validate the receipt
-/// even if its fields disagree, so a malformed publication cannot be
-/// mistaken for a receiptless legacy cast.
+/// Publication immediately preceding a cast marker. The caller checks the
+/// fields against the binding, including the producer's stack item ID.
 fn storm_cast_receipt(
     state: &GameState,
     marker: usize,
@@ -4728,6 +4727,107 @@ fn storm_cast_receipt(
         CommittedEvent::PublishedCastIdentityV1 { receipt } => Some((at, receipt)),
         _ => None,
     }
+}
+
+const STORM_CAST_RECEIPT_REQUIRED: &str = "Storm binding is missing its original cast receipt";
+const STORM_CAST_RECEIPT_MISMATCH: &str = "Storm binding disagrees with its original cast receipt";
+
+fn checked_original_storm_cast_receipt(
+    state: &GameState,
+    binding: StormCopyBindingV1,
+) -> Result<usize, &'static str> {
+    let event_index = usize::try_from(binding.spell_cast_event_index)
+        .map_err(|_| "Storm event index does not fit this platform")?;
+    let contract = binding.source_contract;
+    if state.engine.event_history.get(event_index)
+        != Some(&CommittedEvent::SpellCast {
+            spell: contract.source,
+            controller: contract.controller,
+        })
+    {
+        return Err("Storm binding lost its exact SpellCast marker");
+    }
+    let origin = contract
+        .spell_cast_origin
+        .ok_or("Storm binding lost its cast origin")?;
+    let (at, receipt) =
+        storm_cast_receipt(state, event_index).ok_or(STORM_CAST_RECEIPT_REQUIRED)?;
+    // A projected receipt loses only its hidden source reference and
+    // generations. Use the retained binding for the projected incarnation
+    // and still require every other receipt field to agree.
+    let receipt = if is_infoset_cast_tombstone(state, receipt, contract.source, contract.owner) {
+        crate::cast_identity_v1::ReceiptV1 {
+            spell: contract.source,
+            origin_zone_change_count: origin.origin_zone_change_count,
+            stack_zone_change_count: contract.zone_change_count,
+            ..*receipt
+        }
+    } else {
+        *receipt
+    };
+    if receipt.spell != contract.source
+        || receipt.stack_item_id != binding.producing_stack_item
+        || receipt.stack_zone_change_count != contract.zone_change_count
+        || receipt.origin_zone_change_count != origin.origin_zone_change_count
+        || receipt.origin_zone != origin.origin_zone
+        || receipt.controller != contract.controller
+        || crate::cast_identity_v1::checked_printing(state, at, &receipt, contract.owner)
+            != Ok(Some(contract.card_def))
+    {
+        return Err(STORM_CAST_RECEIPT_MISMATCH);
+    }
+    Ok(event_index)
+}
+
+fn invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectId, &'static str)> {
+    // A restored cast and a receipt-stripped cast can have the same bytes.
+    // Refuse before offering a decision while the old producer is still live.
+    let invalid = |effect: &EffectOp| {
+        let EffectOp::CreateStormCopies { binding } = effect else {
+            return None;
+        };
+        checked_original_storm_cast_receipt(state, *binding)
+            .err()
+            .map(|reason| (binding.source_contract.source, reason))
+    };
+    state
+        .stack
+        .iter()
+        .filter_map(|item| item.inline_effect.as_ref())
+        .chain(
+            state
+                .engine
+                .pending_triggers
+                .iter()
+                .map(|trigger| &trigger.effect),
+        )
+        .chain(
+            state
+                .engine
+                .pending_effect
+                .as_ref()
+                .and_then(|pending| pending.resolving_item.inline_effect.as_ref()),
+        )
+        .find_map(invalid)
+}
+
+pub(crate) fn validate_storm_cast_receipts_v1(state: &GameState) -> Result<(), String> {
+    if let Some((source, reason)) = invalid_storm_cast_receipt_v1(state) {
+        return Err(format!("{reason}: source {source:?}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn halt_on_invalid_storm_cast_receipt_v1(state: &mut GameState) -> Option<Decision> {
+    let (source, _) = invalid_storm_cast_receipt_v1(state)?;
+    if let Some(terminal) = check_game_over(state) {
+        return Some(terminal);
+    }
+    let (mechanic, source) = *state
+        .engine
+        .halted
+        .get_or_insert((UnsupportedMechanic::InvalidEffectContinuation, source));
+    Some(Decision::Halted { mechanic, source })
 }
 
 fn storm_copy_count_from_binding(
@@ -4741,48 +4841,8 @@ fn storm_copy_count_from_binding(
     {
         return Err("Storm cast binding is structurally malformed".to_string());
     }
-    let event_index = usize::try_from(binding.spell_cast_event_index)
-        .map_err(|_| "Storm event index does not fit this platform".to_string())?;
-    if state.engine.event_history.get(event_index)
-        != Some(&CommittedEvent::SpellCast {
-            spell: binding.source_contract.source,
-            controller: binding.source_contract.controller,
-        })
-    {
-        return Err("Storm binding lost its exact SpellCast marker".to_string());
-    }
+    let event_index = checked_original_storm_cast_receipt(state, binding)?;
     let contract = binding.source_contract;
-    let origin = contract
-        .spell_cast_origin
-        .ok_or("Storm origin disappeared after structural validation")?;
-    let bound = storm_cast_receipt(state, event_index);
-    if let Some((at, receipt)) = bound {
-        // A projected receipt loses only its hidden source reference and
-        // generations. Use the retained cast binding to check the spell's
-        // projected incarnation while preserving all other receipt fields.
-        let receipt = if is_infoset_cast_tombstone(state, receipt, contract.source, contract.owner)
-        {
-            crate::cast_identity_v1::ReceiptV1 {
-                spell: contract.source,
-                origin_zone_change_count: origin.origin_zone_change_count,
-                stack_zone_change_count: contract.zone_change_count,
-                ..*receipt
-            }
-        } else {
-            *receipt
-        };
-        if receipt.spell != contract.source
-            || receipt.stack_item_id != binding.producing_stack_item
-            || receipt.stack_zone_change_count != contract.zone_change_count
-            || receipt.origin_zone_change_count != origin.origin_zone_change_count
-            || receipt.origin_zone != origin.origin_zone
-            || receipt.controller != contract.controller
-            || crate::cast_identity_v1::checked_printing(state, at, &receipt, contract.owner)
-                != Ok(Some(contract.card_def))
-        {
-            return Err("Storm binding disagrees with its original cast receipt".into());
-        }
-    }
 
     // Remand or Reprieve permits another cast of the arena object. Each
     // subsequent marker must authenticate a strictly later stack incarnation.
@@ -4801,8 +4861,7 @@ fn storm_copy_count_from_binding(
         let Some((receipt_at, later)) = storm_cast_receipt(state, at) else {
             return Err("later Storm cast lost its publication".into());
         };
-        if bound.is_none()
-            || later.spell != contract.source
+        if later.spell != contract.source
             || later.stack_zone_change_count <= latest_generation
             || later.stack_zone_change_count > current_generation
             || crate::cast_identity_v1::checked_printing(state, receipt_at, later, contract.owner)
@@ -4844,7 +4903,7 @@ fn storm_copy_count_from_binding(
         if exact_source_memberships != 1 || appears_outside_stack {
             return Err("Storm producing spell has malformed stack membership".to_string());
         }
-    } else if bound.is_none() || current_generation <= contract.zone_change_count {
+    } else if current_generation <= contract.zone_change_count {
         return Err(
             "Storm binding lacks its live producer or a receipted historical departure".into(),
         );
@@ -16989,6 +17048,10 @@ pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Deci
     // runs and only its terminal is reported again.
     if state.mandatory_loop_draw_v1.is_some() {
         return Decision::GameOver { winner: None };
+    }
+
+    if let Some(decision) = halt_on_invalid_storm_cast_receipt_v1(state) {
+        return decision;
     }
 
     // Backstop for the Shapeshifter donor refusal: no automatic work runs
@@ -31242,6 +31305,7 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     if state.mandatory_loop_draw_v1.is_some() {
         return Err("the game is over: a mandatory loop made it a draw (rule 104.4b)".into());
     }
+    validate_storm_cast_receipts_v1(state)?;
     // Restored trigger placement state, before any route can mutate.
     waiting_placement_v1::validate_for_step(state)?;
     validate_trigger_placement_group(state)?;
@@ -41947,10 +42011,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn storm_survives_countering_after_an_opponent_infoset_restore() {
-        use crate::infoset_v1::{export_v3, ExportInputV1, PayloadV1};
-
+    fn storm_counterspell_fixture() -> (GameState, [u16; 2], [u16; 1]) {
         let bolt_def = card_id_by_name("Lightning Bolt").unwrap();
         let weather_def = card_id_by_name("Weather the Storm").unwrap();
         let counter_def = card_id_by_name("Counterspell").unwrap();
@@ -42006,6 +42067,123 @@ mod tests {
                 ..
             }
         ));
+        (state, p0, p1)
+    }
+
+    #[test]
+    fn storm_refuses_a_pre_receipt_snapshot_before_the_opponent_can_counter() {
+        use crate::surface::{HarnessSurfaceV1, SurfaceAction, SurfaceDecision};
+        use sha2::{Digest, Sha256};
+
+        let (mut state, _, _) = storm_counterspell_fixture();
+        let Some(EffectOp::CreateStormCopies { binding }) =
+            &mut state.stack.last_mut().unwrap().inline_effect
+        else {
+            panic!("Storm is awaiting the opponent's priority")
+        };
+        let weather = binding.source_contract.source;
+        let producer = binding.producing_stack_item;
+        let original_at = usize::try_from(binding.spell_cast_event_index).unwrap();
+        let publications = state.engine.event_history[..original_at]
+            .iter()
+            .filter(|row| matches!(row, CommittedEvent::PublishedCastIdentityV1 { .. }))
+            .count();
+        assert_eq!(publications, 2, "Bolt and Weather had cast receipts");
+
+        // Reconstruct the pre-publication format from the two actual casts.
+        // In this fixture the Storm binding is the only indexed continuation.
+        let legacy_at = original_at - publications;
+        binding.spell_cast_event_index = u32::try_from(legacy_at).unwrap();
+        state
+            .engine
+            .event_history
+            .retain(|row| !matches!(row, CommittedEvent::PublishedCastIdentityV1 { .. }));
+        let (cast_markers, legacy_casts): (Vec<_>, Vec<_>) = state
+            .engine
+            .event_history
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| matches!(row, CommittedEvent::SpellCast { .. }))
+            .unzip();
+        let bound_cast = cast_markers.iter().position(|&at| at == legacy_at).unwrap();
+        // Pin the synthetic history projection and its original producer
+        // without feature-dependent printing numbers from the full snapshot.
+        let projection = serde_json::to_vec(&(
+            "storm-pre-receipt/v1",
+            legacy_casts,
+            bound_cast,
+            weather,
+            producer,
+        ))
+        .unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(projection)),
+            "435514210b1e8d117fbf41e42a354939b63d13b1320af3fb3a1b6979af817859",
+        );
+        assert_eq!(
+            state.engine.event_history.get(legacy_at),
+            Some(&CommittedEvent::SpellCast {
+                spell: weather,
+                controller: PlayerId::P0,
+            }),
+        );
+
+        let snapshot = serde_json::to_vec(&state).unwrap();
+        let mut restored: GameState = serde_json::from_slice(&snapshot).unwrap();
+        let original = restored.state_hash();
+        let counter = restored.players[1].hand[0];
+        let action = Action::CastSpell(counter);
+        let mut v1 = HarnessSurfaceV1::new();
+        let mut v2 = crate::surface_v2::HarnessSurfaceV2::new();
+        let failures = [
+            step(&mut restored, action.clone()),
+            v1.apply(&mut restored, SurfaceAction::Action(action.clone())),
+            v2.apply(&mut restored, SurfaceAction::Action(action)),
+        ];
+        for failure in failures {
+            assert!(failure.unwrap_err().contains(STORM_CAST_RECEIPT_REQUIRED));
+        }
+        assert_eq!(restored.state_hash(), original);
+        let halted = Decision::Halted {
+            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+            source: weather,
+        };
+        assert_eq!(
+            v1.next_decision(&mut restored.clone()),
+            SurfaceDecision::Decision(halted.clone()),
+        );
+        assert_eq!(
+            v2.next_decision(&mut restored.clone()),
+            SurfaceDecision::Decision(halted.clone()),
+        );
+        let mut finished = restored.clone();
+        finished.players[1].has_lost = true;
+        assert_eq!(
+            advance_until_decision(&mut finished),
+            Decision::GameOver {
+                winner: Some(PlayerId::P0),
+            },
+        );
+        assert_eq!(finished.engine.halted, None);
+        let mut earlier_halt = restored.clone();
+        earlier_halt.engine.halted = Some((UnsupportedMechanic::StepBoundExceeded, counter));
+        assert_eq!(
+            advance_until_decision(&mut earlier_halt),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source: counter,
+            },
+        );
+        assert_eq!(advance_until_decision(&mut restored), halted);
+        assert_eq!(restored.objects.get(weather).zone, Zone::Stack);
+    }
+
+    #[test]
+    fn storm_survives_countering_after_an_opponent_infoset_restore() {
+        use crate::infoset_v1::export::canonical_digest_with_schema;
+        use crate::infoset_v1::{export_v3, ExportInputV1, PayloadV1};
+
+        let (state, p0, p1) = storm_counterspell_fixture();
 
         let export = export_v3(&ExportInputV1 {
             state: &state,
@@ -42016,9 +42194,9 @@ mod tests {
         })
         .expect("export the opponent's Storm cast from hidden hand");
         let live = crate::rl_session::FastActorSessionV1::from_v3_fixture_state(state);
-        let bytes = PayloadV1::new(&export, &live, PlayerId::P1, 0)
-            .expect("build the live Storm infoset payload")
-            .to_bytes();
+        let payload = PayloadV1::new(&export, &live, PlayerId::P1, 0)
+            .expect("build the live Storm infoset payload");
+        let bytes = payload.to_bytes();
         let imported = PayloadV1::from_bytes(&bytes).unwrap().import().unwrap();
         let mut restored = imported.game_state().clone();
         let Some(EffectOp::CreateStormCopies { binding }) =
@@ -42037,7 +42215,48 @@ mod tests {
         ));
         let placeholder = receipt.spell;
 
+        let mut stripped = restored.clone();
+        stripped.engine.event_history.remove(receipt_at);
+        let Some(EffectOp::CreateStormCopies {
+            binding: stripped_binding,
+        }) = &mut stripped.stack.last_mut().unwrap().inline_effect
+        else {
+            unreachable!();
+        };
+        stripped_binding.spell_cast_event_index -= 1;
+        let mut envelope = payload;
+        envelope.state = serde_json::to_value(&stripped).unwrap();
+        envelope.state_sha256 =
+            canonical_digest_with_schema(&stripped, &envelope.handles, &envelope.schema);
+        envelope.sha256 = envelope.envelope_digest();
+        assert!(PayloadV1::from_bytes(&envelope.to_bytes())
+            .unwrap()
+            .import()
+            .err()
+            .expect("receipt-stripped opponent payload must fail at import")
+            .contains(STORM_CAST_RECEIPT_REQUIRED));
+
         let counter = restored.players[1].hand[0];
+        let mut wrong_producer = restored.clone();
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+            &mut wrong_producer.engine.event_history[receipt_at]
+        else {
+            unreachable!();
+        };
+        receipt.stack_item_id = wrong_producer.stack[0].v4.stack_item_id;
+        let before = wrong_producer.state_hash();
+        assert!(step(&mut wrong_producer, Action::CastSpell(counter))
+            .unwrap_err()
+            .contains(STORM_CAST_RECEIPT_MISMATCH));
+        assert_eq!(wrong_producer.state_hash(), before);
+        assert_eq!(
+            advance_until_decision(&mut wrong_producer),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source: weather,
+            },
+        );
+
         step(&mut restored, Action::CastSpell(counter)).unwrap();
         step(&mut restored, Action::ChooseTarget(Target::Object(weather))).unwrap();
         pass_until_one_stack_item_resolves(&mut restored);

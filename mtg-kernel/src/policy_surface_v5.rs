@@ -1343,6 +1343,13 @@ impl PolicySurfaceV5 {
         binding_mode: EnvironmentBindingModeV5,
         max_stack_objects: Option<u32>,
     ) -> Result<PolicyDecisionV5, String> {
+        if self.hunter_order_v45.is_some() || self.scan.is_some() {
+            if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
+                return Ok(PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                    decision,
+                )));
+            }
+        }
         if let Some(order) = &self.hunter_order_v45 {
             let origin =
                 PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::OrderTriggers {
@@ -1668,6 +1675,9 @@ impl PolicySurfaceV5 {
         binding_mode: EnvironmentBindingModeV5,
         next_owned_revision: Option<u64>,
     ) -> Result<(), String> {
+        if self.hunter_order_v45.is_some() || self.scan.is_some() {
+            engine::validate_storm_cast_receipts_v1(state)?;
+        }
         if self.hunter_order_v45.is_some() {
             return self.apply_hunter_order_v45(state, action, binding_mode, next_owned_revision);
         }
