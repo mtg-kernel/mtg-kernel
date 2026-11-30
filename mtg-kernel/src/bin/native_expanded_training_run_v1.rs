@@ -4,8 +4,12 @@ use mtg_kernel::expanded_deck_training_v1::{
     configure_opponent_caches_v1, portable_chain_v1, ExpandedModelSourceV1,
     OpponentCacheRunOptionsV1,
 };
+use mtg_kernel::native_expanded_training_run_v1::interval_clock_v1::{
+    publish_interval_record_v1, IntervalClockV1, T9_THROUGH_UPDATES_V1,
+};
 use mtg_kernel::native_expanded_training_run_v1::{
-    run_native_expanded_training_v1, NativeExpandedTrainingRunV1,
+    run_native_expanded_training_timed_v1, run_native_expanded_training_v1,
+    NativeExpandedTrainingRunV1,
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -44,6 +48,8 @@ fn main() {
 const DRIVER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn run() -> Result<(), String> {
+    // Bounds only the opt-in interval clock's setup and invocation scopes.
+    let invocation_started = std::time::Instant::now();
     match std::env::args_os()
         .nth(1)
         .as_deref()
@@ -73,7 +79,7 @@ fn run() -> Result<(), String> {
         "[--collection-opponent-cache-entries N] [--collection-opponent-cache-mib N] ",
         "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] ",
-        "[--portable-output ABS_PACKAGE_DIRECTORY]"
+        "[--portable-output ABS_PACKAGE_DIRECTORY] [--interval-clock-v1 ABS_RECORD.json]"
     );
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or(usage)?);
@@ -85,6 +91,7 @@ fn run() -> Result<(), String> {
     let mut gpu_kernels: Option<String> = None;
     let mut gpu_wait: Option<String> = None;
     let mut portable_output = None;
+    let mut interval_record: Option<PathBuf> = None;
     let number = |value: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
         value
             .ok_or(format!("missing {what}"))?
@@ -146,6 +153,23 @@ fn run() -> Result<(), String> {
                 }
                 portable_output = Some(output);
             }
+            // Opt-in T9 timing (signed M3.2): one record, published after the
+            // run, of the interval from the first collect dispatch through the
+            // durable publication of update 16. It changes nothing in the run.
+            Some("--interval-clock-v1") if interval_record.is_none() => {
+                let record = PathBuf::from(args.next().ok_or("missing interval clock record")?);
+                let parent_exists = record.parent().is_some_and(|parent| parent.is_dir());
+                if !record.is_absolute()
+                    || !parent_exists
+                    || record.try_exists().map_err(|e| e.to_string())?
+                {
+                    return Err(
+                        "interval clock record must be an unused absolute path in an existing directory"
+                            .into(),
+                    );
+                }
+                interval_record = Some(record);
+            }
             _ => return Err(format!("unknown option; {usage}")),
         }
     }
@@ -205,33 +229,66 @@ fn run() -> Result<(), String> {
             "--gpu-exact-learner {ordinal} needs a build with gpu-exact-v1"
         ));
     }
-    let result = run_native_expanded_training_v1(&config, limit);
-    #[cfg(feature = "gpu-exact-v1")]
-    if gpu_inference.is_some() || gpu_learner.is_some() {
-        // Written for failed invocations too: which backend ran is provenance.
-        match mtg_kernel::gpu_exact_v1::invocation_receipt_v1(
-            &config.output_directory,
-            result.as_ref().map_err(String::as_str),
-        ) {
-            Ok(receipt) => eprintln!("{receipt}"),
-            // A run error stays the reported failure; an otherwise complete
-            // run without its provenance receipt fails.
-            Err(error) if result.is_err() => eprintln!("gpu-exact receipt not written: {error}"),
-            Err(error) => return Err(format!("gpu-exact receipt not written: {error}")),
+    let mut interval_clock = interval_record
+        .as_ref()
+        .map(|_| IntervalClockV1::new_v1(T9_THROUGH_UPDATES_V1, invocation_started));
+    let result = match interval_clock.as_mut() {
+        Some(clock) => run_native_expanded_training_timed_v1(&config, limit, clock),
+        None => run_native_expanded_training_v1(&config, limit),
+    };
+    let run_complete = result
+        .as_ref()
+        .is_ok_and(|result| result["complete"] == true);
+    let outcome = (|| -> Result<(), String> {
+        #[cfg(feature = "gpu-exact-v1")]
+        if gpu_inference.is_some() || gpu_learner.is_some() {
+            // Written for failed invocations too: which backend ran is provenance.
+            match mtg_kernel::gpu_exact_v1::invocation_receipt_v1(
+                &config.output_directory,
+                result.as_ref().map_err(String::as_str),
+            ) {
+                Ok(receipt) => eprintln!("{receipt}"),
+                // A run error stays the reported failure; an otherwise complete
+                // run without its provenance receipt fails.
+                Err(error) if result.is_err() => {
+                    eprintln!("gpu-exact receipt not written: {error}")
+                }
+                Err(error) => return Err(format!("gpu-exact receipt not written: {error}")),
+            }
         }
+        let mut result = result?;
+        if let Some(output) = portable_output.filter(|_| result["complete"] == true) {
+            let source: ExpandedModelSourceV1 =
+                serde_json::from_value(result["source"].clone()).map_err(|e| e.to_string())?;
+            let manifest = portable_chain_v1::write_v1(&source, &output)?;
+            result["portable_chain"] = serde_json::to_value(manifest).map_err(|e| e.to_string())?;
+        }
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|e| e.to_string())?
+        );
+        Ok(())
+    })();
+    let (Some(clock), Some(path)) = (interval_clock, interval_record) else {
+        return outcome;
+    };
+    // The record is written for failed invocations too, after everything the
+    // invocation does; a run error stays the reported failure.
+    let status = outcome
+        .as_ref()
+        .map(|()| run_complete)
+        .map_err(String::as_str);
+    let mut record = clock.finish_v1(status);
+    record["config_sha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
+    record["output_directory"] =
+        serde_json::to_value(&config.output_directory).unwrap_or(serde_json::Value::Null);
+    record["engine_commit"] = env!("MTG_KERNEL_BUILD_GIT_HEAD").into();
+    record["tracked_tree_sha256"] = env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256").into();
+    match (publish_interval_record_v1(&path, &record), outcome) {
+        (_, Err(error)) => Err(error),
+        (Err(error), Ok(())) => Err(format!("interval clock record not written: {error}")),
+        (Ok(()), Ok(())) => Ok(()),
     }
-    let mut result = result?;
-    if let Some(output) = portable_output.filter(|_| result["complete"] == true) {
-        let source: ExpandedModelSourceV1 =
-            serde_json::from_value(result["source"].clone()).map_err(|e| e.to_string())?;
-        let manifest = portable_chain_v1::write_v1(&source, &output)?;
-        result["portable_chain"] = serde_json::to_value(manifest).map_err(|e| e.to_string())?;
-    }
-    println!(
-        "{}",
-        serde_json::to_string(&result).map_err(|e| e.to_string())?
-    );
-    Ok(())
 }
 
 fn write_portable_chain() -> Result<(), String> {
