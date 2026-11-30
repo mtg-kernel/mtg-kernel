@@ -127,10 +127,6 @@ impl StateV1 {
     }
 }
 
-pub(crate) fn has_runner(state: &GameState) -> bool {
-    state.engine.graveyard_order_v1.runner.is_some()
-}
-
 pub(crate) fn clear_runner_for_entry_checkpoint(state: &mut GameState) {
     state.engine.graveyard_order_v1.runner = None;
 }
