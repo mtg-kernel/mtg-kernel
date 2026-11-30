@@ -2896,34 +2896,34 @@ fn collect_episode_hooked_v1(
                     Some(_) => session.priority_pass_window_v1()?,
                     None => None,
                 };
-                let (selected, scores, tensor_bits) = if acting.feature_identity_v1().generation
-                    == FreshLineageGenerationV1::V4
-                {
-                    let (selected, scores, tensor) = acting.select_with_training_tensor_offset_v4(
-                        &session,
-                        episode
-                            .london_keep_offset
-                            .map(london_keep_offset_v1::LondonKeepOffsetV1::resolve_v1)
-                            .transpose()?,
-                        pass_offset_action.zip(priority_pass_offset),
-                    )?;
-                    // FlatV8 rows also record their pairing relation.
-                    let bits = if acting.feature_identity_v1().feature_contract_digest
-                        == crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8
-                    {
-                        TensorBitsV1::from_tensor_v8(
-                            &tensor.common,
-                            acting.last_scored_pairing_v8()?,
-                        )
+                let (selected, scores, tensor_bits) =
+                    if acting.feature_identity_v1().generation == FreshLineageGenerationV1::V4 {
+                        let (selected, scores) = acting.select_for_training_record_offset_v4(
+                            &session,
+                            episode
+                                .london_keep_offset
+                                .map(london_keep_offset_v1::LondonKeepOffsetV1::resolve_v1)
+                                .transpose()?,
+                            pass_offset_action.zip(priority_pass_offset),
+                        )?;
+                        let tensor = acting.last_scored_training_tensor_v4()?;
+                        // FlatV8 rows also record their pairing relation.
+                        let bits = if acting.feature_identity_v1().feature_contract_digest
+                            == crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8
+                        {
+                            TensorBitsV1::from_tensor_v8(
+                                &tensor.common,
+                                acting.last_scored_pairing_v8()?,
+                            )
+                        } else {
+                            TensorBitsV1::from_tensor(&tensor.common)
+                        };
+                        (selected, scores, bits)
                     } else {
-                        TensorBitsV1::from_tensor(&tensor.common)
+                        let (selected, scores) = acting.select_for_training_record_v3(&session)?;
+                        let tensor = acting.last_scored_training_tensor_v3()?;
+                        (selected, scores, TensorBitsV1::from_tensor(&tensor.common))
                     };
-                    (selected, scores, bits)
-                } else {
-                    let (selected, scores, tensor) =
-                        acting.select_with_training_tensor_v3(&session)?;
-                    (selected, scores, TensorBitsV1::from_tensor(&tensor.common))
-                };
                 let logits = bits(&scores.logits);
                 let played = match (hook.as_deref_mut(), pending) {
                     (Some(hook), Some(pending)) => {
