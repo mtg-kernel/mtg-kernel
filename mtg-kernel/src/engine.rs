@@ -3995,6 +3995,7 @@ fn validate_spell_source_contract_fields_inner(
         || contract.controller != item.controller
         || contract.zone != Zone::Stack
         || contract.zone != source.zone
+        || source.v4.ceased_prepare_cast_v1.is_some()
         || contract.zone_change_count != source.zone_change_count
         || contract.spell_copy_origin != source.spell_copy_origin
         || contract.spell_cast_origin != source.v4.spell_cast_origin
@@ -5207,19 +5208,14 @@ fn detached_spell_resume_v1(
                 .map(|(spell, zone)| (spell, zone, DetachedSpellResumeV1::Sacrifice(pending)))
         });
     let discard = engine.pending_discard.as_ref().and_then(|pending| {
-        let departure = match pending.resume {
-            DiscardResume::FinishSpellResolution { source, to_zone } => (source, to_zone),
-            DiscardResume::FinishOptionalCost {
-                spell_resume: Some(departure),
-                ..
-            } => departure,
-            _ => return None,
+        let DiscardResume::FinishOptionalCost {
+            spell_resume: Some((spell, zone)),
+            ..
+        } = pending.resume
+        else {
+            return None;
         };
-        Some((
-            departure.0,
-            departure.1,
-            DetachedSpellResumeV1::Discard(pending),
-        ))
+        Some((spell, zone, DetachedSpellResumeV1::Discard(pending)))
     });
     let mut resumes = [optional, sacrifice, discard].into_iter().flatten();
     let Some((spell, zone, resume)) = resumes.next() else {
@@ -5266,8 +5262,12 @@ fn ceased_prepare_cast_v1(
     object: ObjectId,
     source: &crate::state::GameObject,
 ) -> Result<bool, String> {
+    let Some(ceased_cast) = source.v4.ceased_prepare_cast_v1 else {
+        return Ok(false);
+    };
     // Prepare is a generated spell-copy cast from a fresh exile object.
-    // It ceases without a ZoneChange, but keeps its distinctive route.
+    // Its departure leaves no ZoneChange, so authenticate its saved stamp
+    // against the original publication and the exact Prepare incarnation.
     let Some(SpellCastOriginV4 {
         origin_zone: Zone::Exile,
         origin_zone_change_count: 0,
@@ -5279,7 +5279,7 @@ fn ceased_prepare_cast_v1(
         finalized_method: Some(CastMethodV4::Normal),
     }) = source.v4.spell_cast_origin
     else {
-        return Ok(false);
+        return Err("ceased Prepare copy lost its cast origin".into());
     };
     if !crate::eternal_vintage_e7b_v1::is_prepare_spell_definition(source.card_def)
         || source.spell_copy_origin.is_some()
@@ -5287,12 +5287,12 @@ fn ceased_prepare_cast_v1(
         || crate::eternal_vintage_e7b_v1::is_prepare_copy(state, object)
         || object_in_any_zone_list(state, object)
     {
-        return Ok(false);
+        return Err("ceased Prepare copy has an inconsistent incarnation".into());
     }
     let receipt = detached_cast_publication_v1(state, object)?;
     if receipt.controller != holder
-        || authenticated_cast_receipt_for_source(state, object, holder, receipt.stack_item_id)?
-            .is_none()
+        || receipt.stack_item_id != ceased_cast
+        || authenticated_cast_receipt_for_source(state, object, holder, ceased_cast)?.is_none()
     {
         return Err("ceased Prepare copy lost its original cast publication".into());
     }
@@ -5431,20 +5431,9 @@ fn validate_detached_spell_resume_v1(
                     && pending.player == caster
                     && *discard != 0
                     && pending.count == u32::from(*discard)
+                    && state.players[caster.index()].hand.len() >= usize::from(*discard)
                     && then == expected
             }
-            (
-                DiscardResume::FinishSpellResolution { .. },
-                Some(EffectOp::DiscardCards { player, count }),
-            ) => match player {
-                crate::effect::PlayerRef::Controller => {
-                    pending.player == caster && pending.count == *count
-                }
-                crate::effect::PlayerRef::Opponent => {
-                    pending.player == caster.opponent() && pending.count == *count
-                }
-                _ => false,
-            },
             _ => false,
         },
         _ => false,
@@ -5476,6 +5465,9 @@ pub(crate) fn validate_restored_cast_receipts_v1(
 
     for (object, source) in state.objects.iter() {
         if source.zone != Zone::Stack {
+            if source.v4.ceased_prepare_cast_v1.is_some() {
+                return Err((object, "ceased Prepare copy is in an ordinary zone".into()));
+            }
             continue;
         }
         if state
@@ -5486,12 +5478,12 @@ pub(crate) fn validate_restored_cast_receipts_v1(
             continue;
         }
 
+        if ceased_prepare_cast_v1(state, object, source).map_err(|error| (object, error))? {
+            continue;
+        }
         if source.spell_copy_origin.is_some()
             && !has_current_physical_cast_evidence(state, object, source)
         {
-            continue;
-        }
-        if ceased_prepare_cast_v1(state, object, source).map_err(|error| (object, error))? {
             continue;
         }
         if let Some((zone, resume)) =
@@ -25359,6 +25351,7 @@ enum SpellDeparture {
     },
     Cease {
         source: ObjectId,
+        prepare_cast: Option<StackItemId>,
     },
 }
 
@@ -25380,11 +25373,11 @@ fn plan_spell_departure(
     }
     // A prepare copy was cast from exile, so it has a real cast contract.
     // Like a copy created on the stack, it leaves no card behind.
-    let is_copy =
-        item.is_copy || crate::eternal_vintage_e7b_v1::is_prepare_copy(state, item.source);
-    Ok(if is_copy {
+    let prepare_copy = crate::eternal_vintage_e7b_v1::is_prepare_copy(state, item.source);
+    Ok(if item.is_copy || prepare_copy {
         SpellDeparture::Cease {
             source: item.source,
+            prepare_cast: prepare_copy.then_some(item.v4.stack_item_id),
         }
     } else {
         SpellDeparture::Move {
@@ -25422,7 +25415,7 @@ fn plan_spell_departure(
 
 fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Result<(), String> {
     let faebloom_source = match &departure {
-        SpellDeparture::Move { source, .. } | SpellDeparture::Cease { source } => *source,
+        SpellDeparture::Move { source, .. } | SpellDeparture::Cease { source, .. } => *source,
     };
     let faebloom_departure = crate::faebloom_trick_v43::departure_candidate(state, faebloom_source);
     let fake_departure =
@@ -25445,7 +25438,10 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_legacy_e9a_v1::after_spell_departure(state, source);
         }
-        SpellDeparture::Cease { source } => {
+        SpellDeparture::Cease {
+            source,
+            prepare_cast,
+        } => {
             // Resolution pops its item before applying the final
             // disposition; countering/copy-continuation paths apply while it
             // is still indexed. Both represent the same virtual cease.
@@ -25465,6 +25461,7 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
                 return Err("the virtual spell copy could not cease to exist".to_string());
             }
             crate::eternal_vintage_e7b_v1::forget_prepare_copy(state, source);
+            state.objects.get_mut(source).v4.ceased_prepare_cast_v1 = prepare_cast;
         }
     }
     crate::faebloom_trick_v43::record_departure(
@@ -41469,6 +41466,19 @@ mod tests {
         .unwrap();
         let choice = advance_until_decision(&mut state);
         assert!(matches!(choice, Decision::Discard { count: 1, .. }));
+        let mut unpaid = state.clone();
+        for card in state.players[0].hand.iter().copied() {
+            event::propose_and_commit(&mut unpaid, ProposedEvent::zone_change(card, Zone::Exile));
+        }
+        let mut unpaid = serde_detached_spell(&unpaid, robbery);
+        assert!(step(&mut unpaid, Action::Discard(Vec::new()))
+            .unwrap_err()
+            .contains("changed its printed payment or effect"));
+        assert!(matches!(
+            advance_until_decision(&mut unpaid),
+            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == robbery
+        ));
         let mut detached = serde_detached_spell(&state, robbery);
         assert_eq!(advance_until_decision(&mut detached), choice);
         step(&mut detached, Action::Discard(vec![discard])).unwrap();
@@ -41476,13 +41486,36 @@ mod tests {
     }
 
     #[test]
-    fn cast_receipt_restore_round_trips_a_detached_terminal_spell_discard() {
+    fn cast_receipt_restore_requires_the_row_for_terminal_spell_discard() {
         let mut state = ready_game_in_main1(1);
         let looting = put_in_hand(&mut state, PlayerId::P0, "Faithless Looting");
         let first = put_in_hand(&mut state, PlayerId::P0, "Mountain");
         let second = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
         put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         step(&mut state, Action::CastSpell(looting)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let mut early = state.clone();
+        early.engine.pending_discard = Some(PendingDiscard {
+            player: PlayerId::P0,
+            count: 2,
+            resume: DiscardResume::FinishSpellResolution {
+                source: looting,
+                to_zone: Zone::Graveyard,
+            },
+        });
+        let mut early = serde_detached_spell(&early, looting);
+        assert!(step(&mut early, Action::Discard(vec![first, second]))
+            .unwrap_err()
+            .contains("physical stack source has no spell row"));
+        assert!(matches!(
+            advance_until_decision(&mut early),
+            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == looting
+        ));
+
         let choice = pass_until_stack_resolves(&mut state);
         assert!(matches!(choice, Decision::Discard { count: 2, .. }));
         assert!(matches!(
@@ -41490,10 +41523,10 @@ mod tests {
             DiscardResume::FinishSpellResolution { source, .. } if source == looting
         ));
 
-        let mut detached = serde_detached_spell(&state, looting);
-        assert_eq!(advance_until_decision(&mut detached), choice);
-        step(&mut detached, Action::Discard(vec![first, second])).unwrap();
-        assert_eq!(detached.players[0].graveyard, [first, second, looting]);
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(advance_until_decision(&mut restored), choice);
+        step(&mut restored, Action::Discard(vec![first, second])).unwrap();
+        assert_eq!(restored.players[0].graveyard, [first, second, looting]);
     }
 
     #[test]

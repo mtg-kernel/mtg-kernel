@@ -1458,6 +1458,25 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
             state.players[caster.index()].spells_cast_this_turn,
             1 + u16::from(caster == P0),
         );
+        let mut stripped = state.clone();
+        assert_eq!(stripped.stack.pop().unwrap().source, enroot);
+        stripped
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .e7b
+            .prepare_copies
+            .clear();
+        let mut stripped = serde_json::from_slice(&serde_json::to_vec(&stripped).unwrap()).unwrap();
+        assert!(engine::step(&mut stripped, Action::Pass)
+            .unwrap_err()
+            .contains("physical stack source has no spell row"));
+        assert!(matches!(
+            engine::advance_until_decision(&mut stripped),
+            Decision::Halted { mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == enroot
+        ));
+
         act(&mut state, Action::Pass);
         pool(&mut state, caster.opponent(), &colors, generic);
         cast(&mut state, response, &[Target::Object(enroot)]);

@@ -268,6 +268,9 @@ pub struct ObjectStateV4 {
     /// (or vice versa) by changing only redundant stack fields. Every
     /// ordinary zone change clears it through `reset_for_zone_change`.
     pub spell_cast_origin: Option<SpellCastOriginV4>,
+    /// The stack ID of an Eternal Prepare copy whose departure completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ceased_prepare_cast_v1: Option<StackItemId>,
     /// Independently owned dynamic choices frozen only after a physical
     /// spell's costs commit. The stack item carries the same X and chosen
     /// creature reference; keeping this copy on the source incarnation lets
@@ -384,6 +387,10 @@ impl Hash for ObjectStateV4 {
         self.minimum_blockers_override.hash(state);
         self.landwalk_mask.hash(state);
         self.spell_cast_origin.hash(state);
+        if let Some(id) = self.ceased_prepare_cast_v1 {
+            "ceased-prepare-cast/v1".hash(state);
+            id.hash(state);
+        }
         self.finalized_cast_binding.hash(state);
         if let Some(kicked) = self.variable_targeting_kicked {
             "variable_targeting_kicked/v1".hash(state);
@@ -506,6 +513,7 @@ impl ObjectStateV4 {
             minimum_blockers_override: None,
             landwalk_mask: 0,
             spell_cast_origin: None,
+            ceased_prepare_cast_v1: None,
             finalized_cast_binding: None,
             variable_targeting_kicked: None,
             layer_timestamp: None,
