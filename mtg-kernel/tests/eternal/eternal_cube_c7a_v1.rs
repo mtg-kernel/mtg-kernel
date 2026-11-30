@@ -596,6 +596,49 @@ fn brain_freeze_recast_after_remand_or_reprieve_keeps_its_first_storm_trigger() 
             3,
             "{bounce}: the first trigger, the second cast and its trigger"
         );
+        let two_triggers = serde_json::to_vec(&state).unwrap();
+        for (from, into, replace_contract) in [(2, 0, false), (2, 0, true), (0, 2, true)] {
+            let mut substituted: GameState = serde_json::from_slice(&two_triggers).unwrap();
+            let effect = substituted.stack[from].inline_effect.clone();
+            let Some(mtg_kernel::effect::EffectOp::CreateStormCopies { binding }) = &effect else {
+                panic!("both Storm triggers have bound copy effects");
+            };
+            let other_contract = Some(binding.source_contract);
+            assert_ne!(
+                substituted.stack[into].v4.source_contract, other_contract,
+                "the recast is a distinct incarnation"
+            );
+            substituted.stack[into].inline_effect = effect;
+            if replace_contract {
+                substituted.stack[into].v4.source_contract = other_contract;
+            }
+            let before = substituted.state_hash();
+            let priority = (
+                substituted.priority_player,
+                substituted.engine.priority_passes,
+                substituted.engine.priority_round,
+            );
+            assert!(engine::step(&mut substituted, Action::Pass)
+                .unwrap_err()
+                .contains("Storm trigger changed its exact producing cast binding"));
+            assert_eq!(substituted.state_hash(), before);
+            assert_eq!(
+                engine::advance_until_decision(&mut substituted),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    source: freeze,
+                },
+            );
+            assert_eq!(
+                (
+                    substituted.priority_player,
+                    substituted.engine.priority_passes,
+                    substituted.engine.priority_round,
+                ),
+                priority,
+            );
+        }
+
         let recast_id = state
             .stack
             .iter()

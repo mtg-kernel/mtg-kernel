@@ -4731,6 +4731,46 @@ fn storm_cast_receipt(
 
 const STORM_CAST_RECEIPT_REQUIRED: &str = "Storm binding is missing its original cast receipt";
 const STORM_CAST_RECEIPT_MISMATCH: &str = "Storm binding disagrees with its original cast receipt";
+const STORM_TRIGGER_BINDING_MISMATCH: &str =
+    "Storm trigger changed its exact producing cast binding";
+
+fn validate_placed_storm_binding(
+    state: &GameState,
+    item: &StackItem,
+    binding: StormCopyBindingV1,
+) -> Result<(), &'static str> {
+    if item.kind != StackItemKind::TriggeredAbility
+        || item.v4.source_contract != Some(binding.source_contract)
+        || item.v4.ability_source_contract.is_some()
+        || item.source != binding.source_contract.source
+        || item.controller != binding.source_contract.controller
+        || item.v4.stack_item_id <= binding.producing_stack_item
+    {
+        return Err(STORM_TRIGGER_BINDING_MISMATCH);
+    }
+    let marker = usize::try_from(binding.spell_cast_event_index)
+        .map_err(|_| STORM_TRIGGER_BINDING_MISMATCH)?;
+    // Placement requires the original cast to be the unique live physical
+    // spell, including when a parent deferred the trigger. The trigger's ID
+    // must precede the next cast of that same object.
+    let next_cast = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellCast])
+        .find(|(at, event)| {
+            *at > marker
+                && matches!(event, CommittedEvent::SpellCast { spell, .. }
+                    if *spell == item.source)
+        });
+    if let Some((at, _)) = next_cast {
+        if storm_cast_receipt(state, at)
+            .is_none_or(|(_, receipt)| item.v4.stack_item_id >= receipt.stack_item_id)
+        {
+            return Err(STORM_TRIGGER_BINDING_MISMATCH);
+        }
+    }
+    Ok(())
+}
 
 fn checked_original_storm_cast_receipt(
     state: &GameState,
@@ -4781,34 +4821,62 @@ fn checked_original_storm_cast_receipt(
 
 fn invalid_storm_cast_receipt_v1(state: &GameState) -> Option<(ObjectId, &'static str)> {
     // A restored cast and a receipt-stripped cast can have the same bytes.
-    // Refuse before offering a decision while the old producer is still live.
-    let invalid = |effect: &EffectOp| {
-        let EffectOp::CreateStormCopies { binding } = effect else {
-            return None;
+    // Check the enclosing trigger as well as its receipt before offering a decision.
+    let validate_placed =
+        |item: &StackItem, binding: StormCopyBindingV1| -> Result<(), &'static str> {
+            validate_placed_storm_binding(state, item, binding)?;
+            checked_original_storm_cast_receipt(state, binding)?;
+            Ok(())
         };
-        checked_original_storm_cast_receipt(state, *binding)
-            .err()
-            .map(|reason| (binding.source_contract.source, reason))
-    };
-    state
-        .stack
-        .iter()
-        .filter_map(|item| item.inline_effect.as_ref())
-        .chain(
-            state
-                .engine
-                .pending_triggers
-                .iter()
-                .map(|trigger| &trigger.effect),
-        )
-        .chain(
-            state
-                .engine
-                .pending_effect
-                .as_ref()
-                .and_then(|pending| pending.resolving_item.inline_effect.as_ref()),
-        )
-        .find_map(invalid)
+    for item in &state.stack {
+        if let Some(EffectOp::CreateStormCopies { binding }) = &item.inline_effect {
+            if let Err(reason) = validate_placed(item, *binding) {
+                return Some((item.source, reason));
+            }
+        }
+    }
+    let deferred = state
+        .standard_v1
+        .as_ref()
+        .and_then(|standard| standard.resolution_play.as_ref())
+        .into_iter()
+        .flat_map(|parent| &parent.deferred_triggers);
+    for trigger in state.engine.pending_triggers.iter().chain(deferred) {
+        if let EffectOp::CreateStormCopies { binding } = &trigger.effect {
+            if trigger.is_madness_offer
+                || trigger.source_contract.is_some()
+                || trigger.source != binding.source_contract.source
+                || trigger.controller != binding.source_contract.controller
+                || !live_producer_for_pending_spell_trigger(state, trigger).is_ok_and(|producer| {
+                    producer.v4.source_contract == Some(binding.source_contract)
+                        && producer.v4.stack_item_id == binding.producing_stack_item
+                })
+            {
+                return Some((trigger.source, STORM_TRIGGER_BINDING_MISMATCH));
+            }
+            if let Err(reason) = checked_original_storm_cast_receipt(state, *binding) {
+                return Some((trigger.source, reason));
+            }
+        }
+    }
+    if let Some(pending) = &state.engine.pending_effect {
+        let item = &pending.resolving_item;
+        if let Some(EffectOp::CreateStormCopies { binding }) = &item.inline_effect {
+            if pending.ctx.source != item.source
+                || pending.ctx.controller != item.controller
+                || pending.ctx.stack_item_id != Some(item.v4.stack_item_id)
+                || resolution_cast_v1::resolving_index(state, item.v4.stack_item_id)
+                    .and_then(|index| state.stack.get(index))
+                    != Some(item)
+            {
+                return Some((item.source, STORM_TRIGGER_BINDING_MISMATCH));
+            }
+            if let Err(reason) = validate_placed(item, *binding) {
+                return Some((item.source, reason));
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn validate_storm_cast_receipts_v1(state: &GameState) -> Result<(), String> {
@@ -5054,13 +5122,7 @@ fn validate_spell_sourced_trigger(
         return Err("unmaterialized Storm trigger cannot sit on the stack".to_string());
     }
     if let Some(EffectOp::CreateStormCopies { binding }) = item.inline_effect.as_ref() {
-        if contract != binding.source_contract
-            || item.source != binding.source_contract.source
-            || item.controller != binding.source_contract.controller
-            || item.v4.stack_item_id == binding.producing_stack_item
-        {
-            return Err("Storm trigger changed its exact producing cast binding".to_string());
-        }
+        validate_placed_storm_binding(state, item, *binding)?;
         storm_copy_count_from_binding(state, *binding)?;
         return Ok(());
     }
@@ -22731,6 +22793,17 @@ fn pending_trigger_spell_source_contract(
     )? {
         return Ok(Some(contract));
     }
+    live_producer_for_pending_spell_trigger(state, pending)?
+        .v4
+        .source_contract
+        .map(Some)
+        .ok_or_else(|| "pending spell-sourced trigger producer lost its contract".to_string())
+}
+
+fn live_producer_for_pending_spell_trigger<'a>(
+    state: &'a GameState,
+    pending: &PendingTrigger,
+) -> Result<&'a StackItem, String> {
     let source = state
         .objects
         .try_get(pending.source)
@@ -22748,11 +22821,7 @@ fn pending_trigger_spell_source_contract(
         return Err("pending spell-sourced trigger has duplicate producers".to_string());
     }
     validate_spell_stack_source(state, producer)?;
-    producer
-        .v4
-        .source_contract
-        .map(Some)
-        .ok_or_else(|| "pending spell-sourced trigger producer lost its contract".to_string())
+    Ok(producer)
 }
 
 /// The frozen spell a copy trigger copies and how many copies it makes:
@@ -22959,33 +23028,10 @@ pub(crate) fn validate_pending_trigger_identity(
         }
         return Ok(());
     }
-    let spell_source_contract = pending_trigger_spell_source_contract(state, pending)?;
-    if pending.source_contract.is_some() == spell_source_contract.is_some() {
+    let candidate = pending_trigger_stack_candidate(state, pending)?;
+    if pending.source_contract.is_some() == candidate.v4.source_contract.is_some() {
         return Err("pending trigger source provenance is missing or parallel".to_string());
     }
-    let candidate = StackItem {
-        kind: StackItemKind::TriggeredAbility,
-        source: pending.source,
-        controller: pending.controller,
-        targets: pending.targets.clone(),
-        is_copy: false,
-        inline_effect: Some(pending.effect.clone()),
-        discarded: Vec::new(),
-        is_flashback: false,
-        mode_chosen: 0,
-        madness_offer: false,
-        kicked: pending.kicked,
-        v4: StackStateV4 {
-            source_contract: spell_source_contract,
-            paid_cost_refs: pending.paid_cost_refs.clone(),
-            optional_additional_cost_paid: pending.optional_additional_cost_paid,
-            target_spec: (pending.target_spec != TargetSpec::None).then_some(pending.target_spec),
-            target_contracts: pending.target_contracts.clone(),
-            ability_source_contract: pending.source_contract,
-            granted_by: pending.granted_by,
-            ..StackStateV4::default()
-        },
-    };
     let expected = triggered_stack_item_expected_target_spec(&candidate, state, false)?;
     if expected != current_stack_target_spec(&candidate) {
         return Err("pending trigger target specification is not definition-owned".to_string());
@@ -42068,6 +42114,47 @@ mod tests {
             }
         ));
         (state, p0, p1)
+    }
+
+    #[test]
+    fn storm_pending_placement_authenticates_its_trigger_and_live_producer() {
+        let mut state = ready_game_in_main1(0);
+        put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let weather = put_in_hand(&mut state, PlayerId::P0, "Weather the Storm");
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(weather)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::OrderTriggers {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
+        assert!(validate_storm_cast_receipts_v1(&restored).is_ok());
+        let storm = restored
+            .engine
+            .pending_triggers
+            .iter_mut()
+            .find(|row| matches!(row.effect, EffectOp::CreateStormCopies { .. }))
+            .unwrap();
+        assert_eq!(storm.source, weather);
+        storm.controller = PlayerId::P1;
+        let before = restored.state_hash();
+        assert!(step(&mut restored, Action::OrderTriggers(vec![0, 1]))
+            .unwrap_err()
+            .contains(STORM_TRIGGER_BINDING_MISMATCH));
+        assert_eq!(restored.state_hash(), before);
+        assert_eq!(
+            advance_until_decision(&mut restored),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source: weather,
+            },
+        );
     }
 
     #[test]
