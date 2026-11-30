@@ -104,6 +104,8 @@ pub use encoder_refusal_voids_v1::{
     voided_retry_seed_overrides_v1, EncoderRefusalVoidContextV1, EncoderRefusalVoidsCommandV1,
     EncoderRefusalVoidsV1,
 };
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_t13_panel_v1;
 mod phase1_parallel_collection;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub mod public_features;
@@ -4099,10 +4101,24 @@ fn collect_episode_hooked_v1(
     episode: &ExpandedEpisodeV1,
     hook: Option<&mut ex1_collect_v1::Ex1EpisodeHookV1>,
 ) -> Result<ExpandedTrajectoryV1, CollectEpisodeErrorV1> {
-    collect_episode_hooked_with_options_v1(policy, learner, opponent, episode, hook, false, false)
+    collect_episode_hooked_with_options_v1(
+        policy,
+        learner,
+        opponent,
+        episode,
+        hook,
+        CollectionEpisodeOptionsV1::default(),
+    )
 }
 
-/// `typed_refusals` (T15, only under `encoder_refusal_voids`) returns a V4
+#[derive(Default)]
+struct CollectionEpisodeOptionsV1<'a> {
+    omit_opponent_tensors: bool,
+    typed_refusals: bool,
+    progress: Option<&'a std::sync::atomic::AtomicU64>,
+}
+
+/// `typed_refusals` (T15 or T13) returns a V4
 /// encoder refusal as `CollectEpisodeErrorV1::EncoderRefusal` with its
 /// attribution instead of as `Other`; the text is the same.
 fn collect_episode_hooked_with_options_v1(
@@ -4111,9 +4127,13 @@ fn collect_episode_hooked_with_options_v1(
     mut opponent: Option<&mut LoadedOpponentV1>,
     episode: &ExpandedEpisodeV1,
     mut hook: Option<&mut ex1_collect_v1::Ex1EpisodeHookV1>,
-    omit_opponent_tensors: bool,
-    typed_refusals: bool,
+    options: CollectionEpisodeOptionsV1<'_>,
 ) -> Result<ExpandedTrajectoryV1, CollectEpisodeErrorV1> {
+    let CollectionEpisodeOptionsV1 {
+        omit_opponent_tensors,
+        typed_refusals,
+        progress,
+    } = options;
     let configs = episode.configurations()?;
     ensure(
         episode.opponent.is_some() == opponent.is_some(),
@@ -4347,6 +4367,9 @@ fn collect_episode_hooked_with_options_v1(
                     ));
                 }
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
+                if let Some(progress) = progress {
+                    progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 decisions.push(record);
             }
         }
@@ -4702,8 +4725,10 @@ fn collect_episode_tolerant_with_options_v1(
             reborrowed_opponent,
             &attempt_episode,
             hook.as_mut(),
-            omit_opponent_tensors,
-            false,
+            CollectionEpisodeOptionsV1 {
+                omit_opponent_tensors,
+                ..Default::default()
+            },
         );
         let outcome = match outcome {
             Ok(trajectory) if seed_is_forced_non_natural_for_test_v1(attempt_episode.seed) => Err(
@@ -4806,8 +4831,11 @@ fn collect_slot_voiding_v1(
                 opponent.as_deref_mut(),
                 &attempt_episode,
                 None,
-                omit_opponent_tensors,
-                true,
+                CollectionEpisodeOptionsV1 {
+                    omit_opponent_tensors,
+                    typed_refusals: true,
+                    ..Default::default()
+                },
             )
         }));
         let outcome = match played {
