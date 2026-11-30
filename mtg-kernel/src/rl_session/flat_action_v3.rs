@@ -657,6 +657,18 @@ impl FastActorSessionV1 {
         session
     }
 
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    pub(crate) fn from_cube_v1_engine_windows_fixture_state(state: GameState) -> Self {
+        let mut session = Self::from_v3_fixture_state_without_advance(state);
+        session.surface = PolicySurfaceV5::new_with_priority_mode_v1(
+            crate::surface_v2::PriorityModeV1::EngineWindowsV1,
+            SuppressionAuditMode::Off,
+        );
+        session.flat_action_contract_mode = FlatActionContractModeV1::CubeV1;
+        session.advance_to_decision_or_terminal();
+        session
+    }
+
     #[cfg(test)]
     // Used only by fixture-gated CubeV1 tests.
     #[allow(dead_code)]
