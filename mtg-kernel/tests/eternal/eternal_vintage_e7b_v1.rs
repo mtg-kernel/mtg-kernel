@@ -1464,6 +1464,10 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
         let prepare = &state.eternal_v1.as_ref().unwrap().e7b;
         assert!(prepare.prepared.is_empty());
         assert!(prepare.prepare_copies.is_empty());
+
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(next(&mut restored), next(&mut state));
+        assert_eq!(restored, state);
     }
 }
 

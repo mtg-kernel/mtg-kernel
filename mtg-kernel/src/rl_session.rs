@@ -17497,8 +17497,29 @@ mod tests {
             .finalized_method = None;
         assert!(crate::source_type_hexproof_v1::current_types(&missing_form, source).is_err());
 
+        let encoded_state = serde_json::to_vec(&state).unwrap();
+        let mut forged = state.clone();
+        forged
+            .engine
+            .pending_optional_cost_sacrifice
+            .as_mut()
+            .unwrap()
+            .then = EffectOp::Sequence(Vec::new());
+        let mut forged: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&forged).unwrap()).unwrap();
+        assert!(
+            engine::step(&mut forged, Action::ChooseCostTarget(first_land))
+                .unwrap_err()
+                .contains("changed its printed payment or effect")
+        );
+        assert!(matches!(
+            engine::advance_until_decision(&mut forged),
+            Decision::Halted { mechanic: crate::engine::UnsupportedMechanic::InvalidEffectContinuation, source: actual }
+                if actual == source
+        ));
+
         let mut session = FastActorSessionV1::reset_with_limits(82_120, 41_120, 256, 32_768);
-        session.state = state;
+        session.state = serde_json::from_slice(&encoded_state).unwrap();
         session.surface = PolicySurfaceV5::new();
         session.environment_revision = 0;
         session.policy_step_count = 0;
