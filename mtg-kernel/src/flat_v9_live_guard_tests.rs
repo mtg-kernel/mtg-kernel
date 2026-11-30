@@ -64,6 +64,17 @@ fn pass(session: &mut FastActorSessionV1) {
     take(session, |row| matches!(row, ActionSemanticV1::Pass { .. }));
 }
 
+fn resolve_stack(session: &mut FastActorSessionV1) {
+    assert!(!session.game_state().stack.is_empty());
+    for _ in 0..8 {
+        if session.game_state().stack.is_empty() {
+            return;
+        }
+        pass(session);
+    }
+    panic!("fixture stack did not settle");
+}
+
 fn target(session: &mut FastActorSessionV1, selected: ObjectId) {
     take(session, |row| {
         matches!(row, ActionSemanticV1::ChooseTarget { target: TargetRefV1::Object { object }, .. }
@@ -96,14 +107,7 @@ fn flat_v9_live_guard_kaito_emblem_counts() {
 
         for count in 1..=2 {
             activate(&mut live, kaito);
-            assert!(!live.game_state().stack.is_empty());
-            for _ in 0..8 {
-                if live.game_state().stack.is_empty() {
-                    break;
-                }
-                pass(&mut live);
-            }
-            assert!(live.game_state().stack.is_empty());
+            resolve_stack(&mut live);
             let mut expected = [0, 0];
             expected[actor.index()] = count;
             assert_eq!(raw(&live).projection.ninja_emblems, Some(expected));
@@ -217,11 +221,30 @@ fn flat_v9_live_guard_two_cauldron_donors() {
 #[test]
 fn flat_v9_live_guard_crew_boundaries() {
     for actor in [PlayerId::P0, PlayerId::P1] {
-        for name in ["Smuggler's Copter", "Esika's Chariot"] {
+        for (name, generated) in [
+            ("Smuggler's Copter", false),
+            ("Esika's Chariot", false),
+            ("Myr Enforcer", true),
+        ] {
             let mut state = ready(actor);
             let vehicle = put(&mut state, actor, name, Zone::Battlefield);
             let contributor = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            let generated_crew = generated.then(|| {
+                let color = crate::mana::ManaColor::W;
+                state.players[actor.index()].mana_pool[color.pool_index()] = 1;
+                let spell = put(&mut state, actor, "Swift Reconfiguration", Zone::Hand);
+                let extra = put(&mut state, actor, "Elvish Mystic", Zone::Battlefield);
+                (spell, extra)
+            });
             let mut live = session(state);
+            if let Some((spell, _)) = generated_crew {
+                take(
+                    &mut live,
+                    |row| matches!(row, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == spell.0),
+                );
+                target(&mut live, vehicle);
+                resolve_stack(&mut live);
+            }
             assert!(!refuses_observation(&live));
             activate(&mut live, vehicle);
             let pending = raw(&live)
@@ -233,6 +256,9 @@ fn flat_v9_live_guard_crew_boundaries() {
             assert!(!pending.crew_finished);
             assert!(!refuses_observation(&live));
             target(&mut live, contributor);
+            if let Some((_, extra)) = generated_crew {
+                target(&mut live, extra);
+            }
             let pending = raw(&live)
                 .projection
                 .surface
@@ -260,7 +286,7 @@ fn flat_v9_live_guard_crew_boundaries() {
                 assert_eq!(item.source.arena_id, vehicle.0);
                 assert!(live.game_state().objects.get(contributor).tapped);
             }
-            eprintln!("Crew {actor:?} {name}: completion flag exposed={exposed_finished}, refusal={refusal}");
+            eprintln!("Crew {actor:?} {name} (generated={generated}): completion flag exposed={exposed_finished}, refusal={refusal}");
         }
     }
 }
