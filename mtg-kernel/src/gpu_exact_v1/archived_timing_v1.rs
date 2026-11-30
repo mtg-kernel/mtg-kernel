@@ -19,7 +19,21 @@ pub(crate) enum Phase {
 struct Timings {
     host: [Duration; 7],
     events: Vec<(Phase, CudaEvent, CudaEvent)>,
+    device: [f64; 7],
     event_error: Option<String>,
+}
+
+impl Timings {
+    fn harvest_events(&mut self) {
+        for (phase, start, end) in self.events.drain(..) {
+            match start.elapsed_ms(&end) {
+                Ok(elapsed) => self.device[phase as usize] += f64::from(elapsed) / 1000.0,
+                Err(error) => {
+                    self.event_error.get_or_insert_with(|| format!("{error:?}"));
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -41,19 +55,15 @@ pub(crate) fn run<T>(
     }
     let result = run_step();
     ENABLED.set(false);
-    let Some(timings) = TIMINGS.take() else {
+    let Some(mut timings) = TIMINGS.take() else {
         return Ok((result, serde_json::Value::Null));
     };
+    timings.harvest_events();
     if let Some(error) = timings.event_error {
         return Err(error);
     }
-    let mut device = [0.0; 7];
-    for (phase, start, end) in timings.events {
-        device[phase as usize] +=
-            f64::from(start.elapsed_ms(&end).map_err(|e| format!("{e:?}"))?) / 1000.0;
-    }
     let host = |phase: Phase| timings.host[phase as usize].as_secs_f64();
-    let device = |phase: Phase| device[phase as usize];
+    let device = |phase: Phase| timings.device[phase as usize];
     Ok((
         result,
         serde_json::json!({
@@ -108,6 +118,11 @@ pub(crate) fn on_stream<T>(stream: &CudaStream, phase: Phase, operation: impl Fn
                     .event_error
                     .get_or_insert_with(|| format!("{error:?}"));
             }
+        }
+        // The untraced bracket never allocates events. Bound traced handle
+        // residency for large batches even if the driver has fallen behind.
+        if trace.events.len() >= 2048 {
+            trace.harvest_events();
         }
     });
     result

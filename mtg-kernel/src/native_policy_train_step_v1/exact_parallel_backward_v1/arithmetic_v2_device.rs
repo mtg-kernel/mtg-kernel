@@ -23,7 +23,9 @@ static DEVICE: OnceLock<Mutex<Device>> = OnceLock::new();
 
 pub(crate) fn installed() -> bool {
     DEVICE.get().is_some()
-        && (std::env::var_os("MTG_ARCHIVED_LEARNER_AFTER_SHA").is_none() || timing::enabled())
+        && ((std::env::var_os("MTG_ARCHIVED_LEARNER_AFTER_SHA").is_none()
+            && std::env::var_os("MTG_ARCHIVED_POOL_PLAN").is_none())
+            || timing::enabled())
 }
 
 pub fn install(ordinal: usize) -> Result<(), String> {

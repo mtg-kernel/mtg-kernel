@@ -403,6 +403,24 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     if bytes.len() > MAX_VALIDATION_CONFIG_BYTES {
         return Err("update command exceeds 16 MiB".into());
     }
+    if std::env::var_os("MTG_ARCHIVED_POOL_PLAN").is_some() {
+        #[cfg(feature = "gpu-exact-v1")]
+        {
+            use mtg_kernel::expanded_deck_training_v1::fixed_tree_diagnostic_v1::diagnose_archive_pool_v1;
+            let plan = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            install_arithmetic_device(
+                ordinal.ok_or("archived pool needs an explicit GPU ordinal")?,
+            )?;
+            let result = diagnose_archive_pool_v1(plan, options)?;
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(|error| error.to_string())?
+            );
+            return Ok(());
+        }
+        #[cfg(not(feature = "gpu-exact-v1"))]
+        return Err("archived pool needs the gpu-exact-v1 feature".into());
+    }
     let command: ExpandedTrainingCommandV1 =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if std::env::var_os("MTG_ARCHIVED_LEARNER_AFTER_SHA").is_some() {

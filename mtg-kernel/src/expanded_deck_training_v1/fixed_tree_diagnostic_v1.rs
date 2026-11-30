@@ -31,9 +31,16 @@
 //! are the same both ways.
 
 use super::*;
-use crate::native_policy_train_step_v1::NativePolicyTrainStepResultV1;
+use crate::native_policy_train_step_v1::{
+    NativePolicyTrainStepResultV1, NativePolicyValueTrainStateDimsV1, NetDimsV1,
+};
 use crate::native_training_phase_diagnostic_v1::ArithmeticCaptureV2;
 use crate::native_training_phase_diagnostic_v1::NativeTrainingPhaseV1;
+
+#[cfg(feature = "gpu-exact-v1")]
+mod archived_pool_v1;
+#[cfg(feature = "gpu-exact-v1")]
+pub use archived_pool_v1::{diagnose_archive_pool_v1, ArchivePoolPlanV1};
 
 /// The relative difference's default floor. Adam's epsilon is 1e-8; a
 /// gradient element below a tenth of it moves no parameter visibly.
@@ -223,10 +230,10 @@ struct MeasuredV1 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_v1(
+fn step_v1<D: NetDimsV1>(
     mode: ModeV1,
     threads: usize,
-    state: &NativePolicyValueTrainStateV1,
+    state: &NativePolicyValueTrainStateDimsV1<D>,
     generation: FreshLineageGenerationV1,
     groups: &[NativePolicyPhysicalDecisionV1<'_>],
     value_targets: &[f32],
@@ -236,7 +243,7 @@ fn step_v1(
 ) -> Result<
     (
         NativePolicyTrainStepResultV1,
-        NativePolicyValueTrainStateV1,
+        NativePolicyValueTrainStateDimsV1<D>,
         StepSecondsV1,
         ArithmeticCaptureV2,
     ),
@@ -253,7 +260,7 @@ fn step_v1(
         let mut recorder = NativeTrainingPhaseRecorderV1::enabled_v1(&mut profile);
         recorder.arithmetic_capture = Some(&mut capture);
         match mode {
-            ModeV1::Sequential => copy.train_step_gae_feature_transfer_profiled_v1(
+            ModeV1::Sequential => copy.train_step_gae_feature_transfer_profiled_dims_v1(
                 generation,
                 groups,
                 value_targets,
@@ -477,6 +484,20 @@ pub(super) fn measure_v1(
         "fixed-tree diagnostic threads must be in 1..=32",
     )?;
     #[cfg(feature = "gpu-exact-v1")]
+    if archived_pool_v1::active_v1() {
+        return archived_pool_v1::capture_v1(
+            state,
+            generation,
+            groups,
+            value_targets,
+            advantages,
+            value_coefficient,
+            learning_rate,
+            batch,
+            threads,
+        );
+    }
+    #[cfg(feature = "gpu-exact-v1")]
     if std::env::var_os("MTG_ARCHIVED_LEARNER_AFTER_SHA").is_some() {
         return measure_archived_v1(
             options,
@@ -489,6 +510,7 @@ pub(super) fn measure_v1(
             learning_rate,
             batch,
             threads,
+            Some(std::env::var("MTG_ARCHIVED_LEARNER_AFTER_SHA").map_err(err)?),
         );
     }
     let floor = options.relative_floor;
@@ -702,44 +724,77 @@ pub(super) fn measure_v1(
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "gpu-exact-v1")]
-#[allow(clippy::too_many_arguments)]
-fn measure_archived_v1(
-    options: &FixedTreeDiagnosticOptionsV1,
-    state: &NativePolicyValueTrainStateV1,
+struct ScoreWitnessesV1 {
+    rows: Vec<Vec<(Vec<u32>, u32)>>,
+    sha256: String,
+    label_logit_differences: usize,
+    label_value_differences: usize,
+}
+
+#[cfg(feature = "gpu-exact-v1")]
+trait ArchiveScorerV1 {
+    fn score_archived_v1(
+        &self,
+        generation: FreshLineageGenerationV1,
+        view: crate::native_policy_value_net_v1::NativeEncodedDecisionViewV1<'_>,
+        math: crate::training_math_v1::TrainingMathV1,
+    ) -> Result<crate::native_policy_value_net_v1::NativePolicyValueOutputV1, String>;
+}
+
+#[cfg(feature = "gpu-exact-v1")]
+impl ArchiveScorerV1 for crate::native_policy_value_net_v1::NativePolicyValueNetV1 {
+    fn score_archived_v1(
+        &self,
+        generation: FreshLineageGenerationV1,
+        view: crate::native_policy_value_net_v1::NativeEncodedDecisionViewV1<'_>,
+        math: crate::training_math_v1::TrainingMathV1,
+    ) -> Result<crate::native_policy_value_net_v1::NativePolicyValueOutputV1, String> {
+        let mode = math.forward_activation_v1();
+        match generation {
+            FreshLineageGenerationV1::V3 => self.forward_feature_transfer_v3_mode(view, mode),
+            FreshLineageGenerationV1::V4 => self.forward_feature_transfer_v4_mode(view, mode),
+        }
+        .map_err(err)
+    }
+}
+
+#[cfg(feature = "gpu-exact-v1")]
+impl ArchiveScorerV1 for crate::native_policy_value_net_v1::NativePolicyValueNetWideV1 {
+    fn score_archived_v1(
+        &self,
+        generation: FreshLineageGenerationV1,
+        view: crate::native_policy_value_net_v1::NativeEncodedDecisionViewV1<'_>,
+        math: crate::training_math_v1::TrainingMathV1,
+    ) -> Result<crate::native_policy_value_net_v1::NativePolicyValueOutputV1, String> {
+        let mode = math.forward_activation_v1();
+        match generation {
+            FreshLineageGenerationV1::V3 => {
+                self.forward_feature_transfer_v3_wide_with_activation_v1(view, mode)
+            }
+            FreshLineageGenerationV1::V4 => {
+                self.forward_feature_transfer_v4_wide_with_activation_v1(view, mode)
+            }
+        }
+        .map_err(err)
+    }
+}
+
+#[cfg(feature = "gpu-exact-v1")]
+fn score_witnesses_v1<D: NetDimsV1>(
+    state: &NativePolicyValueTrainStateDimsV1<D>,
     generation: FreshLineageGenerationV1,
     groups: &[NativePolicyPhysicalDecisionV1<'_>],
-    value_targets: &[f32],
-    advantages: &[f32],
-    value_coefficient: f32,
-    learning_rate: f32,
-    batch: PreparedBatchV1,
-    threads: usize,
-) -> Result<Value, String> {
-    use crate::gpu_exact_v1::{archived_timing_v1, arithmetic_v2_receipt};
-    use crate::training_math_v1::TrainingMathV1;
+    math: crate::training_math_v1::TrainingMathV1,
+) -> Result<ScoreWitnessesV1, String>
+where
+    D::Net: ArchiveScorerV1,
+{
     use sha2::{Digest, Sha256};
 
-    ensure(batch.episodes == 120, "archived learner timing needs B120")?;
-    ensure(
-        state.training_math_v1() == TrainingMathV1::PlatformLibm,
-        "archived predecessor must replay platform math",
-    )?;
-    let expected_after = std::env::var("MTG_ARCHIVED_LEARNER_AFTER_SHA").map_err(err)?;
-    let mut portable = state.clone();
-    portable.set_training_math_v1(TrainingMathV1::PortableV1);
-    let before = hex(&portable.state_sha256_v1().map_err(err)?);
-    ensure(
-        before == batch.before_state_sha256,
-        "portable learner clone changed the predecessor bits",
-    )?;
-    // The behavior replay above used the original archive. Portable math has
-    // its own scorer witnesses, generated by the independent inference
-    // forward on the same encoded views and the same parameter bits.
-    let witness_start = std::time::Instant::now();
-    let mode = TrainingMathV1::PortableV1.forward_activation_v1();
-    let model = state.model_v1();
+    let model = state.model_dims_v1();
     let mut witness_hash = Sha256::new();
-    witness_hash.update(b"mtg-archived-b120-portable-scoring-witness/v1");
+    witness_hash.update(b"mtg-archived-fixed-scoring-witness/v1");
+    witness_hash.update(serde_json::to_vec(&math).map_err(err)?);
     let mut changed_logit_bits = 0usize;
     let mut changed_value_bits = 0usize;
     let mut witnesses = Vec::with_capacity(groups.len());
@@ -750,18 +805,10 @@ fn measure_archived_v1(
             let NativePolicyForwardInputV1::Encoded(view) = &row.forward else {
                 return Err("archived companion needs original encoded views".into());
             };
-            let scored = match generation {
-                FreshLineageGenerationV1::V3 => {
-                    model.forward_feature_transfer_v3_mode(**view, mode)
-                }
-                FreshLineageGenerationV1::V4 => {
-                    model.forward_feature_transfer_v4_mode(**view, mode)
-                }
-            }
-            .map_err(err)?;
+            let scored = model.score_archived_v1(generation, **view, math)?;
             ensure(
                 scored.logits.len() == row.expected_raw_action_logit_bits.len(),
-                "portable scorer changed the archived action shape",
+                "independent scorer changed the archived action shape",
             )?;
             let logits: Vec<_> = scored.logits.iter().map(|logit| logit.to_bits()).collect();
             let value = scored.value.to_bits();
@@ -776,9 +823,22 @@ fn measure_archived_v1(
         }
         witnesses.push(rows);
     }
-    let portable_substeps: Vec<Vec<_>> = groups
+    Ok(ScoreWitnessesV1 {
+        rows: witnesses,
+        sha256: format!("{:x}", witness_hash.finalize()),
+        label_logit_differences: changed_logit_bits,
+        label_value_differences: changed_value_bits,
+    })
+}
+
+#[cfg(feature = "gpu-exact-v1")]
+fn bind_witness_rows_v1<'a>(
+    groups: &[NativePolicyPhysicalDecisionV1<'a>],
+    witnesses: &'a ScoreWitnessesV1,
+) -> Vec<Vec<NativePolicySubstepV1<'a>>> {
+    groups
         .iter()
-        .zip(&witnesses)
+        .zip(&witnesses.rows)
         .map(|(group, rows)| {
             group
                 .substeps
@@ -791,12 +851,65 @@ fn measure_archived_v1(
                 })
                 .collect()
         })
-        .collect();
-    let portable_groups: Vec<_> = groups
+        .collect()
+}
+
+#[cfg(feature = "gpu-exact-v1")]
+fn bind_witness_groups_v1<'a>(
+    groups: &[NativePolicyPhysicalDecisionV1<'a>],
+    rows: &'a [Vec<NativePolicySubstepV1<'a>>],
+) -> Vec<NativePolicyPhysicalDecisionV1<'a>> {
+    groups
         .iter()
-        .zip(&portable_substeps)
+        .zip(rows)
         .map(|(group, substeps)| NativePolicyPhysicalDecisionV1 { substeps, ..*group })
-        .collect();
+        .collect()
+}
+
+#[cfg(feature = "gpu-exact-v1")]
+#[allow(clippy::too_many_arguments)]
+fn measure_archived_v1<D: NetDimsV1>(
+    options: &FixedTreeDiagnosticOptionsV1,
+    state: &NativePolicyValueTrainStateDimsV1<D>,
+    generation: FreshLineageGenerationV1,
+    groups: &[NativePolicyPhysicalDecisionV1<'_>],
+    value_targets: &[f32],
+    advantages: &[f32],
+    value_coefficient: f32,
+    learning_rate: f32,
+    batch: PreparedBatchV1,
+    threads: usize,
+    expected_after: Option<String>,
+) -> Result<Value, String>
+where
+    D::Net: ArchiveScorerV1,
+{
+    use crate::gpu_exact_v1::{archived_timing_v1, arithmetic_v2_receipt};
+    use crate::training_math_v1::TrainingMathV1;
+    use sha2::{Digest, Sha256};
+
+    ensure(
+        matches!(batch.episodes, 120 | 480 | 960 | 1920),
+        "unexpected archived learner batch",
+    )?;
+    ensure(
+        state.training_math_dims_v1() == TrainingMathV1::PlatformLibm,
+        "archived predecessor must replay platform math",
+    )?;
+    let mut portable = state.clone();
+    portable.set_training_math_dims_v1(TrainingMathV1::PortableV1);
+    let before = hex(&portable.state_sha256_dims_v1().map_err(err)?);
+    ensure(
+        before == batch.before_state_sha256,
+        "portable learner clone changed the predecessor bits",
+    )?;
+    // The behavior replay above used the original archive. Portable math has
+    // its own scorer witnesses, generated by the independent inference
+    // forward on the same encoded views and the same parameter bits.
+    let witness_start = std::time::Instant::now();
+    let witnesses = score_witnesses_v1(state, generation, groups, TrainingMathV1::PortableV1)?;
+    let portable_rows = bind_witness_rows_v1(groups, &witnesses);
+    let portable_groups = bind_witness_groups_v1(groups, &portable_rows);
     let witness_seconds = witness_start.elapsed().as_secs_f64();
     let mut targets_hash = Sha256::new();
     targets_hash.update(b"mtg-archived-b120-fixed-v1-targets/v1");
@@ -809,6 +922,7 @@ fn measure_archived_v1(
     let order = [0, 1, 2, 2, 1, 0];
     let labels = ["cpu_v1_sequential", "cpu_v2_portable", "gpu_v2_portable"];
     let mut samples = Vec::new();
+    let mut v1_reference = expected_after.clone();
     let mut v2_reference = None;
     // One full warm-up of each arm before the mirrored timing order.
     for (turn, arm) in [0, 1, 2]
@@ -846,12 +960,13 @@ fn measure_archived_v1(
         };
         let (result, after, seconds, capture) = stepped?;
         let verify = std::time::Instant::now();
-        let sha = hex(&after.state_sha256_v1().map_err(err)?);
+        let sha = hex(&after.state_sha256_dims_v1().map_err(err)?);
         if arm == 0 {
-            ensure(
-                sha == expected_after,
-                "CPU v1 successor differs from archive",
-            )?;
+            if let Some(expected) = &v1_reference {
+                ensure(&sha == expected, "CPU v1 successor differs from reference")?;
+            } else {
+                v1_reference = Some(sha.clone());
+            }
         } else if let Some((expected_sha, expected_result, expected_capture)) = &v2_reference {
             ensure(
                 &sha == expected_sha && &result == expected_result && &capture == expected_capture,
@@ -885,15 +1000,17 @@ fn measure_archived_v1(
     Ok(serde_json::json!({
         "schema": "mtg-kernel-archived-b120-learner-timing/v1",
         "episodes": batch.episodes,
+        "hidden_width": D::HIDDEN,
         "before_state_sha256": batch.before_state_sha256,
         "v1_expected_after_state_sha256": expected_after,
+        "v1_reference_after_state_sha256": v1_reference,
         "scope": "timing on fixed archived inputs with v2 witnesses, not a v2 lineage",
         "portable_witness": {
-            "sha256": format!("{:x}", witness_hash.finalize()),
+            "sha256": witnesses.sha256,
             "seconds_outside_learner": witness_seconds,
-            "substeps": witnesses.iter().map(Vec::len).sum::<usize>(),
-            "logit_bits_differing_from_v1": changed_logit_bits,
-            "value_bits_differing_from_v1": changed_value_bits,
+            "substeps": witnesses.rows.iter().map(Vec::len).sum::<usize>(),
+            "logit_bits_differing_from_v1": witnesses.label_logit_differences,
+            "value_bits_differing_from_v1": witnesses.label_value_differences,
         },
         "fixed_v1_targets_sha256": format!("{:x}", targets_hash.finalize()),
         "input_read_s": batch.input_read_seconds,
