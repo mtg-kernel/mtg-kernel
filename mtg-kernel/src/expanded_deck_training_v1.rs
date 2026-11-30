@@ -5363,13 +5363,17 @@ fn execute_update_inner_v1(
             return Err(record_envelope_v1::batch_bound_error_v1(max_batch_bytes));
         }
     }
+    let file_records;
     let episodes = match memory_records {
         Some(records) => records,
-        None => read_trajectory_batch_bounded_v1(
-            &trajectories,
-            preparation_workers.unwrap_or(1),
-            max_batch_bytes,
-        )?,
+        None => {
+            file_records = read_trajectory_batch_bounded_v1(
+                &trajectories,
+                preparation_workers.unwrap_or(1),
+                max_batch_bytes,
+            )?;
+            &file_records
+        }
     };
     // The London keep offset (`london_keep_offset_v1`): one value per update,
     // carried by every trajectory of the batch (its episodes are one
@@ -5458,7 +5462,7 @@ fn execute_update_inner_v1(
             || episodes.iter().all(|t| t.search_played.is_none()),
         "search-played rows need a w5 update",
     )?;
-    for episode in &episodes {
+    for episode in episodes {
         validate_trajectory(episode)?;
         ensure(
             ids.insert(episode.episode.id.clone()),
@@ -5498,7 +5502,7 @@ fn execute_update_inner_v1(
     // Recompute all actor-visible rows, including opponent decisions,
     // before constructing learner groups. No private state is decoded.
     let (tensor_groups, preparation_telemetry) = if let Some(staged) = staged_update {
-        let (groups, telemetry) = staged.into_groups(&trajectories, &episodes, &learner)?;
+        let (groups, telemetry) = staged.into_groups(&trajectories, episodes, &learner)?;
         (groups, Some(telemetry))
     } else if let Some(workers) = preparation_workers {
         // Every CPU learner step below derives each learner row's outputs
@@ -5511,7 +5515,7 @@ fn execute_update_inner_v1(
             ordered_update_preparation::ReplayRowCacheV1::Off
         };
         let prepared = ordered_update_preparation::prepare_with_row_cache_v1(
-            &episodes,
+            episodes,
             &policy,
             &learner,
             workers,
@@ -5671,7 +5675,7 @@ fn execute_update_inner_v1(
                 "the line (b) teacher requires gae_advantage_value/v1",
             )?;
             let packet =
-                line_b_teacher_packet_v1::line_b_teach_v1(&episodes, &policy, &before, teacher)?;
+                line_b_teacher_packet_v1::line_b_teach_v1(episodes, &policy, &before, teacher)?;
             let input =
                 line_b_teacher_packet_v1::line_b_auxiliary_input_v1(&packet, &tensor_groups)?;
             Some((packet, input))
@@ -5689,14 +5693,14 @@ fn execute_update_inner_v1(
                     && matches!(update_backend, ExpandedUpdateBackendV1::Cpu),
                 "E requires ordinary CPU GAE with full Adam",
             )?;
-            e_supported_teacher_v1::teach(&episodes, &policy, &before, &tensor_groups, options)
+            e_supported_teacher_v1::teach(episodes, &policy, &before, &tensor_groups, options)
         })
         .transpose()?;
     let mut e_auxiliary = None;
     let sq_teacher = soft_q
         .as_ref()
         .map(|options| {
-            soft_q_teacher_v1::teach(&episodes, &policy, &before, &tensor_groups, options)
+            soft_q_teacher_v1::teach(episodes, &policy, &before, &tensor_groups, options)
         })
         .transpose()?;
     let mut sq_auxiliary = None;
@@ -5708,7 +5712,7 @@ fn execute_update_inner_v1(
     let ex1_teacher = ex1
         .as_ref()
         .map(|options| {
-            ex1_update_v1::ex1_teach_v1(options, &trajectories, &episodes, &state, generation)
+            ex1_update_v1::ex1_teach_v1(options, &trajectories, episodes, &state, generation)
         })
         .transpose()?;
     let mut ex1_auxiliary = None;
@@ -6297,7 +6301,7 @@ fn execute_update_inner_v1(
     if let Some(publish_records) = publish_records {
         #[cfg(test)]
         resident_cpu_v1::interrupt_v1(resident_cpu_v1::InterruptionV1::Updated)?;
-        trajectories = publish_records(&episodes)?;
+        trajectories = publish_records()?;
     }
     let checkpoint_started = std::time::Instant::now();
     // The checkpoint records the live state's tensors where the state holds

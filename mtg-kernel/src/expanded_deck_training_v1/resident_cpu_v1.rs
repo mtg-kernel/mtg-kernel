@@ -239,66 +239,126 @@ impl ResidentCpuV1 {
             max_batch_bytes,
             ..
         } = staged;
-        let publish = |records: &[ExpandedTrajectoryV1]| {
-            let total = AtomicU64::new(0);
-            let (pins, _) = phase1_parallel_collection::ordered_parallel_jobs_v1(
-                vec![(); workers.min(records.len())],
-                records.len(),
-                |_, slot| {
-                    let name = format!("episode-{slot:04}.json");
-                    let record = serialize_json_v1(&name, &records[slot])?;
-                    total
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+        let records = &batch.0;
+        let parent = capture_existing_publication_parent_v1(&directory).map_err(err)?;
+        let bracketed = verified_bytes_cache_v1::global_v1().resident_v1();
+        std::thread::scope(|scope| {
+            #[cfg(test)]
+            let timing = WRITER_TIMING_V1.with(std::cell::Cell::get);
+            #[cfg(test)]
+            let (release, writer_wait) = std::sync::mpsc::sync_channel(1);
+            #[cfg(test)]
+            let (writer_finished, learner_wait) = std::sync::mpsc::sync_channel(1);
+            let stage_parent = &parent;
+            let collect_directory = &directory;
+            let writer = std::thread::Builder::new()
+                .name("canonical-trajectory-writer".into())
+                .spawn_scoped(scope, move || {
+                    #[cfg(test)]
+                    if timing == WriterTimingV1::AfterLearner {
+                        writer_wait.recv().map_err(err)?;
+                    }
+                    let total = AtomicU64::new(0);
+                    let result = phase1_parallel_collection::ordered_parallel_jobs_v1(
+                        vec![(); workers.min(records.len())],
+                        records.len(),
+                        |_, slot| {
+                            let name = format!("episode-{slot:04}.json");
+                            let record = serialize_json_v1(&name, &records[slot])?;
                             total
-                                .checked_add(record.len() as u64)
-                                .filter(|&next| next <= max_batch_bytes)
-                        })
-                        .map_err(|_| record_envelope_v1::batch_bound_error_v1(max_batch_bytes))?;
-                    let bytes = Arc::new(envelope.seal_owned_v1(record)?);
-                    publish_json_shared_v1(&directory, &name, &bytes)
-                },
-                || {},
-            )?;
-            receipt["trajectories"] = json!(pins);
-            let collection = publish_json(&directory, "collection.json", &receipt)?;
-            bind_publication(collection, &pins)?;
-            Ok(pins)
-        };
-        execute_update_inner_v1(
-            source,
-            trajectories,
-            learning_rate,
-            value_coefficient,
-            update_backend,
-            update_backward_execution,
-            loss_selection,
-            output_directory,
-            Some(preparation_workers),
-            max_prepared_tensor_mebibytes,
-            trajectory_batch_bytes_v1(max_trajectory_batch_mebibytes),
-            None,
-            None,
-            None,
-            None,
-            None,
-            training_math,
-            record_format,
-            record_envelope,
-            prepared,
-            Some(UpdateInputV1 {
-                batch: batch.0,
-                publish: Box::new(publish),
-                resident: &mut self.learner,
-            }),
-        )
+                                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                                    total
+                                        .checked_add(record.len() as u64)
+                                        .filter(|&next| next <= max_batch_bytes)
+                                })
+                                .map_err(|_| {
+                                    record_envelope_v1::batch_bound_error_v1(max_batch_bytes)
+                                })?;
+                            let bytes = Arc::new(envelope.seal_owned_v1(record)?);
+                            ensure(
+                                bytes.len() as u64 <= MAX_FILE_BYTES,
+                                "output exceeds file size limit",
+                            )?;
+                            let stage_name = format!(".{name}.stage");
+                            let staged = crate::durable_publication_v1::stage_new_bytes_v1(
+                                stage_parent,
+                                stage_name.as_ref(),
+                                name.as_ref(),
+                                &bytes,
+                                bracketed,
+                            )
+                            .map_err(err)?;
+                            Ok((collect_directory.join(name), bytes, staged))
+                        },
+                        || {},
+                    );
+                    #[cfg(test)]
+                    if timing == WriterTimingV1::BeforeLearner {
+                        writer_finished.send(()).map_err(err)?;
+                    }
+                    result.map(|(staged, _)| staged)
+                })
+                .map_err(err)?;
+            #[cfg(test)]
+            if timing == WriterTimingV1::BeforeLearner {
+                learner_wait.recv().map_err(err)?;
+            }
+            let publish = || {
+                #[cfg(test)]
+                if timing == WriterTimingV1::AfterLearner {
+                    release.send(()).map_err(err)?;
+                }
+                let staged = writer.join().map_err(|_| "canonical writer panicked")??;
+                #[cfg(test)]
+                interrupt_v1(InterruptionV1::Written)?;
+                let mut pins = Vec::with_capacity(staged.len());
+                for (path, bytes, staged) in staged {
+                    let written = staged.finish_v1(&parent, &bytes).map_err(err)?;
+                    let sha256 = hex(&written.sha256());
+                    verified_bytes_cache_v1::global_v1()
+                        .record_verified_shared_v1(&path, &sha256, bytes);
+                    pins.push(PinnedFileV1 { path, sha256 });
+                }
+                receipt["trajectories"] = json!(pins);
+                let collection = publish_json(&directory, "collection.json", &receipt)?;
+                bind_publication(collection, &pins)?;
+                Ok(pins)
+            };
+            execute_update_inner_v1(
+                source,
+                trajectories,
+                learning_rate,
+                value_coefficient,
+                update_backend,
+                update_backward_execution,
+                loss_selection,
+                output_directory,
+                Some(preparation_workers),
+                max_prepared_tensor_mebibytes,
+                trajectory_batch_bytes_v1(max_trajectory_batch_mebibytes),
+                None,
+                None,
+                None,
+                None,
+                None,
+                training_math,
+                record_format,
+                record_envelope,
+                prepared,
+                Some(UpdateInputV1 {
+                    batch: records,
+                    publish: Box::new(publish),
+                    resident: &mut self.learner,
+                }),
+            )
+        })
     }
 }
 
-type PublishRecordsV1<'a> =
-    dyn FnOnce(&[ExpandedTrajectoryV1]) -> Result<Vec<PinnedFileV1>, String> + 'a;
+type PublishRecordsV1<'a> = dyn FnOnce() -> Result<Vec<PinnedFileV1>, String> + 'a;
 
 pub(super) struct UpdateInputV1<'a> {
-    pub(super) batch: Vec<ExpandedTrajectoryV1>,
+    pub(super) batch: &'a [ExpandedTrajectoryV1],
     pub(super) publish: Box<PublishRecordsV1<'a>>,
     pub(super) resident: &'a mut Option<LearnerStateV1>,
 }
@@ -309,10 +369,22 @@ pub(crate) enum InterruptionV1 {
     Staged,
     Prepared,
     Updated,
+    Written,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum WriterTimingV1 {
+    Overlap,
+    BeforeLearner,
+    AfterLearner,
 }
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static WRITER_TIMING_V1: std::cell::Cell<WriterTimingV1> = const {
+        std::cell::Cell::new(WriterTimingV1::Overlap)
+    };
     pub(crate) static INTERRUPT_V1: std::cell::Cell<Option<InterruptionV1>> = const {
         std::cell::Cell::new(None)
     };

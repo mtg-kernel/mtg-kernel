@@ -5256,7 +5256,9 @@ mod tests {
     #[test]
     fn resident_cpu_keeps_canonical_records_and_resumes_each_phase() {
         use crate::expanded_deck_training_v1::binary_trajectory_v1::BinaryTrajectoryV1;
-        use crate::expanded_deck_training_v1::resident_cpu_v1::{InterruptionV1, INTERRUPT_V1};
+        use crate::expanded_deck_training_v1::resident_cpu_v1::{
+            InterruptionV1, WriterTimingV1, INTERRUPT_V1, WRITER_TIMING_V1,
+        };
 
         let mut config = parallel_two_iteration_config_v1("resident-cpu");
         config.record_format = crate::expanded_deck_training_v1::CheckpointRecordFormatV1::V2;
@@ -5299,21 +5301,43 @@ mod tests {
         assert!(BinaryTrajectoryV1::decode_v1(&trailing).is_err());
         fs::remove_dir_all(root).unwrap();
 
-        let resident = run_resident_fixture_v1(&config, None).unwrap();
-        assert_eq!(resident["actual_identity"], legacy["actual_identity"]);
-        assert!(artifacts(&resident) == expected);
-        assert!(run_native_expanded_training_v1(&config, None).is_err());
-        fs::remove_dir_all(root).unwrap();
+        for timing in [WriterTimingV1::BeforeLearner, WriterTimingV1::AfterLearner] {
+            WRITER_TIMING_V1.with(|slot| slot.set(timing));
+            let result = run_resident_fixture_v1(&config, None);
+            WRITER_TIMING_V1.with(|slot| slot.set(WriterTimingV1::Overlap));
+            let resident = result.unwrap();
+            assert_eq!(resident["actual_identity"], legacy["actual_identity"]);
+            assert!(artifacts(&resident) == expected);
+            assert!(run_native_expanded_training_v1(&config, None).is_err());
+            fs::remove_dir_all(root).unwrap();
+        }
 
+        let mut recovery_reference = None;
         for point in [
             InterruptionV1::Staged,
             InterruptionV1::Prepared,
             InterruptionV1::Updated,
+            InterruptionV1::Written,
         ] {
             INTERRUPT_V1.with(|slot| slot.set(Some(point)));
             let error = run_resident_fixture_v1(&config, None).unwrap_err();
             assert!(error.contains("resident CPU interruption"), "{error}");
             assert!(!root.join("iterations/000000/complete.json").exists());
+            if point == InterruptionV1::Written {
+                let collection = root.join("iterations/000000/attempt-000000/collect");
+                for slot in 0..2 {
+                    assert!(collection
+                        .join(format!(".episode-{slot:04}.json.stage"))
+                        .is_file());
+                    assert!(!collection.join(format!("episode-{slot:04}.json")).exists());
+                }
+                assert!(!collection.join("collection.json").exists());
+                assert!(!collection
+                    .parent()
+                    .unwrap()
+                    .join("update/checkpoint.json")
+                    .exists());
+            }
             let resumed = run_resident_fixture_v1(&config, None).unwrap();
             for field in ["state_sha256", "model", "adam_step"] {
                 assert_eq!(
@@ -5326,6 +5350,13 @@ mod tests {
             let recovered = artifacts(&resumed);
             for (got, want) in recovered.iter().zip(&expected) {
                 assert_eq!((&got.0, &got.1), (&want.0, &want.1));
+            }
+            // Both paths abandon attempt zero. Their resumed checkpoint paths
+            // agree, so the complete checkpoint bytes must also agree.
+            if point == InterruptionV1::Staged {
+                recovery_reference = Some(recovered);
+            } else if point == InterruptionV1::Written {
+                assert!(recovered == *recovery_reference.as_ref().unwrap());
             }
             fs::remove_dir_all(root).unwrap();
         }

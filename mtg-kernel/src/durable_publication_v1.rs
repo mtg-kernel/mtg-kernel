@@ -1278,7 +1278,82 @@ fn publish_verified_bytes_with_hook_v1(
         &Path,
     ) -> Result<(), DurablePublicationErrorV1>,
 ) -> Result<DurablePublicationReceiptV1, DurablePublicationErrorV1> {
-    let bytes = verified_bytes;
+    let (staged, stage_file) = stage_verified_bytes_v1(
+        parent,
+        stage_name,
+        final_name,
+        verified_bytes,
+        expectation,
+        recapture,
+        &mut boundary_hook,
+    )?;
+    finish_verified_bytes_v1(
+        parent,
+        staged,
+        verified_bytes,
+        Some(stage_file),
+        &mut boundary_hook,
+    )
+}
+
+/// A synced private stage. Its final name is installed only when the owner
+/// finishes publication after joining the writer.
+pub(crate) struct StagedPublicationV1 {
+    stage_path: PathBuf,
+    final_path: PathBuf,
+    stage_identity: ObjectIdentityV1,
+    expectation: DurableFileExpectationV1,
+    recapture: RecaptureV1,
+}
+
+pub(crate) fn stage_new_bytes_v1(
+    parent: &ValidatedPublicationParentV1,
+    stage_name: &OsStr,
+    final_name: &OsStr,
+    bytes: &[u8],
+    bracketed: bool,
+) -> Result<StagedPublicationV1, DurablePublicationErrorV1> {
+    let recapture = if bracketed {
+        RecaptureV1::Bracketing
+    } else {
+        RecaptureV1::EveryBoundary
+    };
+    let (staged, _) = stage_verified_bytes_v1(
+        parent,
+        stage_name,
+        final_name,
+        bytes,
+        DurableFileExpectationV1::from_bytes(bytes)?,
+        recapture,
+        &mut crash_point_hook_v1,
+    )?;
+    Ok(staged)
+}
+
+impl StagedPublicationV1 {
+    pub(crate) fn finish_v1(
+        self,
+        parent: &ValidatedPublicationParentV1,
+        bytes: &[u8],
+    ) -> Result<DurablePublicationReceiptV1, DurablePublicationErrorV1> {
+        finish_verified_bytes_v1(parent, self, bytes, None, &mut crash_point_hook_v1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_verified_bytes_v1(
+    parent: &ValidatedPublicationParentV1,
+    stage_name: &OsStr,
+    final_name: &OsStr,
+    bytes: &[u8],
+    expectation: DurableFileExpectationV1,
+    recapture: RecaptureV1,
+    boundary_hook: &mut impl FnMut(
+        PublicationBoundaryV1,
+        &Path,
+        &Path,
+    ) -> Result<(), DurablePublicationErrorV1>,
+) -> Result<(StagedPublicationV1, File), DurablePublicationErrorV1> {
     let stage_path = child_path_v1(parent, stage_name)?;
     let final_path = child_path_v1(parent, final_name)?;
     if stage_path == final_path {
@@ -1371,6 +1446,36 @@ fn publish_verified_bytes_with_hook_v1(
         &final_path,
     )?;
 
+    Ok((
+        StagedPublicationV1 {
+            stage_path,
+            final_path,
+            stage_identity,
+            expectation,
+            recapture,
+        },
+        stage_file,
+    ))
+}
+
+fn finish_verified_bytes_v1(
+    parent: &ValidatedPublicationParentV1,
+    staged: StagedPublicationV1,
+    bytes: &[u8],
+    stage_file: Option<File>,
+    boundary_hook: &mut impl FnMut(
+        PublicationBoundaryV1,
+        &Path,
+        &Path,
+    ) -> Result<(), DurablePublicationErrorV1>,
+) -> Result<DurablePublicationReceiptV1, DurablePublicationErrorV1> {
+    let StagedPublicationV1 {
+        stage_path,
+        final_path,
+        stage_identity,
+        expectation,
+        recapture,
+    } = staged;
     revalidate_parent_v1(parent)?;
     // Recheck after the testable boundary and immediately before publication.
     recapture_exact_caller_bytes_v1(
