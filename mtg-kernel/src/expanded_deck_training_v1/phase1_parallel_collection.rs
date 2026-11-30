@@ -261,6 +261,7 @@ pub(super) fn collect_parallel_v1(
     shard: Option<super::pooled_collection_v1::CollectionShardV1>,
     output_directory: PathBuf,
     staged: Option<&mut persistent_actors_v1::StagedCollectionV1<'_>>,
+    stream: Option<&actor_stream_v1::ShardWriterV1>,
 ) -> Result<Value, String> {
     let started = Instant::now();
     validate_collection_workers_v1(workers)?;
@@ -290,7 +291,28 @@ pub(super) fn collect_parallel_v1(
         !output_directory.exists(),
         "output directory already exists",
     )?;
-    let (policy, learner, state_hash) = if source.s_learner.is_some() {
+    let held = staged
+        .as_ref()
+        .and_then(|stage| stage.resident_learner)
+        .filter(|held| held.source == source);
+    let defer_records = staged
+        .as_ref()
+        .is_some_and(|stage| stage.deferred_records.is_some());
+    let (policy, learner, state_hash) = if let Some(held) = held {
+        held.reverify_v1()?;
+        let mut policy = held.policy.duplicate_loaded_v1()?;
+        collection_sampler.apply_to_learner_v1(&mut policy);
+        let learner = ExpandedSeatBehaviorV1 {
+            source: source.clone(),
+            identity: inference_identity_with_state_sha256_v1(
+                &source,
+                &policy,
+                &held.state,
+                held.state_sha256.clone(),
+            ),
+        };
+        (policy, learner, held.state_sha256.clone())
+    } else if source.s_learner.is_some() {
         super::refuse_priority_pass_offset_v1(&episodes, "an S learner collection")?;
         super::s_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
     } else {
@@ -324,6 +346,9 @@ pub(super) fn collect_parallel_v1(
         };
         (policy, learner, state_hash)
     };
+    if let Some(stream) = stream {
+        stream.check_state(&state_hash)?;
+    }
     let input_contract = no_state_digest_v1::policy_contract_record_v1(&policy)?;
     let verified_sources = verify_collection_opponent_sources_v1(&episodes)?;
     let worker_count = workers.min(episodes.len());
@@ -409,6 +434,7 @@ pub(super) fn collect_parallel_v1(
                             .extend(entries);
                         collection_error
                     })?;
+                let retries = entries.len();
                 last_episode_finished_ns
                     .fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 ledger
@@ -423,6 +449,10 @@ pub(super) fn collect_parallel_v1(
                 // the serialized bytes (`record_envelope_v1`), and the sealed
                 // bytes are the published and offered ones.
                 let name = format!("episode-{slot:04}.json");
+                if let Some(stream) = stream {
+                    let pin = stream.record(slot, retries, &name, trajectory, record_envelope)?;
+                    return Ok((pin, None));
+                }
                 let bytes = std::sync::Arc::new(
                     record_envelope.seal_owned_v1(serialize_json_v1(&name, &trajectory)?)?,
                 );
@@ -543,7 +573,9 @@ pub(super) fn collect_parallel_v1(
         let episodes: Vec<PinnedFileV1> = ex1_outputs.into_iter().flatten().collect();
         result["ex1"] = json!({"options":options,"episodes":episodes});
     }
-    publish_json(&output_directory, "collection.json", &result)?;
+    if !defer_records {
+        publish_json(&output_directory, "collection.json", &result)?;
+    }
     Ok(result)
 }
 

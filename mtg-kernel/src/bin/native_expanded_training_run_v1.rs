@@ -1,7 +1,8 @@
 mtg_kernel::fast_global_allocator!();
 
 use mtg_kernel::native_expanded_training_run_v1::{
-    run_with_persistent_workers_v1, NativeExpandedTrainingRunV1, PersistentWorkersV1,
+    run_resident_cpu_training_v1, run_with_persistent_workers_v1, NativeExpandedTrainingRunV1,
+    PersistentWorkersV1,
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -39,6 +40,7 @@ fn run() -> Result<(), String> {
     }
     let first = std::env::args_os().nth(1);
     if first.as_deref() == Some(std::ffi::OsStr::new("--execute-collect-shard"))
+        || first.as_deref() == Some(std::ffi::OsStr::new("--actor-stdio"))
         || first.as_deref() == Some(std::ffi::OsStr::new("--merge-collection-shards"))
     {
         // Pooled collection (pooled_collection_v1): a collector host runs one
@@ -53,19 +55,22 @@ fn run() -> Result<(), String> {
             .map_err(|_| "pooled collection thread panicked".to_owned())?;
     }
     let usage = concat!(
-        "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] ",
+        "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] [--resident-cpu] ",
         "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
-        "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] [--persistent-actors ACTORS PREPARERS] ",
+        "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] [--actor-stream PROGRAM --gradient-workers N] [--persistent-actors ACTORS PREPARERS] ",
         "| CONFIG.json --follow SPOOL [--follow-driver-lock] [--persistent-actors ACTORS PREPARERS]"
     );
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or(usage)?);
     let mut limit = None;
+    let mut resident_cpu = false;
     let mut gpu_inference: Option<usize> = None;
     let mut gpu_latency_us: Option<u64> = None;
     let mut gpu_learner: Option<usize> = None;
     let mut gpu_kernels: Option<String> = None;
     let mut gpu_wait: Option<String> = None;
+    let mut actor_stream = None;
+    let mut gradient_workers = None;
     let mut collect_external: Option<PathBuf> = None;
     let mut follow: Option<PathBuf> = None;
     let mut follow_driver_lock = false;
@@ -89,6 +94,7 @@ fn run() -> Result<(), String> {
             Some("--max-new-iterations") if limit.is_none() => {
                 limit = Some(number(args.next(), "iteration limit")? as usize);
             }
+            Some("--resident-cpu") if !resident_cpu => resident_cpu = true,
             Some("--gpu-exact-inference") if gpu_inference.is_none() => {
                 gpu_inference = Some(number(args.next(), "GPU ordinal")? as usize);
             }
@@ -106,6 +112,15 @@ fn run() -> Result<(), String> {
             }
             Some("--collect-external") if collect_external.is_none() => {
                 collect_external = Some(PathBuf::from(text(args.next(), "collector program")?));
+            }
+            Some("--actor-stream") if actor_stream.is_none() => {
+                actor_stream = Some(PathBuf::from(text(args.next(), "actor dispatcher")?));
+            }
+            Some("--gradient-workers") if gradient_workers.is_none() => {
+                gradient_workers = Some(
+                    usize::try_from(number(args.next(), "gradient workers")?)
+                        .map_err(|e| e.to_string())?,
+                );
             }
             Some("--persistent-actors") if persistent.is_none() => {
                 let actors = number(args.next(), "persistent actor count")?;
@@ -132,9 +147,15 @@ fn run() -> Result<(), String> {
             || gpu_latency_us.is_some()
             || gpu_kernels.is_some()
             || gpu_wait.is_some()
+            || resident_cpu
             || collect_external.is_some())
     {
         return Err("--follow takes no other option".into());
+    }
+    if resident_cpu
+        && (gpu_inference.is_some() || gpu_learner.is_some() || collect_external.is_some())
+    {
+        return Err("--resident-cpu requires in-process CPU collection and update".into());
     }
     if gpu_latency_us.is_some() && gpu_inference.is_none() {
         return Err("--gpu-exact-latency-us needs --gpu-exact-inference".into());
@@ -163,6 +184,20 @@ fn run() -> Result<(), String> {
     }
     let config: NativeExpandedTrainingRunV1 =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if actor_stream.is_some() != gradient_workers.is_some() {
+        return Err("--actor-stream and --gradient-workers must be supplied together".into());
+    }
+    if let (Some(program), Some(workers)) = (actor_stream, gradient_workers) {
+        if resident_cpu
+            || persistent.is_some()
+            || collect_external.is_some()
+            || gpu_inference.is_some()
+            || gpu_learner.is_some()
+        {
+            return Err("actor streaming requires the CPU learner and a single collector".into());
+        }
+        mtg_kernel::native_expanded_training_run_v1::actor_stream_v1::install(&program, workers)?;
+    }
     let mut workers = persistent
         .map(|(actors, preparers)| {
             if gpu_inference.is_some() || gpu_learner.is_some() || collect_external.is_some() {
@@ -179,6 +214,20 @@ fn run() -> Result<(), String> {
         .transpose()?;
     if let Some(spool) = follow {
         return follow_mode(config, &spool, follow_driver_lock, workers.as_mut());
+    }
+    if resident_cpu {
+        let mut workers = match workers {
+            Some(workers) => workers,
+            None => {
+                PersistentWorkersV1::new(config.collection_workers, config.preparation_workers)?
+            }
+        };
+        let result = run_resident_cpu_training_v1(&config, limit, &mut workers)?;
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|e| e.to_string())?
+        );
+        return Ok(());
     }
     // The kernel version and wait mode change timing only, like the backends.
     if gpu_kernels.is_some() || gpu_wait.is_some() {
@@ -293,6 +342,9 @@ fn pooled_collection_mode_v1() -> Result<(), String> {
     };
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let receipt = match args.first().and_then(|mode| mode.to_str()) {
+        Some("--actor-stdio") if args.len() == 2 => {
+            return mtg_kernel::expanded_deck_training_v1::actor_stream_v1::serve_v1(&args[1]);
+        }
         Some("--execute-collect-shard") if args.len() == 2 => execute_shard_file_v1(&args[1])?,
         Some("--merge-collection-shards") if args.len() >= 3 => {
             merge_shards_file_v1(&args[1], &args[2..])?

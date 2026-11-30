@@ -228,6 +228,35 @@ pub fn merge_shards_v1(
     command: &ExpandedTrainingCommandV1,
     shard_directories: &[PathBuf],
 ) -> Result<Value, String> {
+    merge_inner_v1(command, shard_directories, None, u64::MAX).map(|(receipt, _)| receipt)
+}
+
+pub(crate) fn merge_actor_shards_v1(
+    command: &ExpandedTrainingCommandV1,
+    shard_directories: &[PathBuf],
+    state: &str,
+    batch_bound: u64,
+) -> Result<resident_cpu_v1::StagedCollectionV1, String> {
+    let whole = whole_command_v1(command)?;
+    let (receipt, batch) = merge_inner_v1(command, shard_directories, Some(state), batch_bound)?;
+    resident_cpu_v1::StagedCollectionV1::from_verified_records_v1(
+        batch.ok_or("missing verified actor batch")?,
+        receipt,
+        whole.output_directory.to_owned(),
+        whole.workers,
+        whole.record_envelope,
+        batch_bound,
+    )
+}
+
+fn merge_inner_v1(
+    command: &ExpandedTrainingCommandV1,
+    shard_directories: &[PathBuf],
+    expected_state: Option<&str>,
+    batch_bound: u64,
+) -> Result<(Value, Option<resident_cpu_v1::OrderedTrajectoryBatchV1>), String> {
+    let mut records = Vec::new();
+    let mut remaining = batch_bound;
     let whole = whole_command_v1(command)?;
     ensure(
         !shard_directories.is_empty(),
@@ -274,6 +303,12 @@ pub fn merge_shards_v1(
             shard.first_slot == first_slot && shard.schedule_episodes == schedule,
             "shards are not contiguous in schedule order",
         )?;
+        if let Some(expected) = expected_state {
+            ensure(
+                document["behavior_state_sha256"] == expected,
+                "actor shard state differs",
+            )?;
+        }
         match &state_hash {
             None => state_hash = Some(document["behavior_state_sha256"].clone()),
             Some(hash) => ensure(
@@ -302,7 +337,29 @@ pub fn merge_shards_v1(
         )?;
         for (offset, pin) in pins.iter().enumerate() {
             let name = format!("episode-{:04}.json", first_slot + offset);
-            trajectory_bytes.push(read_shard_file_v1(directory, pin, &name)?);
+            let bytes = read_shard_file_v1(directory, pin, &name)?;
+            let decoded = record_envelope_v1::record_length_v1(&bytes, MAX_FILE_BYTES)?;
+            remaining = remaining
+                .checked_sub(decoded.max(bytes.len() as u64))
+                .ok_or_else(|| record_envelope_v1::batch_bound_error_v1(batch_bound))?;
+            if expected_state.is_some() {
+                ensure(
+                    record_envelope_v1::is_sealed_v1(&bytes) != whole.record_envelope.is_none(),
+                    "actor binary envelope differs",
+                )?;
+                let frame = record_envelope_v1::open_v1(&bytes, MAX_FILE_BYTES)?;
+                let trailer = frame.len().checked_sub(32).ok_or("truncated actor frame")?;
+                let (binary, canonical_sha) = frame.split_at(trailer);
+                let record = binary_trajectory_v1::BinaryTrajectoryV1::decode_v1(binary)?;
+                let canonical = record.canonical_record_v1(whole.record_envelope)?;
+                ensure(
+                    Sha256::digest(&canonical).as_slice() == canonical_sha,
+                    "actor canonical SHA differs",
+                )?;
+                records.push(record);
+            } else {
+                trajectory_bytes.push(bytes);
+            }
         }
         match document.get("non_natural_ledger") {
             None | Some(Value::Null) => ensure(
@@ -334,6 +391,15 @@ pub fn merge_shards_v1(
             for timing in timings {
                 let mut timing = timing.clone();
                 timing["worker"] = json!(worker_timings.len());
+                if let Some(rows) = timing["episode_seconds"].as_array_mut() {
+                    for row in rows {
+                        let local = row[0]
+                            .as_u64()
+                            .filter(|i| *i < pins.len() as u64)
+                            .ok_or("worker timing names a slot outside its shard")?;
+                        row[0] = json!(first_slot + local as usize);
+                    }
+                }
                 worker_timings.push(timing);
             }
         }
@@ -383,11 +449,24 @@ pub fn merge_shards_v1(
     // published: the requested record envelope, and the scheduled episode
     // (with the seed the ledger re-derives for a retried slot, after the
     // ledger itself is checked against the schedule).
-    let seed_overrides = match &ledger_pin {
-        Some(pin) => ledgered_retry_seed_overrides_v1(pin, whole.episodes)?,
-        None => vec![None; schedule],
+    let batch = if let Some(state) = expected_state {
+        Some(resident_cpu_v1::OrderedTrajectoryBatchV1::verify_v1(
+            records,
+            whole.episodes,
+            state,
+            whole.collection_sampler,
+            whole.training_math,
+            ledger_pin.as_ref(),
+            batch_bound,
+        )?)
+    } else {
+        let seed_overrides = match &ledger_pin {
+            Some(pin) => ledgered_retry_seed_overrides_v1(pin, whole.episodes)?,
+            None => vec![None; schedule],
+        };
+        check_trajectories_against_schedule_v1(&trajectory_bytes, &whole, &seed_overrides)?;
+        None
     };
-    check_trajectories_against_schedule_v1(&trajectory_bytes, &whole, &seed_overrides)?;
     let mut outputs = Vec::with_capacity(schedule);
     for (slot, bytes) in trajectory_bytes.into_iter().enumerate() {
         let name = format!("episode-{slot:04}.json");
@@ -429,8 +508,10 @@ pub fn merge_shards_v1(
     if let Some(pin) = ledger_pin {
         result["non_natural_ledger"] = json!(pin);
     }
-    publish_json(whole.output_directory, "collection.json", &result)?;
-    Ok(result)
+    if batch.is_none() {
+        publish_json(whole.output_directory, "collection.json", &result)?;
+    }
+    Ok((result, batch))
 }
 
 /// Every trajectory carries the requested envelope and exactly its scheduled

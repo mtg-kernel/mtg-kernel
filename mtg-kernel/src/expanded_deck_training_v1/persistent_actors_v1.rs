@@ -131,6 +131,8 @@ pub(crate) struct StagedCollectionV1<'a> {
     pub(crate) max_tensor_bytes: usize,
     pub(crate) max_groups: usize,
     pub(crate) max_batch_bytes: u64,
+    pub(crate) deferred_records: Option<Vec<binary_trajectory_v1::BinaryTrajectoryV1>>,
+    pub(crate) resident_learner: Option<&'a resident_cpu_v1::LearnerStateV1>,
 }
 
 pub(super) struct BatchInputV1 {
@@ -153,10 +155,22 @@ struct FinishedSlot {
     retries: Vec<NonNaturalLedgerEntryV1>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct SlotIdentity {
-    wire_sha256: String,
+    record: RecordIdentity,
     retry_bytes: Vec<u8>,
+}
+
+#[derive(PartialEq)]
+enum RecordIdentity {
+    Canonical(String),
+    Typed(Arc<ExpandedTrajectoryV1>),
+}
+
+struct StagedSlot {
+    pin: Option<PinnedFileV1>,
+    record: Option<Arc<ExpandedTrajectoryV1>>,
+    groups: StagedGroupsV1,
 }
 
 type SlotCell<T> = Mutex<Option<(SlotIdentity, T)>>;
@@ -216,7 +230,8 @@ struct Batch {
     next: AtomicUsize,
     cancelled: AtomicBool,
     last_finished_ns: AtomicU64,
-    slots: StagedSlots<(PinnedFileV1, StagedGroupsV1)>,
+    slots: StagedSlots<StagedSlot>,
+    defer_records: bool,
     ledger: Mutex<Vec<NonNaturalLedgerEntryV1>>,
     limits: Budget,
     budget: Mutex<Budget>,
@@ -230,12 +245,26 @@ impl Batch {
             retries,
         } = finished;
         let input = &self.input;
+        let trajectory = Arc::new(trajectory);
         let name = format!("episode-{slot:04}.json");
-        let record = serialize_json_v1(&name, &trajectory)?;
-        let length = record.len() as u64;
-        let bytes = Arc::new(input.record_envelope.seal_owned_v1(record)?);
+        let (record, bytes, length) = if self.defer_records {
+            (
+                RecordIdentity::Typed(Arc::clone(&trajectory)),
+                None,
+                binary_trajectory_v1::tensor_payload_bytes_v1(&trajectory),
+            )
+        } else {
+            let record = serialize_json_v1(&name, trajectory.as_ref())?;
+            let length = record.len() as u64;
+            let bytes = Arc::new(input.record_envelope.seal_owned_v1(record)?);
+            (
+                RecordIdentity::Canonical(hex(&Sha256::digest(bytes.as_slice()))),
+                Some(bytes),
+                length,
+            )
+        };
         let identity = SlotIdentity {
-            wire_sha256: hex(&Sha256::digest(bytes.as_slice())),
+            record,
             retry_bytes: serde_json::to_vec(&retries).map_err(err)?,
         };
         self.slots.stage(slot, identity, |identity| {
@@ -261,11 +290,15 @@ impl Batch {
                     "staged preparation exceeds the record limit",
                 )?;
             }
-            let pin = publish_json_shared_v1(&input.output_directory, &name, &bytes)?;
-            ensure(
-                pin.sha256 == identity.wire_sha256,
-                "staged trajectory digest differs",
-            )?;
+            let pin = match (&identity.record, &bytes) {
+                (RecordIdentity::Canonical(sha256), Some(bytes)) => {
+                    let pin = publish_json_shared_v1(&input.output_directory, &name, bytes)?;
+                    ensure(&pin.sha256 == sha256, "staged trajectory digest differs")?;
+                    Some(pin)
+                }
+                (RecordIdentity::Typed(_), None) => None,
+                _ => return Err("staged record identity mode differs".into()),
+            };
             if preparer.batch != self.serial {
                 preparer
                     .opponents
@@ -285,8 +318,19 @@ impl Batch {
                 opponent.as_deref(),
                 &mut preparer.replay,
             )?;
-            trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
-            Ok((pin, groups))
+            let record = if let (Some(pin), Some(bytes)) = (&pin, bytes) {
+                let trajectory =
+                    Arc::into_inner(trajectory).ok_or("legacy trajectory has another owner")?;
+                trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
+                None
+            } else {
+                Some(trajectory)
+            };
+            Ok(StagedSlot {
+                pin,
+                record,
+                groups,
+            })
         })
     }
 
@@ -385,6 +429,7 @@ impl StagedCollectionV1<'_> {
             cancelled: AtomicBool::new(false),
             last_finished_ns: AtomicU64::new(0),
             slots: StagedSlots::new(count),
+            defer_records: self.deferred_records.is_some(),
             ledger: Mutex::new(Vec::new()),
             limits: Budget {
                 groups: self.max_groups,
@@ -428,7 +473,20 @@ impl StagedCollectionV1<'_> {
             return Err(error);
         }
         let budget = batch.budget.into_inner().map_err(err)?;
-        let (pins, groups): (Vec<_>, Vec<_>) = batch.slots.into_ordered()?.into_iter().unzip();
+        let slots = batch.slots.into_ordered()?;
+        let mut pins = Vec::with_capacity(slots.len());
+        let mut groups = Vec::with_capacity(slots.len());
+        for slot in slots {
+            groups.push(slot.groups);
+            if let Some(pin) = slot.pin {
+                pins.push(pin);
+            }
+            if let (Some(records), Some(record)) = (&mut self.deferred_records, slot.record) {
+                let trajectory =
+                    Arc::into_inner(record).ok_or("staged trajectory has another owner")?;
+                records.push(binary_trajectory_v1::BinaryTrajectoryV1(trajectory));
+            }
+        }
         *last_finished = Some(batch.last_finished_ns.into_inner() as f64 * 1e-9);
         self.update = Some(StagedUpdateV1 {
             pins: pins.clone(),
@@ -511,7 +569,7 @@ mod tests {
     fn staged_slots_require_complete_numeric_order_and_identical_duplicates() {
         let slots = StagedSlots::new(3);
         let id = |hash: &str, retry| SlotIdentity {
-            wire_sha256: hash.into(),
+            record: RecordIdentity::Canonical(hash.into()),
             retry_bytes: vec![retry],
         };
         slots.stage(2, id("third", 0), |_| Ok(12)).unwrap();

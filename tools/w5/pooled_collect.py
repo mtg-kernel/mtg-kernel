@@ -293,6 +293,8 @@ class Transport:
         ordered = sorted(pins)
         result = subprocess.run(self._ssh(["python3 -c " + shlex.quote(script)]),
                                 input=json.dumps(ordered), capture_output=True, text=True, timeout=300)
+        if result.returncode == 255:
+            raise ConnectionError(f"{self.host.name}: SSH disconnected during pin check")
         if result.returncode != 0:
             raise RuntimeError(f"{self.host.name}: pin check failed: {result.stderr.strip()}")
         return dict(zip(ordered, json.loads(result.stdout)))
@@ -326,6 +328,8 @@ class Transport:
         command = " ".join(shlex.quote(arg) for arg in ("python3", "-c", PUSH_PIN, remote, stage_name, digest))
         with open(local, "rb") as handle:
             result = subprocess.run(self._ssh([command]), stdin=handle, capture_output=True, timeout=600)
+        if result.returncode == 255:
+            raise ConnectionError(f"{self.host.name}: SSH disconnected during pin transfer")
         if result.returncode != 0:
             reason = result.stderr.decode(errors="replace").strip().splitlines()[-1:]
             raise RuntimeError(f"{self.host.name}: push of {remote} failed: {' '.join(reason)}")
