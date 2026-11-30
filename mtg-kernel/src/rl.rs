@@ -7867,12 +7867,76 @@ pub(crate) fn limited_trigger_order_candidates_v1(
     ordered_prefix: &[usize],
     state: &GameState,
 ) -> Result<Vec<PolicyLegalActionCandidateV5>> {
-    legal_action_records_v5(hunter_trigger_order_candidates_v45(
-        player,
-        pending,
-        ordered_prefix,
-        state,
-    )?)
+    let mut candidates =
+        hunter_trigger_order_candidates_v45(player, pending, ordered_prefix, state)?;
+    for candidate in &mut candidates {
+        bind_staged_trigger_order_wire_source_v1(state, &mut candidate.semantic)?;
+    }
+    legal_action_records_v5(candidates)
+}
+
+#[cfg(feature = "limited-fdn-fixtures")]
+pub(crate) fn staged_trigger_order_wire_source_v1(
+    state: &GameState,
+    trigger: &crate::trigger::PendingTrigger,
+) -> Result<CardStableRefV1> {
+    if crate::trigger::pending_trigger_frozen_source_v4(state, trigger) {
+        return crate::policy_observation_v7::frozen_pending_source_v7(state, trigger).ok_or_else(
+            || RlContractError("hidden staged trigger lacks a source contract".into()),
+        );
+    }
+    card_ref(state, trigger.source)
+}
+
+#[cfg(feature = "limited-fdn-fixtures")]
+pub(crate) fn bind_staged_trigger_order_wire_source_v1(
+    state: &GameState,
+    semantic: &mut ActionSemanticV1,
+) -> Result<()> {
+    let ActionSemanticV1::ChooseTriggerOrderNext {
+        actor,
+        source,
+        trigger_index,
+        ..
+    } = semantic
+    else {
+        return Err(RlContractError(
+            "expected a staged trigger-order action".into(),
+        ));
+    };
+    let trigger = state
+        .engine
+        .pending_triggers
+        .get(*trigger_index)
+        .filter(|trigger| {
+            PlayerSeatV1::from(trigger.controller) == *actor && trigger.source.0 == source.arena_id
+        })
+        .ok_or_else(|| RlContractError("staged trigger-order action lost its occurrence".into()))?;
+    *source = staged_trigger_order_wire_source_v1(state, trigger)?;
+    Ok(())
+}
+
+/// The Limited V5 wire has no historical-source extension. Its staged
+/// projection names the same occurrence sources as the action records.
+#[cfg(feature = "limited-fdn-fixtures")]
+pub(crate) fn bind_limited_staged_trigger_order_observation_v1(
+    state: &GameState,
+    pending: &[crate::trigger::PendingTrigger],
+    observation: &mut ObservationV5,
+) -> Result<()> {
+    let projected = &mut observation
+        .projection
+        .surface
+        .engine_context
+        .pending_triggers;
+    let projected = projected
+        .get_mut(..pending.len())
+        .ok_or_else(|| RlContractError("staged trigger-order observation lost its group".into()))?;
+    for (row, trigger) in projected.iter_mut().zip(pending) {
+        row.source = Some(staged_trigger_order_wire_source_v1(state, trigger)?);
+    }
+    observation.visible_projection_hash = visible_projection_hash_v5(observation)?;
+    Ok(())
 }
 #[cfg(feature = "limited-fdn-fixtures")]
 pub(crate) fn hunter_trigger_order_candidates_v45(

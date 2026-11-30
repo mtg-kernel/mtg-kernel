@@ -98,7 +98,7 @@ fn v8_tensors_v1(
 }
 
 /// The FlatV9 decision, tensors and pairing of the session's decision.
-fn v9_tensors_v1(
+pub(crate) fn v9_tensors_v1(
     session: &FastActorSessionV1,
 ) -> Result<(FlatDecisionV9, NativeFlatDecisionTensorV2, Vec<i64>), FlatDecisionErrorV2> {
     let mut owned = OwnedV1::default();

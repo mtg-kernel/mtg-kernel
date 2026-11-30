@@ -8424,7 +8424,7 @@ fn trigger_order_next_row_v1<'a>(
         || reference.raw.associated_order != prefix
         || index >= count
         || prefix >= count
-        || u16::from(action.remaining) != count - prefix
+        || u16::from(action.remaining) != (count - prefix).min(u16::from(u8::MAX))
     {
         return Err(NativeFlatTensorErrorV1::InvalidTriggerOrder);
     }

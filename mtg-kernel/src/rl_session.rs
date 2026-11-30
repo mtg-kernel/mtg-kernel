@@ -4617,6 +4617,25 @@ fn flat_action_binding_v2(
     legal_action_count: u32,
     candidate_order_commitment: [u8; 16],
 ) -> FlatActionDecisionBindingV2 {
+    #[cfg(feature = "limited-fdn-fixtures")]
+    let candidate_order_commitment = match current.candidates.first().map(|row| &row.semantic) {
+        Some(ActionSemanticV1::ChooseTriggerOrderNext { ordered_prefix, .. }) => {
+            // The same remaining menu can follow two different ordered prefixes.
+            // Bind the actual sequence without changing the model's row layout.
+            let mut hash = Sha256::new();
+            hash.update(b"flat-action-trigger-order-prefix-v1");
+            hash.update(candidate_order_commitment);
+            hash.update((ordered_prefix.len() as u64).to_le_bytes());
+            for &index in ordered_prefix {
+                hash.update((index as u64).to_le_bytes());
+            }
+            let digest = hash.finalize();
+            let mut commitment = [0; 16];
+            commitment.copy_from_slice(&digest[..16]);
+            commitment
+        }
+        _ => candidate_order_commitment,
+    };
     FlatActionDecisionBindingV2 {
         slice_version: FLAT_ACTION_DECISION_SLICE_VERSION_V2,
         ref_role_mapping_version: FLAT_ACTION_REF_ROLE_MAPPING_VERSION_V2,
@@ -7661,7 +7680,7 @@ impl RlEpisodeSessionV1 {
             return;
         };
         let observation = match measure_optional(&mut profile, RlPhaseV1::Observe, || {
-            observe_policy_v5(
+            let observation = observe_policy_v5(
                 &self.state,
                 &self.surface,
                 actor,
@@ -7669,7 +7688,18 @@ impl RlEpisodeSessionV1 {
                 self.physical_decision_count,
                 substep_index,
                 substep_count,
-            )
+            )?;
+            #[cfg(feature = "limited-fdn-fixtures")]
+            if let Some(order) = &self.limited_trigger_order {
+                let mut observation = observation;
+                crate::rl::bind_limited_staged_trigger_order_observation_v1(
+                    &self.state,
+                    &order.pending,
+                    &mut observation,
+                )?;
+                return Ok(observation);
+            }
+            Ok::<_, RlContractError>(observation)
         }) {
             Ok(observation) => observation,
             Err(err) => {
