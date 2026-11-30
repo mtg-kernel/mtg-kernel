@@ -5165,7 +5165,11 @@ pub(crate) fn validate_restored_cast_receipts_v1(
 
     for (object, source) in state.objects.iter() {
         // Ceased virtual copies retain their last stack-zone marker.
-        if source.zone != Zone::Stack || source.spell_copy_origin.is_some() {
+        // A physical cast stamp still requires custody even when a
+        // malformed restore also attaches a virtual-copy origin.
+        if source.zone != Zone::Stack
+            || (source.spell_copy_origin.is_some() && source.v4.spell_cast_origin.is_none())
+        {
             continue;
         }
         if state
@@ -43560,19 +43564,33 @@ mod tests {
             Decision::CastSpellOrPass { .. }
         ));
         assert_eq!(state.stack.pop().unwrap().source, chain);
-        assert_eq!(state.objects.get(chain).zone, Zone::Stack);
+        let source = state.objects.get(chain);
+        assert_eq!(source.zone, Zone::Stack);
+        let false_copy_origin = SpellCopyOriginV4 {
+            parent: chain,
+            parent_card_def: source.card_def,
+            parent_owner: source.owner,
+            parent_controller: source.controller,
+            parent_stack_zone_change_count: source.zone_change_count,
+            parent_was_copy: false,
+            source_types_v1: Default::default(),
+        };
 
-        let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        assert!(step(&mut restored, Action::Pass)
-            .unwrap_err()
-            .contains("no spell row"));
-        assert_eq!(restored, state);
-        assert!(matches!(
-            advance_until_decision(&mut restored),
-            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
-                if source == chain
-        ));
-        assert_eq!(restored, state);
+        for copy_origin in [None, Some(false_copy_origin)] {
+            state.objects.get_mut(chain).spell_copy_origin = copy_origin;
+            let mut restored =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            assert!(step(&mut restored, Action::Pass)
+                .unwrap_err()
+                .contains("no spell row"));
+            assert_eq!(restored, state);
+            assert!(matches!(
+                advance_until_decision(&mut restored),
+                Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                    if source == chain
+            ));
+            assert_eq!(restored, state);
+        }
     }
 
     #[test]
