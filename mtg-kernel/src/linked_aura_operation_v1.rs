@@ -1422,14 +1422,16 @@ fn replay_general_current_slots_v69(
     mage_names_v2: Option<bool>,
 ) -> Result<(GameState, Option<Decision>), String> {
     replay_general_input_v1(
-        ReplayInputV1::Borrowed(original),
+        ReplayInputV1::Borrowed {
+            original,
+            validation_budget: None,
+        },
         operation,
         answers,
         used_banner,
         current_slots,
         None,
         mage_names_v2,
-        None,
     )
 }
 
@@ -1452,14 +1454,16 @@ impl ValidationReplayV1 {
             return Err("entry checkpoint validation exhausted the driver budget".into());
         }
         let (expected, _) = replay_general_input_v1(
-            ReplayInputV1::Borrowed(original),
+            ReplayInputV1::Borrowed {
+                original,
+                validation_budget: self.0.as_mut(),
+            },
             operation,
             answers,
             used_banner,
             current_slots,
             None,
             mage_names_v2,
-            self.0.as_mut(),
         )?;
         if self.exhausted() {
             return Err("entry checkpoint validation exhausted the driver budget".into());
@@ -1499,7 +1503,10 @@ fn replay_pending_step_v1(
 }
 
 enum ReplayInputV1<'a> {
-    Borrowed(&'a GameState),
+    Borrowed {
+        original: &'a GameState,
+        validation_budget: Option<&'a mut crate::event_history_v1::StepBudgetV1>,
+    },
     DrakeValidation(Box<GameState>),
 }
 
@@ -1530,10 +1537,9 @@ fn replay_general_input_v1(
     current_slots: Option<&genesis_current_slots_v69::InputV69>,
     restore_original: Option<&dyn Fn() -> Result<GameState, String>>,
     mage_names_v2: Option<bool>,
-    mut validation_budget: Option<&mut crate::event_history_v1::StepBudgetV1>,
 ) -> Result<(GameState, Option<Decision>), String> {
     let original: &GameState = match &input {
-        ReplayInputV1::Borrowed(original) => original,
+        ReplayInputV1::Borrowed { original, .. } => original,
         ReplayInputV1::DrakeValidation(original) => original,
     };
     if has_pending(original) || locally_owned(original) {
@@ -1589,13 +1595,16 @@ fn replay_general_input_v1(
             })
             .unwrap_or(true),
     };
-    let (mut staged, original) = match input {
-        ReplayInputV1::Borrowed(original) => {
+    let (mut staged, original, mut validation_budget) = match input {
+        ReplayInputV1::Borrowed {
+            original,
+            validation_budget,
+        } => {
             let staged = match current_slots {
                 Some(input) => genesis_current_slots_v69::materialize(original, operation, input)?,
                 None => original.clone(),
             };
-            (staged, Some(original))
+            (staged, Some(original), validation_budget)
         }
         ReplayInputV1::DrakeValidation(original) => {
             if current_slots.is_some()
@@ -1603,7 +1612,7 @@ fn replay_general_input_v1(
             {
                 return Err("owned Drake replay requires its validation scope".into());
             }
-            (*original, None)
+            (*original, None, None)
         }
     };
     if let Some(budget) = validation_budget.as_deref() {
@@ -4983,7 +4992,6 @@ pub(crate) fn replay_drake_enclosing_owned_v1(
         used_banner,
         None,
         Some(restore_original),
-        None,
         None,
     )
     .map(|(world, _)| world)
