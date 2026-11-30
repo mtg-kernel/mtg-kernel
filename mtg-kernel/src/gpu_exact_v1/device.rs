@@ -18,7 +18,7 @@ const NET8_V2_SOURCE: &str = include_str!("net8_forward_v2.cu");
 
 /// What a result depends on beyond its inputs: the program and options, the
 /// NVRTC that compiled it and the device that runs it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct DeviceIdentityV1 {
     pub(crate) ordinal: usize,
     pub(crate) name: String,
@@ -189,6 +189,34 @@ fn driver_version() -> Result<i32, String> {
     Ok(version)
 }
 
+impl DeviceIdentityV1 {
+    pub(crate) fn for_program(
+        ordinal: usize,
+        name: String,
+        compute_capability: (i32, i32),
+        program: &str,
+        source: &str,
+        options: &[String],
+    ) -> Result<Self, String> {
+        let mut h = Sha256::new();
+        h.update(program.as_bytes());
+        h.update(source.as_bytes());
+        for option in options {
+            h.update(option.as_bytes());
+        }
+        Ok(Self {
+            ordinal,
+            name,
+            compute_capability,
+            driver_version: driver_version()?,
+            nvrtc_version: nvrtc_version()?,
+            program_sha256: hex(&h.finalize()),
+            host_tanhf_identity: String::new(),
+            tanh_proof_key: String::new(),
+        })
+    }
+}
+
 impl ExactDeviceV1 {
     /// Opens device `ordinal`, loads the program (compiling it once per
     /// program, NVRTC and compute capability) and proves the activation
@@ -228,22 +256,14 @@ impl ExactDeviceV1 {
         };
         let with_v2 = compute_capability.0 >= 8;
         let (source, options) = source_and_options(tile, with_v2);
-        let mut h = Sha256::new();
-        h.update(PROGRAM_V1.as_bytes());
-        h.update(source.as_bytes());
-        for option in &options {
-            h.update(option.as_bytes());
-        }
-        let identity = DeviceIdentityV1 {
+        let identity = DeviceIdentityV1::for_program(
             ordinal,
             name,
             compute_capability,
-            driver_version: driver_version()?,
-            nvrtc_version: nvrtc_version()?,
-            program_sha256: hex(&h.finalize()),
-            host_tanhf_identity: String::new(),
-            tanh_proof_key: String::new(),
-        };
+            PROGRAM_V1,
+            &source,
+            &options,
+        )?;
         let ptx = load_or_compile_v1(&identity, &source, &options)?;
         let module = ctx
             .load_module(ptx)
@@ -408,7 +428,7 @@ impl ExactDeviceV1 {
     }
 }
 
-fn load_or_compile_v1(
+pub(crate) fn load_or_compile_v1(
     identity: &DeviceIdentityV1,
     source: &str,
     options: &[String],
