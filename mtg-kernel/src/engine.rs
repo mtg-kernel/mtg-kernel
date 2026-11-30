@@ -5330,8 +5330,7 @@ enum DetachedSpellResumeV1<'a> {
 /// All other native resolution menus retain the spell row or a replay origin.
 fn detached_spell_resume_v1(
     state: &GameState,
-    object: ObjectId,
-) -> Result<Option<(Zone, DetachedSpellResumeV1<'_>)>, String> {
+) -> Result<Option<(ObjectId, Zone, DetachedSpellResumeV1<'_>)>, (ObjectId, String)> {
     let engine = &state.engine;
     let optional = engine.pending_optional_cost.as_ref().and_then(|pending| {
         pending
@@ -5361,9 +5360,12 @@ fn detached_spell_resume_v1(
         return Ok(None);
     };
     if resumes.next().is_some() {
-        return Err("detached spell has competing resolution owners".into());
+        return Err((
+            spell,
+            "detached spell has competing resolution owners".into(),
+        ));
     }
-    Ok((spell == object).then_some((zone, resume)))
+    Ok(Some((spell, zone, resume)))
 }
 
 fn final_printed_instruction_v1(mut op: &EffectOp) -> Option<&EffectOp> {
@@ -5462,7 +5464,10 @@ fn validate_detached_spell_resume_v1(
     to_zone: Zone,
     resume: DetachedSpellResumeV1<'_>,
 ) -> Result<(), String> {
-    if source.spell_copy_origin.is_some() || object_in_any_zone_list(state, object) {
+    if source.zone != Zone::Stack
+        || source.spell_copy_origin.is_some()
+        || object_in_any_zone_list(state, object)
+    {
         return Err("detached resolution does not hold an independent physical spell".into());
     }
 
@@ -5646,6 +5651,18 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         }
     }
 
+    let optional_owner = if let Some((object, zone, resume)) = detached_spell_resume_v1(state)? {
+        let source = state
+            .objects
+            .try_get(object)
+            .ok_or_else(|| (object, "detached spell source is absent".into()))?;
+        validate_detached_spell_resume_v1(state, object, source, zone, resume)
+            .map_err(|error| (object, error))?;
+        Some(object)
+    } else {
+        None
+    };
+
     for (object, source) in state.objects.iter() {
         if source.zone != Zone::Stack {
             continue;
@@ -5661,16 +5678,14 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         if ceased_prepare_cast_v1(state, object, source).map_err(|error| (object, error))? {
             continue;
         }
-        if source.spell_copy_origin.is_some()
-            && !has_current_physical_cast_evidence(state, object, source)
-        {
-            continue;
+        if let Some(origin) = source.spell_copy_origin {
+            if !has_current_physical_cast_evidence(state, object, source) {
+                validate_spell_copy_origin_chain(state, object, source.card_def, origin)
+                    .map_err(|error| (object, error))?;
+                continue;
+            }
         }
-        if let Some((zone, resume)) =
-            detached_spell_resume_v1(state, object).map_err(|error| (object, error))?
-        {
-            validate_detached_spell_resume_v1(state, object, source, zone, resume)
-                .map_err(|error| (object, error))?;
+        if optional_owner == Some(object) {
             continue;
         }
 
@@ -26326,7 +26341,7 @@ fn keep_ability_on_stack_until_discarded(state: &mut GameState, item: &StackItem
 }
 
 /// 608.2 / 608.2n: a spell whose resolution waits on a player's choice (its
-/// own discard, or a "you may pay" cost) is still resolving and stays on
+/// own discard) is still resolving and stays on
 /// the stack until the deferred move to its post-resolution zone, which
 /// removes it from `state.stack` with the rest of the zone change
 /// (`event::remove_from_zone`). Putting the popped item back keeps the card
@@ -27686,7 +27701,6 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                 .push(CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
                     stack_item_id: item.v4.stack_item_id,
                 });
-            keep_spell_on_stack_until_resolved(state, item);
         } else {
             if finish_resolved_stack_item(state, &item).is_err() {
                 state.engine.halted =
@@ -41610,14 +41624,9 @@ mod tests {
     }
 
     fn serde_detached_spell(state: &GameState, spell: ObjectId) -> GameState {
-        let mut state = state.clone();
-        let row = state
-            .stack
-            .pop()
-            .expect("the resolving spell retains its row");
-        assert_eq!(row.kind, StackItemKind::Spell);
-        assert_eq!(row.source, spell);
-        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap()
+        assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+        assert!(!state.stack.iter().any(|row| row.source == spell));
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
     }
 
     #[test]
@@ -41632,10 +41641,18 @@ mod tests {
             Decision::CastSpellOrPass { .. }
         ));
         let mut early = state.clone();
+        let cast_id = state.stack.last().unwrap().v4.stack_item_id;
         let offer = pass_until_stack_resolves(&mut state);
         assert!(matches!(offer, Decision::ChooseOptionalCost { .. }));
 
         early.engine.pending_optional_cost = state.engine.pending_optional_cost.clone();
+        let mut retained = serde_json::from_slice(&serde_json::to_vec(&early).unwrap()).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut retained),
+            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == robbery
+        ));
+        assert_eq!(early.stack.pop().unwrap().source, robbery);
         let mut early = serde_detached_spell(&early, robbery);
         assert!(step(
             &mut early,
@@ -41645,7 +41662,6 @@ mod tests {
         .contains("lost its native resolution cost offer"));
 
         let mut legacy = state.clone();
-        let cast_id = legacy.stack.last().unwrap().v4.stack_item_id;
         let history = &mut legacy.engine.event_history;
         let before = history.len();
         history.retain(|event| {
@@ -41684,6 +41700,22 @@ mod tests {
 
         let mut detached = serde_detached_spell(&state, robbery);
         assert_eq!(advance_until_decision(&mut detached), offer);
+        let mut sacrifice = detached.clone();
+        step(
+            &mut sacrifice,
+            Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
+        )
+        .unwrap();
+        let choice = advance_until_decision(&mut sacrifice);
+        let Decision::ChooseCostTargets { ref candidates, .. } = choice else {
+            panic!("expected a native land sacrifice choice");
+        };
+        let picked = candidates[0];
+        let mut sacrifice = serde_detached_spell(&sacrifice, robbery);
+        assert_eq!(advance_until_decision(&mut sacrifice), choice);
+        step(&mut sacrifice, Action::ChooseCostTarget(picked)).unwrap();
+        advance_until_decision(&mut sacrifice);
+        assert_eq!(sacrifice.players[0].graveyard, [picked, robbery]);
         step(
             &mut detached,
             Action::ChooseOptionalCost(OptionalCostChoice::Decline),
@@ -41738,6 +41770,7 @@ mod tests {
                 to_zone: Zone::Graveyard,
             },
         });
+        assert_eq!(early.stack.pop().unwrap().source, looting);
         let mut early = serde_detached_spell(&early, looting);
         assert!(step(&mut early, Action::Discard(vec![first, second]))
             .unwrap_err()
@@ -44568,6 +44601,47 @@ mod tests {
                 advance_until_decision(&mut restored),
                 Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
                     if source == chain
+            ));
+            assert_eq!(restored, state);
+        }
+    }
+
+    #[test]
+    fn cast_receipt_restore_rejects_rowless_copy_self_parent_and_cycle() {
+        let mut state = ready_game_in_main1(1);
+        let parent = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        let child = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        state.players[0]
+            .hand
+            .retain(|id| *id != parent && *id != child);
+        for id in [parent, child] {
+            state.objects.get_mut(id).zone = Zone::Stack;
+        }
+        let source = state.objects.get(parent);
+        let origin = SpellCopyOriginV4 {
+            parent,
+            parent_card_def: source.card_def,
+            parent_owner: source.owner,
+            parent_controller: source.controller,
+            parent_stack_zone_change_count: source.zone_change_count,
+            parent_was_copy: true,
+            source_types_v1: Default::default(),
+        };
+        state.objects.get_mut(child).spell_copy_origin = Some(origin);
+        for impossible_parent in [parent, child] {
+            state.objects.get_mut(parent).spell_copy_origin = Some(SpellCopyOriginV4 {
+                parent: impossible_parent,
+                ..origin
+            });
+            let mut restored: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            assert!(step(&mut restored, Action::Pass)
+                .unwrap_err()
+                .contains("earlier distinct arena object"));
+            assert!(matches!(
+                advance_until_decision(&mut restored),
+                Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                    if source == parent
             ));
             assert_eq!(restored, state);
         }

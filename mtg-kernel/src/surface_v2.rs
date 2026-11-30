@@ -1592,8 +1592,8 @@ impl HarnessSurfaceV2 {
 
     /// See `HarnessSurfaceV1::apply`.
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        engine::validate_storm_cast_receipts_v1(state)?;
         if self.has_cached_subdecision() {
-            engine::validate_storm_cast_receipts_v1(state)?;
             engine::validate_cached_cast_receipts_v1(state).map_err(|(_, error)| error)?;
         } else {
             engine::validate_restored_cast_receipts_v1(state).map_err(|(_, error)| error)?;

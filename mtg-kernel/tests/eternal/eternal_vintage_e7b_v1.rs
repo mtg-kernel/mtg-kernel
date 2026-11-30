@@ -1448,6 +1448,7 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
             state.objects.get_mut(cultivator).controller = P1;
             state.active_player = P1;
             state.priority_player = P1;
+            assert!(mtg_kernel::trigger::collect_and_process(&mut state).is_empty());
         }
         pool(&mut state, caster, &[ManaColor::G], 0);
         let library = state.players[caster.index()].library.len();
