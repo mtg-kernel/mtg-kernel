@@ -3995,7 +3995,6 @@ fn validate_spell_source_contract_fields_inner(
         || contract.controller != item.controller
         || contract.zone != Zone::Stack
         || contract.zone != source.zone
-        || source.v4.ceased_prepare_cast_v1.is_some()
         || contract.zone_change_count != source.zone_change_count
         || contract.spell_copy_origin != source.spell_copy_origin
         || contract.spell_cast_origin != source.v4.spell_cast_origin
@@ -5257,14 +5256,24 @@ fn detached_cast_publication_v1(
     Ok(receipt)
 }
 
+fn prepare_departures_v1(state: &GameState, cast: StackItemId) -> impl Iterator<Item = usize> + '_ {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::PrepareCopyCeasedV1])
+        .filter_map(move |(at, event)| match event {
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } if *stack_item_id == cast => {
+                Some(at)
+            }
+            _ => None,
+        })
+}
+
 fn ceased_prepare_cast_v1(
     state: &GameState,
     object: ObjectId,
     source: &crate::state::GameObject,
 ) -> Result<bool, String> {
-    let Some(ceased_cast) = source.v4.ceased_prepare_cast_v1 else {
-        return Ok(false);
-    };
     // Prepare is a generated spell-copy cast from a fresh exile object.
     // Its departure leaves no ZoneChange, so authenticate its saved stamp
     // against the original publication and the exact Prepare incarnation.
@@ -5279,7 +5288,7 @@ fn ceased_prepare_cast_v1(
         finalized_method: Some(CastMethodV4::Normal),
     }) = source.v4.spell_cast_origin
     else {
-        return Err("ceased Prepare copy lost its cast origin".into());
+        return Ok(false);
     };
     if !crate::eternal_vintage_e7b_v1::is_prepare_spell_definition(source.card_def)
         || source.spell_copy_origin.is_some()
@@ -5287,12 +5296,19 @@ fn ceased_prepare_cast_v1(
         || crate::eternal_vintage_e7b_v1::is_prepare_copy(state, object)
         || object_in_any_zone_list(state, object)
     {
-        return Err("ceased Prepare copy has an inconsistent incarnation".into());
+        return Ok(false);
     }
     let receipt = detached_cast_publication_v1(state, object)?;
+    let mut departures = prepare_departures_v1(state, receipt.stack_item_id);
+    let Some(ceased_at) = departures.next() else {
+        return Ok(false);
+    };
+    if departures.next().is_some() || (ceased_at as u64) <= receipt.spell_cast_history_index {
+        return Err("Prepare copy departure does not follow its exact cast".into());
+    }
     if receipt.controller != holder
-        || receipt.stack_item_id != ceased_cast
-        || authenticated_cast_receipt_for_source(state, object, holder, ceased_cast)?.is_none()
+        || authenticated_cast_receipt_for_source(state, object, holder, receipt.stack_item_id)?
+            .is_none()
     {
         return Err("ceased Prepare copy lost its original cast publication".into());
     }
@@ -5461,13 +5477,19 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         .filter(|item| item.kind == StackItemKind::Spell)
     {
         validate_spell_stack_source(state, item).map_err(|error| (item.source, error))?;
+        if prepare_departures_v1(state, item.v4.stack_item_id)
+            .next()
+            .is_some()
+        {
+            return Err((
+                item.source,
+                "a ceased Prepare copy still has a spell row".into(),
+            ));
+        }
     }
 
     for (object, source) in state.objects.iter() {
         if source.zone != Zone::Stack {
-            if source.v4.ceased_prepare_cast_v1.is_some() {
-                return Err((object, "ceased Prepare copy is in an ordinary zone".into()));
-            }
             continue;
         }
         if state
@@ -25461,7 +25483,12 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
                 return Err("the virtual spell copy could not cease to exist".to_string());
             }
             crate::eternal_vintage_e7b_v1::forget_prepare_copy(state, source);
-            state.objects.get_mut(source).v4.ceased_prepare_cast_v1 = prepare_cast;
+            if let Some(stack_item_id) = prepare_cast {
+                state
+                    .engine
+                    .event_history
+                    .push(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id });
+            }
         }
     }
     crate::faebloom_trick_v43::record_departure(

@@ -1454,6 +1454,7 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
         cast(&mut state, enroot, &[]);
         next(&mut state);
         assert_eq!(state.objects.get(enroot).owner, P0);
+        let cast_id = state.stack.last().unwrap().v4.stack_item_id;
         assert_eq!(
             state.players[caster.index()].spells_cast_this_turn,
             1 + u16::from(caster == P0),
@@ -1500,6 +1501,21 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
         let prepare = &state.eternal_v1.as_ref().unwrap().e7b;
         assert!(prepare.prepared.is_empty());
         assert!(prepare.prepare_copies.is_empty());
+
+        let mut without_departure = state.clone();
+        let history = &mut without_departure.engine.event_history;
+        let before = history.len();
+        history.retain(|event| {
+            !matches!(event, CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } if *stack_item_id == cast_id)
+        });
+        assert_eq!(history.len() + 1, before);
+        let mut without_departure =
+            serde_json::from_slice(&serde_json::to_vec(&without_departure).unwrap()).unwrap();
+        assert!(matches!(
+            engine::advance_until_decision(&mut without_departure),
+            Decision::Halted { mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == enroot
+        ));
 
         let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert_eq!(next(&mut restored), next(&mut state));

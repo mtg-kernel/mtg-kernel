@@ -2359,6 +2359,10 @@ pub enum CommittedEvent {
     PaidCostCardCastAbortedV1 {
         restored: crate::effect::EffectObjectBinding,
     },
+    /// An Eternal Prepare cast ceased without moving its arena object.
+    PrepareCopyCeasedV1 {
+        stack_item_id: StackItemId,
+    },
 }
 
 pub use crate::fixed_source_damage_v3::OutcomeV3 as FixedDamageOutcomeV3;
