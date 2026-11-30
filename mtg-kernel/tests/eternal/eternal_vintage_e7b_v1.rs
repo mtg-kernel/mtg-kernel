@@ -1422,14 +1422,15 @@ fn sailors_bane_ignores_prepared_spell_copies_in_exile() {
 
 #[test]
 fn prepared_spell_copies_cease_when_removed_from_the_stack() {
-    for (response, colors, generic) in [
-        ("Counterspell", [ManaColor::U, ManaColor::U], 0),
-        ("No More Lies", [ManaColor::W, ManaColor::U], 0),
-        ("Mindbreak Trap", [ManaColor::U, ManaColor::U], 2),
+    for (caster, response, colors, generic) in [
+        (P0, "Counterspell", [ManaColor::U, ManaColor::U], 0),
+        (P0, "No More Lies", [ManaColor::W, ManaColor::U], 0),
+        (P0, "Mindbreak Trap", [ManaColor::U, ManaColor::U], 2),
+        (P1, "Counterspell", [ManaColor::U, ManaColor::U], 0),
     ] {
         let mut state = islands();
         let cultivator = put(&mut state, P0, "Carnivorous Cultivator", Zone::Hand);
-        let response = put(&mut state, P1, response, Zone::Hand);
+        let response = put(&mut state, caster.opponent(), response, Zone::Hand);
         pool(&mut state, P0, &[ManaColor::G], 1);
         cast(&mut state, cultivator, &[]);
         settled(&mut state);
@@ -1439,23 +1440,39 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
             .find(|&&id| name_of(&state, id) == "Enroot")
             .expect("prepared Enroot copy");
 
-        pool(&mut state, P0, &[ManaColor::G], 0);
-        let library = state.players[0].library.len();
+        if caster == P1 {
+            // A control change moves the permission to the new controller,
+            // while the generated spell's owner remains its original creator.
+            state.players[0].battlefield.retain(|&id| id != cultivator);
+            state.players[1].battlefield.push(cultivator);
+            state.objects.get_mut(cultivator).controller = P1;
+            state.active_player = P1;
+            state.priority_player = P1;
+        }
+        pool(&mut state, caster, &[ManaColor::G], 0);
+        let library = state.players[caster.index()].library.len();
         cast(&mut state, enroot, &[]);
         next(&mut state);
-        assert_eq!(state.players[0].spells_cast_this_turn, 2);
+        assert_eq!(state.objects.get(enroot).owner, P0);
+        assert_eq!(
+            state.players[caster.index()].spells_cast_this_turn,
+            1 + u16::from(caster == P0),
+        );
         act(&mut state, Action::Pass);
-        pool(&mut state, P1, &colors, generic);
+        pool(&mut state, caster.opponent(), &colors, generic);
         cast(&mut state, response, &[Target::Object(enroot)]);
         settle_first(&mut state);
 
-        assert_eq!(state.players[0].library.len(), library);
-        assert!(!state.players[0].graveyard.contains(&enroot));
+        assert_eq!(state.players[caster.index()].library.len(), library);
+        assert!(state
+            .players
+            .iter()
+            .all(|player| !player.graveyard.contains(&enroot)));
         assert!(!state.exile.contains(&enroot));
         assert!(state.stack.is_empty());
         assert!(state.engine.event_history.iter().any(|event| matches!(
             event,
-            CommittedEvent::SpellCast { spell, controller: P0 } if *spell == enroot
+            CommittedEvent::SpellCast { spell, controller } if *spell == enroot && *controller == caster
         )));
         assert!(!state.engine.event_history.iter().any(|event| matches!(
             event,

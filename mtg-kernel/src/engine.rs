@@ -5283,7 +5283,6 @@ fn ceased_prepare_cast_v1(
     };
     if !crate::eternal_vintage_e7b_v1::is_prepare_spell_definition(source.card_def)
         || source.spell_copy_origin.is_some()
-        || source.owner != holder
         || source.zone_change_count != 1
         || crate::eternal_vintage_e7b_v1::is_prepare_copy(state, object)
         || object_in_any_zone_list(state, object)
