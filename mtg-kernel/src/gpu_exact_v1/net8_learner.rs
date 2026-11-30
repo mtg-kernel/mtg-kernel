@@ -458,6 +458,9 @@ pub(crate) fn device_gradients(
         &mut buffers.forward,
     )?;
     let verify = timing::host(Phase::Verify);
+    if outputs.len() != substeps.len() {
+        return Err("GPU forward output count differs from the CPU tape".into());
+    }
     for (index, (output, substep)) in outputs.iter().zip(substeps).enumerate() {
         let same = output.value.to_bits() == substep.value.to_bits()
             && output.logits.len() == substep.logits.len()
