@@ -157,7 +157,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
     match args {
         [mode, request, expected, progress] if mode == "worker" => {
             let bytes = read_request(Path::new(request))?;
-            if hex::encode(Sha256::digest(&bytes)) != expected.to_string_lossy() {
+            if format!("{:x}", Sha256::digest(&bytes)) != expected.to_string_lossy() {
                 return Err("T13 worker request SHA-256 mismatch".into());
             }
             play_part_v1(&bytes, Path::new(progress), io::stdout().lock())
