@@ -750,3 +750,7 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
         .unwrap();
     }
 }
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "flat_v9_live_guard_tests.rs"]
+mod live_guards;
