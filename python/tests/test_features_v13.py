@@ -42,6 +42,17 @@ def staged(count: int, prefix: list[int]) -> tuple[dict, list[dict]]:
     return obs, actions
 
 
+def freeze_pending_sources(obs: dict, actions: list[dict], *sources: dict) -> list[dict]:
+    pending = obs["projection"]["engine_context"]["pending_triggers"]
+    history = obs["extensions"]["historical_public_sources"]
+    for position, source in enumerate(sources):
+        pending[position]["source"] = None
+        actions[position]["semantic"]["source"] = source
+        history.append({"context": {"kind": "pending_trigger", "position": position},
+                        "source": source, "stack_item_kind": "triggered_ability"})
+    return history
+
+
 class SuccessorTests(unittest.TestCase):
     def test_frozen_v7_source_and_identity(self):
         descriptor = json.loads((ROOT / "data/flat_policy_v7/feature_contract_v7.json").read_text())
@@ -137,15 +148,9 @@ class SuccessorTests(unittest.TestCase):
 
     def test_hidden_trigger_sources_are_authorized_by_position(self):
         obs, actions = staged(8, [])
-        pending = obs["projection"]["engine_context"]["pending_triggers"]
-        visible = pending[0]["source"]
+        visible = actions[0]["semantic"]["source"]
         detached = {**visible, "arena_id": 1000}
-        history = obs["extensions"]["historical_public_sources"]
-        for index in (0, 1):
-            pending[index]["source"] = None
-            actions[index]["semantic"]["source"] = detached
-            history.append({"context": {"kind": "pending_trigger", "position": index},
-                            "source": detached, "stack_item_kind": "triggered_ability"})
+        history = freeze_pending_sources(obs, actions, detached, detached)
 
         encoded = v13.encode_decision(obs, actions)
         first, second = encoded.action_ref_node_indices[:2].tolist()
@@ -167,6 +172,42 @@ class SuccessorTests(unittest.TestCase):
             v13.encode_decision(obs, actions)
         history.pop()
         with self.assertRaisesRegex(v13.FeatureSchemaError, "exact source record"):
+            v13.encode_decision(obs, actions)
+
+    def test_frozen_trigger_incarnation_rejects_conflicting_frozen_and_observed_identity(self):
+        for field, changed in (("card_db_id", 0), ("owner", "p1"), ("zone", "Graveyard")):
+            for against in ("frozen", "observed"):
+                with self.subTest(field=field, against=against):
+                    obs, actions = staged(8, [])
+                    source = actions[0]["semantic"]["source"]
+                    self.assertNotEqual(source[field], changed)
+                    if against == "frozen":
+                        detached = {**source, "arena_id": 1000}
+                        freeze_pending_sources(obs, actions, detached, {**detached, field: changed})
+                    else:
+                        conflict = {**source, field: changed}
+                        freeze_pending_sources(obs, actions, conflict, conflict)
+                    with self.assertRaisesRegex(v13.FeatureSchemaError, "immutable facts of the same incarnation"):
+                        v13.encode_decision(obs, actions)
+
+    def test_frozen_trigger_incarnation_preserves_historical_controller_differences(self):
+        obs, actions = staged(8, [])
+        source = actions[0]["semantic"]["source"]
+        freeze_pending_sources(obs, actions, source, {**source, "controller": "p1"})
+        encoded = v13.encode_decision(obs, actions)
+        frozen_first, frozen_second, live = encoded.action_ref_node_indices[:3].tolist()
+        self.assertEqual(len({frozen_first, frozen_second, live}), 3)
+        self.assertEqual(encoded.object_card_ids[[frozen_first, frozen_second, live]].tolist(),
+                         [encoded.object_card_ids[live].item()] * 3)
+
+    def test_frozen_trigger_incarnation_checks_observed_fields_before_sanitization(self):
+        obs, actions = staged(8, [])
+        source = {**actions[0]["semantic"]["source"], "arena_id": 1000}
+        freeze_pending_sources(obs, actions, source)
+        obs["projection"]["engine_context"]["planeswalkers"] = [
+            {"permanent": {**source, "card_db_id": 0}, "loyalty": 1},
+        ]
+        with self.assertRaisesRegex(v13.FeatureSchemaError, "immutable facts of the same incarnation"):
             v13.encode_decision(obs, actions)
 
     def test_substep_metadata_must_use_integer_types(self):

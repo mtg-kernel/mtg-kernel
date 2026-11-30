@@ -54,6 +54,7 @@ def feature_contract_fingerprint() -> str:
         "hidden_trigger_source": base.HISTORICAL_PUBLIC_SOURCE_V7.describe(),
         "known_trigger_source": _KNOWN_SOURCE_ROW.describe(),
         "source_authority": "exact visible source, known card binding, or frozen record at that position",
+        "frozen_source_identity": "card id, owner, and zone agree for an arena id and generation across references; controller may vary",
         "substeps": "integer index and count agree with the complete occurrence group",
         "operational": "each action binds the same exact ordered occurrence prefix",
     })
@@ -99,6 +100,19 @@ def _pending_trigger_sources(observation: dict[str, Any]) -> dict[int, dict[str,
         hidden[position] = record["source"]
         previous = position
     return hidden
+
+
+def _validate_frozen_trigger_incarnations(
+    observation: dict[str, Any], hidden: dict[int, dict[str, Any]],
+) -> None:
+    identities = {base._stable_key(ref): base._historical_stack_target_identity(ref)
+                  for ref in hidden.values()}
+    # Include all frozen records and observed references, even in fields the
+    # predecessor strips. Controller is mutable within one incarnation.
+    for ref in base._iter_card_refs(observation):
+        expected = identities.get(base._stable_key(ref))
+        if expected is not None and expected != base._historical_stack_target_identity(ref):
+            raise FeatureSchemaError("frozen trigger source changes immutable facts of the same incarnation")
 
 
 def _staged_menu(
@@ -221,6 +235,8 @@ def _encode_pending_trigger_nodes(
 def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -> EncodedDecision:
     hidden = _pending_trigger_sources(observation)
     actor, count, prefix, sources = _staged_menu(observation, actions, hidden)
+    if hidden:
+        _validate_frozen_trigger_incarnations(observation, hidden)
     length = len(prefix)
     # The predecessor's presentation check knows only one-step surface menus.
     # Substeps are operational fields. Use its unchanged state/object encoder
