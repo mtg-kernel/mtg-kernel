@@ -17001,6 +17001,19 @@ fn advance_until_decision_unaudited(state: &mut GameState) -> Decision {
 }
 
 fn advance_until_decision_historical(state: &mut GameState) -> Decision {
+    // Some of the general validators also authenticate a linked checkpoint
+    // for their own authority. Settle the driver's replay before any of
+    // those read-only checks can refuse the retained menu.
+    let linked_decision = if crate::linked_aura_operation_v1::has_pending(state) {
+        let decision = crate::linked_aura_operation_v1::advance(state);
+        if matches!(decision, Decision::Halted { .. }) {
+            return decision;
+        }
+        Some(decision)
+    } else {
+        None
+    };
+
     if let Err(_error) = time_stop_v1::validate(state)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
@@ -17179,7 +17192,7 @@ fn advance_until_decision_historical(state: &mut GameState) -> Decision {
             return Decision::Halted { mechanic, source };
         }
     }
-    crate::linked_aura_operation_v1::advance(state)
+    linked_decision.unwrap_or_else(|| crate::linked_aura_operation_v1::advance(state))
 }
 
 pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision {
@@ -40911,12 +40924,27 @@ mod tests {
             .resize(STEP_BOUND_V1 as usize, choice.options[0]);
         let snapshot = serde_json::to_vec(&state).unwrap();
         let mut restored: GameState = serde_json::from_slice(&snapshot).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut restored.clone()),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                ..
+            }
+        ));
+
         let offered = Action::ChooseEffectOption(0);
         assert!(step(&mut restored, offered.clone()).is_err());
         assert_eq!(steps_since_decision_v1(&restored), 0);
         for _ in 0..STEP_BOUND_V1 {
             restored.engine.event_history.note_step_v1();
         }
+        assert!(matches!(
+            advance_until_decision(&mut restored.clone()),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                ..
+            }
+        ));
         assert!(step(&mut restored, Action::FinishEffectSelection).is_err());
         assert_eq!(steps_since_decision_v1(&restored), STEP_BOUND_V1);
         step(&mut restored, offered).unwrap();
