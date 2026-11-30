@@ -31299,23 +31299,23 @@ fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
     Ok(())
 }
 
-fn step_after_linked_validation(
-    state: &mut GameState,
-    action: Action,
-    linked: Option<crate::linked_aura_operation_v1::ValidatedAnswer>,
-) -> Result<(), String> {
-    if linked.is_some() {
-        crate::linked_aura_operation_v1::preflight_with_validated_checkpoint(state, |state| {
-            validate_driver_step_preflight(state)
-        })?;
-    } else {
-        validate_driver_step_preflight(state)?;
-    }
+enum DriverStepRouteV1 {
+    EternalOpening,
+    Leyline,
+    NativeCombat,
+    Linked,
+}
+
+/// Read-only refusals and route selection before an answer applies. With a
+/// linked checkpoint they run in its authenticated scope, which ends before
+/// the selected route changes the world.
+fn driver_step_route(state: &GameState) -> Result<DriverStepRouteV1, String> {
+    validate_driver_step_preflight(state)?;
     if crate::eternal_opening_v1::owns_action(state) {
-        return crate::eternal_opening_v1::answer(state, action);
+        return Ok(DriverStepRouteV1::EternalOpening);
     }
     if state.leyline_opening_v1.is_some() {
-        return crate::leyline_axe_v1::answer(state, action);
+        return Ok(DriverStepRouteV1::Leyline);
     }
     if !crate::eternal_opening_v1::enabled(state)
         && crate::leyline_axe_v1::requires_initial_advance(state)?
@@ -31324,30 +31324,45 @@ fn step_after_linked_validation(
     }
     if crate::twinflame_tyrant_v1::combat::has_pending(state) {
         if crate::drake_hatcher_v1::custody::relevant(state) {
-            return crate::linked_aura_operation_v1::apply_step(state, action, linked);
+            return Ok(DriverStepRouteV1::Linked);
         }
-        let check = |state: &mut GameState| {
-            crate::heraldic_banner_v1::validate_state(state)?;
-            event::validate_exile_if_dies_replacements(state).map_err(|source| {
-                format!("invalid exile-if-dies replacement authority for {source:?}")
-            })?;
-            effect::validate_pending_effect_choice(state)
-        };
-        if linked.is_some() {
-            crate::linked_aura_operation_v1::preflight_with_validated_checkpoint(state, check)?;
-        } else {
-            check(state)?;
-        }
-        return match action {
+        crate::heraldic_banner_v1::validate_state(state)?;
+        event::validate_exile_if_dies_replacements(state).map_err(|source| {
+            format!("invalid exile-if-dies replacement authority for {source:?}")
+        })?;
+        effect::validate_pending_effect_choice(state)?;
+        return Ok(DriverStepRouteV1::NativeCombat);
+    }
+    event::validate_exile_if_dies_replacements(state)
+        .map_err(|source| format!("invalid exile-if-dies replacement authority for {source:?}"))?;
+    Ok(DriverStepRouteV1::Linked)
+}
+
+fn step_after_linked_validation(
+    state: &mut GameState,
+    action: Action,
+    linked: Option<crate::linked_aura_operation_v1::ValidatedAnswer>,
+) -> Result<(), String> {
+    let route = if linked.is_some() {
+        crate::linked_aura_operation_v1::preflight_with_validated_checkpoint(state, |state| {
+            driver_step_route(state)
+        })?
+    } else {
+        driver_step_route(state)?
+    };
+    match route {
+        DriverStepRouteV1::EternalOpening => crate::eternal_opening_v1::answer(state, action),
+        DriverStepRouteV1::Leyline => crate::leyline_axe_v1::answer(state, action),
+        DriverStepRouteV1::NativeCombat => match action {
             Action::ChooseEffectOption(index) => {
                 crate::twinflame_tyrant_v1::combat::answer(state, index)
             }
             _ => Err("only the actual combat replacement/allocation menu may be answered".into()),
-        };
+        },
+        DriverStepRouteV1::Linked => {
+            crate::linked_aura_operation_v1::apply_step(state, action, linked)
+        }
     }
-    event::validate_exile_if_dies_replacements(state)
-        .map_err(|source| format!("invalid exile-if-dies replacement authority for {source:?}"))?;
-    crate::linked_aura_operation_v1::apply_step(state, action, linked)
 }
 
 pub(crate) fn step_without_linked_aura_v1(

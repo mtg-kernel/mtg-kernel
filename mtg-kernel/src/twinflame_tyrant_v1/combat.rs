@@ -1,6 +1,6 @@
 //! Stackless combat replacement ordering. Only the actual engine wave can publish.
 use crate::effect::crystal_prevention_v1::{BatchDamageV2, BatchOutcomeV2, ChoiceV1, PreventionV1};
-use crate::engine::{CombatState, Decision};
+use crate::engine::{Action, CombatState, Decision};
 use crate::event::{
     ActiveReplacement, CommittedEvent as E, DamageProposed, ProposedEvent, ReplacementEffectKind,
 };
@@ -345,6 +345,31 @@ fn survivors(outcomes: &[BatchOutcomeV2]) -> Result<Vec<ProposedEvent>, String> 
 }
 pub(crate) fn has_pending(state: &GameState) -> bool {
     state.engine.twinflame_combat_v38.0.is_some()
+}
+/// The driver answers this owner itself unless Drake custody routes the
+/// combat answer through the linked operation.
+pub(crate) fn native_route(state: &GameState) -> bool {
+    has_pending(state) && !crate::drake_hatcher_v1::custody::relevant(state)
+}
+/// Read the saved owner without building a decision or narrowing a menu
+/// length. Admission is bounded by the saved width (a replacement packet's
+/// options, else the packets still waiting); `answer` applies the exact menu
+/// after authentication. An index a malformed owner cannot resolve stays
+/// admitted, so the authentication that follows refuses the owner itself.
+pub(crate) fn saved_menu_offers(state: &GameState, action: &Action) -> bool {
+    let (Some(pending), Action::ChooseEffectOption(index)) =
+        (state.engine.twinflame_combat_v38.0.as_ref(), action)
+    else {
+        return false;
+    };
+    let index = usize::from(*index);
+    match pending.selected {
+        Some(at) => pending
+            .packets
+            .get(at)
+            .is_none_or(|packet| index < packet.options.len()),
+        None => index < pending.remaining.len(),
+    }
 }
 pub(crate) fn shield_is_owned(state: &GameState, replacement: &ActiveReplacement) -> bool {
     state

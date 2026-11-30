@@ -375,6 +375,341 @@ fn completed_actual_payment_and_draw_inputs_cannot_omit_real_outputs_or_fake_sou
     }
 }
 
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+/// A padded native host menu settles the metered authentication at the
+/// first crossing, with the typed halt already established.
+#[inline(never)]
+fn padded_native_host_menu_crosses_at_the_first_charge(checkpoint: &[u8], host: ObjectId) {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+    let mut padded: GameState = serde_json::from_slice(checkpoint).unwrap();
+    let choice = &mut padded
+        .engine
+        .linked_aura_operation_v1
+        .pending
+        .as_mut()
+        .expect("native linked Aura owner")
+        .choice;
+    let offered = *choice
+        .original_candidates
+        .iter()
+        .find(|binding| binding.object == host)
+        .expect("native Aura host");
+    choice
+        .original_candidates
+        .resize(STEP_BOUND_V1 as usize, offered);
+    let mut padded: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&padded).unwrap()).unwrap();
+    let answer = Action::ChooseEffectTarget(crate::state::Target::Object(host));
+    assert!(engine::step(&mut padded, answer.clone()).is_err());
+    assert_eq!(steps_since_decision_v1(&padded), 0);
+    let mut budget = padded.engine.event_history.step_budget_v1();
+    budget.steps = STEP_BOUND_V1;
+    padded.engine.event_history.set_step_budget_v1(budget);
+    engine::step(&mut padded, answer).unwrap();
+    // The first charge of the metered authentication crosses the
+    // bound, and the replay settles there: no further replay work is
+    // charged, and the typed halt is already established.
+    let crossed = padded.engine.event_history.step_budget_v1();
+    assert_eq!(crossed.steps, STEP_BOUND_V1 + 1);
+    let source = crossed.halt_source.expect("crossing records its halt");
+    assert_eq!(
+        padded.engine.halted,
+        Some((engine::UnsupportedMechanic::StepBoundExceeded, source))
+    );
+    assert_eq!(
+        engine::advance_until_decision(&mut padded),
+        Decision::Halted {
+            mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+            source,
+        }
+    );
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[inline(never)]
+fn exact_budget_native_host_application(checkpoint: &[u8], host: ObjectId) {
+    // Exact-budget native host application. The answer's read-only
+    // checks reuse its metered authentication, so no reconstruction
+    // of the live world runs outside the meter.
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+    let answer = Action::ChooseEffectTarget(crate::state::Target::Object(host));
+    let mut control: GameState = serde_json::from_slice(checkpoint).unwrap();
+    crate::linked_aura_operation_v1::take_unmetered_rebuilds_v1();
+    assert!(matches!(
+        engine::advance_until_decision(&mut control.clone()),
+        Decision::ChooseEffectTargets { .. }
+    ));
+    assert_eq!(
+        crate::linked_aura_operation_v1::take_unmetered_rebuilds_v1(),
+        0
+    );
+    engine::step(&mut control, answer.clone()).unwrap();
+    assert_eq!(
+        crate::linked_aura_operation_v1::take_unmetered_rebuilds_v1(),
+        0
+    );
+    let answer_steps = steps_since_decision_v1(&control);
+    assert!((1..STEP_BOUND_V1).contains(&answer_steps));
+    for prior_steps in [
+        STEP_BOUND_V1 - answer_steps,
+        STEP_BOUND_V1 + 1 - answer_steps,
+    ] {
+        let mut branch: GameState = serde_json::from_slice(checkpoint).unwrap();
+        let mut budget = branch.engine.event_history.step_budget_v1();
+        budget.steps = prior_steps;
+        branch.engine.event_history.set_step_budget_v1(budget);
+        engine::step(&mut branch, answer.clone()).unwrap();
+        assert_eq!(
+            crate::linked_aura_operation_v1::take_unmetered_rebuilds_v1(),
+            0
+        );
+        if prior_steps + answer_steps == STEP_BOUND_V1 {
+            assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1);
+            assert!(branch.engine.halted.is_none());
+            assert_eq!(branch, control);
+        } else {
+            assert!(steps_since_decision_v1(&branch) > STEP_BOUND_V1);
+            assert!(matches!(
+                branch.engine.halted,
+                Some((engine::UnsupportedMechanic::StepBoundExceeded, _))
+            ));
+            assert!(matches!(
+                engine::advance_until_decision(&mut branch),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[inline(never)]
+fn coexisting_native_combat_menu_routes_before_linked_membership(
+    checkpoint: &[u8],
+    actor: PlayerId,
+    hunter: ObjectId,
+    host: ObjectId,
+) {
+    for width in [2, crate::step_bound_v1::STEP_BOUND_V1 as usize] {
+        // A native combat owner coexisting with the linked host checkpoint.
+        // The driver exposes the combat menu first, so step reads that
+        // menu, not the host menu, and still authenticates the checkpoint
+        // under the meter before any combat answer applies. The graft is
+        // outside the checkpoint's captured world, so authentication
+        // refuses it, the same as advance.
+        use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+        use crate::twinflame_tyrant_v1::combat;
+        let mut coexisting: GameState = serde_json::from_slice(checkpoint).unwrap();
+        let packet = crate::effect::crystal_prevention_v1::ChoiceV1 {
+            source: hunter,
+            historical_source: None,
+            niv_damage_origin_v1: None,
+            batch: None,
+            creature_power: None,
+            target: crate::state::Target::Player(actor.opponent()),
+            original_amount: 1,
+            remaining_amount: 1,
+            touched: Vec::new(),
+            chooser: actor,
+            path: Vec::new(),
+            options: vec![
+                crate::effect::crystal_prevention_v1::PreventionV1::Multiplier(
+                    AbilitySourceContractV4::capture(&coexisting, hunter),
+                );
+                width
+            ],
+            remaining_frames: Vec::new(),
+            applied_multipliers: Default::default(),
+        };
+        coexisting.engine.twinflame_combat_v38.0 = Some(combat::PendingV38 {
+            publication: 0,
+            latest: 0,
+            remaining: vec![0],
+            selected: Some(0),
+            packets: vec![packet],
+            outcomes: vec![crate::effect::crystal_prevention_v1::BatchOutcomeV2::Waiting],
+            shields: Vec::new(),
+        });
+        let coexisting: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&coexisting).unwrap()).unwrap();
+        assert!(crate::linked_aura_operation_v1::has_pending(&coexisting));
+        assert!(combat::native_route(&coexisting));
+        let last = u16::try_from(width - 1).unwrap();
+        for prior_steps in [0, STEP_BOUND_V1] {
+            let mut at_boundary = coexisting.clone();
+            let mut budget = at_boundary.engine.event_history.step_budget_v1();
+            budget.steps = prior_steps;
+            at_boundary.engine.event_history.set_step_budget_v1(budget);
+            let budget = at_boundary.engine.event_history.step_budget_v1();
+            // Answers outside the saved combat width, including the
+            // host target, are refused before any metered work.
+            let mut outside = vec![Action::ChooseEffectTarget(crate::state::Target::Object(
+                host,
+            ))];
+            if let Some(index) = last.checked_add(1) {
+                outside.push(Action::ChooseEffectOption(index));
+            }
+            for action in outside {
+                let mut branch = at_boundary.clone();
+                assert_eq!(
+                    engine::step(&mut branch, action).unwrap_err(),
+                    "answer is outside the current combat menu"
+                );
+                assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
+                assert_eq!(branch, at_boundary);
+            }
+            for index in [0, last] {
+                let mut branch = at_boundary.clone();
+                let mut advanced = at_boundary.clone();
+                let decision = engine::advance_until_decision(&mut advanced);
+                if prior_steps == 0 {
+                    assert_ne!(
+                        engine::step(&mut branch, Action::ChooseEffectOption(index)).unwrap_err(),
+                        "answer is outside the current linked operation menu"
+                    );
+                    assert_eq!(steps_since_decision_v1(&branch), 0);
+                    assert_eq!(branch, at_boundary);
+                    assert!(matches!(
+                        decision,
+                        Decision::Halted {
+                            mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                            ..
+                        }
+                    ));
+                } else {
+                    // Authentication crosses first: the typed bound halt,
+                    // not a narrowed combat menu or a membership refusal.
+                    engine::step(&mut branch, Action::ChooseEffectOption(index)).unwrap();
+                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                    let source = branch
+                        .engine
+                        .event_history
+                        .step_budget_v1()
+                        .halt_source
+                        .expect("crossing records its halt");
+                    assert_eq!(
+                        branch.engine.halted,
+                        Some((engine::UnsupportedMechanic::StepBoundExceeded, source))
+                    );
+                    assert_eq!(
+                        decision,
+                        Decision::Halted {
+                            mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                            source,
+                        }
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+/// The live typed copied Banishing source checkpoint and its saved bytes:
+/// (state, checkpoint, banishing, aura, host, hunter). Kept out of the test
+/// body so its setup locals do not stay on the stack under later answers.
+#[inline(never)]
+fn typed_copied_banishing_checkpoint(
+    actor: PlayerId,
+) -> (GameState, Vec<u8>, ObjectId, ObjectId, ObjectId, ObjectId) {
+    use crate::effect::ExecCtx;
+    use crate::state::ObjectLinkV4;
+    let (mut state, banishing, aura, host) = crate::banishing_light_v1::tests::linked_aura(actor);
+    // Genuine typed Aegis copy setup, with physical registered operands.
+    // This is not a claim of a printed mixed-catalog Longbow copy spell.
+    let attachment = put(&mut state, actor, "Viridian Longbow", Zone::Battlefield);
+    let donor = put(&mut state, actor, "Llanowar Elves", Zone::Hand);
+    crate::event::propose_and_commit(
+        &mut state,
+        crate::event::ProposedEvent::zone_change(donor, Zone::Exile),
+    );
+    let generation = state.objects.get(banishing).zone_change_count;
+    state
+        .attach_object_exact(attachment, 0, banishing, generation)
+        .unwrap();
+    let attachment_source = AbilitySourceContractV4::capture(&state, attachment);
+    state.objects.get_mut(donor).v4.exiled_by = Some(ObjectLinkV4 {
+        object: attachment,
+        zone_change_count: attachment_source.zone_change_count,
+    });
+    let mut copy_ctx = ExecCtx::no_targets(attachment, actor);
+    copy_ctx.ability_source_contract = Some(attachment_source);
+    let host_binding = ObjectLinkV4 {
+        object: banishing,
+        zone_change_count: generation,
+    };
+    let timestamp = state.objects.get(attachment).v4.layer_timestamp.unwrap();
+    let chosen = EffectObjectBinding {
+        object: donor,
+        expected_zone: Zone::Exile,
+        expected_zone_change_count: state.objects.get(donor).zone_change_count,
+    };
+    assert!(crate::standard_cards_v1::aegis_copy_candidates(
+        &state,
+        &copy_ctx,
+        host_binding,
+        timestamp
+    )
+    .contains(&chosen));
+    crate::standard_cards_v1::apply_aegis_copy(
+        &mut state,
+        &copy_ctx,
+        host_binding,
+        timestamp,
+        chosen,
+    );
+    assert!(crate::engine::object_has_type(
+        &state,
+        banishing,
+        crate::card_def::CardType::Creature
+    ));
+    assert!(crate::standard_cards_v1::had_card_def(
+        &state,
+        banishing,
+        generation,
+        crate::card_def::card_id_by_name("Banishing Light").unwrap()
+    ));
+    let hunter = put(&mut state, actor, "High-Society Hunter", Zone::Battlefield);
+    put(&mut state, actor, "Forest", Zone::Hand);
+    state.step = crate::state::Step::DeclareAttackers;
+    engine::step(&mut state, Action::DeclareAttackers(vec![hunter])).unwrap();
+    menu(&mut state);
+    engine::step(
+        &mut state,
+        Action::ChooseEffectTarget(crate::state::Target::Object(banishing)),
+    )
+    .unwrap();
+    assert!(
+        matches!(engine::advance_until_decision(&mut state),Decision::ChooseEffectTargets{player,source,ref legal_targets,..}if player==actor.opponent() && source==aura && legal_targets.contains(&crate::state::Target::Object(host)))
+    );
+    validate(&state).unwrap();
+    assert!(crate::linked_aura_operation_v1::has_pending(&state));
+    assert!(state.engine.event_history.iter().any(|event|matches!(event,CommittedEvent::HighSocietyHunterJournalV45{journal}if matches!(journal.as_ref(),JournalV45::CostInput{..}))));
+    assert!(!state.engine.event_history.iter().any(|event|matches!(event,CommittedEvent::HighSocietyHunterJournalV45{journal}if matches!(journal.as_ref(),JournalV45::CostOperation{..}))));
+    let checkpoint = serde_json::to_vec(&state).unwrap();
+    let mut bad: GameState = serde_json::from_slice(&checkpoint).unwrap();
+    bad.engine.linked_aura_operation_v1 = Default::default();
+    readonly_refusal(
+        &bad,
+        Action::ChooseEffectTarget(crate::state::Target::Object(host)),
+    );
+    (state, checkpoint, banishing, aura, host, hunter)
+}
+
 #[test]
 #[cfg(all(
     feature = "limited-fdn-fixtures",
@@ -382,125 +717,10 @@ fn completed_actual_payment_and_draw_inputs_cannot_omit_real_outputs_or_fake_sou
 ))]
 fn genuine_sacrifice_of_typed_copied_banishing_source_keeps_linked_attachment_owner_until_completion(
 ) {
-    use crate::effect::ExecCtx;
     use crate::state::ObjectLinkV4;
     for actor in [PlayerId::P0, PlayerId::P1] {
-        let (mut state, banishing, aura, host) =
-            crate::banishing_light_v1::tests::linked_aura(actor);
-        // Genuine typed Aegis copy setup, with physical registered operands.
-        // This is not a claim of a printed mixed-catalog Longbow copy spell.
-        let attachment = put(&mut state, actor, "Viridian Longbow", Zone::Battlefield);
-        let donor = put(&mut state, actor, "Llanowar Elves", Zone::Hand);
-        crate::event::propose_and_commit(
-            &mut state,
-            crate::event::ProposedEvent::zone_change(donor, Zone::Exile),
-        );
-        let generation = state.objects.get(banishing).zone_change_count;
-        state
-            .attach_object_exact(attachment, 0, banishing, generation)
-            .unwrap();
-        let attachment_source = AbilitySourceContractV4::capture(&state, attachment);
-        state.objects.get_mut(donor).v4.exiled_by = Some(ObjectLinkV4 {
-            object: attachment,
-            zone_change_count: attachment_source.zone_change_count,
-        });
-        let mut copy_ctx = ExecCtx::no_targets(attachment, actor);
-        copy_ctx.ability_source_contract = Some(attachment_source);
-        let host_binding = ObjectLinkV4 {
-            object: banishing,
-            zone_change_count: generation,
-        };
-        let timestamp = state.objects.get(attachment).v4.layer_timestamp.unwrap();
-        let chosen = EffectObjectBinding {
-            object: donor,
-            expected_zone: Zone::Exile,
-            expected_zone_change_count: state.objects.get(donor).zone_change_count,
-        };
-        assert!(crate::standard_cards_v1::aegis_copy_candidates(
-            &state,
-            &copy_ctx,
-            host_binding,
-            timestamp
-        )
-        .contains(&chosen));
-        crate::standard_cards_v1::apply_aegis_copy(
-            &mut state,
-            &copy_ctx,
-            host_binding,
-            timestamp,
-            chosen,
-        );
-        assert!(crate::engine::object_has_type(
-            &state,
-            banishing,
-            crate::card_def::CardType::Creature
-        ));
-        assert!(crate::standard_cards_v1::had_card_def(
-            &state,
-            banishing,
-            generation,
-            crate::card_def::card_id_by_name("Banishing Light").unwrap()
-        ));
-        let hunter = put(&mut state, actor, "High-Society Hunter", Zone::Battlefield);
-        put(&mut state, actor, "Forest", Zone::Hand);
-        state.step = crate::state::Step::DeclareAttackers;
-        engine::step(&mut state, Action::DeclareAttackers(vec![hunter])).unwrap();
-        menu(&mut state);
-        engine::step(
-            &mut state,
-            Action::ChooseEffectTarget(crate::state::Target::Object(banishing)),
-        )
-        .unwrap();
-        assert!(
-            matches!(engine::advance_until_decision(&mut state),Decision::ChooseEffectTargets{player,source,ref legal_targets,..}if player==actor.opponent() && source==aura && legal_targets.contains(&crate::state::Target::Object(host)))
-        );
-        validate(&state).unwrap();
-        assert!(crate::linked_aura_operation_v1::has_pending(&state));
-        assert!(state.engine.event_history.iter().any(|event|matches!(event,CommittedEvent::HighSocietyHunterJournalV45{journal}if matches!(journal.as_ref(),JournalV45::CostInput{..}))));
-        assert!(!state.engine.event_history.iter().any(|event|matches!(event,CommittedEvent::HighSocietyHunterJournalV45{journal}if matches!(journal.as_ref(),JournalV45::CostOperation{..}))));
-        let checkpoint = serde_json::to_vec(&state).unwrap();
-        let mut bad: GameState = serde_json::from_slice(&checkpoint).unwrap();
-        bad.engine.linked_aura_operation_v1 = Default::default();
-        readonly_refusal(
-            &bad,
-            Action::ChooseEffectTarget(crate::state::Target::Object(host)),
-        );
-        {
-            use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
-            let mut padded: GameState = serde_json::from_slice(&checkpoint).unwrap();
-            let choice = &mut padded
-                .engine
-                .linked_aura_operation_v1
-                .pending
-                .as_mut()
-                .expect("native linked Aura owner")
-                .choice;
-            let offered = *choice
-                .original_candidates
-                .iter()
-                .find(|binding| binding.object == host)
-                .expect("native Aura host");
-            choice
-                .original_candidates
-                .resize(STEP_BOUND_V1 as usize, offered);
-            let mut padded: GameState =
-                serde_json::from_slice(&serde_json::to_vec(&padded).unwrap()).unwrap();
-            let answer = Action::ChooseEffectTarget(crate::state::Target::Object(host));
-            assert!(engine::step(&mut padded, answer.clone()).is_err());
-            assert_eq!(steps_since_decision_v1(&padded), 0);
-            let mut budget = padded.engine.event_history.step_budget_v1();
-            budget.steps = STEP_BOUND_V1;
-            padded.engine.event_history.set_step_budget_v1(budget);
-            engine::step(&mut padded, answer).unwrap();
-            assert_eq!(steps_since_decision_v1(&padded), STEP_BOUND_V1 + 1);
-            assert!(matches!(
-                engine::advance_until_decision(&mut padded),
-                Decision::Halted {
-                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
-                    ..
-                }
-            ));
-        }
+        let (mut state, checkpoint, banishing, aura, host, hunter) =
+            typed_copied_banishing_checkpoint(actor);
         let mut replay: GameState = serde_json::from_slice(&checkpoint).unwrap();
         for current in [&mut state, &mut replay] {
             engine::step(
@@ -536,6 +756,47 @@ fn genuine_sacrifice_of_typed_copied_banishing_source_keeps_linked_attachment_ow
         assert_eq!(
             serde_json::to_vec(&state).unwrap(),
             serde_json::to_vec(&replay).unwrap()
+        );
+    }
+}
+
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn step_bound_padded_native_host_menu_halts_at_the_first_crossing() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (_, checkpoint, _, _, host, _) = typed_copied_banishing_checkpoint(actor);
+        padded_native_host_menu_crosses_at_the_first_charge(&checkpoint, host);
+    }
+}
+
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn step_bound_exact_budget_native_host_application_stays_metered() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (_, checkpoint, _, _, host, _) = typed_copied_banishing_checkpoint(actor);
+        exact_budget_native_host_application(&checkpoint, host);
+    }
+}
+
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn step_bound_coexisting_native_combat_menu_routes_before_linked_membership() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (_, checkpoint, _, _, host, hunter) = typed_copied_banishing_checkpoint(actor);
+        coexisting_native_combat_menu_routes_before_linked_membership(
+            &checkpoint,
+            actor,
+            hunter,
+            host,
         );
     }
 }

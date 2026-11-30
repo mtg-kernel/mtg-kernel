@@ -1445,6 +1445,17 @@ fn replay_general_current_slots_v69(
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static UNMETERED_REBUILDS_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Checkpoint reconstructions run without a driver budget since the last call.
+#[cfg(test)]
+pub(crate) fn take_unmetered_rebuilds_v1() -> u64 {
+    UNMETERED_REBUILDS_V1.with(|count| count.replace(0))
+}
+
 /// Read-only consumers authenticate saved state without charging a decision.
 /// The driver supplies its live budget when this replay gates a menu or answer.
 #[derive(Default)]
@@ -1462,6 +1473,10 @@ impl ValidationReplayV1 {
     ) -> Result<GameState, String> {
         if self.exhausted() {
             return Err("entry checkpoint validation exhausted the driver budget".into());
+        }
+        #[cfg(test)]
+        if self.0.is_none() {
+            UNMETERED_REBUILDS_V1.with(|count| count.set(count.get() + 1));
         }
         let (expected, _) = replay_general_input_v1(
             ReplayInputV1::Borrowed {
@@ -1637,6 +1652,16 @@ fn replay_general_input_v1(
                 operation: Box::new(operation.clone()),
                 original_sha256: origin,
             });
+        // The start append can itself be the first charge past the bound.
+        // Settle that crossing before the operation does any further work.
+        if crate::step_bound_v1::work_exceeded_v1(&staged) {
+            if let Some(halt) =
+                settle_replayed_overrun(&mut staged, validation_budget.as_deref_mut(), false)
+            {
+                staged.engine.linked_aura_operation_v1.runtime = None;
+                return Ok((staged, Some(halt)));
+            }
+        }
     }
     let dry_run_graveyard = crate::graveyard_order_v1::begin_dry_run_runner(&mut staged);
     let result = invoke(&mut staged, operation);
@@ -2629,7 +2654,14 @@ pub(crate) fn step_with_validation(
     }
     // An unoffered action cannot consume the interval, even if authenticating
     // the checkpoint would cross the limit before replay sees the answer.
-    if !saved_choice_offers(state, &action) {
+    // The driver exposes a native combat menu before this owner's menu, so
+    // that route reads its own saved menu, and the checkpoint is still
+    // authenticated under the meter before the combat answer applies.
+    if crate::twinflame_tyrant_v1::combat::native_route(state) {
+        if !crate::twinflame_tyrant_v1::combat::saved_menu_offers(state, &action) {
+            return Err("answer is outside the current combat menu".into());
+        }
+    } else if !saved_choice_offers(state, &action) {
         return Err("answer is outside the current linked operation menu".into());
     }
     let budget = state.engine.event_history.step_budget_v1();
@@ -2654,19 +2686,49 @@ pub(crate) fn apply_step(
     validated: Option<ValidatedAnswer>,
 ) -> Result<(), String> {
     let Some(ValidatedAnswer(order)) = validated else {
-        return step_in_order(state, action, None);
+        return step_in_order(state, action, None, false);
     };
     let marker = state.engine.linked_aura_operation_v1.damage_order;
     marker
         .unwrap_or(hallow_replay::Order::Expanded)
-        .with(marker, || step_in_order(state, action, order))
+        .with(marker, || {
+            // The read-only checks before the answer may authenticate this
+            // same checkpoint again. Reuse the metered authentication for
+            // them, then leave its scope before the answer replaces the world.
+            preflight_with_validated_checkpoint(state, |state| answer_checks(state))?;
+            step_in_order(state, action, order, true)
+        })
+}
+
+/// The read-only checks `step_in_order` applies before the branch it selects.
+fn answer_checks(state: &GameState) -> Result<(), String> {
+    let owner = &state.engine.linked_aura_operation_v1;
+    if owner.pending_hallow_v1.is_some() {
+        return Ok(());
+    }
+    crate::event::validate_copied_token_abilities_v1(state)?;
+    mage_entry::validate_retained(state)?;
+    if owner.pending_meddling_mage_v1.is_some()
+        || owner.pending_kinship_v1.is_some()
+        || crate::fake_your_own_death_v50::return_aura::pending(state).is_some()
+        || crate::season_token_attachment_v48::pending(state).is_some()
+        || owner.pending_general_v36.is_some()
+    {
+        return Ok(());
+    }
+    crate::heraldic_banner_v1::validate_state(state)?;
+    crate::banner_of_kinship_v1::entry::validate_state(state)
 }
 
 fn step_in_order(
     state: &mut GameState,
     action: Action,
     hallow_order: Option<hallow_replay::Order>,
+    checked: bool,
 ) -> Result<(), String> {
+    if !checked {
+        answer_checks(state)?;
+    }
     if let Some(pending) = &state.engine.linked_aura_operation_v1.pending_hallow_v1 {
         let order = hallow_order.expect("validated Hallow order");
         let prevention = match action {
@@ -2726,8 +2788,6 @@ fn step_in_order(
         *state = next;
         return Ok(());
     }
-    crate::event::validate_copied_token_abilities_v1(state)?;
-    mage_entry::validate_retained(state)?;
     if let Some(pending) = &state
         .engine
         .linked_aura_operation_v1
@@ -2837,8 +2897,6 @@ fn step_in_order(
         *state = next;
         return Ok(());
     }
-    crate::heraldic_banner_v1::validate_state(state)?;
-    crate::banner_of_kinship_v1::entry::validate_state(state)?;
     if locally_owned(state) || (!has_pending(state) && !potential_operation(state)) {
         return crate::engine::step_without_linked_aura_v1(state, action);
     }
