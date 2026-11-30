@@ -1,123 +1,75 @@
-name: Pinned release build
-
+name: Cube T9 integrated portable build
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/pinned-release-build.yml'
-      - 'tools/pinned-release-build/**'
   workflow_dispatch:
-    inputs:
-      source_commit:
-        description: Exact public source commit using Rust 1.94.1 and release thin LTO
-        required: true
-        default: a30c3769f1ef3a7b569ab52814688141969d877f
-        type: string
-      examples:
-        description: 'Optional space-separated Cargo examples, each as name or name:feature1,feature2'
-        required: false
-        type: string
-      target_cpu:
-        description: Target-flag variant (default is the portable x86-64 build)
-        required: false
-        default: default
-        type: choice
-        options:
-          - default
-          - x86-64-v3-no-fma
-          - x86-64-v3
-          - znver5
-          - znver3
-
 permissions:
   contents: read
-
 concurrency:
-  group: pinned-release-${{ github.ref }}
+  group: cube-t9-integrated-build
   cancel-in-progress: false
-
 jobs:
   build:
-    # Build artifacts only. Native qualification runs separately on an admitted host.
-    # The repository is named by its numeric id, which stays the same when the
-    # repository is renamed or moved to another owner; a fork has another id.
-    if: >-
-      github.repository_id == '1303347549' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    if: github.repository_id == '1303347549' && github.ref == 'refs/heads/verify/cube-m2-t9-integrated'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 160
     env:
-      BUILD_SOURCE: ${{ inputs.source_commit || 'a30c3769f1ef3a7b569ab52814688141969d877f' }}
+      SOURCE: e47e1924db7348522ef97a9cf70e0a1034c0c86f
+      LOCK_SHA: fa9d3bfa9120b1a06452b5c9111ecfb9796aef0448de97dfc451e4fd8735a9fe
+      RUSTUP_TOOLCHAIN: '1.94.1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+      RUSTFLAGS: ''
+      CARGO_ENCODED_RUSTFLAGS: ''
+      TARGET: x86_64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
+          ref: e47e1924db7348522ef97a9cf70e0a1034c0c86f
           persist-credentials: false
-      - name: Check build helpers
+      - name: Build the exact integrated source
         shell: bash
         run: |
           set -euo pipefail
-          bash -n tools/pinned-release-build/build.sh
-          python3 -B -m unittest discover -s tools/pinned-release-build -p 'test_*.py' -v
-      - name: Admit actual runner capacity
-        id: capacity
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, shutil
-          from pathlib import Path
-          paths = ('/mnt', os.environ['RUNNER_TEMP'])
-          volumes = [{
-              'path': p, 'device': os.stat(p).st_dev,
-              'total_bytes': shutil.disk_usage(p).total,
-              'free_bytes': shutil.disk_usage(p).free,
-          } for p in paths]
-          receipt = {
-              'runner_image': os.environ.get('ImageVersion'),
-              'cpus': os.cpu_count(),
-              'memory': open('/proc/meminfo').read().splitlines()[:3],
-              'required_free_bytes': int(81.5 * 1024**3),
-              'volumes': volumes,
-          }
-          selected = max(volumes, key=lambda v: v['free_bytes'])
-          receipt['admitted'] = selected['free_bytes'] >= receipt['required_free_bytes']
-          text = json.dumps(receipt, indent=2) + '\n'
-          Path(os.environ['RUNNER_TEMP'], 'pinned-release-capacity.json').write_text(text)
-          print(text)
-          if not receipt['admitted']:
-              raise SystemExit('No volume can preserve the 60 GiB reserve and declared build allowance')
-          root = Path(selected['path']) / ('pinned-release-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT'])
-          if root.exists() or root.is_symlink():
-              raise SystemExit('Build root must be fresh')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
-              print('root=' + str(root), file=stream)
-          PY
-      - name: Build exact release pair under resource guards
-        env:
-          BUILD_ROOT: ${{ steps.capacity.outputs.root }}
-          PINNED_TARGET_CPU: ${{ inputs.target_cpu || 'default' }}
-          BUILD_EXAMPLES: ${{ inputs.examples }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo PINNED_TARGET_CPU="$PINNED_TARGET_CPU" python3 -B tools/pinned-release-build/hosted.py \
-            --work-root "$BUILD_ROOT" --source-commit "$BUILD_SOURCE" --examples="$BUILD_EXAMPLES"
-      - name: Preserve capacity evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test -z "$(git status --porcelain)"
+          echo "$LOCK_SHA  Cargo.lock" | sha256sum -c -
+          available=$(df -B1 --output=avail "$RUNNER_TEMP" | tail -1)
+          [[ $available -ge $((80 << 30)) ]]
+          root="$RUNNER_TEMP/t9-integrated"
+          mkdir "$root" "$root/out"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc -vV | tee "$root/out/rustc.txt"
+          cargo --version | tee "$root/out/cargo.txt"
+          rustc --version | grep -F 'rustc 1.94.1 '
+          cargo --version | grep -F 'cargo 1.94.1 '
+          . /etc/os-release
+          [[ $VERSION_ID == 22.04 ]]
+          export CARGO_TARGET_DIR="$root/target"
+          /usr/bin/time -v -o "$root/out/cargo-time.txt" cargo build --release --locked -j 2 -p mtg-kernel \
+            --target "$TARGET" --features eternal-fixtures \
+            --bin native_expanded_training_run_v1 --bin expanded_deck_training_v1 --bin card_semantics_e1 \
+            --example cube_census_v1 --example cube_card_ids_v1 --example flat_v9_convert_v1
+          release="$CARGO_TARGET_DIR/$TARGET/release"
+          cp "$release/"{native_expanded_training_run_v1,expanded_deck_training_v1,card_semantics_e1} "$root/out/"
+          cp "$release/examples/"{cube_census_v1,cube_card_ids_v1,flat_v9_convert_v1} "$root/out/"
+          printf 'run_id=%s\nrun_attempt=%s\nguard_commit=%s\nrunner_image=%s\nsource=%s\ntree=%s\nlock_sha256=%s\nprofile=release thin LTO 1 codegen unit\nfeatures=eternal-fixtures\ntarget=%s\nrustflags=empty portable baseline\nos=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$ImageVersion" "$SOURCE" \
+            "$(git rev-parse HEAD^{tree})" "$LOCK_SHA" "$TARGET" "$PRETTY_NAME" > "$root/out/BUILD.txt"
+          gcc --version >> "$root/out/BUILD.txt"
+          ld --version >> "$root/out/BUILD.txt"
+          ldd --version >> "$root/out/BUILD.txt"
+          dpkg-query -W -f='${binary:Package}\t${Version}\n' > "$root/out/packages.tsv"
+          cd "$root/out"
+          for bin in native_expanded_training_run_v1 expanded_deck_training_v1 card_semantics_e1 cube_census_v1 cube_card_ids_v1 flat_v9_convert_v1; do
+            file "$bin"
+            ldd "$bin" >> BUILD.txt
+          done
+          sha256sum -- * > SHA256SUMS
+          sha256sum -c --strict SHA256SUMS
+      - name: Preserve all six binaries and their manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pinned-release-capacity-${{ github.run_id }}
-          path: ${{ runner.temp }}/pinned-release-capacity.json
-          retention-days: 7
-          if-no-files-found: warn
-      - name: Preserve build outputs and failed-attempt logs
-        if: always() && steps.capacity.outputs.root != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          # A target-flag variant's bundle says so in its name; the portable build's name is unchanged.
-          name: pinned-release-${{ github.run_id }}${{ (inputs.target_cpu && inputs.target_cpu != 'default') && format('-{0}', inputs.target_cpu) || '' }}
-          path: |
-            ${{ steps.capacity.outputs.root }}/*.json
-            ${{ steps.capacity.outputs.root }}/*.log
-            ${{ steps.capacity.outputs.root }}/work/out/
+          name: cube-t9-integrated-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/t9-integrated/out/
           retention-days: 7
           if-no-files-found: error
