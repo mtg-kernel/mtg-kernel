@@ -41,6 +41,9 @@ def generate() -> None:
                               "names": list(features.STATE_COLUMNS)},
             "relaxed_observation": "the FlatV8 tensors with fields cleared after reading Ninja emblem "
                                    "counts and pending or stacked granted abilities from public state",
+            "transport_metadata": {
+                "projection.surface_context.engine_priority_version": "optional integer 1, excluded from tensors",
+            },
             "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; "
                          "attack count; history facts; granted_abilities_v1 records",
             "granted_abilities_v1": {

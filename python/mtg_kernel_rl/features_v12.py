@@ -128,6 +128,9 @@ def feature_contract_fingerprint() -> str:
         "registry_version": FEATURE_REGISTRY_VERSION,
         "predecessor_contract": predecessor.feature_contract_fingerprint(),
         "observation": "FlatV8 of the relaxed observation plus extensions.flat_v9",
+        "transport_metadata": {
+            "projection.surface_context.engine_priority_version": "optional integer 1, excluded from tensors",
+        },
         "relaxed": ["projection.creatures_attacked_this_turn", "projection.poison_counters",
                     "projection.ninja_emblems", "projection.restricted_mana", "projection.public_shroud",
                     "projection.turn_schedule",
@@ -262,9 +265,14 @@ def _validate_history(history: Any) -> None:
 
 
 def sanitize_observation(observation: dict[str, Any]) -> dict[str, Any]:
-    """A deep copy with the FlatV9 fields cleared, as the Rust encoder clears them."""
+    """An owned copy with fields consumed or ignored by the native encoder cleared."""
     observation = copy.deepcopy(observation)
     projection = observation["projection"]
+    surface = projection["surface_context"]
+    if "engine_priority_version" in surface:
+        version = surface.pop("engine_priority_version")
+        if type(version) is not int or version != 1:
+            raise FeatureSchemaError("engine_priority_version must be the integer 1")
     schedule = projection.get("turn_schedule")
     if schedule is not None:
         # Turn-keyed fields hold the occurrence under the schedule, and goads

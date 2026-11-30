@@ -102,6 +102,21 @@ class FeaturesV12Tests(unittest.TestCase):
         self.assertEqual(new.schema.contract_digest, v12.feature_contract_fingerprint())
         self.assertEqual(new.schema.encoding_digest, v12.encoding_contract_fingerprint())
 
+    def test_engine_priority_version_is_transport_metadata(self):
+        obs = with_extension(self.obs)
+        baseline = encode(obs)
+        surface = obs["projection"]["surface_context"]
+        surface["engine_priority_version"] = 1
+        current = encode(obs)
+        for name in (*TENSORS, "pairing_node_indices"):
+            self.assertTrue(torch.equal(getattr(current, name), getattr(baseline, name)), name)
+        self.assertEqual(surface["engine_priority_version"], 1)
+        for invalid in (None, True, 0, 2, 1.0):
+            with self.subTest(version=invalid):
+                surface["engine_priority_version"] = invalid
+                with self.assertRaisesRegex(v12.FeatureSchemaError, "engine_priority_version"):
+                    encode(obs)
+
     def test_granted_actions_keep_the_source_and_pairing_and_add_the_donor(self):
         obs = with_extension(self.obs)
         host = obs["projection"]["battlefield"][0][0]["stable"]
