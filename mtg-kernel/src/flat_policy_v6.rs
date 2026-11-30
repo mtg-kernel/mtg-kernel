@@ -34,7 +34,7 @@ use std::cell::Cell;
 /// Width of the FlatV9 columns appended to each object row.
 pub(crate) const FLAT_V9_OBJECT_EXTRA_DIM_V1: usize = 33;
 /// Width of the FlatV9 columns appended to the state row.
-pub(crate) const FLAT_V9_STATE_EXTRA_DIM_V1: usize = 51;
+pub(crate) const FLAT_V9_STATE_EXTRA_DIM_V1: usize = 53;
 
 /// The seven engine keyword bits FlatV8's fourteen keyword columns lack, in
 /// mask order (`FlatV9CardFactsV1::keywords`).
@@ -89,7 +89,7 @@ pub(crate) fn relaxed_v1() -> bool {
 /// (`features_v12.sanitize_observation`):
 ///
 /// - `projection.creatures_attacked_this_turn`, `projection.poison_counters`,
-///   `projection.restricted_mana`, `projection.public_shroud` and
+///   `projection.ninja_emblems`, `projection.restricted_mana`, `projection.public_shroud` and
 ///   `projection.turn_schedule` become absent;
 /// - every public card's charge counters become zero, and its
 ///   `creature_upgrade` and `characteristics.effective_identity` absent;
@@ -127,6 +127,7 @@ pub(crate) fn sanitize_observation_v1(observation: &mut ObservationV6) {
     projection.surface.engine_context.planeswalkers = None;
     projection.creatures_attacked_this_turn = None;
     projection.poison_counters = None;
+    projection.ninja_emblems = None;
     projection.restricted_mana = None;
     // Read only by FlatV9's columns; the shared flat encoder ignores both
     // and the Python FlatV7 reference refuses them.
@@ -469,6 +470,10 @@ pub(crate) fn columns_v1(
     if let Some(poison) = observation.projection.poison_counters {
         state[21] = scaled_v1(i64::from(poison[relative[0]]), 10.0);
         state[22] = scaled_v1(i64::from(poison[relative[1]]), 10.0);
+    }
+    if let Some(emblems) = observation.projection.ninja_emblems {
+        state[51] = scaled_v1(i64::from(emblems[relative[0]]), 10.0);
+        state[52] = scaled_v1(i64::from(emblems[relative[1]]), 10.0);
     }
     if let Some(shroud) = &observation.projection.public_shroud {
         state[23] = f32::from(shroud.players[relative[0]]);

@@ -5,7 +5,7 @@
 //! bit. In `object_encoder.0.weight` (`[64, 114]` to `[64, 147]`) old column
 //! `c < 98` stays at `c` and the embedding columns move up by 33; in
 //! `state_encoder.0.weight` (`[64, 1499]` to `[64, 1550]`) old column
-//! `c < 219` stays and the pooled object columns move up by 51. Every new
+//! `c < 219` stays and the pooled object columns move past the FlatV9 extension. Every new
 //! column is +0 with zero moments; `adam_step` and the gauge anchor are kept.
 //!
 //! No draws are needed: a new column's input is a live FlatV9 feature, so

@@ -1559,7 +1559,7 @@ impl FrozenPlayPolicyV1 {
 
     /// The FlatV9 conversion of a FlatV8 policy (M2 task T6): its net becomes
     /// the FlatV9 net with `object_columns` (`[64, 33]`) and `state_columns`
-    /// (`[64, 51]`) as the new first-layer columns, and it scores FlatV9 rows
+    /// (`[64, 53]`) as the new first-layer columns, and it scores FlatV9 rows
     /// of FlatV9 games (`flat_v9_history_v1` enabled). Refused for every
     /// other policy.
     pub(crate) fn into_flat_v9_v1(

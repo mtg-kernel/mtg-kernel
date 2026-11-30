@@ -9,7 +9,7 @@
 //!   public card's FlatV9 columns or zeros (`FlatV9ColumnsV1::object_row_v1`),
 //!   so the object width is 131;
 //! - the state row has `FLAT_V9_STATE_EXTRA_DIM_V1` more columns, so the
-//!   state width is 270.
+//!   state width is 272.
 //!
 //! The V9 identity is never compared against the V8, V7 or V4 one or
 //! relabeled as either.
@@ -62,7 +62,7 @@ impl NativeFlatTensorizerV9 {
         self.v8.set_action_digest_v1(on);
     }
 
-    /// Fills `common` (131-wide object rows, 270-wide state, 196-wide action
+    /// Fills `common` (131-wide object rows, 272-wide state, 196-wide action
     /// rows) and `pairing` transactionally: on an error both keep their
     /// previous decision.
     pub(crate) fn fill(

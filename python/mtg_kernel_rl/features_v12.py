@@ -51,14 +51,14 @@ from . import features_v11 as predecessor
 
 FeatureSchemaError = predecessor.FeatureSchemaError
 FeatureSchema = predecessor.FeatureSchema
-FEATURE_SCHEMA_VERSION = "actor-relative-v12-python-1"
+FEATURE_SCHEMA_VERSION = "actor-relative-v12-python-2"
 FEATURE_REGISTRY_VERSION = "rust-observation-v12-action-v8-registry-1"
-ENCODING_CONTRACT_VERSION = "actor-relative-node-graph-21"
+ENCODING_CONTRACT_VERSION = "actor-relative-node-graph-22-cube-public-state"
 MODEL_CONTRACT_VERSION = predecessor.MODEL_CONTRACT_VERSION
 PREDECESSOR_STATE_FEATURE_DIM = predecessor.STATE_FEATURE_DIM
 PREDECESSOR_OBJECT_FEATURE_DIM = predecessor.OBJECT_FEATURE_DIM
 OBJECT_EXTRA_DIM = 33
-STATE_EXTRA_DIM = 51
+STATE_EXTRA_DIM = 53
 AGE_BOUND = 8
 TURN_SEQUENCE_BOUND = 32
 TURNS_BEGUN_BOUND = 16
@@ -106,6 +106,7 @@ STATE_COLUMNS = (
     "self_lost_life_this_turn", "opponent_lost_life_this_turn",
     *(f"{seat}_tutor_{column}" for seat in ("self", "opponent")
       for column in (*TUTOR_STATUSES, f"depth/{AGE_BOUND}", f"draws_since/{AGE_BOUND}")),
+    "self_ninja_emblems/10", "opponent_ninja_emblems/10",
 )
 assert len(OBJECT_COLUMNS) == OBJECT_EXTRA_DIM and len(STATE_COLUMNS) == STATE_EXTRA_DIM
 
@@ -123,7 +124,8 @@ def feature_contract_fingerprint() -> str:
         "predecessor_contract": predecessor.feature_contract_fingerprint(),
         "observation": "FlatV8 of the relaxed observation plus extensions.flat_v9",
         "relaxed": ["projection.creatures_attacked_this_turn", "projection.poison_counters",
-                    "projection.restricted_mana", "projection.public_shroud", "projection.turn_schedule",
+                    "projection.ninja_emblems", "projection.restricted_mana", "projection.public_shroud",
+                    "projection.turn_schedule",
                     "card.counters.charge", "card.creature_upgrade",
                     "card.characteristics.effective_identity",
                     "exile_play_permission.without_mana_cost",
@@ -143,6 +145,7 @@ def feature_contract_fingerprint() -> str:
         },
         "object_columns": list(OBJECT_COLUMNS),
         "state_columns": list(STATE_COLUMNS),
+        "ninja_emblems": "absent or null means zero; otherwise two u16 counts, actor first, scaled by 10 without clamping",
     })
 
 
@@ -256,8 +259,8 @@ def sanitize_observation(observation: dict[str, Any]) -> dict[str, Any]:
                     if goad["expires_at_turn"] == 0:
                         goad["expires_at_turn"] = occurrence
     projection["engine_context"].pop("planeswalkers", None)
-    for key in ("creatures_attacked_this_turn", "poison_counters", "restricted_mana", "public_shroud",
-                "turn_schedule"):
+    for key in ("creatures_attacked_this_turn", "poison_counters", "ninja_emblems", "restricted_mana",
+                "public_shroud", "turn_schedule"):
         projection.pop(key, None)
     for cards in _public_lists(observation):
         for card in cards:
@@ -371,6 +374,13 @@ def columns(observation: dict[str, Any], extension: dict[str, Any]) -> tuple[lis
     if poison is not None:
         state[21] = _scaled(poison[relative[0]], 10.0)
         state[22] = _scaled(poison[relative[1]], 10.0)
+    emblems = projection.get("ninja_emblems")
+    if emblems is not None:
+        if (not isinstance(emblems, list) or len(emblems) != 2
+                or any(type(count) is not int or not 0 <= count <= 65535 for count in emblems)):
+            raise FeatureSchemaError("ninja_emblems requires exactly two u16 counts")
+        state[51] = _scaled(emblems[relative[0]], 10.0)
+        state[52] = _scaled(emblems[relative[1]], 10.0)
     shroud = projection.get("public_shroud")
     if shroud is not None:
         state[23] = float(shroud["players"][relative[0]])
@@ -411,9 +421,9 @@ def _schema_v12(schema: FeatureSchema) -> FeatureSchema:
 
 def encode_decision(observation: dict[str, Any], legal_actions: list[dict[str, Any]]) -> EncodedDecision:
     raw, extension = split_extension(observation)
+    rows, state = columns(raw, extension)
     relaxed = sanitize_observation(raw)
     encoded = predecessor.encode_decision(relaxed, legal_actions)
-    rows, state = columns(raw, extension)
     objects = encoded.object_features
     extra = torch.zeros((objects.shape[0], OBJECT_EXTRA_DIM), dtype=torch.float32)
     base = predecessor._base_observation(relaxed)

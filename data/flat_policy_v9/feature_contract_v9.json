@@ -39,7 +39,7 @@
         "plotted_turns_ago/8"
       ]
     },
-    "relaxed_observation": "the FlatV8 tensors of the observation with the FlatV9 fields cleared",
+    "relaxed_observation": "the FlatV8 tensors with the FlatV9 fields cleared after reading the actor-relative Ninja emblem counts from the original observation",
     "state_columns": {
       "first": 219,
       "names": [
@@ -93,7 +93,9 @@
         "opponent_tutor_drawn_or_removed",
         "opponent_tutor_invalidated",
         "opponent_tutor_depth/8",
-        "opponent_tutor_draws_since/8"
+        "opponent_tutor_draws_since/8",
+        "self_ninja_emblems/10",
+        "opponent_ninja_emblems/10"
       ]
     }
   },
@@ -104,14 +106,14 @@
     "edge": 41,
     "object": 131,
     "object_groups": 20,
-    "state": 270
+    "state": 272
   },
-  "feature_contract_digest": "bb2fe40e67e069d3f355879b7a8fa0df47b6b5178861a47766d704cfd4d7fe95",
-  "feature_encoding_digest": "8092ef1468ce7717d8f63ab902eb01aa4c1f7d23da9c370da543fadcfd600c0b",
+  "feature_contract_digest": "368a8c1bc7758c3c934ad56fa8c9e2c5444ad02a95e36a68f34a73253d358e35",
+  "feature_encoding_digest": "71998e787b2df9fa682eba8a2f27c9c9167509423eeed9ffff910f7ee4ddca33",
   "feature_registry_version": "rust-observation-v12-action-v8-registry-1",
-  "feature_schema_version": "actor-relative-v12-python-1",
+  "feature_schema_version": "actor-relative-v12-python-2",
   "features_source_path": "python/mtg_kernel_rl/features_v12.py",
-  "features_source_sha256": "cbe302598a08e5eebde034a8ba9595fcc44d157dd123a4de0df834a504d22d96",
+  "features_source_sha256": "65d30183f458934d777978b11854c34d5db8618f74b6b3517df8ea56fca874ed",
   "legal_action_schema": 5,
   "model_contract_version": "kernel-policy-value-net-9",
   "predecessor_features_source_path": "python/mtg_kernel_rl/features_v11.py",

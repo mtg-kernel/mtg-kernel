@@ -252,6 +252,7 @@ fn sanitize_clears_exactly_the_flat_v9_fields() {
     let projection = &mut value["projection"];
     projection["creatures_attacked_this_turn"] = serde_json::json!(2);
     projection["poison_counters"] = serde_json::json!([1, 0]);
+    projection["ninja_emblems"] = serde_json::json!([1, 2]);
     projection["restricted_mana"] = serde_json::json!([[], []]);
     projection["public_shroud"] = serde_json::json!({"permanents": [], "players": [true, false]});
     let card = &mut projection["battlefield"][1][0];
@@ -736,6 +737,8 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     assert_eq!(t.state[s + 23..s + 28], [0.0, 0.0, 1.0, 0.0, 0.0]);
     assert_eq!(t.state[s + 31], 0.0);
     cases.push(value);
+
+    live_guards::kaito_emblem_cases(|session, label| cases.push(case(session, label).1));
 
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT") {
         std::fs::write(

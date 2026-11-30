@@ -4,8 +4,8 @@
 //!
 //! - `object_encoder.0.weight` is `[64, 147]`: the 98 FlatV8 object columns,
 //!   the 33 FlatV9 object columns, then the 16 card-embedding values.
-//! - `state_encoder.0.weight` is `[64, 1550]`: the 219 FlatV8 state columns,
-//!   the 51 FlatV9 state columns, then the 1,280 pooled object values.
+//! - `state_encoder.0.weight` is `[64, 1552]`: the 219 FlatV8 state columns,
+//!   the 53 FlatV9 state columns, then the 1,280 pooled object values.
 //!
 //! Every other tensor, the include column and the pairing path are the V8
 //! net's. The FlatV9 net has its own architecture identity, config and
@@ -82,7 +82,7 @@ impl NativePolicyValueNetV1 {
     }
 
     /// The FlatV9 net of `self` (a V8 inclusion net) with `object_columns`
-    /// (row-major `[64, 33]`) and `state_columns` (row-major `[64, 51]`) as
+    /// (row-major `[64, 33]`) and `state_columns` (row-major `[64, 53]`) as
     /// the new first-layer columns. Every V8 parameter keeps its bits.
     pub(crate) fn into_v9_cube_v1(
         self,
@@ -205,7 +205,7 @@ mod tests {
         assert!(v9.is_v9_cube_v1() && v9.is_v8_inclusion_v1());
         assert_eq!(v9.parameter_count_v1(), V9_PARAMETER_COUNT_V1);
         assert_eq!(v9.config.object_feature_dim, 131);
-        assert_eq!(v9.config.state_dim, 270);
+        assert_eq!(v9.config.state_dim, 272);
         let first = &v9.object_encoder.first;
         let old = &v8.object_encoder.first;
         assert_eq!(first.input_dim, V9_OBJECT_ENCODER_INPUT_V1);
@@ -226,8 +226,8 @@ mod tests {
                 .zip(state.chunks_exact(FLAT_V9_STATE_EXTRA_DIM_V1)),
         ) {
             assert_eq!(new_row[..219], old_row[..219]);
-            assert_eq!(new_row[219..270], *added);
-            assert_eq!(new_row[270..], old_row[219..]);
+            assert_eq!(new_row[219..V9_STATE_DIM_V1], *added);
+            assert_eq!(new_row[V9_STATE_DIM_V1..], old_row[219..]);
         }
         // Only a V8 net converts, once.
         assert!(v9.clone().into_v9_cube_v1(&object, &state).is_err());

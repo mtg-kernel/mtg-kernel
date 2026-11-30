@@ -1,6 +1,6 @@
 //! Diagnostic baseline for the FlatV9 guard. These fixtures drive the real
 //! engine-window session and inspect the public state at each exposed decision.
-//! The two refusal expectations describe the pre-fix build.
+//! Cauldron and crew diagnostic expectations describe the pre-fix build.
 
 use super::{decision_v1, v9_tensors_v1};
 use crate::engine::{self, Action, Decision};
@@ -91,8 +91,40 @@ fn refuses_observation(session: &FastActorSessionV1) -> bool {
     }
 }
 
-#[test]
-fn flat_v9_live_guard_kaito_emblem_counts() {
+fn check_kaito_decision(
+    live: &FastActorSessionV1,
+    controller: PlayerId,
+    observer: PlayerId,
+    count: u16,
+    record: &mut impl FnMut(&FastActorSessionV1, &str),
+) {
+    assert_eq!(decision_v1(live).acting_player, observer.into());
+    let mut absolute = [0, 0];
+    absolute[controller.index()] = count;
+    assert_eq!(
+        raw(live).projection.ninja_emblems,
+        (count != 0).then_some(absolute)
+    );
+    let (_, tensor, _) = v9_tensors_v1(live).unwrap();
+    let expected = [
+        absolute[observer.index()],
+        absolute[observer.opponent().index()],
+    ]
+    .map(|value| (f64::from(value) / 10.0) as f32);
+    assert_eq!(tensor.state[270..272], expected);
+    if count > 0 {
+        assert!(matches!(
+            super::v8_tensors_v1(live),
+            Err(FlatDecisionErrorV2::ObservationContract)
+        ));
+    }
+    record(
+        live,
+        &format!("ninja-{}-{}-{count}", controller.index(), observer.index()),
+    );
+}
+
+pub(super) fn kaito_emblem_cases(mut record: impl FnMut(&FastActorSessionV1, &str)) {
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready(actor);
         let kaito = put(
@@ -102,25 +134,14 @@ fn flat_v9_live_guard_kaito_emblem_counts() {
             Zone::Battlefield,
         );
         let mut live = session(state);
-        assert!(raw(&live).projection.ninja_emblems.is_none());
-        assert!(!refuses_observation(&live));
+        check_kaito_decision(&live, actor, actor, 0, &mut record);
 
         for count in 1..=2 {
             activate(&mut live, kaito);
             resolve_stack(&mut live);
-            let mut expected = [0, 0];
-            expected[actor.index()] = count;
-            assert_eq!(raw(&live).projection.ninja_emblems, Some(expected));
-            assert!(
-                refuses_observation(&live),
-                "emblem controller {actor:?}, count {count}"
-            );
+            check_kaito_decision(&live, actor, actor, count, &mut record);
             pass(&mut live);
-            assert_eq!(decision_v1(&live).acting_player, actor.opponent().into());
-            assert_eq!(raw(&live).projection.ninja_emblems, Some(expected));
-            assert!(refuses_observation(&live), "opposing chair, count {count}");
-            eprintln!("Kaito {actor:?}: {count} emblem(s), ObservationContract in both chairs");
-
+            check_kaito_decision(&live, actor, actor.opponent(), count, &mut record);
             if count == 1 {
                 let mut state = live.game_state().clone();
                 advance_to_next_main_for(&mut state, actor);
@@ -128,6 +149,11 @@ fn flat_v9_live_guard_kaito_emblem_counts() {
             }
         }
     }
+}
+
+#[test]
+fn flat_v9_live_guard_kaito_emblem_counts() {
+    kaito_emblem_cases(|_, _| {});
 }
 
 fn exile_with_cauldron(state: &mut GameState, cauldron: ObjectId, donor: ObjectId, host: ObjectId) {

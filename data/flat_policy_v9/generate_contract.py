@@ -39,7 +39,8 @@ def generate() -> None:
                                "names": list(features.OBJECT_COLUMNS)},
             "state_columns": {"first": features.PREDECESSOR_STATE_FEATURE_DIM,
                               "names": list(features.STATE_COLUMNS)},
-            "relaxed_observation": "the FlatV8 tensors of the observation with the FlatV9 fields cleared",
+            "relaxed_observation": "the FlatV8 tensors with the FlatV9 fields cleared after reading "
+                                   "the actor-relative Ninja emblem counts from the original observation",
             "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; "
                          "attack count; history facts",
         },

@@ -98,9 +98,30 @@ class FeaturesV12Tests(unittest.TestCase):
         nonzero = [i for i, x in enumerate(new.state[S:].tolist()) if x != 0.0]
         self.assertEqual(nonzero, [37, 44])
         self.assertEqual(new.schema.object_feature_dim, 131)
-        self.assertEqual(new.schema.state_dim, 270)
+        self.assertEqual(new.schema.state_dim, 272)
         self.assertEqual(new.schema.contract_digest, v12.feature_contract_fingerprint())
         self.assertEqual(new.schema.encoding_digest, v12.encoding_contract_fingerprint())
+
+    def test_ninja_emblem_counts_are_actor_relative_and_unclamped(self):
+        for actor, expected in (("p0", [0.1, 2.3]), ("p1", [2.3, 0.1])):
+            obs = with_extension(self.obs)
+            obs["acting_player"] = actor
+            for emblems in (None, [0, 0], [1, 23]):
+                with self.subTest(actor=actor, emblems=emblems):
+                    obs["projection"]["ninja_emblems"] = emblems
+                    raw, extension = v12.split_extension(obs)
+                    _, state = v12.columns(raw, extension)
+                    want = expected if emblems == [1, 23] else [0.0, 0.0]
+                    torch.testing.assert_close(torch.tensor(state[51:53]), torch.tensor(want),
+                                               atol=0, rtol=0)
+                    self.assertNotIn("ninja_emblems", v12.sanitize_observation(raw)["projection"])
+                    self.assertEqual(raw["projection"]["ninja_emblems"], emblems)
+        for malformed in ([0], [0, 0, 0], [0, True], [-1, 0], [0, 65536], [0, 1.0], {"p0": 0, "p1": 0}):
+            with self.subTest(emblems=malformed):
+                obs = with_extension(self.obs)
+                obs["projection"]["ninja_emblems"] = malformed
+                with self.assertRaisesRegex(v12.FeatureSchemaError, "two u16 counts"):
+                    encode(obs)
 
     def test_the_extension_is_required_and_exact(self):
         with self.assertRaises(v12.FeatureSchemaError):
@@ -284,7 +305,9 @@ class RustParityTests(unittest.TestCase):
         fixture = json.loads(Path(path).read_text())
         self.assertEqual(fixture["schema"], "flat-policy-v9-cube-parity-cases-1")
         self.assertEqual([case["label"] for case in fixture["cases"]],
-                         ["shroud-p0", "shroud-p1", "queued-copy", "extra-consecutive", "extra-other-seat"])
+                         ["shroud-p0", "shroud-p1", "queued-copy", "extra-consecutive", "extra-other-seat",
+                          "ninja-0-0-0", "ninja-0-0-1", "ninja-0-1-1", "ninja-0-0-2", "ninja-0-1-2",
+                          "ninja-1-1-0", "ninja-1-1-1", "ninja-1-0-1", "ninja-1-1-2", "ninja-1-0-2"])
         self.assert_rust_matches(fixture)
 
     def assert_rust_matches(self, fixture):

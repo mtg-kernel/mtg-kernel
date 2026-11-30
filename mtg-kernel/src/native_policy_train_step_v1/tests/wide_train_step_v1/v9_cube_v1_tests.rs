@@ -237,7 +237,7 @@ fn v9_update_trains_every_tensor_and_keeps_the_v9_manifest() {
     ));
     assert!(moved(
         STATE_FIRST_WEIGHT,
-        219..270,
+        219..schema_v9().state_dim,
         V9_STATE_ENCODER_INPUT_V1
     ));
     // A second update starts from the first's state.
@@ -258,10 +258,18 @@ fn v9_new_column_gradients_match_finite_differences() {
     let mut checked = 0;
     for (tensor, columns, width) in [
         (OBJECT_FIRST_WEIGHT, 98..131, V9_OBJECT_ENCODER_INPUT_V1),
-        (STATE_FIRST_WEIGHT, 219..270, V9_STATE_ENCODER_INPUT_V1),
+        (
+            STATE_FIRST_WEIGHT,
+            219..schema_v9().state_dim,
+            V9_STATE_ENCODER_INPUT_V1,
+        ),
         // An old column beside the new ones: the embedding moved up.
         (OBJECT_FIRST_WEIGHT, 131..147, V9_OBJECT_ENCODER_INPUT_V1),
-        (STATE_FIRST_WEIGHT, 270..1550, V9_STATE_ENCODER_INPUT_V1),
+        (
+            STATE_FIRST_WEIGHT,
+            schema_v9().state_dim..V9_STATE_ENCODER_INPUT_V1,
+            V9_STATE_ENCODER_INPUT_V1,
+        ),
     ] {
         let mut order: Vec<usize> = (0..gradients[tensor].values.len())
             .filter(|&index| columns.contains(&(index % width)))
