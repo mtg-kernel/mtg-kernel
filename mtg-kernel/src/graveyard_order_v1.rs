@@ -378,9 +378,20 @@ pub(crate) fn public_boundary(
 
 pub(crate) fn advance(state: &mut GameState) -> Decision {
     let result = if let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() {
-        validate_pending_replay(state, pending, state.engine.event_history.step_budget_v1())
-            .map(|budget| (pending.choice.decision(), budget))
-            .map(|(decision, budget)| carry_replay_budget(state, budget).unwrap_or(decision))
+        let validation =
+            validate_pending_replay(state, pending, state.engine.event_history.step_budget_v1());
+        validation.map(|budget| {
+            carry_replay_budget(state, budget).unwrap_or_else(|| {
+                state
+                    .engine
+                    .graveyard_order_v1
+                    .pending
+                    .as_ref()
+                    .expect("successful validation retains the graveyard order")
+                    .choice
+                    .decision()
+            })
+        })
     } else {
         replay(
             state,
@@ -1151,6 +1162,7 @@ mod tests {
 
         let pending = state.engine.graveyard_order_v1.pending.as_ref().unwrap();
         let validation = validate_pending_replay(&state, pending, Default::default()).unwrap();
+        assert!(validation.steps > 0);
         let card = *pending
             .choice
             .remaining
@@ -1170,7 +1182,37 @@ mod tests {
         )
         .unwrap();
         let application_steps = crate::step_bound_v1::steps_since_decision_v1(&answered);
-        assert!(validation.steps > 0 && application_steps > 0);
+        assert!(application_steps > 0);
+
+        let mut malformed = state.clone();
+        let malformed_choice = &mut malformed
+            .engine
+            .graveyard_order_v1
+            .pending
+            .as_mut()
+            .unwrap()
+            .choice;
+        malformed_choice.arrivals[owner.index()].clear();
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        let mut malformed: GameState = serde_json::from_slice(&bytes).unwrap();
+        let mut within_budget = malformed.clone();
+        assert!(matches!(
+            advance(&mut within_budget),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                ..
+            }
+        ));
+        let mut budget = malformed.engine.event_history.step_budget_v1();
+        budget.steps = crate::step_bound_v1::STEP_BOUND_V1;
+        malformed.engine.event_history.set_step_budget_v1(budget);
+        assert!(matches!(
+            advance(&mut malformed),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                ..
+            }
+        ));
 
         let action = Action::ChooseEffectTarget(Target::Object(second));
         let mut control = state.clone();
