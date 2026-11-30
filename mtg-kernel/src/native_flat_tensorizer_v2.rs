@@ -8096,6 +8096,42 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             );
             projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
         }
+        // Combat damage reuses the numeric choice columns. Its recipient and
+        // range-half flag distinguish it from a spell's choice of one number.
+        FlatScorerActionKindV1::ChooseEffectNumber if rows.cube_v1 && action.target_kind != 0 => {
+            if action.minimum < 0
+                || action.minimum >= action.maximum
+                || action.number != action.minimum + (action.maximum - action.minimum) / 2
+            {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            validate_only_flag(action.flags, FLAT_ACTION_FLAG_VALUE_V1)?;
+            expected.number = action.number;
+            expected.minimum = action.minimum;
+            expected.maximum = action.maximum;
+            expected.flags = action.flags;
+            expected.target_kind = action.target_kind;
+            expected.target_player = action.target_player;
+            let source = require_singular_ref(resolved, 0, ROLE_SOURCE_V1)?;
+            let (recipient, target_ref) = canonical_target_v1(action, resolved, 1)?;
+            semantic.insert(
+                "action_kind".to_owned(),
+                Value::String("choose_combat_damage_range".to_owned()),
+            );
+            semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
+            semantic.insert("recipient".to_owned(), recipient);
+            semantic.insert("minimum".to_owned(), Value::from(action.minimum));
+            semantic.insert("maximum".to_owned(), Value::from(action.maximum));
+            semantic.insert("split_at".to_owned(), Value::from(action.number));
+            semantic.insert(
+                "upper_half".to_owned(),
+                Value::Bool(action.flags & FLAT_ACTION_FLAG_VALUE_V1 != 0),
+            );
+            projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+            if let Some(target_ref) = target_ref {
+                projected_refs.push(projected_singular(target_ref, ROLE_TARGET_OBJECT_V1));
+            }
+        }
         FlatScorerActionKindV1::ChooseEffectNumber => {
             if action.minimum > action.maximum
                 || action.number < action.minimum

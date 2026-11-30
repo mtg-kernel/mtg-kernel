@@ -3119,6 +3119,101 @@ mod tests {
 
         #[cfg(feature = "eternal-fixtures")]
         #[test]
+        fn cube_combat_damage_ranges_tensorize_and_bind_each_half_for_both_seats() {
+            use crate::state::Step;
+
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let mut state = ready_state_for(actor);
+                state.step = Step::DeclareBlockers;
+                crate::combat_damage_v1::enable_foundations_combat_v1(&mut state).unwrap();
+                let source = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+                let blockers = [
+                    put(
+                        &mut state,
+                        actor.opponent(),
+                        "Myr Enforcer",
+                        Zone::Battlefield,
+                    ),
+                    put(
+                        &mut state,
+                        actor.opponent(),
+                        "Myr Enforcer",
+                        Zone::Battlefield,
+                    ),
+                ];
+                let combat = &mut state.engine.combat;
+                combat.attackers_declared = true;
+                combat.blockers_declared = true;
+                combat.attackers.push(source);
+                combat.blocked_by.push((source, blockers.to_vec()));
+                for _ in 0..2 {
+                    assert!(matches!(
+                        crate::engine::advance_until_decision(&mut state),
+                        Decision::CastSpellOrPass { .. }
+                    ));
+                    crate::engine::step(&mut state, Action::Pass).unwrap();
+                }
+                assert!(matches!(
+                    crate::engine::advance_until_decision(&mut state),
+                    Decision::ChooseCombatDamageRange {
+                        minimum: 0,
+                        maximum: 4,
+                        split_at: 2,
+                        recipient: Target::Object(blocker),
+                        ..
+                    } if blocker == blockers[0]
+                ));
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                assert!(matches!(
+                    v3_slice(&frozen),
+                    Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                ));
+                assert!(matches!(
+                    try_encoded_v4(&frozen),
+                    Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                ));
+
+                for (index, upper_half) in [false, true].into_iter().enumerate() {
+                    let mut cube = FastActorSessionV1::from_cube_v1_fixture_state(state.clone());
+                    let (slice, actions, _, _) = v3_slice(&cube).unwrap();
+                    assert_eq!(actions.len(), 2);
+                    for (row, flags) in actions.iter().zip([0, FLAT_ACTION_FLAG_VALUE_V1]) {
+                        assert_eq!(row.kind, FlatActionKindV1::ChooseEffectNumber);
+                        assert_eq!((row.minimum, row.maximum, row.number), (0, 4, 2));
+                        assert_eq!((row.target_kind, row.ref_len, row.flags), (2, 2, flags));
+                    }
+                    let tensors = v7_tensors(&cube).unwrap();
+                    assert_eq!(tensors.action_ref_action_indices, [0, 0, 1, 1]);
+                    assert_ne!(
+                        tensors.action_features[..195],
+                        tensors.action_features[195..]
+                    );
+                    assert!(matches!(
+                        v7_tensors_edited(&cube, |actions| actions[0].number = 4),
+                        Err(crate::native_flat_tensorizer_v2::NativeFlatTensorErrorV2::InvalidActionRange)
+                    ));
+                    let mut wrong = cube.current.clone().unwrap();
+                    wrong.candidates.swap(0, 1);
+                    assert_eq!(
+                        flat_validate_origin_decision_for_contract_v1(&cube, &wrong),
+                        Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)
+                    );
+                    cube.consume_current_flat_action_slice_v3(slice.binding, index as u32)
+                        .unwrap();
+                    let narrowed = cube.current.as_ref().unwrap();
+                    let expected_range = if upper_half { (3, 4) } else { (0, 2) };
+                    assert!(matches!(
+                        narrowed.origin_decision,
+                        PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                            Decision::ChooseCombatDamageRange { minimum, maximum, .. },
+                        )) if (minimum, maximum) == expected_range
+                    ));
+                }
+            }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
         fn cube_attack_target_rows_encode_and_apply_through_binding_for_both_seats() {
             for actor in [PlayerId::P0, PlayerId::P1] {
                 let (state, attackers, walker) = attack_target_state(actor);
