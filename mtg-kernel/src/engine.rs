@@ -17001,19 +17001,22 @@ fn advance_until_decision_unaudited(state: &mut GameState) -> Decision {
 }
 
 fn advance_until_decision_historical(state: &mut GameState) -> Decision {
-    // Some of the general validators also authenticate a linked checkpoint
-    // for their own authority. Settle the driver's replay before any of
-    // those read-only checks can refuse the retained menu.
-    let linked_decision = if crate::linked_aura_operation_v1::has_pending(state) {
-        let decision = crate::linked_aura_operation_v1::advance(state);
-        if matches!(decision, Decision::Halted { .. }) {
-            return decision;
-        }
-        Some(decision)
-    } else {
-        None
-    };
+    if !crate::linked_aura_operation_v1::has_pending(state) {
+        return advance_historical_preflight(state, None);
+    }
+    let decision = crate::linked_aura_operation_v1::advance(state);
+    if matches!(decision, Decision::Halted { .. }) {
+        return decision;
+    }
+    crate::linked_aura_operation_v1::preflight_with_validated_checkpoint(state, |state| {
+        advance_historical_preflight(state, Some(decision))
+    })
+}
 
+fn advance_historical_preflight(
+    state: &mut GameState,
+    linked_decision: Option<Decision>,
+) -> Decision {
     if let Err(_error) = time_stop_v1::validate(state)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
@@ -31256,6 +31259,14 @@ fn step_inner(state: &mut GameState, action: Action) -> Result<(), String> {
     if crate::graveyard_order_v1::owns_operation(state) {
         return crate::graveyard_order_v1::step(state, action);
     }
+    crate::linked_aura_operation_v1::step_with_validation(
+        state,
+        action,
+        step_after_linked_validation,
+    )
+}
+
+fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_e5a_v1::permissions::validate_published_library_overloads(state)?;
     time_stop_v1::validate(state)?;
@@ -31285,6 +31296,21 @@ fn step_inner(state: &mut GameState, action: Action) -> Result<(), String> {
     crate::krenko_v1::validate_state(state)?;
     crate::fishing_pole_v39::lifecycle::validate_state(state)?;
     crate::twinflame_tyrant_v1::combat::validate(state)?;
+    Ok(())
+}
+
+fn step_after_linked_validation(
+    state: &mut GameState,
+    action: Action,
+    linked: Option<crate::linked_aura_operation_v1::ValidatedAnswer>,
+) -> Result<(), String> {
+    if linked.is_some() {
+        crate::linked_aura_operation_v1::preflight_with_validated_checkpoint(state, |state| {
+            validate_driver_step_preflight(state)
+        })?;
+    } else {
+        validate_driver_step_preflight(state)?;
+    }
     if crate::eternal_opening_v1::owns_action(state) {
         return crate::eternal_opening_v1::answer(state, action);
     }
@@ -31298,13 +31324,20 @@ fn step_inner(state: &mut GameState, action: Action) -> Result<(), String> {
     }
     if crate::twinflame_tyrant_v1::combat::has_pending(state) {
         if crate::drake_hatcher_v1::custody::relevant(state) {
-            return crate::linked_aura_operation_v1::step(state, action);
+            return crate::linked_aura_operation_v1::apply_step(state, action, linked);
         }
-        crate::heraldic_banner_v1::validate_state(state)?;
-        event::validate_exile_if_dies_replacements(state).map_err(|source| {
-            format!("invalid exile-if-dies replacement authority for {source:?}")
-        })?;
-        effect::validate_pending_effect_choice(state)?;
+        let check = |state: &mut GameState| {
+            crate::heraldic_banner_v1::validate_state(state)?;
+            event::validate_exile_if_dies_replacements(state).map_err(|source| {
+                format!("invalid exile-if-dies replacement authority for {source:?}")
+            })?;
+            effect::validate_pending_effect_choice(state)
+        };
+        if linked.is_some() {
+            crate::linked_aura_operation_v1::preflight_with_validated_checkpoint(state, check)?;
+        } else {
+            check(state)?;
+        }
         return match action {
             Action::ChooseEffectOption(index) => {
                 crate::twinflame_tyrant_v1::combat::answer(state, index)
@@ -31314,7 +31347,7 @@ fn step_inner(state: &mut GameState, action: Action) -> Result<(), String> {
     }
     event::validate_exile_if_dies_replacements(state)
         .map_err(|source| format!("invalid exile-if-dies replacement authority for {source:?}"))?;
-    crate::linked_aura_operation_v1::step(state, action)
+    crate::linked_aura_operation_v1::apply_step(state, action, linked)
 }
 
 pub(crate) fn step_without_linked_aura_v1(

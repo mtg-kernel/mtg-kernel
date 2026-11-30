@@ -2139,9 +2139,39 @@ fn validate_checkpoint_owners(state: &GameState) -> Result<(), String> {
     Ok(())
 }
 
+thread_local! {
+    static PREFLIGHT_CHECKPOINT: std::cell::Cell<Option<*const GameState>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct PreflightCheckpoint(Option<*const GameState>);
+
+impl Drop for PreflightCheckpoint {
+    fn drop(&mut self) {
+        PREFLIGHT_CHECKPOINT.with(|current| current.set(self.0));
+    }
+}
+
+/// Borrow an already authenticated checkpoint for one preflight. Only the
+/// same world can reuse it. Nested checks of original or staged worlds still
+/// authenticate those worlds, and the caller ends the scope before applying
+/// an answer.
+pub(crate) fn preflight_with_validated_checkpoint<T>(
+    state: &mut GameState,
+    check: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    let _scope = PreflightCheckpoint(
+        PREFLIGHT_CHECKPOINT.with(|current| current.replace(Some(std::ptr::from_ref(&*state)))),
+    );
+    check(state)
+}
+
 /// Complete checkpoint reconstruction authenticates source incarnation,
 /// owner, menu, already committed choices, actual journal and operation tail.
 pub fn validate(state: &GameState) -> Result<(), String> {
+    if PREFLIGHT_CHECKPOINT.with(|current| current.get() == Some(std::ptr::from_ref(state))) {
+        return Ok(());
+    }
     let mut replay = ValidationReplayV1::default();
     if !has_pending(state) {
         return validate_in_order(state, &mut replay).map(|_| ());
@@ -2587,9 +2617,15 @@ fn general_choice_offers(choice: &GeneralChoiceV36, action: &Action) -> bool {
     }
 }
 
-pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> {
+pub(crate) struct ValidatedAnswer(Option<hallow_replay::Order>);
+
+pub(crate) fn step_with_validation(
+    state: &mut GameState,
+    action: Action,
+    apply: impl FnOnce(&mut GameState, Action, Option<ValidatedAnswer>) -> Result<(), String>,
+) -> Result<(), String> {
     if !has_pending(state) {
-        return step_in_order(state, action, None);
+        return apply(state, action, None);
     }
     // An unoffered action cannot consume the interval, even if authenticating
     // the checkpoint would cross the limit before replay sees the answer.
@@ -2598,21 +2634,32 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
     }
     let budget = state.engine.event_history.step_budget_v1();
     let marker = state.engine.linked_aura_operation_v1.damage_order;
-    let result = marker
+    let order = marker
         .unwrap_or(hallow_replay::Order::Expanded)
-        .with(marker, || {
-            let order = validate_for_driver(state);
-            if pending_bound_halt(state).is_some() {
-                return Ok(());
-            }
-            step_in_order(state, action, order?)
-        });
-    // Membership precedes authentication, which can still refuse a damaged
-    // checkpoint. A rejected replay leaves the same decision open.
+        .with(marker, || validate_for_driver(state));
+    if pending_bound_halt(state).is_some() {
+        return Ok(());
+    }
+    let result = order.and_then(|order| apply(state, action, Some(ValidatedAnswer(order))));
+    // A rejected answer keeps the same decision open and restores its meter.
     if result.is_err() {
         state.engine.event_history.set_step_budget_v1(budget);
     }
     result
+}
+
+pub(crate) fn apply_step(
+    state: &mut GameState,
+    action: Action,
+    validated: Option<ValidatedAnswer>,
+) -> Result<(), String> {
+    let Some(ValidatedAnswer(order)) = validated else {
+        return step_in_order(state, action, None);
+    };
+    let marker = state.engine.linked_aura_operation_v1.damage_order;
+    marker
+        .unwrap_or(hallow_replay::Order::Expanded)
+        .with(marker, || step_in_order(state, action, order))
 }
 
 fn step_in_order(
@@ -5249,7 +5296,7 @@ mod runner_serde_tests {
             restored.engine.event_history.note_step_v1();
         }
         assert_eq!(
-            step(&mut restored, answer).unwrap_err(),
+            crate::engine::step(&mut restored, answer).unwrap_err(),
             "answer is outside the current linked operation menu"
         );
         assert_eq!(steps_since_decision_v1(&restored), STEP_BOUND_V1);

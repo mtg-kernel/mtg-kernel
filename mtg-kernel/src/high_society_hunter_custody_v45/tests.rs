@@ -465,6 +465,42 @@ fn genuine_sacrifice_of_typed_copied_banishing_source_keeps_linked_attachment_ow
             &bad,
             Action::ChooseEffectTarget(crate::state::Target::Object(host)),
         );
+        {
+            use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+            let mut padded: GameState = serde_json::from_slice(&checkpoint).unwrap();
+            let choice = &mut padded
+                .engine
+                .linked_aura_operation_v1
+                .pending
+                .as_mut()
+                .expect("native linked Aura owner")
+                .choice;
+            let offered = *choice
+                .original_candidates
+                .iter()
+                .find(|binding| binding.object == host)
+                .expect("native Aura host");
+            choice
+                .original_candidates
+                .resize(STEP_BOUND_V1 as usize, offered);
+            let mut padded: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&padded).unwrap()).unwrap();
+            let answer = Action::ChooseEffectTarget(crate::state::Target::Object(host));
+            assert!(engine::step(&mut padded, answer.clone()).is_err());
+            assert_eq!(steps_since_decision_v1(&padded), 0);
+            let mut budget = padded.engine.event_history.step_budget_v1();
+            budget.steps = STEP_BOUND_V1;
+            padded.engine.event_history.set_step_budget_v1(budget);
+            engine::step(&mut padded, answer).unwrap();
+            assert_eq!(steps_since_decision_v1(&padded), STEP_BOUND_V1 + 1);
+            assert!(matches!(
+                engine::advance_until_decision(&mut padded),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                }
+            ));
+        }
         let mut replay: GameState = serde_json::from_slice(&checkpoint).unwrap();
         for current in [&mut state, &mut replay] {
             engine::step(
