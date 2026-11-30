@@ -389,6 +389,9 @@ impl HarnessSurfaceV1 {
 
     fn next_decision_inner(&mut self, state: &mut GameState) -> SurfaceDecision {
         if self.blockers.is_some() {
+            if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
+                return SurfaceDecision::Decision(decision);
+            }
             if let Err((source, _)) = engine::validate_cached_cast_receipts_v1(state) {
                 return SurfaceDecision::Decision(Decision::Halted {
                     mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -513,6 +516,9 @@ impl HarnessSurfaceV1 {
 
     /// Applies the answer to the most recently returned [`SurfaceDecision`].
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        if self.blockers.is_some() {
+            engine::validate_storm_cast_receipts_v1(state)?;
+        }
         match action {
             SurfaceAction::Action(a) => engine::step(state, a),
             SurfaceAction::DeclareBlockersForAttacker(blockers) => {

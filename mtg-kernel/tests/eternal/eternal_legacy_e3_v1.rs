@@ -941,6 +941,21 @@ fn flusterstorm_copies_itself_for_each_earlier_spell() {
             }) => {
                 assert!(can_finish, "a copy may keep its target");
                 assert!(legal_targets.contains(&Target::Object(bolt)));
+                let snapshot = serde_json::to_vec(&state).unwrap();
+                state = serde_json::from_slice(&snapshot).unwrap();
+                let mut changed = state.clone();
+                changed
+                    .engine
+                    .pending_effect
+                    .as_mut()
+                    .unwrap()
+                    .ctx
+                    .controller = P1;
+                let before = changed.state_hash();
+                assert!(engine::step(&mut changed, Action::FinishEffectSelection)
+                    .unwrap_err()
+                    .contains("Storm trigger changed its exact producing cast binding"));
+                assert_eq!(changed.state_hash(), before);
                 retargets += 1;
                 act(&mut state, Action::FinishEffectSelection);
             }
@@ -954,6 +969,73 @@ fn flusterstorm_copies_itself_for_each_earlier_spell() {
     assert_eq!(retargets, 1, "one spell was cast before it");
     assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
     assert_eq!(state.players[0].life, 20, "the copy countered the Bolt");
+}
+
+#[test]
+fn storm_deferred_during_etali_authenticates_its_trigger_before_the_next_cast() {
+    let mut state = islands();
+    let weather = put(&mut state, P0, "Weather the Storm", Zone::Hand);
+    let elves = put(&mut state, P1, "Llanowar Elves", Zone::Hand);
+    for card in [weather, elves] {
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(card, Zone::Library));
+    }
+    let etali = put(&mut state, P0, "Etali, Primal Conqueror", Zone::Hand);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(etali, Zone::Battlefield),
+    );
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseEffectTargets {
+        source, legal_targets, ..
+    }) if source == etali && legal_targets.contains(&Target::Object(weather)))
+    );
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(weather)),
+    );
+    assert!(matches!(next(&mut state), Decision::ChooseEffectTargets {
+        source, legal_targets, ..
+    } if source == etali && legal_targets == [Target::Object(elves)]));
+    assert!(state.engine.pending_triggers.is_empty());
+
+    let snapshot = serde_json::to_value(&state).unwrap();
+    let mut changed = snapshot.clone();
+    let deferred = changed["standard_v1"]["resolution_play"]["deferred_triggers"]
+        .as_array_mut()
+        .unwrap();
+    let storm = deferred
+        .iter_mut()
+        .find(|row| row["effect"].get("CreateStormCopies").is_some())
+        .expect("Weather's trigger is deferred until Etali finishes");
+    storm["controller"] = serde_json::to_value(P1).unwrap();
+    let mut changed: GameState = serde_json::from_value(changed).unwrap();
+    let before = changed.state_hash();
+    let choose_elves = Action::ChooseEffectTarget(Target::Object(elves));
+    assert!(engine::step(&mut changed, choose_elves.clone())
+        .unwrap_err()
+        .contains("Storm trigger changed its exact producing cast binding"));
+    assert_eq!(changed.state_hash(), before);
+    assert_eq!(
+        engine::advance_until_decision(&mut changed),
+        Decision::Halted {
+            mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+            source: weather,
+        },
+    );
+
+    let mut restored: GameState = serde_json::from_value(snapshot).unwrap();
+    act(&mut restored, choose_elves);
+    assert!(matches!(
+        next(&mut restored),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert!(restored.stack.iter().any(|row| {
+        row.source == weather
+            && matches!(
+                row.inline_effect,
+                Some(mtg_kernel::effect::EffectOp::CreateStormCopies { .. })
+            )
+    }));
 }
 
 // ---- Doomsday ------------------------------------------------------------------------------

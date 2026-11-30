@@ -7292,7 +7292,6 @@ fn validate_owner_library_target_binding(
     }
     let [StackTargetContractV4::Object {
         object: contract_object,
-        card_def,
         owner: contract_owner,
         zone,
         zone_change_count,
@@ -7314,7 +7313,7 @@ fn validate_owner_library_target_binding(
     // CR 608.2b: the target's current characteristics, as its selection
     // used. A face-down manifested land is a nonland 2/2 (CR 708.2a).
     if live.owner != owner
-        || live.card_def != *card_def
+        || !pending.ctx.target_incarnation_matches(0, state)
         || (recipe.target_spec == crate::card_def::TargetSpec::NonlandPermanent
             && crate::engine::object_has_type(state, object.object, CardType::Land))
         || (recipe.target_spec == crate::card_def::TargetSpec::Creature

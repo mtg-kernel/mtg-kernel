@@ -749,6 +749,10 @@ pub enum PriorityModeV1 {
 }
 
 impl HarnessSurfaceV2 {
+    fn has_cached_subdecision(&self) -> bool {
+        self.blockers.is_some() || self.discard.is_some() || self.optional_cost.is_some()
+    }
+
     /// The id-free throttle and mana-activity context the W1 export carries
     /// (`infoset_v1`); None while a reshape or exemption that names objects
     /// is active.
@@ -756,11 +760,7 @@ impl HarnessSurfaceV2 {
     // and fixture imports still use the plain context.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn infoset_context_v1(&self) -> Option<HarnessSurfaceScalarsV1> {
-        if self.blockers.is_some()
-            || self.discard.is_some()
-            || self.optional_cost.is_some()
-            || self.madness_cast_reprompt_exemption.is_some()
-        {
+        if self.has_cached_subdecision() || self.madness_cast_reprompt_exemption.is_some() {
             return None;
         }
         self.infoset_scalars_with_reshapes_v1()
@@ -1164,6 +1164,11 @@ impl HarnessSurfaceV2 {
         state: &mut GameState,
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
+        if self.has_cached_subdecision() {
+            if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
+                return SurfaceDecision::Decision(decision);
+            }
+        }
         self.engine_window = None;
         // Cached subdecisions can bypass engine advance entirely. Ordinary
         // engine decisions still run their established validation order.
@@ -1587,7 +1592,8 @@ impl HarnessSurfaceV2 {
 
     /// See `HarnessSurfaceV1::apply`.
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
-        if self.blockers.is_some() || self.discard.is_some() || self.optional_cost.is_some() {
+        if self.has_cached_subdecision() {
+            engine::validate_storm_cast_receipts_v1(state)?;
             engine::validate_cached_cast_receipts_v1(state).map_err(|(_, error)| error)?;
         } else {
             engine::validate_restored_cast_receipts_v1(state).map_err(|(_, error)| error)?;

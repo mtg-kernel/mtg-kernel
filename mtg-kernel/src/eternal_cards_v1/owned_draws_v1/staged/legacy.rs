@@ -1,5 +1,14 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttemptScope {
+    ResumedDraw,
+    #[cfg(feature = "eternal-fixtures")]
+    ReplacementOffer,
+    #[cfg(feature = "eternal-fixtures")]
+    BeforeNativeAttempt,
+}
+
 /// Recover an unmarked prefix when loading a save written before per-attempt
 /// receipts. A previous choice offer identifies its site. The physical Peer
 /// and Decree are single-instruction spells with an independently recorded cast.
@@ -8,20 +17,30 @@ pub(crate) fn visit_attempts(
     pending: &EffectContinuation,
     path: &[u16],
     end: usize,
-    replacement_offer: bool,
+    scope: AttemptScope,
     mut visit: impl FnMut(usize),
 ) -> (Option<usize>, u32) {
+    let replacement_offer = scope != AttemptScope::ResumedDraw;
+    #[cfg(feature = "eternal-fixtures")]
+    let precise_boundary = scope == AttemptScope::BeforeNativeAttempt;
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let precise_boundary = false;
     let history = &state.engine.event_history[..end];
     let item = &pending.resolving_item;
-    let offer = history.iter().enumerate().find_map(|(at, row)| match row {
-        CommittedEvent::ResolutionDrawChoiceOfferedV1 {
-            stack_item_id,
-            path: recorded,
-            player,
-            ..
-        } if *stack_item_id == item.v4.stack_item_id && recorded == path => Some((at, *player)),
-        _ => None,
-    });
+    let offer = || {
+        if !crate::effect::definition_has_nonterminal_discard(state, pending) {
+            return None;
+        }
+        history.iter().enumerate().find_map(|(at, row)| match row {
+            CommittedEvent::ResolutionDrawChoiceOfferedV1 {
+                stack_item_id,
+                path: recorded,
+                player,
+                ..
+            } if *stack_item_id == item.v4.stack_item_id && recorded == path => Some((at, *player)),
+            _ => None,
+        })
+    };
     let stop = || {
         let (drawer, card) = history.iter().find_map(|row| match row {
             CommittedEvent::MiracleDrawSuspendedV1 {
@@ -126,7 +145,7 @@ pub(crate) fn visit_attempts(
     // and whole dredges. A graveyard-to-hand move alone proves no attempt.
     let printed = || {
         use crate::effect::EffectOp;
-        let stopped = stop();
+        let stopped = if precise_boundary { None } else { stop() };
         if !replacement_offer && stopped.is_none() {
             return None;
         }
@@ -157,6 +176,9 @@ pub(crate) fn visit_attempts(
                 return Some((cast + 1, drawer));
             }
         }
+        if precise_boundary {
+            return None;
+        }
         let anchor = stopped.map_or(end, |(draw_at, _)| draw_at + 1);
         let unrelated = |row: &CommittedEvent| {
             let same_draw = match row {
@@ -186,15 +208,21 @@ pub(crate) fn visit_attempts(
             .map_or(0, |at| at + 1);
         Some((cursor, drawer))
     };
-    let offer = offer.filter(|_| crate::effect::definition_has_nonterminal_discard(state, pending));
-    let Some((boundary, drawer)) = offer
-        .or_else(inputs)
-        .or_else(cast)
-        .or_else(turn_draw)
-        .or_else(standstill)
-        .or_else(printed)
-        .or_else(stop)
-    else {
+    let boundary = if precise_boundary {
+        // A physical spell's initial draw or Standstill's own sacrifice
+        // identifies the occurrence. Suffixes and inferred inputs can also
+        // include draws from a response or a different instruction.
+        standstill().or_else(printed)
+    } else {
+        offer()
+            .or_else(inputs)
+            .or_else(cast)
+            .or_else(turn_draw)
+            .or_else(standstill)
+            .or_else(printed)
+            .or_else(stop)
+    };
+    let Some((boundary, drawer)) = boundary else {
         return (None, 0);
     };
     let mut start = None;

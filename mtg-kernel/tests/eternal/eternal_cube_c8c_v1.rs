@@ -868,6 +868,49 @@ fn elite_spellbinder_exiles_optional_nonland_with_permanent_plus_two_tax() {
 // ---- Wan Shi Tong, All-Knowing & Spirit Token ----------------------------------
 
 #[test]
+fn wan_shi_tong_places_a_same_incarnation_target_that_became_a_copy() {
+    let mut state = plains();
+    let curie = put(
+        &mut state,
+        P1,
+        "Curie, Emergent Intelligence",
+        Zone::Battlefield,
+    );
+    let dreadnought = put(&mut state, P1, "Phyrexian Dreadnought", Zone::Battlefield);
+    let owl = put(&mut state, P0, "Wan Shi Tong, All-Knowing", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U, ManaColor::U], 3);
+    pool(&mut state, P1, &[ManaColor::U], 1);
+    cast(&mut state, owl, &[]);
+    pass_until(&mut state, |state| zone(state, owl) == Zone::Battlefield);
+    choose_target(&mut state, Target::Object(curie));
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    act(&mut state, Action::Pass);
+    assert!(activatable(&mut state, curie, 0));
+    act(&mut state, Action::ActivateAbility(curie, 0));
+    if let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) {
+        assert!(candidates.contains(&dreadnought));
+        act(&mut state, Action::ChooseCostTarget(dreadnought));
+    }
+    let mut placed = false;
+    settle_with(&mut state, |state, decision| match decision {
+        Decision::ChooseEffectOption { player: P1, .. } => {
+            assert_eq!(
+                state.objects.get(curie).card_def,
+                id("Phyrexian Dreadnought")
+            );
+            placed = true;
+            Action::ChooseEffectOption(0)
+        }
+        other => first_answer(other),
+    });
+    assert!(placed);
+    assert_eq!(state.players[1].library.get(1).copied(), Some(curie));
+}
+
+#[test]
 fn wan_shi_tong_all_knowing_tuck_owner_chooses_second_or_bottom_and_creates_spirits() {
     // Option 0: target's OWNER (P1) chooses second from top; Wan Shi Tong
     // triggers once and creates two 1/1 colorless Spirit tokens.

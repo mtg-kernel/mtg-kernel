@@ -250,6 +250,7 @@ impl PayloadV1 {
         if self.envelope_digest() != self.sha256 {
             return Err("payload digest differs from its envelope".into());
         }
+        crate::engine::validate_storm_cast_receipts_v1(&state)?;
         crate::engine::validate_restored_cast_receipts_v1(&mut state)
             .map_err(|(_, error)| format!("payload stack spell: {error}"))?;
         let template = FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(
