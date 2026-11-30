@@ -121,12 +121,12 @@ fn check_kaito_decision(
 pub(super) fn kaito_emblem_cases(mut record: impl FnMut(&FastActorSessionV1, &str)) {
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready(actor);
-        let kaito = put(
+        let kaito = put(&mut state, actor, "Kaito, Bane of Nightmares", Zone::Hand);
+        crate::event::propose_and_commit(
             &mut state,
-            actor,
-            "Kaito, Bane of Nightmares",
-            Zone::Battlefield,
+            crate::event::ProposedEvent::zone_change(kaito, Zone::Battlefield),
         );
+        assert_eq!(crate::planeswalker_v1::loyalty(&state, kaito), Some(4));
         let mut live = session(state);
         check_kaito_decision(&live, actor, actor, 0, &mut record);
 
