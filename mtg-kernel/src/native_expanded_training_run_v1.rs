@@ -15,6 +15,8 @@ use crate::expanded_deck_training_v1::ex1_update_v1::{
 use crate::expanded_deck_training_v1::no_state_digest_v1::{
     is_converted_source_v1, policy_contract_record_v1,
 };
+pub use crate::expanded_deck_training_v1::persistent_actors_v1::PersistentWorkersV1;
+use crate::expanded_deck_training_v1::persistent_actors_v1::StagedCollectionV1;
 use crate::expanded_deck_training_v1::search_targets_v1::{
     continuation_identity as search_targets_continuation_identity_v1, SearchTargetsOpponentV1,
     SearchTargetsOptionsV1,
@@ -24,7 +26,7 @@ use crate::expanded_deck_training_v1::soft_q_teacher_v1::{
 };
 use crate::expanded_deck_training_v1::verified_bytes_cache_v1;
 use crate::expanded_deck_training_v1::{
-    execute_v1, line_b_frozen_sha256_v1, load_expanded_inference_bound_v1,
+    execute_v1, execute_with_staging_v1, line_b_frozen_sha256_v1, load_expanded_inference_bound_v1,
     load_expanded_update_inference_v1, take_collection_fields_v1, CollectionSamplerV1,
     CollectionTrajectoryFieldsV1, ExpandedEpisodeV1, ExpandedInferenceIdentityV1,
     ExpandedLossSelectionV1, ExpandedModelSourceV1, ExpandedTrainingCommandV1,
@@ -1418,11 +1420,19 @@ fn validate_preparation_execution(
     let jobs = telemetry["physical_group_jobs"]
         .as_u64()
         .ok_or("missing preparation job count")?;
+    let workers_match = match telemetry["schema"].as_str() {
+        Some("mtg-kernel-ordered-update-preparation/v1") => {
+            telemetry["started_workers"] == (workers as u64).min(jobs)
+        }
+        Some("mtg-kernel-staged-update-preparation/v1") => telemetry["started_workers"]
+            .as_u64()
+            .is_some_and(|actual| (1..=workers as u64).contains(&actual)),
+        _ => false,
+    };
     check(
-        telemetry["schema"] == "mtg-kernel-ordered-update-preparation/v1"
+        workers_match
             && telemetry["requested_workers"] == workers
-            && (1..=max_preparation_groups as u64).contains(&jobs)
-            && telemetry["started_workers"] == (workers as u64).min(jobs),
+            && (1..=max_preparation_groups as u64).contains(&jobs),
         "recovered update preparation differs from run configuration",
     )?;
     // Receipts written before the bound became config-driven carry no
@@ -1874,7 +1884,30 @@ pub fn run_native_expanded_training_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
 ) -> Result<Value, String> {
+    run_with_persistent_workers_v1(config, max_new_iterations, None)
+}
+
+/// The same resume and publication path with an optional single-host actor pool.
+pub fn run_with_persistent_workers_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    mut workers: Option<&mut PersistentWorkersV1>,
+) -> Result<Value, String> {
     config.validate_v1()?;
+    if let Some(pool) = &workers {
+        check(
+            config.collection_workers > 1 && config.preparation_workers > 1
+                && pool.actor_count() <= config.collection_workers
+                && pool.preparer_count() <= config.preparation_workers
+                && config.update_backend.is_cpu()
+                && matches!(config.loss_selection, ExpandedLossSelectionV1::GaeAdvantageValueV1 { .. })
+                && config.line_b.is_none() && config.ex1.is_none()
+                && config.e_supported.is_none() && config.soft_q.is_none()
+                && config.search_targets.is_none() && config.initial_source.s_learner.is_none()
+                && EXTERNAL_COLLECTOR_V1.get().is_none(),
+            "persistent actors need an ordinary prepared CPU GAE run and worker counts within the config",
+        )?;
+    }
     config.update_backend.require_compiled_v1()?;
     // The read mode belongs to the process (`verified_bytes_cache_v1`), so the
     // run is admitted before its first pinned read: a run without resident
@@ -2080,6 +2113,7 @@ pub fn run_native_expanded_training_v1(
         // Invocation telemetry stays outside immutable iteration receipts. It
         // measures wall time, including verification, and never claims CPU use.
         let iteration_started = Instant::now();
+        let mut last_episode_finished = None;
         let mut collection_validation_seconds = 0.0;
         let mut update_validation_seconds = 0.0;
         let mut collection_execution_seconds = 0.0;
@@ -2205,9 +2239,35 @@ pub fn run_native_expanded_training_v1(
             let collect_command =
                 collection_command(config, index, &current, &episodes, attempt.join("collect"));
             publish(&attempt, "collect-command.json", &collect_command)?;
+            let mut staged_update = None;
             if collection_pin.is_none() {
                 let started = Instant::now();
-                execute_collection_v1(collect_command, &attempt)?;
+                let collection_offset = iteration_started.elapsed().as_secs_f64();
+                if let Some(workers) = workers.as_deref_mut() {
+                    let mut staging = StagedCollectionV1 {
+                        workers,
+                        update: None,
+                        requested_preparers: config.preparation_workers,
+                        max_tensor_bytes: config.max_prepared_tensor_mebibytes * 1024 * 1024,
+                        max_groups: crate::expanded_deck_training_v1::preparation_groups_bound_v1(
+                            config.trajectory_batch_bytes_v1(),
+                        ),
+                        max_batch_bytes: config.trajectory_batch_bytes_v1(),
+                    };
+                    let receipt =
+                        execute_with_staging_v1(collect_command, Some(&mut staging), None)?;
+                    last_episode_finished = receipt["last_episode_finished_seconds"]
+                        .as_f64()
+                        .map(|seconds| collection_offset + seconds);
+                    staged_update = staging.update;
+                } else if EXTERNAL_COLLECTOR_V1.get().is_none() {
+                    let receipt = execute_v1(collect_command)?;
+                    last_episode_finished = receipt["last_episode_finished_seconds"]
+                        .as_f64()
+                        .map(|seconds| collection_offset + seconds);
+                } else {
+                    execute_collection_v1(collect_command, &attempt)?;
+                }
                 collection_execution_seconds += started.elapsed().as_secs_f64();
                 collection_pin = Some(pin(&attempt.join("collect/collection.json"))?);
             }
@@ -2259,7 +2319,7 @@ pub fn run_native_expanded_training_v1(
             };
             publish(&attempt, "update-command.json", &update_command)?;
             let started = Instant::now();
-            execute_v1(update_command)?;
+            execute_with_staging_v1(update_command, None, staged_update)?;
             update_execution_seconds += started.elapsed().as_secs_f64();
             update_pin = Some(pin(&attempt.join("update/update.json"))?);
         }
@@ -2339,6 +2399,8 @@ pub fn run_native_expanded_training_v1(
                 "available":sq["available"]});
         }
         receipts.push(publish(&directory, "complete.json", &receipt)?);
+        let final_slot_to_commit_seconds = last_episode_finished
+            .map(|finished| iteration_started.elapsed().as_secs_f64() - finished);
         current = next;
         current_identity = after;
         history.push(current.clone());
@@ -2358,6 +2420,7 @@ pub fn run_native_expanded_training_v1(
                 "scope":"newly_completed_iteration_excludes_initialization_and_completed_prefix_validation",
                 "iteration_wall_seconds":iteration_started.elapsed().as_secs_f64(),
                 "collection_execution_seconds":collection_execution_seconds,
+                "final_slot_to_commit_seconds":final_slot_to_commit_seconds,
                 "update_execution_seconds":update_execution_seconds,
                 "collection_validation_seconds":collection_validation_seconds,
                 "update_validation_seconds":update_validation_seconds,

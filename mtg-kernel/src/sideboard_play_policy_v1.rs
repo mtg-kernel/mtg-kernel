@@ -1327,6 +1327,23 @@ impl FrozenPlayPolicyV1 {
         })
     }
 
+    /// Rebind only between games. Keep scratch for an unchanged tensor contract,
+    /// while taking all model-owned state from the new immutable policy.
+    pub(crate) fn rebind_collection_v1(&mut self, policy: &Self) -> Result<(), String> {
+        let mut next = policy.fork_for_collection_v3()?;
+        if self.feature_identity_v1() == next.feature_identity_v1() {
+            std::mem::swap(&mut self.successor, &mut next.successor);
+            std::mem::swap(&mut self.fresh_successor, &mut next.fresh_successor);
+            std::mem::swap(&mut self.forward_scratch, &mut next.forward_scratch);
+            std::mem::swap(&mut self.sampler, &mut next.sampler);
+            if self.collection_sampler.is_some() == next.collection_sampler.is_some() {
+                std::mem::swap(&mut self.collection_sampler, &mut next.collection_sampler);
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+
     /// The explicit V4-to-V7 same-shape transfer (FlatV7, design
     /// docs/design/pauper_london_mulligans_v1.md, sections 5 and 6), as V3 to
     /// V4 was: the installed V4 parameters unchanged, scored under the V7

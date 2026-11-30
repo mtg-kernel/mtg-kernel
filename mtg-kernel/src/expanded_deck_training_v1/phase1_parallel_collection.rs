@@ -5,7 +5,7 @@
 
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
@@ -27,9 +27,83 @@ pub(super) struct WorkerTimingV1 {
     episode_seconds: Vec<(usize, f64)>,
 }
 
-struct CollectorV1 {
+pub(super) struct CollectorV1 {
     policy: FrozenPlayPolicyV1,
     opponent_cache: OpponentCacheV1,
+}
+
+impl CollectorV1 {
+    pub(super) fn new(
+        policy: &FrozenPlayPolicyV1,
+        sources: Vec<ExpandedModelSourceV1>,
+        math: TrainingMathV1,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            policy: policy.fork_for_collection_v3()?,
+            opponent_cache: OpponentCacheV1::for_collection(sources).with_training_math_v1(math),
+        })
+    }
+
+    pub(super) fn rebind(
+        &mut self,
+        policy: &FrozenPlayPolicyV1,
+        sources: &[ExpandedModelSourceV1],
+        math: TrainingMathV1,
+    ) -> Result<(), String> {
+        self.policy.rebind_collection_v1(policy)?;
+        self.opponent_cache.rebind_verified_v1(sources, math);
+        Ok(())
+    }
+
+    pub(super) fn play(
+        &mut self,
+        learner: &ExpandedSeatBehaviorV1,
+        episode: &ExpandedEpisodeV1,
+        slot: usize,
+        max_non_natural_fraction: f32,
+        ex1: Option<&ex1_collect_v1::Ex1CollectOptionsV1>,
+    ) -> Result<TolerantCollectionV1, (String, Vec<NonNaturalLedgerEntryV1>)> {
+        self.play_with_engine_start(learner, episode, slot, max_non_natural_fraction, ex1, || {})
+    }
+
+    fn play_with_engine_start(
+        &mut self,
+        learner: &ExpandedSeatBehaviorV1,
+        episode: &ExpandedEpisodeV1,
+        slot: usize,
+        max_non_natural_fraction: f32,
+        ex1: Option<&ex1_collect_v1::Ex1CollectOptionsV1>,
+        engine_start: impl FnOnce(),
+    ) -> Result<TolerantCollectionV1, (String, Vec<NonNaturalLedgerEntryV1>)> {
+        let source = &learner.source;
+        if episode.opponent.as_ref() == Some(source) && !self.opponent_cache.contains(source) {
+            let policy = self
+                .policy
+                .fork_for_collection_v3()
+                .map_err(|error| (error, Vec::new()))?
+                .with_legacy_collection_sampler_v1();
+            self.opponent_cache.insert(LoadedOpponentV1 {
+                policy,
+                behavior: learner.clone(),
+            });
+        }
+        let opponent = episode
+            .opponent
+            .as_ref()
+            .map(|source| self.opponent_cache.load(source))
+            .transpose()
+            .map_err(|error| (error, Vec::new()))?;
+        engine_start();
+        collect_episode_tolerant_v1(
+            &mut self.policy,
+            learner,
+            opponent,
+            episode,
+            slot,
+            max_non_natural_fraction,
+            ex1,
+        )
+    }
 }
 
 fn collection_phase_profile_enabled_v1() -> bool {
@@ -186,6 +260,7 @@ pub(super) fn collect_parallel_v1(
     record_envelope: RecordEnvelopeV1,
     shard: Option<super::pooled_collection_v1::CollectionShardV1>,
     output_directory: PathBuf,
+    staged: Option<&mut persistent_actors_v1::StagedCollectionV1<'_>>,
 ) -> Result<Value, String> {
     let started = Instant::now();
     validate_collection_workers_v1(workers)?;
@@ -252,18 +327,16 @@ pub(super) fn collect_parallel_v1(
     let input_contract = no_state_digest_v1::policy_contract_record_v1(&policy)?;
     let verified_sources = verify_collection_opponent_sources_v1(&episodes)?;
     let worker_count = workers.min(episodes.len());
-    let contexts = (0..worker_count)
-        .map(|_| {
-            Ok(CollectorV1 {
-                policy: policy.fork_for_collection_v3()?,
-                opponent_cache: OpponentCacheV1::for_collection(verified_sources.clone())
-                    .with_training_math_v1(training_math),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    drop(policy);
+    let legacy_contexts = if staged.is_none() {
+        (0..worker_count)
+            .map(|_| CollectorV1::new(&policy, verified_sources.clone(), training_math))
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        Vec::new()
+    };
     let initialization_seconds = started.elapsed().as_secs_f64();
     fs::create_dir(&output_directory).map_err(err)?;
+    let last_episode_finished_ns = AtomicU64::new(0);
     // Side channel, independent of `ordered_parallel_jobs_v1`'s own success/
     // failure return: a worker extends this the moment it has an attempt's
     // ledger entries, whether or not that worker (or a sibling) ultimately
@@ -273,114 +346,128 @@ pub(super) fn collect_parallel_v1(
     // every worker's normal `T` return value).
     let ledger: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
     let phase_profiles: Mutex<Vec<CollectionEpisodePhaseV1>> = Mutex::new(Vec::new());
-    let profile_enabled = collection_phase_profile_enabled_v1();
-    let collection_result = ordered_parallel_jobs_v1(
-        contexts,
-        episodes.len(),
-        |collector, index| {
-            let job_started = profile_enabled.then(Instant::now);
-            let episode = &episodes[index];
-            eprintln!(
-                "collect parallel episode {}/{} {}",
-                index + 1,
-                episodes.len(),
-                episode.id
-            );
-            // Current-self opponents need a private policy, but not another
-            // disk parse and validation of the same learner checkpoint.
-            if episode.opponent.as_ref() == Some(&source)
-                && !collector.opponent_cache.contains(&source)
-            {
-                // A frozen opponent keeps its production sampler even when
-                // it shares the learner's source (for example `initial`
-                // at the first update), exactly as the serial loader does.
-                collector.opponent_cache.insert(LoadedOpponentV1 {
-                    policy: collector
-                        .policy
-                        .fork_for_collection_v3()?
-                        .with_legacy_collection_sampler_v1(),
-                    behavior: learner.clone(),
-                });
-            }
-            let opponent = episode
-                .opponent
-                .as_ref()
-                .map(|opponent| collector.opponent_cache.load(opponent))
-                .transpose()?;
-            // The schedule index: equal to `index` unless this is a shard.
-            let slot = first_slot + index;
-            let engine_started = profile_enabled.then(Instant::now);
-            let (trajectory, entries, ex1_record) = collect_episode_tolerant_v1(
-                &mut collector.policy,
-                &learner,
-                opponent,
-                episode,
-                slot,
-                max_non_natural_episode_fraction,
-                ex1.as_ref(),
+    let profile_enabled = staged.is_none() && collection_phase_profile_enabled_v1();
+    let mut staged_workers = None;
+    let mut last_finished = None;
+    let collection_result = if let Some(staged) = staged {
+        ensure(
+            shard.is_none() && ex1.is_none(),
+            "staging needs ordinary whole-batch collection",
+        )?;
+        staged_workers = Some(staged.workers.actor_count());
+        staged
+            .collect(
+                persistent_actors_v1::BatchInputV1 {
+                    policy,
+                    learner,
+                    episodes: episodes.clone(),
+                    verified_sources,
+                    max_non_natural_episode_fraction,
+                    training_math,
+                    record_envelope,
+                    output_directory: output_directory.clone(),
+                    started,
+                },
+                &ledger,
+                &mut last_finished,
             )
-            .map_err(|(collection_error, entries)| {
+            .map(|pins| {
+                (
+                    pins.into_iter().map(|pin| (pin, None)).collect(),
+                    Vec::new(),
+                )
+            })
+    } else {
+        drop(policy);
+        ordered_parallel_jobs_v1(
+            legacy_contexts,
+            episodes.len(),
+            |collector, index| {
+                let job_started = profile_enabled.then(Instant::now);
+                let episode = &episodes[index];
+                eprintln!(
+                    "collect parallel episode {}/{} {}",
+                    index + 1,
+                    episodes.len(),
+                    episode.id
+                );
+                let slot = first_slot + index;
+                let mut engine_started = None;
+                let (trajectory, entries, ex1_record) = collector
+                    .play_with_engine_start(
+                        &learner,
+                        episode,
+                        slot,
+                        max_non_natural_episode_fraction,
+                        ex1.as_ref(),
+                        || engine_started = profile_enabled.then(Instant::now),
+                    )
+                    .map_err(|(collection_error, entries)| {
+                        ledger
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(entries);
+                        collection_error
+                    })?;
+                last_episode_finished_ns
+                    .fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 ledger
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .extend(entries);
-                collection_error
-            })?;
-            ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(entries);
-            let serialization_started = profile_enabled.then(Instant::now);
-            // Publish directly from each private worker. The published bytes,
-            // at most one batch of them, are kept with the trajectory they were
-            // serialized from for validation and the update
-            // (`trajectory_parse_ahead_v1`). A record envelope seals exactly
-            // the serialized bytes (`record_envelope_v1`), and the sealed
-            // bytes are the published and offered ones.
-            let name = format!("episode-{slot:04}.json");
-            let bytes = std::sync::Arc::new(
-                record_envelope.seal_owned_v1(serialize_json_v1(&name, &trajectory)?)?,
-            );
-            let publication_started = profile_enabled.then(Instant::now);
-            let decision_count = trajectory.decisions.len();
-            let trajectory_bytes = bytes.len();
-            let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
-            trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
-            let ex1_pin = ex1_record
-                .map(|record| {
-                    publish_json(&output_directory, &format!("ex1-{index:04}.json"), &record)
-                })
-                .transpose()?;
-            if let (
-                Some(job_started),
-                Some(engine_started),
-                Some(serialization_started),
-                Some(publication_started),
-            ) = (
-                job_started,
-                engine_started,
-                serialization_started,
-                publication_started,
-            ) {
-                let finished = Instant::now();
-                phase_profiles
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(CollectionEpisodePhaseV1 {
-                        slot,
-                        decisions: decision_count,
-                        trajectory_bytes,
-                        actor_setup_seconds: (engine_started - job_started).as_secs_f64(),
-                        engine_seconds: (serialization_started - engine_started).as_secs_f64(),
-                        record_serialization_seconds: (publication_started - serialization_started)
-                            .as_secs_f64(),
-                        publication_seconds: (finished - publication_started).as_secs_f64(),
-                    });
-            }
-            Ok((pin, ex1_pin))
-        },
-        trajectory_parse_ahead_v1::start_helper_v1,
-    );
+                let serialization_started = profile_enabled.then(Instant::now);
+                // Publish directly from each private worker. The published bytes,
+                // at most one batch of them, are kept with the trajectory they were
+                // serialized from for validation and the update
+                // (`trajectory_parse_ahead_v1`). A record envelope seals exactly
+                // the serialized bytes (`record_envelope_v1`), and the sealed
+                // bytes are the published and offered ones.
+                let name = format!("episode-{slot:04}.json");
+                let bytes = std::sync::Arc::new(
+                    record_envelope.seal_owned_v1(serialize_json_v1(&name, &trajectory)?)?,
+                );
+                let publication_started = profile_enabled.then(Instant::now);
+                let decision_count = trajectory.decisions.len();
+                let trajectory_bytes = bytes.len();
+                let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
+                trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
+                let ex1_pin = ex1_record
+                    .map(|record| {
+                        publish_json(&output_directory, &format!("ex1-{index:04}.json"), &record)
+                    })
+                    .transpose()?;
+                if let (
+                    Some(job_started),
+                    Some(engine_started),
+                    Some(serialization_started),
+                    Some(publication_started),
+                ) = (
+                    job_started,
+                    engine_started,
+                    serialization_started,
+                    publication_started,
+                ) {
+                    let finished = Instant::now();
+                    phase_profiles
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(CollectionEpisodePhaseV1 {
+                            slot,
+                            decisions: decision_count,
+                            trajectory_bytes,
+                            actor_setup_seconds: (engine_started - job_started).as_secs_f64(),
+                            engine_seconds: (serialization_started - engine_started).as_secs_f64(),
+                            record_serialization_seconds: (publication_started
+                                - serialization_started)
+                                .as_secs_f64(),
+                            publication_seconds: (finished - publication_started).as_secs_f64(),
+                        });
+                }
+                Ok((pin, ex1_pin))
+            },
+            trajectory_parse_ahead_v1::start_helper_v1,
+        )
+    };
     let mut ledger_entries = ledger
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -422,11 +509,15 @@ pub(super) fn collect_parallel_v1(
         "trajectories":outputs,
         "collection_backend":"native-cpu-parallel-episodes-v1",
         "collection_workers_requested":workers,
-        "collection_workers_started":worker_count,
+        "collection_workers_started":staged_workers.map_or(worker_count, |count| count.min(episodes.len())),
         "collection_initialization_seconds":initialization_seconds,
         "collection_elapsed_seconds":started.elapsed().as_secs_f64(),
         "collection_worker_timings":worker_timings,
+        "last_episode_finished_seconds":last_finished.unwrap_or_else(|| last_episode_finished_ns.load(Ordering::Relaxed) as f64 * 1e-9),
     });
+    if staged_workers.is_some() {
+        result["collection_execution"] = json!("persistent-actors/v1");
+    }
     collection_sampler.record_v1(&mut result);
     training_math.record_v1(&mut result);
     if profile_enabled {
