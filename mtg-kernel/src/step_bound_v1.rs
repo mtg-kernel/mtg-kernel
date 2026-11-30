@@ -198,7 +198,14 @@ pub(crate) fn carry_replay_budget_v1(
 /// its charged work either way, with terminal precedence checked on the
 /// world where the work actually ran.
 pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState) -> bool {
-    let overrun = record_overrun_v1(staged);
+    // A staged transaction may already have removed the resolving object
+    // when its append crosses the bound. The live origin still names it.
+    let overrun = if work_exceeded_v1(staged) {
+        let source = halt_source(staged).or_else(|| halt_source(state));
+        record_overrun_at(staged, source)
+    } else {
+        record_overrun_v1(staged)
+    };
     let budget = staged.engine.event_history.step_budget_v1();
     if overrun.is_some() {
         carry_replay_budget_v1(state, budget);
@@ -244,9 +251,20 @@ fn record_overrun_at(state: &mut GameState, active_source: Option<ObjectId>) -> 
             if crate::engine::check_game_over(state).is_some() {
                 return None;
             }
-            active_source.unwrap_or_else(|| halt_source(state))
+            active_source
+                .or_else(|| halt_source(state))
+                .unwrap_or(ObjectId(0))
         }
-        None => return None,
+        None => {
+            // At a state-aware boundary we can still observe a halt which
+            // happened before any subsequent append crosses the limit.
+            if let Some(halt) = state.engine.halted {
+                let mut budget = budget;
+                budget.halt_before_overrun.get_or_insert(halt);
+                state.engine.event_history.set_step_budget_v1(budget);
+            }
+            return None;
+        }
     };
     state.engine.event_history.record_step_bound_halt_v1(source);
     state.engine.halted = Some((UnsupportedMechanic::StepBoundExceeded, source));
@@ -390,7 +408,7 @@ pub(crate) fn effect_frame(state: &mut GameState, source: ObjectId) -> bool {
 
 /// The item being processed: a suspended effect's source, else the top of
 /// the stack, else the first trigger waiting to be placed.
-fn halt_source(state: &GameState) -> ObjectId {
+fn halt_source(state: &GameState) -> Option<ObjectId> {
     state
         .engine
         .pending_effect
@@ -404,7 +422,6 @@ fn halt_source(state: &GameState) -> ObjectId {
                 .first()
                 .map(|trigger| trigger.source)
         })
-        .unwrap_or(ObjectId(0))
 }
 
 /// Steps taken so far in the current driver call (zero at a boundary).

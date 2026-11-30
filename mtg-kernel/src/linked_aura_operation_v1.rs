@@ -1375,7 +1375,7 @@ pub(crate) fn origin_digests_for_test(state: &GameState) -> (String, String) {
 /// only when that fails, once more with v1 digests, so an operation recorded
 /// before v2 still replays to its recorded bytes. A v1 failure reports the
 /// v2 error.
-pub(crate) fn as_recorded<T>(check: impl Fn() -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn as_recorded<T>(mut check: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     let current = check();
     if current.is_ok() || ORIGIN_V1.with(std::cell::Cell::get) {
         return current;
