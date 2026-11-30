@@ -1746,7 +1746,7 @@ where
             upper_half,
         } if cube_v1 => {
             check_actor(*actor)?;
-            core.kind = FlatActionKindV1::ChooseEffectNumber;
+            core.kind = FlatActionKindV1::ChooseEffectBoolean;
             core.number = *split_at;
             core.minimum = *minimum;
             core.maximum = *maximum;

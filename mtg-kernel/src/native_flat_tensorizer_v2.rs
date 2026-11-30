@@ -8096,9 +8096,10 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             );
             projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
         }
-        // Combat damage reuses the numeric choice columns. Its recipient and
-        // range-half flag distinguish it from a spell's choice of one number.
-        FlatScorerActionKindV1::ChooseEffectNumber if rows.cube_v1 && action.target_kind != 0 => {
+        // Combat damage picks a half of a numeric range. Its recipient
+        // distinguishes it from a spell's binary effect choice. The three
+        // numeric columns carry the split and bounds.
+        FlatScorerActionKindV1::ChooseEffectBoolean if rows.cube_v1 && action.target_kind != 0 => {
             if action.minimum < 0
                 || action.minimum >= action.maximum
                 || action.number != action.minimum + (action.maximum - action.minimum) / 2

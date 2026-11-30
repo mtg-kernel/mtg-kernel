@@ -3178,7 +3178,7 @@ mod tests {
                     let (slice, actions, _, _) = v3_slice(&cube).unwrap();
                     assert_eq!(actions.len(), 2);
                     for (row, flags) in actions.iter().zip([0, FLAT_ACTION_FLAG_VALUE_V1]) {
-                        assert_eq!(row.kind, FlatActionKindV1::ChooseEffectNumber);
+                        assert_eq!(row.kind, FlatActionKindV1::ChooseEffectBoolean);
                         assert_eq!((row.minimum, row.maximum, row.number), (0, 4, 2));
                         assert_eq!((row.target_kind, row.ref_len, row.flags), (2, 2, flags));
                     }
