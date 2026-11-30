@@ -1061,8 +1061,8 @@ mod tests {
     fn cast_receipt_restore_accepts_a_spell_held_by_graveyard_order_replay() {
         let owner = PlayerId::P0;
         let mut state = ready(owner);
-        let first = put(&mut state, owner, "Guttersnipe", Zone::Battlefield);
-        let second = put(&mut state, owner, "Guttersnipe", Zone::Battlefield);
+        let first = put(&mut state, owner, "Birds of Paradise", Zone::Battlefield);
+        let second = put(&mut state, owner, "Wall of Roots", Zone::Battlefield);
         let wrath = put(&mut state, owner, "Wrath of God", Zone::Hand);
         state.players[owner.index()].mana_pool[crate::mana::ManaColor::W.pool_index()] = 4;
         assert!(matches!(
@@ -1071,16 +1071,18 @@ mod tests {
         ));
         step(&mut state, Action::CastSpell(wrath)).unwrap();
         for _ in 0..2 {
-            assert!(matches!(
-                advance_until_decision(&mut state),
-                Decision::CastSpellOrPass { .. }
-            ));
+            let decision = advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "expected priority with Wrath on the stack, got {decision:?}"
+            );
             step(&mut state, Action::Pass).unwrap();
         }
-        assert!(matches!(
-            advance_until_decision(&mut state),
-            Decision::ChooseEffectTargets { .. }
-        ));
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::ChooseEffectTargets { .. }),
+            "expected Wrath to suspend for graveyard order, got {decision:?}"
+        );
         assert_eq!(state.objects.get(wrath).zone, Zone::Stack);
         assert!(!state.stack.iter().any(|item| item.source == wrath));
 
