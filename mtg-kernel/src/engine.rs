@@ -3231,6 +3231,37 @@ fn current_stack_incarnation_cast_at(state: &GameState, spell: ObjectId) -> Opti
     cast_at
 }
 
+/// An infoset export can replace a receipt's reference to a pre-tracking
+/// cast origin with an unlisted generation-zero template. The adjacent cast
+/// marker still names the spell, and the owner, caster, origin zone, producer
+/// and public identity are preserved. A caller must check those fields
+/// independently. The template's printing can differ from the spell's.
+fn is_infoset_cast_tombstone(
+    state: &GameState,
+    receipt: &crate::cast_identity_v1::ReceiptV1,
+    spell: ObjectId,
+    owner: PlayerId,
+) -> bool {
+    receipt.spell != spell
+        && receipt.origin_zone_change_count == 0
+        && receipt.stack_zone_change_count == 0
+        && state.objects.try_get(receipt.spell).is_some_and(|tomb| {
+            tomb.owner == owner
+                && !tomb.v4.is_token
+                && card_def::CARD_DEFS
+                    .get(usize::from(tomb.card_def))
+                    .is_some()
+                && *tomb
+                    == crate::infoset_v1::export::template_object_v1(
+                        tomb.owner,
+                        tomb.card_def,
+                        Zone::Command,
+                        0,
+                    )
+                && !object_in_any_zone_list(state, receipt.spell)
+        })
+}
+
 /// Authenticates a physical stack spell's unique `PublishedCastIdentityV1`
 /// receipt and checks `e7b.casters` against the receipt's controller (caster).
 /// Returns `Ok(Some((receipt_index, caster)))` when published, `Ok(None)` when
@@ -3303,46 +3334,10 @@ fn authenticated_spell_cast_receipt(
             disguised: face.disguised,
         },
     );
-    // `infoset_v1` exports rewrite a `PublishedCastIdentityV1` receipt whose
-    // pre-cast origin generation precedes the viewer's tracking span (e.g. a
-    // spell cast from an opponent's hidden hand) into an unzoned `Zone::Command`
-    // generation-0 tombstone with zeroed receipt generations while keeping the
-    // adjacent `SpellCast` event linked to `item.source` and preserving owner,
-    // controller, origin zone, stack item id, and `public_identity`.
-    //
-    // Issue #1030: the placeholder must be exactly the export's template
-    // object for its owner and printing (`template_object_v1`: printing name,
-    // default counters, `ObjectStateV4::from_card_def`, owner-controlled,
-    // untapped, generation 0 in `Zone::Command`), and no zone list may name
-    // it. The printing itself stays free: an unobserved reference is named
-    // after the owner's first decklist printing, not the spell's. A state
-    // can still carry a fabricated placeholder that equals the template;
-    // this validator cannot tell it from an export's, and the receipt's other
-    // fields are still checked against the live spell below.
-    //
-    // A hidden origin zone is not required. The export rewrites any receipt
-    // whose origin generation precedes the viewer's tracking span, and no
-    // proof here shows that a public (graveyard or exile) origin is always
-    // inside that span, so requiring one could refuse a genuine export.
-    let is_infoset_tombstone = receipt.spell != item.source
-        && receipt.origin_zone_change_count == 0
-        && receipt.stack_zone_change_count == 0
-        && state.objects.try_get(receipt.spell).is_some_and(|tomb| {
-            tomb.owner == source.owner
-                && !tomb.v4.is_token
-                && *tomb
-                    == crate::infoset_v1::export::template_object_v1(
-                        tomb.owner,
-                        tomb.card_def,
-                        Zone::Command,
-                        0,
-                    )
-                && !object_in_any_zone_list(state, receipt.spell)
-        });
     let spell_incarnation_matches = (receipt.spell == item.source
         && receipt.origin_zone_change_count == origin.origin_zone_change_count
         && receipt.stack_zone_change_count == source.zone_change_count)
-        || is_infoset_tombstone;
+        || is_infoset_cast_tombstone(state, receipt, item.source, source.owner);
     if !spell_incarnation_matches
         || receipt.owner != source.owner
         || receipt.origin_zone != origin.origin_zone
@@ -4721,20 +4716,16 @@ fn storm_source_contract_is_structurally_valid(
                 && source.v4.spell_cast_origin == contract.spell_cast_origin))
 }
 
-/// Original publication immediately preceding a physical spell's cast marker.
+/// Publication immediately preceding a cast marker. Validate the receipt
+/// even if its fields disagree, so a malformed publication cannot be
+/// mistaken for a receiptless legacy cast.
 fn storm_cast_receipt(
     state: &GameState,
     marker: usize,
-    spell: ObjectId,
 ) -> Option<(usize, &crate::cast_identity_v1::ReceiptV1)> {
     let at = marker.checked_sub(1)?;
     match state.engine.event_history.get(at)? {
-        CommittedEvent::PublishedCastIdentityV1 { receipt }
-            if receipt.spell == spell
-                && usize::try_from(receipt.spell_cast_history_index) == Ok(marker) =>
-        {
-            Some((at, receipt))
-        }
+        CommittedEvent::PublishedCastIdentityV1 { receipt } => Some((at, receipt)),
         _ => None,
     }
 }
@@ -4764,14 +4755,29 @@ fn storm_copy_count_from_binding(
     let origin = contract
         .spell_cast_origin
         .ok_or("Storm origin disappeared after structural validation")?;
-    let bound = storm_cast_receipt(state, event_index, contract.source);
+    let bound = storm_cast_receipt(state, event_index);
     if let Some((at, receipt)) = bound {
-        if receipt.stack_item_id != binding.producing_stack_item
+        // A projected receipt loses only its hidden source reference and
+        // generations. Use the retained cast binding to check the spell's
+        // projected incarnation while preserving all other receipt fields.
+        let receipt = if is_infoset_cast_tombstone(state, receipt, contract.source, contract.owner)
+        {
+            crate::cast_identity_v1::ReceiptV1 {
+                spell: contract.source,
+                origin_zone_change_count: origin.origin_zone_change_count,
+                stack_zone_change_count: contract.zone_change_count,
+                ..*receipt
+            }
+        } else {
+            *receipt
+        };
+        if receipt.spell != contract.source
+            || receipt.stack_item_id != binding.producing_stack_item
             || receipt.stack_zone_change_count != contract.zone_change_count
             || receipt.origin_zone_change_count != origin.origin_zone_change_count
             || receipt.origin_zone != origin.origin_zone
             || receipt.controller != contract.controller
-            || crate::cast_identity_v1::checked_printing(state, at, receipt, contract.owner)
+            || crate::cast_identity_v1::checked_printing(state, at, &receipt, contract.owner)
                 != Ok(Some(contract.card_def))
         {
             return Err("Storm binding disagrees with its original cast receipt".into());
@@ -4781,6 +4787,7 @@ fn storm_copy_count_from_binding(
     // Remand or Reprieve permits another cast of the arena object. Each
     // subsequent marker must authenticate a strictly later stack incarnation.
     let mut latest_generation = contract.zone_change_count;
+    let current_generation = state.objects.get(contract.source).zone_change_count;
     for (at, event) in state
         .engine
         .event_history
@@ -4791,11 +4798,13 @@ fn storm_copy_count_from_binding(
         if !matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == contract.source) {
             continue;
         }
-        let Some((receipt_at, later)) = storm_cast_receipt(state, at, contract.source) else {
+        let Some((receipt_at, later)) = storm_cast_receipt(state, at) else {
             return Err("later Storm cast lost its publication".into());
         };
         if bound.is_none()
+            || later.spell != contract.source
             || later.stack_zone_change_count <= latest_generation
+            || later.stack_zone_change_count > current_generation
             || crate::cast_identity_v1::checked_printing(state, receipt_at, later, contract.owner)
                 .is_err()
         {
@@ -4835,9 +4844,7 @@ fn storm_copy_count_from_binding(
         if exact_source_memberships != 1 || appears_outside_stack {
             return Err("Storm producing spell has malformed stack membership".to_string());
         }
-    } else if bound.is_none()
-        || state.objects.get(contract.source).zone_change_count <= contract.zone_change_count
-    {
+    } else if bound.is_none() || current_generation <= contract.zone_change_count {
         return Err(
             "Storm binding lacks its live producer or a receipted historical departure".into(),
         );
@@ -41938,6 +41945,131 @@ mod tests {
             assert_eq!(both.state_hash(), before);
             step(&mut both, Action::ChooseSpellMode(0)).unwrap();
         }
+    }
+
+    #[test]
+    fn storm_survives_countering_after_an_opponent_infoset_restore() {
+        use crate::infoset_v1::{export_v3, ExportInputV1, PayloadV1};
+
+        let bolt_def = card_id_by_name("Lightning Bolt").unwrap();
+        let weather_def = card_id_by_name("Weather the Storm").unwrap();
+        let counter_def = card_id_by_name("Counterspell").unwrap();
+        let p0 = [bolt_def, weather_def];
+        let p1 = [counter_def];
+        let mut state = GameState::new_from_libraries(
+            &p0,
+            &p1,
+            |def| card_def::CARD_DEFS[usize::from(def)].name.to_owned(),
+            1,
+        );
+        state.active_player = PlayerId::P0;
+        state.priority_player = PlayerId::P0;
+        state.step = Step::Main1;
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+        state.players[1].mana_pool[ManaColor::U.pool_index()] = 2;
+        for player in [PlayerId::P0, PlayerId::P0, PlayerId::P1] {
+            event::commit(&mut state, ProposedEvent::draw(player));
+        }
+        let spell_in_hand = |def| {
+            state.players[0]
+                .hand
+                .iter()
+                .copied()
+                .find(|&card| state.objects.get(card).card_def == def)
+                .unwrap()
+        };
+        let bolt = spell_in_hand(bolt_def);
+        let weather = spell_in_hand(weather_def);
+        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        step(&mut state, Action::CastSpell(weather)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack.len(), 3, "Bolt, Weather and its Storm trigger");
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            }
+        ));
+
+        let export = export_v3(&ExportInputV1 {
+            state: &state,
+            journal: state.observation_journal.notes(),
+            viewer: PlayerId::P1,
+            decklists: [&p0, &p1],
+            marks: None,
+        })
+        .expect("export the opponent's Storm cast from hidden hand");
+        let live = crate::rl_session::FastActorSessionV1::from_v3_fixture_state(state);
+        let bytes = PayloadV1::new(&export, &live, PlayerId::P1, 0)
+            .expect("build the live Storm infoset payload")
+            .to_bytes();
+        let imported = PayloadV1::from_bytes(&bytes).unwrap().import().unwrap();
+        let mut restored = imported.game_state().clone();
+        let Some(EffectOp::CreateStormCopies { binding }) =
+            restored.stack.last().unwrap().inline_effect
+        else {
+            panic!("the imported Storm trigger is waiting")
+        };
+        let weather = binding.source_contract.source;
+        let event_index = usize::try_from(binding.spell_cast_event_index).unwrap();
+        let (receipt_at, receipt) = storm_cast_receipt(&restored, event_index).unwrap();
+        assert!(is_infoset_cast_tombstone(
+            &restored,
+            receipt,
+            weather,
+            PlayerId::P0
+        ));
+        let placeholder = receipt.spell;
+
+        let counter = restored.players[1].hand[0];
+        step(&mut restored, Action::CastSpell(counter)).unwrap();
+        step(&mut restored, Action::ChooseTarget(Target::Object(weather))).unwrap();
+        pass_until_one_stack_item_resolves(&mut restored);
+        assert_eq!(restored.objects.get(weather).zone, Zone::Graveyard);
+        assert_eq!(
+            restored.stack.len(),
+            2,
+            "the original is gone but Storm still waits over Bolt"
+        );
+
+        let mut changed = restored.clone();
+        changed.objects.get_mut(placeholder).tapped = true;
+        assert!(storm_copy_count_from_binding(&changed, binding).is_err());
+        let mut relabeled = restored.clone();
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+            &mut relabeled.engine.event_history[receipt_at]
+        else {
+            unreachable!();
+        };
+        receipt.stack_item_id = relabeled.stack[0].v4.stack_item_id;
+        assert!(storm_copy_count_from_binding(&relabeled, binding).is_err());
+
+        assert!(matches!(
+            pass_until_stack_resolves(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert!(restored.stack.is_empty());
+        assert_eq!(restored.engine.halted, None);
+        assert_eq!(
+            restored.players[0].life, 23,
+            "exactly one Weather copy resolves"
+        );
     }
 
     #[test]
