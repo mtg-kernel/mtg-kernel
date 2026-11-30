@@ -5148,25 +5148,69 @@ pub(crate) fn validate_spell_stack_source(
 pub(crate) fn validate_restored_cast_receipts_v1(
     state: &mut GameState,
 ) -> Result<(), (ObjectId, String)> {
-    if state.restored_cast_receipts_v1.0 {
-        // Use resolution order when several spells fail validation. A later
-        // cast can claim an earlier spell's receipt and invalidate both.
-        for item in state.stack.iter().rev() {
-            if item.kind == StackItemKind::Spell {
-                validate_spell_stack_source(state, item).map_err(|error| (item.source, error))?;
-            } else if state.objects.try_get(item.source).is_some_and(|source| {
-                source.zone == Zone::Stack && source.spell_copy_origin.is_none()
-            }) && !state.stack.iter().any(|candidate| {
-                candidate.source == item.source && candidate.kind == StackItemKind::Spell
-            }) {
-                // A real cast trigger can share its live producer's source.
-                // The physical card still needs its own spell row.
-                return Err((item.source, "physical stack source has no spell row".into()));
-            }
-        }
-        state.restored_cast_receipts_v1.0 = false;
+    if !state.restored_cast_receipts_v1.0 {
+        return Ok(());
     }
+
+    // Use resolution order when several rows fail validation. A later
+    // cast can claim an earlier spell's receipt and invalidate both.
+    for item in state
+        .stack
+        .iter()
+        .rev()
+        .filter(|item| item.kind == StackItemKind::Spell)
+    {
+        validate_spell_stack_source(state, item).map_err(|error| (item.source, error))?;
+    }
+
+    for (object, source) in state.objects.iter() {
+        // Ceased virtual copies retain their last stack-zone marker.
+        if source.zone != Zone::Stack || source.spell_copy_origin.is_some() {
+            continue;
+        }
+        if state
+            .stack
+            .iter()
+            .any(|item| item.kind == StackItemKind::Spell && item.source == object)
+        {
+            continue;
+        }
+
+        // A replay-owned intermediate scene can suspend while its spell
+        // is detached. The owning route authenticates the scene against
+        // the original operation before exposing or accepting its choice.
+        let original = crate::graveyard_order_v1::pending_original(state).or_else(|| {
+            crate::linked_aura_operation_v1::pending_original_operation(state)
+                .map(|(original, _)| original)
+        });
+        let owner = original.and_then(|original| {
+            let item = original
+                .stack
+                .iter()
+                .find(|item| item.kind == StackItemKind::Spell && item.source == object)?;
+            Some((original, item))
+        });
+        let (original, item) =
+            owner.ok_or_else(|| (object, "physical stack source has no spell row".into()))?;
+        validate_spell_stack_source(original, item).map_err(|error| (object, error))?;
+        validate_spell_source_contract_fields(state, item).map_err(|error| (object, error))?;
+    }
+    state.restored_cast_receipts_v1.0 = false;
     Ok(())
+}
+
+pub(crate) fn validate_cached_cast_receipts_v1(
+    state: &mut GameState,
+) -> Result<(), (ObjectId, String)> {
+    if crate::graveyard_order_v1::pending_original(state).is_some()
+        || crate::linked_aura_operation_v1::has_pending(state)
+    {
+        return Err((
+            ObjectId(0),
+            "a replay-owned checkpoint cannot answer a cached surface choice".into(),
+        ));
+    }
+    validate_restored_cast_receipts_v1(state)
 }
 
 fn validate_spell_stack_source_inner(
@@ -43499,6 +43543,146 @@ mod tests {
                 if source == chain
         ));
         assert_eq!(restored, state);
+    }
+
+    #[test]
+    fn cast_receipt_restore_refuses_a_physical_spell_without_a_stack_row() {
+        let mut state = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack.pop().unwrap().source, chain);
+        assert_eq!(state.objects.get(chain).zone, Zone::Stack);
+
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(step(&mut restored, Action::Pass)
+            .unwrap_err()
+            .contains("no spell row"));
+        assert_eq!(restored, state);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == chain
+        ));
+        assert_eq!(restored, state);
+    }
+
+    #[test]
+    fn cast_receipt_restore_refuses_each_cached_v1_blocker_before_any_pick() {
+        use crate::surface::{HarnessSurfaceV1, SurfaceAction, SurfaceDecision};
+
+        let mut state = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let first = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let second = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        put_on_battlefield(&mut state, PlayerId::P1, "Masked Meower");
+        state.step = Step::DeclareBlockers;
+        state.engine.combat.attackers_declared = true;
+        state.engine.combat.attackers = vec![first, second];
+
+        let mut surface = HarnessSurfaceV1::new();
+        assert!(matches!(
+            surface.next_decision(&mut state),
+            SurfaceDecision::DeclareBlockersForAttacker { attacker, .. } if attacker == first
+        ));
+        let mut invalid = state.clone();
+        let (at, _) = authenticated_spell_cast_receipt(&invalid, invalid.stack.last().unwrap())
+            .unwrap()
+            .unwrap();
+        invalid.engine.event_history.remove(at);
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let answer = SurfaceAction::DeclareBlockersForAttacker(vec![]);
+        assert!(surface.apply(&mut restored, answer.clone()).is_err());
+        assert!(matches!(
+            surface.next_decision(&mut restored),
+            SurfaceDecision::Decision(Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source,
+            }) if source == chain
+        ));
+        assert_eq!(restored, invalid);
+        let mut valid = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        surface.apply(&mut valid, answer.clone()).unwrap();
+        assert!(matches!(
+            surface.next_decision(&mut valid),
+            SurfaceDecision::DeclareBlockersForAttacker { attacker, .. } if attacker == second
+        ));
+        assert!(surface.apply(&mut restored, answer.clone()).is_err());
+        assert_eq!(restored, invalid);
+        surface.apply(&mut valid, answer).unwrap();
+        assert!(valid.engine.combat.blockers_declared);
+    }
+
+    #[test]
+    fn cast_receipt_restore_refuses_a_cached_policy_combat_choice() {
+        use crate::policy_surface_v5::{PolicyActionV5, PolicyDecisionV5, PolicySurfaceV5};
+        use crate::surface_v2::SurfaceDecision;
+
+        let mut state = ready_game_in_main1(1);
+        let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
+        step(&mut state, Action::CastSpell(chain)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let attacker = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        state.objects.get_mut(attacker).summoning_sick = false;
+        state.step = Step::DeclareAttackers;
+        let mut surface = PolicySurfaceV5::new();
+        let decision = surface.next_decision(&mut state).unwrap();
+        assert!(matches!(
+            decision,
+            PolicyDecisionV5::AttackerInclusion { .. }
+        ));
+
+        let mut invalid = state.clone();
+        let (at, _) = authenticated_spell_cast_receipt(&invalid, invalid.stack.last().unwrap())
+            .unwrap()
+            .unwrap();
+        invalid.engine.event_history.remove(at);
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let choice = PolicyActionV5::ChooseAttackerInclusion {
+            actor: PlayerId::P0,
+            attacker,
+            include: false,
+        };
+        assert!(surface
+            .apply(&mut restored, choice.clone())
+            .unwrap_err()
+            .contains("lost its cast identity receipt"));
+        assert!(matches!(
+            surface.next_decision(&mut restored).unwrap(),
+            PolicyDecisionV5::Surface(SurfaceDecision::Decision(Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source,
+            })) if source == chain
+        ));
+        assert_eq!(restored, invalid);
+        let mut valid = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        surface.apply(&mut valid, choice).unwrap();
     }
 
     #[test]

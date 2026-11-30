@@ -388,6 +388,14 @@ impl HarnessSurfaceV1 {
     }
 
     fn next_decision_inner(&mut self, state: &mut GameState) -> SurfaceDecision {
+        if self.blockers.is_some() {
+            if let Err((source, _)) = engine::validate_cached_cast_receipts_v1(state) {
+                return SurfaceDecision::Decision(Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    source,
+                });
+            }
+        }
         loop {
             if let Some(sd) = self.next_blockers_subdecision() {
                 return sd;
@@ -508,6 +516,7 @@ impl HarnessSurfaceV1 {
         match action {
             SurfaceAction::Action(a) => engine::step(state, a),
             SurfaceAction::DeclareBlockersForAttacker(blockers) => {
+                engine::validate_cached_cast_receipts_v1(state).map_err(|(_, error)| error)?;
                 let reshape = self
                     .blockers
                     .as_mut()

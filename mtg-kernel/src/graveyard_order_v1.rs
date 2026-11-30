@@ -192,6 +192,15 @@ pub(crate) fn owns_operation(state: &GameState) -> bool {
         && state.engine.graveyard_order_v1.runner.is_none()
 }
 
+pub(crate) fn pending_original(state: &GameState) -> Option<&GameState> {
+    state
+        .engine
+        .graveyard_order_v1
+        .pending
+        .as_ref()
+        .map(|pending| pending.original.as_ref())
+}
+
 pub(crate) fn paused(state: &GameState) -> bool {
     state
         .engine
@@ -1046,6 +1055,64 @@ mod tests {
         assert!(restored.engine.graveyard_order_v1.is_empty());
         assert_eq!(restored.objects.get(keep).zone, Zone::Battlefield);
         assert_eq!(restored.players[owner.index()].graveyard, [dying, lose]);
+    }
+
+    #[test]
+    fn cast_receipt_restore_accepts_a_spell_held_by_graveyard_order_replay() {
+        let owner = PlayerId::P0;
+        let mut state = ready(owner);
+        let first = put(&mut state, owner, "Guttersnipe", Zone::Battlefield);
+        let second = put(&mut state, owner, "Guttersnipe", Zone::Battlefield);
+        let wrath = put(&mut state, owner, "Wrath of God", Zone::Hand);
+        state.players[owner.index()].mana_pool[crate::mana::ManaColor::W.pool_index()] = 4;
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&wrath)
+        ));
+        step(&mut state, Action::CastSpell(wrath)).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            step(&mut state, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectTargets { .. }
+        ));
+        assert_eq!(state.objects.get(wrath).zone, Zone::Stack);
+        assert!(!state.stack.iter().any(|item| item.source == wrath));
+
+        let mut missing_receipt = state.clone();
+        let receipt_index = missing_receipt
+            .engine
+            .event_history
+            .iter()
+            .position(|event| {
+                matches!(event,
+                    CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == wrath
+                )
+            })
+            .unwrap();
+        missing_receipt.engine.event_history.remove(receipt_index);
+        let mut invalid =
+            serde_json::from_slice(&serde_json::to_vec(&missing_receipt).unwrap()).unwrap();
+        assert!(step(
+            &mut invalid,
+            Action::ChooseEffectTarget(Target::Object(second))
+        )
+        .unwrap_err()
+        .contains("lost its cast identity receipt"));
+        assert_eq!(invalid, missing_receipt);
+
+        let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        pick_next(&mut restored, owner, &[first, second], second);
+        assert_eq!(restored.objects.get(wrath).zone, Zone::Graveyard);
+        assert_eq!(
+            restored.players[owner.index()].graveyard,
+            [second, first, wrath]
+        );
     }
 
     #[test]
