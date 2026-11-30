@@ -2482,35 +2482,108 @@ fn decision(state: &GameState) -> Result<Decision, String> {
             .collect(),
     })
 }
+/// Read the saved choice without building a decision or narrowing a menu length.
+fn saved_choice_offers(state: &GameState, action: &Action) -> bool {
+    let owner = &state.engine.linked_aura_operation_v1;
+    if let Some(pending) = &owner.pending_hallow_v1 {
+        return hallow_choice_offers(&pending.choice, action);
+    }
+    if let Some(pending) = &owner.pending_meddling_mage_v1 {
+        return general_choice_offers(&pending.choice, action);
+    }
+    if let Some(pending) = &owner.pending_kinship_v1 {
+        return general_choice_offers(&pending.choice, action);
+    }
+    if let Some(pending) = crate::fake_your_own_death_v50::return_aura::pending(state) {
+        return matches!(pending.choice, GeneralChoiceV36::FakeAuraV50 { .. })
+            && general_choice_offers(&pending.choice, action);
+    }
+    if let Some(pending) = crate::season_token_attachment_v48::pending(state) {
+        return general_choice_offers(&pending.choice, action);
+    }
+    if let Some(pending) = &owner.pending_general_v36 {
+        return matches!(
+            pending.choice,
+            GeneralChoiceV36::Color { .. } | GeneralChoiceV36::Host { .. }
+        ) && general_choice_offers(&pending.choice, action);
+    }
+    matches!((&owner.pending, action),
+        (Some(pending), Action::ChooseEffectTarget(Target::Object(id)))
+            if pending.choice.original_candidates.iter().any(|binding| binding.object == *id))
+}
+
+fn hallow_choice_offers(choice: &HallowChoiceV1, action: &Action) -> bool {
+    if let Some(redirect) = &choice.redirect_sources {
+        return matches!(action, Action::ChooseEffectTarget(Target::Object(id))
+            if redirect.sources.iter().any(|source| source.object == *id));
+    }
+    if choice.mixed() {
+        return matches!(action, Action::ChooseEffectOption(index) if choice.option(*index).is_some());
+    }
+    matches!(action, Action::ChooseEffectTarget(Target::Player(player))
+        if choice.beneficiaries.contains(player))
+}
+
+fn general_choice_offers(choice: &GeneralChoiceV36, action: &Action) -> bool {
+    match (choice, action) {
+        (GeneralChoiceV36::CopyEntryOptionV1 { choice, .. }, Action::ChooseEffectOption(index)) => {
+            choice.options.get(usize::from(*index)).is_some()
+        }
+        (GeneralChoiceV36::HallowV1 { choice }, action) => hallow_choice_offers(choice, action),
+        (GeneralChoiceV36::MeddlingMageV1 { choice, group }, Action::ChooseEffectOption(index)) => {
+            mage_entry::valid_index(choice, *group, *index)
+        }
+        (
+            GeneralChoiceV36::ShowAndTellV1 { choice, .. },
+            Action::ChooseEffectTarget(Target::Object(id)),
+        ) => choice.candidates.iter().any(|source| source.source == *id),
+        (
+            GeneralChoiceV36::ReanimateMetamorphV1 { choice, .. }
+            | GeneralChoiceV36::VialMetamorphV1 { choice, .. },
+            Action::ChooseEffectTarget(Target::Object(id)),
+        ) => choice.candidates.iter().any(|source| source.source == *id),
+        (
+            GeneralChoiceV36::ShowAndTellV1 { .. }
+            | GeneralChoiceV36::ReanimateMetamorphV1 { .. }
+            | GeneralChoiceV36::VialMetamorphV1 { .. },
+            Action::FinishEffectSelection,
+        ) => true,
+        (GeneralChoiceV36::KinshipV1 { .. }, Action::ChooseEffectOption(index)) => {
+            crate::creature_types_v60::CreatureTypeV60::from_choice_index(*index).is_some()
+        }
+        (
+            GeneralChoiceV36::FakeAuraV50 { choice, .. },
+            Action::ChooseEffectTarget(Target::Object(id)),
+        ) => choice.candidates.iter().any(|host| host.object == *id),
+        (
+            GeneralChoiceV36::TokenEquipmentV48 { choice, .. },
+            Action::ChooseEffectTarget(Target::Object(id)),
+        ) => choice
+            .candidates
+            .iter()
+            .any(|candidate| candidate.object == *id),
+        (GeneralChoiceV36::Host { choice, .. }, Action::ChooseEffectTarget(Target::Object(id))) => {
+            choice
+                .original_candidates
+                .iter()
+                .any(|binding| binding.object == *id)
+        }
+        (GeneralChoiceV36::Color { .. }, Action::ChooseEffectOption(index)) => {
+            crate::heraldic_banner_v1::COLORS
+                .get(usize::from(*index))
+                .is_some()
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     if !has_pending(state) {
         return step_in_order(state, action, None);
     }
     // An unoffered action cannot consume the interval, even if authenticating
     // the checkpoint would cross the limit before replay sees the answer.
-    let offered = match (&action, decision(state)?) {
-        (
-            Action::ChooseEffectTarget(target),
-            Decision::ChooseEffectTargets { legal_targets, .. },
-        ) => legal_targets.contains(target),
-        (Action::FinishEffectSelection, Decision::ChooseEffectTargets { can_finish, .. }) => {
-            can_finish
-        }
-        (Action::ChooseEffectOption(index), Decision::ChooseEffectOption { option_count, .. }) => {
-            *index < option_count
-        }
-        (Action::ChooseEffectOption(index), Decision::ChooseEntryColorV36 { colors, .. }) => {
-            usize::from(*index) < colors.len()
-        }
-        (Action::ChooseEffectOption(index), Decision::ChooseEntryCreatureTypeV1 { types, .. }) => {
-            types.iter().any(|kind| kind.choice_index() == *index)
-        }
-        (Action::ChooseEffectOption(index), Decision::ChooseMeddlingMageNameV1 { options, .. }) => {
-            usize::from(*index) < options.len()
-        }
-        _ => false,
-    };
-    if !offered {
+    if !saved_choice_offers(state, &action) {
         return Err("answer is outside the current linked operation menu".into());
     }
     let budget = state.engine.event_history.step_budget_v1();

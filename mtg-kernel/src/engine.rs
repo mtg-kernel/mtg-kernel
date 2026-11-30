@@ -40854,6 +40854,82 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn step_bound_padded_copy_entry_answer_settles_meter_before_menu_size() {
+        use crate::linked_aura_operation_v1::GeneralChoiceV36;
+        use crate::mana::ManaColor;
+        use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+        let mut state = ready_game_in_main1(0);
+        let painter = put_in_hand(&mut state, PlayerId::P0, "Painter's Servant");
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+        step(&mut state, Action::CastSpell(painter)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseEffectOption {
+                option_count: 5,
+                ..
+            }
+        ));
+        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        assert_eq!(state.objects.get(painter).zone, Zone::Battlefield);
+
+        let metamorph = put_in_graveyard(&mut state, PlayerId::P1, "Phyrexian Metamorph");
+        let reanimate = put_in_hand(&mut state, PlayerId::P0, "Reanimate");
+        state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(reanimate)).unwrap();
+        step(&mut state, Action::ChooseTarget(Target::Object(metamorph))).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(painter))
+        ));
+        step(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(painter)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectOption {
+                option_count: 5,
+                ..
+            }
+        ));
+        let pending = state
+            .engine
+            .linked_aura_operation_v1
+            .pending_meddling_mage_v1
+            .as_mut()
+            .expect("native copied-entry checkpoint");
+        let GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } = &mut pending.choice else {
+            panic!("expected the copied Painter color choice");
+        };
+        choice
+            .options
+            .resize(STEP_BOUND_V1 as usize, choice.options[0]);
+        let snapshot = serde_json::to_vec(&state).unwrap();
+        let mut restored: GameState = serde_json::from_slice(&snapshot).unwrap();
+        let offered = Action::ChooseEffectOption(0);
+        assert!(step(&mut restored, offered.clone()).is_err());
+        assert_eq!(steps_since_decision_v1(&restored), 0);
+        for _ in 0..STEP_BOUND_V1 {
+            restored.engine.event_history.note_step_v1();
+        }
+        assert!(step(&mut restored, Action::FinishEffectSelection).is_err());
+        assert_eq!(steps_since_decision_v1(&restored), STEP_BOUND_V1);
+        step(&mut restored, offered).unwrap();
+        assert_eq!(steps_since_decision_v1(&restored), STEP_BOUND_V1 + 1);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                ..
+            }
+        ));
+    }
+
     fn ready_game_in_main1(p0_mountains: u32) -> GameState {
         let mut state = empty_game();
         for _ in 0..p0_mountains {
