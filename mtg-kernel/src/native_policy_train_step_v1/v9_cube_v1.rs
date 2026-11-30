@@ -4,7 +4,7 @@
 //! Every V8 coordinate keeps its parameter and both Adam moments bit for
 //! bit. In `object_encoder.0.weight` (`[64, 114]` to `[64, 147]`) old column
 //! `c < 98` stays at `c` and the embedding columns move up by 33; in
-//! `state_encoder.0.weight` (`[64, 1499]` to `[64, 1550]`) old column
+//! `state_encoder.0.weight` (`[64, 1499]` to `[64, 1570]`) old column
 //! `c < 219` stays and the pooled object columns move past the FlatV9 extension. Every new
 //! column is +0 with zero moments; `adam_step` and the gauge anchor are kept.
 //!

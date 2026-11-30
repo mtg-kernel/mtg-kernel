@@ -1,7 +1,7 @@
 use super::{same_card_v1, scaled_v1, seat_index_v1};
 use crate::flat_policy_v2::FlatDecisionErrorV2;
 use crate::policy_observation_v6::ObservationV6;
-use crate::rl::{CardStableRefV1, PlayerSeatV1};
+use crate::rl::CardStableRefV1;
 use crate::state::Zone;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};

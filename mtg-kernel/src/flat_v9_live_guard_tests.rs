@@ -9,7 +9,6 @@ use crate::policy_observation_v6::ObservationV6;
 use crate::rl::{ActionSemanticV1, GrantedAbilityPublicV1, TargetRefV1};
 use crate::rl_session::FastActorSessionV1;
 use crate::state::{GameState, Target, Zone};
-use crate::surface_v2::PriorityModeV1;
 
 fn ready(actor: PlayerId) -> GameState {
     let mut state = ready_state_for(actor);
@@ -23,10 +22,7 @@ fn ready(actor: PlayerId) -> GameState {
 }
 
 fn session(state: GameState) -> FastActorSessionV1 {
-    let mut session = FastActorSessionV1::from_cube_v1_fixture_state(state.clone());
-    session
-        .install_fixture_state_preserving_limits_for_test(state, PriorityModeV1::EngineWindowsV1);
-    session
+    FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state)
 }
 
 fn raw(session: &FastActorSessionV1) -> ObservationV6 {

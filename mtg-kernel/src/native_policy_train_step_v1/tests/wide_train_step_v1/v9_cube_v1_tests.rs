@@ -25,7 +25,7 @@ fn column_v1(seed: usize) -> f32 {
 }
 
 /// A FlatV9 version of a gradient decision: every action row widened by its
-/// include bit, every object row by 33 columns and the state by 51, with a
+/// include bit, every object row by 33 columns and the state by 71, with a
 /// pairing relation.
 struct V9DecisionV1 {
     base: GradientDecisionV1,

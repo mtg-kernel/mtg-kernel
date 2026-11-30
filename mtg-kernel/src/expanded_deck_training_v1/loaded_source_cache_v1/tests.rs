@@ -1011,6 +1011,18 @@ fn fresh_flat_v9_portable_genesis_restores_with_zero_adam_state() {
             .iter()
             .all(|value| value.to_bits() == 0));
     }
+    let object_weight = snapshot
+        .parameters
+        .iter()
+        .find(|tensor| tensor.name == "object_encoder.0.weight")
+        .unwrap();
+    let object_width = crate::native_flat_tensorizer_v9::V9_OBJECT_FEATURE_DIM_V1;
+    let v8_object_width = crate::native_flat_tensorizer_v2::NATIVE_FLAT_OBJECT_FEATURE_DIM_V2;
+    for row in object_weight.values.chunks_exact(object_weight.shape[1]) {
+        assert!(row[v8_object_width..object_width]
+            .iter()
+            .all(|value| value.to_bits() == 0));
+    }
     assert_eq!(snapshot.adam_step, 0);
     for tensor in snapshot
         .first_moments
