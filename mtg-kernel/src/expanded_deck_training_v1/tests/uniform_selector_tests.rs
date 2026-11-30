@@ -337,15 +337,33 @@ fn uniform_chairs_collect_a_complete_flat_v9_london_game_that_replays() {
     let wide = trajectory
         .decisions
         .iter()
-        .position(|row| row.logits.len() > 1)
+        .position(|row| row.actor == episode.learner_seat && row.logits.len() > 1)
         .unwrap();
     let mut changed = trajectory.clone();
     let row = &mut changed.decisions[wide];
+    let search_override = SearchPlayedRowV1 {
+        step: row.step,
+        policy_selected: row.selected,
+    };
     row.selected = (row.selected + 1) % row.logits.len() as u32;
     assert!(validate_trajectory(&changed).is_err());
+    // A forged search override cannot replace the uniform draw during replay.
+    changed.search_played = Some(vec![search_override]);
+    let error = validate_trajectory(&changed).unwrap_err();
+    assert!(error.contains("refuses search-played rows"), "{error}");
     let mut unnamed = trajectory.clone();
     unnamed.learner_sampler = None;
     assert!(validate_trajectory(&unnamed).is_err());
+    let mut relabelled = trajectory.clone();
+    relabelled.feature_contract_digest =
+        crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8.into();
+    relabelled.feature_encoding_digest =
+        crate::native_flat_tensorizer_v8::FEATURE_ENCODING_DIGEST_V8.into();
+    let error = validate_trajectory(&relabelled).unwrap_err();
+    assert!(
+        error.contains("requires the FlatV9 feature identity"),
+        "{error}"
+    );
 
     let directory = std::env::temp_dir().join(format!(
         "uniform-selector-update-refusal-{}",

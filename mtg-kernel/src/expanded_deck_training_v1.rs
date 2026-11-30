@@ -5035,6 +5035,19 @@ fn validate_trajectory(t: &ExpandedTrajectoryV1) -> Result<(), String> {
             )?;
         }
     }
+    if t.learner_sampler.as_deref() == Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1) {
+        ensure(
+            t.feature_contract_digest
+                == crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9
+                && t.feature_encoding_digest
+                    == crate::native_flat_tensorizer_v9::FEATURE_ENCODING_DIGEST_V9,
+            "an encoder-checked uniform trajectory requires the FlatV9 feature identity",
+        )?;
+        ensure(
+            t.search_played.is_none(),
+            "an encoder-checked uniform trajectory refuses search-played rows",
+        )?;
+    }
     // W5: a row the search played replays the learner's own draw; the
     // update authenticates the played action against q.
     let replayed;
