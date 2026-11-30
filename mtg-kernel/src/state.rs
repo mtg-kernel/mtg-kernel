@@ -3890,6 +3890,8 @@ impl GameState {
     /// Checks the exact two-way attachment graph. Restored state must never
     /// accept a self-link or a dangling, stale, duplicate, or asymmetric relation.
     pub fn validate_attachment_relations(&self) -> Result<(), ObjectId> {
+        #[cfg(feature = "eternal-fixtures")]
+        crate::eternal_e5a_v1::phasing::validate_attachment_bindings(self)?;
         // An attachment and the permanent it is attached to are both on the
         // battlefield, or both phased out: a permanent's attachments phase
         // out with it and stay attached (702.26g), and an attachment that

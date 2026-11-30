@@ -521,6 +521,51 @@ fn damage_from_a_phased_out_source_has_its_last_known_lifelink() {
     assert_eq!(state.players[0].life, 21, "lifelink from the Shadowspear");
 }
 
+#[test]
+fn damage_from_a_phased_out_source_has_its_last_known_deathtouch() {
+    let mut state = game(true);
+    let ballista = put(&mut state, P0, "Walking Ballista", Zone::Battlefield);
+    state.objects.get_mut(ballista).counters.plus1_plus1 = 2;
+    let collar = put(&mut state, P0, "Basilisk Collar", Zone::Battlefield);
+    let victim = put(&mut state, P1, "Glaring Fleshraker", Zone::Battlefield);
+    attach(&mut state, collar, ballista);
+    act(&mut state, Action::ActivateAbility(ballista, 1));
+    let Decision::ChooseTargets { legal_targets, .. } = next(&mut state) else {
+        panic!("expected a Ballista damage target");
+    };
+    assert!(legal_targets.contains(&Target::Object(victim)));
+    act(&mut state, Action::ChooseTarget(Target::Object(victim)));
+    phase_out_with_gates(&mut state, P0, ballista);
+    settle(&mut state);
+    assert_eq!(state.objects.get(victim).zone, Zone::Graveyard);
+    assert_eq!(state.players[0].life, 21);
+}
+
+#[test]
+fn a_phased_out_curator_records_the_exiled_card_for_its_return() {
+    let mut state = game(true);
+    let curator = put(&mut state, P0, "Keen-Eyed Curator", Zone::Battlefield);
+    let ballista = put(&mut state, P1, "Walking Ballista", Zone::Graveyard);
+    let forest = put(&mut state, P1, "Forest", Zone::Graveyard);
+    let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Graveyard);
+    for (card, phase_in_response) in [(ballista, false), (forest, false), (bolt, true)] {
+        pool(&mut state, P0, &[], 1);
+        act(&mut state, Action::ActivateAbility(curator, 0));
+        let Decision::ChooseTargets { legal_targets, .. } = next(&mut state) else {
+            panic!("expected a Curator graveyard target");
+        };
+        assert!(legal_targets.contains(&Target::Object(card)));
+        act(&mut state, Action::ChooseTarget(Target::Object(card)));
+        if phase_in_response {
+            phase_out_with_gates(&mut state, P0, curator);
+        }
+        settle(&mut state);
+        assert_eq!(state.objects.get(card).zone, Zone::Exile);
+    }
+    to_main_of(&mut state, P0);
+    assert_eq!(engine::effective_power(&state, curator), 7);
+}
+
 /// Review finding: a phased-out permanent is in the schema 5 observation, so
 /// two states that differ only in its counters read differently.
 #[test]

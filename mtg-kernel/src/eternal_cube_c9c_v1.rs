@@ -394,10 +394,11 @@ pub(crate) fn delayed_triggers(
             .map(|eternal| std::mem::take(&mut eternal.c9c.breach_sacrifices))
             .unwrap_or_default();
         for (creature, controller) in due {
-            if !link_live_in(state, creature, Zone::Battlefield) {
+            if !crate::state::battlefield_incarnation_holds(state, creature) {
                 continue;
             }
             let mut source = AbilitySourceContractV4::capture(state, creature.object);
+            source.zone = Zone::Battlefield;
             source.controller = controller;
             triggers.push(crate::eternal_cards_v1::delayed_trigger(
                 source,
