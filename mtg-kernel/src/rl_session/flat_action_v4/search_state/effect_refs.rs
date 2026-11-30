@@ -2239,7 +2239,8 @@ fn conflicts_in_scope(
             | BeginningPrecombatMainV1 { .. }
             // This receipt is history-only. Active snapshot references are
             // already visited through the owning pending continuation above.
-            | InspirationResolutionBoundaryV1 { .. } => false,
+            | InspirationResolutionBoundaryV1 { .. }
+            | PrepareCopyCeasedV1 { .. } => false,
             ThousandYearStormV1 { journal } => match journal {
                 crate::effect::thousand_year_storm_v1::JournalV1::Cast { spell, observers, .. } => s.storm_snapshot(spell) || observers.iter().any(|source| s.a(source)),
                 crate::effect::thousand_year_storm_v1::JournalV1::Collected { .. }
