@@ -59,6 +59,21 @@ pub(crate) struct HistoricalPublicSourceV7 {
     pub stack_item_kind: StackItemKindV2,
 }
 
+pub(crate) fn frozen_pending_source_v7(
+    state: &GameState,
+    pending: &crate::trigger::PendingTrigger,
+) -> Option<CardStableRefV1> {
+    let contract = pending.source_contract?;
+    crate::trigger::pending_trigger_frozen_source_v4(state, pending).then(|| CardStableRefV1 {
+        arena_id: pending.source.0,
+        card_db_id: contract.card_def,
+        owner: contract.owner.into(),
+        controller: contract.controller.into(),
+        zone: contract.zone,
+        zone_change_count: contract.zone_change_count,
+    })
+}
+
 /// Sibling of [`crate::policy_observation_v6::PolicyObservationExtensionsV6`]:
 /// every field except `historical_public_sources` reuses the identical V6
 /// type unmodified (nothing about those fields changes in this fork).
@@ -124,26 +139,16 @@ pub(crate) fn policy_observation_extensions_v7_from_v6(
         if pending.controller != acting_player {
             continue;
         }
-        let Some(contract) = pending.source_contract else {
-            continue;
-        };
         // Hidden, or ceased to exist: either way the observation projects
         // the source as unknown and only the frozen contract can name it.
-        if !crate::trigger::pending_trigger_frozen_source_v4(state, pending) {
+        let Some(source) = frozen_pending_source_v7(state, pending) else {
             continue;
-        }
+        };
         let position = u32::try_from(position)
             .map_err(|_| RlContractError("pending trigger position exceeds u32".into()))?;
         historical_public_sources.push(HistoricalPublicSourceV7 {
             context: HistoricalSourceContextV7::PendingTrigger { position },
-            source: CardStableRefV1 {
-                arena_id: pending.source.0,
-                card_db_id: contract.card_def,
-                owner: contract.owner.into(),
-                controller: contract.controller.into(),
-                zone: contract.zone,
-                zone_change_count: contract.zone_change_count,
-            },
+            source,
             stack_item_kind: if pending.is_madness_offer {
                 StackItemKindV2::MadnessOffer
             } else {

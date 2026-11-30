@@ -81,12 +81,14 @@ class SuccessorTests(unittest.TestCase):
         self.assertEqual(encoded.action_ref_action_indices.tolist(), list(range(256)))
         self.assertEqual(encoded.action_ref_features[-1, -2:].tolist(), [255 / 32, 0])
 
-    def test_rust_flat_v9_staged_tensors_match_bit_for_bit(self):
+    def test_raw_production_flat_v9_staged_decisions_match_native_bit_for_bit(self):
         path = os.environ.get("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT")
         if not path:
             self.skipTest("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT is not set")
         cases = json.loads(Path(path).read_text())
-        self.assertEqual([len(case["legal_actions"]) for case in cases], [256, 255, 8, 7])
+        self.assertEqual([len(case["legal_actions"]) for case in cases], [256, 255, 8, 7, 8, 7])
+        self.assertEqual([len(case["observation"]["extensions"][v13.KNOWN_SOURCES]) for case in cases],
+                         [0, 0, 0, 0, 2, 2])
         for index, case in enumerate(cases):
             encoded = v13.encode_decision(case["observation"], case["legal_actions"])
             for name, expected in case["tensor"].items():
@@ -94,6 +96,44 @@ class SuccessorTests(unittest.TestCase):
                 expected = torch.tensor(expected, dtype=actual.dtype).reshape(actual.shape)
                 self.assertEqual(actual.numpy().tobytes(), expected.numpy().tobytes(),
                                  f"case {index} {name}")
+        known = cases[-1]
+        observation, actions = known["observation"], known["legal_actions"]
+        binding = observation["extensions"][v13.KNOWN_SOURCES][0]
+        borrowed = next(card["card"]["stable"] for card in observation["known_library_cards"][0]
+                        if card["card"]["stable"] != binding["source"])
+        action = next(row for row in actions if row["semantic"]["trigger_index"] == binding["position"])
+        action["semantic"]["source"] = borrowed
+        with self.assertRaisesRegex(v13.FeatureSchemaError, "exact prefix or occurrence"):
+            v13.encode_decision(observation, actions)
+
+    def test_known_library_source_requires_exact_occurrence_and_live_known_row(self):
+        obs, actions = staged(8, [])
+        pending = obs["projection"]["engine_context"]["pending_triggers"]
+        visible = pending[0]["source"]
+        known = {**visible, "zone": "Library", "arena_id": 1000, "zone_change_count": 1}
+        borrowed = {**known, "arena_id": 1001}
+        obs["known_library_cards"][0] = [
+            {"position": position, "card": {"stable": source, "card_name": "Forest"}}
+            for position, source in enumerate((known, borrowed))
+        ]
+        obs["extensions"][v13.KNOWN_SOURCES] = bindings = [
+            {"position": 0, "source": known}, {"position": 1, "source": known},
+        ]
+        for position in (0, 1):
+            pending[position]["source"] = None
+            actions[position]["semantic"]["source"] = known
+        encoded = v13.encode_decision(obs, actions)
+        first, second = encoded.action_ref_node_indices[:2].tolist()
+        self.assertEqual(first, second)
+        self.assertEqual(encoded.object_groups[first].item(), v13.base._group_id("known_library_self"))
+
+        actions[0]["semantic"]["source"] = borrowed
+        with self.assertRaisesRegex(v13.FeatureSchemaError, "exact prefix or occurrence"):
+            v13.encode_decision(obs, actions)
+        actions[0]["semantic"]["source"] = known
+        bindings[0]["source"] = {**known, "zone_change_count": 2}
+        with self.assertRaisesRegex(v13.FeatureSchemaError, "invalid known staged trigger source"):
+            v13.encode_decision(obs, actions)
 
     def test_hidden_trigger_sources_are_authorized_by_position(self):
         obs, actions = staged(8, [])

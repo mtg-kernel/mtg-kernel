@@ -409,13 +409,14 @@ fn the_native_scorer_accepts_a_group_of_256_occurrences() {
         session.step(d.episode_id, d.step, selected).unwrap();
     }
     assert_eq!(session.physical_decision_count(), 0);
-    cases.extend(hidden_trigger_parity_cases());
+    cases.extend(library_trigger_parity_cases(false));
+    cases.extend(library_trigger_parity_cases(true));
     if let Some(path) = parity_path {
         std::fs::write(path, serde_json::to_vec(&cases).unwrap()).unwrap();
     }
 }
 
-fn hidden_trigger_parity_cases() -> Vec<serde_json::Value> {
+fn library_trigger_parity_cases(known: bool) -> Vec<serde_json::Value> {
     let format = Some(DeckFormatV1::Limited40V1);
     let mut session = fast_at_group(ModeV1::CubeV1, format, 6, 2, 16384);
     let source = session
@@ -441,9 +442,20 @@ fn hidden_trigger_parity_cases() -> Vec<serde_json::Value> {
     let card = session.state.objects.get_mut(source);
     card.zone = Zone::Library;
     card.zone_change_count += 1;
-    session.state.players[0].library.push(source);
+    let library = &mut session.state.players[0].library;
+    let position = library.len();
+    library.push(source);
+    if known {
+        session
+            .state
+            .reveal_library_position(PlayerId::P0, PlayerId::P0, position);
+        session
+            .state
+            .reveal_library_position(PlayerId::P0, PlayerId::P0, 0);
+    }
     open_group(&mut session, format);
     session.enable_flat_v9_history_v1().unwrap();
+    let mut limited = limited_episode_at_group(session.state.clone());
 
     let visible = (0..8)
         .find(|position| !positions.contains(position))
@@ -452,7 +464,7 @@ fn hidden_trigger_parity_cases() -> Vec<serde_json::Value> {
     for expected in [8, 7] {
         assert_eq!(decision(&session).legal_action_count, expected);
         let (_, tensor, pairing) = crate::flat_policy_v6::tests::v9_tensors_v1(&session).unwrap();
-        let hidden_nodes: Vec<_> = candidates(&session)
+        let source_nodes: Vec<_> = candidates(&session)
             .iter()
             .zip(&tensor.action_ref_node_indices)
             .filter_map(|(candidate, &node)| match candidate.semantic {
@@ -464,18 +476,53 @@ fn hidden_trigger_parity_cases() -> Vec<serde_json::Value> {
                 _ => None,
             })
             .collect();
-        assert_eq!(hidden_nodes.len(), 2);
-        assert_ne!(hidden_nodes[0], hidden_nodes[1]);
+        assert_eq!(source_nodes.len(), 2);
+        assert_eq!(source_nodes[0] == source_nodes[1], known);
         let case = parity_case(&session, tensor, pairing);
+        let RlSessionResponseV1::Decision(json) = limited.current_response() else {
+            panic!("Limited JSON session left the group");
+        };
+        // The Limited JSONL reply embeds this production decision verbatim.
+        let limited_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&json).unwrap()).unwrap();
+        assert_eq!(case["legal_actions"], limited_json["legal_actions"]);
         for &position in &positions {
             assert!(
                 case["observation"]["projection"]["engine_context"]["pending_triggers"][position]
                     ["source"]
                     .is_null()
             );
+            let staged_source = case["legal_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["semantic"]["trigger_index"] == position)
+                .unwrap()["semantic"]["source"]
+                .clone();
+            assert_eq!(
+                limited_json["observation"]["projection"]["engine_context"]["pending_triggers"]
+                    [position]["source"],
+                staged_source,
+            );
+            assert_eq!(
+                staged_source["zone"],
+                if known { "Library" } else { "Battlefield" }
+            );
         }
         cases.push(case);
         if expected == 8 {
+            let action = json.legal_actions.iter().find(|row| {
+                matches!(row.semantic, ActionSemanticV1::ChooseTriggerOrderNext { trigger_index, .. }
+                    if trigger_index == visible)
+            }).unwrap();
+            limited
+                .step(
+                    json.episode_id,
+                    json.step,
+                    action.selected_index,
+                    &action.stable_id,
+                )
+                .unwrap();
             pick(&mut session, visible);
         }
     }
@@ -487,42 +534,11 @@ fn parity_case(
     tensor: crate::native_flat_tensorizer_v2::NativeFlatDecisionTensorV2,
     pairing: Vec<i64>,
 ) -> serde_json::Value {
-    let d = decision(session);
-    let actor = crate::kernel_native_search_opponent_v1::player_id_v1(d.acting_player);
-    let mut observation = session.flat_v9_observation_json_v1(d).unwrap();
-    let historical = if session.is_cube_v1() {
-        crate::policy_observation_v7::policy_observation_extensions_v7_for_cube_v1(
-            &session.state,
-            actor,
-        )
-    } else {
-        crate::policy_observation_v7::policy_observation_extensions_v7(&session.state, actor)
-    }
-    .unwrap()
-    .historical_public_sources;
-    observation["extensions"]["historical_public_sources"] =
-        serde_json::to_value(historical).unwrap();
-    let legal_actions: Vec<_> = candidates(session)
-        .iter()
-        .enumerate()
-        .map(|(index, candidate)| {
-            let semantic = crate::rl_session::flat_action_v4::frozen_pending_trigger_semantic_v4(
-                &session.state,
-                candidate.semantic.clone(),
-            );
-            serde_json::json!({
-                "schema_version": 5,
-                "selected_index": index,
-                "stable_id": format!("legal-action-v5:trigger-parity-{index}"),
-                "display_text": null,
-                "semantic": semantic,
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "observation": observation,
-        "legal_actions": legal_actions,
-        "tensor": {
+    let wire = session
+        .flat_v9_staged_trigger_order_json_v1(decision(session))
+        .unwrap();
+    let mut case: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    case["tensor"] = serde_json::json!({
             "state": tensor.state,
             "object_features": tensor.object_features,
             "object_card_ids": tensor.object_card_ids,
@@ -537,8 +553,8 @@ fn parity_case(
             "action_ref_action_indices": tensor.action_ref_action_indices,
             "action_ref_node_indices": tensor.action_ref_node_indices,
             "pairing_node_indices": pairing,
-        },
-    })
+    });
+    case
 }
 
 #[test]
@@ -647,29 +663,7 @@ fn flat_v7_scores_every_pick_and_keeps_its_contract_digest() {
 #[test]
 fn json_limited_and_fast_sessions_agree_on_every_pick() {
     let mut fast = fast_at_group(ModeV1::V3, Some(DeckFormatV1::Limited40V1), 4, 4, 16384);
-    let swamp = card_id_by_name("Swamp").unwrap();
-    let mut json = RlEpisodeSessionV1::reset_with_custom_decks_v1(
-        7,
-        123,
-        8192,
-        16384,
-        ["custom-test-p0".into(), "custom-test-p1".into()],
-        [&[swamp; 40], &[swamp; 40]],
-        crate::surface_v2::PriorityModeV1::EngineWindowsV1,
-        true,
-    )
-    .unwrap();
-    json.state = fast.state.clone();
-    json.surface = PolicySurfaceV5::new_with_priority_mode_v1(
-        crate::surface_v2::PriorityModeV1::EngineWindowsV1,
-        SuppressionAuditMode::Off,
-    );
-    json.environment_revision = 0;
-    json.policy_step_count = 0;
-    json.physical_decision_count = 0;
-    json.current = None;
-    json.terminal = None;
-    json.advance_to_decision_or_terminal();
+    let mut json = limited_episode_at_group(fast.state.clone());
     for index in [3usize, 7, 0, 5, 1, 6, 2, 4] {
         let RlSessionResponseV1::Decision(j) = json.current_response() else {
             panic!("JSON session left the group");
@@ -706,4 +700,31 @@ fn json_limited_and_fast_sessions_agree_on_every_pick() {
         json.physical_decision_count(),
         fast.physical_decision_count()
     );
+}
+
+fn limited_episode_at_group(state: GameState) -> RlEpisodeSessionV1 {
+    let swamp = card_id_by_name("Swamp").unwrap();
+    let mut json = RlEpisodeSessionV1::reset_with_custom_decks_v1(
+        7,
+        123,
+        8192,
+        16384,
+        ["custom-test-p0".into(), "custom-test-p1".into()],
+        [&[swamp; 40], &[swamp; 40]],
+        crate::surface_v2::PriorityModeV1::EngineWindowsV1,
+        true,
+    )
+    .unwrap();
+    json.state = state;
+    json.surface = PolicySurfaceV5::new_with_priority_mode_v1(
+        crate::surface_v2::PriorityModeV1::EngineWindowsV1,
+        SuppressionAuditMode::Off,
+    );
+    json.environment_revision = 0;
+    json.policy_step_count = 0;
+    json.physical_decision_count = 0;
+    json.current = None;
+    json.terminal = None;
+    json.advance_to_decision_or_terminal();
+    json
 }

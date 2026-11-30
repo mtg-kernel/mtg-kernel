@@ -7680,7 +7680,7 @@ impl RlEpisodeSessionV1 {
             return;
         };
         let observation = match measure_optional(&mut profile, RlPhaseV1::Observe, || {
-            observe_policy_v5(
+            let observation = observe_policy_v5(
                 &self.state,
                 &self.surface,
                 actor,
@@ -7688,7 +7688,18 @@ impl RlEpisodeSessionV1 {
                 self.physical_decision_count,
                 substep_index,
                 substep_count,
-            )
+            )?;
+            #[cfg(feature = "limited-fdn-fixtures")]
+            if let Some(order) = &self.limited_trigger_order {
+                let mut observation = observation;
+                crate::rl::bind_limited_staged_trigger_order_observation_v1(
+                    &self.state,
+                    &order.pending,
+                    &mut observation,
+                )?;
+                return Ok(observation);
+            }
+            Ok::<_, RlContractError>(observation)
         }) {
             Ok(observation) => observation,
             Err(err) => {

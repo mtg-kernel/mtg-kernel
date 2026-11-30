@@ -187,6 +187,13 @@ pub(crate) struct FlatV9ExtensionV1 {
     pub(crate) history: crate::flat_v9_history_v1::FlatV9HistoryFactsV1,
 }
 
+#[cfg(feature = "limited-fdn-fixtures")]
+#[derive(Serialize)]
+struct KnownStagedTriggerSourceV1 {
+    position: usize,
+    source: crate::rl::CardStableRefV1,
+}
+
 fn public_cards_v1(observation: &ObservationV6) -> impl Iterator<Item = &CardPublicV2> {
     let surface = &observation.projection.surface;
     surface
@@ -551,7 +558,7 @@ impl crate::rl_session::FastActorSessionV1 {
 
     /// The unsanitized observation with its FlatV9 extension under
     /// `extensions.flat_v9`, as the Python reference reads it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "limited-fdn-fixtures"))]
     pub(crate) fn flat_v9_observation_json_v1(
         &self,
         expected: crate::rl_session::FastActorDecisionV1,
@@ -578,6 +585,74 @@ impl crate::rl_session::FastActorSessionV1 {
             });
         }
         Ok(value)
+    }
+
+    /// Serializes the staged trigger-order decision for the Python FlatV9
+    /// successor. Its occurrence bindings are transport metadata. Native
+    /// scoring still reads the original observation and action slices.
+    #[cfg(feature = "limited-fdn-fixtures")]
+    pub fn flat_v9_staged_trigger_order_json_v1(
+        &self,
+        expected: crate::rl_session::FastActorDecisionV1,
+    ) -> Result<String, FlatDecisionErrorV2> {
+        use crate::rl::ActionSemanticV1::ChooseTriggerOrderNext;
+        let mut observation = self.flat_v9_observation_json_v1(expected)?;
+        let actor = crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player);
+        let state = self.game_state();
+        let semantics = self
+            .diagnostic_current_action_semantics()
+            .ok_or(FlatDecisionErrorV2::ObservationContract)?;
+        let Some(ChooseTriggerOrderNext { pending_count, .. }) = semantics.first() else {
+            return Err(FlatDecisionErrorV2::ObservationContract);
+        };
+        let pending = state
+            .engine
+            .pending_triggers
+            .get(..*pending_count)
+            .ok_or(FlatDecisionErrorV2::ObservationContract)?;
+        let historical = if self.is_cube_v1() {
+            crate::policy_observation_v7::policy_observation_extensions_v7_for_cube_v1(state, actor)
+        } else {
+            crate::policy_observation_v7::policy_observation_extensions_v7(state, actor)
+        }
+        .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        observation["extensions"]["historical_public_sources"] =
+            serde_json::to_value(historical.historical_public_sources)
+                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        let mut known_sources = Vec::new();
+        for (position, trigger) in pending.iter().enumerate() {
+            if trigger.controller != actor {
+                return Err(FlatDecisionErrorV2::ObservationContract);
+            }
+            let source = crate::rl::staged_trigger_order_wire_source_v1(state, trigger)
+                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+            if observation["projection"]["engine_context"]["pending_triggers"][position]["source"]
+                .is_null()
+                && !crate::trigger::pending_trigger_frozen_source_v4(state, trigger)
+                && (source.zone == crate::state::Zone::Library
+                    || (source.zone == crate::state::Zone::Hand
+                        && source.owner != expected.acting_player))
+            {
+                known_sources.push(KnownStagedTriggerSourceV1 { position, source });
+            }
+        }
+        observation["extensions"]["staged_trigger_order_known_sources"] =
+            serde_json::to_value(known_sources)
+                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        let mut legal_actions = Vec::with_capacity(semantics.len());
+        for (i, mut semantic) in semantics.into_iter().enumerate() {
+            crate::rl::bind_staged_trigger_order_wire_source_v1(state, &mut semantic)
+                .map_err(|_| FlatDecisionErrorV2::InvalidReference)?;
+            let index = u32::try_from(i).map_err(|_| FlatDecisionErrorV2::CheckedIntegerRange)?;
+            legal_actions.push(
+                crate::rl::make_legal_action_v5(index, semantic, None)
+                    .map_err(|_| FlatDecisionErrorV2::InvalidReference)?,
+            );
+        }
+        serde_json::to_string(
+            &serde_json::json!({ "observation": observation, "legal_actions": legal_actions }),
+        )
+        .map_err(|_| FlatDecisionErrorV2::ObservationContract)
     }
 }
 

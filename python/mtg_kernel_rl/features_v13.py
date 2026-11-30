@@ -22,6 +22,12 @@ ENCODING_CONTRACT_VERSION = "actor-relative-node-graph-22-trigger-order"
 NEXT = "choose_trigger_order_next"
 MAX_OCCURRENCES = 0xFFFF
 PERMUTATION_CAP = 7
+KNOWN_SOURCES = "staged_trigger_order_known_sources"
+
+_KNOWN_SOURCE_ROW = base.ObjectSpec({
+    "position": base.I(base.OPERATIONAL_ONLY, maximum=base.U32),
+    "source": base.CARD_STABLE_REF,
+})
 
 _STAGED_ROW = base.ObjectSpec({
     "schema_version": base.I(base.OPERATIONAL_ONLY, maximum=base.U32),
@@ -46,7 +52,8 @@ def feature_contract_fingerprint() -> str:
         "predecessor": predecessor.feature_contract_fingerprint(),
         "staged_trigger_order": _STAGED_ROW.describe(),
         "hidden_trigger_source": base.HISTORICAL_PUBLIC_SOURCE_V7.describe(),
-        "source_authority": "exact visible source or a frozen pending-trigger record at that position",
+        "known_trigger_source": _KNOWN_SOURCE_ROW.describe(),
+        "source_authority": "exact visible source, known card binding, or frozen record at that position",
         "substeps": "integer index and count agree with the complete occurrence group",
         "operational": "each action binds the same exact ordered occurrence prefix",
     })
@@ -61,6 +68,7 @@ def encoding_contract_fingerprint() -> str:
             "reference": "one pending_sources row with occurrence index and prefix length",
             "hidden_node": "one detached pending-context row per hidden trigger position",
             "hidden_ordinal": "stack length plus one plus the pending trigger position",
+            "known_node": "existing known zone row; the binding is excluded from the state digest",
             "remaining": "min(255, pending_count - prefix length)",
             "digest": "choose_trigger_order_next with source, trigger_index, ordered_count, pending_count",
         },
@@ -118,9 +126,10 @@ def _staged_menu(
         group.append(pending)
     if engine["current_stage"] != "pending_triggers" or len(group) != count:
         raise FeatureSchemaError("staged trigger order lost its pending occurrence group")
+    known = _known_trigger_sources(observation, group, hidden)
     sources = []
     for index, pending in enumerate(group):
-        source = hidden.get(index, pending["source"])
+        source = hidden.get(index, known.get(index, pending["source"]))
         if source is None:
             raise FeatureSchemaError("staged trigger order requires each occurrence's exact source record")
         sources.append(source)
@@ -139,6 +148,29 @@ def _staged_menu(
             raise FeatureSchemaError("staged trigger-order action disagrees with its exact prefix or occurrence")
         ids.add(stable_id)
     return actor, count, prefix, sources
+
+
+def _known_trigger_sources(
+    observation: dict[str, Any], group: list[dict[str, Any]], hidden: dict[int, dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    records = observation["extensions"].get(KNOWN_SOURCES, [])
+    base.ListSpec(_KNOWN_SOURCE_ROW).validate(records, ("observation", "extensions", KNOWN_SOURCES))
+    library = [card["card"]["stable"] for seat in observation["known_library_cards"] for card in seat]
+    opponent = 1 if observation["acting_player"] == "p0" else 0
+    hand = [card["stable"] for card in observation["known_hand_cards"][opponent]]
+    known = {}
+    previous = -1
+    for record in records:
+        position = record["position"]
+        source = record["source"]
+        authorized = ((source["zone"] == "Library" and source in library)
+                      or (source["zone"] == "Hand" and source in hand))
+        if (position <= previous or position >= len(group) or position in hidden
+                or group[position]["source"] is not None or not authorized):
+            raise FeatureSchemaError("invalid known staged trigger source binding")
+        known[position] = source
+        previous = position
+    return known
 
 
 def _encode_pending_trigger_nodes(
@@ -194,12 +226,13 @@ def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -
     # Substeps are operational fields. Use its unchanged state/object encoder
     # and the nonselectable pass prototype for the inherited action defaults.
     state_input = {**observation, "substep_index": 0, "substep_count": 1}
-    extensions = observation["extensions"]
+    extensions = {key: value for key, value in observation["extensions"].items() if key != KNOWN_SOURCES}
     records = extensions["historical_public_sources"]
     if hidden:
         # The frozen validator supports stack and resolving historical
         # contexts. Only the successor admits detached pending triggers.
-        state_input["extensions"] = {**extensions, "historical_public_sources": records[:-len(hidden)]}
+        extensions["historical_public_sources"] = records[:-len(hidden)]
+    state_input["extensions"] = extensions
     proto = {"schema_version": 5, "selected_index": 0, "stable_id": "legal-action-v5:prototype",
              "display_text": None,
              "semantic": {"action_kind": "pass", "actor": actor}}
