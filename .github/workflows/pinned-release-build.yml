@@ -48,7 +48,20 @@ jobs:
           /usr/bin/time -v -o "$root/out/cargo-time.txt" cargo build --release --locked -j 2 -p mtg-kernel \
             --target "$TARGET" --features eternal-fixtures \
             --bin native_expanded_training_run_v1 --bin expanded_deck_training_v1 --bin card_semantics_e1 \
-            --example cube_census_v1 --example cube_card_ids_v1 --example flat_v9_convert_v1
+            --example cube_census_v1 --example cube_card_ids_v1 --example flat_v9_convert_v1 &
+          cargo_pid=$!
+          trap 'kill "$cargo_pid" 2>/dev/null || true' EXIT
+          while kill -0 "$cargo_pid" 2>/dev/null; do
+            {
+              date -u +"%Y-%m-%dT%H:%M:%SZ"
+              free -b
+              df -B1 --output=size,used,avail "$CARGO_TARGET_DIR" 2>/dev/null ||
+                df -B1 --output=size,used,avail "$root"
+            } | tee -a "$root/out/resource-use.log"
+            sleep 60
+          done
+          wait "$cargo_pid"
+          trap - EXIT
           release="$CARGO_TARGET_DIR/$TARGET/release"
           cp "$release/"{native_expanded_training_run_v1,expanded_deck_training_v1,card_semantics_e1} "$root/out/"
           cp "$release/examples/"{cube_census_v1,cube_card_ids_v1,flat_v9_convert_v1} "$root/out/"
