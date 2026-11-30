@@ -7,10 +7,11 @@ use super::{
     ExpandedSeatBehaviorV1, PauperMulliganModeV1, PauperOpeningV1, TrainingMathV1,
 };
 use crate::cube_worker_liveness_v1::{with_heartbeat, WorkerProgress, HEARTBEAT_INTERVAL};
+use crate::encoder_checked_uniform_v1::UniformSelectionCountsV1;
 use crate::priority_action_windows_v1::SeatPriorityWindowsV1;
 use crate::sideboard::DeckFormatV1;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
@@ -139,20 +140,36 @@ pub fn play_part_v1(
                 }
                 Err(CollectEpisodeErrorV1::Other(error)) => ("technical_stop", json!(error)),
             };
-            let counts = policy.uniform_selection_counts_v1().transpose()?;
-            write_row(
-                &mut journal,
-                &json!({
-                    "event": "result", "key": key, "id": episode.id, "seed": episode.seed,
-                    "status": status, "outcome": outcome, "decisions": decisions, "uniform": counts,
-                }),
-            )?;
-            if matches!(status, "encoder_refusal" | "technical_stop") {
+            let mut row = json!({
+                "event": "result", "key": key, "id": episode.id, "seed": episode.seed,
+                "status": status, "outcome": outcome, "decisions": decisions,
+            });
+            record_uniform_counts(&mut row, policy.uniform_selection_counts_v1().transpose());
+            write_row(&mut journal, &row)?;
+            if let Some(status @ ("encoder_refusal" | "technical_stop")) = row["status"].as_str() {
                 return Err(format!("T13 key {key}: {status}"));
             }
         }
         Ok(())
     })
+}
+
+fn record_uniform_counts(
+    row: &mut Value,
+    counts: Result<Option<UniformSelectionCountsV1>, String>,
+) {
+    match counts {
+        Ok(counts) => row["uniform"] = json!(counts),
+        Err(error) => {
+            // A scorer check can precede a failing selection. Keep the
+            // original failure in the journal even if its counts are partial.
+            row["uniform"] = Value::Null;
+            row["uniform_counts_error"] = json!(error);
+            if row["status"] != "encoder_refusal" {
+                row["status"] = json!("technical_stop");
+            }
+        }
+    }
 }
 
 fn write_row(journal: &mut impl Write, row: &serde_json::Value) -> Result<(), String> {
@@ -161,4 +178,33 @@ fn write_row(journal: &mut impl Write, row: &serde_json::Value) -> Result<(), St
         .write_all(b"\n")
         .and_then(|()| journal.flush())
         .map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_uniform_counts_keep_the_original_failure() {
+        for status in [
+            "technical_stop",
+            "encoder_refusal",
+            "ordinary_halt",
+            "natural",
+        ] {
+            let mut row = json!({"status": status, "outcome": {"reason": "original"}});
+            record_uniform_counts(&mut row, Err("selection pending".into()));
+            assert_eq!(row["outcome"]["reason"], "original");
+            assert_eq!(row["uniform_counts_error"], "selection pending");
+            assert!(row["uniform"].is_null());
+            assert_eq!(
+                row["status"],
+                if status == "encoder_refusal" {
+                    "encoder_refusal"
+                } else {
+                    "technical_stop"
+                }
+            );
+        }
+    }
 }
