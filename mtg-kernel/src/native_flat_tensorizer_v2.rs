@@ -328,8 +328,8 @@ struct DigestSlotV1 {
     action_json: Vec<u8>,
     action_ranges: Vec<(usize, usize)>,
     /// The no-state-digest input contract (`no_state_digest_v1`): the state
-    /// JSON is still written (its serializer validates the observation) but
-    /// not hashed, and the 96 state-digest features are zero.
+    /// observation still undergoes the canonical writer's validation. The
+    /// state JSON and hash are omitted, and its 96 features are zero.
     state_digest_off: bool,
 }
 
@@ -1063,10 +1063,15 @@ fn prepare_full_decision_v2(
     validate_auxiliary_tables_v2(decision)?;
     let objects = encode_objects_v2(decision)?;
     let edges = encode_edges_v2(decision, &objects.projection)?;
-    write_canonical_observation_v2(decision, &objects.projection, &mut slot.state_json)?;
+    if slot.state_digest_off {
+        slot.state_json.clear();
+        emit_canonical_observation_v2(decision, &objects.projection, &mut ValidateStateV2)?;
+    } else {
+        write_canonical_observation_v2(decision, &objects.projection, &mut slot.state_json)?;
+    }
     // Profile-only (env-gated, inflates fill time while on): prefix reuse.
     #[cfg(feature = "tensorize-cost-profile-v1")]
-    if std::env::var_os("MTG_KERNEL_TENSORIZE_PROFILE_PREFIX").is_some() {
+    if !slot.state_digest_off && std::env::var_os("MTG_KERNEL_TENSORIZE_PROFILE_PREFIX").is_some() {
         cost_profile_v1::observe_state_json(&slot.state_json);
     }
     let state_head = encode_state_head_v2(decision)?;
@@ -1795,7 +1800,7 @@ pub(crate) fn fill_native_flat_decision_tensors_v3_with_scratch(
         scratch,
         output,
         |projection, edges| append_extension_edges_v3(view, projection, edges),
-        |output| streaming_v3::write_extensions_v3(view, output),
+        StateExtensionsV2::V3(view),
         None,
     )
 }
@@ -1979,10 +1984,7 @@ fn fill_native_flat_decision_tensors_v4_or_v7(
         scratch,
         output,
         |projection, edges| append_extension_edges_v4(view, projection, edges),
-        |output| match london {
-            None => streaming_v3::write_extensions_v4(view, output),
-            Some(london) => write_extensions_london_v7(view, london, output),
-        },
+        StateExtensionsV2::V4(view),
         london,
     )
 }
@@ -2218,6 +2220,11 @@ fn encode_london_action_half_v7(
     Ok(out)
 }
 
+enum StateExtensionsV2<'a> {
+    V3(crate::flat_policy_v3::FlatScoringDecisionViewV3<'a>),
+    V4(crate::flat_policy_v4::FlatScoringDecisionViewV4<'a>),
+}
+
 fn fill_successor_reusing_v2(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: ObjectProjectionV2,
@@ -2227,7 +2234,7 @@ fn fill_successor_reusing_v2(
         &ObjectProjectionV2,
         &mut EdgeHalfV2,
     ) -> Result<(), NativeFlatTensorErrorV2>,
-    extensions: impl FnOnce(&mut Vec<u8>) -> Result<(), NativeFlatTensorErrorV2>,
+    extensions: StateExtensionsV2<'_>,
     london: Option<crate::flat_policy_v4::FlatLondonPregameV7>,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     let span = crate::search_profile_v1::span(crate::search_profile_v1::Bucket::TensorGraph);
@@ -2245,13 +2252,37 @@ fn fill_successor_reusing_v2(
     append_extensions(&objects.projection, &mut edges)?;
     drop(span);
     let span = crate::search_profile_v1::span(crate::search_profile_v1::Bucket::TensorStateJson);
-    write_canonical_observation_with_streamed_extensions_reusing_v2(
-        decision,
-        &objects.projection,
-        extensions,
-        &mut scratch.slot.state_json,
-        &mut scratch.canonical_base,
-    )?;
+    if scratch.slot.state_digest_off {
+        scratch.slot.state_json.clear();
+        // Run the same fallible extension and observation checks in the
+        // same order. London's JSON splice only arranges emitted bytes.
+        let mut validation = ValidateStateV2;
+        match extensions {
+            StateExtensionsV2::V3(view) => {
+                streaming_v3::write_extensions_v3(view, &mut validation)?
+            }
+            StateExtensionsV2::V4(view) => {
+                streaming_v3::write_extensions_v4(view, &mut validation)?
+            }
+        }
+        emit_canonical_observation_v2(decision, &objects.projection, &mut validation)?;
+    } else {
+        write_canonical_observation_with_streamed_extensions_reusing_v2(
+            decision,
+            &objects.projection,
+            |output| match (extensions, london) {
+                (StateExtensionsV2::V3(view), _) => streaming_v3::write_extensions_v3(view, output),
+                (StateExtensionsV2::V4(view), None) => {
+                    streaming_v3::write_extensions_v4(view, output)
+                }
+                (StateExtensionsV2::V4(view), Some(london)) => {
+                    write_extensions_london_v7(view, london, output)
+                }
+            },
+            &mut scratch.slot.state_json,
+            &mut scratch.canonical_base,
+        )?;
+    }
     drop(span);
     let span = crate::search_profile_v1::span(crate::search_profile_v1::Bucket::TensorStateHead);
     let mut state = encode_state_head_reusing_v2(decision, buffers.state)?;
@@ -4770,6 +4801,72 @@ fn write_canonical_observation_v2(
     output: &mut Vec<u8>,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     output.clear();
+    emit_canonical_observation_v2(decision, projection, output)
+}
+
+/// The state digest's JSON path is also its validation path. Specialize the
+/// same traversal for a sink so a converted policy cannot skip checks or
+/// drift in error precedence when the canonical format changes.
+trait StateJsonOutputV2: Default {
+    const EMIT: bool;
+
+    fn push(&mut self, byte: u8);
+    fn pop(&mut self);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+    fn bytes(&self) -> &[u8];
+    fn serialize<T: Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), NativeFlatTensorErrorV2>;
+}
+
+impl StateJsonOutputV2 for Vec<u8> {
+    const EMIT: bool = true;
+
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+    fn pop(&mut self) {
+        Vec::pop(self);
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+    fn serialize<T: Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), NativeFlatTensorErrorV2> {
+        serde_json::to_writer(self, value).map_err(|_| NativeFlatTensorErrorV2::CanonicalJson)
+    }
+}
+
+/// Values emitted by this traversal are primitives, derived serializers or
+/// already constructed JSON values. Structural checks happen in the traversal.
+#[derive(Default)]
+struct ValidateStateV2;
+
+impl StateJsonOutputV2 for ValidateStateV2 {
+    const EMIT: bool = false;
+
+    fn push(&mut self, _: u8) {}
+    fn pop(&mut self) {}
+    fn extend_from_slice(&mut self, _: &[u8]) {}
+    fn bytes(&self) -> &[u8] {
+        &[]
+    }
+    fn serialize<T: Serialize + ?Sized>(&mut self, _: &T) -> Result<(), NativeFlatTensorErrorV2> {
+        Ok(())
+    }
+}
+
+fn emit_canonical_observation_v2(
+    decision: FlatScoringDecisionViewV1<'_>,
+    projection: &ObjectProjectionV2,
+    output: &mut impl StateJsonOutputV2,
+) -> Result<(), NativeFlatTensorErrorV2> {
     let globals = decision.globals();
     output.extend_from_slice(br#"{"acting_player":"self","known_hand_cards":"#);
     write_canonical_known_cards_v2(
@@ -4869,13 +4966,13 @@ fn write_canonical_observation_v2(
 }
 
 fn append_json_v2<T: Serialize + ?Sized>(
-    output: &mut Vec<u8>,
+    output: &mut impl StateJsonOutputV2,
     value: &T,
 ) -> Result<(), NativeFlatTensorErrorV2> {
-    serde_json::to_writer(&mut *output, value).map_err(|_| NativeFlatTensorErrorV2::CanonicalJson)
+    output.serialize(value)
 }
 
-fn append_static_json_string_v2(output: &mut Vec<u8>, value: &str) {
+fn append_static_json_string_v2(output: &mut impl StateJsonOutputV2, value: &str) {
     debug_assert!(value
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')));
@@ -4897,7 +4994,7 @@ fn relative_player_name_v2(
 }
 
 fn write_relative_player_json_v2(
-    output: &mut Vec<u8>,
+    output: &mut impl StateJsonOutputV2,
     player: FlatRelativePlayerV1,
     optional: bool,
 ) -> Result<(), NativeFlatTensorErrorV2> {
@@ -4910,7 +5007,7 @@ fn write_relative_player_json_v2(
 }
 
 fn write_enum_json_v2<const N: usize>(
-    output: &mut Vec<u8>,
+    output: &mut impl StateJsonOutputV2,
     index: usize,
     names: &[&str; N],
 ) -> Result<(), NativeFlatTensorErrorV2> {
@@ -4919,7 +5016,7 @@ fn write_enum_json_v2<const N: usize>(
     Ok(())
 }
 
-fn write_turn_relation_json_v2(output: &mut Vec<u8>, relation: FlatTurnRelationV2) {
+fn write_turn_relation_json_v2(output: &mut impl StateJsonOutputV2, relation: FlatTurnRelationV2) {
     match relation {
         FlatTurnRelationV2::Absent => output.extend_from_slice(b"null"),
         FlatTurnRelationV2::ThisTurn => append_static_json_string_v2(output, "this_turn"),
@@ -4931,7 +5028,7 @@ fn write_canonical_stable_ref_v2(
     decision: FlatScoringDecisionViewV1<'_>,
     raw: usize,
     controller_override: Option<FlatRelativePlayerV1>,
-    output: &mut Vec<u8>,
+    output: &mut impl StateJsonOutputV2,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     let object = decision
         .objects()
@@ -4963,7 +5060,7 @@ fn write_canonical_private_group_v2(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
     group: FlatObjectGroupV2,
-    output: &mut Vec<u8>,
+    output: &mut impl StateJsonOutputV2,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     let mut order = 0usize;
     for &raw in &projection.node_to_raw {
@@ -4998,7 +5095,7 @@ fn write_canonical_public_group_v2(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
     group: FlatObjectGroupV2,
-    output: &mut Vec<u8>,
+    output: &mut impl StateJsonOutputV2,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     let mut order = 0usize;
     for &raw in &projection.node_to_raw {
@@ -5027,14 +5124,14 @@ fn write_canonical_public_group_v2(
     Ok(())
 }
 
-fn write_canonical_known_cards_v2(
+fn write_canonical_known_cards_v2<W: StateJsonOutputV2>(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
     role: FlatRelationRoleV2,
     include_position: bool,
-    output: &mut Vec<u8>,
+    output: &mut W,
 ) -> Result<(), NativeFlatTensorErrorV2> {
-    let mut owners: [Vec<(u32, Vec<u8>)>; 2] = [Vec::new(), Vec::new()];
+    let mut owners: [Vec<(u32, W)>; 2] = [Vec::new(), Vec::new()];
     for relation in decision
         .relations()
         .iter()
@@ -5059,7 +5156,7 @@ fn write_canonical_known_cards_v2(
         )
         .map_err(|_| NativeFlatTensorErrorV2::CheckedIntegerRange)?;
         let _ = projected_required_node_v2(relation.target_object, projection)?;
-        let mut stable = Vec::with_capacity(96);
+        let mut stable = W::default();
         write_canonical_stable_ref_v2(decision, raw, None, &mut stable)?;
         owners[owner_index].push((relation.secondary_order, stable));
     }
@@ -5071,7 +5168,9 @@ fn write_canonical_known_cards_v2(
                     return Err(NativeFlatTensorErrorV2::RelationOrder);
                 }
             }
-            rows.sort_by(|left, right| left.1.cmp(&right.1));
+            if W::EMIT {
+                rows.sort_by(|left, right| left.1.bytes().cmp(right.1.bytes()));
+            }
         }
     }
     output.push(b'[');
@@ -5086,13 +5185,13 @@ fn write_canonical_known_cards_v2(
             }
             if include_position {
                 output.extend_from_slice(br#"{"card":{"stable":"#);
-                output.extend_from_slice(stable);
+                output.extend_from_slice(stable.bytes());
                 output.extend_from_slice(br#"},"position":"#);
                 append_json_v2(output, position)?;
                 output.push(b'}');
             } else {
                 output.extend_from_slice(br#"{"stable":"#);
-                output.extend_from_slice(stable);
+                output.extend_from_slice(stable.bytes());
                 output.push(b'}');
             }
         }
@@ -5105,7 +5204,7 @@ fn write_canonical_known_cards_v2(
 fn write_canonical_public_card_v2(
     decision: FlatScoringDecisionViewV1<'_>,
     raw: usize,
-    output: &mut Vec<u8>,
+    output: &mut impl StateJsonOutputV2,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     let object = &decision.objects()[raw];
     if !object.card_details_present {

@@ -1781,7 +1781,6 @@ fn update_command(
 struct ConvertedInitialV1 {
     identity: ExpandedInferenceIdentityV1,
     record: Value,
-    contract_digest: String,
 }
 
 /// Never inlined: the loaded policy stays out of the driver's frame.
@@ -1796,10 +1795,6 @@ fn load_converted_initial_v1(
     Ok(ConvertedInitialV1 {
         identity,
         record: value(&record)?,
-        contract_digest: policy
-            .input_contract_v1()
-            .ok_or("a converted initial source loaded without its contract")?
-            .to_owned(),
     })
 }
 
@@ -1809,9 +1804,14 @@ fn load_converted_initial_v1(
 fn load_opponent_contract_v1(
     source: &ExpandedModelSourceV1,
     training_math: TrainingMathV1,
-) -> Result<Option<String>, String> {
-    let (policy, _) = load_expanded_inference_bound_v1(source, training_math)?;
-    Ok(policy.input_contract_v1().map(str::to_owned))
+) -> Result<Option<(String, String)>, String> {
+    let (policy, identity) = load_expanded_inference_bound_v1(source, training_math)?;
+    Ok(policy.input_contract_v1().map(|_| {
+        (
+            identity.model.feature_contract_digest,
+            identity.model.feature_encoding_digest,
+        )
+    }))
 }
 
 /// The FlatV7 or FlatV8 identity a source declares in its feature transfer,
@@ -1961,10 +1961,8 @@ pub fn run_with_persistent_workers_v1(
         manifest["feature_contract_digest"] = json!(initial.identity.model.feature_contract_digest);
         manifest["feature_encoding_digest"] = json!(initial.identity.model.feature_encoding_digest);
         manifest["input_contract"] = initial.record.clone();
-    }
-    // A FlatV7 or FlatV8 run records its declared identity, which its source
-    // loader enforces; every other unconverted run keeps its plan bytes.
-    if let Some((contract, encoding)) = flat_identity_declared_v1(&config.initial_source) {
+    } else if let Some((contract, encoding)) = flat_identity_declared_v1(&config.initial_source) {
+        // The source loader enforces these declared FlatV7 or FlatV8 identities.
         manifest["feature_contract_digest"] = json!(contract);
         manifest["feature_encoding_digest"] = json!(encoding);
     }
@@ -1987,7 +1985,13 @@ pub fn run_with_persistent_workers_v1(
     let iterations_root = root.join("iterations");
     fs::create_dir_all(&iterations_root).map_err(err)?;
     let (mut current_identity, initial_contract) = match converted_initial {
-        Some(initial) => (initial.identity, Some(initial.contract_digest)),
+        Some(initial) => {
+            let contract = (
+                initial.identity.model.feature_contract_digest.clone(),
+                initial.identity.model.feature_encoding_digest.clone(),
+            );
+            (initial.identity, Some(contract))
+        }
         None => {
             let (_, identity) =
                 load_expanded_inference_bound_v1(&config.initial_source, config.training_math)?;
@@ -4080,6 +4084,123 @@ mod tests {
             );
             assert_eq!(adam_step, step);
         }
+
+        let mut v4 = v7.clone();
+        v4.output_directory = v7.output_directory.with_file_name("flat-v4-opponent");
+        v4.initial_source.feature_transfer = transfer(
+            crate::native_flat_tensorizer_v4::FEATURE_CONTRACT_DIGEST_V4,
+            crate::native_flat_tensorizer_v4::FEATURE_ENCODING_DIGEST_V4,
+        );
+        v4.iterations.truncate(1);
+        let result = run_native_expanded_training_v1(&v4, None).unwrap();
+        let v4_checkpoint = iteration_checkpoint_v1(&result, 0);
+
+        // Start from both verified trained checkpoints. Each converted run
+        // publishes a versioned trajectory and resumable checkpoint, with a
+        // fixed opponent admitted under its own conversion pin.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                use crate::expanded_deck_training_v1::no_state_digest_v1::{
+                    convert_no_state_digest_v1, converted_contract_digest_v1,
+                };
+                v7.initial_source.checkpoint = Some(first);
+                let mut runs = Vec::new();
+                for (mut config, base, encoding) in [
+                    (v7, FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7),
+                    (v8, FEATURE_CONTRACT_DIGEST_V8, FEATURE_ENCODING_DIGEST_V8),
+                ] {
+                    let parent = config.output_directory.clone();
+                    let opponent = if base == FEATURE_CONTRACT_DIGEST_V7 {
+                        let mut source = config.initial_source.clone();
+                        source.checkpoint = Some(v4_checkpoint.clone());
+                        let path = parent.join("nsd-opponent-v4.json");
+                        fs::write(&path, serde_json::to_vec(&source).unwrap()).unwrap();
+                        let converted =
+                            convert_no_state_digest_v1(&path, &parent.join("nsd-opponent"))
+                                .unwrap();
+                        assert_eq!(converted.record.base_checkpoint, source.checkpoint);
+                        Some(serde_json::from_value(read_pin(&converted.source).unwrap()).unwrap())
+                    } else {
+                        None
+                    };
+                    let source_path = parent.join("nsd-original.json");
+                    fs::write(
+                        &source_path,
+                        serde_json::to_vec(&config.initial_source).unwrap(),
+                    )
+                    .unwrap();
+                    let converted =
+                        convert_no_state_digest_v1(&source_path, &parent.join("nsd")).unwrap();
+                    assert_eq!(converted.record.base.feature_contract_digest, base);
+                    config.initial_source =
+                        serde_json::from_value(read_pin(&converted.source).unwrap()).unwrap();
+                    config.output_directory = parent.join("nsd-run");
+                    config.opponents = vec![NamedExpandedOpponentV1 {
+                        id: "converted-parent".into(),
+                        source: opponent.unwrap_or_else(|| config.initial_source.clone()),
+                    }];
+                    for iteration in &mut config.iterations {
+                        iteration.episodes[0].opponent = ExpandedOpponentAssignmentV1::Fixed {
+                            id: "converted-parent".into(),
+                        };
+                    }
+                    let expected = converted_contract_digest_v1(base);
+                    let first = run_native_expanded_training_v1(&config, Some(1)).unwrap();
+                    assert_eq!(first["completed_iterations"], 1);
+                    let result = run_native_expanded_training_v1(&config, None).unwrap();
+                    assert_eq!(
+                        run_native_expanded_training_v1(&config, None).unwrap(),
+                        result
+                    );
+                    let manifest: Value =
+                        read_json(&config.output_directory.join("run.json"), SMALL_CAP).unwrap();
+                    assert_eq!(manifest["feature_contract_digest"], expected);
+                    assert_eq!(manifest["feature_encoding_digest"], encoding);
+                    for index in 0..2 {
+                        let checkpoint = iteration_checkpoint_v1(&result, index);
+                        let (contract, stored_encoding, _) = checkpoint_identity_v1(&checkpoint);
+                        assert_eq!(
+                            (contract.as_str(), stored_encoding.as_str()),
+                            (expected.as_str(), encoding)
+                        );
+                        let receipt: PinnedFileV1 =
+                            serde_json::from_value(result["iterations"][index].clone()).unwrap();
+                        let receipt = read_pin(&receipt).unwrap();
+                        let collection: PinnedFileV1 =
+                            serde_json::from_value(receipt["collection"].clone()).unwrap();
+                        let collection = read_pin(&collection).unwrap();
+                        let trajectory: PinnedFileV1 =
+                            serde_json::from_value(collection["trajectories"][0].clone()).unwrap();
+                        let trajectory = read_pin(&trajectory).unwrap();
+                        assert_eq!(trajectory["feature_contract_digest"], expected);
+                        assert_eq!(trajectory["feature_encoding_digest"], encoding);
+                        assert_eq!(trajectory["input_contract"], manifest["input_contract"]);
+                        let seat = trajectory["episode"]["learner_seat"].as_u64().unwrap() as usize;
+                        let opponent = &trajectory["seat_behaviors"][1 - seat];
+                        assert_eq!(
+                            opponent["source"],
+                            value(&config.opponents[0].source).unwrap()
+                        );
+                        assert_eq!(
+                            opponent["identity"]["model"]["feature_encoding_digest"],
+                            encoding
+                        );
+                    }
+                    runs.push(config);
+                }
+                let mut mixed = runs.remove(0);
+                mixed.output_directory = mixed.output_directory.with_file_name("nsd-mixed");
+                mixed.opponents[0].source = runs.remove(0).initial_source;
+                assert_eq!(
+                    run_native_expanded_training_v1(&mixed, None).unwrap_err(),
+                    "fixed opponent and learner use different no-state-digest contracts"
+                );
+                assert!(!mixed.output_directory.join("iterations/000000").exists());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// A two-iteration FlatV7 run whose every episode has a London opening

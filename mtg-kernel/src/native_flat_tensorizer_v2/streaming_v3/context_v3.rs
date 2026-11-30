@@ -4,7 +4,7 @@ use FlatContextKindV2 as C;
 use FlatContextSubroleV2 as S;
 use FlatRelationRoleV2 as R;
 
-fn enumeration(out: &mut Vec<u8>, index: usize, names: &[&str]) -> Result {
+fn enumeration(out: &mut impl StateJsonOutputV2, index: usize, names: &[&str]) -> Result {
     append_json_v2(
         out,
         names.get(index).ok_or(NativeFlatTensorErrorV2::EnumRange)?,
@@ -22,7 +22,7 @@ fn reference_row(
     order: usize,
     relation: &FlatRelationV2,
     payload: FlatContextRelationDataV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     if usize::try_from(relation.primary_order).ok() != Some(order)
         || payload.target_kind != FlatTargetKindV2::None
@@ -43,7 +43,7 @@ fn references(
     context: C,
     subrole: S,
     count: u32,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let rows = context_rows_v2(decision, role, context, subrole)?;
     if usize::try_from(count).ok() != Some(rows.len()) {
@@ -66,7 +66,7 @@ fn optional_reference(
     context: C,
     subrole: S,
     present: bool,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let rows = context_rows_v2(decision, role, context, subrole)?;
     match (present, rows.as_slice()) {
@@ -81,7 +81,7 @@ fn target(
     projection: &ObjectProjectionV2,
     row: &FlatRelationV2,
     payload: FlatContextRelationDataV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     match payload.target_kind {
         FlatTargetKindV2::Player => {
@@ -111,7 +111,7 @@ fn targets(
     context: C,
     subrole: S,
     count: u32,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let rows = context_rows_v2(decision, R::PendingContext, context, subrole)?;
     if usize::try_from(count).ok() != Some(rows.len()) {
@@ -134,7 +134,7 @@ fn elements(
     start: u32,
     count: u32,
     kind: FlatContextElementKindV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let rows = checked_table_slice_v2(decision.context_path_elements(), start, count)?;
     array(out, rows.iter().enumerate(), |(order, row), out| {
@@ -157,7 +157,7 @@ fn elements(
 pub(in crate::native_flat_tensorizer_v2) fn write_engine_context(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let engine = decision.globals().engine;
     let result = (|| {
@@ -235,7 +235,7 @@ pub(in crate::native_flat_tensorizer_v2) fn write_engine_context(
 fn pending_spell_copy(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let Some(pending) = decision.globals().engine.pending_spell_copy else {
         return append_json_v2(out, &());
@@ -264,7 +264,7 @@ fn pending_spell_copy(
 fn pending_effect(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let Some(pending) = decision.globals().engine.pending_effect else {
         return append_json_v2(out, &());
@@ -321,7 +321,7 @@ fn pending_effect(
 fn pending_triggers(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let mut rows = context_rows_v2(
         decision,
@@ -362,7 +362,7 @@ fn pending_triggers(
 pub(in crate::native_flat_tensorizer_v2) fn write_surface_context(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let surface = decision.globals().surface;
     let result = (|| {
@@ -412,7 +412,7 @@ pub(in crate::native_flat_tensorizer_v2) fn write_surface_context(
 fn private_blockers(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     if !decision.globals().surface.private_blockers_present {
         if decision.relations().iter().any(|row| {
@@ -482,7 +482,7 @@ fn private_blockers(
 pub(in crate::native_flat_tensorizer_v2) fn write_policy_surface(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let policy = decision.globals().policy_surface;
     let result = (|| {

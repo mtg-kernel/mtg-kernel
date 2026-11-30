@@ -25,10 +25,10 @@ macro_rules! object {
 mod context_v3;
 pub(super) use context_v3::{write_engine_context, write_policy_surface, write_surface_context};
 
-fn array<T>(
-    out: &mut Vec<u8>,
+fn array<T, W: StateJsonOutputV2>(
+    out: &mut W,
     rows: impl IntoIterator<Item = T>,
-    mut write: impl FnMut(T, &mut Vec<u8>) -> Result,
+    mut write: impl FnMut(T, &mut W) -> Result,
 ) -> Result {
     out.push(b'[');
     for (index, row) in rows.into_iter().enumerate() {
@@ -41,10 +41,10 @@ fn array<T>(
     Ok(())
 }
 
-fn optional<T>(
-    out: &mut Vec<u8>,
+fn optional<T, W: StateJsonOutputV2>(
+    out: &mut W,
     value: Option<T>,
-    write: impl FnOnce(T, &mut Vec<u8>) -> Result,
+    write: impl FnOnce(T, &mut W) -> Result,
 ) -> Result {
     match value {
         Some(value) => write(value, out),
@@ -52,20 +52,23 @@ fn optional<T>(
     }
 }
 
-fn sorted<T>(
-    out: &mut Vec<u8>,
+fn sorted<T, W: StateJsonOutputV2>(
+    out: &mut W,
     rows: impl IntoIterator<Item = T>,
-    mut write: impl FnMut(T, &mut Vec<u8>) -> Result,
+    mut write: impl FnMut(T, &mut W) -> Result,
 ) -> Result {
+    if !W::EMIT {
+        return rows.into_iter().try_for_each(|row| write(row, out));
+    }
     let mut encoded = Vec::new();
     for row in rows {
-        let mut bytes = Vec::new();
+        let mut bytes = W::default();
         write(row, &mut bytes)?;
         encoded.push(bytes);
     }
-    encoded.sort();
+    encoded.sort_by(|left, right| left.bytes().cmp(right.bytes()));
     array(out, encoded, |bytes, out| {
-        out.extend_from_slice(&bytes);
+        out.extend_from_slice(bytes.bytes());
         Ok(())
     })
 }
@@ -75,7 +78,11 @@ fn raw(value: Option<u32>) -> std::result::Result<usize, NativeFlatTensorErrorV2
         .map_err(|_| NativeFlatTensorErrorV2::CheckedIntegerRange)
 }
 
-fn stable(decision: FlatScoringDecisionViewV1<'_>, index: usize, out: &mut Vec<u8>) -> Result {
+fn stable(
+    decision: FlatScoringDecisionViewV1<'_>,
+    index: usize,
+    out: &mut impl StateJsonOutputV2,
+) -> Result {
     write_canonical_stable_ref_v2(decision, index, None, out)
 }
 
@@ -90,7 +97,7 @@ fn original_error(
 
 macro_rules! extension_writer {
     ($name:ident, $view:ty, $reference:ident) => {
-        pub(super) fn $name(view: $view, out: &mut Vec<u8>) -> Result {
+        pub(super) fn $name(view: $view, out: &mut impl StateJsonOutputV2) -> Result {
             let decision = view.common();
             let ext = view.extensions();
             let result = (|| {
@@ -170,7 +177,10 @@ extension_writer!(
     canonical_extensions_v4
 );
 
-fn ward(payment: &crate::flat_policy_v3::FlatWardPaymentV3, out: &mut Vec<u8>) -> Result {
+fn ward(
+    payment: &crate::flat_policy_v3::FlatWardPaymentV3,
+    out: &mut impl StateJsonOutputV2,
+) -> Result {
     object!(out;
         "generic" => append_json_v2(out, &payment.generic),
         "payer" => write_relative_player_json_v2(out, payment.payer, false),
@@ -178,7 +188,10 @@ fn ward(payment: &crate::flat_policy_v3::FlatWardPaymentV3, out: &mut Vec<u8>) -
     )
 }
 
-pub(super) fn player_status(decision: FlatScoringDecisionViewV1<'_>, out: &mut Vec<u8>) -> Result {
+pub(super) fn player_status(
+    decision: FlatScoringDecisionViewV1<'_>,
+    out: &mut impl StateJsonOutputV2,
+) -> Result {
     let result = array(
         out,
         decision.globals().players.iter().enumerate(),
@@ -211,7 +224,7 @@ pub(super) fn player_status(decision: FlatScoringDecisionViewV1<'_>, out: &mut V
 pub(super) fn object_relations(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let result = sorted(
         out,
@@ -251,7 +264,7 @@ pub(super) fn object_relations(
 pub(super) fn permissions(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let result = sorted(
         out,
@@ -287,7 +300,7 @@ pub(super) fn permissions(
 pub(super) fn stack(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let result = array(
         out,
@@ -375,7 +388,7 @@ pub(super) fn stack(
 pub(super) fn combat(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let result = (|| {
         let mut attackers = decision
@@ -436,7 +449,7 @@ pub(super) fn combat(
 pub(super) fn effects(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
-    out: &mut Vec<u8>,
+    out: &mut impl StateJsonOutputV2,
 ) -> Result {
     let result = {
         let mut baselines = decision

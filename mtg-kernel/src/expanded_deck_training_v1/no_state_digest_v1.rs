@@ -152,9 +152,13 @@ fn install_v1(
         "a converted model cannot be converted again",
     )?;
     let base = policy.actual_model_identity_v1();
+    let base_contract = conversion_base_contract_v1(policy, &base.feature_contract_digest);
     ensure(
-        base.model_parameter_sha256 == conversion.base.model_parameter_sha256
-            && base.feature_contract_digest == conversion.base.feature_contract_digest,
+        base_contract == conversion.base.feature_contract_digest,
+        "the conversion record names another feature contract; recreate a FlatV7 or FlatV8 conversion from its original source",
+    )?;
+    ensure(
+        base.model_parameter_sha256 == conversion.base.model_parameter_sha256,
         "the base model differs from the conversion record",
     )?;
     policy.apply_no_state_digest_v1(
@@ -277,6 +281,24 @@ const FLAT_V4_FAMILY_IDENTITIES_V1: [(&str, &str); 2] = [
     ),
 ];
 
+/// FlatV7 and FlatV8 ordinary model receipts keep the import's V4 identity.
+/// The conversion instead binds the verified feature transfer of the actual
+/// policy. Other sources keep the original conversion receipt semantics.
+fn conversion_base_contract_v1<'a>(
+    policy: &FrozenPlayPolicyV1,
+    import_contract: &'a str,
+) -> &'a str {
+    let identity = policy.feature_identity_v1();
+    if FLAT_V4_FAMILY_IDENTITIES_V1.contains(&(
+        identity.feature_contract_digest,
+        identity.feature_encoding_digest,
+    )) {
+        identity.feature_contract_digest
+    } else {
+        import_contract
+    }
+}
+
 /// The one resolver of a stored `(contract, encoding, cards)` identity and
 /// its `input_contract` member. Without the member it admits exactly the V3
 /// and V4 pairs, as [`identity_valid`] does, and the FlatV7 and FlatV8 pairs
@@ -308,8 +330,7 @@ pub(crate) fn resolve_contract_v1(
         // train through the V4 generation, as a no-state-digest record does
         // through its base. FlatV8 (`native_flat_tensorizer_v8.rs`) is of the
         // V4 generation family too, with its own tensors, which its policy's
-        // own replay reads (`score_replay_tensor_v1`). Neither has a
-        // no-state-digest conversion.
+        // own replay reads (`score_replay_tensor_v1`).
         for (flat_contract, flat_encoding) in FLAT_V4_FAMILY_IDENTITIES_V1 {
             if contract != flat_contract {
                 continue;
@@ -349,6 +370,11 @@ pub(crate) fn resolve_contract_v1(
     )?;
     let (generation, base_contract_digest, base_encoding_digest) = generations
         .into_iter()
+        .chain(
+            FLAT_V4_FAMILY_IDENTITIES_V1
+                .into_iter()
+                .map(|(base, encoding)| (FreshLineageGenerationV1::V4, base, encoding)),
+        )
         .find(|(_, base, base_encoding)| {
             *base_encoding == encoding && converted_contract_digest_v1(base) == contract
         })
@@ -1191,12 +1217,9 @@ fn drop_columns_v1(entry: &mut Value, columns: std::ops::Range<usize>) -> Result
 fn converted_checkpoint_bytes_v1(
     checkpoint: &[u8],
     converted_contract: &str,
+    effective_encoding: &str,
     runtime_weight: &[f32],
 ) -> Result<Vec<u8>, String> {
-    ensure(
-        !super::checkpoint_container_v1::is_container_v1(checkpoint),
-        "the no-state-digest conversion reads only a v1 JSON checkpoint; export the container first",
-    )?;
     let mut value: Value = serde_json::from_slice(checkpoint).map_err(err)?;
     let source_state = value
         .get("state_sha256")
@@ -1241,6 +1264,13 @@ fn converted_checkpoint_bytes_v1(
         "feature_contract_digest".into(),
         Value::from(converted_contract),
     );
+    // A verified FlatV4 checkpoint can be installed with FlatV7 features.
+    // This artifact describes the installed policy. The conversion record
+    // still pins the exact original checkpoint and its optimizer state.
+    object.insert(
+        "feature_encoding_digest".into(),
+        Value::from(effective_encoding),
+    );
     object.insert(
         "input_contract".into(),
         serde_json::json!({
@@ -1267,7 +1297,9 @@ pub fn convert_no_state_digest_v1(
         "the source is already converted",
     )?;
     let base = policy.actual_model_identity_v1();
-    let converted_contract = converted_contract_digest_v1(&base.feature_contract_digest);
+    let base_contract =
+        conversion_base_contract_v1(&policy, &base.feature_contract_digest).to_owned();
+    let converted_contract = converted_contract_digest_v1(&base_contract);
     policy.apply_no_state_digest_v1(
         converted_contract.clone(),
         STATE_DIGEST_COLUMNS_V1,
@@ -1284,12 +1316,13 @@ pub fn convert_no_state_digest_v1(
                 .into_iter()
                 .find(|p| p.name == STATE_ENCODER_WEIGHT)
                 .ok_or("state encoder weight is missing")?;
-            // A sealed checkpoint (`record_envelope_v1`) converts from its
-            // record, with every check of a plain one.
+            // Preserve the original checkpoint pin. The compact artifact
+            // has the same JSON representation for either checkpoint codec.
             let sealed = read_pinned_bytes(pin)?;
             let bytes = converted_checkpoint_bytes_v1(
-                &super::record_envelope_v1::open_v1(&sealed, super::MAX_FILE_BYTES)?,
+                &super::checkpoint_container_v1::json_document_v1(&sealed)?,
                 &converted_contract,
+                policy.feature_identity_v1().feature_encoding_digest,
                 &runtime.values,
             )?;
             Some(write_pinned_v1(
@@ -1307,7 +1340,7 @@ pub fn convert_no_state_digest_v1(
         base_checkpoint: source.checkpoint.clone(),
         base: NoStateDigestModelV1 {
             model_parameter_sha256: base.model_parameter_sha256,
-            feature_contract_digest: base.feature_contract_digest,
+            feature_contract_digest: base_contract,
         },
         converted: NoStateDigestModelV1 {
             model_parameter_sha256: converted.model_parameter_sha256,
