@@ -1033,6 +1033,16 @@ fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decis
         }
     }
 }
+fn hallow_option_count(choice: &HallowChoiceV1) -> u16 {
+    let count = choice.count();
+    // Native prevention never offers a menu wider than the action encoding.
+    if count <= usize::from(u16::MAX) {
+        count as u16
+    } else {
+        0
+    }
+}
+
 fn hallow_decision(choice: &HallowChoiceV1) -> Decision {
     if let Some(redirect) = &choice.redirect_sources {
         return Decision::ChooseEffectTargets {
@@ -1053,7 +1063,7 @@ fn hallow_decision(choice: &HallowChoiceV1) -> Decision {
         return Decision::ChooseEffectOption {
             player: choice.chooser,
             source: choice.damage.source,
-            option_count: choice.count() as u16,
+            option_count: hallow_option_count(choice),
         };
     }
     Decision::ChooseEffectTargets {
@@ -2518,7 +2528,7 @@ fn hallow_choice_offers(choice: &HallowChoiceV1, action: &Action) -> bool {
             if redirect.sources.iter().any(|source| source.object == *id));
     }
     if choice.mixed() {
-        return matches!(action, Action::ChooseEffectOption(index) if choice.option(*index).is_some());
+        return matches!(action, Action::ChooseEffectOption(index) if *index < hallow_option_count(choice));
     }
     matches!(action, Action::ChooseEffectTarget(Target::Player(player))
         if choice.beneficiaries.contains(player))
@@ -5181,6 +5191,69 @@ mod runner_serde_tests {
             copy_resolution: None,
             show_and_tell_entries: Vec::new(),
         }
+    }
+
+    #[test]
+    fn step_bound_padded_hallow_menu_refuses_unoffered_index_without_metering() {
+        use crate::eternal_pauper_pf1c_v1::ordinary_damage::OrdinaryV1;
+        use crate::ids::ObjectId;
+        use crate::state::ObjectLinkV4;
+        use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+        let mut state = GameState::new_from_libraries(&[], &[], |_| String::new(), 1);
+        let source = ObjectId(0);
+        let event = ProposedEvent::damage(source, Target::Player(PlayerId::P0), 3);
+        let ProposedEvent::Damage(damage) = event.clone() else {
+            unreachable!();
+        };
+        let mut choice = HallowChoiceV1 {
+            cohort: None,
+            damage,
+            source: ObjectLinkV4 {
+                object: source,
+                zone_change_count: 0,
+            },
+            source_zone: Zone::Stack,
+            chooser: PlayerId::P0,
+            beneficiaries: vec![PlayerId::P1],
+            circle: None,
+            ordinary: vec![OrdinaryV1::PreventAll],
+            redirect_sources: None,
+        };
+        let answer = Action::ChooseEffectOption(0);
+        assert!(hallow_choice_offers(&choice, &answer));
+        choice
+            .ordinary
+            .resize(STEP_BOUND_V1 as usize - 1, OrdinaryV1::PreventAll);
+        assert!(matches!(
+            hallow_decision(&choice),
+            Decision::ChooseEffectOption {
+                option_count: 0,
+                ..
+            }
+        ));
+
+        state.engine.linked_aura_operation_v1.pending_hallow_v1 =
+            Some(Box::new(HallowCheckpointV1 {
+                circle_global_order: false,
+                expanded_damage_order: true,
+                original: Box::new(state.clone()),
+                operation: OperationV1::Event(event),
+                answers: Vec::new(),
+                choice: Box::new(choice),
+                used_banner: false,
+            }));
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for _ in 0..STEP_BOUND_V1 {
+            restored.engine.event_history.note_step_v1();
+        }
+        assert_eq!(
+            step(&mut restored, answer).unwrap_err(),
+            "answer is outside the current linked operation menu"
+        );
+        assert_eq!(steps_since_decision_v1(&restored), STEP_BOUND_V1);
+        assert!(restored.engine.halted.is_none());
     }
 
     #[test]
