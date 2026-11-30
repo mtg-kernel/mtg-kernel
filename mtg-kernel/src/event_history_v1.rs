@@ -1167,6 +1167,10 @@ pub(crate) struct StepBudgetV1 {
     /// stands for the rest of the call even if a later error path records
     /// another halt reason.
     pub(crate) halt_source: Option<crate::ids::ObjectId>,
+    /// An already established engine halt observed before a metered pass
+    /// crossed the limit. History appends cannot establish an engine halt.
+    pub(crate) halt_before_overrun:
+        Option<(crate::engine::UnsupportedMechanic, crate::ids::ObjectId)>,
 }
 
 fn event_kind_index_v2(event: &CommittedEvent) -> usize {
@@ -1567,7 +1571,9 @@ impl EventHistoryV1 {
     }
 
     /// A copy of the first `len` events (all of them if `len` is longer),
-    /// keeping the chained prefixes and the prefix memo it contains.
+    /// keeping the chained prefixes and the prefix memo it contains. A
+    /// historical prefix is an independent proof input and carries no live
+    /// decision budget. A whole-state clone keeps that budget.
     pub(crate) fn prefix_v1(&self, len: usize) -> Self {
         let len = len.min(self.events.len());
         let events = self.events.prefix(len);
@@ -1577,7 +1583,7 @@ impl EventHistoryV1 {
             stale: false,
             chain: self.chain.clone(),
             prefix: self.prefix.clone(),
-            step_budget_v1: self.step_budget_v1,
+            step_budget_v1: StepBudgetV1::default(),
         };
         prefix.chain.keep(len);
         prefix.prefix.keep(len);

@@ -1429,7 +1429,47 @@ fn replay_general_current_slots_v69(
         current_slots,
         None,
         mage_names_v2,
+        None,
     )
+}
+
+/// Read-only consumers authenticate saved state without charging a decision.
+/// The driver supplies its live budget when this replay gates a menu or answer.
+#[derive(Default)]
+struct ValidationReplayV1(Option<crate::event_history_v1::StepBudgetV1>);
+
+impl ValidationReplayV1 {
+    fn rebuild(
+        &mut self,
+        original: &GameState,
+        operation: &OperationV1,
+        answers: &[GeneralAnswerV36],
+        used_banner: bool,
+        current_slots: Option<&genesis_current_slots_v69::InputV69>,
+        mage_names_v2: Option<bool>,
+    ) -> Result<GameState, String> {
+        if self.exhausted() {
+            return Err("entry checkpoint validation exhausted the driver budget".into());
+        }
+        let (expected, _) = replay_general_input_v1(
+            ReplayInputV1::Borrowed(original),
+            operation,
+            answers,
+            used_banner,
+            current_slots,
+            None,
+            mage_names_v2,
+            self.0.as_mut(),
+        )?;
+        if self.exhausted() {
+            return Err("entry checkpoint validation exhausted the driver budget".into());
+        }
+        Ok(expected)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.0.is_some_and(|budget| budget.halt_source.is_some())
+    }
 }
 
 fn replay_pending_step_v1(
@@ -1463,6 +1503,25 @@ enum ReplayInputV1<'a> {
     DrakeValidation(Box<GameState>),
 }
 
+fn settle_replayed_overrun(
+    state: &mut GameState,
+    validation_budget: Option<&mut crate::event_history_v1::StepBudgetV1>,
+    dry_run_graveyard: bool,
+) -> Option<Decision> {
+    let result = crate::step_bound_v1::record_overrun_v1(state);
+    if let Some(budget) = validation_budget {
+        *budget = state.engine.event_history.step_budget_v1();
+    }
+    let source = result?;
+    if dry_run_graveyard {
+        crate::graveyard_order_v1::clear_runner_for_entry_checkpoint(state);
+    }
+    Some(Decision::Halted {
+        mechanic: crate::engine::UnsupportedMechanic::StepBoundExceeded,
+        source,
+    })
+}
+
 fn replay_general_input_v1(
     input: ReplayInputV1<'_>,
     operation: &OperationV1,
@@ -1471,6 +1530,7 @@ fn replay_general_input_v1(
     current_slots: Option<&genesis_current_slots_v69::InputV69>,
     restore_original: Option<&dyn Fn() -> Result<GameState, String>>,
     mage_names_v2: Option<bool>,
+    mut validation_budget: Option<&mut crate::event_history_v1::StepBudgetV1>,
 ) -> Result<(GameState, Option<Decision>), String> {
     let original: &GameState = match &input {
         ReplayInputV1::Borrowed(original) => original,
@@ -1546,6 +1606,9 @@ fn replay_general_input_v1(
             (*original, None)
         }
     };
+    if let Some(budget) = validation_budget.as_deref() {
+        staged.engine.event_history.set_step_budget_v1(*budget);
+    }
     staged.engine.linked_aura_operation_v1.runtime = Some(Box::new(runner));
     if returns_aura {
         staged
@@ -1558,24 +1621,15 @@ fn replay_general_input_v1(
     }
     let dry_run_graveyard = crate::graveyard_order_v1::begin_dry_run_runner(&mut staged);
     let result = invoke(&mut staged, operation);
-    let runner = staged
-        .engine
-        .linked_aura_operation_v1
-        .runtime
-        .take()
-        .ok_or("entry operation lost synchronous owner")?;
-    if let Some(source) = crate::step_bound_v1::record_overrun_v1(&mut staged) {
-        if dry_run_graveyard {
-            crate::graveyard_order_v1::clear_runner_for_entry_checkpoint(&mut staged);
-        }
-        return Ok((
-            staged,
-            Some(Decision::Halted {
-                mechanic: crate::engine::UnsupportedMechanic::StepBoundExceeded,
-                source,
-            }),
-        ));
+    let runner = staged.engine.linked_aura_operation_v1.runtime.take();
+    if let Some(halt) = settle_replayed_overrun(
+        &mut staged,
+        validation_budget.as_deref_mut(),
+        dry_run_graveyard,
+    ) {
+        return Ok((staged, Some(halt)));
     }
+    let runner = runner.ok_or("entry operation lost synchronous owner")?;
     if runner.cursor != answers.len() {
         return Err("entry replay did not consume every confirmed answer".into());
     }
@@ -1722,13 +1776,19 @@ fn replay_general_input_v1(
                 capture_history_index: capture,
             }));
         }
-        crate::drake_hatcher_v1::custody::enclose(
+        let enclosed = crate::drake_hatcher_v1::custody::enclose(
             original,
             operation,
             answers,
             runner.used_banner,
             &mut checkpoint,
-        )?;
+        );
+        if let Some(halt) =
+            settle_replayed_overrun(&mut checkpoint, validation_budget, dry_run_graveyard)
+        {
+            return Ok((*checkpoint, Some(halt)));
+        }
+        enclosed?;
         if dry_run_graveyard {
             crate::graveyard_order_v1::finish_dry_run_runner(&mut checkpoint)?;
         }
@@ -1783,15 +1843,21 @@ fn replay_general_input_v1(
             .event_history
             .push(CommittedEvent::BannerEntryOperationCompletedV1 { operation, entries });
     }
-    if let Some(original) = original {
+    let enclosed = if let Some(original) = original {
         crate::drake_hatcher_v1::custody::enclose(
             original,
             operation,
             answers,
             runner.used_banner,
             &mut staged,
-        )?;
+        )
+    } else {
+        Ok(())
+    };
+    if let Some(halt) = settle_replayed_overrun(&mut staged, validation_budget, dry_run_graveyard) {
+        return Ok((staged, Some(halt)));
     }
+    enclosed?;
     if dry_run_graveyard {
         crate::graveyard_order_v1::finish_dry_run_runner(&mut staged)?;
     }
@@ -2057,20 +2123,40 @@ fn validate_checkpoint_owners(state: &GameState) -> Result<(), String> {
 /// Complete checkpoint reconstruction authenticates source incarnation,
 /// owner, menu, already committed choices, actual journal and operation tail.
 pub fn validate(state: &GameState) -> Result<(), String> {
-    if has_pending(state) {
-        let marker = state.engine.linked_aura_operation_v1.damage_order;
-        return marker
-            .unwrap_or(hallow_replay::Order::Expanded)
-            .with(marker, || validate_in_order(state));
+    let mut replay = ValidationReplayV1::default();
+    if !has_pending(state) {
+        return validate_in_order(state, &mut replay).map(|_| ());
     }
-    validate_in_order(state)
+    let marker = state.engine.linked_aura_operation_v1.damage_order;
+    marker
+        .unwrap_or(hallow_replay::Order::Expanded)
+        .with(marker, || validate_in_order(state, &mut replay))
+        .map(|_| ())
 }
 
-fn validate_in_order(state: &GameState) -> Result<(), String> {
+fn validate_for_driver(state: &mut GameState) -> Result<Option<hallow_replay::Order>, String> {
+    let mut replay = ValidationReplayV1(Some(state.engine.event_history.step_budget_v1()));
+    let result = validate_in_order(state, &mut replay);
+    crate::step_bound_v1::carry_replay_budget_v1(state, replay.0.unwrap());
+    result
+}
+
+fn validate_in_order(
+    state: &GameState,
+    replay: &mut ValidationReplayV1,
+) -> Result<Option<hallow_replay::Order>, String> {
     validate_checkpoint_owners(state)?;
     if let Some(pending) = &state.engine.linked_aura_operation_v1.pending_hallow_v1 {
-        return hallow_replay::recorded_order(state, pending).map(|_| ());
+        return hallow_replay::recorded_order(state, pending, replay).map(Some);
     }
+    validate_entry_checkpoint(state, replay)?;
+    Ok(None)
+}
+
+fn validate_entry_checkpoint(
+    state: &GameState,
+    replay: &mut ValidationReplayV1,
+) -> Result<(), String> {
     if let Some(pending) = &state
         .engine
         .linked_aura_operation_v1
@@ -2120,7 +2206,7 @@ fn validate_in_order(state: &GameState) -> Result<(), String> {
             names_v2
         };
         return as_recorded(|| {
-            let (expected, _) = replay_general_current_slots_v69(
+            let expected = replay.rebuild(
                 &pending.original,
                 &pending.operation,
                 &pending.answers,
@@ -2140,8 +2226,14 @@ fn validate_in_order(state: &GameState) -> Result<(), String> {
             return Err("Kinship checkpoint lost independently committed operation".into());
         }
         return as_recorded(|| {
-            let (expected, _) =
-                replay_general(&p.original, &p.operation, &p.answers, p.used_banner)?;
+            let expected = replay.rebuild(
+                &p.original,
+                &p.operation,
+                &p.answers,
+                p.used_banner,
+                None,
+                None,
+            )?;
             if expected != *state
                 || expected
                     .engine
@@ -2168,11 +2260,13 @@ fn validate_in_order(state: &GameState) -> Result<(), String> {
             return Err("Fake Aura checkpoint lost independently committed original input".into());
         }
         return as_recorded(|| {
-            let (expected, _) = replay_general(
+            let expected = replay.rebuild(
                 &pending.original,
                 &pending.operation,
                 &pending.answers,
                 pending.used_banner,
+                None,
+                None,
             )?;
             if expected != *state
                 || crate::fake_your_own_death_v50::return_aura::pending(&expected).is_none()
@@ -2201,11 +2295,13 @@ fn validate_in_order(state: &GameState) -> Result<(), String> {
             return Err("token attachment checkpoint lost independent original input".into());
         }
         as_recorded(|| {
-            let (expected, _) = replay_general(
+            let expected = replay.rebuild(
                 &pending.original,
                 &pending.operation,
                 &pending.answers,
                 pending.used_banner,
+                None,
+                None,
             )?;
             if expected != *state
                 || crate::season_token_attachment_v48::pending(&expected).is_none()
@@ -2233,7 +2329,7 @@ fn validate_in_order(state: &GameState) -> Result<(), String> {
             return Err("Banner checkpoint lost independently committed operation".into());
         }
         return as_recorded(|| {
-            let (expected, _) = replay_general_current_slots_v69(
+            let expected = replay.rebuild(
                 &pending.original,
                 &pending.operation,
                 &pending.answers,
@@ -2262,7 +2358,20 @@ fn validate_in_order(state: &GameState) -> Result<(), String> {
         );
     }
     as_recorded(|| {
-        let (expected, _) = replay(&pending.original, &pending.operation, &pending.answers)?;
+        let answers: Vec<_> = pending
+            .answers
+            .iter()
+            .cloned()
+            .map(GeneralAnswerV36::Host)
+            .collect();
+        let expected = replay.rebuild(
+            &pending.original,
+            &pending.operation,
+            &answers,
+            false,
+            None,
+            None,
+        )?;
         if expected != *state || !has_pending(&expected) {
             return Err("linked Aura checkpoint or genuine operation binding changed".into());
         }
@@ -2270,7 +2379,6 @@ fn validate_in_order(state: &GameState) -> Result<(), String> {
     })
 }
 fn decision(state: &GameState) -> Result<Decision, String> {
-    validate(state)?;
     if let Some(pending) = &state.engine.linked_aura_operation_v1.pending_hallow_v1 {
         return Ok(hallow_decision(&pending.choice));
     }
@@ -2367,18 +2475,27 @@ fn decision(state: &GameState) -> Result<Decision, String> {
 }
 pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     if !has_pending(state) {
-        return step_in_order(state, action);
+        return step_in_order(state, action, None);
     }
     let marker = state.engine.linked_aura_operation_v1.damage_order;
     marker
         .unwrap_or(hallow_replay::Order::Expanded)
-        .with(marker, || step_in_order(state, action))
+        .with(marker, || {
+            let order = validate_for_driver(state);
+            if pending_bound_halt(state).is_some() {
+                return Ok(());
+            }
+            step_in_order(state, action, order?)
+        })
 }
 
-fn step_in_order(state: &mut GameState, action: Action) -> Result<(), String> {
+fn step_in_order(
+    state: &mut GameState,
+    action: Action,
+    hallow_order: Option<hallow_replay::Order>,
+) -> Result<(), String> {
     if let Some(pending) = &state.engine.linked_aura_operation_v1.pending_hallow_v1 {
-        validate_checkpoint_owners(state)?;
-        let order = hallow_replay::recorded_order(state, pending)?;
+        let order = hallow_order.expect("validated Hallow order");
         let prevention = match action {
             Action::ChooseEffectTarget(Target::Object(id))
                 if pending.choice.redirect_sources.is_some() =>
@@ -2443,7 +2560,6 @@ fn step_in_order(state: &mut GameState, action: Action) -> Result<(), String> {
         .linked_aura_operation_v1
         .pending_meddling_mage_v1
     {
-        validate(state)?;
         let answer = answer_equipment_checkpoint_v48(&pending.choice, action)?;
         let mut answers = pending.answers.clone();
         answers.push(answer);
@@ -2459,7 +2575,6 @@ fn step_in_order(state: &mut GameState, action: Action) -> Result<(), String> {
         return Ok(());
     }
     if let Some(p) = &state.engine.linked_aura_operation_v1.pending_kinship_v1 {
-        validate(state)?;
         let answer = answer_equipment_checkpoint_v48(&p.choice, action)?;
         let mut answers = p.answers.clone();
         answers.push(answer);
@@ -2475,7 +2590,6 @@ fn step_in_order(state: &mut GameState, action: Action) -> Result<(), String> {
         return Ok(());
     }
     if let Some(pending) = crate::fake_your_own_death_v50::return_aura::pending(state) {
-        validate(state)?;
         let answer = answer_equipment_checkpoint_v48(&pending.choice, action)?;
         let mut answers = pending.answers.clone();
         answers.push(answer);
@@ -2491,7 +2605,6 @@ fn step_in_order(state: &mut GameState, action: Action) -> Result<(), String> {
         return Ok(());
     }
     if let Some(pending) = crate::season_token_attachment_v48::pending(state) {
-        validate(state)?;
         let answer = answer_equipment_checkpoint_v48(&pending.choice, action)?;
         let mut answers = pending.answers.clone();
         answers.push(answer);
@@ -2512,7 +2625,6 @@ fn step_in_order(state: &mut GameState, action: Action) -> Result<(), String> {
         .pending_general_v36
         .as_ref()
     {
-        validate(state)?;
         let answer = match (&pending.choice, action) {
             (GeneralChoiceV36::Color { choice, .. }, Action::ChooseEffectOption(index)) => {
                 GeneralAnswerV36::Color {
@@ -2558,7 +2670,6 @@ fn step_in_order(state: &mut GameState, action: Action) -> Result<(), String> {
         return crate::engine::step_without_linked_aura_v1(state, action);
     }
     if let Some(pending) = state.engine.linked_aura_operation_v1.pending.as_ref() {
-        validate(state)?;
         let Action::ChooseEffectTarget(Target::Object(host)) = action else {
             return Err("only the Aura owner may choose its untargeted legal attachment".into());
         };
@@ -2591,6 +2702,28 @@ fn step_in_order(state: &mut GameState, action: Action) -> Result<(), String> {
     *state = next;
     Ok(())
 }
+
+fn pending_bound_halt(state: &GameState) -> Option<Decision> {
+    let (mechanic @ crate::engine::UnsupportedMechanic::StepBoundExceeded, source) =
+        state.engine.halted?
+    else {
+        return None;
+    };
+    Some(Decision::Halted { mechanic, source })
+}
+
+fn decision_for_driver(state: &mut GameState) -> Result<Decision, String> {
+    let marker = state.engine.linked_aura_operation_v1.damage_order;
+    let validation = marker
+        .unwrap_or(hallow_replay::Order::Expanded)
+        .with(marker, || validate_for_driver(state));
+    if let Some(halt) = pending_bound_halt(state) {
+        return Ok(halt);
+    }
+    validation?;
+    decision(state)
+}
+
 pub(crate) fn advance(state: &mut GameState) -> Decision {
     if crate::event::validate_copied_token_abilities_v1(state).is_err()
         || mage_entry::validate_retained(state).is_err()
@@ -2601,7 +2734,7 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
         };
     }
     if has_pending(state) {
-        return decision(state).unwrap_or(Decision::Halted {
+        return decision_for_driver(state).unwrap_or(Decision::Halted {
             mechanic: crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             source: state
                 .engine
@@ -2626,7 +2759,8 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
     match replay(state, &OperationV1::Advance, &[]) {
         Ok((next, result)) => {
             *state = next;
-            result.unwrap_or_else(|| decision(state).expect("new exact owner checkpoint"))
+            result
+                .unwrap_or_else(|| decision_for_driver(state).expect("new exact owner checkpoint"))
         }
         Err(_error) => {
             #[cfg(test)]
@@ -4849,6 +4983,7 @@ pub(crate) fn replay_drake_enclosing_owned_v1(
         used_banner,
         None,
         Some(restore_original),
+        None,
         None,
     )
     .map(|(world, _)| world)

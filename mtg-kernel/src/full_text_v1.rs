@@ -317,10 +317,13 @@ pub(crate) fn donor_refusal_at(
 /// Refuses a Shapeshifter's entry with the typed donor halt.
 fn refuse_entry(state: &mut GameState, source: ObjectId) {
     if !donor_check_site_disabled(DonorCheckSiteV1::Entry) && state.engine.halted.is_none() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::FullTextDonorOutsideSetV1,
-            source,
-        ));
+        crate::step_bound_v1::establish_halt_v1(
+            state,
+            (
+                crate::engine::UnsupportedMechanic::FullTextDonorOutsideSetV1,
+                source,
+            ),
+        );
     }
 }
 
@@ -386,8 +389,7 @@ pub(crate) fn donor_refusal(
     }
     let host = refused_donor(state)?;
     let halt = (UnsupportedMechanic::FullTextDonorOutsideSetV1, host);
-    state.engine.halted = Some(halt);
-    Some(halt)
+    Some(crate::step_bound_v1::establish_halt_v1(state, halt))
 }
 
 impl FullTextV1 {

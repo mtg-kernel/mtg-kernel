@@ -315,8 +315,7 @@ fn carry_replay_budget(
     state: &mut GameState,
     budget: crate::event_history_v1::StepBudgetV1,
 ) -> Option<Decision> {
-    state.engine.event_history.set_step_budget_v1(budget);
-    crate::step_bound_v1::record_overrun_v1(state).map(|source| Decision::Halted {
+    crate::step_bound_v1::carry_replay_budget_v1(state, budget).map(|source| Decision::Halted {
         mechanic: UnsupportedMechanic::StepBoundExceeded,
         source,
     })
@@ -833,6 +832,9 @@ impl PreparedBatchV1 {
         state: &mut GameState,
         mut quote: GameState,
     ) -> Result<Option<OrderedEntrySceneV1>, String> {
+        if carry_replay_budget(state, quote.engine.event_history.step_budget_v1()).is_some() {
+            return Ok(None);
+        }
         if quote.engine.halted.is_some() || crate::linked_aura_operation_v1::has_pending(&quote) {
             return Err("graveyard entry quote could not complete its native batch".into());
         }
@@ -1025,6 +1027,115 @@ mod tests {
                     (second, Zone::Graveyard)
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn step_bound_first_overrun_beats_the_later_control_transfer_donor_halt() {
+        use crate::step_bound_v1::{drive, steps_since_decision_v1, STEP_BOUND_V1};
+
+        let owner = PlayerId::P0;
+        let mut state = ready(owner);
+        let source = put(
+            &mut state,
+            owner,
+            "Volrath's Shapeshifter",
+            Zone::Battlefield,
+        );
+        put(
+            &mut state,
+            owner.opponent(),
+            "Wall of Blossoms",
+            Zone::Graveyard,
+        );
+        state.engine.event_history.take_step_budget_v1();
+        for _ in 1..STEP_BOUND_V1 {
+            state.engine.event_history.note_step_v1();
+        }
+
+        let donor_halt = (UnsupportedMechanic::FullTextDonorOutsideSetV1, source);
+        let mut allowed = state.clone();
+        crate::standard_cards_v1::gain_control(&mut allowed, source, owner.opponent());
+        assert_eq!(steps_since_decision_v1(&allowed), STEP_BOUND_V1);
+        assert_eq!(allowed.engine.halted, Some(donor_halt));
+        // This halt was established on the final allowed step. An ensuing
+        // history append must preserve it while draining the interval.
+        let earlier = drive(&mut allowed, |state| {
+            state
+                .engine
+                .event_history
+                .push(CommittedEvent::UpkeepBegan { player: owner });
+            Decision::Halted {
+                mechanic: donor_halt.0,
+                source,
+            }
+        });
+        assert_eq!(
+            earlier,
+            Decision::Halted {
+                mechanic: donor_halt.0,
+                source
+            }
+        );
+
+        state.engine.event_history.note_step_v1();
+        crate::standard_cards_v1::gain_control(&mut state, source, owner.opponent());
+        assert!(matches!(state.engine.event_history.last(),
+            Some(CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, .. })
+                if permanent.object == source));
+        assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1 + 1);
+        let expected = Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: ObjectId(0),
+        };
+        assert_eq!(advance_until_decision(&mut state), expected);
+        assert_eq!(advance_until_decision(&mut state), expected);
+    }
+
+    #[test]
+    fn step_bound_charges_the_mixed_graveyard_entry_quote_before_exposing_order() {
+        use crate::step_bound_v1::{steps_since_decision_v1, with_bound_v1, STEP_BOUND_V1};
+
+        let owner = PlayerId::P0;
+        let mut state = ready(owner);
+        let source = put(&mut state, owner, "Volrath's Shapeshifter", Zone::Hand);
+        let first = put(&mut state, owner, "Llanowar Elves", Zone::Hand);
+        let second = put(&mut state, owner, "Birds of Paradise", Zone::Hand);
+        state.engine.event_history.take_step_budget_v1();
+        let events = vec![
+            ProposedEvent::zone_change(source, Zone::Battlefield),
+            ProposedEvent::zone_change(first, Zone::Graveyard),
+            ProposedEvent::zone_change(second, Zone::Graveyard),
+        ];
+        assert!(needs_ordered_entry_scene(&state, &events));
+        let mut control = state.clone();
+        crate::event::propose_and_commit_batch(&mut control, events.clone());
+        assert!(control.engine.graveyard_order_v1.pending.is_some());
+        let quote_steps = steps_since_decision_v1(&control);
+        assert!(quote_steps >= 3);
+
+        for extra in [0, 1] {
+            let mut branch = state.clone();
+            for _ in 0..(STEP_BOUND_V1 - quote_steps + extra) {
+                branch.engine.event_history.note_step_v1();
+            }
+            with_bound_v1(STEP_BOUND_V1, || {
+                crate::event::propose_and_commit_batch(&mut branch, events.clone());
+            });
+            assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + extra);
+            if extra == 0 {
+                assert_eq!(branch, control);
+            } else {
+                assert!(branch.engine.graveyard_order_v1.pending.is_none());
+                assert_eq!(branch.objects.get(source).zone, Zone::Hand);
+                assert!(matches!(
+                    advance_until_decision(&mut branch),
+                    Decision::Halted {
+                        mechanic: UnsupportedMechanic::StepBoundExceeded,
+                        ..
+                    }
+                ));
+            }
         }
     }
 

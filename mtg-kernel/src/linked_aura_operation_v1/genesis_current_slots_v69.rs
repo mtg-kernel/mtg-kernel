@@ -85,7 +85,7 @@ pub(crate) fn sample_genesis_checkpoint_v69(
         );
     }
     let input = InputV69 { actor, seed };
-    let (next, _) = replay_general_current_slots_v69(
+    let (mut next, _) = replay_general_current_slots_v69(
         &pending.original,
         &pending.operation,
         &pending.answers,
@@ -101,6 +101,11 @@ pub(crate) fn sample_genesis_checkpoint_v69(
         );
     }
     validate(&next)?;
+    // Sampling reconstructs a decision already issued by the session. Its
+    // private replay must not charge the next answer's live interval.
+    next.engine
+        .event_history
+        .set_step_budget_v1(state.engine.event_history.step_budget_v1());
     *state = next;
     Ok(())
 }

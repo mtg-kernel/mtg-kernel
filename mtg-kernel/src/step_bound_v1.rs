@@ -164,30 +164,18 @@ pub(crate) fn take_driver_counts_v1() -> Vec<u64> {
 
 /// What a driver returns when its call exhausted the budget.
 pub(crate) trait BoundHaltV1 {
-    fn bound_halt_v1(source: ObjectId) -> Self;
-    fn natural_terminal_v1(decision: Decision) -> Self;
+    fn terminal_v1(decision: Decision) -> Self;
 }
 
 impl BoundHaltV1 for Decision {
-    fn natural_terminal_v1(decision: Decision) -> Self {
+    fn terminal_v1(decision: Decision) -> Self {
         decision
-    }
-
-    fn bound_halt_v1(source: ObjectId) -> Self {
-        Decision::Halted {
-            mechanic: UnsupportedMechanic::StepBoundExceeded,
-            source,
-        }
     }
 }
 
 impl BoundHaltV1 for crate::surface::SurfaceDecision {
-    fn natural_terminal_v1(decision: Decision) -> Self {
+    fn terminal_v1(decision: Decision) -> Self {
         Self::Decision(decision)
-    }
-
-    fn bound_halt_v1(source: ObjectId) -> Self {
-        crate::surface::SurfaceDecision::Decision(Decision::bound_halt_v1(source))
     }
 }
 
@@ -195,6 +183,49 @@ impl BoundHaltV1 for crate::surface::SurfaceDecision {
 /// append and the caller is about to return without another loop pass.
 pub(crate) fn record_overrun_v1(state: &mut GameState) -> Option<ObjectId> {
     record_overrun_at(state, None)
+}
+
+/// Charge staged native work even if its proposed game changes are discarded.
+pub(crate) fn carry_replay_budget_v1(
+    state: &mut GameState,
+    budget: crate::event_history_v1::StepBudgetV1,
+) -> Option<ObjectId> {
+    state.engine.event_history.set_step_budget_v1(budget);
+    record_overrun_v1(state)
+}
+
+/// A native transaction may discard the staged changes on refusal. Carry
+/// its charged work either way, with terminal precedence checked on the
+/// world where the work actually ran.
+pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState) -> bool {
+    let overrun = record_overrun_v1(staged);
+    let budget = staged.engine.event_history.step_budget_v1();
+    if overrun.is_some() {
+        carry_replay_budget_v1(state, budget);
+        return true;
+    }
+    state.engine.event_history.set_step_budget_v1(budget);
+    false
+}
+
+/// Set a mechanic halt in a path that may still do metered cleanup. Record
+/// its precedence before a later append can cross the limit.
+pub(crate) fn establish_halt_v1(
+    state: &mut GameState,
+    halt: (UnsupportedMechanic, ObjectId),
+) -> (UnsupportedMechanic, ObjectId) {
+    if let Some(source) = record_overrun_v1(state) {
+        return (UnsupportedMechanic::StepBoundExceeded, source);
+    }
+    let mut budget = state.engine.event_history.step_budget_v1();
+    if budget.steps <= bound() {
+        budget.halt_before_overrun = Some(halt);
+        state.engine.event_history.set_step_budget_v1(budget);
+    } else if let Some(previous) = budget.halt_before_overrun {
+        return previous;
+    }
+    state.engine.halted = Some(halt);
+    halt
 }
 
 fn record_overrun_at(state: &mut GameState, active_source: Option<ObjectId>) -> Option<ObjectId> {
@@ -205,10 +236,14 @@ fn record_overrun_at(state: &mut GameState, active_source: Option<ObjectId>) -> 
     });
     let source = match previous {
         Some(source) => source,
-        None if budget.steps > bound()
-            && state.engine.halted.is_none()
-            && crate::engine::check_game_over(state).is_none() =>
-        {
+        None if budget.steps > bound() => {
+            if let Some(halt) = budget.halt_before_overrun {
+                state.engine.halted = Some(halt);
+                return None;
+            }
+            if crate::engine::check_game_over(state).is_some() {
+                return None;
+            }
             active_source.unwrap_or_else(|| halt_source(state))
         }
         None => return None,
@@ -275,12 +310,39 @@ pub(crate) fn drive<T: BoundHaltV1>(
 
 fn bound_terminal<T: BoundHaltV1>(state: &mut GameState) -> Option<T> {
     if let Some(source) = record_overrun_v1(state) {
-        return Some(T::bound_halt_v1(source));
+        return Some(T::terminal_v1(Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source,
+        }));
     }
     if work_exceeded_v1(state) {
-        return crate::engine::check_game_over(state).map(T::natural_terminal_v1);
+        if let Some((mechanic, source)) = state
+            .engine
+            .event_history
+            .step_budget_v1()
+            .halt_before_overrun
+        {
+            return Some(T::terminal_v1(Decision::Halted { mechanic, source }));
+        }
+        return crate::engine::check_game_over(state).map(T::terminal_v1);
     }
     None
+}
+
+/// Snapshot an established halt at the actual crossing. If the counter is
+/// already above the limit, an earlier history append crossed it, so a
+/// different halt currently on the state cannot claim that boundary.
+#[inline]
+fn charge_pass(state: &mut GameState) -> u64 {
+    let steps = state.engine.event_history.note_step_v1();
+    if steps == bound() + 1 {
+        if let Some(halt) = state.engine.halted {
+            let mut budget = state.engine.event_history.step_budget_v1();
+            budget.halt_before_overrun.get_or_insert(halt);
+            state.engine.event_history.set_step_budget_v1(budget);
+        }
+    }
+    steps
 }
 
 /// Counts one step and reports whether the budget is exhausted. The first
@@ -289,7 +351,7 @@ fn bound_terminal<T: BoundHaltV1>(state: &mut GameState) -> Option<T> {
 /// restores it.
 #[inline]
 fn exhausted(state: &mut GameState, active_source: Option<ObjectId>) -> bool {
-    let steps = state.engine.event_history.note_step_v1();
+    let steps = charge_pass(state);
     if steps <= bound() {
         return false;
     }
@@ -302,7 +364,7 @@ fn exhausted(state: &mut GameState, active_source: Option<ObjectId>) -> bool {
 /// had already halted for another reason.
 #[inline]
 pub(crate) fn pass(state: &mut GameState) -> Option<Decision> {
-    if state.engine.event_history.note_step_v1() <= bound() {
+    if charge_pass(state) <= bound() {
         return None;
     }
     if let Some(terminal) = bound_terminal(state) {

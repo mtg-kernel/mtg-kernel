@@ -325,10 +325,17 @@ fn step_bound_linked_host_answer_uses_the_live_budget_after_restore() {
     assert_eq!(steps_since_decision_v1(&original), 0);
 
     let action = Action::ChooseEffectTarget(Target::Object(host));
+    let mut validated = replay(&original);
+    assert!(
+        matches!(crate::linked_aura_operation_v1::advance(&mut validated),
+        Decision::ChooseEffectTargets { source, .. } if source == aura)
+    );
+    let validation_steps = steps_since_decision_v1(&validated);
     let mut measured = replay(&original);
     engine::step(&mut measured, action.clone()).unwrap();
     let answer_steps = steps_since_decision_v1(&measured);
-    assert!(answer_steps > 0);
+    assert!((1..answer_steps).contains(&validation_steps));
+    let application_steps = answer_steps - validation_steps;
     for restored in [false, true] {
         let at_boundary = if restored {
             replay(&original)
@@ -346,18 +353,29 @@ fn step_bound_linked_host_answer_uses_the_live_budget_after_restore() {
             host
         );
 
-        let mut exceeded = at_boundary;
-        exceeded.engine.event_history.note_step_v1();
-        with_bound_v1(answer_steps, || {
-            engine::step(&mut exceeded, action.clone()).unwrap();
-            assert!(matches!(
-                engine::advance_until_decision(&mut exceeded),
-                Decision::Halted {
-                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
-                    ..
+        // Each phase fits on its own. Together they must halt, whether
+        // application crosses or the caller's earlier work fills the budget
+        // before validation can finish.
+        let bound = validation_steps.max(application_steps);
+        for prior_steps in [0, bound - validation_steps + 1] {
+            let mut exceeded = at_boundary.clone();
+            for _ in 0..prior_steps {
+                exceeded.engine.event_history.note_step_v1();
+            }
+            with_bound_v1(bound, || {
+                engine::step(&mut exceeded, action.clone()).unwrap();
+                if prior_steps != 0 {
+                    assert_eq!(exceeded.objects.get(aura).zone, Zone::Exile);
                 }
-            ));
-        });
+                assert!(matches!(
+                    engine::advance_until_decision(&mut exceeded),
+                    Decision::Halted {
+                        mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                        ..
+                    }
+                ));
+            });
+        }
     }
 }
 

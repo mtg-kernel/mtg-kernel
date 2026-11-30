@@ -161,6 +161,41 @@ fn refuses(mut state: GameState) {
 }
 
 #[test]
+fn step_bound_preserves_an_overrun_in_the_staged_time_stop_transaction() {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    let player = PlayerId::P0;
+    let mut state = ready(player);
+    let source = cast(&mut state, player, "Time Stop", &[], 6);
+    for _ in 0..2 {
+        let decision = next(&mut state);
+        pass(&mut state, decision);
+    }
+    let item = state.stack.last().unwrap().clone();
+    assert_eq!(item.source, source);
+    state.engine.event_history.take_step_budget_v1();
+
+    let mut ordinary = state.clone();
+    begin(&mut ordinary, &item).unwrap();
+    assert_eq!(ordinary.objects.get(source).zone, Zone::Exile);
+    assert!(ordinary.engine.halted.is_none());
+
+    for _ in 0..STEP_BOUND_V1 {
+        state.engine.event_history.note_step_v1();
+    }
+    begin(&mut state, &item).unwrap();
+    assert_eq!(state.objects.get(source).zone, Zone::Stack);
+    assert!(steps_since_decision_v1(&state) > STEP_BOUND_V1);
+    assert_eq!(
+        advance_until_decision(&mut state),
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source,
+        }
+    );
+}
+
+#[test]
 fn paid_stack_exile_skips_end_step_and_preserves_exact_restore_both_seats() {
     for player in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready(player);

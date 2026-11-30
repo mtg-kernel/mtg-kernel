@@ -192,6 +192,7 @@ fn genuine_paid_wave_sampler_aura_remainder_terminal_and_history_order_independe
 #[test]
 fn genuine_paid_wave_sampler_as_enters_preserves_parent_receipts_and_exact_derived_resume_both_seats(
 ) {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
     for p in [PlayerId::P0, PlayerId::P1] {
         let mut s = crate::effect::genesis_wave_v1::tests::ready(
             p,
@@ -250,6 +251,20 @@ fn genuine_paid_wave_sampler_as_enters_preserves_parent_receipts_and_exact_deriv
             serde_json::from_slice(&serde_json::to_vec(clone.fixture_state_v69()).unwrap())
                 .unwrap();
         crate::linked_aura_operation_v1::validate(&decoded).unwrap();
+        assert_eq!(steps_since_decision_v1(clone.fixture_state_v69()), 0);
+        let choose = crate::engine::Action::ChooseEffectOption(0);
+        let mut control = decoded.clone();
+        crate::engine::step(&mut control, choose.clone()).unwrap();
+        let answer_steps = steps_since_decision_v1(&control);
+        assert!((1..STEP_BOUND_V1).contains(&answer_steps));
+        for mut exact in [decoded.clone(), clone.fixture_state_v69().clone()] {
+            for _ in 0..STEP_BOUND_V1 - answer_steps {
+                exact.engine.event_history.note_step_v1();
+            }
+            crate::engine::step(&mut exact, choose.clone()).unwrap();
+            assert_eq!(steps_since_decision_v1(&exact), STEP_BOUND_V1);
+            assert_eq!(exact, control);
+        }
         // These are negative private-state operands on genuine paid history,
         // not a public mode switch or a fabricated permission to enter.
         let mut erased = decoded.clone();

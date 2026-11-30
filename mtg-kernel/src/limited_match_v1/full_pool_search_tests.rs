@@ -242,6 +242,10 @@ fn full_pool_courtyard_root_replays_from_paired_sampled_origins_both_seats() {
         assert_eq!(sampled_a.fixture_state(), sampled_b.fixture_state());
 
         for sampled in [&mut sampled_a, &mut sampled_b] {
+            assert_eq!(
+                crate::step_bound_v1::steps_since_decision_v1(sampled.fixture_state()),
+                0
+            );
             let decision = current(sampled);
             assert_eq!(decision.packet(), da.packet());
             let binding = decision.fixture_backend_v75();

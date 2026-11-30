@@ -4374,7 +4374,11 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
         // Replace on a private proposal scene. A refused final PT must not
         // consume a prevention shield or publish its bookkeeping either.
         let mut replaced = state.clone();
-        let Some(final_event) = apply_replacements(&mut replaced, event) else {
+        let final_event = apply_replacements(&mut replaced, event);
+        if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
+            return;
+        }
+        let Some(final_event) = final_event else {
             if let Some((_, source)) = replaced.engine.halted {
                 halt_zone_pt_v1(state, source);
             } else {
@@ -4396,10 +4400,14 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
             halt_zone_pt_v1(state, ObjectId(0));
             return;
         }
-        match crate::linked_aura_operation_v1::prepare_entry_colors(
+        let colors = crate::linked_aura_operation_v1::prepare_entry_colors(
             &mut replaced,
             std::slice::from_ref(&final_event),
-        ) {
+        );
+        if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
+            return;
+        }
+        match colors {
             Ok(true) => {}
             Ok(false) => {
                 *state = replaced;
@@ -7695,11 +7703,19 @@ fn batch_with_aura_token_hosts_v1(
                 &mut replaced,
                 nishoba_batch,
             );
+            if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
+                return;
+            }
             if let Some((_, source)) = replaced.engine.halted {
                 halt_zone_pt_v1(state, source);
                 return;
             }
-            match crate::linked_aura_operation_v1::prepare_entry_colors(&mut replaced, &survivors) {
+            let colors =
+                crate::linked_aura_operation_v1::prepare_entry_colors(&mut replaced, &survivors);
+            if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
+                return;
+            }
+            match colors {
                 Ok(true) => {}
                 Ok(false) => {
                     *state = replaced;
@@ -7712,6 +7728,9 @@ fn batch_with_aura_token_hosts_v1(
             }
             // The plan reads the batch's final destinations.
             pre_apply_batch_zone_replacements_v1(&mut replaced, &mut survivors);
+            if crate::step_bound_v1::carry_staged_work_v1(state, &mut replaced) {
+                return;
+            }
             let inputs = survivors
                 .iter()
                 .map(|event| crate::doubling_season_v48::entry_input(&replaced, event))
@@ -8733,16 +8752,22 @@ pub(crate) fn log_spell_cast_with_targets(
     state.engine.event_history.push(committed);
     let kaito_cast = state.engine.event_history.len() - 1;
     if crate::effect::thousand_year_storm_v1::record_cast(state, spell, storm_targets).is_err() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            spell,
-        ));
+        crate::step_bound_v1::establish_halt_v1(
+            state,
+            (
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                spell,
+            ),
+        );
     }
     if crate::effect::kaito_cunning_v75::record_cast(state, kaito_cast).is_err() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            spell,
-        ));
+        crate::step_bound_v1::establish_halt_v1(
+            state,
+            (
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                spell,
+            ),
+        );
     }
 }
 

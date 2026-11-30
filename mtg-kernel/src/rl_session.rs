@@ -9594,6 +9594,12 @@ impl FastActorSessionV1 {
         sampled.state.resample_future_randomness_for_search_v3(seed);
         if let Some(checkpoint) = &root.courtyard {
             sampled.state = checkpoint.replay(&sampled.state)?;
+            // This private replay reconstructs an already issued menu.
+            sampled
+                .state
+                .engine
+                .event_history
+                .set_step_budget_v1(self.state.engine.event_history.step_budget_v1());
         }
 
         if typed_full_pool {

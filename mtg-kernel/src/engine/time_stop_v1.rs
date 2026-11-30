@@ -130,7 +130,11 @@ fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
     validate(state)?;
     let original = WorldV1::capture(state)?;
     let mut prepared = state.clone();
-    apply(&mut prepared, &operation)?;
+    let applied = apply(&mut prepared, &operation);
+    if crate::step_bound_v1::carry_staged_work_v1(state, &mut prepared) {
+        return Ok(());
+    }
+    applied?;
     if prepared.engine.halted.is_some() {
         return Err("end-turn native operation halted".into());
     }
