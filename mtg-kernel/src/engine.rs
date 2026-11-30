@@ -5483,9 +5483,9 @@ fn validate_detached_spell_resume_v1(
             } if *offered == stack_item_id => Some(at),
             _ => None,
         });
-    if !offers
+    if offers
         .next()
-        .is_some_and(|at| (at as u64) > receipt.spell_cast_history_index)
+        .is_none_or(|at| (at as u64) <= receipt.spell_cast_history_index)
         || offers.next().is_some()
     {
         return Err("detached spell lost its native resolution cost offer".into());
