@@ -1,6 +1,4 @@
-//! Diagnostic baseline for the FlatV9 guard. These fixtures drive the real
-//! engine-window session and inspect the public state at each exposed decision.
-//! Cauldron and crew diagnostic expectations describe the pre-fix build.
+//! Live FlatV9 public-state fixtures through the engine-window session.
 
 use super::{decision_v1, v9_tensors_v1};
 use crate::engine::{self, Action, Decision};
@@ -53,10 +51,10 @@ fn take(session: &mut FastActorSessionV1, matches: impl Fn(&ActionSemanticV1) ->
         .unwrap();
 }
 
-fn activate(session: &mut FastActorSessionV1, object: ObjectId) {
+fn activate_at(session: &mut FastActorSessionV1, object: ObjectId, ordinal: u8) {
     take(session, |row| {
-        matches!(row, ActionSemanticV1::ActivateAbility { source, ability_index: 0, .. }
-            if source.arena_id == object.0)
+        matches!(row, ActionSemanticV1::ActivateAbility { source, ability_index, .. }
+            if source.arena_id == object.0 && *ability_index == ordinal)
     });
 }
 
@@ -137,7 +135,7 @@ pub(super) fn kaito_emblem_cases(mut record: impl FnMut(&FastActorSessionV1, &st
         check_kaito_decision(&live, actor, actor, 0, &mut record);
 
         for count in 1..=2 {
-            activate(&mut live, kaito);
+            activate_at(&mut live, kaito, 0);
             resolve_stack(&mut live);
             check_kaito_decision(&live, actor, actor, count, &mut record);
             pass(&mut live);
@@ -183,8 +181,7 @@ fn exile_with_cauldron(state: &mut GameState, cauldron: ObjectId, donor: ObjectI
     panic!("Cauldron setup did not settle");
 }
 
-#[test]
-fn flat_v9_live_guard_two_cauldron_donors() {
+pub(super) fn cauldron_cases(mut record: impl FnMut(&FastActorSessionV1, &str)) {
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready(actor);
         let cauldron = put(
@@ -203,15 +200,57 @@ fn flat_v9_live_guard_two_cauldron_donors() {
         assert_eq!(state.objects.get(host).counters.plus1_plus1, 2);
 
         let mut live = session(state);
-        let actions = live.diagnostic_current_action_semantics().unwrap();
+        let (_, actions) = live
+            .diagnostic_current_decision_input_v4(decision_v1(&live))
+            .unwrap();
+        let (_, tensor, _) = v9_tensors_v1(&live).unwrap();
+        let mut grants = Vec::new();
         for donor in [mother, ballista] {
-            assert!(actions.iter().any(|row| {
-                matches!(row, ActionSemanticV1::ActivateAbility {
+            let (index, semantic) = actions
+                .iter()
+                .enumerate()
+                .find(|(_, row)| {
+                    matches!(row, ActionSemanticV1::ActivateAbility {
                     source, granted_ability: GrantedAbilityPublicV1(Some((printed, _))), ..
                 } if source.arena_id == host.0 && printed.arena_id == donor.0)
-            }));
+                })
+                .expect("each donor has a distinct action on the same host");
+            let action =
+                crate::rl::make_legal_action_v5(index as u32, semantic.clone(), None).unwrap();
+            let references: Vec<_> = tensor
+                .action_ref_action_indices
+                .iter()
+                .enumerate()
+                .filter(|(_, action_index)| **action_index as usize == index)
+                .map(|(row, _)| {
+                    (
+                        tensor.action_ref_card_ids[row],
+                        tensor.action_ref_node_indices[row],
+                    )
+                })
+                .collect();
+            assert_eq!(references.len(), 2, "host first, then donor");
+            let card_tokens = [host, donor].map(|id| {
+                let raw = raw(&live);
+                raw.projection
+                    .surface
+                    .battlefield
+                    .iter()
+                    .flatten()
+                    .chain(&raw.projection.surface.exile)
+                    .find(|card| card.stable.arena_id == id.0)
+                    .unwrap()
+                    .stable
+                    .card_db_id
+            });
+            assert_eq!(references[0].0 as usize, usize::from(card_tokens[0]) + 1);
+            assert_eq!(references[1].0 as usize, usize::from(card_tokens[1]) + 1);
+            grants.push((action.stable_id, references));
         }
-        assert!(!refuses_observation(&live));
+        assert_ne!(grants[0].0, grants[1].0);
+        assert_eq!(grants[0].1[0], grants[1].1[0]);
+        assert_ne!(grants[0].1[1], grants[1].1[1]);
+        record(&live, &format!("cauldron-menu-{}", actor.index()));
         take(&mut live, |row| {
             matches!(row, ActionSemanticV1::ActivateAbility {
                 source, granted_ability: GrantedAbilityPublicV1(Some((printed, _))), ..
@@ -226,44 +265,122 @@ fn flat_v9_live_guard_two_cauldron_donors() {
         assert_eq!(pending.source.unwrap().arena_id, host.0);
         let (donor, ordinal) = pending.granted_ability.unwrap();
         assert_eq!(donor.arena_id, mother.0);
-        assert!(
-            refuses_observation(&live),
-            "pending grant should hit the guard on this baseline"
-        );
+        assert!(matches!(
+            super::v8_tensors_v1(&live),
+            Err(FlatDecisionErrorV2::ObservationContract)
+        ));
+        let (_, pending_tensor, _) = v9_tensors_v1(&live).unwrap();
+        assert_eq!(pending_tensor.state[272..274], [1.0, 0.0]);
+        assert!(pending_tensor.state[274..290]
+            .iter()
+            .any(|column| *column != 0.0));
+        record(&live, &format!("cauldron-pending-{}", actor.index()));
 
         target(&mut live, host);
         let observed = raw(&live);
         let item = observed.projection.surface.stack.last().unwrap();
         assert_eq!(item.source.arena_id, host.0);
         assert_eq!(item.granted_ability, Some((donor, ordinal)));
+        assert!(matches!(
+            super::v8_tensors_v1(&live),
+            Err(FlatDecisionErrorV2::ObservationContract)
+        ));
+        let (_, stack_tensor, _) = v9_tensors_v1(&live).unwrap();
+        assert_eq!(stack_tensor.state[272..274], [0.0, 1.0 / 128.0]);
+        assert_ne!(pending_tensor.state[274..290], stack_tensor.state[274..290]);
+        record(&live, &format!("cauldron-stack-{}", actor.index()));
+        for _ in 0..8 {
+            let actions = live.diagnostic_current_action_semantics().unwrap();
+            if actions
+                .iter()
+                .any(|row| matches!(row, ActionSemanticV1::ChooseEffectOption { .. }))
+            {
+                take(&mut live, |row| {
+                    matches!(
+                        row,
+                        ActionSemanticV1::ChooseEffectOption {
+                            option_index: 0,
+                            ..
+                        }
+                    )
+                });
+            } else if live.game_state().stack.is_empty() {
+                break;
+            } else {
+                pass(&mut live);
+            }
+        }
+        assert!(live.game_state().stack.is_empty());
+        let (_, resolved_tensor, _) = v9_tensors_v1(&live).unwrap();
+        assert_eq!(resolved_tensor.state[272..290], [0.0; 18]);
+    }
+}
+
+#[test]
+fn flat_v9_live_guard_two_cauldron_donors() {
+    cauldron_cases(|_, _| {});
+}
+
+fn check_crew_boundaries(
+    live: &mut FastActorSessionV1,
+    source: ObjectId,
+    contributors: &[ObjectId],
+) {
+    let pending = |live: &FastActorSessionV1| {
+        let observed = raw(live);
         assert!(
-            refuses_observation(&live),
-            "stack grant should hit the guard on this baseline"
+            !observed
+                .projection
+                .surface
+                .engine_context
+                .pending_activation
+                .unwrap()
+                .crew_finished
         );
-        eprintln!("Cauldron {actor:?}: distinct grants from two donors, pending and stack ObservationContract");
+        assert!(!refuses_observation(live));
+    };
+    pending(live);
+    for &contributor in contributors {
+        target(live, contributor);
+    }
+    pending(live);
+    take(live, |row| {
+        matches!(row, ActionSemanticV1::FinishEffectSelection { .. })
+    });
+    let surface = raw(live).projection.surface;
+    assert!(!surface
+        .engine_context
+        .pending_activation
+        .is_some_and(|pending| pending.crew_finished));
+    assert!(!refuses_observation(live));
+    assert_eq!(surface.stack.last().unwrap().source.arena_id, source.0);
+    for &contributor in contributors {
+        assert!(live.game_state().objects.get(contributor).tapped);
     }
 }
 
 #[test]
 fn flat_v9_live_guard_crew_boundaries() {
     for actor in [PlayerId::P0, PlayerId::P1] {
-        for (name, generated) in [
-            ("Smuggler's Copter", false),
-            ("Esika's Chariot", false),
-            ("Myr Enforcer", true),
+        for (name, ordinal, members, generated) in [
+            ("Smuggler's Copter", 0, 1, false),
+            ("Esika's Chariot", 0, 1, false),
+            ("Shorikai, Genesis Engine", 1, 2, false),
+            ("Caustic Bronco", 0, 1, false),
+            ("Myr Enforcer", 0, 2, true),
         ] {
             let mut state = ready(actor);
             let vehicle = put(&mut state, actor, name, Zone::Battlefield);
-            let contributor = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
-            let generated_crew = generated.then(|| {
+            let contributors: Vec<_> = (0..members)
+                .map(|_| put(&mut state, actor, "Myr Enforcer", Zone::Battlefield))
+                .collect();
+            let spell = generated.then(|| {
                 let color = crate::mana::ManaColor::W;
                 state.players[actor.index()].mana_pool[color.pool_index()] = 1;
-                let spell = put(&mut state, actor, "Swift Reconfiguration", Zone::Hand);
-                let extra = put(&mut state, actor, "Elvish Mystic", Zone::Battlefield);
-                (spell, extra)
+                put(&mut state, actor, "Swift Reconfiguration", Zone::Hand)
             });
             let mut live = session(state);
-            if let Some((spell, _)) = generated_crew {
+            if let Some(spell) = spell {
                 take(
                     &mut live,
                     |row| matches!(row, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == spell.0),
@@ -272,47 +389,91 @@ fn flat_v9_live_guard_crew_boundaries() {
                 resolve_stack(&mut live);
             }
             assert!(!refuses_observation(&live));
-            activate(&mut live, vehicle);
-            let pending = raw(&live)
-                .projection
-                .surface
-                .engine_context
-                .pending_activation
-                .unwrap();
-            assert!(!pending.crew_finished);
-            assert!(!refuses_observation(&live));
-            target(&mut live, contributor);
-            if let Some((_, extra)) = generated_crew {
-                target(&mut live, extra);
+            if generated {
+                // Swift Reconfiguration installs a dedicated runtime index.
+                take(&mut live, |row| {
+                    matches!(row, ActionSemanticV1::ActivateAbility { source, .. }
+                    if source.arena_id == vehicle.0)
+                });
+            } else {
+                activate_at(&mut live, vehicle, ordinal);
             }
-            let pending = raw(&live)
-                .projection
-                .surface
-                .engine_context
-                .pending_activation
-                .unwrap();
-            assert!(!pending.crew_finished);
-            assert!(!refuses_observation(&live));
-
-            take(&mut live, |row| {
-                matches!(row, ActionSemanticV1::FinishTargetSelection { .. })
-            });
-            let surface = raw(&live).projection.surface;
-            let exposed_finished = surface
-                .engine_context
-                .pending_activation
-                .is_some_and(|pending| pending.crew_finished);
-            let refusal = refuses_observation(&live);
-            assert_eq!(
-                refusal, exposed_finished,
-                "unexpected crew refusal on {name}"
-            );
-            if !exposed_finished {
-                let item = surface.stack.last().unwrap();
-                assert_eq!(item.source.arena_id, vehicle.0);
-                assert!(live.game_state().objects.get(contributor).tapped);
-            }
-            eprintln!("Crew {actor:?} {name} (generated={generated}): completion flag exposed={exposed_finished}, refusal={refusal}");
+            check_crew_boundaries(&mut live, vehicle, &contributors);
         }
+    }
+}
+
+#[test]
+fn flat_v9_live_guard_granted_saddle_finishes_before_priority() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(actor);
+        let cauldron = put(
+            &mut state,
+            actor,
+            "Agatha's Soul Cauldron",
+            Zone::Battlefield,
+        );
+        let mount = put(&mut state, actor, "Elvish Mystic", Zone::Battlefield);
+        let bronco = put(&mut state, actor, "Caustic Bronco", Zone::Graveyard);
+        let contributor = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        exile_with_cauldron(&mut state, cauldron, bronco, mount);
+        let mut live = session(state);
+        take(&mut live, |row| {
+            matches!(row, ActionSemanticV1::ActivateAbility {
+            source, granted_ability: GrantedAbilityPublicV1(Some((donor, 0))), ..
+        } if source.arena_id == mount.0 && donor.arena_id == bronco.0)
+        });
+        check_crew_boundaries(&mut live, mount, &[contributor]);
+    }
+}
+
+#[test]
+fn flat_v9_live_guard_copied_crew_finishes_before_priority() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(actor);
+        let copter = put(
+            &mut state,
+            actor.opponent(),
+            "Smuggler's Copter",
+            Zone::Battlefield,
+        );
+        let mirror = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        let contributor = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        for color in [crate::mana::ManaColor::U, crate::mana::ManaColor::C] {
+            state.players[actor.index()].mana_pool[color.pool_index()] = 4;
+        }
+        let mut live = session(state);
+        take(&mut live, |row| {
+            matches!(row, ActionSemanticV1::CastSpell { source, .. }
+            if source.arena_id == mirror.0)
+        });
+        for _ in 0..8 {
+            if live.game_state().objects.get(mirror).zone == Zone::Battlefield {
+                break;
+            }
+            let actions = live.diagnostic_current_action_semantics().unwrap();
+            if actions.iter().any(|row| {
+                matches!(row, ActionSemanticV1::ChooseEffectTarget {
+                target: TargetRefV1::Object { object }, ..
+            } if object.arena_id == copter.0)
+            }) {
+                target(&mut live, copter);
+            } else if actions
+                .iter()
+                .any(|row| matches!(row, ActionSemanticV1::FinishEffectSelection { .. }))
+            {
+                take(&mut live, |row| {
+                    matches!(row, ActionSemanticV1::FinishEffectSelection { .. })
+                });
+            } else {
+                pass(&mut live);
+            }
+        }
+        assert_eq!(
+            engine::effective_name(live.game_state(), mirror),
+            "Smuggler's Copter"
+        );
+        activate_at(&mut live, mirror, 0);
+        check_crew_boundaries(&mut live, mirror, &[contributor]);
     }
 }

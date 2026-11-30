@@ -31,10 +31,12 @@ use crate::state::GameState;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 
+mod granted_abilities_v1;
+
 /// Width of the FlatV9 columns appended to each object row.
 pub(crate) const FLAT_V9_OBJECT_EXTRA_DIM_V1: usize = 33;
 /// Width of the FlatV9 columns appended to the state row.
-pub(crate) const FLAT_V9_STATE_EXTRA_DIM_V1: usize = 53;
+pub(crate) const FLAT_V9_STATE_EXTRA_DIM_V1: usize = 53 + granted_abilities_v1::COLUMNS;
 
 /// The seven engine keyword bits FlatV8's fourteen keyword columns lack, in
 /// mask order (`FlatV9CardFactsV1::keywords`).
@@ -133,6 +135,8 @@ pub(crate) fn sanitize_observation_v1(observation: &mut ObservationV6) {
     // and the Python FlatV7 reference refuses them.
     projection.public_shroud = None;
     projection.turn_schedule = None;
+    granted_abilities_v1::clear_inherited_fields(observation);
+    let projection = &mut observation.projection;
     let surface = &mut projection.surface;
     for card in surface
         .battlefield
@@ -186,6 +190,8 @@ pub(crate) struct FlatV9ExtensionV1 {
     pub(crate) creatures_attacked_this_turn: u32,
     /// Turn sequence, turn facts and tutor markers (`flat_v9_history_v1`).
     pub(crate) history: crate::flat_v9_history_v1::FlatV9HistoryFactsV1,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) granted_abilities_v1: Vec<granted_abilities_v1::FlatV9GrantedAbilityV1>,
 }
 
 #[cfg(feature = "limited-fdn-fixtures")]
@@ -265,6 +271,7 @@ pub(crate) fn extension_v1(
         cards,
         creatures_attacked_this_turn: state.creatures_attacked_this_turn_v1(),
         history: history.facts_v1(state),
+        granted_abilities_v1: granted_abilities_v1::observe(observation)?,
     })
 }
 
@@ -522,6 +529,11 @@ pub(crate) fn columns_v1(
     }
     state[31] = f32::from(history.consecutive_turn);
     state[34] = f32::from(history.creature_died);
+    granted_abilities_v1::append_columns(
+        observation,
+        &extension.granted_abilities_v1,
+        &mut state[53..],
+    )?;
     Ok(FlatV9ColumnsV1 { public_rows, state })
 }
 

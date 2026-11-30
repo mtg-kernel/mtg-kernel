@@ -9,7 +9,7 @@
 //!   public card's FlatV9 columns or zeros (`FlatV9ColumnsV1::object_row_v1`),
 //!   so the object width is 131;
 //! - the state row has `FLAT_V9_STATE_EXTRA_DIM_V1` more columns, so the
-//!   state width is 272.
+//!   state width is 290.
 //!
 //! The V9 identity is never compared against the V8, V7 or V4 one or
 //! relabeled as either.

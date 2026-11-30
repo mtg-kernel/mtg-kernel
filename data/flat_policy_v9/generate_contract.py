@@ -39,10 +39,17 @@ def generate() -> None:
                                "names": list(features.OBJECT_COLUMNS)},
             "state_columns": {"first": features.PREDECESSOR_STATE_FEATURE_DIM,
                               "names": list(features.STATE_COLUMNS)},
-            "relaxed_observation": "the FlatV8 tensors with the FlatV9 fields cleared after reading "
-                                   "the actor-relative Ninja emblem counts from the original observation",
+            "relaxed_observation": "the FlatV8 tensors with fields cleared after reading Ninja emblem "
+                                   "counts and pending or stacked granted abilities from public state",
             "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; "
-                         "attack count; history facts",
+                         "attack count; history facts; granted_abilities_v1 records",
+            "granted_abilities_v1": {
+                "order": "pending (stack_index null), then stack order",
+                "fields": ["stack_index", "host", "donor", "printed_ability_ordinal"],
+                "references": "captured public incarnations; hash uses card, actor-relative owner and "
+                              "controller, zone and live public position, never arena ids or counters",
+                "action": "existing Cube activate_ability identity with host/source, donor/card and ordinal",
+            },
         },
         "design": "collab LANES/lead/reviews/cube-briefs-20261122/m2-design-hp/M2-DESIGN.md section 2d; "
                   "LANES/cube-m2-20261127/DECISIONS-1.md T6 with RULING-DECISIONS-1.md",

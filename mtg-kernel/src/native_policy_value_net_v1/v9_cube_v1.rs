@@ -205,7 +205,7 @@ mod tests {
         assert!(v9.is_v9_cube_v1() && v9.is_v8_inclusion_v1());
         assert_eq!(v9.parameter_count_v1(), V9_PARAMETER_COUNT_V1);
         assert_eq!(v9.config.object_feature_dim, 131);
-        assert_eq!(v9.config.state_dim, 272);
+        assert_eq!(v9.config.state_dim, 290);
         let first = &v9.object_encoder.first;
         let old = &v8.object_encoder.first;
         assert_eq!(first.input_dim, V9_OBJECT_ENCODER_INPUT_V1);

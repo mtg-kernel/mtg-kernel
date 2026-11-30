@@ -22,7 +22,8 @@ The frozen features_v11.py (FlatV8) encoder supplies every tensor of a
   effective identity and creature upgrade; zeros on every other row.
 - **State columns** (``STATE_EXTRA_DIM``, appended to the state row):
   restricted mana by seat, color and restriction class, creatures attacked
-  this turn, poison counters, player shroud and the extra-turn schedule.
+  this turn, poison and Ninja emblem counts, player shroud, the extra-turn
+  schedule, and the public provenance of granted abilities.
 
 - **History columns** (object and state, ``flat_v9_history_v1.rs``): the
   exact turn of each battlefield entry and plot (turns ago, from a turn
@@ -33,8 +34,9 @@ The frozen features_v11.py (FlatV8) encoder supplies every tensor of a
 Facts the observation does not carry come from ``extensions.flat_v9``
 (``FlatV9ExtensionV1``): per public card, its extra keyword bits, its
 planeswalker type, loyalty and turn ages; the turn's attack count; and the
-history facts. Every value is public. Every other tensor equals the FlatV8 tensor of the relaxed
-observation bit for bit.
+history facts and granted-ability records. Granted actions keep the native
+Cube host and donor rows. The remaining tensors equal those of the relaxed
+FlatV8 observation bit for bit.
 """
 from __future__ import annotations
 
@@ -58,7 +60,8 @@ MODEL_CONTRACT_VERSION = predecessor.MODEL_CONTRACT_VERSION
 PREDECESSOR_STATE_FEATURE_DIM = predecessor.STATE_FEATURE_DIM
 PREDECESSOR_OBJECT_FEATURE_DIM = predecessor.OBJECT_FEATURE_DIM
 OBJECT_EXTRA_DIM = 33
-STATE_EXTRA_DIM = 53
+GRANTED_ABILITY_HASH_DIM = 16
+STATE_EXTRA_DIM = 55 + GRANTED_ABILITY_HASH_DIM
 AGE_BOUND = 8
 TURN_SEQUENCE_BOUND = 32
 TURNS_BEGUN_BOUND = 16
@@ -107,6 +110,8 @@ STATE_COLUMNS = (
     *(f"{seat}_tutor_{column}" for seat in ("self", "opponent")
       for column in (*TUTOR_STATUSES, f"depth/{AGE_BOUND}", f"draws_since/{AGE_BOUND}")),
     "self_ninja_emblems/10", "opponent_ninja_emblems/10",
+    "pending_granted_ability", "stack_granted_abilities/128",
+    *(f"granted_ability_context_hash_{i}" for i in range(GRANTED_ABILITY_HASH_DIM)),
 )
 assert len(OBJECT_COLUMNS) == OBJECT_EXTRA_DIM and len(STATE_COLUMNS) == STATE_EXTRA_DIM
 
@@ -130,11 +135,13 @@ def feature_contract_fingerprint() -> str:
                     "card.characteristics.effective_identity",
                     "exile_play_permission.without_mana_cost",
                     "exile_play_permission.expiry until_holders_next_end_step",
-                    "engine_context.planeswalkers",
+                    "engine_context.planeswalkers", "engine_context.pending_activation.granted_ability",
+                    "stack[].granted_ability",
                     "turn and goad expiry read as the schedule occurrence"],
         "extension": {"cards": ["stable", "keywords", "planeswalker", "loyalty", "entered_turns_ago",
                                 "plotted_turns_ago"],
                       "creatures_attacked_this_turn": "count",
+                      "granted_abilities_v1": ["stack_index", "host", "donor", "printed_ability_ordinal"],
                       "history": ["turn_sequence", "turns_begun", "consecutive_turn", "attacked",
                                   "creature_died", "lost_life", "tutor"]},
         "history": {
@@ -145,6 +152,12 @@ def feature_contract_fingerprint() -> str:
         },
         "object_columns": list(OBJECT_COLUMNS),
         "state_columns": list(STATE_COLUMNS),
+        "granted_abilities_v1": {
+            "context": "pending then stack order; captured host and donor plus printed ordinal",
+            "canonical_ref": ["card_db_id", "actor_owns", "actor_controls", "zone", "live_public_position_or_null"],
+            "digest": "SHA-512 features in the flat-v9-granted-abilities-v1 namespace",
+            "action": "existing native activate_ability core with donor card reference and ordinal in number",
+        },
         "ninja_emblems": "absent or null means zero; otherwise two u16 counts, actor first, scaled by 10 without clamping",
     })
 
@@ -192,7 +205,9 @@ def split_extension(observation: dict[str, Any]) -> tuple[dict[str, Any], dict[s
         raise FeatureSchemaError("observation requires an extensions object")
     extensions = observation["extensions"]
     extension = extensions.get("flat_v9")
-    if not isinstance(extension, dict) or set(extension) != {"cards", "creatures_attacked_this_turn", "history"}:
+    required = {"cards", "creatures_attacked_this_turn", "history"}
+    if (not isinstance(extension, dict) or not required <= set(extension)
+            or set(extension) - required - {"granted_abilities_v1"}):
         raise FeatureSchemaError("FlatV9 requires extensions.flat_v9 with cards, creatures_attacked_this_turn "
                                  "and history")
     _validate_history(extension["history"])
@@ -214,6 +229,9 @@ def split_extension(observation: dict[str, Any]) -> tuple[dict[str, Any], dict[s
             raise FeatureSchemaError("flat_v9 card facts require stable, keywords, planeswalker, loyalty and "
                                      "turn ages")
     base = {**observation, "extensions": {k: v for k, v in extensions.items() if k != "flat_v9"}}
+    expected = _observed_grants(base["projection"])
+    if json.dumps(extension.get("granted_abilities_v1", []), sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise FeatureSchemaError("FlatV9 granted ability records differ from the public context")
     return base, extension
 
 
@@ -258,7 +276,12 @@ def sanitize_observation(observation: dict[str, Any]) -> dict[str, Any]:
                 for goad in card["goaded_by"]:
                     if goad["expires_at_turn"] == 0:
                         goad["expires_at_turn"] = occurrence
-    projection["engine_context"].pop("planeswalkers", None)
+    engine = projection["engine_context"]
+    engine.pop("planeswalkers", None)
+    if engine.get("pending_activation") is not None:
+        engine["pending_activation"].pop("granted_ability", None)
+    for item in projection["stack"]:
+        item.pop("granted_ability", None)
     for key in ("creatures_attacked_this_turn", "poison_counters", "ninja_emblems", "restricted_mana",
                 "public_shroud", "turn_schedule"):
         projection.pop(key, None)
@@ -280,6 +303,55 @@ def _scaled(value: int, scale: float) -> float:
 
 def _same_card(left: dict[str, Any], right: dict[str, Any]) -> bool:
     return (left["arena_id"], left["zone_change_count"]) == (right["arena_id"], right["zone_change_count"])
+
+
+def _grant(value: Any) -> tuple[dict[str, Any], int]:
+    if (not isinstance(value, list) or len(value) != 2
+            or type(value[1]) is not int or not 0 <= value[1] <= 65535):
+        raise FeatureSchemaError("granted ability requires a public donor and a u16 ordinal")
+    donor, ordinal = value
+    frozen_v4.CARD_STABLE_REF.validate(donor, ("granted_ability", "donor"))
+    if donor["zone"] != "Exile":
+        raise FeatureSchemaError("granted ability donor must be the captured exile incarnation")
+    return donor, ordinal
+
+
+def _observed_grants(projection: dict[str, Any]) -> list[dict[str, Any]]:
+    grants = []
+    pending = projection["engine_context"].get("pending_activation")
+    if pending is not None and pending.get("granted_ability") is not None:
+        donor, ordinal = _grant(pending["granted_ability"])
+        host = pending.get("source")
+        frozen_v4.CARD_STABLE_REF.validate(host, ("granted_ability", "host"))
+        grants.append({"stack_index": None, "host": host, "donor": donor, "printed_ability_ordinal": ordinal})
+    for item in projection["stack"]:
+        if item.get("granted_ability") is None:
+            continue
+        donor, ordinal = _grant(item["granted_ability"])
+        host, index = item["source"], item["stack_index"]
+        frozen_v4.CARD_STABLE_REF.validate(host, ("granted_ability", "host"))
+        if type(index) is not int or not 0 <= index <= 0xFFFF_FFFF:
+            raise FeatureSchemaError("granted ability stack index must be a u32")
+        grants.append({"stack_index": index, "host": host, "donor": donor, "printed_ability_ordinal": ordinal})
+    return grants
+
+
+def _public_incarnation(ref: dict[str, Any], observation: dict[str, Any]) -> list[Any]:
+    p, actor = observation["projection"], observation["acting_player"]
+    zone = ref["zone"]
+    if zone == "Battlefield":
+        cards = p["battlefield"][_seat_index(ref["controller"])]
+    elif zone == "Graveyard":
+        cards = p["graveyards"][_seat_index(ref["owner"])]
+    elif zone == "Exile":
+        cards = p["exile"]
+    else:
+        cards = []
+    position = next((i for i, card in enumerate(cards)
+                     if _same_card(card["stable"], ref)
+                     and card["stable"]["card_db_id"] == ref["card_db_id"]
+                     and card["stable"]["zone"] == zone), None)
+    return [ref["card_db_id"], ref["owner"] == actor, ref["controller"] == actor, zone, position]
 
 
 def _card_row(card: dict[str, Any], facts: dict[str, Any], observation: dict[str, Any]) -> list[float]:
@@ -409,6 +481,15 @@ def columns(observation: dict[str, Any], extension: dict[str, Any]) -> tuple[lis
         state[first + 6] = _scaled(min(tutor["draws_since"], AGE_BOUND), float(AGE_BOUND))
     state[31] = float(history["consecutive_turn"])
     state[34] = float(history["creature_died"])
+    grants = extension.get("granted_abilities_v1", [])
+    if grants:
+        pending = grants[0]["stack_index"] is None
+        state[53] = float(pending)
+        state[54] = _scaled(len(grants) - int(pending), 128.0)
+        canonical = [[item["stack_index"], _public_incarnation(item["host"], observation),
+                      _public_incarnation(item["donor"], observation), item["printed_ability_ordinal"]]
+                     for item in grants]
+        state[55:] = frozen_v4._digest_features("flat-v9-granted-abilities-v1", canonical, GRANTED_ABILITY_HASH_DIM)
     return rows, state
 
 
@@ -419,11 +500,86 @@ def _schema_v12(schema: FeatureSchema) -> FeatureSchema:
                    state_dim=STATE_FEATURE_DIM, object_feature_dim=OBJECT_FEATURE_DIM)
 
 
+def _legacy_action_menu(
+    legal_actions: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[int, tuple[dict[str, Any], int]]]:
+    menu = legal_actions.copy()
+    grants = {}
+    for index, action in enumerate(menu):
+        semantic = action["semantic"]
+        if "granted_ability" not in semantic:
+            continue
+        if semantic.get("action_kind") != "activate_ability":
+            raise FeatureSchemaError("granted_ability belongs to activate_ability")
+        donor, ordinal = _grant(semantic["granted_ability"])
+        ability = semantic.get("ability_index")
+        if type(ability) is not int or not 1 <= ability <= 254:
+            raise FeatureSchemaError("granted ability index is outside 1..254")
+        menu[index] = {**action, "semantic": {k: v for k, v in semantic.items() if k != "granted_ability"}}
+        grants[index] = donor, ordinal
+    return menu, grants
+
+
+def _restore_granted_actions(
+    fields: dict[str, Any],
+    menu: list[dict[str, Any]],
+    grants: dict[int, tuple[dict[str, Any], int]],
+    base: dict[str, Any],
+) -> None:
+    actor = base["acting_player"]
+    registry = frozen_v4._objects(base)[0]
+    context = frozen_v4._CanonicalContext(actor)
+    # The legacy encoder has already validated the action menu and source
+    # references. Add each donor immediately after its host's source row.
+    action_rows = fields["action_features"]
+    ref_features = fields["action_ref_features"]
+    ref_cards = fields["action_ref_card_ids"]
+    ref_nodes = fields["action_ref_node_indices"]
+    ref_actions = fields["action_ref_action_indices"].tolist()
+    rows, cards, nodes, actions = [], [], [], []
+    seen = set()
+    for row, index in enumerate(ref_actions):
+        rows.append(ref_features[row])
+        cards.append(int(ref_cards[row]))
+        nodes.append(int(ref_nodes[row]))
+        actions.append(index)
+        if index not in grants:
+            continue
+        if index in seen:
+            raise FeatureSchemaError("inherited granted action must have just its source reference")
+        seen.add(index)
+        donor, ordinal = grants[index]
+        donor_row, token = frozen_v4._action_ref_row("card", 0, donor, actor, 0)
+        rows.append(ref_features.new_tensor(donor_row))
+        cards.append(token)
+        nodes.append(registry.resolve(donor))
+        actions.append(index)
+        canonical = frozen_v4._canonical_model_value(
+            menu[index], frozen_v4.LEGAL_ACTION_SPEC, ("legal_action",), context,
+        )
+        canonical["semantic"]["granted_ability"] = [
+            frozen_v4._canonical_model_value(donor, frozen_v4.CARD_STABLE_REF, ("donor",), context),
+            ordinal,
+        ]
+        action_rows[index, 66] = _scaled(ordinal, 16.0)
+        end = frozen_v4.ACTION_FEATURE_DIM
+        action_rows[index, end - frozen_v4.ACTION_HASH_DIM:end] = action_rows.new_tensor(
+            frozen_v4._digest_features("legal-action", canonical, frozen_v4.ACTION_HASH_DIM),
+        )
+    if seen != grants.keys():
+        raise FeatureSchemaError("granted action is missing its source reference")
+    fields["action_ref_features"] = torch.stack(rows)
+    fields["action_ref_card_ids"] = ref_cards.new_tensor(cards)
+    fields["action_ref_node_indices"] = ref_nodes.new_tensor(nodes)
+    fields["action_ref_action_indices"] = fields["action_ref_action_indices"].new_tensor(actions)
+
+
 def encode_decision(observation: dict[str, Any], legal_actions: list[dict[str, Any]]) -> EncodedDecision:
     raw, extension = split_extension(observation)
     rows, state = columns(raw, extension)
     relaxed = sanitize_observation(raw)
-    encoded = predecessor.encode_decision(relaxed, legal_actions)
+    menu, grants = _legacy_action_menu(legal_actions)
+    encoded = predecessor.encode_decision(relaxed, menu)
     objects = encoded.object_features
     extra = torch.zeros((objects.shape[0], OBJECT_EXTRA_DIM), dtype=torch.float32)
     base = predecessor._base_observation(relaxed)
@@ -439,6 +595,10 @@ def encode_decision(observation: dict[str, Any], legal_actions: list[dict[str, A
             seen.add(node)
             extra[node] = torch.tensor(row, dtype=torch.float32)
     fields = {name: getattr(encoded, name) for name in encoded.__dataclass_fields__ if name != "schema"}
+    if grants:
+        if base is None:
+            raise FeatureSchemaError("pregame decisions cannot carry a granted ability")
+        _restore_granted_actions(fields, menu, grants, base)
     fields["object_features"] = torch.cat([objects, extra], dim=1)
     fields["state"] = torch.cat([encoded.state, torch.tensor(state, dtype=torch.float32)])
     return EncodedDecision(schema=_schema_v12(encoded.schema), **fields)

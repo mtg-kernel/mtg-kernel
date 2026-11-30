@@ -608,9 +608,7 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
             .iter()
             .enumerate()
             .map(|(index, semantic)| {
-                serde_json::json!({"schema_version": 5, "selected_index": index,
-                    "stable_id": format!("legal-action-v5:v9-cube-{index}"),
-                    "display_text": null, "semantic": semantic})
+                crate::rl::make_legal_action_v5(index as u32, semantic.clone(), None).unwrap()
             })
             .collect();
         let value = serde_json::json!({
@@ -739,6 +737,7 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     cases.push(value);
 
     live_guards::kaito_emblem_cases(|session, label| cases.push(case(session, label).1));
+    live_guards::cauldron_cases(|session, label| cases.push(case(session, label).1));
 
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT") {
         std::fs::write(
