@@ -909,7 +909,7 @@ pub(crate) fn load_parent_v1(
     )?;
     let c = &config.collection;
     bind_training_math_v1(source, None, c.training_math, &mut policy, &mut state)?;
-    c.collection_sampler.apply_to_learner_v1(&mut policy);
+    c.collection_sampler.apply_to_learner_v1(&mut policy)?;
     let identity = policy.feature_identity_v1();
     ensure(
         identity.generation == config.generation_v1()

@@ -459,6 +459,11 @@ struct FrozenPlayFreshSuccessorStateV1 {
     flat_v9: bool,
     tensorizer_v9: crate::native_flat_tensorizer_v9::NativeFlatTensorizerV9,
     columns_v9: crate::flat_policy_v6::FlatV9ColumnsV1,
+    /// Encoder-checked uniform selection (`encoder_checked_uniform_v1`) of a
+    /// FlatV9 collection policy: None for every constructed policy; only the
+    /// explicit collection mode sets it. Forks and sampling resets keep the
+    /// mode with zero counts; conversions and opponent forks drop it.
+    uniform: Option<crate::encoder_checked_uniform_v1::EncoderCheckedUniformV1>,
 }
 
 impl FrozenPlayFreshSuccessorStateV1 {
@@ -468,6 +473,10 @@ impl FrozenPlayFreshSuccessorStateV1 {
             flat_v7: self.flat_v7,
             flat_v8: self.flat_v8,
             flat_v9: self.flat_v9,
+            uniform: self
+                .uniform
+                .as_ref()
+                .map(crate::encoder_checked_uniform_v1::EncoderCheckedUniformV1::fresh_like_v1),
             ..Self::default()
         }
     }
@@ -1656,6 +1665,7 @@ impl FrozenPlayPolicyV1 {
         require(
             !self.sampling_initialized
                 && self.collection_sampler.is_none()
+                && !self.uniform_selector_active_v1()
                 && !self.fast_search_forward
                 && self.inference_cache.is_none()
                 && self.inference_key.is_empty()
@@ -1706,6 +1716,45 @@ impl FrozenPlayPolicyV1 {
         self.collection_sampler = Some(UnclampedSoftmaxScratchV1::default());
     }
 
+    /// Switch this FlatV9 policy's own decisions, in every chair it plays, to
+    /// encoder-checked uniform selection (`encoder_checked_uniform_v1`): each
+    /// decision is still encoded, tensorized and scored, and only then drawn
+    /// uniformly. Collection forks inherit it; opponents never do. Refused
+    /// for every other policy.
+    pub(crate) fn enable_encoder_checked_uniform_v1(&mut self) -> Result<(), String> {
+        require(
+            self.s_model.is_none()
+                && self.w_model.is_none()
+                && self.input_contract.is_none()
+                && self.collection_sampler.is_none(),
+            "encoder-checked uniform selection requires a plain FlatV9 policy",
+        )?;
+        let fresh = self
+            .fresh_successor
+            .as_mut()
+            .filter(|fresh| fresh.flat_v9)
+            .ok_or("encoder-checked uniform selection requires the FlatV9 encoder")?;
+        fresh.uniform = Some(Default::default());
+        Ok(())
+    }
+
+    /// This game's checked and selected uniform decisions by chair, or None
+    /// when the mode is off. Refused while a check awaits its selection.
+    pub(crate) fn uniform_selection_counts_v1(
+        &self,
+    ) -> Option<Result<crate::encoder_checked_uniform_v1::UniformSelectionCountsV1, String>> {
+        self.fresh_successor
+            .as_ref()
+            .and_then(|fresh| fresh.uniform.as_ref())
+            .map(|uniform| uniform.counts_v1())
+    }
+
+    fn uniform_selector_active_v1(&self) -> bool {
+        self.fresh_successor
+            .as_ref()
+            .is_some_and(|fresh| fresh.uniform.is_some())
+    }
+
     /// Score with the search-only fast forward from now on (and in forks).
     /// Outputs differ from the ordinary forward only in the last bits of
     /// each tanh; ordinary play, training and evaluation never set this.
@@ -1744,11 +1793,20 @@ impl FrozenPlayPolicyV1 {
     /// production sampler, never the learner's collection mode.
     pub(crate) fn with_legacy_collection_sampler_v1(mut self) -> Self {
         self.collection_sampler = None;
+        if let Some(fresh) = &mut self.fresh_successor {
+            fresh.uniform = None;
+        }
         self
     }
 
-    /// The collection sampler identity when the line (b) mode is active.
+    /// The collection sampler identity when the line (b) mode or the
+    /// encoder-checked uniform mode is active.
     pub(crate) fn collection_sampler_identity_v1(&self) -> Option<&'static str> {
+        if self.uniform_selector_active_v1() {
+            return Some(
+                crate::encoder_checked_uniform_v1::ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1,
+            );
+        }
         self.collection_sampler
             .as_ref()
             .map(|_| UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1)
@@ -1759,7 +1817,9 @@ impl FrozenPlayPolicyV1 {
     /// generations (V3's `successor` and V4's `fresh_successor`) share the
     /// same wide sampler identity and action bound.
     pub fn runtime_sampler_identity_v1(&self) -> &'static str {
-        if self.collection_sampler.is_some() {
+        if self.uniform_selector_active_v1() {
+            crate::encoder_checked_uniform_v1::ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1
+        } else if self.collection_sampler.is_some() {
             UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1
         } else if self.successor.is_some() || self.fresh_successor.is_some() {
             WIDE_CATEGORICAL_SAMPLER_VERSION_V1
@@ -1769,7 +1829,7 @@ impl FrozenPlayPolicyV1 {
     }
 
     pub fn runtime_sampler_max_actions_v1(&self) -> usize {
-        if self.collection_sampler.is_some() {
+        if self.collection_sampler.is_some() || self.uniform_selector_active_v1() {
             UNCLAMPED_SOFTMAX_MAX_ACTIONS_V1
         } else if self.successor.is_some() || self.fresh_successor.is_some() {
             WIDE_CATEGORICAL_MAX_ACTIONS_V1
@@ -2815,9 +2875,22 @@ impl FrozenPlayPolicyV1 {
             fresh.extensions = encoded.v4.extensions;
             fresh.columns_v9 = encoded.columns;
             drop(span);
-            return self.score_owned().map_err(|error| {
+            let scores = self.score_owned().map_err(|error| {
                 SelectionErrorV1::Other(format!("{error}; decision={decision:?}"))
-            });
+            })?;
+            // The FlatV9 encoding, tensorization and its checks, and the
+            // scorer's output check passed: the uniform draw may follow.
+            if let Some(uniform) = self
+                .fresh_successor
+                .as_mut()
+                .and_then(|fresh| fresh.uniform.as_mut())
+            {
+                uniform.record_check_v1(
+                    seat_index_v1(decision.acting_player),
+                    decision.legal_action_count,
+                )?;
+            }
+            return Ok(scores);
         }
         if let Some(fresh) = &mut self.fresh_successor {
             let span =
@@ -3000,6 +3073,7 @@ impl FrozenPlayPolicyV1 {
             self.fresh_successor.is_some()
                 && self.successor.is_none()
                 && self.collection_sampler.is_none()
+                && !self.uniform_selector_active_v1()
                 && !self.fast_search_forward,
             "ensemble members require ordinary V4 scoring and the deployed wide sampler",
         )?;
@@ -3071,7 +3145,10 @@ impl FrozenPlayPolicyV1 {
         &mut self,
         session: &FastActorSessionV1,
     ) -> Result<(u32, FrozenPlayDecisionScoresV1, Vec<String>), String> {
-        if self.collection_sampler.is_some() || self.trace.is_some() {
+        if self.collection_sampler.is_some()
+            || self.uniform_selector_active_v1()
+            || self.trace.is_some()
+        {
             return Err("viewer capture requires the frozen sampler without a legacy trace".into());
         }
         let FastActorResponseV1::Decision(decision) = session.current_response() else {
@@ -3540,7 +3617,7 @@ impl FrozenPlayPolicyV1 {
     /// would use for `logits`, without drawing. The unclamped collection
     /// sampler has no integer masses and is refused.
     pub fn deployed_masses_v1(&mut self, logits: &[f32]) -> Result<Vec<u128>, String> {
-        if self.collection_sampler.is_some() {
+        if self.collection_sampler.is_some() || self.uniform_selector_active_v1() {
             return Err(
                 "deployed masses are not defined for the unclamped collection sampler".into(),
             );
@@ -3584,10 +3661,7 @@ impl FrozenPlayPolicyV1 {
             logits.len() == legal_count as usize,
             "scorer and legal action counts differ",
         )?;
-        let index = match seat {
-            PlayerSeatV1::P0 => 0,
-            PlayerSeatV1::P1 => 1,
-        };
+        let index = usize::from(seat_index_v1(seat));
         #[cfg(feature = "gameplay-decision-trace-v1")]
         let before = self
             .trace
@@ -3608,6 +3682,19 @@ impl FrozenPlayPolicyV1 {
                     "sampler_seed_sha256":hash(&seed.to_le_bytes()),
                     "inverse_cdf_draw_sha256":hash(&crate::fast_sampler::splitmix64_first(seed).to_le_bytes())}));
             }
+        }
+        if let Some(uniform) = self
+            .fresh_successor
+            .as_mut()
+            .and_then(|fresh| fresh.uniform.as_mut())
+        {
+            // The draw consumes the check this decision's scoring recorded;
+            // the London keep offset never applies to uniform chairs.
+            require(
+                !force_unclamped,
+                "encoder-checked uniform selection refuses the London keep offset",
+            )?;
+            return uniform.select_v1(seat_index_v1(seat), legal_count, seed);
         }
         if force_unclamped {
             let selected = UnclampedSoftmaxScratchV1::default()
@@ -4025,6 +4112,13 @@ impl PairedBo1PolicyV1 for FrozenPlayPolicyV1 {
     ) -> Result<u32, RlSessionError> {
         self.select_paired_with_scores_v1(&input)
             .map(|(selected, _)| selected)
+    }
+}
+
+fn seat_index_v1(seat: PlayerSeatV1) -> u8 {
+    match seat {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
     }
 }
 

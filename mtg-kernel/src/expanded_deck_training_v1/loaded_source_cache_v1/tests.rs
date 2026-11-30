@@ -271,7 +271,9 @@ fn handed_out_duplicates_do_not_share_state_with_the_cache() {
     let (resumed, _) = write_checkpoint(&root, &source);
     let reference = initialize(&resumed).unwrap();
     let (mut policy, _) = initialize(&resumed).unwrap();
-    CollectionSamplerV1::UnclampedSoftmaxF64IcdfU53V1.apply_to_learner_v1(&mut policy);
+    CollectionSamplerV1::UnclampedSoftmaxF64IcdfU53V1
+        .apply_to_learner_v1(&mut policy)
+        .unwrap();
     assert!(
         policy.duplicate_loaded_v1().is_err(),
         "a policy with a collection sampler is no longer in its loaded state"

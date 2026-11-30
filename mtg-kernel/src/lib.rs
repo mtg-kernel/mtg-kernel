@@ -315,6 +315,8 @@ pub mod divine_public_v44;
 mod drakuseth_damage_source_v76;
 pub mod effect;
 pub mod employment_public_v1;
+/// Cube M2 encoder-checked uniform selection (T9 `bytes-v1`, T13 uniform arm).
+pub mod encoder_checked_uniform_v1;
 /// T15 typed V4 encoder-refusal kinds and M3 retry eligibility.
 pub mod encoder_refusal_kind_v1;
 pub mod engine;
