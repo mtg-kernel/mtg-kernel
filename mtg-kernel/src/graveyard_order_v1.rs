@@ -1042,12 +1042,7 @@ mod tests {
             "Volrath's Shapeshifter",
             Zone::Battlefield,
         );
-        put(
-            &mut state,
-            owner.opponent(),
-            "Wall of Blossoms",
-            Zone::Graveyard,
-        );
+        put(&mut state, owner.opponent(), "Masticore", Zone::Graveyard);
         state.engine.event_history.take_step_budget_v1();
         for _ in 1..STEP_BOUND_V1 {
             state.engine.event_history.note_step_v1();
@@ -1099,7 +1094,7 @@ mod tests {
         let owner = PlayerId::P0;
         let mut state = ready(owner);
         let source = put(&mut state, owner, "Volrath's Shapeshifter", Zone::Hand);
-        let first = put(&mut state, owner, "Llanowar Elves", Zone::Hand);
+        let first = put(&mut state, owner, "Wall of Roots", Zone::Hand);
         let second = put(&mut state, owner, "Birds of Paradise", Zone::Hand);
         state.engine.event_history.take_step_budget_v1();
         let events = vec![
