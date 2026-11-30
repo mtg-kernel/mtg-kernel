@@ -43449,6 +43449,11 @@ mod tests {
         let mut restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         step(&mut restored, target).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert!(restored.engine.pending_cast.is_none());
         assert_eq!(
             restored
                 .engine
