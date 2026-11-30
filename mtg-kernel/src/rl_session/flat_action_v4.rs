@@ -3132,6 +3132,29 @@ mod tests {
                 let (first_slice, walker_index) =
                     assert_attack_target_rows(&cube, actor, first, walker, Target::Object(walker));
                 assert_full_v4_scoring(&cube);
+                let tensors = v7_tensors(&cube).unwrap();
+                assert_eq!(tensors.action_ref_action_indices, [0, 1, 1]);
+                let attacker_token =
+                    i64::from(flat_card_token_v2(cube.state.objects.get(first).card_def));
+                let walker_token =
+                    i64::from(flat_card_token_v2(cube.state.objects.get(walker).card_def));
+                assert_eq!(
+                    tensors.action_ref_card_ids,
+                    [attacker_token, attacker_token, walker_token]
+                );
+                for (row, role) in tensors.action_ref_features.chunks_exact(25).zip([3, 3, 5]) {
+                    assert_eq!(row[..10].iter().position(|&value| value == 1.0), Some(role));
+                }
+                for edit in [
+                    (|row: &mut FlatScorerActionCoreV2| row.remaining = 2)
+                        as fn(&mut FlatScorerActionCoreV2),
+                    |row| row.target_player = 1,
+                ] {
+                    assert!(matches!(
+                        v7_tensors_edited(&cube, |actions| edit(&mut actions[0])),
+                        Err(crate::native_flat_tensorizer_v2::NativeFlatTensorErrorV2::InvalidActionRange)
+                    ));
+                }
                 cube.consume_current_flat_action_slice_v3(first_slice.binding, walker_index)
                     .unwrap();
 

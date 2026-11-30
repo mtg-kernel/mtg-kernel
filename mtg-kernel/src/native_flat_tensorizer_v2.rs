@@ -7919,6 +7919,33 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             );
             projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
         }
+        // Cube combat shares the ChooseTarget column with spells and abilities.
+        // Preserve the attacker role and semantic hash of this distinct choice.
+        FlatScorerActionKindV1::ChooseTarget
+            if rows.cube_v1
+                && resolved.first().is_some_and(|reference| {
+                    reference.raw.projection_role_id == ROLE_ATTACKER_V1
+                }) =>
+        {
+            if action.remaining != 1 || (action.target_kind == 1 && action.target_player != 2) {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            expected.remaining = action.remaining;
+            expected.target_kind = action.target_kind;
+            expected.target_player = action.target_player;
+            let attacker = require_singular_ref(resolved, 0, ROLE_ATTACKER_V1)?;
+            semantic.insert(
+                "action_kind".to_owned(),
+                Value::String("choose_attack_target".to_owned()),
+            );
+            semantic.insert("attacker".to_owned(), canonical_card_ref_v1(attacker)?);
+            projected_refs.push(projected_singular(attacker, ROLE_ATTACKER_V1));
+            let (target, target_ref) = canonical_target_v1(action, resolved, 1)?;
+            semantic.insert("target".to_owned(), target);
+            if let Some(target_ref) = target_ref {
+                projected_refs.push(projected_singular(target_ref, ROLE_TARGET_OBJECT_V1));
+            }
+        }
         FlatScorerActionKindV1::ChooseTarget => {
             if action.remaining == 0 {
                 return Err(NativeFlatTensorErrorV1::InvalidActionRange);
