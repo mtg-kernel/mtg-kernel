@@ -1445,13 +1445,21 @@ fn replay_general_current_slots_v69(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
 thread_local! {
     static UNMETERED_REBUILDS_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Checkpoint reconstructions run without a driver budget since the last call.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
 pub(crate) fn take_unmetered_rebuilds_v1() -> u64 {
     UNMETERED_REBUILDS_V1.with(|count| count.replace(0))
 }
@@ -1474,7 +1482,11 @@ impl ValidationReplayV1 {
         if self.exhausted() {
             return Err("entry checkpoint validation exhausted the driver budget".into());
         }
-        #[cfg(test)]
+        #[cfg(all(
+            test,
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        ))]
         if self.0.is_none() {
             UNMETERED_REBUILDS_V1.with(|count| count.set(count.get() + 1));
         }
