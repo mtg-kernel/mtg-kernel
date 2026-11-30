@@ -2,13 +2,15 @@
 
 Baseline `a7a5196944946ea57805847f12937122c6e434ac`. The two-seat Burn mirror uses game seeds 2026091601 through 2026091604. N=1 and M=4 share their first seed. The raw path shuffles both libraries, draws seven, uses the existing seeded benchmark policy, calls `advance_until_decision` and `step`, and counts each nonterminal decision once. The collector runs the existing Net8 V4 fixture on both seats through `collect_episode` with full tensor and score recording. It verifies natural terminal classification and agreement between completed policy substeps and recorded rows. The two policies and game drivers differ.
 
+**Measured ranking on the typed V4 collector.** Five matched pairs put V4 observation construction at 8.34% of collector episode wall, priority-menu construction at 4.38%, tensor-to-record copying at 1.20%, and first arena detaches at 0.64%. These are upper bounds if the entire measured operation were free. The removable fraction and Linux Ir remain unmeasured.
+
 ## Reproduction
 
 Run inside an admitted host allocation. Build both images from the same commit using Cargo 1.94.1, `cargo build --locked --release --example bench_kernel -j2 --features FEATURE`. Copy the executable after each build. Use `engine-ir-fixture` for clean and `engine-ir-counters` for meter. Both example paths use the platform system allocator. The profile uses opt-level 3, ThinLTO and one codegen unit.
 
 For each binary, run `--engine-ir MODE COUNT` and `--engine-ir MODE COUNT audit`, with MODE in {raw, collector} and COUNT in {1, 4}. Save each stdout JSON as `{clean|meter}-{mode}-{count}-{0|1}.json`, last digit 1 for audit. Audit hashes the raw ordered decision, action, policy RNG and state hash at each step, and records the terminal game and canonical state. Collector audit hashes the full serialized trajectory, including each tensor, selected action, logits and outcome. Audit is outside the cost passes.
 
-On an admitted Linux placement, run the clean Linux binary twice with `valgrind --tool=callgrind --cache-sim=no --branch-sim=no --callgrind-out-file=callgrind.raw.COUNT ./clean --engine-ir raw COUNT`, substituting 1 and 4 for COUNT. Preserve both profiles and Linux binary/toolchain pins. Whole-process Ir includes game setup, raw policy work, the driver and output. Run `python python/tools/engine_ir_report.py DIRECTORY` to check audit parity and subtract the raw counts before division. The reducer accepts native results while Linux profiling awaits admission.
+On an admitted Linux placement, run the clean Linux binary twice with `valgrind --tool=callgrind --cache-sim=no --branch-sim=no --callgrind-out-file=callgrind.raw.COUNT ./clean --engine-ir raw COUNT`, substituting 1 and 4 for COUNT. Preserve both profiles and Linux binary/toolchain pins. Whole-process Ir includes game setup, raw policy work, the driver and output. Run `python python/tools/engine_ir_report.py DIRECTORY` to check audit parity and subtract the raw counts before division. Use `--require-v4-observations` on the typed follow-up to check its one-observation-per-substep coverage. The reducer accepts native results while Linux profiling awaits admission.
 
 ## Counter interpretation
 
@@ -45,7 +47,7 @@ The suffix has **24,224.7 allocation/reallocation calls per game**, **46.26 per 
 | Alloc requested bytes | 118,786,524 | 166,272,416 | 47,485,892 |
 | Realloc requested bytes | 10,134,640 | 49,151,496 | 39,016,856 |
 
-Across the full collector fixture this is **416.76 calls and 189,284 requested bytes per substep**. The actual select-and-record scope accounts for **179.73 calls and 141,236 bytes/substep**. Engine step separately accounts for **231.35 calls and 45,736 bytes/substep**. The select-and-record scope includes the tensor copy, at 11.13 calls and 16,982 bytes/substep. Its inclusive wall share is about 63% in the published sample pair. Only a portion is attributable to record copying.
+Across the full collector fixture this is **416.76 calls and 189,284 requested bytes per substep**. The actual select-and-record scope accounts for **179.73 calls and 141,236 bytes/substep**. Engine step separately accounts for **231.35 calls and 45,736 bytes/substep**. The select-and-record scope includes the tensor copy, at 11.13 calls and 16,982 bytes/substep. Its median inclusive wall share is 63.03% across the five paired runs. Only a portion is attributable to record copying.
 
 | Workload and spell_costs_v1.rs baseline line | Clones | With / without first detach | Objects at clone / copied | Clone / detach ms |
 |---|---:|---:|---:|---:|
@@ -71,3 +73,19 @@ One warmup and five alternating clean/meter, N/M pairs ran on desktop logical CP
 The menu row covers 1,644 differenced constructions. Observation V1/V2 hooks had **zero invocations** on the typed V4 path, so this result bounds priority-menu construction alone. The clone-plus-detach ceiling is 0.86% of collector time. Clone and detach have disjoint timers. The raw driver spends 11.22% in the menu and 3.78% in detaches, each normalized to its own metered wall. The two workloads have different decision distributions.
 
 The paired median overhead `meter/clean - 1` was +12.74% for raw and -0.83% for collector episode time. Ranges were +0.72% to +87.84% and -16.01% to +24.01%, respectively. Timing noise swamps a small collector overhead. The first single-game collector profile had a 12-second wall stall and was retained outside the five-pair timing sample. All six same-CPU passes, including warmup, reproduced the allocation counts above.
+
+
+### Typed V4 observation follow-up
+
+Commit `1c093cc95a5b95c6b7bcdf97ddf91311e645eb38` adds a timer around the actual V4 scorer observation. The clean comparator, four seeds and build profile match the first measurement. The new timer recorded 109 entries at N and 566 at M. Its 457 incremental calls requested 6,033,475 bytes through 13,563 allocations and 11,800,160 bytes through 1,819 reallocations. Total differenced allocation counts and bytes for both workloads agree exactly with the first measurement. All four ordered action/RNG, outcome, canonical-state and collector trajectory audits still match. [Typed V4 receipt](receipts/engine_ir_pauper_v4_windows.json)
+
+| Rank | Scope eligible for possible savings | Median collector wall share | Range, five warmed pairs |
+|---:|---|---:|---:|
+| 1 | V4 scorer observation | 8.34% | 8.16% to 8.91% |
+| 2 | Raw priority-menu construction inside collection | 4.38% | 4.06% to 4.58% |
+| 3 | Tensor-to-record copy | 1.20% | 1.12% to 1.27% |
+| 4 | First shared arena detach | 0.64% | 0.52% to 0.67% |
+
+The denominator is differenced metered `collect_episode` wall time for three completed games. These bounds cover the listed scopes, which include allocation and copy work. A cache hit still has lookup, invalidation and verification costs. The inclusive select-and-record median was 62.01% on the typed build and contains the observation and tensor-copy rows. Meter overhead was +8.76% median on collector wall (range -30.99% to +15.08%) and -3.00% median on the raw driver (range -42.75% to +40.49%). Negative pairs show the limits of wall-time differencing at this scale.
+
+The existing Burn goldfish outcome and ordered-priority prefix tests and the legacy 16-game seeded async rollout golden passed (3/3). The unchanged test sources were linked against the original clean release library. The async golden verifies pinned batch membership, episode traces, substep counts and outcomes. Desktop claims were released. The linux/aarch64 Callgrind alternative remains contingent on signed release of the Mac and fresh resource admission.

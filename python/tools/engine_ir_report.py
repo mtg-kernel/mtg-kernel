@@ -17,7 +17,7 @@ def read_callgrind(path):
     return int(fields["summary"][fields["events"].index("Ir")])
 
 
-def reduce(directory, small=1, large=4):
+def reduce(directory, small=1, large=4, require_v4_observations=False):
     if not 0 < small < large:
         raise ValueError("counts must satisfy 0 < N < M")
     report = {}
@@ -73,7 +73,10 @@ def reduce(directory, small=1, large=4):
         summary["regions"] = {name:difference(x,y) for name,x,y in
                               zip(names,attrib[0]["collector_regions"],attrib[1]["collector_regions"],strict=True)}
         if mode == "collector":
-            for name in ("select_record", "step", "tensor_copy"):
+            required = ["select_record", "step", "tensor_copy"]
+            if require_v4_observations:
+                required.append("observation")
+            for name in required:
                 if summary["regions"][name][4] != ndec:
                     raise ValueError(f"{name} count differs from completed policy substeps")
         summary["wall_ns"] = {binary: load(binary, large)["wall_ns"]-load(binary,small)["wall_ns"]
@@ -87,5 +90,6 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--small", type=int, default=1)
     parser.add_argument("--large", type=int, default=4)
+    parser.add_argument("--require-v4-observations", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(reduce(args.directory,args.small,args.large), indent=2))
+    print(json.dumps(reduce(args.directory, args.small, args.large, args.require_v4_observations), indent=2))
