@@ -1,0 +1,135 @@
+{
+  "source_commit": "e41d6c5926fa996ecc3869931d77d2280fd7aa54",
+  "build": [
+    "cargo",
+    "build",
+    "-vv",
+    "--locked",
+    "--release",
+    "--example",
+    "bench_kernel",
+    "-j2",
+    "--features",
+    "engine-ir-fixture"
+  ],
+  "profile": {
+    "opt_level": 3,
+    "lto": "thin",
+    "codegen_units": 1,
+    "allocator": "System",
+    "diagnostic_counters": false
+  },
+  "toolchain": {
+    "rustc": "1.94.1 (e408947bfd200af42db322daf0fadfe7e26d3bd1)",
+    "cargo": "1.94.1 (29ea6fb6a)",
+    "target": "x86_64-unknown-linux-gnu",
+    "LLVM": "21.1.8",
+    "linker": "LLD 21.1.8 (00d23d10dc48c6bb9d57ba96d4a748d85d77d0c7), read from ELF .comment",
+    "cc": "GCC 11.4.0-1ubuntu1~22.04",
+    "libc6": "2.35-0ubuntu3.9",
+    "valgrind": "3.18.1 (1:3.18.1-1ubuntu2)",
+    "callgrind_amd64_linux_sha256": "c831ac6fafe235d88c6e4ff6ece5e597d424d046e990d209994812be7806fae1"
+  },
+  "placement": {
+    "host_cpu": "Intel Core i7-13700K",
+    "guest": "Ubuntu 22.04.1 x86_64, kernel 5.15.167.4-microsoft-standard-WSL2",
+    "claim": "cdfd0ddc8b8546dbb0e28e6290abd44e",
+    "windows_process_mask": "0xc000",
+    "windows_priority": "below_normal",
+    "guest_build_mask": [
+      14,
+      15
+    ],
+    "concurrent_profile_masks": {
+      "1": [
+        14
+      ],
+      "4": [
+        15
+      ]
+    },
+    "guest_nice": 10,
+    "limit_seconds": 7200,
+    "physical_hypervisor_pinning": "unverified",
+    "gpu": null,
+    "claim_released": true
+  },
+  "seeds": [
+    2026091601,
+    2026091602,
+    2026091603,
+    2026091604
+  ],
+  "callgrind_options": [
+    "--tool=callgrind",
+    "--cache-sim=no",
+    "--branch-sim=no",
+    "--callgrind-out-file=callgrind.raw.COUNT"
+  ],
+  "delta": {
+    "games": 3,
+    "posed": 1571,
+    "forced": 1184,
+    "Ir": 265476765
+  },
+  "Callgrind": {
+    "N": 158231638,
+    "M": 423708403,
+    "per_game": 88492255.0,
+    "per_posed": 168985.8465945258,
+    "binary_sha256": "a28c330a821b827c8a55a2d8f3e55404299398b210997e96a13787a0e57616d0",
+    "runs": {
+      "1": {
+        "counts": {
+          "games": 1,
+          "posed": 937,
+          "forced": 747
+        },
+        "Ir": 158231638,
+        "profile_sha256": "2b12b823695752b6ae6674517a185ad466f4b6fae02c4cb9a255e710a99898d7",
+        "stdout_sha256": "14d8125d62cd3b94c91eb5523332a487808758de880ae84c1044e57c323d8ef2"
+      },
+      "4": {
+        "counts": {
+          "games": 4,
+          "posed": 2508,
+          "forced": 1931
+        },
+        "Ir": 423708403,
+        "profile_sha256": "7fd6c502f22002d60ed488d68359d622227b0b61cdbcd5059d1a799db9e98ade",
+        "stdout_sha256": "a054afaf10123a3d95af7aae0fc263847e89141b4ba170b26a3f5f2ad0209ccd"
+      }
+    }
+  },
+  "exit_codes": [
+    0,
+    0
+  ],
+  "linux_audit_matches_native_all_four": true,
+  "native_reference": "engine_ir_pauper_v4_windows.json",
+  "native_raw_all_four_audit_stdout_sha256": "cddff9de6a0892c37cc4db1239bb588f0a94ad198eb477e9539e93592faa8052",
+  "input_sha256": {
+    "Cargo.lock": "fa9d3bfa9120b1a06452b5c9111ecfb9796aef0448de97dfc451e4fd8735a9fe",
+    "rust-toolchain.toml": "d52c5633ea77aefd345519d0a6c87e19c2636a1e90178585c30db481b3de9de0",
+    "data/pauper_pool_v1.json": "f7d6e129a83ee32874a567b47346a66af52c7a7d98fa41cc7ce284ddff8d91c9"
+  },
+  "evidence_sha256": {
+    "callgrind.sha256": "170e4ecef68936a02026a98fdd7ebcb8e498a2c91e52f0666d557e1937826dd8",
+    "toolchain.txt": "7f49bedece571f1913281441833ab22c665a1f4daf9f04cb89aa95be9d34b24f",
+    "linker.txt": "6fed2dbf46265a933c7e51dfdfaaac5605d461e0499c7ef75a1705e0d0fc73cb",
+    "build-finished.txt": "3a6e410a0cf086150620a556495ad0d5862b30bafddbd428fca94e999a7fa699",
+    "linux-raw-audit.json": "4943f0ff94d628e762a566ee6f4e905ed3060922f8d8824f6dcc7533c47a9e9f",
+    "admission.txt": "1a8fab3206cfcd36752024603c6c3d3a2648abc257d57b6fc6cae0775fae682f",
+    "exit-codes.txt": "0ccdb5a77ba5bf7687f2565a8ed97dfb9c1af45503c496fb646312239fab5101",
+    "callgrind.raw.1": "2b12b823695752b6ae6674517a185ad466f4b6fae02c4cb9a255e710a99898d7",
+    "callgrind.raw.1.json": "14d8125d62cd3b94c91eb5523332a487808758de880ae84c1044e57c323d8ef2",
+    "callgrind.raw.1.log": "88c7a334c3b73c91dbe9b7701eeb347f9ccfe969eac10ed50bd0359ead12c2da",
+    "callgrind.raw.1.mask": "81320e7f6532912dcaaa8c420b71710931f51806da198b70ca98bba15d5dd962",
+    "callgrind.raw.4": "7fd6c502f22002d60ed488d68359d622227b0b61cdbcd5059d1a799db9e98ade",
+    "callgrind.raw.4.json": "a054afaf10123a3d95af7aae0fc263847e89141b4ba170b26a3f5f2ad0209ccd",
+    "callgrind.raw.4.log": "b45a05e5f22c6011a38004b2bd296ddcb9ee9fd733c6192d3dcd379610bd1623",
+    "callgrind.raw.4.mask": "833519cc54e176bc85f07c3b92c39ac9a814cb846ce3206f197aed874204be45"
+  },
+  "cold_evidence": "E:/engine-ir-pauper-20261129/linux-e41d6c592",
+  "pinned_binary": "E:/pinned-binaries/a28c330a821b827c8a55a2d8f3e55404299398b210997e96a13787a0e57616d0/bench_kernel"
+}

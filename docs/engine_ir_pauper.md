@@ -2,7 +2,7 @@
 
 Baseline `a7a5196944946ea57805847f12937122c6e434ac`. The two-seat Burn mirror uses game seeds 2026091601 through 2026091604. N=1 and M=4 share their first seed. The raw path shuffles both libraries, draws seven, uses the existing seeded benchmark policy, calls `advance_until_decision` and `step`, and counts each nonterminal decision once. The collector runs the existing Net8 V4 fixture on both seats through `collect_episode` with full tensor and score recording. It verifies natural terminal classification and agreement between completed policy substeps and recorded rows. The two policies and game drivers differ.
 
-**Measured ranking on the typed V4 collector.** Five matched pairs put the V4 scorer observation scope, including binding and decision checks, at 8.34% of collector episode wall, priority-menu construction at 4.38%, tensor-to-record copying at 1.20%, and first arena detaches at 0.64%. These are upper bounds if the entire measured operation were free. The removable fraction and Linux Ir remain unmeasured.
+**Measured ranking on the typed V4 collector.** Five matched pairs put the V4 scorer observation scope, including binding and decision checks, at 8.34% of collector episode wall, priority-menu construction at 4.38%, tensor-to-record copying at 1.20%, and first arena detaches at 0.64%. These are upper bounds if the entire measured operation were free. The removable fraction remains unmeasured. The clean Linux run measured **88,492,255 Ir per raw game** and **168,985.85 Ir per posed decision** over the three-game suffix.
 
 ## Reproduction
 
@@ -10,20 +10,30 @@ Run inside an admitted host allocation. Build both images from the same commit u
 
 For each binary, run `--engine-ir MODE COUNT` and `--engine-ir MODE COUNT audit`, with MODE in {raw, collector} and COUNT in {1, 4}. Save each stdout JSON as `{clean|meter}-{mode}-{count}-{0|1}.json`, last digit 1 for audit. Audit hashes the raw ordered decision, action, policy RNG and state hash at each step, and records the terminal game and canonical state. Collector audit hashes the full serialized trajectory, including each tensor, selected action, logits and outcome. Audit is outside the cost passes.
 
-On an admitted Linux placement, run the clean Linux binary in the receipt directory. Use the N and M counts from the paired workload:
+On an admitted two-CPU Linux placement, run one process per guest CPU. The measured guest masks were 14 and 15. The following commands run in the receipt directory under the two-CPU claim.
 
 ```sh
 set -eu
 sha256sum clean > callgrind.sha256
-for count in 1 4; do
-    profile="callgrind.raw.$count"
-    valgrind --tool=callgrind --cache-sim=no --branch-sim=no \
-        --callgrind-out-file="$profile" ./clean --engine-ir raw "$count" > "$profile.json"
-    sha256sum "$profile" "$profile.json" >> callgrind.sha256
-done
+profile() {
+    profile_name="callgrind.raw.$1"
+    taskset -c "$2" sh -c '
+        set -eu
+        test "$(awk "/Cpus_allowed_list/ {print \$2}" /proc/self/status)" = "$1"
+        exec valgrind --tool=callgrind --cache-sim=no --branch-sim=no \
+            --callgrind-out-file="$2" ./clean --engine-ir raw "$3"
+    ' _ "$2" "$profile_name" "$1" > "$profile_name.json"
+}
+profile 1 14 & n_pid=$!
+profile 4 15 & m_pid=$!
+n_status=0; m_status=0
+wait "$n_pid" || n_status=$?
+wait "$m_pid" || m_status=$?
+test "$n_status:$m_status" = "0:0"
+sha256sum callgrind.raw.1 callgrind.raw.1.json callgrind.raw.4 callgrind.raw.4.json >> callgrind.sha256
 ```
 
-Preserve the binary, profiles, stdout JSON, hash manifest and Linux toolchain pins. Whole-process Ir includes game setup, raw policy work, the driver and output. Run `python python/tools/engine_ir_report.py DIRECTORY` to check audit parity and subtract the raw counts before division. For Ir, the reducer verifies all evidence hashes and requires each profiled run's games, posed and forced counts to match the corresponding reference counts. Use `--require-v4-observations` on the typed follow-up to check its one-observation-per-substep coverage. The reducer accepts native results without Callgrind evidence while Linux profiling awaits admission.
+Preserve the binary, profiles, stdout JSON, hash manifest and Linux toolchain pins. Whole-process Ir includes game setup, raw policy work, the driver and output. Run `python python/tools/engine_ir_report.py DIRECTORY` to check audit parity and subtract the raw counts before division. For Ir, the reducer verifies all evidence hashes and requires each profiled run's games, posed and forced counts to match the corresponding reference counts. Use `--require-v4-observations` on the typed follow-up to check its one-observation-per-substep coverage. The reducer also accepts the earlier native-only receipts.
 
 ## Counter interpretation
 
@@ -33,11 +43,24 @@ The instrumented image times ordinary GameState clones at the caller and records
 
 ## Placement
 
-Desktop WSL2 read-only host preflight on 2026-11-29 returned HCS `0x8037011b` for CpuGroup, ProcessorTopology, QoSCapabilities and VM access. Query and control of vmmemWSL returned Windows error 5. Guest Valgrind is 3.18.1, Ubuntu package `1:3.18.1-1ubuntu2`. The fleet Mac has an arm64 Colima guest and a separate signed delay-stage container. Mac use requires release of the signed reservation and fresh admission.
+The lead authorized the desktop Windows host-slot claim plus exact WSL2 guest affinity. The Windows supervisor observed mask `0xc000`. The Linux build used logical CPUs 14 and 15 at nice 10. The two concurrent Callgrind processes verified singleton guest masks 14 (N) and 15 (M) before exec. Physical hypervisor placement remains unverified. The earlier read-only HCS preflight returned `0x8037011b` for placement queries and Windows error 5 for vmmemWSL access. Both profiles exited zero and the claim was released.
+
+## Clean Linux Callgrind result
+
+| Raw Burn mirror | N = 1 | M = 4 | M minus N |
+|---|---:|---:|---:|
+| Ir | 158,231,638 | 423,708,403 | 265,476,765 |
+| Natural games | 1 | 4 | 3 |
+| Posed decisions | 937 | 2,508 | 1,571 |
+| Forced decisions | 747 | 1,931 | 1,184 |
+
+Dividing 265,476,765 Ir by 3 games gives **88,492,255 Ir/game**. Dividing by 1,571 posed decisions gives **168,985.85 Ir/posed**. These whole-process counts cover raw engine and benchmark policy work. The hash-checking reducer verified the clean ELF, both profiles and both stdout files against the manifest, and matched each game, posed and forced count against the sealed native evidence. A separate Linux audit reproduced the native action-order, RNG, outcome and canonical-state records for all four seeds.
+
+The clean binary was built from `e41d6c5926fa996ecc3869931d77d2280fd7aa54` for `x86_64-unknown-linux-gnu` with Rust/Cargo 1.94.1, opt-level 3, ThinLTO and one codegen unit. The ELF identifies LLD 21.1.8. Valgrind was 3.18.1, Ubuntu package `1:3.18.1-1ubuntu2`. Binary, profile and stdout hashes, exit codes, seeds and placement are in the [Linux receipt](receipts/engine_ir_pauper_linux.json).
 
 ## Native result on the four seeded Burn mirrors
 
-The first measurement used commit `0a7c0e2be8c83b21043048972c8bf0d004347bb6`. All four seeds matched between clean and instrumented binaries on ordered action/RNG traces, canonical terminal states, winners and full collector trajectory hashes. The smaller run reproduced the prefix. The native measurement has no Callgrind Ir count. Ir/game and Ir/posed remain unavailable pending Linux admission. [Machine-readable raw counts, per-site times, hashes and toolchain](receipts/engine_ir_pauper_windows.json)
+The first measurement used commit `0a7c0e2be8c83b21043048972c8bf0d004347bb6`. All four seeds matched between clean and instrumented binaries on ordered action/RNG traces, canonical terminal states, winners and full collector trajectory hashes. The smaller run reproduced the prefix. [Machine-readable raw counts, per-site times, hashes and toolchain](receipts/engine_ir_pauper_windows.json)
 
 | Raw engine and random legal policy | N=1 | M=4 | M minus N |
 |---|---:|---:|---:|
@@ -101,4 +124,4 @@ Commit `1c093cc95a5b95c6b7bcdf97ddf91311e645eb38` adds a timer around the actual
 
 The denominator is differenced metered `collect_episode` wall time for three completed games. These bounds cover the listed scopes, which include allocation and copy work. A cache hit still has lookup, invalidation and verification costs. The inclusive select-and-record median was 62.01% on the typed build and contains the observation and tensor-copy rows. Meter overhead was +8.76% median on collector wall (range -30.99% to +15.08%) and -3.00% median on the raw driver (range -42.75% to +40.49%). Negative pairs show the limits of wall-time differencing at this scale.
 
-The existing Burn goldfish outcome and ordered-priority prefix tests and the legacy 16-game seeded async rollout golden passed (3/3). The unchanged test sources were linked against the original clean release library. The async golden verifies pinned batch membership, episode traces, substep counts and outcomes. Desktop claims were released. The linux/aarch64 Callgrind alternative remains contingent on signed release of the Mac and fresh resource admission.
+The existing Burn goldfish outcome and ordered-priority prefix tests and the legacy 16-game seeded async rollout golden passed (3/3). The unchanged test sources were linked against the original clean release library. The async golden verifies pinned batch membership, episode traces, substep counts and outcomes. Desktop claims were released.
