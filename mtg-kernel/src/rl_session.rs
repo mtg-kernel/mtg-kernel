@@ -17418,7 +17418,19 @@ mod tests {
     }
 
     #[test]
+    fn flat_action_slice_round_trips_native_highway_robbery_cost_target() {
+        highway_robbery_cost_target_flat_action(true);
+    }
+
+    #[test]
     fn flat_action_slice_encodes_and_consumes_detached_highway_robbery_cost_target() {
+        highway_robbery_cost_target_flat_action(false);
+    }
+
+    /// `native` restores the resolver's own output through serde. Otherwise
+    /// the in-memory encoder sees the older detached layout, which a restore
+    /// refuses because the spell has lost its row.
+    fn highway_robbery_cost_target_flat_action(native: bool) {
         use crate::engine::{self, Action};
 
         let forest = card_id_by_name("Forest").unwrap();
@@ -17505,42 +17517,80 @@ mod tests {
             selected_types.card_types(),
             vec![crate::card_def::CardType::Sorcery]
         );
-        assert!(state.stack.is_empty());
+        if native {
+            // The resolver keeps the spell's own row while the land is chosen.
+            let row = state.stack.last().expect("the resolving spell row");
+            assert_eq!(row.kind, crate::state::StackItemKind::Spell);
+            assert_eq!(row.source, source);
+            assert_eq!(state.stack.len(), 1);
+        } else {
+            // Explicit legacy-layout support primitive: detach only the genuine
+            // resolving row. Its paid finalized origin and native continuation
+            // remain unchanged, so departure still has selected-form authority.
+            let detached = state.stack.pop().expect("actual resolving spell row");
+            assert_eq!(detached.source, source);
+            assert!(detached.v4.source_contract.is_some());
+            assert!(state.stack.is_empty());
+            assert_eq!(
+                crate::source_type_hexproof_v1::current_types(&state, source).unwrap(),
+                selected_types
+            );
+            // Without its row, the selected form comes only from the paid origin.
+            let mut missing_form = state.clone();
+            missing_form
+                .objects
+                .get_mut(source)
+                .v4
+                .spell_cast_origin
+                .as_mut()
+                .unwrap()
+                .finalized_method = None;
+            assert!(crate::source_type_hexproof_v1::current_types(&missing_form, source).is_err());
+        }
         assert_eq!(state.objects.get(source).zone, Zone::Stack);
-        let mut missing_form = state.clone();
-        missing_form
-            .objects
-            .get_mut(source)
-            .v4
-            .spell_cast_origin
-            .as_mut()
-            .unwrap()
-            .finalized_method = None;
-        assert!(crate::source_type_hexproof_v1::current_types(&missing_form, source).is_err());
 
         let encoded_state = serde_json::to_vec(&state).unwrap();
-        let mut forged = state.clone();
-        forged
-            .engine
-            .pending_optional_cost_sacrifice
-            .as_mut()
-            .unwrap()
-            .then = EffectOp::Sequence(Vec::new());
-        let mut forged: GameState =
-            serde_json::from_slice(&serde_json::to_vec(&forged).unwrap()).unwrap();
-        assert!(
-            engine::step(&mut forged, Action::ChooseCostTarget(first_land))
-                .unwrap_err()
-                .contains("changed its printed payment or effect")
-        );
-        assert!(matches!(
-            engine::advance_until_decision(&mut forged),
-            Decision::Halted { mechanic: crate::engine::UnsupportedMechanic::InvalidEffectContinuation, source: actual }
-                if actual == source
-        ));
+        if native {
+            let mut forged = state.clone();
+            forged
+                .engine
+                .pending_optional_cost_sacrifice
+                .as_mut()
+                .unwrap()
+                .then = EffectOp::Sequence(Vec::new());
+            let mut forged: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&forged).unwrap()).unwrap();
+            assert!(
+                engine::step(&mut forged, Action::ChooseCostTarget(first_land))
+                    .unwrap_err()
+                    .contains("changed its printed payment or effect")
+            );
+            assert!(matches!(
+                engine::advance_until_decision(&mut forged),
+                Decision::Halted { mechanic: crate::engine::UnsupportedMechanic::InvalidEffectContinuation, source: actual }
+                    if actual == source
+            ));
+        } else {
+            // A restore refuses the detached layout before its first choice.
+            let mut restored: GameState = serde_json::from_slice(&encoded_state).unwrap();
+            assert!(
+                engine::step(&mut restored, Action::ChooseCostTarget(first_land))
+                    .unwrap_err()
+                    .contains("lost its resolving spell row")
+            );
+            assert!(matches!(
+                engine::advance_until_decision(&mut restored),
+                Decision::Halted { mechanic: crate::engine::UnsupportedMechanic::InvalidEffectContinuation, source: actual }
+                    if actual == source
+            ));
+        }
 
         let mut session = FastActorSessionV1::reset_with_limits(82_120, 41_120, 256, 32_768);
-        session.state = serde_json::from_slice(&encoded_state).unwrap();
+        session.state = if native {
+            serde_json::from_slice(&encoded_state).unwrap()
+        } else {
+            state
+        };
         session.surface = PolicySurfaceV5::new();
         session.environment_revision = 0;
         session.policy_step_count = 0;
@@ -17595,6 +17645,13 @@ mod tests {
                 && object.zone == flat_zone_v1(Zone::Stack)
         }));
 
+        if native {
+            session
+                .consume_current_flat_action_slice_v1(encoded.binding, 0)
+                .unwrap();
+            assert_highway_robbery_sacrifice_paid(&session, source, first_land, second_land);
+            return;
+        }
         let mut mismatched = session.clone();
         mismatched
             .state
@@ -17629,6 +17686,15 @@ mod tests {
         session
             .consume_current_flat_action_slice_v1(encoded.binding, 0)
             .unwrap();
+        assert_highway_robbery_sacrifice_paid(&session, source, first_land, second_land);
+    }
+
+    fn assert_highway_robbery_sacrifice_paid(
+        session: &FastActorSessionV1,
+        source: ObjectId,
+        first_land: ObjectId,
+        second_land: ObjectId,
+    ) {
         assert_eq!(
             session.state.players[0].hand.len(),
             2,
@@ -17636,6 +17702,7 @@ mod tests {
         );
         assert_eq!(session.state.objects.get(source).zone, Zone::Graveyard);
         assert!(session.state.players[0].graveyard.contains(&source));
+        assert!(!session.state.stack.iter().any(|row| row.source == source));
         assert!(
             !session.state.players[0].battlefield.contains(&first_land)
                 ^ !session.state.players[0].battlefield.contains(&second_land)

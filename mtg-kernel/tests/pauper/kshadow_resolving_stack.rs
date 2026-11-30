@@ -79,10 +79,6 @@ fn assert_resolving_on_stack(state: &GameState, spell: ObjectId) {
         state.stack.iter().any(|item| item.source == spell),
         "the resolving spell stays on the stack"
     );
-    assert_public_resolving_spell(state, spell);
-}
-
-fn assert_public_resolving_spell(state: &GameState, spell: ObjectId) {
     for observer in [PlayerId::P0, PlayerId::P1] {
         let observation = observe_v2(state, &HarnessSurfaceV2::new(), observer, 0)
             .expect("observation while the resolution waits");
@@ -152,18 +148,14 @@ fn highway_robbery_stays_on_the_stack_while_its_optional_cost_is_chosen() {
             next_nonpriority(&mut state),
             Decision::ChooseOptionalCost { .. }
         ));
-        assert_eq!(state.objects.get(robbery).zone, Zone::Stack);
-        assert!(!state.stack.iter().any(|item| item.source == robbery));
-        assert_public_resolving_spell(&state, robbery);
+        assert_resolving_on_stack(&state, robbery);
         engine::step(&mut state, Action::ChooseOptionalCost(choice)).unwrap();
         if choice == OptionalCostChoice::Discard {
             let Decision::Discard { choices, .. } = engine::advance_until_decision(&mut state)
             else {
                 panic!("Highway Robbery's discard sub-cost")
             };
-            assert_eq!(state.objects.get(robbery).zone, Zone::Stack);
-            assert!(!state.stack.iter().any(|item| item.source == robbery));
-            assert_public_resolving_spell(&state, robbery);
+            assert_resolving_on_stack(&state, robbery);
             engine::step(&mut state, Action::Discard(choices[..1].to_vec())).unwrap();
         }
         assert_resolution_finished(&mut state, robbery);

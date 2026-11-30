@@ -5320,22 +5320,23 @@ fn has_current_physical_cast_evidence(
 }
 
 #[derive(Clone, Copy)]
-enum DetachedSpellResumeV1<'a> {
+enum OptionalCostSpellResumeV1<'a> {
     Optional(&'a PendingOptionalCost),
     Sacrifice(&'a PendingOptionalCostSacrifice),
     Discard(&'a PendingDiscard),
 }
 
-/// The older standalone in-resolution menus carry the departure themselves.
-/// All other native resolution menus retain the spell row or a replay origin.
-fn detached_spell_resume_v1(
+/// The older standalone in-resolution menus carry the spell's deferred
+/// departure themselves. The native resolver keeps that spell's row on the
+/// stack until the departure, as other resolution menus do.
+fn optional_cost_spell_resume_v1(
     state: &GameState,
-) -> Result<Option<(ObjectId, Zone, DetachedSpellResumeV1<'_>)>, (ObjectId, String)> {
+) -> Result<Option<(ObjectId, Zone, OptionalCostSpellResumeV1<'_>)>, (ObjectId, String)> {
     let engine = &state.engine;
     let optional = engine.pending_optional_cost.as_ref().and_then(|pending| {
         pending
             .spell_resume
-            .map(|(spell, zone)| (spell, zone, DetachedSpellResumeV1::Optional(pending)))
+            .map(|(spell, zone)| (spell, zone, OptionalCostSpellResumeV1::Optional(pending)))
     });
     let sacrifice = engine
         .pending_optional_cost_sacrifice
@@ -5343,7 +5344,7 @@ fn detached_spell_resume_v1(
         .and_then(|pending| {
             pending
                 .spell_resume
-                .map(|(spell, zone)| (spell, zone, DetachedSpellResumeV1::Sacrifice(pending)))
+                .map(|(spell, zone)| (spell, zone, OptionalCostSpellResumeV1::Sacrifice(pending)))
         });
     let discard = engine.pending_discard.as_ref().and_then(|pending| {
         let DiscardResume::FinishOptionalCost {
@@ -5353,7 +5354,7 @@ fn detached_spell_resume_v1(
         else {
             return None;
         };
-        Some((spell, zone, DetachedSpellResumeV1::Discard(pending)))
+        Some((spell, zone, OptionalCostSpellResumeV1::Discard(pending)))
     });
     let mut resumes = [optional, sacrifice, discard].into_iter().flatten();
     let Some((spell, zone, resume)) = resumes.next() else {
@@ -5362,7 +5363,7 @@ fn detached_spell_resume_v1(
     if resumes.next().is_some() {
         return Err((
             spell,
-            "detached spell has competing resolution owners".into(),
+            "optional-cost resolution has competing owners".into(),
         ));
     }
     Ok(Some((spell, zone, resume)))
@@ -5457,27 +5458,50 @@ fn ceased_prepare_cast_v1(
     Ok(true)
 }
 
-fn validate_detached_spell_resume_v1(
+/// Authenticates the spell an optional-cost continuation will move once its
+/// resolution finishes. The native resolver records the offer and keeps the
+/// spell's own row on the stack, so a restore must show both. A row from
+/// before resolution, or a spell without its row, cannot claim the offer.
+fn validate_optional_cost_spell_resume_v1(
     state: &GameState,
     object: ObjectId,
-    source: &crate::state::GameObject,
     to_zone: Zone,
-    resume: DetachedSpellResumeV1<'_>,
-) -> Result<StackItem, String> {
+    resume: OptionalCostSpellResumeV1<'_>,
+) -> Result<(), String> {
+    let source = state
+        .objects
+        .try_get(object)
+        .ok_or("optional-cost resolution lost its spell")?;
+    let mut rows = state.stack.iter().filter(|row| row.source == object);
+    let (Some(item), None) = (rows.next(), rows.next()) else {
+        return Err("optional-cost resolution lost its resolving spell row".into());
+    };
     if source.zone != Zone::Stack
         || source.spell_copy_origin.is_some()
-        || object_in_any_zone_list(state, object)
+        || item.kind != StackItemKind::Spell
+        || item.is_copy
     {
-        return Err("detached resolution does not hold an independent physical spell".into());
+        return Err("optional-cost resolution does not hold a physical spell".into());
     }
+    validate_spell_stack_source(state, item)?;
 
     let method = source
         .v4
         .spell_cast_origin
         .and_then(|origin| origin.finalized_method)
-        .ok_or("detached spell lost its finalized cast origin")?;
-    let receipt = detached_cast_publication_v1(state, object)?;
+        .ok_or("resolving spell lost its finalized cast origin")?;
+    let cast_at = current_spell_cast_marker(state, object)
+        .ok_or("resolving spell lost its current cast marker")?;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = cast_at
+        .checked_sub(1)
+        .and_then(|at| state.engine.event_history.get(at))
+    else {
+        return Err("resolving spell lost its cast identity receipt".into());
+    };
     let stack_item_id = receipt.stack_item_id;
+    if stack_item_id == StackItemId::default() || item.v4.stack_item_id != stack_item_id {
+        return Err("resolving spell row does not own its cast receipt".into());
+    }
     let mut offers = state
         .engine
         .event_history
@@ -5493,55 +5517,32 @@ fn validate_detached_spell_resume_v1(
         .is_none_or(|at| (at as u64) <= receipt.spell_cast_history_index)
         || offers.next().is_some()
     {
-        return Err("detached spell lost its native resolution cost offer".into());
+        return Err("resolving spell lost its native resolution cost offer".into());
     }
 
     let def = card_def::CARD_DEFS
         .get(usize::from(source.card_def))
-        .ok_or("detached spell lost its printing")?;
-    // A standalone detached layout has no retained modal selection or
-    // targets. The supported, definition-owned programs have neither.
-    if def.target_spec != TargetSpec::None
-        || def.mode2.is_some()
-        || def.mode3.is_some()
-        || !def.additional_modes.is_empty()
-        || matches!(method, CastMethodV4::Omen | CastMethodV4::Bestow)
-    {
-        return Err("detached resolution lost its selected spell program".into());
+        .ok_or("resolving spell lost its printing")?;
+    // The retained row keeps its authenticated mode and targets, so the
+    // printed mode it resolved is the one `resolve_top_of_stack` selected.
+    // Omen and Bestow forms never defer an instant or sorcery departure.
+    if matches!(method, CastMethodV4::Omen | CastMethodV4::Bestow) {
+        return Err("optional-cost resolution lost its selected spell program".into());
     }
     let program = def
-        .printed_mode_effect(0)
-        .ok_or("detached spell has no printed program")?;
+        .printed_mode_effect(item.mode_chosen)
+        .ok_or("resolving spell has no printed program")?;
     let instruction = final_printed_instruction_v1(&program);
     let caster = source.controller;
-    let item = StackItem {
-        kind: StackItemKind::Spell,
-        source: object,
-        controller: caster,
-        targets: Vec::new(),
-        is_copy: false,
-        inline_effect: None,
-        discarded: Vec::new(),
-        is_flashback: method == CastMethodV4::Flashback,
-        mode_chosen: 0,
-        madness_offer: false,
-        kicked: false,
-        v4: StackStateV4 {
-            source_contract: Some(StackSourceContractV4::capture(state, object, method)),
-            stack_item_id,
-            target_spec: Some(def.target_spec),
-            ..StackStateV4::spell(method)
-        },
-    };
-    if !matches!(plan_spell_departure(state, &item, Zone::Graveyard)?,
+    if !matches!(plan_spell_departure(state, item, Zone::Graveyard)?,
         SpellDeparture::Move { to_zone: expected, .. } if expected == to_zone)
     {
-        return Err("detached spell continuation changed its departure".into());
+        return Err("resolving spell continuation changed its departure".into());
     }
 
     let valid = match (resume, instruction) {
         (
-            DetachedSpellResumeV1::Optional(pending),
+            OptionalCostSpellResumeV1::Optional(pending),
             Some(EffectOp::MayPayCostThen {
                 discard,
                 sacrifice_lands,
@@ -5572,7 +5573,7 @@ fn validate_detached_spell_resume_v1(
                     || pending.return_permanent_payable)
         }
         (
-            DetachedSpellResumeV1::Sacrifice(pending),
+            OptionalCostSpellResumeV1::Sacrifice(pending),
             Some(EffectOp::MayPayCostThen {
                 sacrifice_lands,
                 then,
@@ -5591,53 +5592,38 @@ fn validate_detached_spell_resume_v1(
                         && sacrificeable_lands(caster, state, &[]).contains(pick)
                 })
         }
-        (DetachedSpellResumeV1::Discard(pending), printed) => match (&pending.resume, printed) {
-            (
-                DiscardResume::FinishOptionalCost {
-                    source,
-                    controller,
-                    then,
-                    ..
-                },
-                Some(EffectOp::MayPayCostThen {
-                    discard,
-                    then: expected,
-                    ..
-                }),
-            ) => {
-                *source == object
-                    && *controller == caster
-                    && pending.player == caster
-                    && *discard != 0
-                    && pending.count == u32::from(*discard)
-                    && state.players[caster.index()].hand.len() >= usize::from(*discard)
-                    && then == expected
+        (OptionalCostSpellResumeV1::Discard(pending), printed) => {
+            match (&pending.resume, printed) {
+                (
+                    DiscardResume::FinishOptionalCost {
+                        source,
+                        controller,
+                        then,
+                        ..
+                    },
+                    Some(EffectOp::MayPayCostThen {
+                        discard,
+                        then: expected,
+                        ..
+                    }),
+                ) => {
+                    *source == object
+                        && *controller == caster
+                        && pending.player == caster
+                        && *discard != 0
+                        && pending.count == u32::from(*discard)
+                        && state.players[caster.index()].hand.len() >= usize::from(*discard)
+                        && then == expected
+                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
         _ => false,
     };
     if !valid {
-        return Err("detached spell continuation changed its printed payment or effect".into());
+        return Err("resolving spell continuation changed its printed payment or effect".into());
     }
-    Ok(item)
-}
-
-/// The optional-cost continuation owns the resolving spell while the stack
-/// row is suspended. Public views still report that spell on the stack.
-pub(crate) fn detached_optional_cost_spell_v1(
-    state: &GameState,
-) -> Result<Option<StackItem>, (ObjectId, String)> {
-    let Some((object, zone, resume)) = detached_spell_resume_v1(state)? else {
-        return Ok(None);
-    };
-    let source = state
-        .objects
-        .try_get(object)
-        .ok_or_else(|| (object, "detached spell source is absent".into()))?;
-    validate_detached_spell_resume_v1(state, object, source, zone, resume)
-        .map(Some)
-        .map_err(|error| (object, error))
+    Ok(())
 }
 
 /// Check deserialized spells before the first decision or state mutation.
@@ -5668,7 +5654,10 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         }
     }
 
-    let optional_owner = detached_optional_cost_spell_v1(state)?.map(|item| item.source);
+    if let Some((object, to_zone, resume)) = optional_cost_spell_resume_v1(state)? {
+        validate_optional_cost_spell_resume_v1(state, object, to_zone, resume)
+            .map_err(|error| (object, error))?;
+    }
 
     for (object, source) in state.objects.iter() {
         if source.zone != Zone::Stack {
@@ -5692,10 +5681,6 @@ pub(crate) fn validate_restored_cast_receipts_v1(
                 continue;
             }
         }
-        if optional_owner == Some(object) {
-            continue;
-        }
-
         // A replay-owned intermediate scene can suspend while its spell
         // is detached. The owning route authenticates the scene against
         // the original operation before exposing or accepting its choice.
@@ -26348,7 +26333,7 @@ fn keep_ability_on_stack_until_discarded(state: &mut GameState, item: &StackItem
 }
 
 /// 608.2 / 608.2n: a spell whose resolution waits on a player's choice (its
-/// own discard) is still resolving and stays on
+/// own discard, or a "you may pay" cost) is still resolving and stays on
 /// the stack until the deferred move to its post-resolution zone, which
 /// removes it from `state.stack` with the rest of the zone change
 /// (`event::remove_from_zone`). Putting the popped item back keeps the card
@@ -27708,6 +27693,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                 .push(CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
                     stack_item_id: item.v4.stack_item_id,
                 });
+            keep_spell_on_stack_until_resolved(state, item);
         } else {
             if finish_resolved_stack_item(state, &item).is_err() {
                 state.engine.halted =
@@ -41630,14 +41616,41 @@ mod tests {
         );
     }
 
-    fn serde_detached_spell(state: &GameState, spell: ObjectId) -> GameState {
-        assert_eq!(state.objects.get(spell).zone, Zone::Stack);
-        assert!(!state.stack.iter().any(|row| row.source == spell));
+    fn serde_round_trip(state: &GameState) -> GameState {
         serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
     }
 
+    /// Round-trips the resolver's own output: the resolving spell keeps
+    /// exactly one row on the stack while its resolution waits on a choice.
+    fn serde_resolving_spell(state: &GameState, spell: ObjectId) -> GameState {
+        assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+        assert_eq!(
+            state.stack.iter().filter(|row| row.source == spell).count(),
+            1
+        );
+        serde_round_trip(state)
+    }
+
+    /// Removes the resolving spell's top row, keeping the card on the stack.
+    fn serde_rowless_spell(state: &GameState, spell: ObjectId) -> GameState {
+        let mut state = state.clone();
+        let row = state.stack.pop().expect("the resolving spell row");
+        assert_eq!(row.kind, StackItemKind::Spell);
+        assert_eq!(row.source, spell);
+        assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+        serde_round_trip(&state)
+    }
+
+    fn assert_restore_halts(state: &mut GameState, source: ObjectId) {
+        assert!(matches!(
+            advance_until_decision(state),
+            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source: actual }
+                if actual == source
+        ));
+    }
+
     #[test]
-    fn cast_receipt_restore_round_trips_detached_optional_and_discard_costs() {
+    fn cast_receipt_restore_round_trips_native_optional_and_discard_costs() {
         let mut state = ready_game_in_main1(2);
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         let discard = put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
@@ -41651,22 +41664,30 @@ mod tests {
         let cast_id = state.stack.last().unwrap().v4.stack_item_id;
         let offer = pass_until_stack_resolves(&mut state);
         assert!(matches!(offer, Decision::ChooseOptionalCost { .. }));
+        // The resolver records the offer and keeps the spell's own row.
+        let row = state.stack.last().unwrap();
+        assert_eq!((row.source, row.v4.stack_item_id), (robbery, cast_id));
 
+        // A row from before resolution cannot claim the offer.
         early.engine.pending_optional_cost = state.engine.pending_optional_cost.clone();
-        let mut retained = serde_json::from_slice(&serde_json::to_vec(&early).unwrap()).unwrap();
-        assert!(matches!(
-            advance_until_decision(&mut retained),
-            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
-                if source == robbery
-        ));
-        assert_eq!(early.stack.pop().unwrap().source, robbery);
-        let mut early = serde_detached_spell(&early, robbery);
+        let mut early = serde_resolving_spell(&early, robbery);
         assert!(step(
-            &mut early,
+            &mut early.clone(),
             Action::ChooseOptionalCost(OptionalCostChoice::Decline)
         )
         .unwrap_err()
         .contains("lost its native resolution cost offer"));
+        assert_restore_halts(&mut early, robbery);
+
+        // Nor can the native offer once its spell has lost the row.
+        let mut rowless = serde_rowless_spell(&state, robbery);
+        assert!(step(
+            &mut rowless.clone(),
+            Action::ChooseOptionalCost(OptionalCostChoice::Decline)
+        )
+        .unwrap_err()
+        .contains("lost its resolving spell row"));
+        assert_restore_halts(&mut rowless, robbery);
 
         let mut legacy = state.clone();
         let history = &mut legacy.engine.event_history;
@@ -41676,14 +41697,13 @@ mod tests {
                 if *stack_item_id == cast_id)
         });
         assert_eq!(history.len() + 1, before);
-        let mut legacy = serde_detached_spell(&legacy, robbery);
-        // Pin the legacy continuation projection without feature-dependent
+        let mut legacy = serde_resolving_spell(&legacy, robbery);
+        // Pin the offer-less continuation projection without feature-dependent
         // catalog IDs or unrelated snapshot fields.
-        let publication = detached_cast_publication_v1(&legacy, robbery).unwrap();
         let pending = legacy.engine.pending_optional_cost.as_ref().unwrap();
         let projection = serde_json::json!([
             legacy.objects.get(robbery).name,
-            publication.stack_item_id == cast_id,
+            legacy.stack.last().unwrap().v4.stack_item_id == cast_id,
             legacy.stack.len(),
             pending
                 .spell_resume
@@ -41697,17 +41717,13 @@ mod tests {
         ]);
         assert_eq!(
             projection,
-            serde_json::json!(["Highway Robbery", true, 0, [true, "Graveyard"], 1, 1, false]),
+            serde_json::json!(["Highway Robbery", true, 1, [true, "Graveyard"], 1, 1, false]),
         );
-        assert!(matches!(
-            advance_until_decision(&mut legacy),
-            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
-                if source == robbery
-        ));
+        assert_restore_halts(&mut legacy, robbery);
 
-        let mut detached = serde_detached_spell(&state, robbery);
-        assert_eq!(advance_until_decision(&mut detached), offer);
-        let mut sacrifice = detached.clone();
+        let mut native = serde_resolving_spell(&state, robbery);
+        assert_eq!(advance_until_decision(&mut native), offer);
+        let mut sacrifice = native.clone();
         step(
             &mut sacrifice,
             Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
@@ -41718,17 +41734,19 @@ mod tests {
             panic!("expected a native land sacrifice choice");
         };
         let picked = candidates[0];
-        let mut sacrifice = serde_detached_spell(&sacrifice, robbery);
+        let mut sacrifice = serde_resolving_spell(&sacrifice, robbery);
         assert_eq!(advance_until_decision(&mut sacrifice), choice);
         step(&mut sacrifice, Action::ChooseCostTarget(picked)).unwrap();
         advance_until_decision(&mut sacrifice);
         assert_eq!(sacrifice.players[0].graveyard, [picked, robbery]);
+        assert!(!sacrifice.stack.iter().any(|row| row.source == robbery));
         step(
-            &mut detached,
+            &mut native,
             Action::ChooseOptionalCost(OptionalCostChoice::Decline),
         )
         .unwrap();
-        assert_eq!(detached.objects.get(robbery).zone, Zone::Graveyard);
+        assert_eq!(native.objects.get(robbery).zone, Zone::Graveyard);
+        assert!(!native.stack.iter().any(|row| row.source == robbery));
 
         step(
             &mut state,
@@ -41741,19 +41759,70 @@ mod tests {
         for card in state.players[0].hand.iter().copied() {
             event::propose_and_commit(&mut unpaid, ProposedEvent::zone_change(card, Zone::Exile));
         }
-        let mut unpaid = serde_detached_spell(&unpaid, robbery);
+        let mut unpaid = serde_resolving_spell(&unpaid, robbery);
         assert!(step(&mut unpaid, Action::Discard(Vec::new()))
             .unwrap_err()
             .contains("changed its printed payment or effect"));
-        assert!(matches!(
-            advance_until_decision(&mut unpaid),
-            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
-                if source == robbery
-        ));
-        let mut detached = serde_detached_spell(&state, robbery);
-        assert_eq!(advance_until_decision(&mut detached), choice);
-        step(&mut detached, Action::Discard(vec![discard])).unwrap();
-        assert_eq!(detached.players[0].graveyard, [discard, robbery]);
+        assert_restore_halts(&mut unpaid, robbery);
+        let mut native = serde_resolving_spell(&state, robbery);
+        assert_eq!(advance_until_decision(&mut native), choice);
+        step(&mut native, Action::Discard(vec![discard])).unwrap();
+        assert_eq!(native.players[0].graveyard, [discard, robbery]);
+        assert!(!native.stack.iter().any(|row| row.source == robbery));
+    }
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn cast_receipt_restore_round_trips_a_targeted_optional_cost_spell() {
+        let mut state = ready_game_in_main1(6);
+        let blast = put_in_hand(&mut state, PlayerId::P0, "Incinerating Blast");
+        let discard = put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
+        put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        let victim = put_on_battlefield(&mut state, PlayerId::P1, "Myr Enforcer");
+        step(&mut state, Action::CastSpell(blast)).unwrap();
+        step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+        let offer = pass_until_stack_resolves(&mut state);
+        assert!(matches!(offer, Decision::ChooseOptionalCost { .. }));
+        let row = state.stack.last().unwrap();
+        assert_eq!(row.source, blast);
+        assert_eq!(row.targets, [Target::Object(victim)]);
+
+        // The retained row keeps its targets, so its printed program and
+        // payment still authenticate after a restore.
+        let mut restored = serde_resolving_spell(&state, blast);
+        assert_eq!(advance_until_decision(&mut restored), offer);
+        step(
+            &mut restored,
+            Action::ChooseOptionalCost(OptionalCostChoice::Discard),
+        )
+        .unwrap();
+        let choice = advance_until_decision(&mut restored);
+        assert!(matches!(choice, Decision::Discard { count: 1, .. }));
+        let mut restored = serde_resolving_spell(&restored, blast);
+        assert_eq!(advance_until_decision(&mut restored), choice);
+        step(&mut restored, Action::Discard(vec![discard])).unwrap();
+        assert_eq!(restored.objects.get(blast).zone, Zone::Graveyard);
+        assert!(!restored.stack.iter().any(|row| row.source == blast));
+        assert_eq!(restored.players[0].graveyard, [discard, blast]);
+
+        let mut forged = state.clone();
+        forged
+            .engine
+            .pending_optional_cost
+            .as_mut()
+            .unwrap()
+            .discard = 2;
+        let mut forged = serde_resolving_spell(&forged, blast);
+        assert!(step(
+            &mut forged.clone(),
+            Action::ChooseOptionalCost(OptionalCostChoice::Discard)
+        )
+        .unwrap_err()
+        .contains("changed its printed payment or effect"));
+        assert_restore_halts(&mut forged, blast);
     }
 
     #[test]
@@ -41777,8 +41846,7 @@ mod tests {
                 to_zone: Zone::Graveyard,
             },
         });
-        assert_eq!(early.stack.pop().unwrap().source, looting);
-        let mut early = serde_detached_spell(&early, looting);
+        let mut early = serde_rowless_spell(&early, looting);
         assert!(step(&mut early, Action::Discard(vec![first, second]))
             .unwrap_err()
             .contains("physical stack source has no spell row"));
