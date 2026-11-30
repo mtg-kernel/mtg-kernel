@@ -525,10 +525,11 @@ fn corpse_dance_exile_triggers(state: &mut GameState, triggers: &mut Vec<Pending
         .map(|eternal| std::mem::take(&mut eternal.c5c.dance_exiles))
         .unwrap_or_default();
     for (creature, controller) in records {
-        if !link_live_in(state, creature, Zone::Battlefield) {
+        if !crate::state::battlefield_incarnation_holds(state, creature) {
             continue;
         }
         let mut source = AbilitySourceContractV4::capture(state, creature.object);
+        source.zone = Zone::Battlefield;
         source.controller = controller;
         triggers.push(crate::eternal_cards_v1::delayed_trigger(
             source,
@@ -556,7 +557,7 @@ fn prune(state: &mut GameState) {
         .dance_exiles
         .iter()
         .copied()
-        .filter(|&(link, _)| link_live_in(state, link, Zone::Battlefield))
+        .filter(|&(link, _)| crate::state::battlefield_incarnation_holds(state, link))
         .collect::<Vec<_>>();
     let instant_casts = c5c
         .instant_casts

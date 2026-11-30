@@ -46,6 +46,8 @@ pub struct PhasedOutV1 {
     /// of it) has lifelink.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lifelink: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deathtouch: bool,
 }
 
 // A record without attachment facts hashes exactly as before they existed.
@@ -63,6 +65,9 @@ impl Hash for PhasedOutV1 {
         }
         if self.lifelink {
             b"phased-out-lifelink/v1".hash(state);
+        }
+        if self.deathtouch {
+            b"phased-out-deathtouch/v1".hash(state);
         }
     }
 }
@@ -87,6 +92,32 @@ pub(crate) fn phase_out(state: &mut GameState, object: ObjectId) {
     if state.objects.get(object).zone != Zone::Battlefield || phased_out(state, object) {
         return;
     }
+    // Read damage characteristics in the complete pre-phase battlefield.
+    // Moving any member first can remove a continuous effect on another.
+    let mut group = vec![(object, None)];
+    let mut visited = std::collections::HashSet::from([object]);
+    let mut hosts = vec![object];
+    while let Some(host) = hosts.pop() {
+        let link = live_link(state, host);
+        for &id in &state.objects.get(host).attachments {
+            if state.objects.get(id).zone == Zone::Battlefield && visited.insert(id) {
+                group.push((id, Some(link)));
+                hosts.push(id);
+            }
+        }
+    }
+    let group = group
+        .into_iter()
+        .map(|(id, with)| {
+            let keyword = |value| crate::engine::has_effective_keyword(state, id, value);
+            (
+                id,
+                with,
+                keyword(crate::card_def::Keywords::LIFELINK),
+                keyword(crate::card_def::Keywords::DEATHTOUCH),
+            )
+        })
+        .collect::<Vec<_>>();
     // 702.26i: while phased out it is attached to nothing.
     let attached_to = state.objects.get(object).v4.attached_to;
     if let Some(host) = attached_to {
@@ -99,18 +130,9 @@ pub(crate) fn phase_out(state: &mut GameState, object: ObjectId) {
         }
         state.objects.get_mut(object).v4.attached_to = None;
     }
-    phase_out_one(state, object, None, attached_to);
-    // 702.26g, 702.26h: everything attached phases out indirectly only.
-    let mut hosts = vec![object];
-    while let Some(host) = hosts.pop() {
-        let link = live_link(state, host);
-        let attached = state.objects.get(host).attachments.clone();
-        for id in attached {
-            if state.objects.get(id).zone == Zone::Battlefield {
-                phase_out_one(state, id, Some(link), None);
-                hosts.push(id);
-            }
-        }
+    for (id, with, lifelink, deathtouch) in group {
+        let attached = if id == object { attached_to } else { None };
+        phase_out_one(state, id, with, attached, lifelink, deathtouch);
     }
 }
 
@@ -119,16 +141,11 @@ fn phase_out_one(
     id: ObjectId,
     with: Option<ObjectLinkV4>,
     attached_to: Option<ObjectLinkV4>,
+    lifelink: bool,
+    deathtouch: bool,
 ) {
-    let live = state.objects.get(id);
-    if live.zone != Zone::Battlefield {
-        return;
-    }
-    let controller = live.controller;
+    let controller = state.objects.get(id).controller;
     let link = live_link(state, id);
-    // Read while it and its attachments are still on the battlefield.
-    let lifelink =
-        crate::engine::has_effective_keyword(state, id, crate::card_def::Keywords::LIFELINK);
     for seat in [PlayerId::P0, PlayerId::P1] {
         state.players[seat.index()]
             .battlefield
@@ -142,6 +159,7 @@ fn phase_out_one(
         with,
         attached_to,
         lifelink,
+        deathtouch,
     });
 }
 
@@ -165,6 +183,49 @@ pub(crate) fn last_known_lifelink(state: &GameState, object: ObjectId) -> Option
         .map(|phased| phased.lifelink)
 }
 
+/// Last known deathtouch for damage dealt by a phased-out permanent.
+pub(crate) fn last_known_deathtouch(state: &GameState, object: ObjectId) -> Option<bool> {
+    read_state(state)?
+        .phased_out
+        .iter()
+        .find(|phased| phased.object.object == object && phased.holds(state))
+        .map(|phased| phased.deathtouch)
+}
+
+/// An indirect record and the ordinary attachment relation are two views of
+/// the same link. A direct record carries no live attachment to a host.
+pub(crate) fn validate_attachment_bindings(state: &GameState) -> Result<(), ObjectId> {
+    let Some(e5a) = read_state(state) else {
+        return Ok(());
+    };
+    for row in e5a.phased_out.iter().filter(|row| row.holds(state)) {
+        let id = row.object.object;
+        let live = state.objects.get(id);
+        if row.with != live.v4.attached_to
+            || row.with.is_some_and(|host| {
+                row.attached_to.is_some()
+                    || e5a
+                        .phased_out
+                        .iter()
+                        .filter(|candidate| candidate.object == host && candidate.holds(state))
+                        .count()
+                        != 1
+                    || state
+                        .objects
+                        .get(host.object)
+                        .attachments
+                        .iter()
+                        .filter(|&&attachment| attachment == id)
+                        .count()
+                        != 1
+            })
+        {
+            return Err(id);
+        }
+    }
+    Ok(())
+}
+
 /// Whether any permanent is phased out.
 pub(crate) fn any(state: &GameState) -> bool {
     read_state(state).is_some_and(|e5a| e5a.phased_out.iter().any(|phased| phased.holds(state)))
@@ -186,6 +247,13 @@ pub(crate) fn records(state: &GameState) -> Vec<PhasedOutV1> {
 /// their control phase in, each with the permanents that phased out
 /// indirectly with it.
 pub(crate) fn phase_in(state: &mut GameState, player: PlayerId) {
+    if let Err(source) = validate_attachment_bindings(state) {
+        state.engine.halted = Some((
+            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+            source,
+        ));
+        return;
+    }
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return;
     };
@@ -196,14 +264,18 @@ pub(crate) fn phase_in(state: &mut GameState, player: PlayerId) {
         .into_iter()
         .partition(|phased| phased.with.is_none() && phased.controller == player);
     eternal.e5a.phased_out = rest;
+    let mut reattachments = Vec::new();
     for phased in mine {
         let returned = phase_in_one(state, phased, player);
-        if returned {
-            if let Some(host) = phased.attached_to {
-                reattach(state, phased.object, host);
-            }
+        if let Some(host) = phased.attached_to.filter(|_| returned) {
+            reattachments.push((phased.object, host));
         }
         phase_in_attached(state, phased.object, returned);
+    }
+    // Phase-in is simultaneous. Restore direct links after every scheduled
+    // host and its indirect children have returned.
+    for (attachment, host) in reattachments {
+        reattach(state, attachment, host);
     }
     // A Shapeshifter that phases in reads its controller's graveyard again.
     let _ = crate::full_text_v1::donor_refusal_at(
@@ -416,6 +488,160 @@ mod tests {
                 assert_eq!(state.objects.get(creature).attachments, vec![spear]);
             }
         }
+    }
+
+    #[test]
+    fn direct_attachment_and_host_reattach_on_their_shared_untap() {
+        let mut state = game();
+        let creature = put(&mut state, PlayerId::P0, "Glaring Fleshraker");
+        let spear = put(&mut state, PlayerId::P0, "Shadowspear");
+        attach(&mut state, spear, creature);
+        phase_out(&mut state, spear);
+        phase_out(&mut state, creature);
+        phase_in(&mut state, PlayerId::P0);
+        assert_eq!(
+            state.objects.get(spear).v4.attached_to,
+            Some(live_link(&state, creature))
+        );
+        state.validate_attachment_relations().unwrap();
+    }
+
+    #[test]
+    fn mixed_controller_restore_requires_the_indirect_link() {
+        let mut state = game();
+        let creature = put(&mut state, PlayerId::P0, "Glaring Fleshraker");
+        let aura = put(&mut state, PlayerId::P1, "Lifelink");
+        attach(&mut state, aura, creature);
+        phase_out(&mut state, creature);
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        restored.validate_attachment_relations().unwrap();
+        e5a_state(&mut restored)
+            .phased_out
+            .iter_mut()
+            .find(|row| row.object.object == aura)
+            .unwrap()
+            .with = None;
+        assert_eq!(restored.validate_attachment_relations(), Err(aura));
+        phase_in(&mut restored, PlayerId::P1);
+        assert!(phased_out(&restored, aura));
+    }
+
+    #[test]
+    fn dark_depths_retains_ice_counters_while_phased_out() {
+        let mut state = game();
+        let depths = put(&mut state, PlayerId::P0, "Dark Depths");
+        let host = live_link(&state, depths);
+        e5a_state(&mut state);
+        state
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .e7a
+            .ice_counters
+            .push((host, 10));
+        phase_out(&mut state, depths);
+        crate::eternal_legacy_e7a_v1::delayed_triggers(&mut state, &[]);
+        phase_in(&mut state, PlayerId::P0);
+        crate::eternal_legacy_e7a_v1::delayed_triggers(&mut state, &[]);
+        assert_eq!(
+            state.eternal_v1.as_ref().unwrap().e7a.ice_counters,
+            vec![(host, 10)]
+        );
+        assert!(state.stack.is_empty());
+    }
+
+    #[test]
+    fn phased_out_corpse_dance_and_breach_triggers_are_due_once() {
+        let mut state = game();
+        let creature = put(&mut state, PlayerId::P0, "Glaring Fleshraker");
+        let host = live_link(&state, creature);
+        e5a_state(&mut state);
+        let eternal = state.eternal_v1.as_mut().unwrap();
+        eternal.c5c.dance_exiles.push((host, PlayerId::P0));
+        eternal.c9c.breach_sacrifices.push((host, PlayerId::P0));
+        phase_out(&mut state, creature);
+        assert!(crate::eternal_cube_c5c_v1::delayed_triggers(&mut state, &[]).is_empty());
+
+        let end = crate::event::CommittedEvent::BeginningEndStep {
+            active_player: PlayerId::P1,
+            creature_died_this_turn: false,
+        };
+        {
+            let corpse = crate::eternal_cube_c5c_v1::delayed_triggers(
+                &mut state,
+                std::slice::from_ref(&end),
+            );
+            let breach = crate::eternal_cube_c9c_v1::delayed_triggers(
+                &mut state,
+                std::slice::from_ref(&end),
+            );
+            assert_eq!((corpse.len(), breach.len()), (1, 1));
+            for trigger in corpse.into_iter().chain(breach) {
+                let binding = trigger.source_contract.unwrap();
+                assert_eq!(binding.source, creature);
+                assert_eq!(binding.zone, Zone::Battlefield);
+                assert_eq!(binding.zone_change_count, host.zone_change_count);
+            }
+        }
+        phase_in(&mut state, PlayerId::P0);
+        assert!(crate::eternal_cube_c5c_v1::delayed_triggers(
+            &mut state,
+            std::slice::from_ref(&end)
+        )
+        .is_empty());
+        assert!(crate::eternal_cube_c9c_v1::delayed_triggers(
+            &mut state,
+            std::slice::from_ref(&end)
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn unearth_exile_is_not_queued_again_after_phase_in() {
+        use crate::effect::EffectOp;
+        use crate::event::{self, CommittedEvent, ProposedEvent};
+        let mut state = game();
+        let creature = put(&mut state, PlayerId::P0, "Phyrexian Dragon Engine");
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(creature, Zone::Graveyard),
+        );
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(creature, Zone::Battlefield),
+        );
+        state.objects.get_mut(creature).v4.unearthed_v1 = true;
+        state.engine.event_log.clear();
+        phase_out(&mut state, creature);
+        let end = CommittedEvent::BeginningEndStep {
+            active_player: PlayerId::P0,
+            creature_died_this_turn: false,
+        };
+        let due = |state: &mut GameState| {
+            state.engine.event_history.push(end.clone());
+            state.engine.event_log.push(end.clone());
+            crate::trigger::collect_and_process(state)
+                .into_iter()
+                .filter_map(|trigger| {
+                    if let EffectOp::WarpExileBoundObject { object } = trigger.effect {
+                        Some(object)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = due(&mut state);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].object, creature);
+        assert_eq!(first[0].expected_zone, Zone::Battlefield);
+        phase_in(&mut state, PlayerId::P0);
+        assert!(
+            state.objects.get(creature).v4.unearthed_v1,
+            "the leave-the-battlefield replacement still applies"
+        );
+        assert!(due(&mut state).is_empty());
     }
 
     /// A half-phased attachment pair (one end phased out, the other not) is

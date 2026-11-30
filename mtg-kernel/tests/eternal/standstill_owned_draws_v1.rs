@@ -857,6 +857,19 @@ fn released_copied_standstill_keeps_the_remaining_offer() {
         if legal_targets == [Target::Object(jace)])
     );
     assert_eq!(zone(&state, thug), Zone::Hand);
+    let mut snapshot = serde_json::to_value(&state).unwrap();
+    let history = snapshot["engine"]["event_history"].as_array_mut().unwrap();
+    let offer = history
+        .iter()
+        .position(|row| row.get("ResolutionDrawChoiceOfferedV1").is_some())
+        .expect("the reloaded Standstill keeps its offered count");
+    history.remove(offer);
+    let stripped = serde_json::from_value(snapshot).unwrap();
+    assert!(
+        mtg_kernel::effect::validate_pending_effect_choice(&stripped)
+            .unwrap_err()
+            .contains("lost its original replacement offer")
+    );
     state = restored(&state);
     act(&mut state, Action::FinishEffectSelection);
     settled(&mut state);

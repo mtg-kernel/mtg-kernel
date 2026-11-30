@@ -465,7 +465,7 @@ fn curator_exile_effect(ctx: &ExecCtx, state: &mut GameState) {
         zone_change_count: contract.zone_change_count,
     };
     event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
-    if !link_live_in(state, curator, Zone::Battlefield)
+    if !crate::state::battlefield_incarnation_holds(state, curator)
         || state
             .objects
             .try_get(card)
