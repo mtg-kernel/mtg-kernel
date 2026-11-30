@@ -317,6 +317,9 @@ pub(crate) struct LearnerWeights {
     offsets: Vec<i64>,
 }
 
+use super::archived_timing_v1 as timing;
+use timing::Phase;
+
 impl LearnerWeights {
     pub(crate) fn refresh(
         &mut self,
@@ -364,20 +367,24 @@ impl LearnerWeights {
         if tensors.len() != TENSORS {
             return Err(format!("learner requires {TENSORS} tensors"));
         }
+        let packing = timing::host(Phase::HostPack);
         let (forward, layout, torch, offsets) = layouts(tensors);
         let reverse: Vec<_> = (0..LAYERS).map(|l| offsets[1 + 2 * l]).collect();
+        drop(packing);
         let e = |error| format!("weight upload: {error:?}");
         let stream = &device.stream;
-        Ok(Self {
-            model: Net8DeviceModelV1 {
-                params: stream.clone_htod(&forward).map_err(e)?,
-                layout: stream.clone_htod(&layout).map_err(e)?,
-                layout_host: layout,
-                dims: DimsV1::of_config_v1(&config),
-            },
-            torch: stream.clone_htod(&torch).map_err(e)?,
-            layout: stream.clone_htod(&reverse).map_err(e)?,
-            offsets,
+        timing::on_stream(stream, Phase::Upload, || {
+            Ok(Self {
+                model: Net8DeviceModelV1 {
+                    params: stream.clone_htod(&forward).map_err(e)?,
+                    layout: stream.clone_htod(&layout).map_err(e)?,
+                    layout_host: layout,
+                    dims: DimsV1::of_config_v1(&config),
+                },
+                torch: stream.clone_htod(&torch).map_err(e)?,
+                layout: stream.clone_htod(&reverse).map_err(e)?,
+                offsets,
+            })
         })
     }
 }
@@ -395,6 +402,7 @@ pub(crate) fn device_gradients(
     let stream = &device.stream;
     let e =
         |what: &'static str| move |error: cudarc::driver::DriverError| format!("{what}: {error:?}");
+    let packing = timing::host(Phase::HostPack);
     // Forward with the tape kept; its outputs must be the CPU tape's bits.
     let mut batch = PackedBatchV1::default();
     for substep in substeps {
@@ -408,6 +416,7 @@ pub(crate) fn device_gradients(
                 }
             })?;
     }
+    drop(packing);
     let torch_offsets = &weights.offsets;
     // Everything this update allocates, against what the device has free
     // (another process, such as the inference service, may hold the rest).
@@ -448,6 +457,7 @@ pub(crate) fn device_gradients(
         &batch,
         &mut buffers.forward,
     )?;
+    let verify = timing::host(Phase::Verify);
     for (index, (output, substep)) in outputs.iter().zip(substeps).enumerate() {
         let same = output.value.to_bits() == substep.value.to_bits()
             && output.logits.len() == substep.logits.len()
@@ -463,6 +473,8 @@ pub(crate) fn device_gradients(
         }
     }
 
+    drop(verify);
+    let packing = timing::host(Phase::HostPack);
     // The logits' and value's gradients at the forward's offsets.
     let mut d_logits = vec![0f32; batch.logits_len];
     let mut d_values = vec![0f32; substeps.len()];
@@ -485,10 +497,17 @@ pub(crate) fn device_gradients(
         grad_offsets.push(grad_len);
         grad_len += grad(shape, &dims, h).len;
     }
+    drop(packing);
     ensure(device, &mut buffers.grad_scratch, grad_len as usize)?;
-    let d_logits_device = stream.clone_htod(&d_logits).map_err(e("upload"))?;
-    let d_values_device = stream.clone_htod(&d_values).map_err(e("upload"))?;
-    let grad_offsets_device = stream.clone_htod(&grad_offsets).map_err(e("upload"))?;
+    let (d_logits_device, d_values_device, grad_offsets_device) =
+        timing::on_stream(stream, Phase::Upload, || {
+            Ok::<_, cudarc::driver::DriverError>((
+                stream.clone_htod(&d_logits)?,
+                stream.clone_htod(&d_values)?,
+                stream.clone_htod(&grad_offsets)?,
+            ))
+        })
+        .map_err(e("upload"))?;
     let forward_buffers = &buffers.forward;
     let requests = forward_buffers.requests.as_ref().expect("forward ran");
     let floats = forward_buffers.floats.as_ref().expect("forward ran");
@@ -517,7 +536,8 @@ pub(crate) fn device_gradients(
         };
         // SAFETY: descriptors, tape and gradient scratch were sized by the
         // same arithmetic as the kernel's carving.
-        unsafe { launch.launch(config) }.map_err(e("reverse launch"))?;
+        timing::on_stream(stream, Phase::Backward, || unsafe { launch.launch(config) })
+            .map_err(e("reverse launch"))?;
     }
 
     // Phase B terms per layer, substeps in visiting order.
@@ -636,7 +656,8 @@ pub(crate) fn device_gradients(
         let k = tensors[1 + 2 * layer].len() / n;
         let flat: Vec<i64> = layer_terms.iter().flatten().copied().collect();
         buffers.uploaded += 8 * flat.len() as u64;
-        let terms_device = stream.clone_htod(&flat).map_err(e("upload"))?;
+        let terms_device = timing::on_stream(stream, Phase::Upload, || stream.clone_htod(&flat))
+            .map_err(e("upload"))?;
         let (nterms, n_i, k_i) = (layer_terms.len() as i32, n as i32, k as i32);
         // The scorer's output bias adds its rows in reverse (`linear_backward_into`).
         let reverse = i32::from(layer == 13);
@@ -663,7 +684,8 @@ pub(crate) fn device_gradients(
             shared_mem_bytes: 0,
         };
         // SAFETY: every term addresses rows inside the uploaded buffers.
-        unsafe { launch.launch(config) }.map_err(e("phase B launch"))?;
+        timing::on_stream(stream, Phase::Backward, || unsafe { launch.launch(config) })
+            .map_err(e("phase B launch"))?;
     }
 
     // Card embedding: touched tokens ascending, occurrences in visiting order.
@@ -680,9 +702,15 @@ pub(crate) fn device_gradients(
         starts.push(occurrences.len() as i32);
         let offsets: Vec<i64> = occurrences.iter().map(|&(_, at)| at).collect();
         buffers.uploaded += 4 * (tokens.len() + starts.len()) as u64 + 8 * offsets.len() as u64;
-        let tokens_device = stream.clone_htod(&tokens).map_err(e("upload"))?;
-        let starts_device = stream.clone_htod(&starts).map_err(e("upload"))?;
-        let offsets_device = stream.clone_htod(&offsets).map_err(e("upload"))?;
+        let (tokens_device, starts_device, offsets_device) =
+            timing::on_stream(stream, Phase::Upload, || {
+                Ok::<_, cudarc::driver::DriverError>((
+                    stream.clone_htod(&tokens)?,
+                    stream.clone_htod(&starts)?,
+                    stream.clone_htod(&offsets)?,
+                ))
+            })
+            .map_err(e("upload"))?;
         let (ntokens, emb_i) = (tokens.len() as i32, dims.embedding_dim);
         let mut launch = stream.launch_builder(&device.net8_embedding_grad);
         launch
@@ -700,7 +728,8 @@ pub(crate) fn device_gradients(
             shared_mem_bytes: 0,
         };
         // SAFETY: tokens are validated card ids; offsets lie in the scratch.
-        unsafe { launch.launch(config) }.map_err(e("embedding launch"))?;
+        timing::on_stream(stream, Phase::Backward, || unsafe { launch.launch(config) })
+            .map_err(e("embedding launch"))?;
     }
     Ok(gradients)
 }

@@ -66,6 +66,8 @@ pub fn inference_receipt_v1() -> Option<serde_json::Value> {
 pub use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::install as install_arithmetic_v2;
 pub(crate) use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::installed as arithmetic_v2_installed;
 
+pub(crate) mod archived_timing_v1;
+
 pub fn arithmetic_v2_receipt() -> Option<serde_json::Value> {
     crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::receipt()
 }

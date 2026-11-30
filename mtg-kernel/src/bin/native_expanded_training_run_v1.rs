@@ -405,6 +405,17 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     }
     let command: ExpandedTrainingCommandV1 =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if std::env::var_os("MTG_ARCHIVED_LEARNER_AFTER_SHA").is_some() {
+        install_arithmetic_device(
+            ordinal.ok_or("archived learner timing needs an explicit GPU ordinal")?,
+        )?;
+        let result = diagnose_fixed_tree_v1(command, options)?;
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|error| error.to_string())?
+        );
+        return Ok(());
+    }
     let reference = if let Some(device) = ordinal {
         let control = diagnose_fixed_tree_v1(command.clone(), options)?;
         install_arithmetic_device(device)?;

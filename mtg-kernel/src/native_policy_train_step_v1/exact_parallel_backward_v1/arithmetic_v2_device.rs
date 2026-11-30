@@ -14,18 +14,27 @@ use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
+use crate::gpu_exact_v1::archived_timing_v1 as timing;
+use timing::Phase;
+
 const LEAF: usize = super::super::FIXED_TREE_CHUNK_ROWS_V1;
 const PANEL: usize = 8 * LEAF;
 static DEVICE: OnceLock<Mutex<Device>> = OnceLock::new();
 
 pub(crate) fn installed() -> bool {
     DEVICE.get().is_some()
+        && (std::env::var_os("MTG_ARCHIVED_LEARNER_AFTER_SHA").is_none() || timing::enabled())
 }
 
 pub fn install(ordinal: usize) -> Result<(), String> {
     let context = CudaContext::new(ordinal).map_err(err)?;
     context.set_blocking_synchronize().map_err(err)?;
     let stream = context.default_stream();
+    let uuid = context.uuid().map_err(err)?.bytes.map(|byte| byte as u8);
+    if let Some(expected) = std::env::var_os("MTG_ARCHIVED_LEARNER_DEVICE_UUID") {
+        ensure_uuid_v1(&uuid, &expected)?;
+    }
+    eprintln!("ARITHMETIC_V2_CUDA_UUID {}", cuda_uuid_v1(&uuid));
     let ptx = compile_ptx_with_opts(
         include_str!("arithmetic_v2.cu"),
         CompileOptions {
@@ -57,6 +66,29 @@ pub fn install(ordinal: usize) -> Result<(), String> {
     DEVICE
         .set(Mutex::new(device))
         .map_err(|_| "an arithmetic v2 device is already installed".into())
+}
+
+fn cuda_uuid_v1(uuid: &[u8; 16]) -> String {
+    let hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "GPU-{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn ensure_uuid_v1(uuid: &[u8; 16], expected: &std::ffi::OsStr) -> Result<(), String> {
+    if expected == std::ffi::OsStr::new(&cuda_uuid_v1(uuid)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "archived learner CUDA context has unexpected UUID {}",
+            cuda_uuid_v1(uuid)
+        ))
+    }
 }
 
 fn err(error: impl std::fmt::Debug) -> String {
@@ -350,6 +382,7 @@ pub(in crate::native_policy_train_step_v1) fn portable_backward(
     value_coefficient: f32,
     config: NativePolicyValueModelConfigV1,
 ) -> BackwardResultV1 {
+    let pack = timing::host(Phase::HostPack);
     let math = TrainingMathV1::PortableV1;
     let mut gauge = ScorerBiasGaugeAccumulatorV1::for_math_v1(math);
     let mut deltas = Vec::new();
@@ -403,6 +436,7 @@ pub(in crate::native_policy_train_step_v1) fn portable_backward(
         })
         .collect();
     let tensors: Vec<_> = parameters.iter().map(|p| p.values.as_slice()).collect();
+    drop(pack);
     let mut d = DEVICE
         .get()
         .expect("installed")
@@ -464,14 +498,14 @@ pub(in crate::native_policy_train_step_v1) fn portable_backward(
         let n =
             u32::try_from(left.len()).map_err(|_| NativePolicyTrainErrorV1::ParameterManifest)?;
         // SAFETY: every node has the same validated flat parameter layout.
-        unsafe {
+        timing::on_stream(stream, Phase::Backward, || unsafe {
             stream
                 .launch_builder(add_nodes)
                 .arg(&mut left)
                 .arg(right)
                 .arg(&n)
                 .launch(LaunchConfig::for_num_elems(n))
-        }
+        })
         .map_err(|e| failed(err(e)))?;
         Ok(left)
     };
@@ -496,7 +530,8 @@ pub(in crate::native_policy_train_step_v1) fn portable_backward(
     let first = nodes.next().expect("nonempty batch");
     let root = nodes.try_fold(first, |right, left| join(left, &right))?;
     *downloaded += 4 * root.len() as u64;
-    let values = stream.clone_dtoh(&root).map_err(|e| failed(err(e)))?;
+    let values = timing::on_stream(stream, Phase::Download, || stream.clone_dtoh(&root))
+        .map_err(|e| failed(err(e)))?;
     let mut at = 0;
     let gradients = tensors
         .iter()
@@ -569,28 +604,36 @@ pub(in crate::native_policy_train_step_v1) fn update(
     let mut state = match d.state.take() {
         Some((resident_key, values)) if resident_key == key => values,
         _ => {
-            let packed: Vec<_> = rows().flatten().copied().collect();
+            let packed: Vec<_> = {
+                let _pack = timing::host(Phase::HostPack);
+                rows().flatten().copied().collect()
+            };
             d.restored_states += 1;
             d.uploaded += 4 * packed.len() as u64;
-            stream.clone_htod(&packed).map_err(failure)?
+            timing::on_stream(&stream, Phase::Upload, || stream.clone_htod(&packed))
+                .map_err(failure)?
         }
     };
+    let pack = timing::host(Phase::HostPack);
     let rest: Vec<_> = rest.iter().flatten().copied().collect();
     let n = u32::try_from(rest.len()).map_err(|_| NativePolicyTrainErrorV1::ParameterManifest)?;
     let bias = parameters[..SCORER_SECOND_BIAS]
         .iter()
         .map(|p| p.values.len() as u32)
         .sum::<u32>();
-    let rest = stream.clone_htod(&rest).map_err(failure)?;
-    let other = announcement
-        .map(|(_, a)| a.iter().flatten().copied().collect::<Vec<_>>())
-        .map(|a| stream.clone_htod(&a))
-        .transpose()
-        .map_err(failure)?;
+    let other = announcement.map(|(_, a)| a.iter().flatten().copied().collect::<Vec<_>>());
+    drop(pack);
+    let (rest, other) = timing::on_stream(&stream, Phase::Upload, || {
+        Ok::<_, cudarc::driver::DriverError>((
+            stream.clone_htod(&rest)?,
+            other.map(|a| stream.clone_htod(&a)).transpose()?,
+        ))
+    })
+    .map_err(failure)?;
     let split = u32::from(other.is_some());
     let scale = announcement.map_or(0.0, |(s, _)| *s);
     // SAFETY: each item owns the same index in three validated equally sized sections.
-    unsafe {
+    timing::on_stream(&stream, Phase::Adam, || unsafe {
         stream
             .launch_builder(&d.adam)
             .arg(&mut state)
@@ -607,9 +650,11 @@ pub(in crate::native_policy_train_step_v1) fn update(
             .arg(&bias)
             .arg(&anchor)
             .launch(LaunchConfig::for_num_elems(n))
-    }
+    })
     .map_err(failure)?;
-    let packed = stream.clone_dtoh(&state).map_err(failure)?;
+    let packed = timing::on_stream(&stream, Phase::Download, || stream.clone_dtoh(&state))
+        .map_err(failure)?;
+    let verify = timing::host(Phase::Verify);
     let mut next = parameters.to_vec();
     let mut m = Vec::with_capacity(next.len());
     let mut v = Vec::with_capacity(next.len());
@@ -627,6 +672,7 @@ pub(in crate::native_policy_train_step_v1) fn update(
             .map(|p| p.values.as_slice())
             .chain(m.iter().chain(&v).map(Vec::as_slice)),
     );
+    drop(verify);
     let Device {
         network, transpose, ..
     } = &mut *d;

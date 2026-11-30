@@ -476,6 +476,21 @@ pub(super) fn measure_v1(
         (1..=MAX_THREADS_V1).contains(&threads),
         "fixed-tree diagnostic threads must be in 1..=32",
     )?;
+    #[cfg(feature = "gpu-exact-v1")]
+    if std::env::var_os("MTG_ARCHIVED_LEARNER_AFTER_SHA").is_some() {
+        return measure_archived_v1(
+            options,
+            state,
+            generation,
+            groups,
+            value_targets,
+            advantages,
+            value_coefficient,
+            learning_rate,
+            batch,
+            threads,
+        );
+    }
     let floor = options.relative_floor;
     // Interleaved, so drift in the machine's load reaches every measurement.
     let mut plan = vec![(ModeV1::Sequential, threads), (ModeV1::FixedTree, threads)];
@@ -686,3 +701,122 @@ pub(super) fn measure_v1(
 
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "gpu-exact-v1")]
+#[allow(clippy::too_many_arguments)]
+fn measure_archived_v1(
+    options: &FixedTreeDiagnosticOptionsV1,
+    state: &NativePolicyValueTrainStateV1,
+    generation: FreshLineageGenerationV1,
+    groups: &[NativePolicyPhysicalDecisionV1<'_>],
+    value_targets: &[f32],
+    advantages: &[f32],
+    value_coefficient: f32,
+    learning_rate: f32,
+    batch: PreparedBatchV1,
+    threads: usize,
+) -> Result<Value, String> {
+    use crate::gpu_exact_v1::{archived_timing_v1, arithmetic_v2_receipt};
+    use crate::training_math_v1::TrainingMathV1;
+
+    ensure(batch.episodes == 120, "archived learner timing needs B120")?;
+    ensure(
+        state.training_math_v1() == TrainingMathV1::PlatformLibm,
+        "archived predecessor must replay platform math",
+    )?;
+    let expected_after = std::env::var("MTG_ARCHIVED_LEARNER_AFTER_SHA").map_err(err)?;
+    let mut portable = state.clone();
+    portable.set_training_math_v1(TrainingMathV1::PortableV1);
+    let before = hex(&portable.state_sha256_v1().map_err(err)?);
+    ensure(
+        before == batch.before_state_sha256,
+        "portable learner clone changed the predecessor bits",
+    )?;
+    let order = [0, 1, 2, 2, 1, 0];
+    let labels = ["cpu_v1_sequential", "cpu_v2_portable", "gpu_v2_portable"];
+    let mut samples = Vec::new();
+    let mut v2_reference = None;
+    // One full warm-up of each arm before the mirrored timing order.
+    for (turn, arm) in [0, 1, 2]
+        .into_iter()
+        .chain(order.repeat(options.repeats))
+        .enumerate()
+    {
+        let warmup = turn < 3;
+        // First bracket measures whole-step wall with device tracing off.
+        // A second bracket reports phase samples for the same inputs.
+        let trace = !warmup && (turn - 3) / order.len() % 2 == 1;
+        let input = if arm == 0 { state } else { &portable };
+        let mode = if arm == 0 {
+            ModeV1::Sequential
+        } else {
+            ModeV1::FixedTree
+        };
+        let run_step = || {
+            step_v1(
+                mode,
+                threads,
+                input,
+                generation,
+                groups,
+                value_targets,
+                advantages,
+                value_coefficient,
+                learning_rate,
+            )
+        };
+        let (stepped, device_phases) = if arm == 2 {
+            archived_timing_v1::run(trace, run_step)?
+        } else {
+            (run_step(), Value::Null)
+        };
+        let (result, after, seconds, capture) = stepped?;
+        let verify = std::time::Instant::now();
+        let sha = hex(&after.state_sha256_v1().map_err(err)?);
+        if arm == 0 {
+            ensure(
+                sha == expected_after,
+                "CPU v1 successor differs from archive",
+            )?;
+        } else if let Some((expected_sha, expected_result, expected_capture)) = &v2_reference {
+            ensure(
+                &sha == expected_sha && &result == expected_result && &capture == expected_capture,
+                "CPU and GPU v2 results differ",
+            )?;
+        } else {
+            v2_reference = Some((sha.clone(), result, capture));
+        }
+        let verified = verify.elapsed().as_secs_f64();
+        if !warmup {
+            samples.push(serde_json::json!({
+                "arm": labels[arm],
+                "instrumented": trace,
+                "after_state_sha256": sha,
+                "learner_wall_s": seconds.step,
+                "setup_validation_s": seconds.setup_validation,
+                "forward_loss_inclusive_s": seconds.forward_loss,
+                "backward_gauge_inclusive_s": seconds.backward_gauge,
+                "adam_inclusive_s": seconds.adam_math,
+                "finalization_s": seconds.finalization,
+                "full_state_hash_and_comparison_s": verified,
+                "device_phases": device_phases,
+            }));
+        }
+    }
+    let cuda = arithmetic_v2_receipt().ok_or("GPU arm did not install a device")?;
+    ensure(
+        cuda["adam_updates"].as_u64().is_some_and(|n| n > 0),
+        "GPU performed no updates",
+    )?;
+    Ok(serde_json::json!({
+        "schema": "mtg-kernel-archived-b120-learner-timing/v1",
+        "episodes": batch.episodes,
+        "before_state_sha256": batch.before_state_sha256,
+        "v1_expected_after_state_sha256": expected_after,
+        "input_read_s": batch.input_read_seconds,
+        "behavior_replay_s": batch.behavior_replay_seconds,
+        "threads": threads,
+        "cpu_gpu_v2_same_bits": true,
+        "cuda": cuda,
+        "samples": samples,
+    }))
+}

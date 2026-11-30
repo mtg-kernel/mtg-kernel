@@ -589,6 +589,9 @@ fn forward_v2_enqueued(
 }
 
 /// v1: one launch per model slot present.
+use super::archived_timing_v1 as timing;
+use timing::Phase;
+
 fn forward_v1(
     device: &ExactDeviceV1,
     models: &[&Net8DeviceModelV1],
@@ -607,16 +610,20 @@ fn forward_v1(
     let floats = buffers.floats.as_mut().expect("ensured");
     let ints = buffers.ints.as_mut().expect("ensured");
     let upload = |e| format!("{DEVICE_ERROR_PREFIX_V1}upload: {e:?}");
-    if !batch.floats.is_empty() {
-        stream
-            .memcpy_htod(&batch.floats, &mut floats.slice_mut(..batch.floats.len()))
-            .map_err(upload)?;
-    }
-    if !batch.ints.is_empty() {
-        stream
-            .memcpy_htod(&batch.ints, &mut ints.slice_mut(..batch.ints.len()))
-            .map_err(upload)?;
-    }
+    timing::on_stream(stream, Phase::Upload, || {
+        if !batch.floats.is_empty() {
+            stream
+                .memcpy_htod(&batch.floats, &mut floats.slice_mut(..batch.floats.len()))
+                .map_err(upload)?;
+        }
+        if !batch.ints.is_empty() {
+            stream
+                .memcpy_htod(&batch.ints, &mut ints.slice_mut(..batch.ints.len()))
+                .map_err(upload)?;
+        }
+        Ok(())
+    })?;
+    let packing = timing::host(Phase::HostPack);
     // One launch per model: descriptors are uploaded grouped by slot (a
     // stable sort), and each descriptor carries its own output offsets, so
     // replies still come back in packing order.
@@ -626,9 +633,11 @@ fn forward_v1(
     for &i in &order {
         sorted.extend_from_slice(&batch.requests[i * R_FIELDS..(i + 1) * R_FIELDS]);
     }
-    stream
-        .memcpy_htod(&sorted, &mut requests.slice_mut(..sorted.len()))
-        .map_err(upload)?;
+    drop(packing);
+    timing::on_stream(stream, Phase::Upload, || {
+        stream.memcpy_htod(&sorted, &mut requests.slice_mut(..sorted.len()))
+    })
+    .map_err(upload)?;
     let scratch = buffers.scratch.as_mut().expect("ensured");
     let logits = buffers.logits.as_mut().expect("ensured");
     let values = buffers.values.as_mut().expect("ensured");
@@ -661,21 +670,23 @@ fn forward_v1(
         };
         // SAFETY: every descriptor's offsets lie inside the uploaded buffers
         // and the scratch, logits and values sized by `push_v1`.
-        unsafe { launch.launch(config) }
+        timing::on_stream(stream, Phase::Forward, || unsafe { launch.launch(config) })
             .map_err(|e| format!("{DEVICE_ERROR_PREFIX_V1}forward launch: {e:?}"))?;
         start = end;
     }
     let mut host_logits = vec![0f32; batch.logits_len];
     let mut host_values = vec![0f32; count];
     let download = |e| format!("{DEVICE_ERROR_PREFIX_V1}download: {e:?}");
-    if batch.logits_len > 0 {
+    timing::on_stream(stream, Phase::Download, || {
+        if batch.logits_len > 0 {
+            stream
+                .memcpy_dtoh(&logits.slice(..batch.logits_len), &mut host_logits)
+                .map_err(download)?;
+        }
         stream
-            .memcpy_dtoh(&logits.slice(..batch.logits_len), &mut host_logits)
-            .map_err(download)?;
-    }
-    stream
-        .memcpy_dtoh(&values.slice(..count), &mut host_values)
-        .map_err(download)?;
+            .memcpy_dtoh(&values.slice(..count), &mut host_values)
+            .map_err(download)
+    })?;
     Ok(batch
         .replies
         .iter()
