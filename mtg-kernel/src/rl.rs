@@ -15075,22 +15075,44 @@ fn private_blockers_context_v2(
 }
 
 fn stack_public_v1(state: &GameState) -> Result<Vec<StackItemPublicV1>> {
-    state
+    let mut stack = state
         .stack
         .iter()
         .enumerate()
-        .map(|(stack_index, item)| stack_item_public_v1(state, stack_index as u32, item))
-        .collect()
+        .map(|(stack_index, item)| {
+            let source = stack_source_ref(state, item)?;
+            stack_item_public_v1(state, stack_index as u32, item, source)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(item) = public_detached_optional_cost_spell(state) {
+        let source = frozen_stack_source_ref(state, &item)?;
+        stack.push(stack_item_public_v1(
+            state,
+            stack.len() as u32,
+            &item,
+            source,
+        )?);
+    }
+    Ok(stack)
+}
+
+fn public_detached_optional_cost_spell(state: &GameState) -> Option<StackItem> {
+    // Add only an authenticated native resolution. The separate pending
+    // context still checks source visibility and binding on its own.
+    crate::engine::detached_optional_cost_spell_v1(state)
+        .ok()
+        .flatten()
 }
 
 fn stack_item_public_v1(
     state: &GameState,
     stack_index: u32,
     item: &StackItem,
+    source: CardStableRefV1,
 ) -> Result<StackItemPublicV1> {
     Ok(StackItemPublicV1 {
         stack_index,
-        source: stack_source_ref(state, item)?,
+        source,
         controller: item.controller.into(),
         targets: stack_target_refs(state, item)?,
         is_trigger_or_ability: item.kind != StackItemKind::Spell,
@@ -15219,7 +15241,7 @@ fn stack_public_conqueror_v49_fake_v50(
         proof.require_state(state)?;
     }
 
-    state
+    let mut stack = state
         .stack
         .iter()
         .enumerate()
@@ -15237,7 +15259,16 @@ fn stack_public_conqueror_v49_fake_v50(
                 conqueror_proof,
             )
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(item) = public_detached_optional_cost_spell(state) {
+        stack.push(stack_item_public_v2_from_frozen(
+            state,
+            acting_player,
+            stack.len() as u32,
+            &item,
+        )?);
+    }
+    Ok(stack)
 }
 
 /// The ordinary projection of one completed stack item (engine tests).

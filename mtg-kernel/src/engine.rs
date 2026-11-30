@@ -5463,7 +5463,7 @@ fn validate_detached_spell_resume_v1(
     source: &crate::state::GameObject,
     to_zone: Zone,
     resume: DetachedSpellResumeV1<'_>,
-) -> Result<(), String> {
+) -> Result<StackItem, String> {
     if source.zone != Zone::Stack
         || source.spell_copy_origin.is_some()
         || object_in_any_zone_list(state, object)
@@ -5620,7 +5620,24 @@ fn validate_detached_spell_resume_v1(
     if !valid {
         return Err("detached spell continuation changed its printed payment or effect".into());
     }
-    Ok(())
+    Ok(item)
+}
+
+/// The optional-cost continuation owns the resolving spell while the stack
+/// row is suspended. Public views still report that spell on the stack.
+pub(crate) fn detached_optional_cost_spell_v1(
+    state: &GameState,
+) -> Result<Option<StackItem>, (ObjectId, String)> {
+    let Some((object, zone, resume)) = detached_spell_resume_v1(state)? else {
+        return Ok(None);
+    };
+    let source = state
+        .objects
+        .try_get(object)
+        .ok_or_else(|| (object, "detached spell source is absent".into()))?;
+    validate_detached_spell_resume_v1(state, object, source, zone, resume)
+        .map(Some)
+        .map_err(|error| (object, error))
 }
 
 /// Check deserialized spells before the first decision or state mutation.
@@ -5651,17 +5668,7 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         }
     }
 
-    let optional_owner = if let Some((object, zone, resume)) = detached_spell_resume_v1(state)? {
-        let source = state
-            .objects
-            .try_get(object)
-            .ok_or_else(|| (object, "detached spell source is absent".into()))?;
-        validate_detached_spell_resume_v1(state, object, source, zone, resume)
-            .map_err(|error| (object, error))?;
-        Some(object)
-    } else {
-        None
-    };
+    let optional_owner = detached_optional_cost_spell_v1(state)?.map(|item| item.source);
 
     for (object, source) in state.objects.iter() {
         if source.zone != Zone::Stack {

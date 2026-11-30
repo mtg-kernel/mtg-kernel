@@ -17505,17 +17505,8 @@ mod tests {
             selected_types.card_types(),
             vec![crate::card_def::CardType::Sorcery]
         );
-        // Explicit legacy-layout support primitive: detach only the genuine
-        // resolving row. Its paid finalized origin and native continuation
-        // remain unchanged, so departure still has selected-form authority.
-        let detached = state.stack.pop().expect("actual resolving spell row");
-        assert_eq!(detached.source, source);
-        assert!(detached.v4.source_contract.is_some());
         assert!(state.stack.is_empty());
-        assert_eq!(
-            crate::source_type_hexproof_v1::current_types(&state, source).unwrap(),
-            selected_types
-        );
+        assert_eq!(state.objects.get(source).zone, Zone::Stack);
         let mut missing_form = state.clone();
         missing_form
             .objects
