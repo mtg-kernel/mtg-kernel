@@ -86,7 +86,7 @@ class SuccessorTests(unittest.TestCase):
         if not path:
             self.skipTest("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT is not set")
         cases = json.loads(Path(path).read_text())
-        self.assertEqual([len(case["legal_actions"]) for case in cases], [256, 255])
+        self.assertEqual([len(case["legal_actions"]) for case in cases], [256, 255, 8, 7])
         for index, case in enumerate(cases):
             encoded = v13.encode_decision(case["observation"], case["legal_actions"])
             for name, expected in case["tensor"].items():
@@ -94,6 +94,47 @@ class SuccessorTests(unittest.TestCase):
                 expected = torch.tensor(expected, dtype=actual.dtype).reshape(actual.shape)
                 self.assertEqual(actual.numpy().tobytes(), expected.numpy().tobytes(),
                                  f"case {index} {name}")
+
+    def test_hidden_trigger_sources_are_authorized_by_position(self):
+        obs, actions = staged(8, [])
+        pending = obs["projection"]["engine_context"]["pending_triggers"]
+        visible = pending[0]["source"]
+        detached = {**visible, "arena_id": 1000}
+        history = obs["extensions"]["historical_public_sources"]
+        for index in (0, 1):
+            pending[index]["source"] = None
+            actions[index]["semantic"]["source"] = detached
+            history.append({"context": {"kind": "pending_trigger", "position": index},
+                            "source": detached, "stack_item_kind": "triggered_ability"})
+
+        encoded = v13.encode_decision(obs, actions)
+        first, second = encoded.action_ref_node_indices[:2].tolist()
+        self.assertNotEqual(first, second)
+        self.assertEqual([first, second], encoded.object_node_ids[-2:].tolist())
+        self.assertEqual(encoded.object_card_ids[first], encoded.object_card_ids[second])
+        self.assertEqual(encoded.edge_source_indices[-2:].tolist(), [first, second])
+
+        bad = copy.deepcopy(actions)
+        bad[0]["semantic"]["source"] = visible
+        with self.assertRaisesRegex(v13.FeatureSchemaError, "exact prefix or occurrence"):
+            v13.encode_decision(obs, bad)
+        bad[0]["semantic"]["source"] = {**detached, "zone_change_count": detached["zone_change_count"] + 1}
+        with self.assertRaisesRegex(v13.FeatureSchemaError, "exact prefix or occurrence"):
+            v13.encode_decision(obs, bad)
+
+        history[1]["context"]["position"] = 0
+        with self.assertRaisesRegex(v13.FeatureSchemaError, "historical pending trigger source position"):
+            v13.encode_decision(obs, actions)
+        history.pop()
+        with self.assertRaisesRegex(v13.FeatureSchemaError, "exact source record"):
+            v13.encode_decision(obs, actions)
+
+    def test_substep_metadata_must_use_integer_types(self):
+        obs, actions = staged(8, [])
+        for key, malformed in (("substep_index", False), ("substep_count", 8.0)):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(v13.FeatureSchemaError, "prefix does not match its decision"):
+                    v13.encode_decision({**obs, key: malformed}, actions)
 
     def test_same_mask_cannot_mix_ordered_prefixes(self):
         obs, actions = staged(8, [5, 0])

@@ -119,6 +119,11 @@ fn fast_at_group(
         let base = session.state.engine.pending_triggers.clone();
         session.state.engine.pending_triggers = (0..32).flat_map(|_| base.clone()).collect();
     }
+    open_group(&mut session, format);
+    session
+}
+
+fn open_group(session: &mut FastActorSessionV1, format: Option<DeckFormatV1>) {
     let mut surface = PolicySurfaceV5::new_for_session();
     if trigger_order_next_gate_v1(format) {
         surface.set_limited40_trigger_order_next_v1();
@@ -130,7 +135,6 @@ fn fast_at_group(
     session.current = None;
     session.terminal = None;
     session.advance_to_decision_or_terminal();
-    session
 }
 
 fn decision(session: &FastActorSessionV1) -> FastActorDecisionV1 {
@@ -399,48 +403,142 @@ fn the_native_scorer_accepts_a_group_of_256_occurrences() {
             tensor.action_features.len(),
             expected as usize * crate::native_flat_tensorizer_v9::schema_v9().action_feature_dim
         );
-        let observation = session.flat_v9_observation_json_v1(d).unwrap();
         if parity_path.is_some() {
-            let legal_actions: Vec<_> = candidates(&session)
-                .iter()
-                .enumerate()
-                .map(|(index, candidate)| {
-                    serde_json::json!({
-                        "schema_version": 5,
-                        "selected_index": index,
-                        "stable_id": format!("legal-action-v5:trigger-parity-{index}"),
-                        "display_text": null,
-                        "semantic": candidate.semantic,
-                    })
-                })
-                .collect();
-            cases.push(serde_json::json!({
-                "observation": observation,
-                "legal_actions": legal_actions,
-                "tensor": {
-                    "state": tensor.state,
-                    "object_features": tensor.object_features,
-                    "object_card_ids": tensor.object_card_ids,
-                    "object_groups": tensor.object_groups,
-                    "object_node_ids": tensor.object_node_ids,
-                    "edge_features": tensor.edge_features,
-                    "edge_source_indices": tensor.edge_source_indices,
-                    "edge_target_indices": tensor.edge_target_indices,
-                    "action_features": tensor.action_features,
-                    "action_ref_features": tensor.action_ref_features,
-                    "action_ref_card_ids": tensor.action_ref_card_ids,
-                    "action_ref_action_indices": tensor.action_ref_action_indices,
-                    "action_ref_node_indices": tensor.action_ref_node_indices,
-                    "pairing_node_indices": pairing,
-                },
-            }));
+            cases.push(parity_case(&session, tensor, pairing));
         }
         session.step(d.episode_id, d.step, selected).unwrap();
     }
     assert_eq!(session.physical_decision_count(), 0);
+    cases.extend(hidden_trigger_parity_cases());
     if let Some(path) = parity_path {
         std::fs::write(path, serde_json::to_vec(&cases).unwrap()).unwrap();
     }
+}
+
+fn hidden_trigger_parity_cases() -> Vec<serde_json::Value> {
+    let format = Some(DeckFormatV1::Limited40V1);
+    let mut session = fast_at_group(ModeV1::CubeV1, format, 6, 2, 16384);
+    let source = session
+        .state
+        .engine
+        .pending_triggers
+        .iter()
+        .map(|trigger| trigger.source)
+        .find(|&source| session.state.objects.get(source).name == "Beast-Kin Ranger")
+        .expect("Beast-Kin Ranger triggers");
+    let positions: Vec<_> = session
+        .state
+        .engine
+        .pending_triggers
+        .iter()
+        .enumerate()
+        .filter_map(|(position, trigger)| (trigger.source == source).then_some(position))
+        .collect();
+    assert_eq!(positions.len(), 2);
+    session.state.players[0]
+        .battlefield
+        .retain(|&card| card != source);
+    let card = session.state.objects.get_mut(source);
+    card.zone = Zone::Library;
+    card.zone_change_count += 1;
+    session.state.players[0].library.push(source);
+    open_group(&mut session, format);
+    session.enable_flat_v9_history_v1().unwrap();
+
+    let visible = (0..8)
+        .find(|position| !positions.contains(position))
+        .unwrap();
+    let mut cases = Vec::new();
+    for expected in [8, 7] {
+        assert_eq!(decision(&session).legal_action_count, expected);
+        let (_, tensor, pairing) = crate::flat_policy_v6::tests::v9_tensors_v1(&session).unwrap();
+        let hidden_nodes: Vec<_> = candidates(&session)
+            .iter()
+            .zip(&tensor.action_ref_node_indices)
+            .filter_map(|(candidate, &node)| match candidate.semantic {
+                ActionSemanticV1::ChooseTriggerOrderNext { trigger_index, .. }
+                    if positions.contains(&trigger_index) =>
+                {
+                    Some(node)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hidden_nodes.len(), 2);
+        assert_ne!(hidden_nodes[0], hidden_nodes[1]);
+        let case = parity_case(&session, tensor, pairing);
+        for &position in &positions {
+            assert!(
+                case["observation"]["projection"]["engine_context"]["pending_triggers"][position]
+                    ["source"]
+                    .is_null()
+            );
+        }
+        cases.push(case);
+        if expected == 8 {
+            pick(&mut session, visible);
+        }
+    }
+    cases
+}
+
+fn parity_case(
+    session: &FastActorSessionV1,
+    tensor: crate::native_flat_tensorizer_v2::NativeFlatDecisionTensorV2,
+    pairing: Vec<i64>,
+) -> serde_json::Value {
+    let d = decision(session);
+    let actor = crate::kernel_native_search_opponent_v1::player_id_v1(d.acting_player);
+    let mut observation = session.flat_v9_observation_json_v1(d).unwrap();
+    let historical = if session.is_cube_v1() {
+        crate::policy_observation_v7::policy_observation_extensions_v7_for_cube_v1(
+            &session.state,
+            actor,
+        )
+    } else {
+        crate::policy_observation_v7::policy_observation_extensions_v7(&session.state, actor)
+    }
+    .unwrap()
+    .historical_public_sources;
+    observation["extensions"]["historical_public_sources"] =
+        serde_json::to_value(historical).unwrap();
+    let legal_actions: Vec<_> = candidates(session)
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let semantic = crate::rl_session::flat_action_v4::frozen_pending_trigger_semantic_v4(
+                &session.state,
+                candidate.semantic.clone(),
+            );
+            serde_json::json!({
+                "schema_version": 5,
+                "selected_index": index,
+                "stable_id": format!("legal-action-v5:trigger-parity-{index}"),
+                "display_text": null,
+                "semantic": semantic,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "observation": observation,
+        "legal_actions": legal_actions,
+        "tensor": {
+            "state": tensor.state,
+            "object_features": tensor.object_features,
+            "object_card_ids": tensor.object_card_ids,
+            "object_groups": tensor.object_groups,
+            "object_node_ids": tensor.object_node_ids,
+            "edge_features": tensor.edge_features,
+            "edge_source_indices": tensor.edge_source_indices,
+            "edge_target_indices": tensor.edge_target_indices,
+            "action_features": tensor.action_features,
+            "action_ref_features": tensor.action_ref_features,
+            "action_ref_card_ids": tensor.action_ref_card_ids,
+            "action_ref_action_indices": tensor.action_ref_action_indices,
+            "action_ref_node_indices": tensor.action_ref_node_indices,
+            "pairing_node_indices": pairing,
+        },
+    })
 }
 
 #[test]

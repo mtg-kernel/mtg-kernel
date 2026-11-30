@@ -45,6 +45,9 @@ def feature_contract_fingerprint() -> str:
         "registry_version": FEATURE_REGISTRY_VERSION,
         "predecessor": predecessor.feature_contract_fingerprint(),
         "staged_trigger_order": _STAGED_ROW.describe(),
+        "hidden_trigger_source": base.HISTORICAL_PUBLIC_SOURCE_V7.describe(),
+        "source_authority": "exact visible source or a frozen pending-trigger record at that position",
+        "substeps": "integer index and count agree with the complete occurrence group",
         "operational": "each action binds the same exact ordered occurrence prefix",
     })
 
@@ -56,13 +59,43 @@ def encoding_contract_fingerprint() -> str:
         "staged_trigger_order": {
             "kind": "order_triggers (26)",
             "reference": "one pending_sources row with occurrence index and prefix length",
+            "hidden_node": "one detached pending-context row per hidden trigger position",
+            "hidden_ordinal": "stack length plus one plus the pending trigger position",
             "remaining": "min(255, pending_count - prefix length)",
             "digest": "choose_trigger_order_next with source, trigger_index, ordered_count, pending_count",
         },
     })
 
 
-def _staged_menu(observation: dict[str, Any], actions: list[dict[str, Any]]) -> tuple[str, int, list[int]]:
+def _pending_trigger_sources(observation: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Validate the producer's frozen records without treating them as live cards."""
+    records = observation["extensions"]["historical_public_sources"]
+    base.ListSpec(base.HISTORICAL_PUBLIC_SOURCE_V7).validate(
+        records, ("observation", "extensions", "historical_public_sources"),
+    )
+    pending = observation["projection"]["engine_context"]["pending_triggers"]
+    actor = observation["acting_player"]
+    hidden = {}
+    previous = -1
+    for record in records:
+        context = record["context"]
+        if context["kind"] != "pending_trigger":
+            if hidden:
+                raise FeatureSchemaError("pending trigger source records must follow other history contexts")
+            continue
+        position = context["position"]
+        if (position <= previous or position >= len(pending)
+                or pending[position]["controller"] != actor or pending[position]["source"] is not None
+                or pending[position]["trigger_kind"] != record["stack_item_kind"]):
+            raise FeatureSchemaError("invalid historical pending trigger source position")
+        hidden[position] = record["source"]
+        previous = position
+    return hidden
+
+
+def _staged_menu(
+    observation: dict[str, Any], actions: list[dict[str, Any]], hidden: dict[int, dict[str, Any]],
+) -> tuple[str, int, list[int], list[dict[str, Any]]]:
     for row in actions:
         _STAGED_ROW.validate(row, ("legal_action",))
     actor = observation["acting_player"]
@@ -73,7 +106,8 @@ def _staged_menu(observation: dict[str, Any], actions: list[dict[str, Any]]) -> 
     if (len(chosen) != len(prefix) or any(index >= count for index in prefix)
             or len(prefix) >= count):
         raise FeatureSchemaError("invalid staged trigger-order prefix")
-    if (observation["substep_index"], observation["substep_count"]) != (len(prefix), count):
+    substeps = (observation["substep_index"], observation["substep_count"])
+    if any(type(value) is not int for value in substeps) or substeps != (len(prefix), count):
         raise FeatureSchemaError("staged trigger-order prefix does not match its decision")
     projection = observation["projection"]
     engine = projection["engine_context"]
@@ -84,6 +118,12 @@ def _staged_menu(observation: dict[str, Any], actions: list[dict[str, Any]]) -> 
         group.append(pending)
     if engine["current_stage"] != "pending_triggers" or len(group) != count:
         raise FeatureSchemaError("staged trigger order lost its pending occurrence group")
+    sources = []
+    for index, pending in enumerate(group):
+        source = hidden.get(index, pending["source"])
+        if source is None:
+            raise FeatureSchemaError("staged trigger order requires each occurrence's exact source record")
+        sources.append(source)
     unchosen = [index for index in range(count) if index not in chosen]
     if len(actions) != len(unchosen):
         raise FeatureSchemaError("staged trigger-order menu does not cover the remaining occurrences")
@@ -95,20 +135,71 @@ def _staged_menu(observation: dict[str, Any], actions: list[dict[str, Any]]) -> 
                 or not stable_id.startswith("legal-action-v5:") or stable_id in ids
                 or semantic["actor"] != actor or semantic["pending_count"] != count
                 or semantic["ordered_prefix"] != prefix or semantic["trigger_index"] != occurrence
-                or (group[occurrence]["source"] is not None
-                    and semantic["source"]["arena_id"] != group[occurrence]["source"]["arena_id"])):
+                or semantic["source"] != sources[occurrence]):
             raise FeatureSchemaError("staged trigger-order action disagrees with its exact prefix or occurrence")
         ids.add(stable_id)
-    return actor, count, prefix
+    return actor, count, prefix, sources
+
+
+def _encode_pending_trigger_nodes(
+    encoded: EncodedDecision, base_obs: dict[str, Any], first_node: int,
+    hidden: dict[int, dict[str, Any]], records: list[dict[str, Any]],
+) -> EncodedDecision:
+    # Rust appends unlinked rows in historical record order, even when two
+    # positions name the same incarnation. The rows claim no live arena ID.
+    actor = base_obs["acting_player"]
+    ordinal_base = len(base_obs["projection"]["stack"]) + 1
+    rows, tokens = [], []
+    for position, source in hidden.items():
+        row, token = base._card_public_features(
+            base._blank_public_from_ref(source, "pending"), actor, ordinal_base + position, "pending",
+        )
+        rows.append(row + [0.0] * predecessor.OBJECT_EXTRA_DIM)
+        tokens.append(token)
+    nodes = torch.arange(first_node, first_node + len(rows), dtype=torch.long)
+
+    ext = base_obs["extensions"]
+    historical_edges = torch.tensor([
+        base._edge_row("pending_context", index, 35)
+        for index in range(len(records) - len(rows), len(records))
+    ], dtype=torch.float32)
+    # Historical context edges precede the Ward extension edges in FlatV9.
+    edge_at = (len(encoded.edge_features) - len(ext.get("queued_ward_payments", []))
+               - int(ext.get("pending_ward_payment") is not None))
+
+    full_obs = {**base_obs, "extensions": {**ext, "historical_public_sources": records}}
+    canonical = base.canonical_observation_v7(full_obs)
+    state = encoded.state.clone()
+    digest_end = len(state) - predecessor.STATE_EXTRA_DIM
+    state[digest_end - base.STATE_HASH_DIM:digest_end] = torch.tensor(
+        base._digest_features("observation-state", canonical, base.STATE_HASH_DIM), dtype=torch.float32,
+    )
+    return replace(
+        encoded, state=state,
+        object_features=torch.cat((encoded.object_features[:first_node], torch.tensor(rows, dtype=torch.float32))),
+        object_card_ids=torch.cat((encoded.object_card_ids[:first_node], torch.tensor(tokens, dtype=torch.long))),
+        object_groups=torch.cat((encoded.object_groups[:first_node], torch.full_like(nodes, base._group_id("pending_context")))),
+        object_node_ids=torch.cat((encoded.object_node_ids[:first_node], nodes)),
+        edge_features=torch.cat((encoded.edge_features[:edge_at], historical_edges, encoded.edge_features[edge_at:])),
+        edge_source_indices=torch.cat((encoded.edge_source_indices[:edge_at], nodes, encoded.edge_source_indices[edge_at:])),
+        edge_target_indices=torch.cat((encoded.edge_target_indices[:edge_at], nodes, encoded.edge_target_indices[edge_at:])),
+    )
 
 
 def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -> EncodedDecision:
-    actor, count, prefix = _staged_menu(observation, actions)
+    hidden = _pending_trigger_sources(observation)
+    actor, count, prefix, sources = _staged_menu(observation, actions, hidden)
     length = len(prefix)
     # The predecessor's presentation check knows only one-step surface menus.
     # Substeps are operational fields. Use its unchanged state/object encoder
     # and the nonselectable pass prototype for the inherited action defaults.
     state_input = {**observation, "substep_index": 0, "substep_count": 1}
+    extensions = observation["extensions"]
+    records = extensions["historical_public_sources"]
+    if hidden:
+        # The frozen validator supports stack and resolving historical
+        # contexts. Only the successor admits detached pending triggers.
+        state_input["extensions"] = {**extensions, "historical_public_sources": records[:-len(hidden)]}
     proto = {"schema_version": 5, "selected_index": 0, "stable_id": "legal-action-v5:prototype",
              "display_text": None,
              "semantic": {"action_kind": "pass", "actor": actor}}
@@ -118,6 +209,9 @@ def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -
     if base_obs is None:
         raise FeatureSchemaError("staged trigger order must be an in-game decision")
     registry = base._objects(base_obs)[0]
+    hidden_nodes = {position: len(registry.rows) + index for index, position in enumerate(hidden)}
+    if hidden:
+        encoded = _encode_pending_trigger_nodes(encoded, base_obs, len(registry.rows), hidden, records)
     features = encoded.action_features.repeat(len(actions), 1)
     features[:, 0] = 0.0
     features[:, 26] = 1.0
@@ -128,8 +222,8 @@ def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -
     ref_rows, ref_tokens, ref_nodes = [], [], []
     for row, action in enumerate(actions):
         semantic = action["semantic"]
-        source = semantic["source"]
         occurrence = semantic["trigger_index"]
+        source = sources[occurrence]
         features[row, 52] = occurrence / 16.0
         canonical_source = {key: source[key] for key in ("card_db_id", "owner", "controller", "zone")}
         for seat in ("owner", "controller"):
@@ -143,7 +237,7 @@ def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -
         ref, token = base._action_ref_row("pending_sources", occurrence, source, actor, length)
         ref_rows.append(ref)
         ref_tokens.append(token)
-        ref_nodes.append(registry.resolve(source))
+        ref_nodes.append(hidden_nodes[occurrence] if occurrence in hidden_nodes else registry.resolve(source))
     return replace(encoded, action_features=features,
                    action_ref_features=torch.tensor(ref_rows, dtype=torch.float32),
                    action_ref_card_ids=torch.tensor(ref_tokens, dtype=torch.long),
