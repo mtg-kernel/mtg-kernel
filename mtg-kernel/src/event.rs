@@ -2363,6 +2363,10 @@ pub enum CommittedEvent {
     PrepareCopyCeasedV1 {
         stack_item_id: StackItemId,
     },
+    /// A physical spell reached its standalone resolution-time cost prompt.
+    SpellResolutionOptionalCostOfferedV1 {
+        stack_item_id: StackItemId,
+    },
 }
 
 pub use crate::fixed_source_damage_v3::OutcomeV3 as FixedDamageOutcomeV3;

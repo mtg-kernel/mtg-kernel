@@ -306,3 +306,6 @@ serialization, not a replayable aborted cast.
 
 `PrepareCopyCeasedV1` is a hand-built sample of the stack ID recorded when a
 cast Prepare copy ceases without a zone change.
+
+`SpellResolutionOptionalCostOfferedV1` is a hand-built sample of the stack ID
+recorded when a physical spell enters its standalone resolution cost prompt.

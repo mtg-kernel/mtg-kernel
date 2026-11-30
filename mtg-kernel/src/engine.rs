@@ -5471,7 +5471,25 @@ fn validate_detached_spell_resume_v1(
         .spell_cast_origin
         .and_then(|origin| origin.finalized_method)
         .ok_or("detached spell lost its finalized cast origin")?;
-    let stack_item_id = detached_cast_publication_v1(state, object)?.stack_item_id;
+    let receipt = detached_cast_publication_v1(state, object)?;
+    let stack_item_id = receipt.stack_item_id;
+    let mut offers = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellResolutionOptionalCostOfferedV1])
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
+                stack_item_id: offered,
+            } if *offered == stack_item_id => Some(at),
+            _ => None,
+        });
+    if !offers
+        .next()
+        .is_some_and(|at| (at as u64) > receipt.spell_cast_history_index)
+        || offers.next().is_some()
+    {
+        return Err("detached spell lost its native resolution cost offer".into());
+    }
 
     let def = card_def::CARD_DEFS
         .get(usize::from(source.card_def))
@@ -27662,6 +27680,12 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             // `PendingOptionalCost::spell_resume`'s doc for where the
             // deferred move actually happens once that's all done.
             poc.spell_resume = Some((item.source, to_zone));
+            state
+                .engine
+                .event_history
+                .push(CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
+                    stack_item_id: item.v4.stack_item_id,
+                });
             keep_spell_on_stack_until_resolved(state, item);
         } else {
             if finish_resolved_stack_item(state, &item).is_err() {
@@ -41603,8 +41627,60 @@ mod tests {
         let discard = put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
         step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let mut early = state.clone();
         let offer = pass_until_stack_resolves(&mut state);
         assert!(matches!(offer, Decision::ChooseOptionalCost { .. }));
+
+        early.engine.pending_optional_cost = state.engine.pending_optional_cost.clone();
+        let mut early = serde_detached_spell(&early, robbery);
+        assert!(step(
+            &mut early,
+            Action::ChooseOptionalCost(OptionalCostChoice::Decline)
+        )
+        .unwrap_err()
+        .contains("lost its native resolution cost offer"));
+
+        let mut legacy = state.clone();
+        let cast_id = legacy.stack.last().unwrap().v4.stack_item_id;
+        let history = &mut legacy.engine.event_history;
+        let before = history.len();
+        history.retain(|event| {
+            !matches!(event, CommittedEvent::SpellResolutionOptionalCostOfferedV1 { stack_item_id }
+                if *stack_item_id == cast_id)
+        });
+        assert_eq!(history.len() + 1, before);
+        let mut legacy = serde_detached_spell(&legacy, robbery);
+        // Pin the legacy continuation projection without feature-dependent
+        // catalog IDs or unrelated snapshot fields.
+        let publication = detached_cast_publication_v1(&legacy, robbery).unwrap();
+        let pending = legacy.engine.pending_optional_cost.as_ref().unwrap();
+        let projection = serde_json::json!([
+            legacy.objects.get(robbery).name,
+            publication.stack_item_id == cast_id,
+            legacy.stack.len(),
+            pending
+                .spell_resume
+                .map(|(source, zone)| (source == robbery, zone)),
+            pending.discard,
+            pending.sacrifice_lands,
+            legacy
+                .engine
+                .event_history
+                .has_any(&[EventKindV1::SpellResolutionOptionalCostOfferedV1]),
+        ]);
+        assert_eq!(
+            projection,
+            serde_json::json!(["Highway Robbery", true, 0, [true, "Graveyard"], 1, 1, false]),
+        );
+        assert!(matches!(
+            advance_until_decision(&mut legacy),
+            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == robbery
+        ));
 
         let mut detached = serde_detached_spell(&state, robbery);
         assert_eq!(advance_until_decision(&mut detached), offer);

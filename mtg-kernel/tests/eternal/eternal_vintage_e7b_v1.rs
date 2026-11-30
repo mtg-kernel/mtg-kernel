@@ -1509,6 +1509,28 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
             !matches!(event, CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } if *stack_item_id == cast_id)
         });
         assert_eq!(history.len() + 1, before);
+        let history = &without_departure.engine.event_history;
+        // Pin the old cast/departure layout independently of arena and
+        // catalog numbering. The genuine cast is present and the arena
+        // object still carries Stack, but no departure proof survives.
+        let source = without_departure.objects.get(enroot);
+        let projection = serde_json::json!([
+            name_of(&without_departure, enroot),
+            source.zone,
+            source.zone_change_count,
+            without_departure.stack.len(),
+            without_departure.eternal_v1.as_ref().unwrap().e7b.prepare_copies.len(),
+            history.iter().filter(|event| matches!(event,
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.stack_item_id == cast_id
+            )).count(),
+            history.iter().filter(|event| matches!(event, CommittedEvent::PrepareCopyCeasedV1 {
+                stack_item_id
+            } if *stack_item_id == cast_id)).count(),
+        ]);
+        assert_eq!(
+            projection,
+            serde_json::json!(["Enroot", "Stack", 1, 0, 0, 1, 0]),
+        );
         let mut without_departure =
             serde_json::from_slice(&serde_json::to_vec(&without_departure).unwrap()).unwrap();
         assert!(matches!(
