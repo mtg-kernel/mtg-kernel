@@ -5326,12 +5326,14 @@ enum OptionalCostSpellResumeV1<'a> {
     Discard(&'a PendingDiscard),
 }
 
+type OptionalCostSpellOwnerV1<'a> = (ObjectId, Zone, OptionalCostSpellResumeV1<'a>);
+
 /// The older standalone in-resolution menus carry the spell's deferred
 /// departure themselves. The native resolver keeps that spell's row on the
 /// stack until the departure, as other resolution menus do.
 fn optional_cost_spell_resume_v1(
     state: &GameState,
-) -> Result<Option<(ObjectId, Zone, OptionalCostSpellResumeV1<'_>)>, (ObjectId, String)> {
+) -> Result<Option<OptionalCostSpellOwnerV1<'_>>, (ObjectId, String)> {
     let engine = &state.engine;
     let optional = engine.pending_optional_cost.as_ref().and_then(|pending| {
         pending
