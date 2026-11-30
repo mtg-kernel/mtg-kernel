@@ -309,6 +309,59 @@ fn actual_source_departure_returns_aura_by_untargeted_owner_choice_with_shroud_a
 }
 
 #[test]
+fn step_bound_linked_host_answer_uses_the_live_budget_after_restore() {
+    use crate::step_bound_v1::{steps_since_decision_v1, with_bound_v1};
+
+    let actor = PlayerId::P0;
+    let (mut original, source, aura, host) = linked_aura(actor);
+    for _ in 0..12 {
+        original.engine.event_history.note_step_v1();
+    }
+    event::propose_and_commit(
+        &mut original,
+        ProposedEvent::zone_change(source, Zone::Hand),
+    );
+    assert_owner_choice(&mut original, actor.opponent(), aura, host);
+    assert_eq!(steps_since_decision_v1(&original), 0);
+
+    let action = Action::ChooseEffectTarget(Target::Object(host));
+    let mut measured = replay(&original);
+    engine::step(&mut measured, action.clone()).unwrap();
+    let answer_steps = steps_since_decision_v1(&measured);
+    assert!(answer_steps > 0);
+    for restored in [false, true] {
+        let at_boundary = if restored {
+            replay(&original)
+        } else {
+            original.clone()
+        };
+        let mut allowed = at_boundary.clone();
+        with_bound_v1(answer_steps, || {
+            engine::step(&mut allowed, action.clone()).unwrap()
+        });
+        assert_eq!(allowed, measured);
+        assert_eq!(steps_since_decision_v1(&allowed), answer_steps);
+        assert_eq!(
+            allowed.objects.get(aura).v4.attached_to.unwrap().object,
+            host
+        );
+
+        let mut exceeded = at_boundary;
+        exceeded.engine.event_history.note_step_v1();
+        with_bound_v1(answer_steps, || {
+            engine::step(&mut exceeded, action.clone()).unwrap();
+            assert!(matches!(
+                engine::advance_until_decision(&mut exceeded),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                }
+            ));
+        });
+    }
+}
+
+#[test]
 fn real_broken_wings_resolution_is_owned_until_attachment_and_departure_then_restores_exactly() {
     use crate::mana::ManaColor;
     for actor in [PlayerId::P0, PlayerId::P1] {

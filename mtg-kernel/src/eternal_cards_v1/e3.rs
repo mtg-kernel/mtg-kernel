@@ -1633,10 +1633,11 @@ fn graveyard_card_ids(state: &GameState, player: PlayerId) -> Vec<ObjectId> {
 /// "The player wins the game": in a two-player game the opponent loses,
 /// unless an opponent's effect forbids `player` from winning.
 fn win_game(state: &mut GameState, player: PlayerId) {
-    if crate::game_outcome_protection_v1::cannot_win(state, player) {
-        return;
+    if !crate::game_outcome_protection_v1::cannot_win(state, player)
+        && crate::step_bound_v1::allow_natural_terminal_v1(state)
+    {
+        state.players[player.opponent().index()].has_lost = true;
     }
-    state.players[player.opponent().index()].has_lost = true;
 }
 
 // ---- Doomsday ----------------------------------------------------------------------

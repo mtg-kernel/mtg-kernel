@@ -297,17 +297,33 @@ fn replay(
     result.map(|decision| (staged, decision))
 }
 
-fn validate_pending(state: &GameState, pending: &PendingV1) -> Result<(), String> {
+fn validate_pending_replay(
+    state: &GameState,
+    pending: &PendingV1,
+    budget: crate::event_history_v1::StepBudgetV1,
+) -> Result<crate::event_history_v1::StepBudgetV1, String> {
     let (rebuilt, _) = replay(
         &pending.original,
         &pending.operation,
         &pending.answers,
-        crate::event_history_v1::StepBudgetV1::default(),
+        budget,
     )?;
-    if rebuilt != *state {
+    let budget = rebuilt.engine.event_history.step_budget_v1();
+    if budget.halt_source.is_none() && rebuilt != *state {
         return Err("graveyard order checkpoint differs from its native replay".into());
     }
-    Ok(())
+    Ok(budget)
+}
+
+fn carry_replay_budget(
+    state: &mut GameState,
+    budget: crate::event_history_v1::StepBudgetV1,
+) -> Option<Decision> {
+    state.engine.event_history.set_step_budget_v1(budget);
+    crate::step_bound_v1::record_overrun_v1(state).map(|source| Decision::Halted {
+        mechanic: UnsupportedMechanic::StepBoundExceeded,
+        source,
+    })
 }
 
 pub(crate) struct PublicBoundaryV1 {
@@ -328,7 +344,10 @@ pub(crate) fn public_boundary(
     let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() else {
         return Ok(None);
     };
-    validate_pending(state, pending)?;
+    let budget = validate_pending_replay(state, pending, Default::default())?;
+    if budget.halt_source.is_some() {
+        return Err("graveyard order checkpoint validation exceeded its budget".into());
+    }
     let choice = &pending.choice;
     let unplaced = choice.arrivals.each_ref().map(|arrivals| {
         if arrivals.len() < 2 {
@@ -364,7 +383,9 @@ pub(crate) fn public_boundary(
 
 pub(crate) fn advance(state: &mut GameState) -> Decision {
     let result = if let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() {
-        validate_pending(state, pending).map(|()| pending.choice.decision())
+        validate_pending_replay(state, pending, state.engine.event_history.step_budget_v1())
+            .map(|budget| (pending.choice.decision(), budget))
+            .map(|(decision, budget)| carry_replay_budget(state, budget).unwrap_or(decision))
     } else {
         replay(
             state,
@@ -385,7 +406,6 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
 
 pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     let (next, _) = if let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() {
-        validate_pending(state, pending)?;
         let Action::ChooseEffectTarget(Target::Object(object)) = action else {
             return Err("only an exact graveyard ordering choice is available".into());
         };
@@ -395,17 +415,18 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
             .iter()
             .find(|card| card.binding.object == object)
             .ok_or("graveyard order choice is not in the native batch")?;
+        let budget =
+            validate_pending_replay(state, pending, state.engine.event_history.step_budget_v1())?;
+        if budget.halt_source.is_some() {
+            let _ = carry_replay_budget(state, budget);
+            return Ok(());
+        }
         let mut answers = pending.answers.clone();
         answers.push(AnswerV1 {
             choice: pending.choice.clone(),
             card: *card,
         });
-        replay(
-            &pending.original,
-            &pending.operation,
-            &answers,
-            state.engine.event_history.step_budget_v1(),
-        )?
+        replay(&pending.original, &pending.operation, &answers, budget)?
     } else {
         replay(
             state,
@@ -1009,6 +1030,69 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn step_bound_charges_validation_and_application_of_a_real_graveyard_choice() {
+        let owner = PlayerId::P0;
+        let mut state = ready(owner);
+        let first = put(&mut state, owner, "Triskelion", Zone::Battlefield);
+        let second = put(&mut state, owner, "Palinchron", Zone::Battlefield);
+        state.objects.get_mut(first).damage = 100;
+        state.objects.get_mut(second).damage = 100;
+        crate::trigger::sba_fixed_point(&mut state);
+        assert!(
+            matches!(advance_until_decision(&mut state), Decision::ChooseEffectTargets {
+            player, legal_targets, ..
+        } if player == owner && legal_targets.contains(&Target::Object(second)))
+        );
+
+        let pending = state.engine.graveyard_order_v1.pending.as_ref().unwrap();
+        let validation = validate_pending_replay(&state, pending, Default::default()).unwrap();
+        let card = *pending
+            .choice
+            .remaining
+            .iter()
+            .find(|card| card.binding.object == second)
+            .unwrap();
+        let mut answers = pending.answers.clone();
+        answers.push(AnswerV1 {
+            choice: pending.choice.clone(),
+            card,
+        });
+        let (answered, _) = replay(
+            &pending.original,
+            &pending.operation,
+            &answers,
+            Default::default(),
+        )
+        .unwrap();
+        let application_steps = crate::step_bound_v1::steps_since_decision_v1(&answered);
+        assert!(validation.steps > 0 && application_steps > 0);
+
+        let action = Action::ChooseEffectTarget(Target::Object(second));
+        let mut control = state.clone();
+        crate::step_bound_v1::with_bound_v1(validation.steps + application_steps, || {
+            step(&mut control, action.clone()).unwrap();
+        });
+        assert!(control.engine.halted.is_none());
+        assert_eq!(control.players[owner.index()].graveyard, [second, first]);
+        assert_eq!(
+            crate::step_bound_v1::steps_since_decision_v1(&control),
+            validation.steps + application_steps
+        );
+
+        // Either replay fits on its own, but both together cross this bound.
+        crate::step_bound_v1::with_bound_v1(validation.steps.max(application_steps), || {
+            step(&mut state, action).unwrap();
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                }
+            ));
+        });
     }
 
     #[test]

@@ -5406,12 +5406,15 @@ fn sba_fixed_point_with_protected_triggers(
         // attempted to draw from an empty library loses. 704.5c: a player
         // with ten or more poison counters loses.
         for p in [PlayerId::P0, PlayerId::P1] {
-            let ps = &mut state.players[p.index()];
+            let ps = &state.players[p.index()];
             if !protected_players[p.index()]
                 && !ps.has_lost
                 && (ps.life <= 0 || ps.drew_from_empty || ps.poison_counters.0 >= 10)
             {
-                ps.has_lost = true;
+                if !crate::step_bound_v1::allow_natural_terminal_v1(state) {
+                    return any_changed || changed;
+                }
+                state.players[p.index()].has_lost = true;
                 changed = true;
             }
         }

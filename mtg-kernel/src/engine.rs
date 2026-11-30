@@ -31227,7 +31227,7 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     // A valid answer whose automatic work crosses the driver budget still
     // consumes its decision. Surface and session callers see the typed halt
     // on advance, rather than treating the result as a rejected action.
-    if result.is_err() && crate::step_bound_v1::answer_reached_terminal_v1(state) {
+    if crate::step_bound_v1::answer_reached_terminal_v1(state) {
         return Ok(());
     }
     result

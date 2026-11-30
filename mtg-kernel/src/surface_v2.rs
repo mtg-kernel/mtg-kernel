@@ -1196,8 +1196,13 @@ impl HarnessSurfaceV2 {
                 self.awaiting_loop_pass = false;
             } else if !self.awaiting_loop_pass {
                 if let Some(draw) = self.forced_loop.observe(state) {
-                    state.mandatory_loop_draw_v1 = Some(draw);
-                    return SurfaceDecision::Decision(Decision::GameOver { winner: None });
+                    if crate::step_bound_v1::allow_natural_terminal_v1(state) {
+                        state.mandatory_loop_draw_v1 = Some(draw);
+                        return SurfaceDecision::Decision(Decision::GameOver { winner: None });
+                    }
+                    if let Some((mechanic, source)) = state.engine.halted {
+                        return SurfaceDecision::Decision(Decision::Halted { mechanic, source });
+                    }
                 }
             }
             if self.debug_surface_walk {

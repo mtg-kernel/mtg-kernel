@@ -199,28 +199,46 @@ pub(crate) fn record_overrun_v1(state: &mut GameState) -> Option<ObjectId> {
 
 fn record_overrun_at(state: &mut GameState, active_source: Option<ObjectId>) -> Option<ObjectId> {
     let budget = state.engine.event_history.step_budget_v1();
-    if budget.steps <= bound() && budget.halt_source.is_none() {
-        return None;
-    }
-    if crate::engine::check_game_over(state).is_some() {
-        if matches!(
-            state.engine.halted,
-            Some((UnsupportedMechanic::StepBoundExceeded, _))
-        ) {
-            state.engine.halted = None;
+    let previous = budget.halt_source.or(match state.engine.halted {
+        Some((UnsupportedMechanic::StepBoundExceeded, source)) => Some(source),
+        _ => None,
+    });
+    let source = match previous {
+        Some(source) => source,
+        None if budget.steps > bound()
+            && state.engine.halted.is_none()
+            && crate::engine::check_game_over(state).is_none() =>
+        {
+            active_source.unwrap_or_else(|| halt_source(state))
         }
-        return None;
-    }
-    let source = budget.halt_source.or_else(|| {
-        state
-            .engine
-            .halted
-            .is_none()
-            .then(|| active_source.unwrap_or_else(|| halt_source(state)))
-    })?;
+        None => return None,
+    };
     state.engine.event_history.record_step_bound_halt_v1(source);
     state.engine.halted = Some((UnsupportedMechanic::StepBoundExceeded, source));
     Some(source)
+}
+
+/// Event appends may cross the budget between two metered loop passes.
+#[inline]
+pub(crate) fn work_exceeded_v1(state: &GameState) -> bool {
+    let budget = state.engine.event_history.step_budget_v1();
+    budget.steps > bound() || budget.halt_source.is_some()
+}
+
+/// Outcome mutations must stop once an earlier charge crossed the bound.
+/// The driver then settles against the terminal flags as they stood at the
+/// crossing, including when the charge came from a history append.
+pub(crate) fn allow_natural_terminal_v1(state: &mut GameState) -> bool {
+    if work_exceeded_v1(state)
+        || matches!(
+            state.engine.halted,
+            Some((UnsupportedMechanic::StepBoundExceeded, _))
+        )
+    {
+        record_overrun_v1(state);
+        return false;
+    }
+    true
 }
 
 /// An answer might stop inside an automatic routine after consuming its menu.
@@ -244,43 +262,25 @@ pub(crate) fn drive<T: BoundHaltV1>(
     state: &mut GameState,
     run: impl FnOnce(&mut GameState) -> T,
 ) -> T {
-    let existing_bound = matches!(
-        state.engine.halted,
-        Some((UnsupportedMechanic::StepBoundExceeded, _))
-    );
-    let budget = state.engine.event_history.step_budget_v1();
-    let exceeded = existing_bound || budget.halt_source.is_some() || budget.steps > bound();
-    if exceeded {
-        if let Some(decision) = crate::engine::check_game_over(state) {
-            if existing_bound {
-                state.engine.halted = None;
-            }
-            finish(state);
-            return T::natural_terminal_v1(decision);
+    let decision = match bound_terminal(state) {
+        Some(terminal) => terminal,
+        None => {
+            let decision = run(state);
+            bound_terminal(state).unwrap_or(decision)
         }
-        if let Some(source) = record_overrun_v1(state).or(match state.engine.halted {
-            Some((UnsupportedMechanic::StepBoundExceeded, source)) => Some(source),
-            _ => None,
-        }) {
-            finish(state);
-            return T::bound_halt_v1(source);
-        }
-    }
-    let decision = run(state);
-    let budget = state.engine.event_history.step_budget_v1();
-    let crossed = budget.halt_source.is_some() || budget.steps > bound();
-    let overrun = record_overrun_v1(state);
+    };
     finish(state);
-    if let Some(source) = overrun {
-        return T::bound_halt_v1(source);
-    }
-    if let Some(decision) = crossed
-        .then(|| crate::engine::check_game_over(state))
-        .flatten()
-    {
-        return T::natural_terminal_v1(decision);
-    }
     decision
+}
+
+fn bound_terminal<T: BoundHaltV1>(state: &mut GameState) -> Option<T> {
+    if let Some(source) = record_overrun_v1(state) {
+        return Some(T::bound_halt_v1(source));
+    }
+    if work_exceeded_v1(state) {
+        return crate::engine::check_game_over(state).map(T::natural_terminal_v1);
+    }
+    None
 }
 
 /// Counts one step and reports whether the budget is exhausted. The first
@@ -302,10 +302,10 @@ fn exhausted(state: &mut GameState, active_source: Option<ObjectId>) -> bool {
 /// had already halted for another reason.
 #[inline]
 pub(crate) fn pass(state: &mut GameState) -> Option<Decision> {
-    if !exhausted(state, None) {
+    if state.engine.event_history.note_step_v1() <= bound() {
         return None;
     }
-    if let Some(terminal) = crate::engine::check_game_over(state) {
+    if let Some(terminal) = bound_terminal(state) {
         return Some(terminal);
     }
     let (mechanic, source) = state.engine.halted?;
@@ -551,6 +551,66 @@ mod tests {
             }
         );
         assert!(state.engine.halted.is_none());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_draw_instruction_cannot_win_after_a_history_append_crosses_the_bound() {
+        use crate::ids::PlayerId;
+        use crate::policy_observation_v6::tests::put;
+        use crate::state::{Step, Zone};
+
+        let player = PlayerId::P0;
+        let mut initial = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 17);
+        initial.step = Step::Main1;
+        initial.engine.event_history.take_step_budget_v1();
+        put(
+            &mut initial,
+            player,
+            "Jace, Wielder of Mysteries",
+            Zone::Battlefield,
+        );
+        put(&mut initial, player, "Island", Zone::Library);
+
+        let mut control = initial.clone();
+        assert!(!crate::event::draw_instruction(&mut control, player, 2));
+        assert_eq!(
+            engine::check_game_over(&control),
+            Some(Decision::GameOver {
+                winner: Some(player)
+            })
+        );
+
+        let mut single_draw = initial.clone();
+        assert!(crate::event::draw_instruction(&mut single_draw, player, 1));
+        let first_draw_cost = steps_since_decision_v1(&single_draw);
+        assert!((1..STEP_BOUND_V1).contains(&first_draw_cost));
+
+        for _ in 0..(STEP_BOUND_V1 + 1 - first_draw_cost) {
+            initial.engine.event_history.note_step_v1();
+        }
+        take_driver_counts_v1();
+        let decision = drive(&mut initial, |state| {
+            assert!(!crate::event::draw_instruction(state, player, 2));
+            assert!(state.players[player.index()].library.is_empty());
+            assert!(!state.players[player.opponent().index()].has_lost);
+            // A separate replacement callback reached after this boundary
+            // cannot write a natural result over the first overrun either.
+            crate::eternal_cards_v1::e3::replace_empty_library_draw(state, player);
+            assert_eq!(engine::check_game_over(state), None);
+            Decision::GameOver {
+                winner: Some(player),
+            }
+        });
+        assert_eq!(
+            decision,
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source: ObjectId(0),
+            }
+        );
+        assert_eq!(take_driver_counts_v1(), [65_537]);
+        assert_eq!(engine::advance_until_decision(&mut initial), decision);
     }
 
     /// Deterministic receipt for the signed production bound. Run on each

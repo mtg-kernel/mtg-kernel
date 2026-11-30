@@ -4031,8 +4031,10 @@ pub(crate) fn draw_instruction_extra_at_hand_size(
 }
 
 pub(crate) fn draw_instruction_continues(state: &GameState, player: PlayerId) -> bool {
-    state.engine.halted.is_none()
-        && !crate::eternal_cards_v1::owned_draws_v1::draw_won_game(state, player)
+    !crate::step_bound_v1::work_exceeded_v1(state)
+        && (!cfg!(feature = "eternal-fixtures")
+            || (state.engine.halted.is_none()
+                && !crate::eternal_cards_v1::owned_draws_v1::draw_won_game(state, player)))
 }
 
 pub(crate) fn propose_draw_attempt(state: &mut GameState, player: PlayerId) {
@@ -4045,7 +4047,7 @@ pub(crate) fn draw_instruction(state: &mut GameState, player: PlayerId, count: u
     let count = count + draw_instruction_extra(state, player, count);
     for _ in 0..count {
         propose_draw_attempt(state, player);
-        if cfg!(feature = "eternal-fixtures") && !draw_instruction_continues(state, player) {
+        if !draw_instruction_continues(state, player) {
             return false;
         }
     }

@@ -295,6 +295,9 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
     {
         return Ok(None);
     }
+    if !pending.pass.losses.is_empty() && !crate::step_bound_v1::allow_natural_terminal_v1(state) {
+        return Ok(None);
+    }
     for player in pending.pass.losses {
         state.players[player.index()].has_lost = true;
     }

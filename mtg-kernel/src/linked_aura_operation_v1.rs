@@ -1440,27 +1440,22 @@ fn replay_pending_step_v1(
     used_banner: bool,
     current_slots: Option<&genesis_current_slots_v69::InputV69>,
 ) -> Result<(GameState, Option<Decision>), String> {
-    if crate::graveyard_order_v1::has_runner(state) {
-        let mut seeded = original.clone();
-        crate::graveyard_order_v1::copy_runner_for_entry_replay(state, &mut seeded);
-        replay_general_current_slots_v69(
-            &seeded,
-            operation,
-            answers,
-            used_banner,
-            current_slots,
-            None,
-        )
-    } else {
-        replay_general_current_slots_v69(
-            original,
-            operation,
-            answers,
-            used_banner,
-            current_slots,
-            None,
-        )
-    }
+    let mut seeded = original.clone();
+    crate::graveyard_order_v1::copy_runner_for_entry_replay(state, &mut seeded);
+    // The answer belongs to the live interval. The saved origin must not
+    // import work done before this checkpoint was exposed.
+    seeded
+        .engine
+        .event_history
+        .set_step_budget_v1(state.engine.event_history.step_budget_v1());
+    replay_general_current_slots_v69(
+        &seeded,
+        operation,
+        answers,
+        used_banner,
+        current_slots,
+        None,
+    )
 }
 
 enum ReplayInputV1<'a> {
@@ -1569,6 +1564,18 @@ fn replay_general_input_v1(
         .runtime
         .take()
         .ok_or("entry operation lost synchronous owner")?;
+    if let Some(source) = crate::step_bound_v1::record_overrun_v1(&mut staged) {
+        if dry_run_graveyard {
+            crate::graveyard_order_v1::clear_runner_for_entry_checkpoint(&mut staged);
+        }
+        return Ok((
+            staged,
+            Some(Decision::Halted {
+                mechanic: crate::engine::UnsupportedMechanic::StepBoundExceeded,
+                source,
+            }),
+        ));
+    }
     if runner.cursor != answers.len() {
         return Err("entry replay did not consume every confirmed answer".into());
     }
@@ -1585,6 +1592,11 @@ fn replay_general_input_v1(
         let original = original.or(restored.as_ref()).expect("replay original");
         let mut clean_original = original.clone();
         crate::graveyard_order_v1::clear_runner_for_entry_checkpoint(&mut clean_original);
+        clean_original.engine.event_history.take_step_budget_v1();
+        checkpoint
+            .engine
+            .event_history
+            .set_step_budget_v1(staged.engine.event_history.step_budget_v1());
         if current_slots.is_some()
             && (!runner.used_banner
                 || !matches!(choice, GeneralChoiceV36::Color { .. })
