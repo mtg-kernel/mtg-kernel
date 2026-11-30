@@ -1085,7 +1085,7 @@ impl FrozenPlayPolicyV1 {
     /// independent axes, as `training_fixture_v3` itself already establishes
     /// by pairing an `Imported` origin with the wide V3 `successor`), but
     /// activates `fresh_successor`, not `successor`, with V4 digests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "engine-ir-fixture"))]
     pub(crate) fn training_fixture_v4() -> Self {
         let model =
             NativePolicyValueNetV1::runner_fixed_v1(NativePolicyValueModelConfigV1::contract_v1())

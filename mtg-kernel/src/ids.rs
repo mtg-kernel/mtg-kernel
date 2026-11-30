@@ -135,6 +135,9 @@ impl PlayerId {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Deserialize)]
 pub struct Arena<T> {
     items: Arc<Vec<T>>,
+    #[cfg(feature = "engine-ir-counters")]
+    #[serde(skip)]
+    pub(crate) origin: crate::engine_ir_counters::Origin,
 }
 
 thread_local! {
@@ -157,14 +160,40 @@ impl<T: Serialize> Serialize for Arena<T> {
 }
 
 impl<T> Arena<T> {
+    #[cfg(feature = "engine-ir-counters")]
+    pub(crate) fn backing_id(&self) -> usize {
+        Arc::as_ptr(&self.items) as usize
+    }
+
+    #[inline]
+    fn mutable_items(&mut self) -> &mut Vec<T>
+    where
+        T: Clone,
+    {
+        #[cfg(feature = "engine-ir-counters")]
+        if crate::engine_ir_counters::enabled() && Arc::strong_count(&self.items) > 1 {
+            let id = self.backing_id();
+            let objects = self.items.len();
+            let start = std::time::Instant::now();
+            let items = Arc::make_mut(&mut self.items);
+            self.origin.detached(id, objects, start.elapsed());
+            return items;
+        }
+        Arc::make_mut(&mut self.items)
+    }
+
     pub fn new() -> Self {
         Arena {
+            #[cfg(feature = "engine-ir-counters")]
+            origin: Default::default(),
             items: Arc::new(Vec::new()),
         }
     }
 
     pub fn with_capacity(cap: usize) -> Self {
         Arena {
+            #[cfg(feature = "engine-ir-counters")]
+            origin: Default::default(),
             items: Arc::new(Vec::with_capacity(cap)),
         }
     }
@@ -175,7 +204,7 @@ impl<T> Arena<T> {
         T: Clone,
     {
         let id = ObjectId(self.items.len() as u32);
-        Arc::make_mut(&mut self.items).push(value);
+        self.mutable_items().push(value);
         id
     }
 
@@ -187,7 +216,7 @@ impl<T> Arena<T> {
     where
         T: Clone,
     {
-        &mut Arc::make_mut(&mut self.items)[id.0 as usize]
+        &mut self.mutable_items()[id.0 as usize]
     }
 
     pub fn try_get(&self, id: ObjectId) -> Option<&T> {
@@ -228,7 +257,7 @@ impl<T> Arena<T> {
     where
         T: Clone,
     {
-        Arc::make_mut(&mut self.items)
+        self.mutable_items()
             .iter_mut()
             .enumerate()
             .map(|(i, v)| (ObjectId(i as u32), v))

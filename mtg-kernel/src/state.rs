@@ -2872,6 +2872,29 @@ pub struct CreatureStatsLkiV1 {
     pub toughness: i32,
 }
 
+#[cfg(feature = "engine-ir-counters")]
+impl GameState {
+    // Observe ordinary method-call clones at the caller, including clones outside engine.rs.
+    // The underlying derived Clone implementation remains the source of the copy.
+    #[track_caller]
+    #[allow(clippy::should_implement_trait)]
+    pub fn clone(&self) -> Self {
+        if !crate::engine_ir_counters::enabled() {
+            return <Self as Clone>::clone(self);
+        }
+        let start = std::time::Instant::now();
+        let mut copy = <Self as Clone>::clone(self);
+        let elapsed = start.elapsed();
+        copy.objects.origin = crate::engine_ir_counters::Origin::new(
+            self.objects.backing_id(),
+            self.objects.len(),
+            std::panic::Location::caller(),
+            elapsed,
+        );
+        copy
+    }
+}
+
 impl GameState {
     /// Legacy round key until the selected extra-turn scheduler is installed.
     pub(crate) fn turn_key_v1(&self) -> u32 {

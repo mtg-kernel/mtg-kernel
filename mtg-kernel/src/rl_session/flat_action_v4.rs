@@ -1298,6 +1298,8 @@ impl FastActorSessionV1 {
         &self,
         expected: FastActorDecisionV1,
     ) -> Result<crate::policy_observation_v6::ObservationV6, FlatActionDecisionSliceErrorV1> {
+        #[cfg(feature = "engine-ir-counters")]
+        let _observation = crate::engine_ir_counters::Phase::Observation.measure();
         let mut observation = self.flat_policy_observation_raw_v4(expected)?;
         // FlatV9 (`flat_policy_v6.rs`): only inside its relaxed scope, which
         // clears the attack count itself.

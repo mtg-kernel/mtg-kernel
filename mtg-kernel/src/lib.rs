@@ -21,6 +21,9 @@
 //! - Strict single-session JSONL reset/step boundary; parallelism and batching
 //!   are orchestrated outside the Rust process.
 
+#[cfg(feature = "engine-ir-counters")]
+pub mod engine_ir_counters;
+
 /// The global allocator binaries in this crate install with
 /// [`fast_global_allocator!`]. It changes cost, not results: no result depends
 /// on where an allocation lands. Work bounded by time rather than by a fixed

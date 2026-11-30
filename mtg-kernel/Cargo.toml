@@ -48,6 +48,9 @@ eternal-fixtures = ["standard-magezero-fixtures"]
 # allocator profile): installs a counting global allocator wrapping the
 # system allocator. Off by default; no effect on any normal build/test.
 count_allocs = []
+# Seeded bench fixture and separately compiled diagnostic instrumentation.
+engine-ir-fixture = []
+engine-ir-counters = ["engine-ir-fixture"]
 cuda-flat-training-capacity-v1 = ["dep:cudarc"]
 # Exact-order GPU kernels (docs/design/gpu_batched_inference_v1.md): results
 # bit-identical to the CPU forward. cudarc loads the driver and NVRTC at run
