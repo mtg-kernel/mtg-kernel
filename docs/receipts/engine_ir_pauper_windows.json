@@ -480,6 +480,15 @@
       "13027f9fddd18d24d9b285caf84f2815c1b0dbdaa8c95cb262b76ee2c9e40166"
     ]
   },
+  "paired_wall_time_coverage": {
+    "raw": {
+      "tensor_copy": "Not exercised by the raw driver",
+      "observation": "Not exercised by the raw driver"
+    },
+    "collector": {
+      "observation": "V1/V2 hooks had zero entries on this typed path. See engine_ir_pauper_v4_windows.json for the V4 measurement."
+    }
+  },
   "paired_wall_time": {
     "raw": [
       {
@@ -489,8 +498,8 @@
         "meter1_ns": 17875200,
         "meter4_ns": 45454500,
         "priority_menu_delta_ns": 3024600,
-        "tensor_copy_delta_ns": 0,
-        "observation_delta_ns": 0,
+        "tensor_copy_delta_ns": null,
+        "observation_delta_ns": null,
         "clone_ns_delta": 189800,
         "detach_ns_delta": 1041700
       },
@@ -501,8 +510,8 @@
         "meter1_ns": 16352500,
         "meter4_ns": 40222400,
         "priority_menu_delta_ns": 2727200,
-        "tensor_copy_delta_ns": 0,
-        "observation_delta_ns": 0,
+        "tensor_copy_delta_ns": null,
+        "observation_delta_ns": null,
         "clone_ns_delta": 119100,
         "detach_ns_delta": 977300
       },
@@ -513,8 +522,8 @@
         "meter1_ns": 17200800,
         "meter4_ns": 56954600,
         "priority_menu_delta_ns": 4461900,
-        "tensor_copy_delta_ns": 0,
-        "observation_delta_ns": 0,
+        "tensor_copy_delta_ns": null,
+        "observation_delta_ns": null,
         "clone_ns_delta": 257700,
         "detach_ns_delta": 1435200
       },
@@ -525,8 +534,8 @@
         "meter1_ns": 17911700,
         "meter4_ns": 44846200,
         "priority_menu_delta_ns": 3003400,
-        "tensor_copy_delta_ns": 0,
-        "observation_delta_ns": 0,
+        "tensor_copy_delta_ns": null,
+        "observation_delta_ns": null,
         "clone_ns_delta": 181700,
         "detach_ns_delta": 745200
       },
@@ -537,8 +546,8 @@
         "meter1_ns": 17198400,
         "meter4_ns": 47247700,
         "priority_menu_delta_ns": 3397000,
-        "tensor_copy_delta_ns": 0,
-        "observation_delta_ns": 0,
+        "tensor_copy_delta_ns": null,
+        "observation_delta_ns": null,
         "clone_ns_delta": 195400,
         "detach_ns_delta": 1206100
       }
@@ -552,7 +561,7 @@
         "meter4_ns": 215758100,
         "priority_menu_delta_ns": 5652400,
         "tensor_copy_delta_ns": 1624200,
-        "observation_delta_ns": 0,
+        "observation_delta_ns": null,
         "clone_ns_delta": 299400,
         "detach_ns_delta": 786600
       },
@@ -564,7 +573,7 @@
         "meter4_ns": 217288400,
         "priority_menu_delta_ns": 4205900,
         "tensor_copy_delta_ns": 1494200,
-        "observation_delta_ns": 0,
+        "observation_delta_ns": null,
         "clone_ns_delta": 314600,
         "detach_ns_delta": 616700
       },
@@ -576,7 +585,7 @@
         "meter4_ns": 231987100,
         "priority_menu_delta_ns": 6499700,
         "tensor_copy_delta_ns": 1694500,
-        "observation_delta_ns": 0,
+        "observation_delta_ns": null,
         "clone_ns_delta": 377400,
         "detach_ns_delta": 811400
       },
@@ -588,7 +597,7 @@
         "meter4_ns": 222220300,
         "priority_menu_delta_ns": 5767500,
         "tensor_copy_delta_ns": 1585300,
-        "observation_delta_ns": 0,
+        "observation_delta_ns": null,
         "clone_ns_delta": 333900,
         "detach_ns_delta": 800000
       },
@@ -600,7 +609,7 @@
         "meter4_ns": 208498100,
         "priority_menu_delta_ns": 5388900,
         "tensor_copy_delta_ns": 1534100,
-        "observation_delta_ns": 0,
+        "observation_delta_ns": null,
         "clone_ns_delta": 272200,
         "detach_ns_delta": 742600
       }

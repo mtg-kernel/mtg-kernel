@@ -2,7 +2,7 @@
 
 Baseline `a7a5196944946ea57805847f12937122c6e434ac`. The two-seat Burn mirror uses game seeds 2026091601 through 2026091604. N=1 and M=4 share their first seed. The raw path shuffles both libraries, draws seven, uses the existing seeded benchmark policy, calls `advance_until_decision` and `step`, and counts each nonterminal decision once. The collector runs the existing Net8 V4 fixture on both seats through `collect_episode` with full tensor and score recording. It verifies natural terminal classification and agreement between completed policy substeps and recorded rows. The two policies and game drivers differ.
 
-**Measured ranking on the typed V4 collector.** Five matched pairs put V4 observation construction at 8.34% of collector episode wall, priority-menu construction at 4.38%, tensor-to-record copying at 1.20%, and first arena detaches at 0.64%. These are upper bounds if the entire measured operation were free. The removable fraction and Linux Ir remain unmeasured.
+**Measured ranking on the typed V4 collector.** Five matched pairs put the V4 scorer observation scope, including binding and decision checks, at 8.34% of collector episode wall, priority-menu construction at 4.38%, tensor-to-record copying at 1.20%, and first arena detaches at 0.64%. These are upper bounds if the entire measured operation were free. The removable fraction and Linux Ir remain unmeasured.
 
 ## Reproduction
 
@@ -10,7 +10,20 @@ Run inside an admitted host allocation. Build both images from the same commit u
 
 For each binary, run `--engine-ir MODE COUNT` and `--engine-ir MODE COUNT audit`, with MODE in {raw, collector} and COUNT in {1, 4}. Save each stdout JSON as `{clean|meter}-{mode}-{count}-{0|1}.json`, last digit 1 for audit. Audit hashes the raw ordered decision, action, policy RNG and state hash at each step, and records the terminal game and canonical state. Collector audit hashes the full serialized trajectory, including each tensor, selected action, logits and outcome. Audit is outside the cost passes.
 
-On an admitted Linux placement, run the clean Linux binary twice with `valgrind --tool=callgrind --cache-sim=no --branch-sim=no --callgrind-out-file=callgrind.raw.COUNT ./clean --engine-ir raw COUNT`, substituting 1 and 4 for COUNT. Preserve both profiles and Linux binary/toolchain pins. Whole-process Ir includes game setup, raw policy work, the driver and output. Run `python python/tools/engine_ir_report.py DIRECTORY` to check audit parity and subtract the raw counts before division. Use `--require-v4-observations` on the typed follow-up to check its one-observation-per-substep coverage. The reducer accepts native results while Linux profiling awaits admission.
+On an admitted Linux placement, run the clean Linux binary in the receipt directory. Use the N and M counts from the paired workload:
+
+```sh
+set -eu
+sha256sum clean > callgrind.sha256
+for count in 1 4; do
+    profile="callgrind.raw.$count"
+    valgrind --tool=callgrind --cache-sim=no --branch-sim=no \
+        --callgrind-out-file="$profile" ./clean --engine-ir raw "$count" > "$profile.json"
+    sha256sum "$profile" "$profile.json" >> callgrind.sha256
+done
+```
+
+Preserve the binary, profiles, stdout JSON, hash manifest and Linux toolchain pins. Whole-process Ir includes game setup, raw policy work, the driver and output. Run `python python/tools/engine_ir_report.py DIRECTORY` to check audit parity and subtract the raw counts before division. For Ir, the reducer verifies all evidence hashes and requires each profiled run's games, posed and forced counts to match the corresponding reference counts. Use `--require-v4-observations` on the typed follow-up to check its one-observation-per-substep coverage. The reducer accepts native results without Callgrind evidence while Linux profiling awaits admission.
 
 ## Counter interpretation
 
@@ -70,7 +83,7 @@ One warmup and five alternating clean/meter, N/M pairs ran on desktop logical CP
 | Tensor-to-record buffer copy | 1.29% | 1.16% to 1.42% |
 | First shared arena detach | 0.61% | 0.55% to 0.65% |
 
-The menu row covers 1,644 differenced constructions. Observation V1/V2 hooks had **zero invocations** on the typed V4 path, so this result bounds priority-menu construction alone. The clone-plus-detach ceiling is 0.86% of collector time. Clone and detach have disjoint timers. The raw driver spends 11.22% in the menu and 3.78% in detaches, each normalized to its own metered wall. The two workloads have different decision distributions.
+The menu row covers 1,644 differenced constructions. Observation V1/V2 hooks had **zero invocations** on the typed V4 path, so this result bounds priority-menu construction alone. The first receipt marks that observation timing and the raw driver's unused tensor-copy timing as null. The clone-plus-detach ceiling is 0.86% of collector time. Clone and detach have disjoint timers. The raw driver spends 11.22% in the menu and 3.78% in detaches, each normalized to its own metered wall. The two workloads have different decision distributions.
 
 The paired median overhead `meter/clean - 1` was +12.74% for raw and -0.83% for collector episode time. Ranges were +0.72% to +87.84% and -16.01% to +24.01%, respectively. Timing noise swamps a small collector overhead. The first single-game collector profile had a 12-second wall stall and was retained outside the five-pair timing sample. All six same-CPU passes, including warmup, reproduced the allocation counts above.
 

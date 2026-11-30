@@ -1,6 +1,7 @@
 """Reduce fixed-work bench_kernel --engine-ir receipts (see engine_ir_pauper.md)."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -15,6 +16,48 @@ def read_callgrind(path):
                 raise ValueError(f"multiple {key} fields in {path}")
             fields[key] = value.split()
     return int(fields["summary"][fields["events"].index("Ir")])
+
+
+def read_callgrind_pair(directory, expected_counts):
+    manifest = directory / "callgrind.sha256"
+    profiles = [f"callgrind.raw.{count}" for count in expected_counts]
+    stdout = [f"{name}.json" for name in profiles]
+    if not manifest.exists() and not any((directory / name).exists() for name in profiles + stdout):
+        return None
+
+    required_files = {"clean", *profiles, *stdout}
+    if not manifest.is_file() or not all((directory / name).is_file() for name in required_files):
+        raise ValueError("Callgrind needs both profiles, their stdout, clean, and callgrind.sha256")
+    pins = {}
+    for line in manifest.read_text().splitlines():
+        sha256, name = line.split(maxsplit=1)
+        if name not in required_files or name in pins:
+            raise ValueError(f"unexpected or duplicate Callgrind pin: {name}")
+        pins[name] = sha256
+    if pins.keys() != required_files:
+        raise ValueError("Callgrind manifest is missing evidence pins")
+    for name, expected in pins.items():
+        digest = hashlib.sha256()
+        with (directory / name).open("rb") as file:
+            for block in iter(lambda: file.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            raise ValueError(f"Callgrind evidence hash mismatch: {name}")
+
+    runs = {}
+    for count, counts in expected_counts.items():
+        profile = f"callgrind.raw.{count}"
+        output = f"{profile}.json"
+        result = json.loads((directory / output).read_text())["result"]
+        if {key: result[key] for key in counts} != counts:
+            raise ValueError(f"Callgrind workload differs from reference at {count} games")
+        runs[count] = {
+            "counts": counts,
+            "Ir": read_callgrind(directory / profile),
+            "profile_sha256": pins[profile],
+            "stdout_sha256": pins[output],
+        }
+    return pins["clean"], runs
 
 
 def reduce(directory, small=1, large=4, require_v4_observations=False):
@@ -57,11 +100,21 @@ def reduce(directory, small=1, large=4, require_v4_observations=False):
         }
         if mode == "raw":
             summary["forced_share"] = delta["forced"]/ndec
-            files = [directory/f"callgrind.raw.{games}" for games in (small,large)]
-            if any(p.exists() for p in files):
-                ir_n, ir_m = map(read_callgrind, files)
-                summary["Ir"] = {"N":ir_n,"M":ir_m,"per_game":(ir_m-ir_n)/delta["games"],
-                                 "per_posed":(ir_m-ir_n)/ndec}
+            counts = {
+                games: {key: result[key] for key in counters}
+                for games, result in ((small, a["result"]), (large, b["result"]))
+            }
+            callgrind = read_callgrind_pair(directory, counts)
+            if callgrind is not None:
+                binary_sha256, runs = callgrind
+                ir_n, ir_m = runs[small]["Ir"], runs[large]["Ir"]
+                if ir_m <= ir_n:
+                    raise ValueError("Callgrind M must retire more instructions than N")
+                summary["Ir"] = {
+                    "N": ir_n, "M": ir_m, "per_game": (ir_m-ir_n)/delta["games"],
+                    "per_posed": (ir_m-ir_n)/ndec, "binary_sha256": binary_sha256,
+                    "runs": runs,
+                }
         attrib = [row["metrics"]["attribution"] for row in (a,b)]
         rows = {}
         for site in sorted(attrib[0]["sites"].keys() | attrib[1]["sites"].keys()):
