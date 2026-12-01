@@ -1021,14 +1021,16 @@ fn subnormal_count_v1(values: &[f32]) -> usize {
     values.iter().filter(|value| value.is_subnormal()).count()
 }
 
-/// The W3 subnormal fixture (`MTG_ARCHIVED_SUBNORMAL_FIXTURE=1`): the
-/// predecessor's parameters and both moments multiplied by 2^-130 on the host
-/// (round to nearest, gradual underflow) for the whole first edge-encoder
-/// layer and every third element of every other tensor except the gauge's
-/// scorer bias. Activations after that layer are subnormal, so the next
+/// The W3 subnormal fixture (`MTG_ARCHIVED_SUBNORMAL_FIXTURE=1`), the lighter
+/// form the lead chose: the predecessor's parameters and both moments of the
+/// whole first edge-encoder layer (`edge_encoder.0.*`) multiplied by 2^-130
+/// on the host (round to nearest, gradual underflow), and nothing else. Its
+/// activations are then subnormal (tanh is the identity there), so the next
 /// layer's weight-gradient products and their leaf and tree partial sums are
-/// too, and the forward, input-gradient and Adam paths mix subnormal and
-/// normal operands. Both arms start from the same scaled bits.
+/// too; the witness lines count subnormal values per digest and arm. (The
+/// first form also scaled every third element of every other tensor, which
+/// made the CPU arm take a microcode assist on a third of all operands.)
+/// Both arms start from the same scaled bits.
 #[cfg(feature = "gpu-exact-v1")]
 fn apply_subnormal_fixture_v1<D: NetDimsV1>(
     state: &mut NativePolicyValueTrainStateDimsV1<D>,
@@ -1046,9 +1048,8 @@ fn apply_subnormal_fixture_v1<D: NetDimsV1>(
             if tensor.name == "scorer.2.bias" {
                 continue;
             }
-            let whole = tensor.name.starts_with("edge_encoder.0.");
-            for (index, value) in tensor.values.iter_mut().enumerate() {
-                if whole || index % 3 == 0 {
+            if tensor.name.starts_with("edge_encoder.0.") {
+                for value in tensor.values.iter_mut() {
                     *value *= scale;
                 }
             }
@@ -1060,7 +1061,7 @@ fn apply_subnormal_fixture_v1<D: NetDimsV1>(
     Ok(serde_json::json!({
         "scale_bits": format!("{SUBNORMAL_SCALE_BITS_V1:#010x}"),
         "whole_layer": "edge_encoder.0",
-        "every_third_element": "every other tensor except scorer.2.bias",
+        "form": "light: only edge_encoder.0 (weights, bias and both moments)",
         "predecessor_subnormal_elements": counts,
         "fixture_state_sha256": hex(&state.state_sha256_dims_v1().map_err(err)?),
     }))

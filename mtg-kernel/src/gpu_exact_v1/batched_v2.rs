@@ -2789,16 +2789,22 @@ fn witness_line(
     rows: &CardRowsV2,
 ) -> String {
     let mut digests = Vec::with_capacity(LAYERS + 1);
+    // Subnormal values per digest (W3 subnormal evidence; digests unchanged).
+    let mut subnormal = vec![0usize; LAYERS + 1];
     for (l, shape) in net.layers.iter().enumerate() {
         let base = net.off[l];
         let mut hash = Sha256::new();
         for o in 0..shape.n {
             for k in 0..shape.k {
-                hash.update(dense[base + k * shape.n + o].to_bits().to_le_bytes());
+                let value = dense[base + k * shape.n + o];
+                hash.update(value.to_bits().to_le_bytes());
+                subnormal[l] += usize::from(value.is_subnormal());
             }
         }
         for o in 0..shape.n {
-            hash.update(dense[base + shape.k * shape.n + o].to_bits().to_le_bytes());
+            let value = dense[base + shape.k * shape.n + o];
+            hash.update(value.to_bits().to_le_bytes());
+            subnormal[l] += usize::from(value.is_subnormal());
         }
         digests.push(hex(&hash.finalize()));
     }
@@ -2807,11 +2813,13 @@ fn witness_line(
         hash.update(token.to_le_bytes());
         for value in row {
             hash.update(value.to_bits().to_le_bytes());
+            subnormal[LAYERS] += usize::from(value.is_subnormal());
         }
     }
     digests.push(hex(&hash.finalize()));
     serde_json::json!({
         "pass": pass, "level": level, "node": node, "digests": digests, "card_rows": rows.len(),
+        "subnormal_by_digest": subnormal,
     })
     .to_string()
 }

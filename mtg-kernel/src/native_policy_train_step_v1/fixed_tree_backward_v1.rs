@@ -688,6 +688,9 @@ pub(crate) mod witness_v1 {
         let tensors = &node.tensors;
         let hidden = tensors.hidden;
         let mut digests = Vec::with_capacity(17);
+        // Subnormal values per digest (the 16 layers, then the card rows):
+        // W3 subnormal evidence; the digests are unchanged.
+        let mut subnormal = [0usize; 17];
         for layer in 0..16 {
             let (weight, bias) = (1 + 2 * layer, 2 + 2 * layer);
             let mut hash = Sha256::new();
@@ -695,17 +698,21 @@ pub(crate) mod witness_v1 {
             if transposed.is_empty() {
                 for value in &tensors.gradients[weight] {
                     hash.update(value.to_bits().to_le_bytes());
+                    subnormal[layer] += usize::from(value.is_subnormal());
                 }
             } else {
                 let inputs = transposed.len() / hidden;
                 for output in 0..hidden {
                     for input in 0..inputs {
-                        hash.update(transposed[input * hidden + output].to_bits().to_le_bytes());
+                        let value = transposed[input * hidden + output];
+                        hash.update(value.to_bits().to_le_bytes());
+                        subnormal[layer] += usize::from(value.is_subnormal());
                     }
                 }
             }
             for value in &tensors.gradients[bias] {
                 hash.update(value.to_bits().to_le_bytes());
+                subnormal[layer] += usize::from(value.is_subnormal());
             }
             digests.push(hex(&hash.finalize()));
         }
@@ -715,12 +722,13 @@ pub(crate) mod witness_v1 {
             hash.update((*token as u32).to_le_bytes());
             for value in &node.card_rows[slot * width..(slot + 1) * width] {
                 hash.update(value.to_bits().to_le_bytes());
+                subnormal[16] += usize::from(value.is_subnormal());
             }
         }
         digests.push(hex(&hash.finalize()));
         let line = serde_json::json!({
             "pass": pass, "level": level, "node": index, "digests": digests,
-            "card_rows": node.card_slots.len(),
+            "card_rows": node.card_slots.len(), "subnormal_by_digest": subnormal,
         })
         .to_string();
         if let Some(lines) = SINK.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
