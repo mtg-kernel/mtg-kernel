@@ -1141,15 +1141,50 @@ impl FastActorSessionV1 {
                                 associated_order: u16,
                                 reference: &CardStableRefV1|
              -> Result<(), FlatActionDecisionSliceErrorV1> {
-                let position = u32::from(order_index);
-                let (object, position_sensitive) = flat_visible_action_object_extension_aware_v4(
-                    &self.state,
-                    current.actor,
-                    position,
-                    role,
-                    reference,
-                    &extension,
-                )?;
+                let mut position = u32::from(order_index);
+                let stack_target =
+                    crate::flat_policy_v6::stack_targets_v1::stack_target_record_index_v1(
+                        role, &semantic,
+                    );
+                let (object, position_sensitive) = if let Some(stack_index) = stack_target {
+                    // FlatV9 stack-item target (design v8 B17): a nonspell
+                    // entry resolves through its own Stack-context record,
+                    // and the de-duplication is keyed by the targeted index,
+                    // so two entries from one source do not collide.
+                    let (ordinal, record) = extension
+                        .historical_public_sources
+                        .iter()
+                        .enumerate()
+                        .find(|(_, row)| {
+                            row.context
+                                == crate::policy_observation_v6::HistoricalSourceContextV6::Stack {
+                                    stack_index,
+                                }
+                        })
+                        .ok_or(FlatActionDecisionSliceErrorV1::InvalidActionReference)?;
+                    if record.source != *reference {
+                        return Err(FlatActionDecisionSliceErrorV1::InvalidActionReference);
+                    }
+                    position = stack_index;
+                    (
+                        extension_object_v4(
+                            reference,
+                            current.actor,
+                            FlatActionObjectGroupV1::HistoricalPublicSource,
+                            ordinal,
+                        )?,
+                        true,
+                    )
+                } else {
+                    flat_visible_action_object_extension_aware_v4(
+                        &self.state,
+                        current.actor,
+                        position,
+                        role,
+                        reference,
+                        &extension,
+                    )?
+                };
                 if let Some(previous) = resolved_objects.iter().find(|candidate| {
                     candidate.arena_id == reference.arena_id
                         && candidate.reference == *reference

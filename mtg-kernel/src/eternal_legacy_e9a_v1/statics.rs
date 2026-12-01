@@ -87,6 +87,13 @@ pub(crate) fn card_has_color(state: &GameState, object: ObjectId, color: ManaCol
 }
 
 /// The Painter's Servant that entered without a chosen color.
+/// Whether this module's pending as-enters choice is Painter's Servant's
+/// color (FlatV9 interposed authority, design v8 B25): the module asks Echoing
+/// Deeps first, then Painter.
+pub(crate) fn painter_needs_color_v1(state: &GameState) -> bool {
+    deeps_needing_choice(state).is_none() && painter_needing_color(state).is_some()
+}
+
 fn painter_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = painter_id()?;
     battlefield(state).find(|&object| {

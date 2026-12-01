@@ -748,6 +748,16 @@ pub(crate) fn defer_triggers(state: &GameState) -> bool {
 
 /// Pending as-enters copy decision (option 0 declines; option `1..=N` chooses
 /// candidate `option - 1`).
+/// The pending as-enters copy choice's kind and its ordered candidates
+/// (option `i` copies candidate `i - 1`): `true` for Phantasmal Image (the
+/// creature permanents of both battlefields, P0's first), `false` for Superior
+/// Spider-Man (non-token creature cards of both graveyards). FlatV9's
+/// interposed-authority evidence (design v8 B25). Reads only.
+pub(crate) fn entry_copy_choice_v1(state: &GameState) -> Option<(bool, Vec<ObjectId>)> {
+    let (_, kind, candidates) = copy_entry_needing_choice(state)?;
+    Some((matches!(kind, EntryCopyKind::PhantasmalImage), candidates))
+}
+
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<Decision> {
     let (entering, _, candidates) = copy_entry_needing_choice(state)?;
     Some(Decision::ChooseEffectOption {

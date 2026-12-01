@@ -426,6 +426,12 @@ pub(crate) fn begin_combo_mana(
     });
 }
 
+/// The pending U/R mana combination of Vivi Ornitier, if any (FlatV9's
+/// interposed-authority evidence, design v8 B25). Reads only.
+pub(crate) fn pending_combo_mana_v1(state: &GameState) -> Option<PendingComboManaV1> {
+    read_state(state)?.pending_combo_mana
+}
+
 /// Surfaces the pending U/R mana combination choice for Vivi Ornitier.
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<Decision> {
     let pending = read_state(state)?.pending_combo_mana?;

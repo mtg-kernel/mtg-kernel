@@ -4522,7 +4522,10 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
             },
             CUBE_ACCEPTED_PLANES_V1,
         ),
-        false,
+        // FlatV9 (design v8 B7): a life-payment Ward is accepted only inside
+        // the V9 scope, whose encode adds its records; every other consumer
+        // keeps the frozen refusal.
+        crate::flat_policy_v6::in_v9_scope_v1(),
         false,
         false,
         false,
@@ -6862,7 +6865,8 @@ pub(crate) fn policy_observation_extensions_cube_v1(
         state,
         acting_player,
         ObservationTextModeV2::CubeFlatV1,
-        false,
+        // FlatV9 (design v8 B7): only inside the V9 scope.
+        crate::flat_policy_v6::in_v9_scope_v1(),
         accept_fishing,
         (accept_akroma, accept_faebloom, accept_hunter, accept_panda),
     )?;
@@ -7113,6 +7117,21 @@ fn policy_observation_extensions_with_text_v6(
     text_mode: ObservationTextModeV2,
 ) -> Result<PolicyObservationExtensionsV6> {
     policy_observation_extensions_common_v6(state, acting_player, text_mode, false)
+}
+
+/// The frozen builder of [`policy_observation_extensions_v6`] with a
+/// life-payment Ward accepted. Only the FlatV9 scorer's frozen comparison
+/// calls it, and only inside the V9 scope (design v8 B7).
+pub(crate) fn policy_observation_extensions_v6_accepting_life_ward(
+    state: &GameState,
+    acting_player: PlayerId,
+) -> Result<PolicyObservationExtensionsV6> {
+    policy_observation_extensions_common_v6(
+        state,
+        acting_player,
+        ObservationTextModeV2::FlatForbiddenElided,
+        true,
+    )
 }
 
 fn policy_observation_extensions_common_v6(
@@ -7620,6 +7639,12 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
                     // The selected prefix is visible and distinguishes copies.
                     // Arena ids break ties inside indistinguishable classes
                     // for private authority; scorers must erase that tie-break.
+                    // FlatV9 (design v8 B20, the search tie rule): on a
+                    // decision only FlatV9 admits, a tied card the chooser
+                    // already knows comes first, by known position, so no
+                    // arena id orders a card the observation distinguishes.
+                    let tie_rule = crate::flat_policy_v6::search_tie_rule_active_v1(state);
+                    let knowledge = state.known_library_cards(acting_player, library_owner);
                     cards.sort_by_key(|card| {
                         (
                             card.stable.card_db_id,
@@ -7632,6 +7657,18 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
                                 Target::Object(id) if id.0 == card.stable.arena_id)
                                 })
                                 .unwrap_or(usize::MAX),
+                            if tie_rule {
+                                knowledge
+                                    .iter()
+                                    .find(|entry| {
+                                        entry.object.0 == card.stable.arena_id
+                                            && entry.zone_change_count
+                                                == card.stable.zone_change_count
+                                    })
+                                    .map_or(u32::MAX, |entry| entry.position)
+                            } else {
+                                0
+                            },
                             card.stable.arena_id,
                         )
                     });
@@ -7811,7 +7848,7 @@ pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
     {
         // On error the rows are left unchanged, as in the fast session. The
         // extension is CubeV1's, so the CubeV1 graveyard order applies.
-        let _ = canonical_effect_rows_v1(&mut core, &extension, true);
+        let _ = canonical_effect_rows_v1(&mut core, &extension, true, None);
     }
     legal_action_records_v5(core)
 }
@@ -11232,10 +11269,16 @@ fn effect_source_mut_v1(semantic: &mut ActionSemanticV1) -> Option<&mut CardStab
 /// outside that list sorts after the library cards in its raw, graveyard
 /// order (the sort is stable) instead of refusing. On error `candidates` is
 /// left unchanged.
+///
+/// `interposed_source` is the arena id of a menu source the caller proved to
+/// own the menu although another effect is suspended (FlatV9 interposed
+/// effect authority, design v8 B23); its rows keep their live source instead
+/// of mismatching the pending effect's. Every other caller passes None.
 pub(crate) fn canonical_effect_rows_v1(
     candidates: &mut Vec<CorePolicyActionCandidateV1>,
     extension: &PolicyObservationExtensionsV6,
     cube_v1: bool,
+    interposed_source: Option<u32>,
 ) -> std::result::Result<(), CanonicalEffectRowsErrorV1> {
     let pending_source = extension
         .historical_public_sources
@@ -11253,6 +11296,9 @@ pub(crate) fn canonical_effect_rows_v1(
         for candidate in normalized.iter_mut() {
             if let Some(source) = effect_source_mut_v1(&mut candidate.semantic) {
                 if source.arena_id != historical.source.arena_id {
+                    if interposed_source == Some(source.arena_id) {
+                        continue;
+                    }
                     return Err(CanonicalEffectRowsErrorV1::SourceMismatch);
                 }
                 *source = historical.source.clone();
@@ -16021,7 +16067,10 @@ pub(crate) fn dredge_waiting_triggers(
     }
 }
 
-fn frozen_stack_source_ref(state: &GameState, item: &StackItem) -> Result<CardStableRefV1> {
+pub(crate) fn frozen_stack_source_ref(
+    state: &GameState,
+    item: &StackItem,
+) -> Result<CardStableRefV1> {
     let (card_def, owner, controller, zone, zone_change_count) = match item.kind {
         StackItemKind::Spell => return card_ref(state, item.source),
         StackItemKind::TriggeredAbility if item.v4.source_contract.is_some() => {
