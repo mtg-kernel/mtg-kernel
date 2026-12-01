@@ -17,5 +17,17 @@
       "exact_replay_receipt_sha256": "384a360dd85dbe7fff1082940f2e64085bf0c3989bf47990a932d18e2ba25123",
       "profraw_sha256": "5760c3cf869dd7651516261be64025b2083b65e9f776e6828611206ee6cd657b"
     }
+  ],
+  "instrumented_elf_sha256": "b0e1701d3ed2bd0b19c19119727de1bdd52fae7c0b41d6591f0e17a4c23b3f48",
+  "llvm_profdata_sha256": "06460e224774bc4078d949d16bf81b793632b42ad3d06351b91d9548aa1616b9",
+  "comparison_workloads": [
+    {
+      "id": "stage1-pair02-b120-l0-segment-000000",
+      "config_sha256": "2360d28f5ef1a6465729eeaad3ad8f465975c9e78cf5827a8d9ee1dedef33b65"
+    },
+    {
+      "id": "stage1-pair02-b120-l0-segment-007472",
+      "config_sha256": "2899c19f600f959414da71cba4b8f78c550829965a5dd6f7876057b999c030e1"
+    }
   ]
 }
