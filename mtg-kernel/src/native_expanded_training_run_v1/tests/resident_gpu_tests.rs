@@ -294,8 +294,8 @@ fn faulted_row(
     let before = take_log();
     batched_v2::set_fault_for_test(Some(fault));
     let first = run_native_expanded_training_v1(config, None);
+    let fired = batched_v2::fault_fired_for_test();
     batched_v2::set_fault_for_test(None);
-    let fired = take_log().faults_fired.len() > before.faults_fired.len();
     let first_error = first.as_ref().err().cloned();
     let resumed = if first.is_err() {
         run_native_expanded_training_v1(config, None)
@@ -543,6 +543,49 @@ fn m1_resident_in_process_matrix() {
             reloaded,
         );
         let _ = fs::remove_dir_all(&other.output_directory);
+    }
+
+    // ---- D: the loss on the device (qualified: every row's gradients and
+    // selected log-probability equal the host loss's), then plain; and K:
+    // the CUBIN code path (the device rebuilt with MTG_GPU_BATCHED_CODE).
+    for (case, env_name, env_value, rebuild) in [
+        ("D device-loss qualify", "MTG_GPU_BATCHED_LOSS", "device-qualify", false),
+        ("D device-loss", "MTG_GPU_BATCHED_LOSS", "device", false),
+        ("K cubin code", "MTG_GPU_BATCHED_CODE", "cubin", true),
+    ] {
+        std::env::set_var(env_name, env_value);
+        if rebuild {
+            batched_v2::mark_lost_for_test("code path change");
+        }
+        for name in ["net8", "wide"] {
+            let run = if name == "wide" { &wide } else { &config };
+            let (_, identity, files) = gpu_references[name].clone();
+            let _ = fs::remove_dir_all(&run.output_directory);
+            let before = take_log();
+            let started = Instant::now();
+            let result = run_native_expanded_training_v1(run, None);
+            let after = take_log();
+            let (ok, detail) = match &result {
+                Ok(result) => {
+                    let (candidate, _) = normalized_run_v1(&run.output_directory);
+                    let differences = run_differences_v1(&files, &candidate);
+                    (differences.is_empty() && final_identity(result) == identity, json!({"differences": differences}))
+                }
+                Err(error) => (false, json!({"error": error})),
+            };
+            matrix.row(
+                json!({"case": format!("{case} {name}"), "detail": detail, "resident": log_delta(&before, &after),
+                    "record": crate::gpu_exact_v1::batched_v2_resident_record(),
+                    "receipt": crate::gpu_exact_v1::batched_v2_receipt(),
+                    "seconds": started.elapsed().as_secs_f64()}),
+                ok,
+            );
+            let _ = fs::remove_dir_all(&run.output_directory);
+        }
+        std::env::remove_var(env_name);
+        if rebuild {
+            batched_v2::mark_lost_for_test("code path change back");
+        }
     }
 
     // ---- W: the width-128 learner and the v2 record under a fault case.

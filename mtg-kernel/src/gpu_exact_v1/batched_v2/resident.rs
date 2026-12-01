@@ -156,11 +156,31 @@ pub(crate) fn set_fault_for_test(spec: Option<&str>) {
     FAULT_FIRED.store(false, Ordering::SeqCst);
 }
 
-/// Tests: the resident log so far.
+/// Tests: the resident log so far, without rebuilding a lost device (a
+/// device between rebuilds reports the carried log).
 #[cfg(test)]
 pub(crate) fn log_for_test() -> ResidentLogV2 {
-    with_device(|device| device.resident_mode.as_ref().map(|m| m.log.clone()).unwrap_or_default())
-        .unwrap_or_default()
+    let Some(cell) = DEVICE.get() else {
+        return ResidentLogV2::default();
+    };
+    let guard = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    match guard.as_ref().and_then(|d| d.resident_mode.as_ref()) {
+        Some(mode) => mode.log.clone(),
+        None => super::carried_log_v1().unwrap_or_default(),
+    }
+}
+
+/// Tests: marks the device lost, so its next use rebuilds it (with the
+/// code path the environment names then).
+#[cfg(test)]
+pub(crate) fn mark_lost_for_test(reason: &str) {
+    let _ = with_device(|device| device.lost = Some(reason.to_owned()));
+}
+
+/// Tests: whether the armed fault case fired.
+#[cfg(test)]
+pub(crate) fn fault_fired_for_test() -> bool {
+    FAULT_FIRED.load(Ordering::SeqCst)
 }
 
 /// Tests: alters the resident copy, `device` (one element of the device
@@ -467,6 +487,16 @@ impl BatchedDeviceV2 {
             .as_ref()
             .and_then(|m| m.expected.clone())
             .ok_or("a resident update needs the host's predecessor (begin_update_v1)")?;
+        if fault_held(self, "oom") {
+            // A real allocation failure: far beyond any device's memory.
+            let failed = self
+                .compute
+                .alloc_zeros::<u8>(1usize << 42)
+                .map(|_| ())
+                .map_err(err("resident allocation"));
+            failed?;
+            return Err("resident allocation: an oversized allocation succeeded".into());
+        }
         let contract = arithmetic_contract(self.activation, net);
         let token = predecessor_token_v1(&expected.lineage_sha256, &contract, expected.adam_step, &expected.state_sha256);
         let host = manifest_bits([parameters, first, second]);
@@ -498,16 +528,6 @@ impl BatchedDeviceV2 {
                 "token": token, "check_s": compare_s}));
             return Ok(false);
         };
-        if fault_held(self, "oom") {
-            // A real allocation failure: far beyond any device's memory.
-            let failed = self
-                .compute
-                .alloc_zeros::<u8>(1usize << 42)
-                .map(|_| ())
-                .map_err(err("resident allocation"));
-            failed?;
-            return Err("resident allocation: an oversized allocation succeeded".into());
-        }
         // Reload: the old copy goes first, so a failure leaves none.
         self.resident = None;
         let mut packed = Vec::with_capacity(3 * net.total);

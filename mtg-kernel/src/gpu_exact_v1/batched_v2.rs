@@ -51,7 +51,20 @@ mod device_loss;
 mod resident;
 pub(crate) use device_loss::{loss_placement_v1, DeviceChunkV2, DeviceLossInputsV2, LossPlacementV2};
 #[cfg(test)]
-pub(crate) use resident::{alter_resident_for_test, log_for_test, set_fault_for_test, ResidentLogV2};
+pub(crate) use resident::{
+    alter_resident_for_test, fault_fired_for_test, log_for_test, mark_lost_for_test, set_fault_for_test,
+    ResidentLogV2,
+};
+
+/// The resident log a pending rebuild carries (tests).
+#[cfg(test)]
+fn carried_log_v1() -> Option<resident::ResidentLogV2> {
+    CARRIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|c| c.resident.as_ref().map(|(_, log)| log.clone()))
+}
 pub(crate) use resident::{
     begin_update_v1, event as resident_event_v1, fault_v1, install_resident, invalidate_v1,
     lineage_sha256_v1, promote_v1, resident_installed, resident_record_v1, ExpectedPredecessorV2,
@@ -1380,13 +1393,30 @@ pub(crate) fn with_device<R>(body: impl FnOnce(&mut BatchedDeviceV2) -> R) -> Re
 fn rebuild(slot: &mut Option<BatchedDeviceV2>) -> Result<(), String> {
     let installed = INSTALLED.get().ok_or("no batched v2 device installed")?;
     let old = slot.take();
-    let reason = old.as_ref().and_then(|d| d.lost.clone());
-    let counters = old.as_ref().map(|d| d.counters).unwrap_or_default();
-    let witness = old.as_ref().and_then(|d| d.witness.clone());
-    let carried = old.as_ref().and_then(|d| d.resident_mode.as_ref().map(|m| m.carry()));
-    // The last reference to the primary context goes here, which resets it.
+    if let Some(device) = &old {
+        // Kept outside the device until a rebuild succeeds.
+        *CARRIED.lock().unwrap_or_else(PoisonError::into_inner) = Some(CarriedV2 {
+            reason: device.lost.clone(),
+            counters: device.counters,
+            witness: device.witness.clone(),
+            resident: device.resident_mode.as_ref().map(|m| m.carry()),
+        });
+    }
+    // Every buffer, stream and module of the old device goes first; then the
+    // primary context is reset explicitly (releasing the last reference
+    // does not clear a sticky error), so the context opened next is new.
     drop(old);
     let started = Instant::now();
+    let dev = cudarc::driver::result::device::get(installed.ordinal as i32).map_err(err("device"))?;
+    // SAFETY: this process's only user of the device's primary context is
+    // this backend (resident mode), and it holds no object of the old one.
+    let reset = unsafe { cudarc::driver::sys::cuDevicePrimaryCtxReset_v2(dev) }.result();
+    reset.map_err(err("primary context reset"))?;
+    let CarriedV2 { reason, counters, witness, resident: carried } = CARRIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_default();
     let log = carried
         .as_ref()
         .map(|(_, log)| log.clone())
@@ -1403,8 +1433,20 @@ fn rebuild(slot: &mut Option<BatchedDeviceV2>) -> Result<(), String> {
         serde_json::json!({"reason": reason, "seconds": started.elapsed().as_secs_f64()}),
     );
     *slot = Some(device);
+    *CARRIED.lock().unwrap_or_else(PoisonError::into_inner) = None;
     Ok(())
 }
+
+/// What a rebuild carries from the old device to the new one.
+#[derive(Clone, Default)]
+struct CarriedV2 {
+    reason: Option<String>,
+    counters: CountersV2,
+    witness: Option<Vec<String>>,
+    resident: Option<(Option<ExpectedPredecessorV2>, resident::ResidentLogV2)>,
+}
+
+static CARRIED: Mutex<Option<CarriedV2>> = Mutex::new(None);
 
 /// The installed device's identity, programs and counters.
 pub fn receipt() -> Option<serde_json::Value> {
