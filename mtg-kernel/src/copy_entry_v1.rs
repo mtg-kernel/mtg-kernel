@@ -403,31 +403,92 @@ pub(crate) fn ability_publication_evidence_matches(
     }
 }
 
-/// Incarnation changes of a receipt's source since its evidence, each one
-/// authenticated by native movement evidence: committed zone changes, draws,
-/// finalized casts and aborted casts (`engine::object_zone_changes_after`),
-/// plus the move to the stack of a cast that is announced and not yet
-/// finalized, which commits no event until `finalize_cast`. A change with no
-/// such evidence is not counted, so the receipt then fails validation.
+/// Incarnation changes of a receipt's source since its evidenced battlefield
+/// entry, each authenticated by native movement evidence that continues from
+/// where the previous move ended: committed zone changes (`from` to `to`),
+/// draws (library to hand), finalized casts (from a zone a spell is cast
+/// from, to the stack) and recorded aborted casts (to the stack and back to
+/// their restored zone and incarnation). The move to the stack of a cast that
+/// is announced and not yet finalized commits no event until `finalize_cast`;
+/// it continues the chain when the pending cast and the spell's own cast
+/// origin bind it. The chain must end in the live zone. A broken chain, or a
+/// change with no evidence, returns None and fails the receipt.
 fn source_moves_after_evidence(
     state: &GameState,
     publication: &AbilityPublicationV1,
 ) -> Option<u32> {
     let source = publication.source.source;
     let live = state.objects.try_get(source)?;
-    let committed =
-        crate::engine::object_zone_changes_after(state, source, publication.evidence_at)?;
-    let announced = state
+    let cast_from = |zone: Zone| !matches!(zone, Zone::Stack | Zone::Battlefield);
+    let mut zone = Zone::Battlefield;
+    let mut moves: u32 = 0;
+    for event in state
+        .engine
+        .event_history
+        .range_v2(publication.evidence_at + 1..)
+    {
+        match event {
+            CommittedEvent::ZoneChange {
+                object, from, to, ..
+            } if *object == source => {
+                if *from != zone {
+                    return None;
+                }
+                zone = *to;
+                moves = moves.checked_add(1)?;
+            }
+            CommittedEvent::Draw {
+                object: Some(drawn),
+                ..
+            } if *drawn == source => {
+                if zone != Zone::Library {
+                    return None;
+                }
+                zone = Zone::Hand;
+                moves = moves.checked_add(1)?;
+            }
+            CommittedEvent::SpellCast { spell, .. } if *spell == source => {
+                if !cast_from(zone) {
+                    return None;
+                }
+                zone = Zone::Stack;
+                moves = moves.checked_add(1)?;
+            }
+            CommittedEvent::HarvesterCastReversedV1 { restored, .. }
+            | CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+                if restored.object == source =>
+            {
+                moves = moves.checked_add(2)?;
+                if !cast_from(zone)
+                    || restored.expected_zone != zone
+                    || publication.source.zone_change_count.checked_add(moves)
+                        != Some(restored.expected_zone_change_count)
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if state
         .engine
         .pending_cast
         .as_ref()
         .is_some_and(|pending| pending.spell == source)
-        && live.zone == Zone::Stack
-        && live.v4.spell_cast_origin.as_ref().is_some_and(|origin| {
-            origin.finalized_method.is_none()
-                && origin.origin_zone_change_count.checked_add(1) == Some(live.zone_change_count)
-        });
-    committed.checked_add(u32::from(announced))
+    {
+        let origin = live.v4.spell_cast_origin.as_ref()?;
+        if live.zone != Zone::Stack
+            || origin.finalized_method.is_some()
+            || origin.origin_zone != zone
+            || !cast_from(zone)
+            || origin.origin_zone_change_count.checked_add(1) != Some(live.zone_change_count)
+        {
+            return None;
+        }
+        zone = Zone::Stack;
+        moves = moves.checked_add(1)?;
+    }
+    (zone == live.zone).then_some(moves)
 }
 
 pub(crate) fn published_ability_index(

@@ -9553,28 +9553,40 @@ fn animate_dead_receipts_refuse_forged_or_unevidenced_incarnations() {
     let mut genuine = roundtrip_snapshot(&state);
     act(&mut genuine, Action::Pass);
 
-    let mut forged = serde_json::to_value(&state).unwrap();
-    let history = forged["engine"]["event_history"].as_array_mut().unwrap();
-    let at = history
-        .iter()
-        .position(|event| event.get("CopyProducerAbilityPublishedV1").is_some())
-        .unwrap();
-    let counted = &mut history[at]["CopyProducerAbilityPublishedV1"]["publication"]["source"]
-        ["zone_change_count"];
-    *counted = serde_json::json!(counted.as_u64().unwrap() - 1);
-    assert_copy_restore_refused(forged, Action::Pass);
+    // The receipt claims one generation earlier than its evidenced entry.
+    let earlier_receipt = |state: &GameState| {
+        let mut forged = serde_json::to_value(state).unwrap();
+        let history = forged["engine"]["event_history"].as_array_mut().unwrap();
+        let at = history
+            .iter()
+            .position(|event| event.get("CopyProducerAbilityPublishedV1").is_some())
+            .unwrap();
+        let counted = &mut history[at]["CopyProducerAbilityPublishedV1"]["publication"]["source"]
+            ["zone_change_count"];
+        *counted = serde_json::json!(counted.as_u64().unwrap() - 1);
+        forged
+    };
+    assert_copy_restore_refused(earlier_receipt(&state), Action::Pass);
 
-    let mut drawn = state.clone();
-    drawn
-        .engine
-        .event_history
-        .push(mtg_kernel::event::CommittedEvent::Draw {
-            player: P0,
-            object: Some(animate),
-        });
+    let fabricated_draw = || {
+        let mut drawn = state.clone();
+        drawn
+            .engine
+            .event_history
+            .push(mtg_kernel::event::CommittedEvent::Draw {
+                player: P0,
+                object: Some(animate),
+            });
+        drawn
+    };
+    let mut drawn = fabricated_draw();
     let before = drawn.state_hash();
     assert!(engine::step(&mut drawn, Action::Pass).is_err());
     assert_eq!(before, drawn.state_hash());
+
+    // Both together: the earlier generation and the fabricated draw raise
+    // both sides of the count by one, but no draw can leave the graveyard.
+    assert_copy_restore_refused(earlier_receipt(&fabricated_draw()), Action::Pass);
 
     let mut bumped = state.clone();
     bumped.objects.get_mut(animate).zone_change_count += 1;
