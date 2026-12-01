@@ -127,14 +127,39 @@ fn timing_key(key: &str) -> bool {
         .any(|part| key.contains(part))
 }
 
-/// Strips timing members; in every string, replaces the run directory (in
-/// either its plain or its canonical `\\?\` form) by `<RUN>`; and replaces the
-/// digest of every pin to a file inside the run by `*` (each of those files
-/// is compared itself, so a digest that differs only through an embedded
-/// attempt path does not cascade).
-fn normalize_json(value: &mut Value, runs: &[String]) {
+// ---- The recovery comparator (resumed against uninterrupted runs ONLY).
+//
+// Every normalization, what it neutralizes and why (each affected file's
+// content is still compared directly):
+// 1. merged attempt view: an iteration's attempts merge under `attempt-N`,
+//    the highest attempt's copy winning (a resumed iteration may reuse an
+//    earlier attempt's collection);
+// 2. the run directory, in its plain and canonical (`\\?\`) forms, and
+//    JSON-escaped inside binary records, becomes `<RUN>`; attempt numbers
+//    become `attempt-N` (in names and contents);
+// 3. any 64-hex string that is the sha256 of a file in the run (a pin's
+//    digest, or a loose field such as `output_identity.checkpoint_sha256`)
+//    becomes `<FILE:normalized name>`: such digests differ only through
+//    attempt paths embedded in the hashed file, and that file is itself in
+//    the comparison;
+// 4. `episodes_sha256` becomes `<DERIVED>`: the digest of the resolved
+//    episode specs, which embed the opponent checkpoint's pin; the episode
+//    files carrying the same specs are compared;
+// 5. timing members are dropped; `run.lock`, staging files and the driver's
+//    `restarts.log` (written only after a restart) are left out.
+// Tensor bytes inside checkpoint containers are never altered.
+//
+// CPU-vs-GPU identity never uses this comparator: see `raw_identity_v1`.
+
+fn normalize_json(value: &mut Value, runs: &[String], files: &BTreeMap<String, String>) {
     match value {
         Value::String(text) => {
+            if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Some(name) = files.get(text.as_str()) {
+                    *text = format!("<FILE:{name}>");
+                    return;
+                }
+            }
             for run in runs {
                 if text.contains(run.as_str()) {
                     *text = text.replace(run.as_str(), "<RUN>");
@@ -143,44 +168,61 @@ fn normalize_json(value: &mut Value, runs: &[String]) {
         }
         Value::Object(map) => {
             map.retain(|key, _| !timing_key(key));
-            for item in map.values_mut() {
-                normalize_json(item, runs);
-            }
-            let is_pin = map.len() == 2 && map.contains_key("path") && map.contains_key("sha256");
-            if is_pin && map["path"].as_str().is_some_and(|p| p.starts_with("<RUN>")) {
-                map.insert("sha256".into(), json!("*"));
+            for (key, item) in map.iter_mut() {
+                if key == "episodes_sha256" {
+                    *item = json!("<DERIVED>");
+                } else {
+                    normalize_json(item, runs, files);
+                }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| normalize_json(item, runs)),
+        Value::Array(items) => items.iter_mut().for_each(|item| normalize_json(item, runs, files)),
         _ => {}
     }
 }
 
-/// The run directory as compared, independent of how many attempts an
-/// iteration took: every attempt's files are merged under `attempt-N`, the
-/// highest attempt's copy winning (a resumed iteration may reuse an earlier
-/// attempt's collection); attempt numbers and the run directory are
-/// normalized in names and contents; staging files, the lock and the
-/// driver's `restarts.log` (present only after a restart) are left out.
-/// Returns the files and the number of iterations that took more than one
-/// attempt.
+fn replace_bytes(bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+    if from.is_empty() || bytes.len() < from.len() {
+        return bytes;
+    }
+    let mut next = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(from) {
+            next.extend_from_slice(to);
+            i += from.len();
+        } else {
+            next.push(bytes[i]);
+            i += 1;
+        }
+    }
+    next
+}
+
+/// The recovery comparator's view of a run directory (see above). Returns the
+/// files and the number of iterations that took more than one attempt.
 fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
     let mut runs = vec![directory.to_string_lossy().to_string()];
     if let Ok(canonical) = directory.canonicalize() {
         runs.insert(0, canonical.to_string_lossy().to_string());
     }
+    let all = files_under_v1(directory);
+    let files: BTreeMap<String, String> = all
+        .iter()
+        .map(|(path, bytes)| {
+            let name = String::from_utf8(replace_attempt_numbers(path.to_string_lossy().as_bytes())).unwrap();
+            (digest(bytes), name)
+        })
+        .collect();
     let mut chosen: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
     let mut multi = std::collections::BTreeSet::new();
-    for (path, _) in files_under_v1(directory) {
+    for path in all.keys() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         if name == "run.lock" || name == "restarts.log" || (name.starts_with('.') && name.contains(".stage")) {
             continue;
         }
         let text = path.to_string_lossy().to_string();
-        let attempt = text
-            .find("attempt-")
-            .map(|i| text[i + 8..i + 14].to_owned())
-            .unwrap_or_default();
+        let attempt = text.find("attempt-").map(|i| text[i + 8..i + 14].to_owned()).unwrap_or_default();
         if let Some(i) = text.find("attempt-") {
             if attempt != "000000" {
                 multi.insert(text[..i].to_owned());
@@ -190,34 +232,34 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
         match chosen.get(&key) {
             Some((existing, _)) if existing.as_str() >= attempt.as_str() => {}
             _ => {
-                chosen.insert(key, (attempt, path));
+                chosen.insert(key, (attempt, path.clone()));
             }
         }
     }
     let mut out = BTreeMap::new();
     for (key, (_, path)) in chosen {
-        let bytes = replace_attempt_numbers(&fs::read(directory.join(&path)).unwrap());
-        let bytes = match serde_json::from_slice::<Value>(&bytes) {
-            Ok(mut value) if key.ends_with(".json") => {
-                normalize_json(&mut value, &runs);
+        let bytes = replace_attempt_numbers(&all[&path]);
+        let parsed = if key.ends_with(".json") {
+            serde_json::from_slice::<Value>(&bytes).ok()
+        } else {
+            None
+        };
+        let bytes = match parsed {
+            Some(mut value) => {
+                normalize_json(&mut value, &runs, &files);
                 serde_json::to_vec(&value).unwrap()
             }
-            _ => {
+            None => {
+                // Binary records (the v2 checkpoint container, named .json):
+                // the same run-path (plain and JSON-escaped) and file-digest
+                // normalization on their bytes; tensor bytes are untouched.
                 let mut bytes = bytes;
                 for run in &runs {
-                    let run = run.as_bytes();
-                    let mut next = Vec::with_capacity(bytes.len());
-                    let mut i = 0;
-                    while i < bytes.len() {
-                        if bytes[i..].starts_with(run) {
-                            next.extend_from_slice(b"<RUN>");
-                            i += run.len();
-                        } else {
-                            next.push(bytes[i]);
-                            i += 1;
-                        }
-                    }
-                    bytes = next;
+                    bytes = replace_bytes(bytes, run.as_bytes(), b"<RUN>");
+                    bytes = replace_bytes(bytes, run.replace('\\', "\\\\").as_bytes(), b"<RUN>");
+                }
+                for (sha, name) in &files {
+                    bytes = replace_bytes(bytes, sha.as_bytes(), format!("<FILE:{name}>").as_bytes());
                 }
                 bytes
             }
@@ -225,6 +267,46 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
         out.insert(key, bytes);
     }
     (out, multi.len())
+}
+
+/// CPU-vs-GPU identity: NO normalization of any kind and no options. The
+/// committed checkpoints (`checkpoint.json`, `*.bin`) and the trajectories
+/// (`episode-*.json`) as raw bytes, and each update record's state and loss
+/// fields exactly, at the same paths.
+fn raw_identity_v1(directory: &Path) -> BTreeMap<String, Vec<u8>> {
+    const FIELDS: [&str; 9] = [
+        "before_state_sha256",
+        "after_state_sha256",
+        "adam_step",
+        "loss",
+        "policy_sum",
+        "value_sum",
+        "policy_substeps",
+        "physical_decisions",
+        "checkpoint",
+    ];
+    let mut out = BTreeMap::new();
+    for (path, bytes) in files_under_v1(directory) {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let key = path.to_string_lossy().to_string();
+        if name == "checkpoint.json" || name.ends_with(".bin") || name.starts_with("episode-") {
+            out.insert(key, bytes);
+        } else if name == "update.json" {
+            let record: Value = serde_json::from_slice(&bytes).unwrap();
+            let subset: serde_json::Map<String, Value> =
+                FIELDS.iter().map(|f| ((*f).to_owned(), record.get(*f).cloned().unwrap_or(Value::Null))).collect();
+            out.insert(key, serde_json::to_vec(&Value::Object(subset)).unwrap());
+        }
+    }
+    out
+}
+
+fn copy_tree_v1(from: &Path, to: &Path) {
+    for (relative, bytes) in files_under_v1(from) {
+        let target = to.join(relative);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, bytes).unwrap();
+    }
 }
 
 /// Every difference between two normalized runs, by file.
@@ -422,12 +504,19 @@ fn m1_resident_in_process_matrix() {
         let _ = fs::remove_dir_all(&gpu_dir);
         fs::rename(&run.output_directory, &gpu_dir).unwrap();
         fs::rename(&cpu_dir, &run.output_directory).unwrap();
-        let (cpu_files, _) = normalized_run_v1(&run.output_directory);
+        let cpu_raw = raw_identity_v1(&run.output_directory);
         fs::rename(&run.output_directory, &cpu_dir).unwrap();
         fs::rename(&gpu_dir, &run.output_directory).unwrap();
+        let gpu_raw = raw_identity_v1(&run.output_directory);
+        // The recovery rows' reference (normalized view of the GPU run).
         let (gpu_files, _) = normalized_run_v1(&run.output_directory);
-        // Byte-exact comparison too, every file outside the timed documents.
-        let differences = run_differences_v1(&cpu_files, &gpu_files);
+        // CPU v2 = GPU: raw identity, no normalization.
+        let checkpoints = gpu_raw.keys().filter(|k| k.ends_with("checkpoint.json") || k.ends_with(".bin")).count();
+        let differences = if checkpoints == 0 {
+            vec!["no committed checkpoint".to_owned()]
+        } else {
+            run_differences_v1(&cpu_raw, &gpu_raw)
+        };
         let delta = log_delta(&before, &after);
         let resident_ok = after.promotions - before.promotions == iterations as u64
             && after.reuses - before.reuses == iterations as u64 - 1;
@@ -466,6 +555,30 @@ fn m1_resident_in_process_matrix() {
         files.sort();
         files.into_iter().map(|(_, name)| name).collect()
     };
+    // Negative checks: the recovery comparator still fails one altered byte
+    // (a checkpoint's tensor bytes; a trajectory), each on a copy of the
+    // uninterrupted GPU run at the run path.
+    for (what, pick, from_end) in [("checkpoint tensor byte", "checkpoint.json", 1000usize), ("trajectory byte", "episode-0000.json", 50)] {
+        let _ = fs::remove_dir_all(&directory);
+        let (gpu_dir, _, _) = &gpu_references["net8"];
+        copy_tree_v1(gpu_dir, &directory);
+        let target = files_under_v1(&directory)
+            .into_keys()
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == pick))
+            .max()
+            .unwrap();
+        let mut bytes = fs::read(directory.join(&target)).unwrap();
+        let at = bytes.len() - from_end;
+        bytes[at] ^= 1;
+        fs::write(directory.join(&target), &bytes).unwrap();
+        let (files, _) = normalized_run_v1(&directory);
+        let differences = run_differences_v1(&gpu_files, &files);
+        matrix.row(
+            json!({"case": format!("C negative {what}"), "altered": target.to_string_lossy(), "differences": differences}),
+            !differences.is_empty(),
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
     let stride = std::env::var("MTG_M1_CRASH_STRIDE")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -669,7 +782,7 @@ fn m1_resident_in_process_matrix() {
     let expected: BTreeMap<&str, usize> = [
         ("A", 3),
         ("B", 3),
-        ("C", 1 + crash_rows),
+        ("C", 3 + crash_rows),
         ("E", 9),
         ("F", 4),
         ("D", 4),
