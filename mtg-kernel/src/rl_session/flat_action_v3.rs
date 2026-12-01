@@ -773,7 +773,7 @@ impl FastActorSessionV1 {
     /// Test-only alteration of the live decision's origin and stored candidates
     /// (design v8 B10, B15, B28 negatives): every cache is dropped, so the
     /// next encode validates the altered menu from scratch.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "eternal-fixtures"))]
     pub(crate) fn alter_current_v9(
         &mut self,
         alter: impl FnOnce(&mut PolicyDecisionV5, &mut Vec<CorePolicyActionCandidateV1>),

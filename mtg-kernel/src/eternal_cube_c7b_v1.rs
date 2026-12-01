@@ -428,6 +428,7 @@ pub(crate) fn begin_combo_mana(
 
 /// The pending U/R mana combination of Vivi Ornitier, if any (FlatV9's
 /// interposed-authority evidence, design v8 B25). Reads only.
+#[cfg(any(test, feature = "limited-fdn-fixtures"))]
 pub(crate) fn pending_combo_mana_v1(state: &GameState) -> Option<PendingComboManaV1> {
     read_state(state)?.pending_combo_mana
 }

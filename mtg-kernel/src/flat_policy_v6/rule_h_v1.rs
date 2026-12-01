@@ -20,19 +20,7 @@ use crate::flat_policy_v4::{FlatDecisionV4, HistoricalSourceContextV7};
 use crate::policy_observation_v6::ObservationV6;
 use crate::rl::{CardStableRefV1, TargetRefV1};
 
-/// Test-only switches that disable one fix each, so the B21 property test
-/// can prove it detects every known gap. Always off outside tests.
-#[cfg(test)]
-pub(crate) mod switches {
-    use std::cell::Cell;
-    thread_local! {
-        pub(crate) static NO_REWRITE: Cell<bool> = const { Cell::new(false) };
-        pub(crate) static NO_REORDER: Cell<bool> = const { Cell::new(false) };
-        pub(crate) static NO_SEARCH_TIE: Cell<bool> = const { Cell::new(false) };
-        pub(crate) static NO_LEGEND_ORDER: Cell<bool> = const { Cell::new(false) };
-    }
-}
-
+/// Reads one of the test-only [`switches`]; always false outside tests.
 macro_rules! fix_disabled {
     ($switch:ident) => {{
         #[cfg(test)]
@@ -290,4 +278,17 @@ pub(crate) fn rewrite_v1(
     }
     v4.extensions.appended_object_indices = rebuilt;
     Ok(())
+}
+
+/// Test-only switches that disable one fix each, so the B21 property test
+/// can prove it detects every known gap. Always off outside tests.
+#[cfg(test)]
+pub(crate) mod switches {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static NO_REWRITE: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static NO_REORDER: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static NO_SEARCH_TIE: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static NO_LEGEND_ORDER: Cell<bool> = const { Cell::new(false) };
+    }
 }

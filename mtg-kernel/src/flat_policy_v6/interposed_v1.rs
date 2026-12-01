@@ -11,6 +11,7 @@
 //! numbered options. A Miracle menu is admitted only for its owner.
 
 use crate::eternal_cards_v1::e3::{entry_choice_issuer_v1, EntryChoiceIssuerV1};
+#[cfg(any(test, feature = "limited-fdn-fixtures"))]
 use crate::flat_policy_v2::FlatDecisionErrorV2;
 use crate::ids::ObjectId;
 use crate::mana::ManaColor;
@@ -165,7 +166,8 @@ pub(crate) fn interposed_source_v1(
 }
 
 /// The B24 marker of the session's live decision, or None when the FlatV9
-/// rule does not admit an interposed menu there.
+/// rule does not admit an interposed menu there. Only the exporter reads it.
+#[cfg(any(test, feature = "limited-fdn-fixtures"))]
 pub(crate) fn interposed_marker_v1(
     session: &crate::rl_session::FastActorSessionV1,
 ) -> Result<Option<InterposedEffectChoiceV1>, FlatDecisionErrorV2> {

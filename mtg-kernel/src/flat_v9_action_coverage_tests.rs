@@ -2219,7 +2219,7 @@ fn renumbering_breaks_v1(state: &GameState) -> Option<(u64, String)> {
 /// Checks B21 at every decision `runs` visited that only FlatV9 admits.
 fn assert_renumbering_invariant_v1(runs: &[RunV1]) {
     for run in runs {
-        for (step, failure) in &run.invariance {
+        if let Some((step, failure)) = run.invariance.first() {
             panic!(
                 "{}: renumbering changes the admitted decision at step {step}: {failure}\n{}",
                 run.label,
