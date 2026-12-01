@@ -52,6 +52,31 @@ fn run() -> Result<(), String> {
             .join()
             .map_err(|_| "pooled collection thread panicked".to_owned())?;
     }
+    // E4 M0 evidence: the portable tanh's full-domain digest, from this
+    // executable (`--tanh-portable-digest THREADS`).
+    #[cfg(feature = "gpu-exact-v1")]
+    if first.as_deref() == Some(std::ffi::OsStr::new("--tanh-portable-digest")) {
+        let threads = std::env::args()
+            .nth(2)
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or("usage: --tanh-portable-digest THREADS")?;
+        let started = std::time::Instant::now();
+        let digest = mtg_kernel::gpu_exact_v1::portable_tanh_full_domain_sha256(threads);
+        println!(
+            "{}",
+            serde_json::json!({
+                "function": "deterministic_math_v1::tanh_f32_v1",
+                "domain": "0..=u32::MAX, outputs as u32 little-endian, in order",
+                "sha256": digest,
+                "expected": "ca7ea9903a2329fb6f22a0e9715efbc711da76a1291c939ee063f20fae223867",
+                "matches": digest == "ca7ea9903a2329fb6f22a0e9715efbc711da76a1291c939ee063f20fae223867",
+                "threads": threads,
+                "seconds": started.elapsed().as_secs_f64(),
+                "engine_commit": env!("MTG_KERNEL_BUILD_GIT_HEAD"),
+            })
+        );
+        return Ok(());
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--fixed-tree-diagnostic")) {
         // The fixed-tree backward's measurement of one existing update
         // (`fixed_tree_diagnostic_v1`): read-only, it trains and publishes

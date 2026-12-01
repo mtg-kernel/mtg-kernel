@@ -81,6 +81,11 @@ pub fn batched_v2_receipt() -> Option<serde_json::Value> {
     batched_v2::receipt()
 }
 
+/// The portable tanh's full-domain output digest (`batched_v2`).
+pub fn portable_tanh_full_domain_sha256(threads: usize) -> String {
+    batched_v2::portable_tanh_full_domain_sha256(threads)
+}
+
 pub fn arithmetic_v2_receipt() -> Option<serde_json::Value> {
     crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::receipt()
 }

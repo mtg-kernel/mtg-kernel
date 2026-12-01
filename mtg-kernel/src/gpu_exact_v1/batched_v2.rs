@@ -1283,6 +1283,39 @@ pub fn receipt() -> Option<serde_json::Value> {
     }))
 }
 
+/// SHA-256 over `deterministic_math_v1::tanh_f32_v1`'s output bits (u32,
+/// little-endian) for every input 0..=u32::MAX in order: the digest the
+/// device's fast exact tanh and its binary64 reference produce. The same
+/// computation as the `#[ignore]` test in `deterministic_math_v1`, run from
+/// the release executable so the evidence needs no test build.
+pub fn portable_tanh_full_domain_sha256(threads: usize) -> String {
+    const BLOCK: u32 = 1 << 22;
+    let threads = threads.clamp(1, 32);
+    let mut hasher = Sha256::new();
+    let mut outputs = vec![0u32; BLOCK as usize];
+    let mut bytes = vec![0u8; 4 * BLOCK as usize];
+    for block in 0..(1u64 << 32) / u64::from(BLOCK) {
+        let base = (block as u32) * BLOCK;
+        let span = (BLOCK as usize).div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t, part) in outputs.chunks_mut(span).enumerate() {
+                scope.spawn(move || {
+                    let first = base + (t * span) as u32;
+                    for (offset, out) in part.iter_mut().enumerate() {
+                        *out = crate::deterministic_math_v1::tanh_f32_v1(f32::from_bits(first + offset as u32))
+                            .to_bits();
+                    }
+                });
+            }
+        });
+        for (chunk, out) in bytes.chunks_exact_mut(4).zip(&outputs) {
+            chunk.copy_from_slice(&out.to_le_bytes());
+        }
+        hasher.update(&bytes);
+    }
+    hex(&hasher.finalize())
+}
+
 /// The last step's spans (host and stream), for the diagnostic's samples.
 pub(crate) fn last_spans() -> serde_json::Value {
     DEVICE.get().map_or(serde_json::Value::Null, |d| {

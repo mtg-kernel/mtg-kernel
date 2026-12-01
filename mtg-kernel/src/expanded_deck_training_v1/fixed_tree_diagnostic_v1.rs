@@ -931,6 +931,86 @@ fn bitwise_digests_v1<D: NetDimsV1>(
     }))
 }
 
+/// Where a v2 arm differs from the first v2 run: the logits digest, the
+/// loss scalars, the first differing selected output, the gauge's raw
+/// residual, and per tensor the gradient, parameter and moment differences.
+#[cfg(feature = "gpu-exact-v1")]
+fn describe_v2_difference_v1<D: NetDimsV1>(
+    arm: &str,
+    reference: (
+        &NativePolicyTrainStepResultV1,
+        &ArithmeticCaptureV2,
+        &NativePolicyValueTrainStateDimsV1<D>,
+    ),
+    this: (
+        &NativePolicyTrainStepResultV1,
+        &ArithmeticCaptureV2,
+        &NativePolicyValueTrainStateDimsV1<D>,
+    ),
+    floor: f64,
+) -> String {
+    let (left, left_capture, left_state) = reference;
+    let (right, right_capture, right_state) = this;
+    let differing = |a: &[crate::native_policy_value_net_v1::NativeNamedParameterV1],
+                     b: &[crate::native_policy_value_net_v1::NativeNamedParameterV1]| {
+        tensor_differences_v1(
+            a.iter().map(|t| (t.name, t.values.as_slice())),
+            b.iter().map(|t| (t.name, t.values.as_slice())),
+            floor,
+        )
+        .map(|value| value["differing_tensors"].clone())
+        .unwrap_or_else(|error| serde_json::json!(error))
+    };
+    let first_output = left
+        .selected_outputs
+        .iter()
+        .zip(&right.selected_outputs)
+        .position(|(a, b)| {
+            a.selected_logit.to_bits() != b.selected_logit.to_bits()
+                || a.value.to_bits() != b.value.to_bits()
+                || a.selected_log_probability.to_bits() != b.selected_log_probability.to_bits()
+        });
+    let states = match (left_state.tensors_dims_v1(), right_state.tensors_dims_v1()) {
+        (Ok(a), Ok(b)) => {
+            let section = |x: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>],
+                           y: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
+                tensor_differences_v1(
+                    x.iter().map(|t| (t.name, t.values)),
+                    y.iter().map(|t| (t.name, t.values)),
+                    floor,
+                )
+                .map(|value| value["differing_tensors"].clone())
+                .unwrap_or_else(|error| serde_json::json!(error))
+            };
+            serde_json::json!({
+                "parameters": section(&a.parameters, &b.parameters),
+                "first_moments": section(&a.first_moments, &b.first_moments),
+                "second_moments": section(&a.second_moments, &b.second_moments),
+            })
+        }
+        _ => serde_json::json!("state tensors unavailable"),
+    };
+    format!(
+        "CPU and GPU v2 results differ in arm {arm}: {}",
+        serde_json::json!({
+            "logits_and_values_same": left_capture.logits_sha256 == right_capture.logits_sha256,
+            "announcement_same": left_capture.announcement == right_capture.announcement,
+            "loss_bits": [left.loss.to_bits(), right.loss.to_bits()],
+            "policy_sum_bits": [left.policy_sum.to_bits(), right.policy_sum.to_bits()],
+            "value_sum_bits": [left.value_sum.to_bits(), right.value_sum.to_bits()],
+            "selected_outputs": [left.selected_outputs.len(), right.selected_outputs.len()],
+            "first_differing_selected_output": first_output.map(|i| (left.selected_outputs[i].group_index, left.selected_outputs[i].substep_index)),
+            "raw_scorer_bias_bits": [
+                left.scorer_bias_gauge.raw_gradient_residual.to_bits(),
+                right.scorer_bias_gauge.raw_gradient_residual.to_bits(),
+            ],
+            "gauge_same": left.scorer_bias_gauge == right.scorer_bias_gauge,
+            "gradient_differences": differing(&left.gradients, &right.gradients),
+            "state_differences": states,
+        })
+    )
+}
+
 #[cfg(feature = "gpu-exact-v1")]
 #[allow(clippy::too_many_arguments)]
 fn measure_archived_v1<D: NetDimsV1>(
@@ -1069,17 +1149,23 @@ where
             } else {
                 v1_reference = Some(sha.clone());
             }
-        } else if let Some((expected_sha, expected_result, expected_capture)) = &v2_reference {
-            ensure(
-                &sha == expected_sha && &result == expected_result && &capture == expected_capture,
-                "CPU and GPU v2 results differ",
-            )?;
-            ensure(
-                v2_digests.as_ref() == Some(&digests),
-                "CPU and GPU v2 bitwise digests differ",
-            )?;
+        } else if let Some((expected_sha, expected_result, expected_capture, expected_state)) =
+            &v2_reference
+        {
+            let same = &sha == expected_sha
+                && &result == expected_result
+                && &capture == expected_capture
+                && v2_digests.as_ref() == Some(&digests);
+            if !same {
+                return Err(describe_v2_difference_v1(
+                    labels[arm],
+                    (expected_result, expected_capture, expected_state),
+                    (&result, &capture, &after),
+                    options.relative_floor,
+                ));
+            }
         } else {
-            v2_reference = Some((sha.clone(), result, capture));
+            v2_reference = Some((sha.clone(), result, capture, after));
             v2_digests = Some(digests.clone());
         }
         let verified = verify.elapsed().as_secs_f64();
