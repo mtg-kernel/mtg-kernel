@@ -669,6 +669,17 @@ impl FastActorSessionV1 {
         session
     }
 
+    /// As `from_cube_v1_fixture_state`, with the `limited40-v1` staged
+    /// trigger-order gate (#1036) that every real Cube session sets.
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    pub(crate) fn from_cube_v1_limited40_fixture_state(state: GameState) -> Self {
+        let mut session = Self::from_v3_fixture_state_without_advance(state);
+        session.surface.set_limited40_trigger_order_next_v1();
+        session.flat_action_contract_mode = FlatActionContractModeV1::CubeV1;
+        session.advance_to_decision_or_terminal();
+        session
+    }
+
     #[cfg(test)]
     // Used only by fixture-gated CubeV1 tests.
     #[allow(dead_code)]
