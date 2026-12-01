@@ -127,6 +127,13 @@ fn set_phase(state: &mut GameState, next: PhaseV1) -> Result<(), String> {
 }
 
 fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
+    // An earlier append may already be past the bound. Settle it before the
+    // retained-journal validation, the world capture or the staged copy.
+    if crate::step_bound_v1::work_exceeded_v1(state)
+        && crate::step_bound_v1::record_overrun_v1(state).is_some()
+    {
+        return Ok(());
+    }
     validate(state)?;
     let original = WorldV1::capture(state)?;
     let mut prepared = state.clone();

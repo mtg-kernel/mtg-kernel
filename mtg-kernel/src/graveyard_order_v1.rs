@@ -229,6 +229,19 @@ fn replay(
     // The retained origin is serialized without runtime bookkeeping. Seed the
     // replay from the live decision, including after an ordinary restore.
     staged.engine.event_history.set_step_budget_v1(budget);
+    // An enclosing append may already be past the bound (a direct batch or
+    // sweep inside another operation). Settle before running anything.
+    if crate::step_bound_v1::work_exceeded_v1(&staged) {
+        if let Some(source) = crate::step_bound_v1::record_overrun_v1(&mut staged) {
+            return Ok((
+                staged,
+                Some(Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    source,
+                }),
+            ));
+        }
+    }
     staged.engine.graveyard_order_v1.runner = Some(Box::new(RunnerV1 {
         answers: answers.to_vec(),
         consumed: 0,
@@ -603,6 +616,17 @@ pub(crate) fn defer_entry_check(state: &mut GameState, check: u64) -> bool {
 
 type ArrivalsV1 = [Vec<(usize, ArrivalCardV1)>; 2];
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    static ORDER_CONSTRUCTIONS_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Ordering menus a batch began to construct since the last call (tests only).
+#[cfg(all(test, feature = "eternal-fixtures"))]
+fn take_order_constructions_v1() -> u64 {
+    ORDER_CONSTRUCTIONS_V1.with(|count| count.replace(0))
+}
+
 pub(crate) struct OrderedEntrySceneV1 {
     original: ArrivalsV1,
     ordered: ArrivalsV1,
@@ -806,6 +830,8 @@ impl PreparedBatchV1 {
         state: &mut GameState,
         actual: &ArrivalsV1,
     ) -> Result<Option<ArrivalsV1>, String> {
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        ORDER_CONSTRUCTIONS_V1.with(|count| count.set(count.get() + 1));
         let active = state.active_player;
         let mut ordered: ArrivalsV1 = Default::default();
         let arrivals: [Vec<_>; 2] = actual
@@ -900,6 +926,13 @@ impl PreparedBatchV1 {
             .pop()
             .ok_or("graveyard order batch lost its frozen departure scene")?;
         if runner.quoting || state.engine.halted.is_some() || paused(state) {
+            return Ok(());
+        }
+        // A history append only counts its step; it does not halt. A batch
+        // whose commit crossed the bound settles here, before it collects
+        // arrivals, sizes the menu, clones candidates or snapshots the world.
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            crate::step_bound_v1::record_overrun_v1(state);
             return Ok(());
         }
         let actual = self.actual_arrivals(state)?;
@@ -1237,6 +1270,78 @@ mod tests {
                 }
             ));
         });
+    }
+
+    #[test]
+    fn step_bound_direct_batch_settles_its_crossing_before_building_the_order() {
+        use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready(owner);
+            let first = put(&mut state, owner, "Island", Zone::Library);
+            let second = put(&mut state, owner, "Swamp", Zone::Library);
+            let events = vec![
+                ProposedEvent::zone_change(first, Zone::Graveyard),
+                ProposedEvent::zone_change(second, Zone::Graveyard),
+            ];
+            assert!(state.engine.graveyard_order_v1.pending.is_none());
+            let mut control = state.clone();
+            take_order_constructions_v1();
+            crate::event::propose_and_commit_batch(&mut control, events.clone());
+            assert_eq!(take_order_constructions_v1(), 1);
+            assert!(control.engine.graveyard_order_v1.pending.is_some());
+            assert!(control.engine.halted.is_none());
+            let batch_steps = steps_since_decision_v1(&control);
+            assert!((1..STEP_BOUND_V1).contains(&batch_steps));
+
+            for prior_steps in [
+                STEP_BOUND_V1 - batch_steps,
+                STEP_BOUND_V1 + 1 - batch_steps,
+                STEP_BOUND_V1,
+            ] {
+                let mut branch = state.clone();
+                let mut budget = branch.engine.event_history.step_budget_v1();
+                budget.steps = prior_steps;
+                branch.engine.event_history.set_step_budget_v1(budget);
+                crate::event::propose_and_commit_batch(&mut branch, events.clone());
+                if prior_steps + batch_steps == STEP_BOUND_V1 {
+                    // Exactly the bound: the order is exposed as before.
+                    assert_eq!(take_order_constructions_v1(), 1);
+                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1);
+                    assert!(branch.engine.halted.is_none());
+                    assert_eq!(
+                        branch.engine.graveyard_order_v1.pending,
+                        control.engine.graveyard_order_v1.pending
+                    );
+                    continue;
+                }
+                // The commit's append crossed: the batch settles before it
+                // collects arrivals or builds and snapshots an order menu.
+                assert_eq!(take_order_constructions_v1(), 0);
+                assert!(steps_since_decision_v1(&branch) > STEP_BOUND_V1);
+                if prior_steps + batch_steps == STEP_BOUND_V1 + 1 {
+                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                }
+                assert!(branch.engine.graveyard_order_v1.pending.is_none());
+                let source = branch
+                    .engine
+                    .event_history
+                    .step_budget_v1()
+                    .halt_source
+                    .expect("crossing records its halt");
+                assert_eq!(
+                    branch.engine.halted,
+                    Some((UnsupportedMechanic::StepBoundExceeded, source))
+                );
+                assert_eq!(
+                    advance_until_decision(&mut branch),
+                    Decision::Halted {
+                        mechanic: UnsupportedMechanic::StepBoundExceeded,
+                        source,
+                    }
+                );
+            }
+        }
     }
 
     #[test]
