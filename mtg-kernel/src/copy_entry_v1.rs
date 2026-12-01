@@ -398,22 +398,23 @@ pub(crate) fn ability_publication_evidence_matches(
 }
 
 /// Whether an Animate Dead receipt names the battlefield incarnation its
-/// evidenced entry created.
+/// evidenced entry created. Only three events name the card here: a
+/// `ZoneChange` of it, a `Draw` of it and a `SpellCast` of it.
 ///
-/// When the source's last event before the entry is a finalized cast, the
-/// entry resolved that cast: no production path takes a finalized spell off
-/// the stack without a zone change. The entry must then come from the stack,
-/// and the cast's published identity must pass the engine's own validator
-/// (`cast_identity_v1::checked_printing`) and name the stack incarnation
-/// directly before the receipt's. That binds the receipt from history alone.
-/// Until the source leaves the battlefield it must still have that
-/// incarnation (phasing keeps it). Once it leaves, the card is a new object
-/// (400.7) and no consumer of the receipt reads it, so its later draws, casts
-/// and moves are not reconciled.
+/// - The card's first such event after the entry, if any, is a zone change
+///   from the battlefield to another zone. With none, the live card still
+///   has the receipt's incarnation (phasing keeps it).
+/// - An entry whose card's last such event before it is a `SpellCast`
+///   resolved that cast: no production path takes a finalized spell off the
+///   stack without a zone change. It comes from the stack, and the cast's
+///   published identity passes the engine's own validator
+///   (`cast_identity_v1::checked_printing`) with the receipt's owner and
+///   names the stack incarnation directly before the receipt's.
+/// - For every entry, the live incarnation minus the receipt's equals the
+///   card's zone changes, draws and finalized casts after the entry, plus one
+///   while a validated pending cast of it is announced and not finalized.
 ///
-/// Any other entry, such as one Show and Tell makes, has no such record and
-/// keeps the merge base's rule: the source's incarnation change since the
-/// receipt equals its later zone changes.
+/// Aborted casts are not counted, as at the merge base (#1107).
 fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicationV1) -> bool {
     let source = publication.source.source;
     let generation = publication.source.zone_change_count;
@@ -437,37 +438,66 @@ fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicati
         _ => false,
     };
     let later = history.range_v2(publication.evidence_at + 1..);
+    let departed_or_unmoved = match later.iter().find(|event| names_source(event)) {
+        None => live.zone_change_count == generation,
+        Some(first) => matches!(
+            first,
+            CommittedEvent::ZoneChange {
+                from: Zone::Battlefield,
+                to,
+                ..
+            } if *to != Zone::Battlefield
+        ),
+    };
     let previous = history
         .range_v2(..publication.evidence_at)
         .iter()
         .enumerate()
         .rev()
         .find(|(_, event)| names_source(event));
-    if let Some((cast_at, CommittedEvent::SpellCast { .. })) = previous {
-        return *entered_from == Zone::Stack
-            && finalized_cast(state, cast_at, publication.source.owner).is_some_and(|cast| {
-                cast.stack_zone_change_count.checked_add(1) == Some(generation)
-            })
-            && match later.iter().find(|event| names_source(event)) {
-                None => live.zone_change_count == generation,
-                Some(departure) => matches!(
-                    departure,
-                    CommittedEvent::ZoneChange {
-                        from: Zone::Battlefield,
-                        ..
-                    }
-                ),
-            };
-    }
-    let moves = later
-        .iter()
-        .filter(
-            |event| matches!(event, CommittedEvent::ZoneChange { object, .. } if *object == source),
-        )
-        .count();
-    live.zone_change_count
-        .checked_sub(generation)
-        .is_some_and(|delta| delta as usize == moves)
+    let cast_entry_matches = match previous {
+        Some((cast_at, CommittedEvent::SpellCast { .. })) => {
+            *entered_from == Zone::Stack
+                && finalized_cast(state, cast_at, publication.source.owner).is_some_and(|cast| {
+                    cast.stack_zone_change_count.checked_add(1) == Some(generation)
+                })
+        }
+        _ => true,
+    };
+    let counted = u32::try_from(later.iter().filter(|event| names_source(event)).count())
+        .ok()
+        .and_then(|moves| moves.checked_add(u32::from(pending_cast_of(state, source))));
+    departed_or_unmoved
+        && cast_entry_matches
+        && counted.is_some()
+        && live.zone_change_count.checked_sub(generation) == counted
+}
+
+/// Whether the engine's pending cast is a validated announced cast of
+/// `source`: it names the card, which is on the stack; the card's cast origin
+/// is unfinalized and its origin incarnation directly precedes the live one;
+/// and the pending cast's stack source contract names the card, its owner,
+/// the stack and the live incarnation, with that same cast origin.
+fn pending_cast_of(state: &GameState, source: ObjectId) -> bool {
+    let (Some(pending), Some(live)) = (
+        state.engine.pending_cast.as_ref(),
+        state.objects.try_get(source),
+    ) else {
+        return false;
+    };
+    let Some(origin) = live.v4.spell_cast_origin.as_ref() else {
+        return false;
+    };
+    let contract = &pending.source_contract;
+    pending.spell == source
+        && live.zone == Zone::Stack
+        && origin.finalized_method.is_none()
+        && origin.origin_zone_change_count.checked_add(1) == Some(live.zone_change_count)
+        && contract.source == source
+        && contract.owner == live.owner
+        && contract.zone == Zone::Stack
+        && contract.zone_change_count == live.zone_change_count
+        && contract.spell_cast_origin.as_ref() == Some(origin)
 }
 
 /// The published cast identity of the finalized cast whose `SpellCast` is at

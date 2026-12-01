@@ -9460,6 +9460,32 @@ fn animate_dead_receipt_then_graveyard() -> (GameState, ObjectId, ObjectId, u32)
     (state, animate, angler, entered)
 }
 
+/// Eldrazi Confluence flickers the Aura from `animate_dead_receipt`. It
+/// returns from exile without being cast and unattached, so its entry
+/// trigger publishes a receipt that no cast identity binds, and the Aura
+/// then goes to the graveyard. Its leave trigger sacrifices the creature.
+fn animate_dead_flickered() -> (GameState, ObjectId, ObjectId) {
+    let (mut state, animate, angler, _) = animate_dead_receipt();
+    let confluence = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    act(&mut state, Action::CastSpell(confluence));
+    settle_with(&mut state, |_, decision| match decision {
+        // Modes [flicker, Scion, Scion].
+        Decision::ChooseSpellMode { .. } => Action::ChooseSpellMode(8),
+        Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(animate)),
+        other => first_answer(other),
+    });
+    assert_eq!(zone(&state, animate), Zone::Graveyard);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    assert_eq!(
+        copy_receipts(&state),
+        2,
+        "the uncast entry publishes its own"
+    );
+    (state, animate, angler)
+}
+
 /// `state` as a snapshot whose first copy-producer receipt claims `by`
 /// generations earlier than its evidenced entry.
 fn earlier_receipt(state: &GameState, by: u64) -> serde_json::Value {
@@ -9569,8 +9595,9 @@ fn a_first_animate_dead_cast_from_the_graveyard_publishes_one_receipt() {
 
 /// The receipt names the incarnation its entry's cast created: a receipt
 /// claiming an earlier one is refused, alone or with an invented draw or
-/// abort after the Aura left, and so is an unevidenced incarnation change
-/// while the Aura is still on the battlefield.
+/// abort after the Aura left, and so are an extra draw with no matching
+/// incarnation change and an unevidenced incarnation change while the Aura is
+/// still on the battlefield.
 #[test]
 fn animate_dead_receipts_refuse_mismatched_or_unevidenced_incarnations() {
     let (state, animate, _, _) = animate_dead_receipt_then_graveyard();
@@ -9590,6 +9617,7 @@ fn animate_dead_receipts_refuse_mismatched_or_unevidenced_incarnations() {
             });
         drawn
     };
+    assert_copy_restore_refused(serde_json::to_value(invented_draw()).unwrap(), Action::Pass);
     assert_copy_restore_refused(earlier_receipt(&invented_draw(), 1), Action::Pass);
 
     // An invented abort that keeps the Aura's actual graveyard zone and
@@ -9744,4 +9772,123 @@ fn animate_dead_receipts_refuse_a_cast_identity_with_no_stack_item() {
     identity["PublishedCastIdentityV1"]["receipt"]["stack_item_id"] =
         serde_json::to_value(mtg_kernel::ids::StackItemId::default()).unwrap();
     assert_copy_restore_refused(malformed, Action::Pass);
+}
+
+/// The card's first event after its entry must leave the battlefield: a
+/// zone change from the battlefield to the battlefield is refused, whether
+/// or not the live incarnation moved with it.
+#[test]
+fn animate_dead_receipts_refuse_a_battlefield_to_battlefield_first_move() {
+    let (state, animate, _, _) = animate_dead_receipt();
+    let in_place = mtg_kernel::event::CommittedEvent::ZoneChange {
+        object: animate,
+        from: Zone::Battlefield,
+        to: Zone::Battlefield,
+        controller_before: P0,
+    };
+    let mut balanced = state.clone();
+    balanced.engine.event_history.push(in_place.clone());
+    balanced.objects.get_mut(animate).zone_change_count += 1;
+    assert_copy_restore_refused(serde_json::to_value(&balanced).unwrap(), Action::Pass);
+    let mut unchanged = state.clone();
+    unchanged.engine.event_history.push(in_place);
+    assert_copy_restore_refused(serde_json::to_value(&unchanged).unwrap(), Action::Pass);
+}
+
+/// After a genuine departure, a cast identity and a receipt moved one
+/// generation earlier together still agree with each other, but the card's
+/// live incarnation counts one more move than the history holds.
+#[test]
+fn animate_dead_receipts_refuse_a_cast_identity_shifted_with_its_receipt() {
+    let (state, animate, _, _) = animate_dead_receipt_then_graveyard();
+    let mut shifted = earlier_receipt(&state, 1);
+    let object = serde_json::to_value(animate).unwrap();
+    let identity = shifted["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|event| event["PublishedCastIdentityV1"]["receipt"]["spell"] == object)
+        .unwrap();
+    for field in ["origin_zone_change_count", "stack_zone_change_count"] {
+        let generation = &mut identity["PublishedCastIdentityV1"]["receipt"][field];
+        *generation = serde_json::json!(generation.as_u64().unwrap() - 1);
+    }
+    assert_copy_restore_refused(shifted, Action::Pass);
+}
+
+/// An entry that no cast binds: the flickered Aura returns to the library and
+/// is drawn. Both receipts count the draw.
+#[test]
+fn animate_dead_receipt_survives_an_uncast_entry_and_a_later_draw() {
+    let (mut state, animate, _) = animate_dead_flickered();
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
+    );
+    assert_eq!(state.players[0].library[0], animate, "on top");
+    mtg_kernel::event::propose_and_commit(&mut state, mtg_kernel::event::ProposedEvent::draw(P0));
+    assert_eq!(zone(&state, animate), Zone::Hand);
+    every_priority_action_applies(&mut state);
+    let mut restored = roundtrip_snapshot(&state);
+    act(&mut restored, Action::Pass);
+}
+
+/// An entry that no cast binds: the flickered Aura is recast from the
+/// graveyard with Lurrus. At the target decision the cast is announced and
+/// not finalized, and a restored snapshot continues from there.
+#[test]
+fn animate_dead_receipt_survives_an_uncast_entry_recast_from_the_graveyard() {
+    let (mut state, animate, angler) = animate_dead_flickered();
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    assert!(castable(&mut state, animate), "Lurrus allows it");
+    act(&mut state, Action::CastSpell(animate));
+    assert_eq!(zone(&state, animate), Zone::Stack);
+    assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+    let mut restored = roundtrip_snapshot(&state);
+    act(&mut restored, Action::ChooseTarget(Target::Object(angler)));
+    choose_target(&mut state, Target::Object(angler));
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 3);
+    every_priority_action_applies(&mut state);
+}
+
+/// With no later event naming the card, the live card must still have the
+/// receipt's incarnation, even when a pending cast of it would balance the
+/// count. The receipt and its entry's cast identity are moved one generation
+/// later together, so only that rule disagrees.
+#[test]
+fn animate_dead_receipts_refuse_a_pending_cast_with_no_recorded_departure() {
+    let (mut state, animate, angler, _) = animate_dead_receipt_then_graveyard();
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    act(&mut state, Action::CastSpell(animate));
+    assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+
+    let mut moved = serde_json::to_value(&state).unwrap();
+    let object = serde_json::to_value(animate).unwrap();
+    let battlefield = serde_json::to_value(Zone::Battlefield).unwrap();
+    let history = moved["engine"]["event_history"].as_array_mut().unwrap();
+    for event in history.iter_mut() {
+        if let Some(publication) = event
+            .get_mut("CopyProducerAbilityPublishedV1")
+            .map(|receipt| &mut receipt["publication"]["source"]["zone_change_count"])
+        {
+            *publication = serde_json::json!(publication.as_u64().unwrap() + 1);
+        }
+        if event["PublishedCastIdentityV1"]["receipt"]["spell"] == object {
+            for field in ["origin_zone_change_count", "stack_zone_change_count"] {
+                let generation = &mut event["PublishedCastIdentityV1"]["receipt"][field];
+                *generation = serde_json::json!(generation.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    let departure = history
+        .iter()
+        .position(|event| {
+            event["ZoneChange"]["object"] == object && event["ZoneChange"]["from"] == battlefield
+        })
+        .unwrap();
+    history.remove(departure);
+    assert_copy_restore_refused(moved, Action::ChooseTarget(Target::Object(angler)));
 }
