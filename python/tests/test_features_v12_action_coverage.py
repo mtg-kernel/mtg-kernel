@@ -207,6 +207,39 @@ class ActionCoverageParityTests(unittest.TestCase):
             v12._validate_interposed_menu(observation, rows(2), {**marker, "option_count": 2,
                                                                  "evidence": {"cards": [not_in_hand]}})
 
+    def test_non_s_decisions_keep_the_frozen_rows(self):
+        """Round 1's finding 3, directly: on ordinary non-S decisions, among
+        them a stack entry at index 1 targeting a departed object, V12 keeps
+        the frozen chain's tensors (features_v11.py) with FlatV9's columns
+        appended, as base Python had them. The native difference on that
+        case predates this change, so these cases are not parity cases."""
+        from mtg_kernel_rl import features_v11 as v11
+        from test_features_v10 import TENSORS
+        cases = self.fixture["frozen_reference"]
+        self.assertTrue(cases)
+        departed = 0
+        for case in cases:
+            observation, actions = case["observation"], case["legal_actions"]
+            new = v12.encode_decision(observation, actions)
+            old = v11.encode_decision(v12.sanitize_observation(v12.split_extension(observation)[0]), actions)
+            with self.subTest(case=case["label"]):
+                for name in TENSORS:
+                    if name in ("state", "object_features"):
+                        continue
+                    self.assertTrue(torch.equal(getattr(old, name), getattr(new, name)), name)
+                self.assertTrue(torch.equal(new.object_features[:, :old.object_features.shape[1]],
+                                            old.object_features))
+                self.assertTrue(torch.equal(new.state[:old.state.shape[0]], old.state))
+                self.assertTrue(torch.equal(new.pairing_node_indices, old.pairing_node_indices))
+            stack = observation["projection"]["stack"]
+            live = {(card["stable"]["arena_id"], card["stable"]["zone_change_count"])
+                    for cards in observation["projection"]["battlefield"] for card in cards}
+            if len(stack) == 2 and any(target["target_kind"] == "object"
+                                       and (target["object"]["arena_id"], target["object"]["zone_change_count"])
+                                       not in live for target in stack[1]["targets"]):
+                departed += 1
+        self.assertGreater(departed, 0, "the departed target at stack index 1 is among the cases")
+
     def test_the_reference_refuses_every_rust_refusal_it_can_read(self):
         unreadable = []
         for case in self.fixture["refused"]:

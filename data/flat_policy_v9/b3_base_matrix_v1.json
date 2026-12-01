@@ -3685,6 +3685,76 @@
         "v9_digest": "bae224e59d4114740ad312c5b8835bd163440e47d10813d278a64d3145671358"
       }
     ],
+    "interleaved-legend-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "5a488a7cb5609bccc5e7eb81e32588710e98f984ea16368d12606dc1dec4b526"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(UnsupportedActionSemantic))",
+          "Refuses(Action(UnsupportedActionSemantic))",
+          "Refuses(Action(UnsupportedActionSemantic))",
+          "Refuses(Action(UnsupportedActionSemantic))",
+          "Refuses(Action(UnsupportedActionSemantic))"
+        ],
+        "step": 1,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "dffb7d7ef1191f137bdad66ca35cfbe72b848d3d9fc31ce73197fbc7363d941b"
+      }
+    ],
+    "interleaved-legend-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "5a488a7cb5609bccc5e7eb81e32588710e98f984ea16368d12606dc1dec4b526"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(UnsupportedActionSemantic))",
+          "Refuses(Action(UnsupportedActionSemantic))",
+          "Refuses(Action(UnsupportedActionSemantic))",
+          "Refuses(Action(UnsupportedActionSemantic))",
+          "Refuses(Action(UnsupportedActionSemantic))"
+        ],
+        "step": 1,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "dffb7d7ef1191f137bdad66ca35cfbe72b848d3d9fc31ce73197fbc7363d941b"
+      }
+    ],
     "legend-waiting-trigger-p0": [
       {
         "outcomes": [
@@ -5223,6 +5293,1008 @@
         "v9_digest": "40c9c099a6a44d7f38793174f0d7a1e032726b8b63e04d07aa740174820e9ef9"
       }
     ],
+    "rule-h-c-pending-x-production-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "5dbb5b2bf0be62d92c742742118f22ee0b352e42672c9c9c7febfb07b134020c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "75f0afa03a73528bceffd16d2adbdf7949a6d7e2a8ed71b7e4d86e1c822da3e8"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "6393dde43bf19e1ca392075563fd0f1d121e22e0b34ef104e514969aa731ce0d"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "f54697fa1f87ed54e284a7bdd58c57747861694cffc482bca0504b966593b737"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "6e2ef8f8d00a5536a297433a0d45594e987a3fcb7342585b20eb606fb078f04d"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "cfa2badeb5b9012afd4d7faa3e3b0f261a44e77ce56e255c8555d39af0feefb8"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 9,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 10,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 11,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 12,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": "1a806886d4b2bf6d591bf4dcd0ce22a2a9edec2b9e29d6c4acb218bd996ead74"
+      }
+    ],
+    "rule-h-c-pending-x-production-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "5dbb5b2bf0be62d92c742742118f22ee0b352e42672c9c9c7febfb07b134020c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "75f0afa03a73528bceffd16d2adbdf7949a6d7e2a8ed71b7e4d86e1c822da3e8"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "6393dde43bf19e1ca392075563fd0f1d121e22e0b34ef104e514969aa731ce0d"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "f54697fa1f87ed54e284a7bdd58c57747861694cffc482bca0504b966593b737"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "6e2ef8f8d00a5536a297433a0d45594e987a3fcb7342585b20eb606fb078f04d"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "cfa2badeb5b9012afd4d7faa3e3b0f261a44e77ce56e255c8555d39af0feefb8"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 9,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 10,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 11,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 12,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": "1a806886d4b2bf6d591bf4dcd0ce22a2a9edec2b9e29d6c4acb218bd996ead74"
+      }
+    ],
+    "rule-h-c-pending-y-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "666a2548d8db29fec6a9dd36d09a36eefccbeb1f358906826c7a0354410ce112"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "26620d91ef54f36ff1a6dfb72c6b83dbf1df4fe7291364a31843d604ec002dca"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "c8582ab1b05e235877a41f963d169486cf652322adaada0a83d9af7b48d07345"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "66552d62f36e074df81ebdc89a7d4c447515e2aeca473be00b1c5938be1689cc"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "6298b0aa30f29eef99acc600be8f75e2f528b4dcef0b0202950e671c3a584794"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "286fcc45bc371211971f21cbce968e8e50492f8331f4ba54a15fd714afa873d5"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 9,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 10,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 11,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 12,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": "40c9c099a6a44d7f38793174f0d7a1e032726b8b63e04d07aa740174820e9ef9"
+      }
+    ],
+    "rule-h-c-pending-y-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "666a2548d8db29fec6a9dd36d09a36eefccbeb1f358906826c7a0354410ce112"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "26620d91ef54f36ff1a6dfb72c6b83dbf1df4fe7291364a31843d604ec002dca"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "c8582ab1b05e235877a41f963d169486cf652322adaada0a83d9af7b48d07345"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "66552d62f36e074df81ebdc89a7d4c447515e2aeca473be00b1c5938be1689cc"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "6298b0aa30f29eef99acc600be8f75e2f528b4dcef0b0202950e671c3a584794"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "286fcc45bc371211971f21cbce968e8e50492f8331f4ba54a15fd714afa873d5"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 9,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 10,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 11,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 12,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": "40c9c099a6a44d7f38793174f0d7a1e032726b8b63e04d07aa740174820e9ef9"
+      }
+    ],
+    "rule-h-c-pending-y-production-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "5dbb5b2bf0be62d92c742742118f22ee0b352e42672c9c9c7febfb07b134020c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "75f0afa03a73528bceffd16d2adbdf7949a6d7e2a8ed71b7e4d86e1c822da3e8"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "6393dde43bf19e1ca392075563fd0f1d121e22e0b34ef104e514969aa731ce0d"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "f54697fa1f87ed54e284a7bdd58c57747861694cffc482bca0504b966593b737"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "6e2ef8f8d00a5536a297433a0d45594e987a3fcb7342585b20eb606fb078f04d"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "cfa2badeb5b9012afd4d7faa3e3b0f261a44e77ce56e255c8555d39af0feefb8"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 9,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 10,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 11,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 12,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": "1a806886d4b2bf6d591bf4dcd0ce22a2a9edec2b9e29d6c4acb218bd996ead74"
+      }
+    ],
+    "rule-h-c-pending-y-production-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "5dbb5b2bf0be62d92c742742118f22ee0b352e42672c9c9c7febfb07b134020c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "75f0afa03a73528bceffd16d2adbdf7949a6d7e2a8ed71b7e4d86e1c822da3e8"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "6393dde43bf19e1ca392075563fd0f1d121e22e0b34ef104e514969aa731ce0d"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "f54697fa1f87ed54e284a7bdd58c57747861694cffc482bca0504b966593b737"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "6e2ef8f8d00a5536a297433a0d45594e987a3fcb7342585b20eb606fb078f04d"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "cfa2badeb5b9012afd4d7faa3e3b0f261a44e77ce56e255c8555d39af0feefb8"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 9,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 10,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 11,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 12,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": "1a806886d4b2bf6d591bf4dcd0ce22a2a9edec2b9e29d6c4acb218bd996ead74"
+      }
+    ],
     "rule-h-c-x-p0": [
       {
         "outcomes": [
@@ -5445,6 +6517,454 @@
         ],
         "step": 9,
         "v9_digest": "2243e0a051e8c03fe92fc903f7b3ad73ae5d81b9adc4abd1e45501a74fbfae0a"
+      }
+    ],
+    "rule-h-c-x-production-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "217a0d57e01a7cfe0ff292a66de55e4cc9015783d8ce7517c5795c1c085991eb"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "2938c2167a8a14bd83f5e08688576fdd808985edc5968129183ac2fc89f29d45"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "a3626ccfdf4524e0cf5baec466c93875e16d827e6ef95436dbd2ba8c2ca26fa1"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "868d5e817cb4a591570f490757e4717ba582f483b3b42d906b7dfe521011df07"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "3701e6355371f7a9df6939b4641a3db1990f5f5b418c481941e0ad2556d62109"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "1e6f40419755a4081956495e284c4a8c89d054ceae6df9ceda0ec858075864e9"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "682ef59f9c2d3c0f2934631ca15e1ec970772145108966562d0fbdd08c692745"
+      }
+    ],
+    "rule-h-c-x-production-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "217a0d57e01a7cfe0ff292a66de55e4cc9015783d8ce7517c5795c1c085991eb"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "2938c2167a8a14bd83f5e08688576fdd808985edc5968129183ac2fc89f29d45"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "a3626ccfdf4524e0cf5baec466c93875e16d827e6ef95436dbd2ba8c2ca26fa1"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "868d5e817cb4a591570f490757e4717ba582f483b3b42d906b7dfe521011df07"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "3701e6355371f7a9df6939b4641a3db1990f5f5b418c481941e0ad2556d62109"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "1e6f40419755a4081956495e284c4a8c89d054ceae6df9ceda0ec858075864e9"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "682ef59f9c2d3c0f2934631ca15e1ec970772145108966562d0fbdd08c692745"
+      }
+    ],
+    "rule-h-c-y-production-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "217a0d57e01a7cfe0ff292a66de55e4cc9015783d8ce7517c5795c1c085991eb"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "a1b4886c805c882602e7e56f6086f1d89fa821c1b443f38263ca4bbccf512d8b"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "a3626ccfdf4524e0cf5baec466c93875e16d827e6ef95436dbd2ba8c2ca26fa1"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "868d5e817cb4a591570f490757e4717ba582f483b3b42d906b7dfe521011df07"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "3701e6355371f7a9df6939b4641a3db1990f5f5b418c481941e0ad2556d62109"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "1e6f40419755a4081956495e284c4a8c89d054ceae6df9ceda0ec858075864e9"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "682ef59f9c2d3c0f2934631ca15e1ec970772145108966562d0fbdd08c692745"
+      }
+    ],
+    "rule-h-c-y-production-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "217a0d57e01a7cfe0ff292a66de55e4cc9015783d8ce7517c5795c1c085991eb"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "a1b4886c805c882602e7e56f6086f1d89fa821c1b443f38263ca4bbccf512d8b"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "a3626ccfdf4524e0cf5baec466c93875e16d827e6ef95436dbd2ba8c2ca26fa1"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "868d5e817cb4a591570f490757e4717ba582f483b3b42d906b7dfe521011df07"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "3701e6355371f7a9df6939b4641a3db1990f5f5b418c481941e0ad2556d62109"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "1e6f40419755a4081956495e284c4a8c89d054ceae6df9ceda0ec858075864e9"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "682ef59f9c2d3c0f2934631ca15e1ec970772145108966562d0fbdd08c692745"
       }
     ],
     "rule-h-f-x-p0": [
@@ -5671,6 +7191,230 @@
         "v9_digest": "7169c2ac088f007d3b1987b7a592458ff53948e8602026847047069a0dd7f075"
       }
     ],
+    "rule-h-f-x-production-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "567a3258b1b266cc3f875fe6bda96e35a7e31cbf5478998c2b3efb46005cbc12"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "5b10955ba3d3b343b328cb98af86e2f1b4064dc7c41803b43c626dee32ffb29a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "b31aa12a3c42350a5a6c9ff7971c392f196c83bb407930f67533c5fe3469c532"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 3,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 4,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "5143d558966405ff7c2470c01302c4e1cefc04dccd77432662cd032d5e177aab"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "94f87d9a4c437d83d74018898c5e985fd3487aaaaf34766a553dabc14e174ff0"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "ee19781fc2b4adc84f7f73e1c4e25a6b150e9d5c1c3e176295c6d3809c24ff34"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "3a6cd996cd998d86c563cff0f743ba4b5ab64a097ae819638d0fb3aaefb74186"
+      }
+    ],
+    "rule-h-f-x-production-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "567a3258b1b266cc3f875fe6bda96e35a7e31cbf5478998c2b3efb46005cbc12"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "5b10955ba3d3b343b328cb98af86e2f1b4064dc7c41803b43c626dee32ffb29a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "b31aa12a3c42350a5a6c9ff7971c392f196c83bb407930f67533c5fe3469c532"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 3,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 4,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "5143d558966405ff7c2470c01302c4e1cefc04dccd77432662cd032d5e177aab"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "94f87d9a4c437d83d74018898c5e985fd3487aaaaf34766a553dabc14e174ff0"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "ee19781fc2b4adc84f7f73e1c4e25a6b150e9d5c1c3e176295c6d3809c24ff34"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "3a6cd996cd998d86c563cff0f743ba4b5ab64a097ae819638d0fb3aaefb74186"
+      }
+    ],
     "rule-h-f-y-p0": [
       {
         "outcomes": [
@@ -5893,6 +7637,230 @@
         ],
         "step": 9,
         "v9_digest": "7169c2ac088f007d3b1987b7a592458ff53948e8602026847047069a0dd7f075"
+      }
+    ],
+    "rule-h-f-y-production-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "8f53baa1972357aa17d872fcec75f391e2ed5a0cd9bdf35bfb3e41270434eed8"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "0ee08e8fcd9f9a777520dcb5c4236c06fe2de8910d6c063cd3933be99d113701"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "95c0bf7650d43aec4fd56cda0f5963a11ded1eab58590f7e27a29e61505045cc"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 3,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 4,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "5143d558966405ff7c2470c01302c4e1cefc04dccd77432662cd032d5e177aab"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "94f87d9a4c437d83d74018898c5e985fd3487aaaaf34766a553dabc14e174ff0"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "ee19781fc2b4adc84f7f73e1c4e25a6b150e9d5c1c3e176295c6d3809c24ff34"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "3a6cd996cd998d86c563cff0f743ba4b5ab64a097ae819638d0fb3aaefb74186"
+      }
+    ],
+    "rule-h-f-y-production-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "8f53baa1972357aa17d872fcec75f391e2ed5a0cd9bdf35bfb3e41270434eed8"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "0ee08e8fcd9f9a777520dcb5c4236c06fe2de8910d6c063cd3933be99d113701"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "95c0bf7650d43aec4fd56cda0f5963a11ded1eab58590f7e27a29e61505045cc"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 3,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 4,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "5143d558966405ff7c2470c01302c4e1cefc04dccd77432662cd032d5e177aab"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "94f87d9a4c437d83d74018898c5e985fd3487aaaaf34766a553dabc14e174ff0"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "ee19781fc2b4adc84f7f73e1c4e25a6b150e9d5c1c3e176295c6d3809c24ff34"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "3a6cd996cd998d86c563cff0f743ba4b5ab64a097ae819638d0fb3aaefb74186"
       }
     ],
     "rule-h-known-basic-p0": [
@@ -6431,6 +8399,186 @@
         "v9_digest": "302b0d43f4b697efe7564d37e2d28740cf48c8fc03b6033012783042f32f4bd0"
       }
     ],
+    "rule-h-m-x-production-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "6df52ffd15381e523a7c1a963e04ff26539acd54f009aca49a3a175f8c7d5ec7"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "398d480535a50da4bd1ac39750f1a56db5cc5725385b4cd0e06f331d622e17b5"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "1292b1c7cdea811a98d192b87da233f78b8e2035a6010f799568099156b580a2"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "c7c458e6a69fee8badcde4e2f323636704fea6ce19a469d9ed60cdadb4c27465"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 4,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "e85898fe7bfbfa360c4f50e15ef2b5c07cec5d634aa6df1c411b606bbe8eeafb"
+      }
+    ],
+    "rule-h-m-x-production-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "6df52ffd15381e523a7c1a963e04ff26539acd54f009aca49a3a175f8c7d5ec7"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "398d480535a50da4bd1ac39750f1a56db5cc5725385b4cd0e06f331d622e17b5"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "1292b1c7cdea811a98d192b87da233f78b8e2035a6010f799568099156b580a2"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "c7c458e6a69fee8badcde4e2f323636704fea6ce19a469d9ed60cdadb4c27465"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 4,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "e85898fe7bfbfa360c4f50e15ef2b5c07cec5d634aa6df1c411b606bbe8eeafb"
+      }
+    ],
     "rule-h-m-y-p0": [
       {
         "outcomes": [
@@ -6609,6 +8757,186 @@
         ],
         "step": 7,
         "v9_digest": "302b0d43f4b697efe7564d37e2d28740cf48c8fc03b6033012783042f32f4bd0"
+      }
+    ],
+    "rule-h-m-y-production-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "6df52ffd15381e523a7c1a963e04ff26539acd54f009aca49a3a175f8c7d5ec7"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "9b1b6a367f4e8039f8401f275792291c422326d9d0c8343612267cfca18c9f7c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "ce852cc74f03de0e4147e325ee37c0a2df8f4df70d0114333171cb116ff7977f"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "c7c458e6a69fee8badcde4e2f323636704fea6ce19a469d9ed60cdadb4c27465"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 4,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "e85898fe7bfbfa360c4f50e15ef2b5c07cec5d634aa6df1c411b606bbe8eeafb"
+      }
+    ],
+    "rule-h-m-y-production-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "6df52ffd15381e523a7c1a963e04ff26539acd54f009aca49a3a175f8c7d5ec7"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "9b1b6a367f4e8039f8401f275792291c422326d9d0c8343612267cfca18c9f7c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "ce852cc74f03de0e4147e325ee37c0a2df8f4df70d0114333171cb116ff7977f"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "c7c458e6a69fee8badcde4e2f323636704fea6ce19a469d9ed60cdadb4c27465"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 4,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "e85898fe7bfbfa360c4f50e15ef2b5c07cec5d634aa6df1c411b606bbe8eeafb"
       }
     ],
     "seven-legends-p0": [
