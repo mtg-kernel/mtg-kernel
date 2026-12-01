@@ -2648,14 +2648,297 @@ fn shuffled_v1(count: usize, seed: u64) -> Vec<usize> {
 /// `state` serialized with every arena id and every stack-item id tagged,
 /// so a relabel finds each reference by value, map keys included.
 fn tagged_state_v1(state: &GameState) -> serde_json::Value {
-    let _stack_items = crate::ids::StackItemIdTaggingV1::begin();
-    crate::infoset_v1::rewrite::tagged_value(state)
+    use serde::Serialize;
+    let _arena_ids = crate::ids::ObjectIdTaggingV1::begin();
+    state
+        .serialize(StackTagV1(serde_json::value::Serializer))
+        .expect("engine state serializes")
 }
 
+/// The tag of a stack-item id in a [`tagged_state_v1`] value.
+const STACK_ITEM_ID_TAG_PREFIX_V1: &str = "\u{1}stack:";
+
 fn stack_tag_v1(text: &str) -> Option<u64> {
-    text.strip_prefix(crate::ids::STACK_ITEM_ID_TAG_PREFIX_V1)?
-        .parse()
-        .ok()
+    text.strip_prefix(STACK_ITEM_ID_TAG_PREFIX_V1)?.parse().ok()
+}
+
+/// A serializer adapter that writes every `StackItemId` (the newtype struct
+/// of that name) as the string `"\u{1}stack:<id>"`, in values and map keys
+/// alike, and passes everything else to the wrapped serializer unchanged, so
+/// `ids.rs` keeps its own serialization untouched.
+struct StackTagV1<S>(S);
+
+/// A value serialized through [`StackTagV1`].
+struct StackTaggedV1<'a, T: ?Sized>(&'a T);
+
+impl<T: serde::Serialize + ?Sized> serde::Serialize for StackTaggedV1<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(StackTagV1(serializer))
+    }
+}
+
+macro_rules! stack_tag_forward_v1 {
+    ($($method:ident($ty:ty)),* $(,)?) => {
+        $(fn $method(self, value: $ty) -> Result<S::Ok, S::Error> {
+            self.0.$method(value)
+        })*
+    };
+}
+
+impl<S: serde::Serializer> serde::Serializer for StackTagV1<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    type SerializeSeq = StackTagV1<S::SerializeSeq>;
+    type SerializeTuple = StackTagV1<S::SerializeTuple>;
+    type SerializeTupleStruct = StackTagV1<S::SerializeTupleStruct>;
+    type SerializeTupleVariant = StackTagV1<S::SerializeTupleVariant>;
+    type SerializeMap = StackTagV1<S::SerializeMap>;
+    type SerializeStruct = StackTagV1<S::SerializeStruct>;
+    type SerializeStructVariant = StackTagV1<S::SerializeStructVariant>;
+
+    stack_tag_forward_v1!(
+        serialize_bool(bool),
+        serialize_i8(i8),
+        serialize_i16(i16),
+        serialize_i32(i32),
+        serialize_i64(i64),
+        serialize_i128(i128),
+        serialize_u8(u8),
+        serialize_u16(u16),
+        serialize_u32(u32),
+        serialize_u64(u64),
+        serialize_u128(u128),
+        serialize_f32(f32),
+        serialize_f64(f64),
+        serialize_char(char),
+        serialize_str(&str),
+        serialize_bytes(&[u8]),
+        serialize_unit_struct(&'static str),
+    );
+
+    fn serialize_none(self) -> Result<S::Ok, S::Error> {
+        self.0.serialize_none()
+    }
+
+    fn serialize_some<T: serde::Serialize + ?Sized>(self, value: &T) -> Result<S::Ok, S::Error> {
+        self.0.serialize_some(&StackTaggedV1(value))
+    }
+
+    fn serialize_unit(self) -> Result<S::Ok, S::Error> {
+        self.0.serialize_unit()
+    }
+
+    fn serialize_unit_variant(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+    ) -> Result<S::Ok, S::Error> {
+        self.0.serialize_unit_variant(name, index, variant)
+    }
+
+    fn serialize_newtype_struct<T: serde::Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        value: &T,
+    ) -> Result<S::Ok, S::Error> {
+        if name == "StackItemId" {
+            let id = serde_json::to_value(value)
+                .ok()
+                .and_then(|value| value.as_u64())
+                .ok_or_else(|| {
+                    <S::Error as serde::ser::Error>::custom("a StackItemId holds a u64")
+                })?;
+            return self
+                .0
+                .serialize_str(&format!("{STACK_ITEM_ID_TAG_PREFIX_V1}{id}"));
+        }
+        self.0.serialize_newtype_struct(name, &StackTaggedV1(value))
+    }
+
+    fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<S::Ok, S::Error> {
+        self.0
+            .serialize_newtype_variant(name, index, variant, &StackTaggedV1(value))
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, S::Error> {
+        self.0.serialize_seq(len).map(StackTagV1)
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, S::Error> {
+        self.0.serialize_tuple(len).map(StackTagV1)
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleStruct, S::Error> {
+        self.0.serialize_tuple_struct(name, len).map(StackTagV1)
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleVariant, S::Error> {
+        self.0
+            .serialize_tuple_variant(name, index, variant, len)
+            .map(StackTagV1)
+    }
+
+    fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, S::Error> {
+        self.0.serialize_map(len).map(StackTagV1)
+    }
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, S::Error> {
+        self.0.serialize_struct(name, len).map(StackTagV1)
+    }
+
+    fn serialize_struct_variant(
+        self,
+        name: &'static str,
+        index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStructVariant, S::Error> {
+        self.0
+            .serialize_struct_variant(name, index, variant, len)
+            .map(StackTagV1)
+    }
+
+    fn is_human_readable(&self) -> bool {
+        self.0.is_human_readable()
+    }
+}
+
+impl<S: serde::ser::SerializeSeq> serde::ser::SerializeSeq for StackTagV1<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_element<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), S::Error> {
+        self.0.serialize_element(&StackTaggedV1(value))
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeTuple> serde::ser::SerializeTuple for StackTagV1<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_element<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), S::Error> {
+        self.0.serialize_element(&StackTaggedV1(value))
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeTupleStruct> serde::ser::SerializeTupleStruct for StackTagV1<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), S::Error> {
+        self.0.serialize_field(&StackTaggedV1(value))
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeTupleVariant> serde::ser::SerializeTupleVariant for StackTagV1<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), S::Error> {
+        self.0.serialize_field(&StackTaggedV1(value))
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeMap> serde::ser::SerializeMap for StackTagV1<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, key: &T) -> Result<(), S::Error> {
+        self.0.serialize_key(&StackTaggedV1(key))
+    }
+
+    fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), S::Error> {
+        self.0.serialize_value(&StackTaggedV1(value))
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeStruct> serde::ser::SerializeStruct for StackTagV1<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: serde::Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), S::Error> {
+        self.0.serialize_field(key, &StackTaggedV1(value))
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), S::Error> {
+        self.0.skip_field(key)
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
+}
+
+impl<S: serde::ser::SerializeStructVariant> serde::ser::SerializeStructVariant for StackTagV1<S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: serde::Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), S::Error> {
+        self.0.serialize_field(key, &StackTaggedV1(value))
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), S::Error> {
+        self.0.skip_field(key)
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        self.0.end()
+    }
 }
 
 /// Every nonzero stack-item id a tagged state names.
