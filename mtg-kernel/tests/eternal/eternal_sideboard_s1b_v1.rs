@@ -9491,10 +9491,7 @@ fn animate_dead_receipt_survives_its_aura_being_drawn_again() {
         mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
     );
     assert_eq!(state.players[0].library[0], animate, "on top");
-    mtg_kernel::event::propose_and_commit(
-        &mut state,
-        mtg_kernel::event::ProposedEvent::draw(P0),
-    );
+    mtg_kernel::event::propose_and_commit(&mut state, mtg_kernel::event::ProposedEvent::draw(P0));
     assert_eq!(zone(&state, animate), Zone::Hand);
     assert_eq!(
         state.objects.get(animate).zone_change_count,

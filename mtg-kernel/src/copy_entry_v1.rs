@@ -380,12 +380,9 @@ pub(crate) fn ability_publication_evidence_matches(
             let Some(live) = state.objects.try_get(publication.source.source) else {
                 return false;
             };
-            let later = history[publication.evidence_at + 1..]
-                .iter()
-                .filter(|event| {
-                    matches!(event, CommittedEvent::ZoneChange { object, .. } if *object == publication.source.source)
-                })
-                .count();
+            let Some(later) = source_moves_after_evidence(state, publication) else {
+                return false;
+            };
             publication.targets.is_empty()
                 && live.owner == publication.source.owner
                 && matches!(
@@ -400,10 +397,37 @@ pub(crate) fn ability_publication_evidence_matches(
                 && live
                     .zone_change_count
                     .checked_sub(publication.source.zone_change_count)
-                    .is_some_and(|delta| delta as usize == later)
+                    == Some(later)
         }
         _ => false,
     }
+}
+
+/// Incarnation changes of a receipt's source since its evidence, each one
+/// authenticated by native movement evidence: committed zone changes, draws,
+/// finalized casts and aborted casts (`engine::object_zone_changes_after`),
+/// plus the move to the stack of a cast that is announced and not yet
+/// finalized, which commits no event until `finalize_cast`. A change with no
+/// such evidence is not counted, so the receipt then fails validation.
+fn source_moves_after_evidence(
+    state: &GameState,
+    publication: &AbilityPublicationV1,
+) -> Option<u32> {
+    let source = publication.source.source;
+    let live = state.objects.try_get(source)?;
+    let committed =
+        crate::engine::object_zone_changes_after(state, source, publication.evidence_at)?;
+    let announced = state
+        .engine
+        .pending_cast
+        .as_ref()
+        .is_some_and(|pending| pending.spell == source)
+        && live.zone == Zone::Stack
+        && live.v4.spell_cast_origin.as_ref().is_some_and(|origin| {
+            origin.finalized_method.is_none()
+                && origin.origin_zone_change_count.checked_add(1) == Some(live.zone_change_count)
+        });
+    committed.checked_add(u32::from(announced))
 }
 
 pub(crate) fn published_ability_index(

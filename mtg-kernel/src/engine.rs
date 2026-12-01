@@ -33809,7 +33809,11 @@ fn spell_copy_parent_payment_matches_object(
             || (live.zone == card.zone && live.controller == card.controller))
 }
 
-fn object_zone_changes_after(state: &GameState, object: ObjectId, event_at: usize) -> Option<u32> {
+pub(crate) fn object_zone_changes_after(
+    state: &GameState,
+    object: ObjectId,
+    event_at: usize,
+) -> Option<u32> {
     let mut later: u32 = 0;
     for event in state.engine.event_history.range_v2(event_at + 1..) {
         let delta = match event {
