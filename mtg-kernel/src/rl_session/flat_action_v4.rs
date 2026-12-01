@@ -1121,20 +1121,26 @@ impl FastActorSessionV1 {
             .as_ref()
             .ok_or(FlatActionDecisionSliceErrorV1::NoCurrentDecision)?;
         flat_validate_expected_decision_v1(self, current, expected)?;
-        // Outside the V9 scope a CubeV1 decision is read with the candidates
-        // base stored (design v8 B3): B5 stores the V9-compatible order,
-        // which the frozen comparison below would otherwise refuse earlier
-        // and differently than base did. Staged trigger-order rows have no
-        // engine-surfaced raw list and keep their own.
+        // Outside the V9 scope a CubeV1 decision whose live candidates are
+        // exactly what B5 stores is read with the candidates base stored
+        // (design v8 B3): B5 may store the V9-compatible order, which the
+        // frozen comparison below would otherwise refuse earlier and
+        // differently than base did. Any other live list is read as it is,
+        // so the comparison checks the live rows execution selects. Staged
+        // trigger-order rows have no engine-surfaced raw list and keep their
+        // own.
         let frozen;
-        let current = if self.is_cube_v1()
+        let current = match (self.is_cube_v1()
             && !crate::flat_policy_v6::in_v9_scope_v1()
-            && !self.validate_trigger_order_next_origin_v1(current)?
+            && !self.validate_trigger_order_next_origin_v1(current)?)
+        .then(|| super::flat_action_v3::frozen_prepared_current_v1(self, current))
+        .flatten()
         {
-            frozen = super::flat_action_v3::frozen_prepared_current_v1(self, current);
-            &frozen
-        } else {
-            current
+            Some(prepared) => {
+                frozen = prepared;
+                &frozen
+            }
+            None => current,
         };
         let extension = observation_extensions_v4(self, current.actor)
             .inspect_err(|_error| {

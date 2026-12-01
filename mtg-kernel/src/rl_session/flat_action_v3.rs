@@ -341,16 +341,30 @@ pub(super) fn prepare_and_build_v3(
     if !session.is_cube_v1() {
         return prepare_and_build_frozen_v3(session, current);
     }
-    // CubeV1, V9-compatible preparation (design v8 B5). The V3 cache is
-    // built from a private copy with the frozen extension and normalizer, so
-    // its result and every error are exactly the base's. The stored
-    // candidates follow the FlatV9 normalizer (the V9 scope: a life-payment
-    // Ward accepted, the interposed-authority rule, the public legend and
-    // search orders) wherever it can differ from the frozen one; everywhere
-    // else they are the frozen preparation's, as before.
+    let (_, result, stored) = cube_preparation_v1(session, current);
+    current.candidates = stored;
+    result
+}
+
+/// CubeV1, V9-compatible preparation (design v8 B5) of `current`, whose
+/// candidates are the raw list: the frozen preparation's decision (its
+/// candidates prepared with the frozen extension and normalizer, or raw
+/// where either refuses) and V3 cache result, both exactly the base's, and
+/// the candidates B5 stores. Those follow the FlatV9 normalizer (the V9
+/// scope: a life-payment Ward accepted, the interposed-authority rule, the
+/// public legend and search orders) wherever it can differ from the frozen
+/// one; everywhere else they are the frozen preparation's, as before.
+fn cube_preparation_v1(
+    session: &FastActorSessionV1,
+    current: &FastActorCurrentDecisionV1,
+) -> (
+    FastActorCurrentDecisionV1,
+    Result<FlatActionDecisionCacheV2, FlatActionDecisionSliceErrorV1>,
+    Vec<crate::rl::CorePolicyActionCandidateV1>,
+) {
     let mut frozen = current.clone();
     let result = prepare_and_build_frozen_v3(session, &mut frozen);
-    let mut candidates = frozen.candidates;
+    let mut candidates = frozen.candidates.clone();
     if result.is_err()
         || crate::flat_policy_v6::v9_preparation_reorders_v1(
             session.game_state(),
@@ -374,38 +388,29 @@ pub(super) fn prepare_and_build_v3(
             }
         }
     }
-    current.candidates = candidates;
-    result
+    (frozen, result, candidates)
 }
 
 /// `current` with the candidates base stored for a CubeV1 decision (design
-/// v8 B3, B5): the raw candidates prepared with the frozen extension and
-/// normalizer, or raw where either refuses, as `prepare_and_build_frozen_v3`
-/// leaves them. Outside the V9 scope the V4 slice reads these instead of the
-/// V9-compatible order B5 stores, so FlatV4, V7 and V8 scoring of a Cube
-/// session returns exactly base's result. A raw list that cannot be rebuilt
-/// leaves `current` unchanged: the V4 comparison then refuses it as base did.
+/// v8 B3, B5): the raw candidates, rebuilt from the origin decision,
+/// prepared with the frozen extension and normalizer, or raw where either
+/// refuses. Only when the live list is exactly the list B5 stores for those
+/// raw candidates; None otherwise, and when the raw list cannot be rebuilt.
+/// Outside the V9 scope the V4 slice reads the returned candidates instead
+/// of the V9-compatible order B5 may store, so FlatV4, V7 and V8 scoring of
+/// a Cube session returns exactly base's result; any other live list is
+/// read as it is, so the V4 comparison checks the live rows as base checked
+/// its own.
 pub(super) fn frozen_prepared_current_v1(
     session: &FastActorSessionV1,
     current: &FastActorCurrentDecisionV1,
-) -> FastActorCurrentDecisionV1 {
-    let mut frozen = current.clone();
-    let Ok(raw) =
-        crate::rl::core_policy_action_candidates_v5(&current.origin_decision, &session.state)
-    else {
-        return frozen;
-    };
-    frozen.candidates = raw;
-    if let Ok(extension) = extensions(session, &frozen) {
-        // On a refusal the candidates stay raw, as in the frozen preparation.
-        let _ = normalize_candidates(
-            &mut frozen.candidates,
-            &extension,
-            session,
-            &frozen.origin_decision,
-        );
-    }
-    frozen
+) -> Option<FastActorCurrentDecisionV1> {
+    let raw = crate::rl::core_policy_action_candidates_v5(&current.origin_decision, &session.state)
+        .ok()?;
+    let mut fresh = current.clone();
+    fresh.candidates = raw;
+    let (frozen, _, stored) = cube_preparation_v1(session, &fresh);
+    (stored == current.candidates).then_some(frozen)
 }
 
 fn prepare_and_build_frozen_v3(
