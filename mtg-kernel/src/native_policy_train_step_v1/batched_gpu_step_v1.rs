@@ -34,6 +34,11 @@ use crate::native_policy_value_net_v1::{
 };
 use sha2::{Digest, Sha256};
 
+/// The batched learner's typed refusal of the split objective
+/// (`pregame_announcement_step_scale`), raised before any device work.
+pub(crate) const BATCHED_GPU_V2_REFUSES_SPLIT_V1: &str =
+    "pregame-announcement-step-refused-by-batched-gpu-v2";
+
 /// Which terms one pass differentiates (`BackwardPartV1`'s three cases).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PassKindV2 {
@@ -231,6 +236,59 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         })
     }
 
+    /// Proves the split-objective refusal on this step's inputs: a clone
+    /// with the announcement step scale set must fail with the typed refusal,
+    /// leave the device's counters unchanged (no device work) and leave the
+    /// state's digest unchanged. Returns the evidence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn batched_split_refusal_probe_v1(
+        &self,
+        generation: crate::sideboard_play_policy_v1::FreshLineageGenerationV1,
+        groups: &[NativePolicyPhysicalDecisionV1<'_>],
+        value_targets: &[f32],
+        advantages: &[f32],
+        value_coefficient: f32,
+        learning_rate: f32,
+    ) -> Result<serde_json::Value, String> {
+        let counters = |receipt: Option<serde_json::Value>| {
+            receipt.map(|r| {
+                ["updates", "passes", "chunks", "state_uploads", "host_to_device_bytes"]
+                    .map(|key| r[key].clone())
+            })
+        };
+        let before_state = self.state_sha256_dims_v1().map_err(|e| format!("{e:?}"))?;
+        let before = counters(batched_v2::receipt());
+        let mut probe = self.clone();
+        *probe.pregame_announcement_step_scale_mut_dims_v1() = Some(0.5);
+        let outcome = probe.train_step_gae_feature_transfer_batched_gpu_dims_v1(
+            generation,
+            groups,
+            value_targets,
+            advantages,
+            value_coefficient,
+            learning_rate,
+            1,
+            &mut NativeTrainingPhaseRecorderV1::disabled_v1(),
+        );
+        let after = counters(batched_v2::receipt());
+        let after_state = probe.state_sha256_dims_v1().map_err(|e| format!("{e:?}"))?;
+        match outcome {
+            Err(NativePolicyTrainErrorV1::PregameAnnouncementStep { code })
+                if code == BATCHED_GPU_V2_REFUSES_SPLIT_V1 => {}
+            Err(other) => return Err(format!("batched v2 refused the split objective with {other:?}")),
+            Ok(_) => return Err("batched v2 ran a split-objective step".into()),
+        }
+        if before != after || before_state != after_state {
+            return Err("the split-objective refusal touched the device or the state".into());
+        }
+        Ok(serde_json::json!({
+            "scale": 0.5,
+            "error": format!("PregameAnnouncementStep {{ code: {BATCHED_GPU_V2_REFUSES_SPLIT_V1:?} }}"),
+            "device_counters_unchanged": true,
+            "state_unchanged": true,
+        }))
+    }
+
     /// The plain GAE update of either fresh-lineage generation under the
     /// fixed tree and portable math, on the installed batched device (see
     /// the module documentation). The same bits as
@@ -254,6 +312,15 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             scale: self.pregame_announcement_step_scale_mut_dims_v1().take(),
         };
         *self.pregame_announcement_step_record_mut_dims_v1() = None;
+        // M0 ruling: split-objective parity is deferred to the v2
+        // qualification, so the batched learner fails closed on any step that
+        // carries the announcement step scale, before any device work. The
+        // split path below stays implemented but unreachable.
+        if settings.scale.is_some() {
+            return Err(NativePolicyTrainErrorV1::PregameAnnouncementStep {
+                code: BATCHED_GPU_V2_REFUSES_SPLIT_V1,
+            });
+        }
         let outcome = self.batched_step_v1(
             generation,
             groups,

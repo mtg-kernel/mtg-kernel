@@ -1093,6 +1093,20 @@ where
         !arms.contains(&3) || crate::gpu_exact_v1::batched_v2_receipt().is_some(),
         "gpu_v2_batched needs --gpu-batched-v2",
     )?;
+    // The batched learner must refuse the split objective before any device
+    // work (M0 ruling): proved on these inputs before any timed arm runs.
+    let split_refusal = if arms.contains(&3) {
+        portable.batched_split_refusal_probe_v1(
+            generation,
+            &portable_groups,
+            value_targets,
+            advantages,
+            value_coefficient,
+            learning_rate,
+        )?
+    } else {
+        Value::Null
+    };
     let order: Vec<usize> = arms.iter().chain(arms.iter().rev()).copied().collect();
     let labels = known;
     let mut samples = Vec::new();
@@ -1257,6 +1271,7 @@ where
         "cpu_gpu_v2_same_bits": true,
         "arms": arm_names,
         "v2_bitwise_digests": v2_digests,
+        "batched_split_refusal": split_refusal,
         "cuda": cuda,
         "batched": batched,
         "samples": samples,
