@@ -78,13 +78,17 @@ class SuccessorTests(unittest.TestCase):
                 self.assertEqual(getattr(before, name).numpy().tobytes(),
                                  getattr(after, name).numpy().tobytes(), name)
 
-    def test_staged_rows_were_refused_and_256_are_now_encodable(self):
+    def test_staged_rows_encode_in_v12_as_in_v13_and_256_are_encodable(self):
+        # Design v8 B33: V12 encodes staged rows with V13's rows, bit for bit;
+        # the frozen FlatV7 encoder still refuses them.
         obs, actions = staged(256, [])
-        with self.assertRaises(v13.FeatureSchemaError):
-            v12.encode_decision(obs, actions)
         with self.assertRaises(v13.FeatureSchemaError):
             v10.encode_decision(v12.split_extension(obs)[0], actions)
         encoded = v13.encode_decision(obs, actions)
+        in_v12 = v12.encode_decision(obs, actions)
+        for name in (*TENSORS, "pairing_node_indices"):
+            self.assertEqual(getattr(in_v12, name).numpy().tobytes(),
+                             getattr(encoded, name).numpy().tobytes(), name)
         self.assertEqual(encoded.action_features.shape[0], 256)
         self.assertTrue(torch.all(encoded.action_features[:, 26] == 1))
         self.assertEqual(encoded.action_features[255, 49].item(), 255 / 8)

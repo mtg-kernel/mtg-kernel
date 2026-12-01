@@ -1,5 +1,50 @@
 {
   "additions": {
+    "action_coverage": {
+      "addition_order": "after every FlatV8 edge: StackTarget (S), life Ward 38 then 39 (W), legend 41 (L)",
+      "design": "FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md, sha256 42fc0b441ce9864e3568d6ff3dcd447bf5512918075320f139ed8a44806d7bd1",
+      "extension": {
+        "interposed_effect_choice": [
+          "issuer",
+          "source",
+          "option_count",
+          "evidence"
+        ],
+        "ward_life_payments": [
+          "pending",
+          "queued"
+        ]
+      },
+      "families": {
+        "I": "interposed menus keep their generic rows, proven by the marker and its issuer evidence",
+        "L": "choose_legend_permanent rows and member edges, members in public battlefield order",
+        "P": "attack target, exile-from-hand cost, single option, Doomsday selection, forced menace inclusions, staged trigger order and pending-trigger history records",
+        "S": "choose_target with target kind 3, StackTarget edges, captured-identity rows, rule H",
+        "W": "life Ward subroles 38 and 39 with the typed successor's layout and order"
+      },
+      "issuer_evidence": {
+        "entry_life_payment": "fee 2 or 3; n = 2 when life covers the fee, else 1; own battlefield land",
+        "miracle": "n = 2; source in own hand",
+        "mox_diamond": "n = 1 + the ordered hand lands, each in own hand",
+        "multiversal_passage_type": "n = 5",
+        "painter": "n = 5; own battlefield source without a chosen color",
+        "phantasmal_image_copy": "n = 1 + the creature permanents, P0's battlefield first, the Image excluded",
+        "superior_spider_man_copy": "n = 1 + the nontoken creature cards, P0's graveyard first",
+        "vivi_ornitier": "n = the consecutive splits of one amount between two colors"
+      },
+      "public_tie_rules": {
+        "appended_rows": "search rows, then historical record nodes in record order, then captured-identity rows at their first (targeting index, slot)",
+        "legend": "(group, the member's rank in its controller's battlefield list)",
+        "life_ward": "pending, then queued in strictly increasing stack index",
+        "search": "inside a tied class, cards the chooser knows first, by known position",
+        "stack_targets": "action rows by targeted stack index; edges by (targeting index, slot)"
+      },
+      "relaxed": [
+        "engine_context.pending_legend_rule, after validation",
+        "stack[].targets stack_item entries, after validation"
+      ],
+      "widths": "unchanged; no parameter tensor added"
+    },
     "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; attack count; history facts; granted_abilities_v1 records",
     "granted_abilities_v1": {
       "action": "existing Cube activate_ability identity with host/source, donor/card and ordinal",
@@ -140,12 +185,12 @@
     "object_groups": 20,
     "state": 290
   },
-  "feature_contract_digest": "ca177be99466b87550218eb23056dca7f4e802cb76803a69b763a5e8a4fd909c",
-  "feature_encoding_digest": "ca52d7f0b8500463ae9b7088a68825e59ec8444ae65f16658951bdfc8ba7c7ff",
-  "feature_registry_version": "rust-observation-v12-action-v8-registry-1",
-  "feature_schema_version": "actor-relative-v12-python-2",
+  "feature_contract_digest": "a4118c9b9560d7b4faf96d1932d69ce82fa41a5329205659d486a3f04cc16926",
+  "feature_encoding_digest": "942679e7c43cd1821c7a4be00d1f05fa9e580c7fc5039762319f74800ff47745",
+  "feature_registry_version": "rust-observation-v12-action-v8-registry-2",
+  "feature_schema_version": "actor-relative-v12-python-3",
   "features_source_path": "python/mtg_kernel_rl/features_v12.py",
-  "features_source_sha256": "e4e1bef419d42ca7762da9eb050922ef2ad29fca243f4d5d145359d4b3789db7",
+  "features_source_sha256": "5b7b172a52fad2ce18c8e72785abbee0a11a0dd164af9d1600d7a3116ffaf13e",
   "legal_action_schema": 5,
   "model_contract_version": "kernel-policy-value-net-9",
   "predecessor_features_source_path": "python/mtg_kernel_rl/features_v11.py",

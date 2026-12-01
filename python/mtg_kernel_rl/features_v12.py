@@ -53,9 +53,9 @@ from . import features_v11 as predecessor
 
 FeatureSchemaError = predecessor.FeatureSchemaError
 FeatureSchema = predecessor.FeatureSchema
-FEATURE_SCHEMA_VERSION = "actor-relative-v12-python-2"
-FEATURE_REGISTRY_VERSION = "rust-observation-v12-action-v8-registry-1"
-ENCODING_CONTRACT_VERSION = "actor-relative-node-graph-22-cube-public-state"
+FEATURE_SCHEMA_VERSION = "actor-relative-v12-python-3"
+FEATURE_REGISTRY_VERSION = "rust-observation-v12-action-v8-registry-2"
+ENCODING_CONTRACT_VERSION = "actor-relative-node-graph-23-cube-action-coverage"
 MODEL_CONTRACT_VERSION = predecessor.MODEL_CONTRACT_VERSION
 PREDECESSOR_STATE_FEATURE_DIM = predecessor.STATE_FEATURE_DIM
 PREDECESSOR_OBJECT_FEATURE_DIM = predecessor.OBJECT_FEATURE_DIM
@@ -123,6 +123,69 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+# FlatV9 action coverage (design FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md): the
+# forms, relaxations, addition order, public tie rules and issuer evidence
+# both fingerprints declare (A6).
+ACTION_COVERAGE_CONTRACT = {
+    "design": "FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md sha256 "
+              "42fc0b441ce9864e3568d6ff3dcd447bf5512918075320f139ed8a44806d7bd1",
+    "relaxed": ["engine_context.pending_legend_rule, after validation",
+                "stack[].targets stack_item entries, after validation"],
+    "extension": {"ward_life_payments": ["pending", "queued"],
+                  "interposed_effect_choice": ["issuer", "source", "option_count", "evidence"]},
+    "validator": "features_v7.py validators with the enumerated exceptions (a)-(f) of B26 and ruling B-F",
+    "families": {
+        "I": "interposed menus keep their generic rows, proven by the marker and its issuer evidence",
+        "L": "choose_legend_permanent rows and member edges, members in public battlefield order",
+        "S": "choose_target with target kind 3, StackTarget edges, captured-identity rows, rule H",
+        "W": "life Ward subroles 38 and 39 with the typed successor's layout and order",
+        "P": "attack target, exile-from-hand cost, single option, Doomsday selection, forced menace "
+             "inclusions, staged trigger order and pending-trigger history records",
+    },
+    "issuer_evidence": {
+        "miracle": "n = 2; source in own hand",
+        "painter": "n = 5; own battlefield source without a chosen color",
+        "multiversal_passage_type": "n = 5",
+        "entry_life_payment": "fee 2 or 3; n = 2 when life covers the fee, else 1; own battlefield land",
+        "mox_diamond": "n = 1 + the ordered hand lands, each in own hand",
+        "phantasmal_image_copy": "n = 1 + the creature permanents, P0's battlefield first, the Image excluded",
+        "superior_spider_man_copy": "n = 1 + the nontoken creature cards, P0's graveyard first",
+        "vivi_ornitier": "n = the consecutive splits of one amount between two colors",
+    },
+    "public_tie_rules": {
+        "legend": "(group, the member's rank in its controller's battlefield list)",
+        "stack_targets": "action rows by targeted stack index; edges by (targeting index, slot)",
+        "appended_rows": "search rows, then historical record nodes in record order, then captured-identity "
+                         "rows at their first (targeting index, slot)",
+        "search": "inside a tied class, cards the chooser knows first, by known position",
+        "life_ward": "pending, then queued in strictly increasing stack index",
+    },
+}
+ACTION_COVERAGE_ENCODING = {
+    "addition_order": "after every FlatV8 edge: StackTarget (S), life Ward 38 then 39 (W), legend 41 (L)",
+    "legend_row": "choose_target; one TargetObject(keep); option_index public rank, option_count group size, "
+                  "number group index; canonical choose_legend_permanent with keep_ordinal, group_index, "
+                  "group_size",
+    "legend_edge": "self edge, pending_context, primary group, secondary 41, associated rank, extra "
+                   "[controller self, controller opponent, kept, decided, current]",
+    "stack_target_row": "choose_target, target kind 3 as the object columns; Source then the entry's "
+                        "TargetObject; mode_index kind of three, mode_count 3, number stack index, columns 52 "
+                        "and 53 zero, value flag when the captured card differs; canonical target stack_item "
+                        "with stack_index, kind, controller, captured source and public_source_differs",
+    "stack_target_edge": "stack_target, primary targeting index, secondary slot, associated stack index + 1 or "
+                         "0 once departed, extra [1, live, kind (3), controller self, controller opponent, "
+                         "captured differs]",
+    "captured_identity_row": "stack_target group, target source kind, captured card, owner, controller and zone, "
+                             "ordinal 65536 * targeting index + slot, no details",
+    "rule_h": "one detached pending-context row per hidden Stack or PendingEffect record on stack-item "
+              "decisions, at its record's key",
+    "life_ward_edge": "pending_context, primary targeting index, secondary 38 or 39, associated 0 or the "
+                      "trigger index, extra payer (3) and life / 32",
+    "pending_trigger_rows": "one unlinked pending-context row per record at stack length + 1 + position, its "
+                            "subrole-35 edge before the generic Ward edges",
+}
+
+
 def feature_contract_fingerprint() -> str:
     return _digest({
         "registry_version": FEATURE_REGISTRY_VERSION,
@@ -162,6 +225,7 @@ def feature_contract_fingerprint() -> str:
             "action": "existing native activate_ability core with donor card reference and ordinal in number",
         },
         "ninja_emblems": "absent or null means zero; otherwise two u16 counts, actor first, scaled by 10 without clamping",
+        "action_coverage": ACTION_COVERAGE_CONTRACT,
     })
 
 
@@ -175,6 +239,7 @@ def encoding_contract_fingerprint() -> str:
                            "rows": "public battlefield, graveyard and exile cards; zeros elsewhere"},
         "state_columns": {"first": PREDECESSOR_STATE_FEATURE_DIM, "names": list(STATE_COLUMNS)},
         "scaling": "float64 value / scale, rounded once to float32",
+        "action_coverage": ACTION_COVERAGE_ENCODING,
         "other_tensors": "FlatV8 tensors of the relaxed observation bit for bit",
     })
 
@@ -209,11 +274,16 @@ def split_extension(observation: dict[str, Any]) -> tuple[dict[str, Any], dict[s
     extensions = observation["extensions"]
     extension = extensions.get("flat_v9")
     required = {"cards", "creatures_attacked_this_turn", "history"}
+    optional = {"granted_abilities_v1", "ward_life_payments", "interposed_effect_choice"}
     if (not isinstance(extension, dict) or not required <= set(extension)
-            or set(extension) - required - {"granted_abilities_v1"}):
+            or set(extension) - required - optional):
         raise FeatureSchemaError("FlatV9 requires extensions.flat_v9 with cards, creatures_attacked_this_turn "
                                  "and history")
     _validate_history(extension["history"])
+    if "ward_life_payments" in extension:
+        _validate_ward_life_payments(extension["ward_life_payments"])
+    if "interposed_effect_choice" in extension:
+        _validate_marker_shape(extension["interposed_effect_choice"])
     count = extension["creatures_attacked_this_turn"]
     if type(count) is not int or count < 0:
         raise FeatureSchemaError("flat_v9.creatures_attacked_this_turn must be a nonnegative integer")
@@ -286,10 +356,17 @@ def sanitize_observation(observation: dict[str, Any]) -> dict[str, Any]:
                         goad["expires_at_turn"] = occurrence
     engine = projection["engine_context"]
     engine.pop("planeswalkers", None)
+    # Encoded by V12's legend rows and member edges after its validation
+    # (design v8 B12, B13); no FlatV8 reader or hash reads it.
+    engine.pop("pending_legend_rule", None)
     if engine.get("pending_activation") is not None:
         engine["pending_activation"].pop("granted_ability", None)
     for item in projection["stack"]:
         item.pop("granted_ability", None)
+        # Encoded by V12's own StackTarget edges after validation (design v8
+        # B19, B22); no FlatV8 reader sees one.
+        item["targets"] = [target for target in item["targets"]
+                           if not (isinstance(target, dict) and target.get("target_kind") == "stack_item")]
     for key in ("creatures_attacked_this_turn", "poison_counters", "ninja_emblems", "restricted_mana",
                 "public_shroud", "turn_schedule"):
         projection.pop(key, None)
@@ -533,9 +610,9 @@ def _restore_granted_actions(
     menu: list[dict[str, Any]],
     grants: dict[int, tuple[dict[str, Any], int]],
     base: dict[str, Any],
+    registry: Any,
 ) -> None:
     actor = base["acting_player"]
-    registry = frozen_v4._objects(base)[0]
     context = frozen_v4._CanonicalContext(actor)
     # The legacy encoder has already validated the action menu and source
     # references. Add each donor immediately after its host's source row.
@@ -583,18 +660,25 @@ def _restore_granted_actions(
 
 
 def encode_decision(observation: dict[str, Any], legal_actions: list[dict[str, Any]]) -> EncodedDecision:
+    staged = any(isinstance(action, dict) and isinstance(action.get("semantic"), dict)
+                 and action["semantic"].get("action_kind") == STAGED_NEXT for action in legal_actions)
+    if staged:
+        return _encode_staged_v13(observation, legal_actions)
+    return _encode_unstaged(observation, legal_actions)
+
+
+def _encode_unstaged(observation: dict[str, Any], legal_actions: list[dict[str, Any]]) -> EncodedDecision:
     raw, extension = split_extension(observation)
     rows, state = columns(raw, extension)
+    admission = _admission(raw, extension, legal_actions)
     relaxed = sanitize_observation(raw)
     menu, grants = _legacy_action_menu(legal_actions)
-    encoded = predecessor.encode_decision(relaxed, menu)
+    encoded, registry, base = _encode_flat_v8(relaxed, raw, extension, menu, admission)
     objects = encoded.object_features
     extra = torch.zeros((objects.shape[0], OBJECT_EXTRA_DIM), dtype=torch.float32)
-    base = predecessor._base_observation(relaxed)
     if rows and base is None:
         raise FeatureSchemaError("a pregame decision has no public cards")
     if base is not None and rows:
-        registry = frozen_v4._objects(base)[0]
         seen: set[int] = set()
         for card, row in rows:
             node = registry.resolve(card["stable"])
@@ -606,7 +690,2223 @@ def encode_decision(observation: dict[str, Any], legal_actions: list[dict[str, A
     if grants:
         if base is None:
             raise FeatureSchemaError("pregame decisions cannot carry a granted ability")
-        _restore_granted_actions(fields, menu, grants, base)
+        _restore_granted_actions(fields, menu, grants, base, registry)
     fields["object_features"] = torch.cat([objects, extra], dim=1)
     fields["state"] = torch.cat([encoded.state, torch.tensor(state, dtype=torch.float32)])
+    if base is None and "ward_life_payments" in extension:
+        raise FeatureSchemaError("a pregame decision has no life Ward")
     return EncodedDecision(schema=_schema_v12(encoded.schema), **fields)
+
+
+# ---------------------------------------------------------------------------
+# FlatV9 action coverage (design ``FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md``)
+#
+# V12 encodes an in-game decision with its own copy of the FlatV4
+# validator (B26) and decision contract (B27), then the unchanged FlatV4
+# tensor builders, then FlatV7's and FlatV8's additions, so the decisions the
+# frozen chain refuses for a validator reason alone can encode:
+#
+# - I: an interposed effect menu proven by Rust's marker (B23-B25), with no
+#   new rows;
+# - L: legend keep-one rows and member edges (B10-B13);
+# - W: life-payment Ward edges, subroles 38 and 39 (B8, B9);
+# - P: Rust's existing rows the frozen reference lacks (B29-B33);
+# - every decision: the producer's PendingTrigger{p} history records (B6,
+#   B22), as features_v13.py encodes them.
+#
+# Every other decision's tensors equal the frozen chain's bit for bit.
+# ---------------------------------------------------------------------------
+
+LEGEND_ACTION_KIND = "choose_legend_permanent"
+ATTACK_TARGET_ACTION_KIND = "choose_attack_target"
+EXILE_FROM_HAND_COST_KIND = "ExileFromHandV1"
+SUBROLE_WARD_LIFE_PENDING = 38
+SUBROLE_WARD_LIFE_QUEUED = 39
+SUBROLE_LEGEND_MEMBER = 41
+INTERPOSED_ISSUERS = ("miracle", "painter", "multiversal_passage_type", "entry_life_payment", "mox_diamond",
+                      "phantasmal_image_copy", "superior_spider_man_copy", "vivi_ornitier")
+_TRIGGER_TARGET_KINDS = ("choose_target", "finish_target_selection")
+_EFFECT_ACTION_KINDS = ("choose_effect_option", "choose_effect_target", "finish_effect_selection",
+                        "choose_effect_color", "choose_effect_number", "choose_effect_boolean")
+
+
+@dataclass(frozen=True)
+class _AdmissionV12:
+    """Which enumerated exceptions of V12's validator copy apply to one
+    decision (design v8 B26). Exceptions (d), Hand-zone triggered sources, and
+    (f), PendingTrigger{p} records, apply to every decision."""
+
+    marker: dict[str, Any] | None = None
+    """(a) The B24 interposed marker."""
+    legend: list[dict[str, Any]] | None = None
+    """(b) The validated pending legend groups (B13), members in public order."""
+    legend_current: int = 0
+    stack_targets: bool = False
+    """(e) A decision A4 admits for S."""
+    trigger_targets: bool = False
+    """Ruling B-F: the first pending trigger's own target menu."""
+
+
+def _relative(seat: str, actor: str) -> str:
+    return frozen_v4._relative_seat(seat, actor)
+
+
+def _canonical_card(ref: dict[str, Any], actor: str) -> dict[str, Any]:
+    """Rust's canonical card reference (``canonical_card_ref_v1``)."""
+    return {"card_db_id": ref["card_db_id"], "controller": _relative(ref["controller"], actor),
+            "owner": _relative(ref["owner"], actor), "zone": ref["zone"]}
+
+
+def _validate_card_ref(ref: Any, path: tuple[str, ...]) -> None:
+    frozen_v4.CARD_STABLE_REF.validate(ref, path)
+
+
+# -- Extension records ---------------------------------------------------------
+
+
+def _validate_ward_life_payments(value: Any) -> None:
+    """``flat_v9.ward_life_payments`` (B6, B8): the V8 observation's records."""
+    def payment(record: Any) -> bool:
+        return (isinstance(record, dict) and set(record) == {"targeting_stack_index", "payer", "life"}
+                and type(record["targeting_stack_index"]) is int and 0 <= record["targeting_stack_index"] <= frozen_v4.U32
+                and record["payer"] in frozen_v4.SEATS
+                and type(record["life"]) is int and 1 <= record["life"] <= 255)
+
+    if (not isinstance(value, dict) or set(value) != {"pending", "queued"}
+            or not (value["pending"] is None or payment(value["pending"]))
+            or not isinstance(value["queued"], list)
+            or not all(isinstance(queued, dict) and set(queued) == {"stack_index", "payment"}
+                       and type(queued["stack_index"]) is int and 0 <= queued["stack_index"] <= frozen_v4.U32
+                       and payment(queued["payment"]) for queued in value["queued"])):
+        raise FeatureSchemaError("flat_v9.ward_life_payments requires the V8 pending and queued life Ward records")
+    if value["pending"] is None and not value["queued"]:
+        raise FeatureSchemaError("flat_v9.ward_life_payments appears only with a life Ward")
+
+
+def _validate_marker_shape(marker: Any) -> None:
+    """``flat_v9.interposed_effect_choice`` (B24), structurally."""
+    if (not isinstance(marker, dict) or set(marker) != {"issuer", "source", "option_count", "evidence"}
+            or marker["issuer"] not in INTERPOSED_ISSUERS
+            or type(marker["option_count"]) is not int or not 1 <= marker["option_count"] <= frozen_v4.U16
+            or not isinstance(marker["evidence"], dict)
+            or not set(marker["evidence"]) <= {"fee", "cards", "colors", "combinations"}):
+        raise FeatureSchemaError("flat_v9.interposed_effect_choice requires issuer, source, option_count and evidence")
+    _validate_card_ref(marker["source"], ("observation", "extensions", "flat_v9", "interposed_effect_choice", "source"))
+    evidence = marker["evidence"]
+    if "fee" in evidence and (type(evidence["fee"]) is not int or not 0 <= evidence["fee"] <= 255):
+        raise FeatureSchemaError("interposed evidence fee must be a u8")
+    if "cards" in evidence:
+        if not isinstance(evidence["cards"], list) or not evidence["cards"]:
+            raise FeatureSchemaError("interposed evidence cards must be a nonempty list")
+        for card in evidence["cards"]:
+            _validate_card_ref(card, ("observation", "extensions", "flat_v9", "interposed_effect_choice", "cards"))
+    if "colors" in evidence and (not isinstance(evidence["colors"], list) or len(evidence["colors"]) != 2
+                                 or any(color not in MANA_COLORS for color in evidence["colors"])):
+        raise FeatureSchemaError("interposed evidence colors must be two mana colors")
+    if "combinations" in evidence and (
+            not isinstance(evidence["combinations"], list) or not evidence["combinations"]
+            or not all(isinstance(item, dict) and set(item) == {"first_count", "second_count"}
+                       and all(type(item[key]) is int and 0 <= item[key] <= frozen_v4.U16 for key in item)
+                       for item in evidence["combinations"])):
+        raise FeatureSchemaError("interposed evidence combinations must be first and second counts")
+
+
+# -- L: the pending legend rule (B13) -------------------------------------------
+
+
+def _legend_groups(observation: dict[str, Any], legend: Any) -> tuple[list[dict[str, Any]], int]:
+    """The validated pending legend groups, each with its members in public
+    order (each member's position in its controller's battlefield list), and
+    the index of the group being decided."""
+    projection = observation["projection"]
+    if not isinstance(legend, list) or not legend:
+        raise FeatureSchemaError("pending_legend_rule must be a nonempty list of groups")
+    groups: list[dict[str, Any]] = []
+    seen: set[tuple[int, int]] = set()
+    for index, group in enumerate(legend):
+        path = ("observation", "projection", "engine_context", "pending_legend_rule", str(index))
+        if (not isinstance(group, dict) or set(group) != {"controller", "candidates", "kept"}
+                or group["controller"] not in frozen_v4.SEATS or not isinstance(group["candidates"], list)
+                or len(group["candidates"]) < 2):
+            raise FeatureSchemaError("a pending legend group requires its controller, candidates and kept member")
+        controller = group["controller"]
+        battlefield = [card["stable"] for card in projection["battlefield"][frozen_v4.SEATS.index(controller)]]
+        ranked = []
+        for ref in group["candidates"]:
+            _validate_card_ref(ref, path + ("candidates",))
+            key = frozen_v4._stable_key(ref)
+            if (ref["controller"] != controller or ref["zone"] != "Battlefield" or ref not in battlefield
+                    or key in seen):
+                raise FeatureSchemaError("a legend group member must be a distinct own battlefield permanent")
+            seen.add(key)
+            ranked.append((battlefield.index(ref), ref))
+        kept = group["kept"]
+        if kept is not None:
+            _validate_card_ref(kept, path + ("kept",))
+            if kept not in group["candidates"]:
+                raise FeatureSchemaError("a legend group keeps one of its own members")
+        groups.append({"controller": controller, "candidates": group["candidates"],
+                       "members": [ref for _, ref in sorted(ranked, key=lambda item: item[0])], "kept": kept})
+    current = 0
+    while current < len(groups) and groups[current]["kept"] is not None:
+        current += 1
+    if current == len(groups) or any(group["kept"] is not None for group in groups[current:]):
+        raise FeatureSchemaError("decided legend groups must be a strict prefix")
+    return groups, current
+
+
+def _validate_legend_menu(observation: dict[str, Any], actions: list[dict[str, Any]],
+                          admission: _AdmissionV12) -> None:
+    """B10, B13: one row per member of the group being decided, in public order."""
+    group = admission.legend[admission.legend_current]
+    actor = observation["acting_player"]
+    if actor != group["controller"] or len(actions) != len(group["members"]):
+        raise FeatureSchemaError("a legend menu keeps one member of the actor's current group")
+    for action, member in zip(actions, group["members"]):
+        semantic = action["semantic"]
+        if (set(semantic) != {"action_kind", "actor", "candidates", "keep"} or semantic["actor"] != actor
+                or semantic["candidates"] != group["candidates"] or semantic["keep"] != member):
+            raise FeatureSchemaError("legend rows must keep each current member in public order")
+
+
+# -- I: the interposed marker (B24, B25, B27) -------------------------------------
+
+
+def _validate_interposed_menu(observation: dict[str, Any], actions: list[dict[str, Any]],
+                              marker: dict[str, Any]) -> None:
+    """The B25 binding: Rust remains the authority; Python checks that the
+    marker, the rows and the visible evidence agree."""
+    actor = observation["acting_player"]
+    projection = observation["projection"]
+    source = marker["source"]
+    count = marker["option_count"]
+    issuer = marker["issuer"]
+    evidence = marker["evidence"]
+    pending = projection["engine_context"]["pending_effect"]
+    if pending is None or pending["source"] is None or frozen_v4._stable_key(pending["source"]) == frozen_v4._stable_key(source):
+        raise FeatureSchemaError("an interposed menu requires a suspended effect of another source")
+    if len(actions) != count:
+        raise FeatureSchemaError("an interposed menu has one row per option")
+    for index, action in enumerate(actions):
+        semantic = action["semantic"]
+        if (semantic["action_kind"] != "choose_effect_option" or semantic["actor"] != actor
+                or semantic["source"] != source or semantic["option_index"] != index
+                or semantic["option_count"] != count):
+            raise FeatureSchemaError("interposed rows must be the generic numbered options of the marker's source")
+    expected_fields = {"entry_life_payment": {"fee"}, "mox_diamond": {"cards"}, "phantasmal_image_copy": {"cards"},
+                       "superior_spider_man_copy": {"cards"}, "vivi_ornitier": {"colors", "combinations"}}
+    if set(evidence) != expected_fields.get(issuer, set()):
+        raise FeatureSchemaError("interposed evidence does not match its issuer")
+    seat = frozen_v4.SEATS.index(actor)
+    battlefields = projection["battlefield"]
+    own_battlefield = {frozen_v4._stable_key(card["stable"]): card for card in battlefields[seat]}
+    own_hand = [card["stable"] for card in observation["own_hand"]]
+    if issuer == "miracle":
+        if count != 2 or source not in own_hand:
+            raise FeatureSchemaError("a Miracle reveal is two options of a card in the actor's own hand")
+        return
+    if source["controller"] != actor:
+        raise FeatureSchemaError("an interposed menu belongs to its source's controller")
+    if issuer == "painter":
+        card = own_battlefield.get(frozen_v4._stable_key(source))
+        if count != 5 or card is None or card["stable"] != source or card["chosen_color"] is not None:
+            raise FeatureSchemaError("Painter's color is five options of its own unchosen battlefield permanent")
+    elif issuer == "multiversal_passage_type":
+        if count != 5:
+            raise FeatureSchemaError("Multiversal Passage's type is five options")
+    elif issuer == "entry_life_payment":
+        fee = evidence["fee"]
+        card = own_battlefield.get(frozen_v4._stable_key(source))
+        life = projection["life_totals"][seat]
+        if (fee not in (2, 3) or count != (2 if life >= fee else 1) or card is None or card["stable"] != source
+                or not card["characteristics"]["type_flags"]["land"]):
+            raise FeatureSchemaError("an entry life payment is its own land's fee, payable or not")
+    elif issuer == "mox_diamond":
+        cards = evidence["cards"]
+        if count != 1 + len(cards) or any(card not in own_hand for card in cards) or len(set(
+                frozen_v4._stable_key(card) for card in cards)) != len(cards):
+            raise FeatureSchemaError("Mox Diamond's options are its controller's hand lands")
+    elif issuer == "phantasmal_image_copy":
+        expected = [card["stable"] for seat_cards in battlefields for card in seat_cards
+                    if card["characteristics"]["type_flags"]["creature"]
+                    and frozen_v4._stable_key(card["stable"]) != frozen_v4._stable_key(source)]
+        if count != 1 + len(evidence["cards"]) or evidence["cards"] != expected:
+            raise FeatureSchemaError("Phantasmal Image's options are the other creature permanents, P0's first")
+    elif issuer == "superior_spider_man_copy":
+        expected = [card["stable"] for seat_cards in projection["graveyards"] for card in seat_cards
+                    if card["characteristics"]["type_flags"]["creature"] and not card["is_token"]]
+        if count != 1 + len(evidence["cards"]) or evidence["cards"] != expected:
+            raise FeatureSchemaError("Superior Spider-Man's options are the nontoken creature cards in graveyards")
+    elif issuer == "vivi_ornitier":
+        combinations = evidence["combinations"]
+        total = combinations[0]["first_count"] + combinations[0]["second_count"]
+        seconds = [item["second_count"] for item in combinations]
+        if (count != len(combinations) or evidence["colors"][0] == evidence["colors"][1]
+                or any(item["first_count"] + item["second_count"] != total for item in combinations)
+                or seconds != list(range(seconds[0], seconds[0] + len(seconds)))):
+            raise FeatureSchemaError("Vivi Ornitier's options are consecutive splits of one amount")
+
+
+# -- W: life-payment Ward (B8, B9) ------------------------------------------------
+
+
+def _ward_life_edges(base: dict[str, Any], payments: dict[str, Any] | None,
+                     rule_h: "_RuleH") -> list[tuple[list[float], int, int]]:
+    """Subroles 38 and 39 with V5's validation, layout and order."""
+    if payments is None:
+        return []
+    actor = base["acting_player"]
+    projection = base["projection"]
+    stack = projection["stack"]
+    engine = projection["engine_context"]
+    ext = base["extensions"]
+    edges = []
+
+    def push(payment: dict[str, Any], source: dict[str, Any], subrole: int, trigger_index: int,
+             source_node: int) -> None:
+        index = payment["targeting_stack_index"]
+        if index >= len(stack):
+            raise FeatureSchemaError("a life Ward payment names a stack entry out of bounds")
+        targeter = stack[index]
+        if (targeter["controller"] != payment["payer"]
+                or not any(target["target_kind"] == "object"
+                           and frozen_v4._stable_key(target["object"]) == frozen_v4._stable_key(source)
+                           for target in targeter["targets"])):
+            raise FeatureSchemaError("a life Ward payment must bind its exact public targeter")
+        target_node = rule_h.stack_source_node(index)
+        extra = frozen_v4._seat_features(payment["payer"], actor) + [frozen_v4._number(payment["life"], 32.0)]
+        edges.append((frozen_v4._edge_row("pending_context", index, subrole, trigger_index, extra),
+                      source_node, target_node))
+
+    pending = payments["pending"]
+    if pending is not None:
+        effect = engine["pending_effect"]
+        choice = None if effect is None else effect["choice"]
+        if (effect is None or effect["source"] is None or ext.get("pending_ward_payment") is not None
+                or pending["payer"] != actor
+                or projection["life_totals"][frozen_v4.SEATS.index(actor)] < pending["life"]
+                or choice is None or choice["choice_kind"] != "boolean" or choice["purpose"] != "pay_cost"
+                or choice["player"] != actor):
+            raise FeatureSchemaError("a pending life Ward requires the acting payer's own payable boolean choice")
+        push(pending, effect["source"], SUBROLE_WARD_LIFE_PENDING, 0,
+             rule_h.context_node({"kind": "pending_effect"}))
+    generic = {queued["stack_index"] for queued in ext.get("queued_ward_payments", [])}
+    previous = -1
+    for queued in payments["queued"]:
+        index = queued["stack_index"]
+        if (index <= previous or index >= len(stack) or stack[index]["stack_item_kind"] != "triggered_ability"
+                or queued["payment"]["targeting_stack_index"] >= index or index in generic):
+            raise FeatureSchemaError("queued life Wards are triggered abilities above their targeters, ascending")
+        previous = index
+        push(queued["payment"], stack[index]["source"], SUBROLE_WARD_LIFE_QUEUED, index,
+             rule_h.context_node({"kind": "stack", "stack_index": index}))
+    return edges
+
+
+# -- L: member edges (B12) --------------------------------------------------------
+
+
+def _legend_edges(base: dict[str, Any], admission: _AdmissionV12,
+                  registry: Any) -> list[tuple[list[float], int, int]]:
+    if admission.legend is None:
+        return []
+    actor = base["acting_player"]
+    edges = []
+    for index, group in enumerate(admission.legend):
+        mine = group["controller"] == actor
+        for rank, member in enumerate(group["members"]):
+            node = registry.resolve(member)
+            extra = [float(mine), float(not mine), float(group["kept"] == member),
+                     float(index < admission.legend_current), float(index == admission.legend_current)]
+            edges.append((frozen_v4._edge_row("pending_context", index, SUBROLE_LEGEND_MEMBER, rank, extra),
+                          node, node))
+    return edges
+
+
+# -- (f): PendingTrigger{p} records (B6, B22) --------------------------------------
+
+
+def _pending_trigger_records_v12(observation: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """features_v13.py's validation of the producer's frozen records:
+    after every other context, at strictly increasing positions, each naming
+    an actor-controlled pending trigger with a hidden source and its kind; and
+    every reference to the same incarnation keeps its immutable facts."""
+    records = observation["extensions"]["historical_public_sources"]
+    frozen_v4.ListSpec(frozen_v4.HISTORICAL_PUBLIC_SOURCE_V7).validate(
+        records, ("observation", "extensions", "historical_public_sources"),
+    )
+    pending = observation["projection"]["engine_context"]["pending_triggers"]
+    actor = observation["acting_player"]
+    hidden: dict[int, dict[str, Any]] = {}
+    previous = -1
+    for record in records:
+        context = record["context"]
+        if context["kind"] != "pending_trigger":
+            if hidden:
+                raise FeatureSchemaError("pending trigger source records must follow other history contexts")
+            continue
+        position = context["position"]
+        if (position <= previous or position >= len(pending)
+                or pending[position]["controller"] != actor or pending[position]["source"] is not None
+                or pending[position]["trigger_kind"] != record["stack_item_kind"]):
+            raise FeatureSchemaError("invalid historical pending trigger source position")
+        hidden[position] = record["source"]
+        previous = position
+    if hidden:
+        identities = {frozen_v4._stable_key(ref): frozen_v4._historical_stack_target_identity(ref)
+                      for ref in hidden.values()}
+        for ref in frozen_v4._iter_card_refs(observation):
+            expected = identities.get(frozen_v4._stable_key(ref))
+            if expected is not None and expected != frozen_v4._historical_stack_target_identity(ref):
+                raise FeatureSchemaError("frozen trigger source changes immutable facts of the same incarnation")
+    return hidden
+
+
+def _without_pending_trigger_records(base: dict[str, Any]) -> dict[str, Any]:
+    extensions = base["extensions"]
+    records = extensions["historical_public_sources"]
+    kept = [record for record in records if record["context"]["kind"] != "pending_trigger"]
+    if len(kept) == len(records):
+        return base
+    return {**base, "extensions": {**extensions, "historical_public_sources": kept}}
+
+
+# -- Action rows (B11, B30) ------------------------------------------------------
+
+
+def _action_columns(semantic: dict[str, Any], actor: str) -> list[float]:
+    """The explicit columns of features_v7.py's ``_action_features`` for a
+    semantic, without its classification; the caller appends the hash."""
+    features = frozen_v4._one_hot(semantic["action_kind"], frozen_v4.ACTION_KINDS)
+    features += frozen_v4._seat_features(semantic.get("actor"), actor)
+    source_like = (semantic.get("source") or semantic.get("candidate") or semantic.get("card")
+                   or semantic.get("attacker"))
+    features += frozen_v4._card_ref_features(source_like, actor)
+    target = semantic.get("target")
+    if target:
+        features += frozen_v4._one_hot(target["target_kind"], frozen_v4.TARGET_KINDS)
+        features += (frozen_v4._seat_features(target.get("player"), actor) if target["target_kind"] == "player"
+                     else frozen_v4._seat_features(None, actor))
+    else:
+        features += [0.0] * len(frozen_v4.TARGET_KINDS) + frozen_v4._seat_features(None, actor)
+    features += [
+        frozen_v4._number(semantic.get("ability_index", 0), 8.0),
+        frozen_v4._number(semantic.get("remaining", 0), 8.0),
+        frozen_v4._number(semantic.get("mode_index", 0), 8.0),
+        frozen_v4._number(semantic.get("mode_count", 0), 8.0),
+        frozen_v4._number(semantic.get("option_index", 0), 16.0),
+        frozen_v4._number(semantic.get("option_count", 0), 16.0),
+        frozen_v4._flag(semantic.get("pay", False)),
+        frozen_v4._flag(semantic.get("change_target", False)),
+        frozen_v4._flag(semantic.get("use_cost", False)),
+        frozen_v4._flag(semantic.get("cast_it", False)),
+        frozen_v4._number(len(semantic.get("cards", [])), 8.0),
+        frozen_v4._number(len(semantic.get("attackers", [])), 16.0),
+        frozen_v4._number(len(semantic.get("blockers", [])), 16.0),
+        frozen_v4._number(len(semantic.get("pending_sources", [])), 16.0),
+        frozen_v4._number(len(semantic.get("order", [])), 16.0),
+        frozen_v4._number(semantic.get("selected_count", 0), 16.0),
+        frozen_v4._number(semantic.get("min_targets", 0), 16.0),
+        frozen_v4._number(semantic.get("max_targets", 0), 16.0),
+        frozen_v4._number(semantic.get("number", 0), 16.0),
+        frozen_v4._number(semantic.get("minimum", 0), 16.0),
+        frozen_v4._number(semantic.get("maximum", 0), 16.0),
+        frozen_v4._flag(semantic.get("value", False)),
+    ]
+    mana_choice = semantic.get("mana_choice")
+    features += [1.0 if mana_choice is not None else 0.0]
+    features += (frozen_v4._one_hot(mana_choice, frozen_v4.MANA_COLORS) if mana_choice is not None
+                 else [0.0] * len(frozen_v4.MANA_COLORS))
+    color = semantic.get("color")
+    features += (frozen_v4._one_hot(color, frozen_v4.MANA_COLORS) if color is not None
+                 else [0.0] * len(frozen_v4.MANA_COLORS))
+    features += frozen_v4._one_hot(semantic.get("mode", frozen_v4.CAST_MODES[0]), frozen_v4.CAST_MODES)
+    cost_kind = semantic.get("cost_kind", frozen_v4.COST_ONE_HOT_KINDS_V7[0])
+    # Successor-only cost kinds keep an all-zero vector and their full name
+    # in the hash (native_flat_tensorizer_v2.rs, the frozen cost slots).
+    features += ([0.0] * len(frozen_v4.COST_ONE_HOT_KINDS_V7)
+                 if cost_kind in ("ChooseCreatureOrRevealCreature", EXILE_FROM_HAND_COST_KIND)
+                 else frozen_v4._one_hot(cost_kind, frozen_v4.COST_ONE_HOT_KINDS_V7))
+    features += frozen_v4._one_hot(semantic.get("choice", frozen_v4.OPTIONAL_COST_CHOICES[0]),
+                                   frozen_v4.OPTIONAL_COST_CHOICES)
+    return features
+
+
+def _hashed_row(columns: list[float], canonical_semantic: dict[str, Any]) -> list[float]:
+    return columns + frozen_v4._digest_features("legal-action", {"semantic": canonical_semantic},
+                                                frozen_v4.ACTION_HASH_DIM)
+
+
+def _legend_row(action: dict[str, Any], actor: str, registry: Any, admission: _AdmissionV12,
+                index: int) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """B11: ChooseTarget with one TargetObject(keep) reference; option_index is
+    the keep's public rank, option_count the group size, number the group."""
+    keep = action["semantic"]["keep"]
+    group = admission.legend[admission.legend_current]
+    size = len(group["members"])
+    pseudo = {"action_kind": "choose_target", "actor": action["semantic"]["actor"],
+              "target": {"target_kind": "object"}, "remaining": 1, "option_index": index,
+              "option_count": size, "number": admission.legend_current}
+    canonical = {"action_kind": LEGEND_ACTION_KIND, "actor": "self", "keep": _canonical_card(keep, actor),
+                 "keep_ordinal": index, "group_index": admission.legend_current, "group_size": size}
+    row, token = frozen_v4._action_ref_row("target_object", 0, keep, actor, 0)
+    return _hashed_row(_action_columns(pseudo, actor), canonical), [row], [token], [registry.resolve(keep)]
+
+
+def _attack_target_row(action: dict[str, Any], actor: str,
+                       registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """Rust's Cube attack-target row: ChooseTarget with the attacker's
+    reference first, then an object target's."""
+    semantic = action["semantic"]
+    attacker = semantic["attacker"]
+    target = semantic["target"]
+    pseudo = {"action_kind": "choose_target", "actor": semantic["actor"], "attacker": attacker,
+              "target": target, "remaining": 1}
+    canonical_target = ({"player": _relative(target["player"], actor), "target_kind": "player"}
+                        if target["target_kind"] == "player"
+                        else {"object": _canonical_card(target["object"], actor), "target_kind": "object"})
+    canonical = {"action_kind": ATTACK_TARGET_ACTION_KIND, "actor": "self",
+                 "attacker": _canonical_card(attacker, actor), "target": canonical_target}
+    rows, tokens, nodes = [], [], []
+    row, token = frozen_v4._action_ref_row("attacker", 0, attacker, actor, 0)
+    rows.append(row)
+    tokens.append(token)
+    nodes.append(registry.resolve(attacker))
+    if target["target_kind"] == "object":
+        row, token = frozen_v4._action_ref_row("target_object", 0, target["object"], actor, 0)
+        rows.append(row)
+        tokens.append(token)
+        nodes.append(registry.resolve(target["object"]))
+    return _hashed_row(_action_columns(pseudo, actor), canonical), rows, tokens, nodes
+
+
+def _exile_from_hand_row(action: dict[str, Any], actor: str,
+                         registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """Rust's Cube pitch-cost row (B30): the frozen cost slots all zero and
+    the full cost name in the hash."""
+    semantic = action["semantic"]
+    canonical = {"action_kind": "choose_cost_target", "actor": "self",
+                 "source": _canonical_card(semantic["source"], actor),
+                 "candidate": _canonical_card(semantic["candidate"], actor),
+                 "remaining": semantic["remaining"], "cost_kind": EXILE_FROM_HAND_COST_KIND}
+    rows, tokens, nodes = [], [], []
+    for role in ("source", "candidate"):
+        row, token = frozen_v4._action_ref_row(role, 0, semantic[role], actor, 0)
+        rows.append(row)
+        tokens.append(token)
+        nodes.append(registry.resolve(semantic[role]))
+    return _hashed_row(_action_columns(semantic, actor), canonical), rows, tokens, nodes
+
+
+def _unclassified_v7_row(action: dict[str, Any], actor: str,
+                         registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """features_v7.py's row for an action its classification refuses only for
+    a range V12 admits (a single-option choice, B30)."""
+    semantic = action["semantic"]
+    canonical = frozen_v4._canonical_model_value(action, frozen_v4.LEGAL_ACTION_SPEC, ("legal_action",),
+                                                 frozen_v4._CanonicalContext(actor))
+    features = _action_columns(semantic, actor) + frozen_v4._digest_features(
+        "legal-action", canonical, frozen_v4.ACTION_HASH_DIM)
+    rows, tokens, nodes = [], [], []
+    for role, order_index, ref, associated_order, node in frozen_v4._action_card_refs(semantic, registry):
+        row, token = frozen_v4._action_ref_row(role, order_index, ref, actor, associated_order)
+        rows.append(row)
+        tokens.append(token)
+        nodes.append(node)
+    return features, rows, tokens, nodes
+
+
+def _row_kind(action: dict[str, Any]) -> str:
+    """Which encoder writes an action's row: ``v7`` for every action the
+    frozen reference classifies."""
+    semantic = action.get("semantic") if isinstance(action, dict) else None
+    if not isinstance(semantic, dict):
+        raise FeatureSchemaError("legal action requires a semantic object")
+    kind = semantic.get("action_kind")
+    if kind == LEGEND_ACTION_KIND:
+        return "legend"
+    if _is_stack_target_row(action):
+        return "stack_target"
+    if kind == ATTACK_TARGET_ACTION_KIND:
+        return "attack_target"
+    if kind == "choose_cost_target" and semantic.get("cost_kind") == EXILE_FROM_HAND_COST_KIND:
+        return "exile_from_hand"
+    if kind == "choose_effect_option" and semantic.get("option_count") == 1:
+        return "single_option"
+    return "v7"
+
+
+def _classify_action_v12(action: dict[str, Any], row_kind: str, actor: str) -> None:
+    """features_v7.py's ``assert_action_classified`` for its own rows, and
+    each V12 row's own shape."""
+    if row_kind == "v7":
+        frozen_v4.assert_action_classified(action)
+        return
+    if (not isinstance(action, dict) or set(action) != {"schema_version", "selected_index", "stable_id",
+                                                         "display_text", "semantic"}
+            or type(action["schema_version"]) is not int or type(action["selected_index"]) is not int
+            or not isinstance(action["stable_id"], str)
+            or not (action["display_text"] is None or isinstance(action["display_text"], str))):
+        raise FeatureSchemaError("legal action fields mismatch")
+    semantic = action["semantic"]
+    path = ("legal_action", "semantic")
+    if row_kind == "legend":
+        if set(semantic) != {"action_kind", "actor", "candidates", "keep"} or semantic["actor"] not in frozen_v4.SEATS:
+            raise FeatureSchemaError("choose_legend_permanent requires actor, candidates and keep")
+        _validate_card_ref(semantic["keep"], path + ("keep",))
+        if not isinstance(semantic["candidates"], list):
+            raise FeatureSchemaError("choose_legend_permanent candidates must be a list")
+        for ref in semantic["candidates"]:
+            _validate_card_ref(ref, path + ("candidates",))
+    elif row_kind == "attack_target":
+        target = semantic.get("target")
+        if (set(semantic) != {"action_kind", "actor", "attacker", "target"} or semantic["actor"] not in frozen_v4.SEATS
+                or not isinstance(target, dict)
+                or not ((set(target) == {"target_kind", "player"} and target["target_kind"] == "player"
+                         and target["player"] in frozen_v4.SEATS)
+                        or (set(target) == {"target_kind", "object"} and target["target_kind"] == "object"))):
+            raise FeatureSchemaError("choose_attack_target requires actor, attacker and a player or object target")
+        _validate_card_ref(semantic["attacker"], path + ("attacker",))
+        if target["target_kind"] == "object":
+            _validate_card_ref(target["object"], path + ("target", "object"))
+        if semantic["attacker"]["controller"] != semantic["actor"] or semantic["attacker"]["zone"] != "Battlefield":
+            raise FeatureSchemaError("an attack target belongs to the actor's own attacker")
+    elif row_kind == "exile_from_hand":
+        if (set(semantic) != {"action_kind", "actor", "source", "candidate", "cost_kind", "remaining"}
+                or semantic["actor"] not in frozen_v4.SEATS
+                or type(semantic["remaining"]) is not int or not 1 <= semantic["remaining"] <= 255):
+            raise FeatureSchemaError("an exile-from-hand cost requires actor, source, candidate and remaining")
+        _validate_card_ref(semantic["source"], path + ("source",))
+        _validate_card_ref(semantic["candidate"], path + ("candidate",))
+        if semantic["candidate"]["zone"] != "Hand" or semantic["candidate"]["owner"] != semantic["actor"]:
+            raise FeatureSchemaError("an exile-from-hand cost candidate is a card in the actor's own hand")
+    elif row_kind == "stack_target":
+        if (set(semantic) != {"action_kind", "actor", "source", "remaining", "target"}
+                or semantic["actor"] not in frozen_v4.SEATS
+                or type(semantic["remaining"]) is not int or not 1 <= semantic["remaining"] <= 255):
+            raise FeatureSchemaError("a stack-item target row requires actor, source, remaining and target")
+        _validate_card_ref(semantic["source"], path + ("source",))
+    elif row_kind == "single_option":
+        frozen_v4.LEGAL_ACTION_SPEC.validate(action, ("legal_action",))
+        if semantic["option_index"] != 0:
+            raise FeatureSchemaError("a single-option choice offers its one option")
+    else:
+        raise FeatureSchemaError(f"unknown V12 row kind {row_kind!r}")
+
+
+def _validate_legal_actions_v12(actions: Any, actor: str) -> list[str]:
+    """features_v7.py's ``validate_legal_actions_contract`` with V12's rows."""
+    if not isinstance(actions, list):
+        raise FeatureSchemaError("legal_actions must be a list")
+    if not actions:
+        raise FeatureSchemaError("decision has no legal actions")
+    kinds = []
+    seen_stable: set[str] = set()
+    for i, action in enumerate(actions):
+        row_kind = _row_kind(action)
+        _classify_action_v12(action, row_kind, actor)
+        if action["schema_version"] != 5:
+            raise FeatureSchemaError("legal action schema mismatch")
+        if action["selected_index"] != i:
+            raise FeatureSchemaError("legal action selected_index is not contiguous")
+        if not action["stable_id"].startswith("legal-action-v5:"):
+            raise FeatureSchemaError("legal action stable_id must use the legal-action-v5 prefix")
+        if action["stable_id"] in seen_stable:
+            raise FeatureSchemaError("duplicate legal action stable_id")
+        seen_stable.add(action["stable_id"])
+        if action["semantic"]["actor"] != actor:
+            raise FeatureSchemaError("legal action actor does not match acting_player")
+        kinds.append(row_kind)
+    if "legend" in kinds and set(kinds) != {"legend"}:
+        raise FeatureSchemaError("a legend menu holds only legend rows")
+    return kinds
+
+
+def _validate_decision_contract_v12(observation: dict[str, Any], actions: list[dict[str, Any]],
+                                    admission: _AdmissionV12) -> list[str]:
+    """B27: features_v7.py's ``validate_decision_contract``; for a marked
+    decision, the B25 binding replaces the pending-effect menu check."""
+    actor = observation["acting_player"]
+    kinds = _validate_legal_actions_v12(actions, actor)
+    if (admission.legend is not None) != ("legend" in kinds):
+        raise FeatureSchemaError("legend rows appear exactly at the pending legend checkpoint")
+    if admission.legend is not None:
+        _validate_legend_menu(observation, actions, admission)
+    if "stack_target" in kinds:
+        # B16: a cast-time StackItem menu stays refused.
+        if not admission.trigger_targets:
+            raise FeatureSchemaError("stack-item target rows belong to the first pending trigger's target menu")
+        stack = observation["projection"]["stack"]
+        for action, row_kind in zip(actions, kinds):
+            if row_kind == "stack_target":
+                target = action["semantic"]["target"]
+                _validate_stack_item_target(target, stack, ("legal_action", "semantic", "target"), None)
+                if "stack_index" not in target:
+                    raise FeatureSchemaError("a stack-item target row names a live entry")
+    frozen_v4._validate_spell_copy_legal_actions(observation, actions)
+    if admission.marker is not None:
+        _validate_interposed_menu(observation, actions, admission.marker)
+    else:
+        frozen_v4._validate_pending_effect_legal_actions(observation, actions)
+    _validate_policy_surface_v12(observation, actions)
+    cost = observation["extensions"]["pending_cast_object_cost"]
+    chosen_cost = observation["extensions"]["pending_chosen_creature_cost"]
+    for action in actions:
+        semantic = action["semantic"]
+        if semantic["action_kind"] == "choose_cost_target" and semantic["cost_kind"] == "ChooseCreatureOrRevealCreature":
+            if (chosen_cost is None or semantic["source"] != chosen_cost["source"]
+                    or semantic["remaining"] != 1
+                    or semantic["candidate"]["zone"] != chosen_cost["selected_zone"]
+                    or semantic["candidate"]["controller"] != observation["acting_player"]):
+                raise FeatureSchemaError("chosen-creature action requires its selected cost branch and own candidate")
+        if semantic["action_kind"] != "choose_cost_target" or semantic["cost_kind"] != "ExileFromGraveyard":
+            continue
+        if cost is None:
+            raise FeatureSchemaError("graveyard exile cost action requires its V7 pending object cost")
+        if semantic["source"] != cost["source"] or semantic["remaining"] != cost["remaining_count"]:
+            raise FeatureSchemaError("Escape action must match the declared source and remaining cost")
+        candidate = semantic["candidate"]
+        own_graveyard = [card["stable"] for card in
+                         observation["projection"]["graveyards"][frozen_v4.SEATS.index(observation["acting_player"])]]
+        if (candidate not in own_graveyard or candidate in cost["selected"]
+                or candidate["arena_id"] == cost["source"]["arena_id"]):
+            raise FeatureSchemaError("Escape action candidate must be an unselected own graveyard card")
+    return kinds
+
+
+def _validate_policy_surface_v12(observation: dict[str, Any], actions: list[dict[str, Any]]) -> None:
+    """features_v7.py's ``_validate_policy_surface_legal_actions``, with the
+    Cube blocker filter (B32): Rust keeps only the inclusion rows from which
+    a nonempty block can still reach the attacker's minimum blockers with the
+    unanswered suffix (``flat_action_v3.rs``, the forced menace filter)."""
+    context = observation["projection"]["policy_surface_context"]
+    private = context["private_combat_selection"]
+    if context["current_stage"] != "blocker_inclusion" or private is None or private["attacker"] is None:
+        frozen_v4._validate_policy_surface_legal_actions(observation, actions)
+        return
+    attacker = private["attacker"]
+    cards = [card for seat in observation["projection"]["battlefield"] for card in seat
+             if card["stable"] == attacker]
+    if len(cards) != 1:
+        raise FeatureSchemaError("blocker inclusion attacker must be a visible battlefield card")
+    minimum = cards[0]["characteristics"]["effective_keywords"]["minimum_blockers"]
+    selected = len(private["selected"])
+    remaining = len(private["remaining_after_current"])
+    feasible = [include for include in (False, True)
+                if selected + include == 0 or selected + include + remaining >= minimum]
+    if [action["semantic"].get("include") for action in actions] != feasible:
+        raise FeatureSchemaError("blocker inclusion rows must be exactly the feasible inclusions")
+    if len(feasible) == 2:
+        frozen_v4._validate_policy_surface_legal_actions(observation, actions)
+        return
+    # The frozen check expects both rows: validate the offered row in its
+    # place beside its infeasible sibling.
+    offered = actions[0]
+    full = []
+    for index, include in enumerate((False, True)):
+        row = copy.deepcopy(offered)
+        row["semantic"]["include"] = include
+        row["selected_index"] = index
+        full.append(row)
+    frozen_v4._validate_policy_surface_legal_actions(observation, full)
+
+
+# -- The admission of one decision -------------------------------------------------
+
+
+def _first_trigger_target_menu(observation: dict[str, Any], actions: list[dict[str, Any]]) -> bool:
+    """Ruling B-F: whether the menu is the first pending trigger's own target
+    selection (``engine.rs`` drains pending triggers one at a time and asks
+    the first one's targets before it reaches the stack)."""
+    engine = observation["projection"]["engine_context"]
+    triggers = engine["pending_triggers"]
+    if (engine["current_stage"] != "pending_triggers" or not triggers or triggers[0]["source"] is None
+            or not isinstance(actions, list) or not actions):
+        return False
+    source = triggers[0]["source"]
+    return all(isinstance(action, dict) and isinstance(action.get("semantic"), dict)
+               and action["semantic"].get("action_kind") in _TRIGGER_TARGET_KINDS
+               and action["semantic"].get("source") == source for action in actions)
+
+
+def _admission(raw: dict[str, Any], extension: dict[str, Any], actions: list[dict[str, Any]]) -> _AdmissionV12:
+    engine = raw["projection"]["engine_context"]
+    legend = current = None
+    if "pending_legend_rule" in engine:
+        legend, current = _legend_groups(raw, engine["pending_legend_rule"])
+    marker = extension.get("interposed_effect_choice")
+    if marker is not None:
+        _validate_marker_shape(marker)
+    stack_targets = bool(_stack_targets(raw)) or (
+        isinstance(actions, list) and any(_is_stack_target_row(action) for action in actions))
+    return _AdmissionV12(marker=marker, legend=legend, legend_current=current or 0, stack_targets=stack_targets,
+                         trigger_targets=legend is None and _first_trigger_target_menu(raw, actions))
+
+
+# -- The in-game encoder ---------------------------------------------------------
+
+
+def _historical_target_ordinals(observation: dict[str, Any], registry: Any, rows: list[list[float]],
+                                groups: list[int]) -> None:
+    """Rust's ordinal for a historical stack-target row (P, parity for rows
+    Rust already encodes): 65536 times the stack index plus the target's
+    slot among all of its entry's targets, at the first target naming it
+    (``flat_policy_v2.rs`` ``register_objects``). features_v7.py numbers
+    these rows by a running count of object targets instead, which agrees
+    only below stack index 1 with no earlier player target."""
+    target_group = frozen_v4._group_id("stack_target")
+    assigned: set[int] = set()
+    for stack_index, item in enumerate(observation["projection"]["stack"]):
+        for slot, target in enumerate(item["targets"]):
+            if target["target_kind"] != "object":
+                continue
+            node = registry.resolve_historical_stack_target_node(target["object"])
+            if groups[node] != target_group or node in assigned:
+                continue
+            assigned.add(node)
+            rows[node][-1] = frozen_v4._number(stack_index * 65536 + slot, 64.0)
+
+
+def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[str, Any],
+                    actions: list[dict[str, Any]], admission: _AdmissionV12) -> tuple[Any, Any]:
+    """features_v10.py's in-game path (features_v7.py's encoder) with V12's
+    validator, contract and rows. Returns the FlatV7 decision and its node
+    registry."""
+    v10 = predecessor.predecessor
+    v10._refuse_numeric_choice(actions)
+    frozen_v4.OBSERVATION_SPEC.validate(base, ("observation",))
+    _validate_extensions_v12(base, admission)
+    _validate_observation_semantics_v12(base, admission)
+    if base["schema_version"] != 6:
+        raise FeatureSchemaError("observation schema mismatch")
+    kinds = _validate_decision_contract_v12(base, actions, admission)
+    hidden = _pending_trigger_records_v12(base)
+    actor = base["acting_player"]
+    # The producer's records, pending triggers included, enter the state hash
+    # (policy_observation_v7.rs); their rows follow every frozen row.
+    state = frozen_v4._state_features(base)
+    stripped = _without_pending_trigger_records(base)
+    registry, object_rows, object_tokens, object_groups, object_node_ids, edge_rows, edge_sources, edge_targets = (
+        frozen_v4._objects(stripped))
+    tables = {"rows": object_rows, "tokens": object_tokens, "groups": object_groups, "node_ids": object_node_ids,
+              "edge_rows": edge_rows, "edge_sources": edge_sources, "edge_targets": edge_targets}
+    _historical_target_ordinals(stripped, registry, object_rows, object_groups)
+    trigger_nodes: dict[int, int] = {}
+    if hidden:
+        records = base["extensions"]["historical_public_sources"]
+        ordinal_base = len(base["projection"]["stack"]) + 1
+        ext = base["extensions"]
+        edge_at = (len(edge_rows) - len(ext.get("queued_ward_payments", []))
+                   - int(ext.get("pending_ward_payment") is not None))
+        new_edges, new_nodes = [], []
+        for offset, (position, source) in enumerate(hidden.items()):
+            # One unlinked row per record, even for one incarnation
+            # (features_v13.py, _encode_pending_trigger_nodes).
+            row, token = frozen_v4._card_public_features(
+                frozen_v4._blank_public_from_ref(source, "pending"), actor, ordinal_base + position, "pending",
+            )
+            node = len(object_rows)
+            object_rows.append(row)
+            object_tokens.append(token)
+            object_groups.append(frozen_v4._group_id("pending_context"))
+            object_node_ids.append(node)
+            new_nodes.append(node)
+            trigger_nodes[position] = node
+            new_edges.append(frozen_v4._edge_row("pending_context", len(records) - len(hidden) + offset, 35))
+        edge_rows[edge_at:edge_at] = new_edges
+        edge_sources[edge_at:edge_at] = new_nodes
+        edge_targets[edge_at:edge_at] = new_nodes
+    # Rule H (B20, B22): on a decision A4 admits for S, each hidden
+    # occurrence's slots move to its single detached node.
+    rule_h = _RuleH(base, stripped, registry, tables, trigger_nodes, admission.stack_targets)
+    records = base["extensions"]["historical_public_sources"]
+    pending_record = next((index for index, record in enumerate(records)
+                           if record["context"]["kind"] == "pending_effect"), None)
+    action_rows, ref_rows, ref_tokens, ref_actions, ref_nodes = [], [], [], [], []
+    for index, (action, row_kind) in enumerate(zip(actions, kinds)):
+        if row_kind == "v7":
+            row, refs, tokens, nodes = frozen_v4._action_features(action, actor, registry)
+            # Slot 7: a pending-effect row's Source reference names the
+            # record's node.
+            if (pending_record in rule_h.moved and action["semantic"]["action_kind"] in _EFFECT_ACTION_KINDS
+                    and nodes and nodes[0] == rule_h.moved[pending_record][0]):
+                nodes = [rule_h.moved[pending_record][1]] + nodes[1:]
+        elif row_kind == "stack_target":
+            row, refs, tokens, nodes = _stack_target_row(action, actor, registry, base, rule_h)
+        elif row_kind == "legend":
+            row, refs, tokens, nodes = _legend_row(action, actor, registry, admission, index)
+        elif row_kind == "attack_target":
+            row, refs, tokens, nodes = _attack_target_row(action, actor, registry)
+        elif row_kind == "exile_from_hand":
+            row, refs, tokens, nodes = _exile_from_hand_row(action, actor, registry)
+        else:
+            row, refs, tokens, nodes = _unclassified_v7_row(action, actor, registry)
+        action_rows.append(row)
+        ref_rows.extend(refs)
+        ref_tokens.extend(tokens)
+        ref_nodes.extend(nodes)
+        ref_actions.extend([index] * len(refs))
+    # The V9 additions follow every FlatV8 edge: stack-item targets (S),
+    # life Ward (W), then legend members (L), as the Rust V9 tensorizer
+    # appends them (flat_policy_v6/additions_v1.rs).
+    stack_edges, v9_rows = _stack_target_edges(base, _stack_targets(raw), registry, rule_h, tables)
+    additions = (stack_edges + _ward_life_edges(base, extension.get("ward_life_payments"), rule_h)
+                 + _legend_edges(base, admission, registry))
+    for row, source, target in additions:
+        edge_rows.append(row)
+        edge_sources.append(source)
+        edge_targets.append(target)
+    if admission.stack_targets:
+        order = rule_h.permutation(len(object_rows), v9_rows)
+        if order is not None:
+            new_index = {old: new for new, old in enumerate(order)}
+            object_rows[:] = [object_rows[old] for old in order]
+            object_tokens[:] = [object_tokens[old] for old in order]
+            object_groups[:] = [object_groups[old] for old in order]
+            object_node_ids[:] = list(range(len(order)))
+            edge_sources[:] = [new_index[node] for node in edge_sources]
+            edge_targets[:] = [new_index[node] for node in edge_targets]
+            ref_nodes = [new_index[node] for node in ref_nodes]
+    object_rows = frozen_v4._pad_rows(object_rows, frozen_v4.OBJECT_FEATURE_DIM, "object_features")
+    edge_rows = frozen_v4._pad_rows(edge_rows, frozen_v4.EDGE_FEATURE_DIM, "edge_features")
+    action_rows = frozen_v4._pad_rows(action_rows, frozen_v4.ACTION_FEATURE_DIM, "action_features")
+    ref_rows = frozen_v4._pad_rows(ref_rows, frozen_v4.ACTION_REF_FEATURE_DIM, "action_ref_features")
+    if not object_rows:
+        object_rows, object_tokens, object_groups, object_node_ids = (
+            [[0.0] * frozen_v4.OBJECT_FEATURE_DIM], [0], [0], [0])
+    schema = v10._schema_v10(frozen_v4._schema(len(state), frozen_v4.OBJECT_FEATURE_DIM, frozen_v4.EDGE_FEATURE_DIM,
+                                                frozen_v4.ACTION_FEATURE_DIM, frozen_v4.ACTION_REF_FEATURE_DIM))
+
+    def longs(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.long) if values else torch.empty((0,), dtype=torch.long)
+
+    def floats(values: list[list[float]], width: int) -> torch.Tensor:
+        return (torch.tensor(values, dtype=torch.float32) if values
+                else torch.empty((0, width), dtype=torch.float32))
+
+    encoded = frozen_v4.EncodedDecision(
+        schema=schema,
+        state=torch.tensor(state, dtype=torch.float32),
+        object_features=torch.tensor(object_rows, dtype=torch.float32),
+        object_card_ids=torch.tensor(object_tokens, dtype=torch.long),
+        object_groups=torch.tensor(object_groups, dtype=torch.long),
+        object_node_ids=torch.tensor(object_node_ids, dtype=torch.long),
+        edge_features=floats(edge_rows, frozen_v4.EDGE_FEATURE_DIM),
+        edge_source_indices=longs(edge_sources),
+        edge_target_indices=longs(edge_targets),
+        action_features=torch.tensor(action_rows, dtype=torch.float32),
+        action_ref_features=floats(ref_rows, frozen_v4.ACTION_REF_FEATURE_DIM),
+        action_ref_card_ids=longs(ref_tokens),
+        action_ref_action_indices=longs(ref_actions),
+        action_ref_node_indices=longs(ref_nodes),
+    )
+    return encoded, registry
+
+
+def _encode_flat_v8(relaxed: dict[str, Any], raw: dict[str, Any], extension: dict[str, Any],
+                    actions: list[dict[str, Any]], admission: _AdmissionV12,
+                    ) -> tuple[Any, Any, dict[str, Any] | None]:
+    """features_v11.py's encoder (FlatV8) over V12's in-game path. Returns
+    the decision, the node registry and the V4 observation (None for a
+    pregame decision, which the frozen chain encodes)."""
+    v10 = predecessor.predecessor
+    base, london = v10._split_observation(relaxed)
+    if london is not None:
+        if admission != _AdmissionV12():
+            raise FeatureSchemaError("a pregame decision carries no FlatV9 action coverage")
+        return predecessor.encode_decision(relaxed, actions), None, None
+    encoded, registry = _encode_in_game(base, raw, extension, actions, admission)
+    bits = torch.tensor(predecessor.include_bits(actions), dtype=torch.float32).reshape(-1, 1)
+    if bits.shape[0] != encoded.action_features.shape[0]:
+        raise FeatureSchemaError("one include bit per action row")
+    refs = predecessor.pending_block_refs(base)
+    pairing = (torch.tensor([[registry.resolve(blocker), registry.resolve(attacker)] for blocker, attacker in refs],
+                            dtype=torch.long) if refs else torch.empty((0, 2), dtype=torch.long))
+    fields = {name: getattr(encoded, name) for name in encoded.__dataclass_fields__ if name != "schema"}
+    fields["action_features"] = torch.cat([encoded.action_features, bits], dim=1)
+    return (predecessor.EncodedDecision(schema=predecessor._schema_v11(encoded.schema),
+                                        pairing_node_indices=pairing, **fields), registry, base)
+
+
+# -- S: stack-item targets (B17-B22) ----------------------------------------------
+
+STACK_ITEM_KINDS = ("spell", "activated_ability", "triggered_ability")
+_STACK_TARGET_KEYS = {"target_kind", "stack_item_id", "source", "controller", "kind"}
+
+
+def _hidden_from(source: dict[str, Any], actor: str) -> bool:
+    """A3 rule 2: a captured source in a library, or in a hand the actor
+    does not own."""
+    return source["zone"] == "Library" or (source["zone"] == "Hand" and source["owner"] != actor)
+
+
+def _validate_stack_item_target(target: Any, stack: list[dict[str, Any]], path: tuple[str, ...],
+                                below: int | None) -> None:
+    """One StackItem target: its captured source, controller and kind, and,
+    while live, the public entry it names (B16, B19). The transport
+    ``stack_item_id`` never reaches a tensor."""
+    if (not isinstance(target, dict) or not _STACK_TARGET_KEYS <= set(target)
+            or set(target) - _STACK_TARGET_KEYS - {"stack_index"}
+            or type(target["stack_item_id"]) is not int or not 1 <= target["stack_item_id"] <= frozen_v4.U64
+            or target["controller"] not in frozen_v4.SEATS or target["kind"] not in STACK_ITEM_KINDS):
+        raise FeatureSchemaError("a stack-item target requires its id, captured source, controller and kind")
+    _validate_card_ref(target["source"], path + ("source",))
+    captured = target["source"]
+    if captured["controller"] != target["controller"]:
+        raise FeatureSchemaError("a stack-item target's captured source has its entry's controller")
+    if "stack_index" in target:
+        index = target["stack_index"]
+        if type(index) is not int or not 0 <= index < len(stack) or (below is not None and index >= below):
+            raise FeatureSchemaError("a live stack-item target names an entry below its targeter")
+        entry = stack[index]
+        public = entry["source"]
+        if (entry["stack_item_kind"] != target["kind"] or entry["controller"] != target["controller"]
+                or any(public[key] != captured[key]
+                       for key in ("arena_id", "zone_change_count", "owner", "controller", "zone"))):
+            raise FeatureSchemaError("a live stack-item target's captured source is its entry's incarnation")
+
+
+def _stack_targets(raw: dict[str, Any]) -> list[tuple[int, int, dict[str, Any]]]:
+    """The validated StackItem slots of the stack rows, in (targeting index,
+    slot) order."""
+    stack = raw["projection"]["stack"]
+    slots = []
+    for index, item in enumerate(stack):
+        for slot, target in enumerate(item["targets"]):
+            if isinstance(target, dict) and target.get("target_kind") == "stack_item":
+                _validate_stack_item_target(target, stack, ("observation", "projection", "stack", str(index),
+                                                            "targets", str(slot)), index)
+                slots.append((index, slot, target))
+    return slots
+
+
+def _is_stack_target_row(action: Any) -> bool:
+    semantic = action.get("semantic") if isinstance(action, dict) else None
+    return (isinstance(semantic, dict) and semantic.get("action_kind") == "choose_target"
+            and isinstance(semantic.get("target"), dict) and semantic["target"].get("target_kind") == "stack_item")
+
+
+class _RuleH:
+    """V12's rule H rewrite and canonical order (B20, B22) over V7's tables.
+
+    ``record_nodes`` maps each history record to its node after the rewrite:
+    a hidden Stack or PendingEffect record's single detached node, every
+    other record V7's node. The permutation puts the appended rows in Rust's
+    key order: search rows, historical record nodes, then V9's B20 rows."""
+
+    def __init__(self, base: dict[str, Any], stripped: dict[str, Any], registry: Any, tables: dict[str, list],
+                 trigger_nodes: dict[int, int], active: bool) -> None:
+        self.base = base
+        self.actor = base["acting_player"]
+        self.registry = registry
+        self.tables = tables
+        projection = base["projection"]
+        self.stack = projection["stack"]
+        records = base["extensions"]["historical_public_sources"]
+        self.common = _common_row_count(stripped) if active else 0
+        self.search_nodes = []
+        search = base["extensions"]["decision_local_library"]
+        if search is not None:
+            self.search_nodes = [registry.resolve(card["stable"]) for card in search["cards"]]
+        self.created: list[int] = []
+        self.record_nodes: dict[int, int] = {}
+        self.moved: dict[int, tuple[int, int]] = {}
+        original: list[int] = []
+        for index, record in enumerate(records):
+            context = record["context"]
+            if context["kind"] == "pending_trigger":
+                node = trigger_nodes[context["position"]]
+            else:
+                node = registry.resolve_historical_source_v7(record["source"])
+            original.append(node)
+            self.record_nodes[index] = node
+        if not active:
+            return
+        for index, record in enumerate(records):
+            context = record["context"]
+            if context["kind"] == "pending_trigger" or not _hidden_from(record["source"], self.actor):
+                continue
+            old = original[index]
+            fresh = (old >= self.common and tables["groups"][old] == frozen_v4._group_id("pending_context")
+                     and old not in original[:index])
+            if fresh:
+                continue
+            ordinal = context["stack_index"] if context["kind"] == "stack" else len(self.stack)
+            row, token = frozen_v4._card_public_features(
+                frozen_v4._blank_public_from_ref(record["source"], "pending"), self.actor, ordinal, "pending")
+            node = self._append(row, token, "pending_context")
+            self.created.append(node)
+            self.record_nodes[index] = node
+            self.moved[index] = (old, node)
+            self._move_edges(index, context, old, node)
+
+    def _append(self, row: list[float], token: int, group: str) -> int:
+        tables = self.tables
+        node = len(tables["rows"])
+        tables["rows"].append(row)
+        tables["tokens"].append(token)
+        tables["groups"].append(frozen_v4._group_id(group))
+        tables["node_ids"].append(node)
+        return node
+
+    def _move_edges(self, index: int, context: dict[str, Any], old: int, node: int) -> None:
+        """Slots 3-6 (Python has no self relation): the entry's target and
+        paid-cost edges, the record's subrole-35 edge, the Ward edges and the
+        pending-effect source edge, each found by its role and orders."""
+        roles = frozen_v4.EDGE_ROLES
+        width = len(roles)
+        pending_source = frozen_v4.CONTEXT_SUBROLE_IDS[("pending_effect", "source")]
+        rows, sources, targets = self.tables["edge_rows"], self.tables["edge_sources"], self.tables["edge_targets"]
+        entry = context.get("stack_index") if context["kind"] == "stack" else None
+        for position, row in enumerate(rows):
+            role = roles[max(range(width), key=lambda i: row[i])]
+            primary, secondary, associated = (round(row[width + i] * 64.0) for i in range(3))
+            if role in ("stack_target", "paid_cost") and entry is not None and primary == entry:
+                sources[position] = node
+            elif role == "pending_context" and secondary == 35 and primary == index:
+                sources[position] = targets[position] = node
+            elif role == "pending_context" and secondary in (36, 37):
+                if entry is not None and primary == entry:
+                    targets[position] = node
+                if (secondary == 37 and entry is not None and associated == entry) or (
+                        secondary == 36 and context["kind"] == "pending_effect"):
+                    sources[position] = node
+            elif (role == "pending_context" and secondary == pending_source and context["kind"] == "pending_effect"
+                  and sources[position] == old):
+                sources[position] = targets[position] = node
+
+    def stack_source_node(self, index: int) -> int:
+        """The node of stack entry ``index``'s source: a spell's own row, or a
+        nonspell entry's record node."""
+        item = self.stack[index]
+        if item["stack_item_kind"] == "spell":
+            return self.registry.resolve(item["source"])
+        return self.context_node({"kind": "stack", "stack_index": index})
+
+    def context_node(self, context: dict[str, Any]) -> int:
+        for index, record in enumerate(self.base["extensions"]["historical_public_sources"]):
+            if record["context"] == context:
+                return self.record_nodes[index]
+        raise FeatureSchemaError("source lacks its exact declared historical context")
+
+    def permutation(self, total: int, v9_rows: list[int]) -> list[int] | None:
+        """The canonical node order as a list of old node indices, or None
+        when it is already V7's order."""
+        order = list(range(self.common))
+        placed = set(order)
+
+        def place(node: int) -> None:
+            if node >= self.common and node not in placed:
+                placed.add(node)
+                order.append(node)
+
+        for node in self.search_nodes:
+            place(node)
+        for index in range(len(self.record_nodes)):
+            place(self.record_nodes[index])
+        for node in v9_rows:
+            place(node)
+        if len(order) != total:
+            raise FeatureSchemaError("every appended row sits at a canonical key")
+        return None if order == list(range(total)) else order
+
+
+def _common_row_count(observation: dict[str, Any]) -> int:
+    """How many rows features_v7.py's ``_objects`` registers before the
+    search and history rows: the common rows Rust sorts by group and
+    ordinal."""
+    actor = observation["acting_player"]
+    p = observation["projection"]
+    registry = frozen_v4._NodeRegistry(actor, p["turn"])
+    for i, card in enumerate(observation["own_hand"]):
+        registry.add_card(frozen_v4._blank_public_from_ref(card["stable"]), "self_hand", i, "card")
+    seat_order = [actor, "p1" if actor == "p0" else "p0"]
+    for seat in seat_order:
+        group = "known_library_self" if seat == actor else "known_library_opponent"
+        for entry in observation["known_library_cards"][frozen_v4.SEATS.index(seat)]:
+            registry.add_card(frozen_v4._blank_public_from_ref(entry["card"]["stable"]), group, entry["position"],
+                              "known_library")
+    for seat in seat_order:
+        group = "known_hand_self" if seat == actor else "known_hand_opponent"
+        for order, card in enumerate(observation["known_hand_cards"][frozen_v4.SEATS.index(seat)]):
+            registry.add_card(frozen_v4._blank_public_from_ref(card["stable"]), group, order, "known_hand")
+    for zone, own, other in (("battlefield", "self_battlefield", "opponent_battlefield"),
+                             ("graveyards", "self_graveyard", "opponent_graveyard")):
+        for seat in seat_order:
+            for i, card in enumerate(p[zone][frozen_v4.SEATS.index(seat)]):
+                registry.add_card(card, own if seat == actor else other, i)
+    for i, card in enumerate(p["exile"]):
+        registry.add_card(card, "exile", i)
+    for i, item in enumerate(p["stack"]):
+        if item["stack_item_kind"] == "spell":
+            registry.add_historical_stack_source_node(item["source"], i)
+    order = 0
+    for item in p["stack"]:
+        for target in item["targets"]:
+            if target["target_kind"] == "object":
+                registry.add_historical_stack_target_node(target["object"], order)
+                order += 1
+    order = 0
+    for item in p["stack"]:
+        for paid in item["paid_cost_refs"]:
+            registry.add_historical_ref_node(paid, order)
+            order += 1
+    order = 0
+    for key, spec, path in frozen_v4.PENDING_CONTEXT_ROOTS:
+        for ref_path, ref in frozen_v4._context_refs_with_paths_v7(p["engine_context"][key], spec, path):
+            if ref_path in frozen_v4.DETACHED_CONTEXT_REF_ALLOWLIST:
+                registry.resolve_context_ref_node(ref, "pending_context", order, "pending", ref_path)
+            order += 1
+    return len(registry.rows)
+
+
+def _stack_target_row(action: dict[str, Any], actor: str, registry: Any, base: dict[str, Any],
+                      rule_h: _RuleH) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """B17, B18: ChooseTarget with target kind 3. The TargetObject
+    reference is the targeted entry's public source, bound to the entry's own
+    node (a hidden source's detached node under rule H); number is the
+    targeted index, mode_index its kind of three, and the value column marks
+    a captured card that differs from the public one."""
+    semantic = action["semantic"]
+    target = semantic["target"]
+    index = target["stack_index"]
+    public = base["projection"]["stack"][index]["source"]
+    captured = target["source"]
+    differs = captured["card_db_id"] != public["card_db_id"]
+    pseudo = {"action_kind": "choose_target", "actor": semantic["actor"], "source": semantic["source"],
+              "target": {"target_kind": "object"}, "remaining": semantic["remaining"],
+              "mode_index": STACK_ITEM_KINDS.index(target["kind"]), "mode_count": 3, "number": index,
+              "value": differs}
+    canonical = {"action_kind": "choose_target", "actor": "self",
+                 "source": _canonical_card(semantic["source"], actor), "remaining": semantic["remaining"],
+                 "target": {"controller": _relative(target["controller"], actor), "kind": target["kind"],
+                            "public_source_differs": differs, "source": _canonical_card(captured, actor),
+                            "stack_index": index, "target_kind": "stack_item"}}
+    rows, tokens, nodes = [], [], []
+    for role, ref, node in (("source", semantic["source"], registry.resolve(semantic["source"])),
+                            ("target_object", public, rule_h.stack_source_node(index))):
+        row, token = frozen_v4._action_ref_row(role, 0, ref, actor, 0)
+        rows.append(row)
+        tokens.append(token)
+        nodes.append(node)
+    return _hashed_row(_action_columns(pseudo, actor), canonical), rows, tokens, nodes
+
+
+def _linkable_node(base: dict[str, Any], registry: Any, captured: dict[str, Any]) -> int | None:
+    """B20 visible sources: a public card row of the exact incarnation, or one
+    of the actor's own hand rows."""
+    projection = base["projection"]
+    cards = [card["stable"] for zone in projection["battlefield"] + projection["graveyards"] + [projection["exile"]]
+             for card in zone] + [card["stable"] for card in base["own_hand"]]
+    return registry.resolve(captured) if captured in cards else None
+
+
+def _stack_target_edges(base: dict[str, Any], slots: list[tuple[int, int, dict[str, Any]]], registry: Any,
+                        rule_h: _RuleH, tables: dict[str, list]) -> tuple[list[tuple[list[float], int, int]], list[int]]:
+    """B19, B20: one StackTarget edge per StackItem slot, and the appended
+    detached rows of departed or divergent captured sources."""
+    actor = base["acting_player"]
+    stack = base["projection"]["stack"]
+    edges, appended_rows = [], []
+    appended: dict[int, int] = {}
+    for targeting, slot, target in slots:
+        captured = target["source"]
+        live = "stack_index" in target
+        hidden = _hidden_from(captured, actor)
+        differs = live and stack[target["stack_index"]]["source"]["card_db_id"] != captured["card_db_id"]
+        if live and (hidden or not differs):
+            node = rule_h.stack_source_node(target["stack_index"])
+        else:
+            node = None if hidden else _linkable_node(base, registry, captured)
+            if node is None:
+                node = appended.get(target["stack_item_id"])
+            if node is None:
+                row, token = frozen_v4._card_public_features(
+                    frozen_v4._blank_public_from_ref(captured, "target"), actor, targeting * 65536 + slot, "target")
+                node = rule_h._append(row, token, "stack_target")
+                appended[target["stack_item_id"]] = node
+                appended_rows.append(node)
+        kind = [0.0, 0.0, 0.0]
+        kind[STACK_ITEM_KINDS.index(target["kind"])] = 1.0
+        extra = [1.0, float(live)] + kind + [float(target["controller"] == actor),
+                                              float(target["controller"] != actor), float(differs)]
+        edges.append((frozen_v4._edge_row("stack_target", targeting, slot,
+                                          target["stack_index"] + 1 if live else 0, extra),
+                      rule_h.stack_source_node(targeting), node))
+    return edges, appended_rows
+
+
+# -- B33: staged trigger ordering, ported from features_v13.py ---------------------
+#
+# The staged rows below are features_v13.py's, unchanged except for their
+# references (design v8 B33): V12 encodes a staged trigger-order menu exactly
+# as V13 does. V13 keeps its own copy and fingerprints V12.
+
+STAGED_NEXT = "choose_trigger_order_next"
+STAGED_MAX_OCCURRENCES = 0xFFFF
+STAGED_PERMUTATION_CAP = 7
+STAGED_KNOWN_SOURCES = "staged_trigger_order_known_sources"
+
+_KNOWN_SOURCE_ROW_v13 = frozen_v4.ObjectSpec({
+    "position": frozen_v4.I(frozen_v4.OPERATIONAL_ONLY, maximum=frozen_v4.U32),
+    "source": frozen_v4.CARD_STABLE_REF,
+})
+
+_STAGED_ROW_v13 = frozen_v4.ObjectSpec({
+    "schema_version": frozen_v4.I(frozen_v4.OPERATIONAL_ONLY, maximum=frozen_v4.U32),
+    "selected_index": frozen_v4.I(frozen_v4.OPERATIONAL_ONLY, maximum=frozen_v4.U32),
+    "stable_id": frozen_v4.S(frozen_v4.FORBIDDEN),
+    "display_text": frozen_v4.Opt(frozen_v4.S(frozen_v4.FORBIDDEN), frozen_v4.FORBIDDEN),
+    "semantic": frozen_v4.ObjectSpec({
+        "action_kind": frozen_v4.E([STAGED_NEXT]),
+        "actor": frozen_v4.Seat(),
+        "source": frozen_v4.CARD_STABLE_REF,
+        "trigger_index": frozen_v4.I(frozen_v4.MODEL_INPUT, maximum=STAGED_MAX_OCCURRENCES),
+        "ordered_prefix": frozen_v4.ListSpec(frozen_v4.I(frozen_v4.OPERATIONAL_ONLY, maximum=STAGED_MAX_OCCURRENCES)),
+        "pending_count": frozen_v4.I(frozen_v4.MODEL_INPUT, minimum=STAGED_PERMUTATION_CAP + 1,
+                                maximum=STAGED_MAX_OCCURRENCES),
+    }),
+})
+
+
+def _pending_trigger_sources_v13(observation: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Validate the producer's frozen records without treating them as live cards."""
+    records = observation["extensions"]["historical_public_sources"]
+    frozen_v4.ListSpec(frozen_v4.HISTORICAL_PUBLIC_SOURCE_V7).validate(
+        records, ("observation", "extensions", "historical_public_sources"),
+    )
+    pending = observation["projection"]["engine_context"]["pending_triggers"]
+    actor = observation["acting_player"]
+    hidden = {}
+    previous = -1
+    for record in records:
+        context = record["context"]
+        if context["kind"] != "pending_trigger":
+            if hidden:
+                raise FeatureSchemaError("pending trigger source records must follow other history contexts")
+            continue
+        position = context["position"]
+        if (position <= previous or position >= len(pending)
+                or pending[position]["controller"] != actor or pending[position]["source"] is not None
+                or pending[position]["trigger_kind"] != record["stack_item_kind"]):
+            raise FeatureSchemaError("invalid historical pending trigger source position")
+        hidden[position] = record["source"]
+        previous = position
+    return hidden
+
+
+def _validate_frozen_trigger_incarnations_v13(
+    observation: dict[str, Any], hidden: dict[int, dict[str, Any]],
+) -> None:
+    identities = {frozen_v4._stable_key(ref): frozen_v4._historical_stack_target_identity(ref)
+                  for ref in hidden.values()}
+    # Include all frozen records and observed references, even in fields the
+    # predecessor strips. Controller is mutable within one incarnation.
+    for ref in frozen_v4._iter_card_refs(observation):
+        expected = identities.get(frozen_v4._stable_key(ref))
+        if expected is not None and expected != frozen_v4._historical_stack_target_identity(ref):
+            raise FeatureSchemaError("frozen trigger source changes immutable facts of the same incarnation")
+
+
+def _staged_menu_v13(
+    observation: dict[str, Any], actions: list[dict[str, Any]], hidden: dict[int, dict[str, Any]],
+) -> tuple[str, int, list[int], list[dict[str, Any]]]:
+    for row in actions:
+        _STAGED_ROW_v13.validate(row, ("legal_action",))
+    actor = observation["acting_player"]
+    first = actions[0]["semantic"]
+    count = first["pending_count"]
+    prefix = first["ordered_prefix"]
+    chosen = set(prefix)
+    if (len(chosen) != len(prefix) or any(index >= count for index in prefix)
+            or len(prefix) >= count):
+        raise FeatureSchemaError("invalid staged trigger-order prefix")
+    substeps = (observation["substep_index"], observation["substep_count"])
+    if any(type(value) is not int for value in substeps) or substeps != (len(prefix), count):
+        raise FeatureSchemaError("staged trigger-order prefix does not match its decision")
+    projection = observation["projection"]
+    engine = projection["engine_context"]
+    group = []
+    for pending in engine["pending_triggers"]:
+        if pending["controller"] != actor:
+            break
+        group.append(pending)
+    if engine["current_stage"] != "pending_triggers" or len(group) != count:
+        raise FeatureSchemaError("staged trigger order lost its pending occurrence group")
+    known = _known_trigger_sources_v13(observation, group, hidden)
+    sources = []
+    for index, pending in enumerate(group):
+        source = hidden.get(index, known.get(index, pending["source"]))
+        if source is None:
+            raise FeatureSchemaError("staged trigger order requires each occurrence's exact source record")
+        sources.append(source)
+    unchosen = [index for index in range(count) if index not in chosen]
+    if len(actions) != len(unchosen):
+        raise FeatureSchemaError("staged trigger-order menu does not cover the remaining occurrences")
+    ids = set()
+    for selected, (action, occurrence) in enumerate(zip(actions, unchosen)):
+        semantic = action["semantic"]
+        stable_id = action["stable_id"]
+        if (action["schema_version"] != 5 or action["selected_index"] != selected
+                or not stable_id.startswith("legal-action-v5:") or stable_id in ids
+                or semantic["actor"] != actor or semantic["pending_count"] != count
+                or semantic["ordered_prefix"] != prefix or semantic["trigger_index"] != occurrence
+                or semantic["source"] != sources[occurrence]):
+            raise FeatureSchemaError("staged trigger-order action disagrees with its exact prefix or occurrence")
+        ids.add(stable_id)
+    return actor, count, prefix, sources
+
+
+def _known_trigger_sources_v13(
+    observation: dict[str, Any], group: list[dict[str, Any]], hidden: dict[int, dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    records = observation["extensions"].get(STAGED_KNOWN_SOURCES, [])
+    frozen_v4.ListSpec(_KNOWN_SOURCE_ROW_v13).validate(records, ("observation", "extensions", STAGED_KNOWN_SOURCES))
+    library = [card["card"]["stable"] for seat in observation["known_library_cards"] for card in seat]
+    opponent = 1 if observation["acting_player"] == "p0" else 0
+    hand = [card["stable"] for card in observation["known_hand_cards"][opponent]]
+    known = {}
+    previous = -1
+    for record in records:
+        position = record["position"]
+        source = record["source"]
+        authorized = ((source["zone"] == "Library" and source in library)
+                      or (source["zone"] == "Hand" and source in hand))
+        if (position <= previous or position >= len(group) or position in hidden
+                or group[position]["source"] is not None or not authorized):
+            raise FeatureSchemaError("invalid known staged trigger source binding")
+        known[position] = source
+        previous = position
+    return known
+
+
+def _encode_pending_trigger_nodes_v13(
+    encoded: EncodedDecision, base_obs: dict[str, Any], first_node: int,
+    hidden: dict[int, dict[str, Any]], records: list[dict[str, Any]],
+) -> EncodedDecision:
+    # Rust appends unlinked rows in historical record order, even when two
+    # positions name the same incarnation. The rows claim no live arena ID.
+    actor = base_obs["acting_player"]
+    ordinal_base = len(base_obs["projection"]["stack"]) + 1
+    rows, tokens = [], []
+    for position, source in hidden.items():
+        row, token = frozen_v4._card_public_features(
+            frozen_v4._blank_public_from_ref(source, "pending"), actor, ordinal_base + position, "pending",
+        )
+        rows.append(row + [0.0] * OBJECT_EXTRA_DIM)
+        tokens.append(token)
+    nodes = torch.arange(first_node, first_node + len(rows), dtype=torch.long)
+
+    ext = base_obs["extensions"]
+    historical_edges = torch.tensor([
+        frozen_v4._edge_row("pending_context", index, 35)
+        for index in range(len(records) - len(rows), len(records))
+    ], dtype=torch.float32)
+    # Historical context edges precede the Ward extension edges in FlatV9.
+    edge_at = (len(encoded.edge_features) - len(ext.get("queued_ward_payments", []))
+               - int(ext.get("pending_ward_payment") is not None))
+
+    full_obs = {**base_obs, "extensions": {**ext, "historical_public_sources": records}}
+    canonical = frozen_v4.canonical_observation_v7(full_obs)
+    state = encoded.state.clone()
+    digest_end = len(state) - STATE_EXTRA_DIM
+    state[digest_end - frozen_v4.STATE_HASH_DIM:digest_end] = torch.tensor(
+        frozen_v4._digest_features("observation-state", canonical, frozen_v4.STATE_HASH_DIM), dtype=torch.float32,
+    )
+    return replace(
+        encoded, state=state,
+        object_features=torch.cat((encoded.object_features[:first_node], torch.tensor(rows, dtype=torch.float32))),
+        object_card_ids=torch.cat((encoded.object_card_ids[:first_node], torch.tensor(tokens, dtype=torch.long))),
+        object_groups=torch.cat((encoded.object_groups[:first_node], torch.full_like(nodes, frozen_v4._group_id("pending_context")))),
+        object_node_ids=torch.cat((encoded.object_node_ids[:first_node], nodes)),
+        edge_features=torch.cat((encoded.edge_features[:edge_at], historical_edges, encoded.edge_features[edge_at:])),
+        edge_source_indices=torch.cat((encoded.edge_source_indices[:edge_at], nodes, encoded.edge_source_indices[edge_at:])),
+        edge_target_indices=torch.cat((encoded.edge_target_indices[:edge_at], nodes, encoded.edge_target_indices[edge_at:])),
+    )
+
+
+def _encode_staged_v13(observation: dict[str, Any], actions: list[dict[str, Any]]) -> EncodedDecision:
+    hidden = _pending_trigger_sources_v13(observation)
+    actor, count, prefix, sources = _staged_menu_v13(observation, actions, hidden)
+    if hidden:
+        _validate_frozen_trigger_incarnations_v13(observation, hidden)
+    length = len(prefix)
+    # The predecessor's presentation check knows only one-step surface menus.
+    # Substeps are operational fields. Use its unchanged state/object encoder
+    # and the nonselectable pass prototype for the inherited action defaults.
+    state_input = {**observation, "substep_index": 0, "substep_count": 1}
+    extensions = {key: value for key, value in observation["extensions"].items() if key != STAGED_KNOWN_SOURCES}
+    records = extensions["historical_public_sources"]
+    if hidden:
+        # The frozen validator supports stack and resolving historical
+        # contexts. Only the successor admits detached pending triggers.
+        extensions["historical_public_sources"] = records[:-len(hidden)]
+    state_input["extensions"] = extensions
+    proto = {"schema_version": 5, "selected_index": 0, "stable_id": "legal-action-v5:prototype",
+             "display_text": None,
+             "semantic": {"action_kind": "pass", "actor": actor}}
+    encoded = _encode_unstaged(state_input, [proto])
+    normalized = sanitize_observation(split_extension(state_input)[0])
+    base_obs = predecessor._base_observation(normalized)
+    if base_obs is None:
+        raise FeatureSchemaError("staged trigger order must be an in-game decision")
+    registry = frozen_v4._objects(base_obs)[0]
+    hidden_nodes = {position: len(registry.rows) + index for index, position in enumerate(hidden)}
+    if hidden:
+        encoded = _encode_pending_trigger_nodes_v13(encoded, base_obs, len(registry.rows), hidden, records)
+    features = encoded.action_features.repeat(len(actions), 1)
+    features[:, 0] = 0.0
+    features[:, 26] = 1.0
+    features[:, 49] = min(255, count - length) / 8.0
+    features[:, 53] = count / 16.0
+    features[:, 61:63] = 1 / 16.0
+    features[:, 63] = length / 16.0
+    ref_rows, ref_tokens, ref_nodes = [], [], []
+    for row, action in enumerate(actions):
+        semantic = action["semantic"]
+        occurrence = semantic["trigger_index"]
+        source = sources[occurrence]
+        features[row, 52] = occurrence / 16.0
+        canonical_source = {key: source[key] for key in ("card_db_id", "owner", "controller", "zone")}
+        for seat in ("owner", "controller"):
+            canonical_source[seat] = frozen_v4._relative_seat(canonical_source[seat], actor)
+        canonical = {"semantic": {"action_kind": STAGED_NEXT, "actor": "self", "source": canonical_source,
+                                  "trigger_index": occurrence, "ordered_count": length,
+                                  "pending_count": count}}
+        start = frozen_v4.ACTION_FEATURE_DIM - frozen_v4.ACTION_HASH_DIM
+        features[row, start:frozen_v4.ACTION_FEATURE_DIM] = torch.tensor(
+            frozen_v4._digest_features("legal-action", canonical, frozen_v4.ACTION_HASH_DIM), dtype=torch.float32)
+        ref, token = frozen_v4._action_ref_row("pending_sources", occurrence, source, actor, length)
+        ref_rows.append(ref)
+        ref_tokens.append(token)
+        ref_nodes.append(hidden_nodes[occurrence] if occurrence in hidden_nodes else registry.resolve(source))
+    return replace(encoded, action_features=features,
+                   action_ref_features=torch.tensor(ref_rows, dtype=torch.float32),
+                   action_ref_card_ids=torch.tensor(ref_tokens, dtype=torch.long),
+                   action_ref_action_indices=torch.arange(len(actions), dtype=torch.long),
+                   action_ref_node_indices=torch.tensor(ref_nodes, dtype=torch.long))
+
+
+# -- B26: the validator copy -------------------------------------------------------
+#
+# features_v7.py's _validate_extensions_v7, _validate_engine_context,
+# _validate_engine_surface_tuple and _validate_observation_semantics, generated
+# by rewriting each frozen global to frozen_v4, with exactly the enumerated
+# exceptions (a)-(f) of design v8 B26 and ruling B-F, each marked where it
+# applies. Every other check and message is the frozen one.
+
+
+def _validate_extensions_v12(observation: dict[str, Any], admission: _AdmissionV12) -> None:
+    """V7's ``_validate_extensions_v7`` with the B26 exceptions (d), (e) and (f)."""
+    if observation["schema_version"] != 6:
+        raise FeatureSchemaError("observation schema mismatch")
+    ext = observation["extensions"]
+    actor = observation["acting_player"]
+    projection = observation["projection"]
+    engine = projection["engine_context"]
+    stack = projection["stack"]
+
+    def validate_ward(payment: dict[str, Any], source: dict[str, Any]) -> None:
+        index = payment["targeting_stack_index"]
+        if index >= len(stack) or stack[index]["controller"] != payment["payer"]:
+            raise FeatureSchemaError("Ward payment must bind its exact public targeter's controller")
+        if not any(target["target_kind"] == "object"
+                   and frozen_v4._stable_key(target["object"]) == frozen_v4._stable_key(source)
+                   for target in stack[index]["targets"]):
+            raise FeatureSchemaError("Ward targeter must target the Ward source incarnation")
+
+    ward = ext.get("pending_ward_payment")
+    if ward is not None:
+        pending = engine["pending_effect"]
+        choice = pending["choice"] if pending is not None else None
+        if (engine["current_stage"] != "pending_effect" or pending is None
+                or pending["source"] is None or choice is None
+                or choice["choice_kind"] != "boolean" or choice["purpose"] != "pay_cost"
+                or choice["player"] != ward["payer"] or ward["payer"] != actor):
+            raise FeatureSchemaError("pending Ward requires the acting payer's boolean payment choice")
+        validate_ward(ward, pending["source"])
+    previous_ward_index = -1
+    for queued in ext.get("queued_ward_payments", []):
+        index = queued["stack_index"]
+        if (index <= previous_ward_index or index >= len(stack)
+                or stack[index]["stack_item_kind"] != "triggered_ability"
+                or queued["payment"]["targeting_stack_index"] >= index):
+            raise FeatureSchemaError("queued Ward requires unique ascending triggered stack contexts above the targeter")
+        previous_ward_index = index
+        validate_ward(queued["payment"], stack[index]["source"])
+    cost = ext["pending_cast_object_cost"]
+    pending_cast = engine["pending_cast"]
+    pending_chosen = ext["pending_chosen_creature_cost"]
+    if pending_chosen is not None:
+        if (pending_cast is None or engine["current_stage"] != "pending_cast"
+                or pending_chosen["controller"] != actor
+                or pending_chosen["controller"] != pending_cast["controller"]
+                or pending_chosen["source"] != pending_cast["source"]):
+            raise FeatureSchemaError("pending chosen-creature branch requires the acting controller's exact pending source")
+    previous_index = -1
+    for record in ext["finalized_chosen_creature_costs"]:
+        index = record["stack_index"]
+        if index <= previous_index or index >= len(projection["stack"]):
+            raise FeatureSchemaError("chosen-creature records require unique ascending public stack indices")
+        previous_index = index
+        item = projection["stack"][index]
+        if (item["stack_item_kind"] != "spell" or item["source"] != record["source"]
+                or item["paid_cost_refs"] != [record["chosen"]]
+                or record["chosen"]["zone"] not in {"Battlefield", "Hand"}):
+            raise FeatureSchemaError("chosen-creature power requires its exact visible paid-cost reference and spell")
+    if pending_cast is not None:
+        matching_spells = [item for item in projection["stack"]
+                           if item["source"] == pending_cast["source"] and item["stack_item_kind"] == "spell"]
+        if matching_spells and ((matching_spells[-1]["cast_method"] == "escape") != (cost is not None)):
+            raise FeatureSchemaError("Escape extension must agree with any matching public spell cast method")
+    if cost is not None:
+        if pending_cast is None or engine["current_stage"] != "pending_cast":
+            raise FeatureSchemaError("object cost requires an active pending cast")
+        if cost["cast_method"] != "escape" or cost["cost_kind"] != "ExileFromGraveyard":
+            raise FeatureSchemaError("V7 object cost currently declares only Escape graveyard exile")
+        if cost["source"] != pending_cast["source"] or cost["controller"] != pending_cast["controller"]:
+            raise FeatureSchemaError("object cost must bind the pending cast source and controller")
+        if cost["controller"] != actor or pending_cast["origin_zone"] != "Graveyard":
+            raise FeatureSchemaError("Escape cost must belong to the actor and originate in Graveyard")
+        if pending_cast["is_flashback"] or pending_cast["sacrifice_chosen"]:
+            raise FeatureSchemaError("Escape cannot reinterpret legacy flashback or sacrifice fields")
+        if cost["source"]["zone"] != "Stack" or cost["source"]["owner"] != actor:
+            raise FeatureSchemaError("announced Escape source must be actor-owned on Stack")
+        if cost["required_count"] == 0 or cost["required_count"] != len(cost["selected"]) + cost["remaining_count"]:
+            raise FeatureSchemaError("Escape required count must equal selected plus remaining")
+        own_graveyard = {frozen_v4._stable_key(card["stable"]): card["stable"]
+                         for card in projection["graveyards"][frozen_v4.SEATS.index(actor)]}
+        selected_keys = [frozen_v4._stable_key(ref) for ref in cost["selected"]]
+        if len(selected_keys) != len(set(selected_keys)):
+            raise FeatureSchemaError("Escape selection prefix must not repeat cards")
+        for ref in cost["selected"]:
+            if (ref["arena_id"] == cost["source"]["arena_id"] or ref["owner"] != actor
+                    or ref["zone"] != "Graveyard" or own_graveyard.get(frozen_v4._stable_key(ref)) != ref):
+                raise FeatureSchemaError("Escape selected cost must be another visible own graveyard card")
+
+    records = ext["historical_public_sources"]
+    # (f) PendingTrigger{p} records (B6), validated as features_v13.py
+    # validates them, after every other context. Their sources are hidden
+    # by construction and bind only to their own detached rows.
+    _pending_trigger_records_v12(observation)
+    records = [record for record in records if record["context"]["kind"] != "pending_trigger"]
+    contexts: list[int] = []
+    for record in records:
+        context, source = record["context"], record["source"]
+        kind = record["stack_item_kind"]
+        if source["zone"] == "Library":
+            # (e) On a decision A4 admits for S only, for binding by rule H:
+            # the context checks below require the record to equal its public
+            # stack row's or pending effect's source.
+            if not admission.stack_targets:
+                raise FeatureSchemaError("historical public source cannot grant hidden library authority")
+        if source["zone"] == "Hand" and kind != "activated_ability":
+            # (d) B29: a revealed Miracle's trigger. The context checks below
+            # require the record to equal its public stack row's or pending
+            # effect's source, which the actor already sees.
+            if kind != "triggered_ability":
+                raise FeatureSchemaError("historical Hand source requires announced activated ability provenance")
+        if kind == "spell" and source["zone"] != "Stack":
+            raise FeatureSchemaError("historical spell source must retain Stack provenance")
+        if context["kind"] == "stack":
+            index = context["stack_index"]
+            if index >= len(projection["stack"]):
+                raise FeatureSchemaError("historical source stack context is out of bounds")
+            item = projection["stack"][index]
+            if kind == "spell" or source != item["source"] or kind != item["stack_item_kind"]:
+                raise FeatureSchemaError("historical source must match its exact nonspell public stack item")
+            if source["controller"] != item["controller"]:
+                raise FeatureSchemaError("historical source controller must match its stack item")
+            contexts.append(index)
+        else:
+            pending = engine["pending_effect"]
+            if pending is None or source != pending["source"] or source["controller"] != pending["controller"]:
+                raise FeatureSchemaError("historical pending source must match its exact resolving context")
+            contexts.append(len(projection["stack"]))
+    if contexts != sorted(set(contexts)):
+        raise FeatureSchemaError("historical public source contexts must be ordered and unique")
+    expected_stack = [index for index, item in enumerate(projection["stack"])
+                      if item["stack_item_kind"] != "spell"]
+    expected = expected_stack + ([len(projection["stack"])] if engine["pending_effect"] is not None else [])
+    if contexts != expected:
+        raise FeatureSchemaError("V7 requires each nonspell stack and pending effect historical source record")
+
+    search = ext["decision_local_library"]
+    pending = engine["pending_effect"]
+    choice = None if pending is None else pending["choice"]
+    is_search = choice is not None and choice["choice_kind"] == "targets" and choice["purpose"] == "search_result"
+    # (c) B31: a Cube Eternal selection (Doomsday's pile, the Cube tutors)
+    # projects card_selection; its decision-local library is the library part
+    # of the target union, and its graveyard targets are public and follow it.
+    selection = (search is not None and choice is not None and choice["choice_kind"] == "targets"
+                 and choice["purpose"] == "card_selection")
+    if is_search != (search is not None) and not selection:
+        raise FeatureSchemaError("decision-local library must exist exactly for an active search-result choice")
+    if search is not None:
+        if search["chooser"] != actor or choice["player"] != actor:
+            raise FeatureSchemaError("only the active search chooser receives decision-local library cards")
+        if search["library_owner"] != actor:
+            raise FeatureSchemaError("the current V7 search contract supports only the chooser's own library")
+        refs = [card["stable"] for card in search["cards"]]
+        keys = [frozen_v4._stable_key(ref) for ref in refs]
+        if len(keys) != len(set(keys)):
+            raise FeatureSchemaError("decision-local library repeats a physical card")
+        by_key = dict(zip(keys, refs))
+        targets = choice["selected_targets"] + choice["legal_targets"]
+        if any(target["target_kind"] != "object" for target in targets):
+            raise FeatureSchemaError("search-result targets must be library objects")
+        target_refs = [target["object"] for target in targets]
+        legal_library = choice["legal_targets"]
+        if selection:
+            own_graveyard = [card["stable"] for card in projection["graveyards"][frozen_v4.SEATS.index(actor)]]
+            public = [ref for ref in target_refs if ref["zone"] == "Graveyard"]
+            if any(ref not in own_graveyard for ref in public):
+                raise FeatureSchemaError("a selection's graveyard targets are the chooser's public graveyard cards")
+            zones = [target["object"]["zone"] for target in choice["legal_targets"]]
+            if zones != sorted(zones, key=lambda zone: zone == "Graveyard"):
+                raise FeatureSchemaError("a selection's graveyard targets follow its library targets")
+            target_refs = [ref for ref in target_refs if ref["zone"] != "Graveyard"]
+            legal_library = [target for target in choice["legal_targets"]
+                             if target["object"]["zone"] != "Graveyard"]
+        if by_key != {frozen_v4._stable_key(ref): ref for ref in target_refs}:
+            raise FeatureSchemaError("decision-local library must equal the selected and legal target union")
+        if any(ref["zone"] != "Library" or ref["owner"] != search["library_owner"] for ref in refs):
+            raise FeatureSchemaError("decision-local cards must belong to the searched library")
+        if len(refs) > projection["library_counts"][frozen_v4.SEATS.index(search["library_owner"])]:
+            raise FeatureSchemaError("decision-local library exceeds visible library count")
+        classes = [frozen_v4.visible_library_card_key_v7(ref) for ref in refs]
+        legal_classes = [frozen_v4.visible_library_card_key_v7(target["object"]) for target in legal_library]
+        if classes != sorted(classes) or legal_classes != sorted(legal_classes):
+            raise FeatureSchemaError("V7 search cards and legal targets require canonical visible class order")
+        selected_rank = {frozen_v4._stable_key(target["object"]): index for index, target in enumerate(choice["selected_targets"])}
+        class_roles = [(frozen_v4.visible_library_card_key_v7(ref), selected_rank.get(frozen_v4._stable_key(ref), frozen_v4.U64)) for ref in refs]
+        if class_roles != sorted(class_roles):
+            raise FeatureSchemaError("V7 search copies require selected prefix order before unselected copies within each class")
+
+
+def _validate_engine_context_v12(
+    engine: dict[str, Any], actor: str, stack: list[dict[str, Any]], extensions: dict[str, Any],
+    admission: _AdmissionV12,
+) -> None:
+    """V7's ``_validate_engine_context`` with the B26 exceptions (a) and (b)."""
+    pending_keys = (
+        "pending_cast",
+        "pending_activation",
+        "pending_discard",
+        "pending_optional_cost",
+        "pending_optional_cost_sacrifice",
+        "pending_spell_copy",
+        "pending_effect",
+        "pending_triggers",
+    )
+    rust_stage_order = pending_keys
+    present = []
+    for key in rust_stage_order:
+        if key == "pending_triggers":
+            if engine[key]:
+                present.append(key)
+        elif engine[key] is not None:
+            present.append(key)
+    stage = engine["current_stage"]
+    if admission.legend is not None:
+        # (b) B13: Rust reports the legend checkpoint as pending_triggers,
+        # with or without waiting triggers (rl.rs, the legend stage).
+        if stage != "pending_triggers" or present not in ([], ["pending_triggers"]):
+            raise FeatureSchemaError("the legend checkpoint requires the pending_triggers stage alone")
+    elif stage in ("priority", "halted"):
+        if present:
+            raise FeatureSchemaError("engine priority/halted stage cannot carry pending contexts")
+    else:
+        expected_stage = present[0] if present else None
+        if expected_stage != stage:
+            raise FeatureSchemaError("engine current_stage does not match Rust pending-context priority")
+        extras = present[1:]
+        allowed_extras = {
+            "pending_cast": {(), ("pending_discard",)},
+            "pending_activation": {(), ("pending_discard",)},
+            "pending_discard": {(), ("pending_triggers",)},
+            "pending_optional_cost": {()},
+            "pending_optional_cost_sacrifice": {()},
+            "pending_spell_copy": {()},
+            "pending_effect": {()},
+            "pending_triggers": {()},
+        }
+        if tuple(extras) not in allowed_extras[stage]:
+            raise FeatureSchemaError("engine pending contexts do not match a permitted Rust coexistence shape")
+        if extras == ["pending_discard"]:
+            expected_resume = "finish_cast" if stage == "pending_cast" else "finish_activation"
+            if engine["pending_discard"]["resume_stage"] != expected_resume:
+                raise FeatureSchemaError("pending_discard resume_stage does not match paused engine context")
+
+    pending_cast = engine["pending_cast"]
+    if pending_cast is not None:
+        source = frozen_v4._require_ref_zone(pending_cast["source"], "pending_cast.source", ("Stack",))
+        frozen_v4._require_ref_controller(source, pending_cast["controller"], "pending_cast.source")
+    pending_activation = engine["pending_activation"]
+    if pending_activation is not None:
+        source = frozen_v4._require_ref_zone(pending_activation["source"], "pending_activation.source", ("Battlefield", "Hand"))
+        frozen_v4._require_ref_controller(source, pending_activation["controller"], "pending_activation.source")
+        if source["zone"] == "Hand" and (source["owner"] != actor or pending_activation["controller"] != actor):
+            raise FeatureSchemaError("pending Hand activation source must be visible in the actor's own hand")
+
+    pending_discard = engine["pending_discard"]
+    if pending_discard is not None:
+        resume_stage = pending_discard["resume_stage"]
+        resume_source = pending_discard["resume_source"]
+        if resume_stage in ("none", "finish_cast", "finish_activation") and resume_source is not None:
+            raise FeatureSchemaError("pending_discard resume_source must be absent for this resume_stage")
+        if resume_stage in ("finish_spell_resolution", "finish_optional_cost") and resume_source is None:
+            raise FeatureSchemaError("pending_discard resume_source is required for this resume_stage")
+        if resume_source is not None and resume_source["zone"] != "Stack":
+            raise FeatureSchemaError("pending_discard resume_source must still be in Stack until the deferred resume finishes")
+
+    for key in ("pending_optional_cost", "pending_optional_cost_sacrifice"):
+        pending = engine[key]
+        if pending is None:
+            continue
+        source = frozen_v4._require_ref_zone(pending["source"], f"{key}.source", ("Stack",))
+        frozen_v4._require_ref_controller(source, pending["player"], f"{key}.source")
+        source_present = pending["spell_resume_source"] is not None
+        zone_present = pending["spell_resume_zone"] is not None
+        if source_present != zone_present:
+            raise FeatureSchemaError(f"{key} spell_resume_source and spell_resume_zone must be both present or both absent")
+        if pending["spell_resume_source"] is not None:
+            spell_resume_source = frozen_v4._require_ref_zone(pending["spell_resume_source"], f"{key}.spell_resume_source", ("Stack",))
+            frozen_v4._require_ref_controller(spell_resume_source, pending["player"], f"{key}.spell_resume_source")
+    optional = engine["pending_optional_cost"]
+    if optional is not None and not (optional["discard_payable"] or optional["sacrifice_payable"]):
+        raise FeatureSchemaError("pending_optional_cost must have at least one payable branch")
+    optional_sacrifice = engine["pending_optional_cost_sacrifice"]
+    if optional_sacrifice is not None and len(optional_sacrifice["chosen"]) >= optional_sacrifice["remaining"]:
+        raise FeatureSchemaError("pending_optional_cost_sacrifice must still need a land choice")
+
+    pending_spell_copy = engine["pending_spell_copy"]
+    if pending_spell_copy is not None:
+        parent = frozen_v4._require_ref_zone(pending_spell_copy["parent"], "pending_spell_copy.parent", ("Stack",))
+        stage = pending_spell_copy["stage"]
+        copy = pending_spell_copy["copy"]
+        if stage == "payment":
+            if copy is not None:
+                raise FeatureSchemaError("pending_spell_copy payment stage cannot already carry a copy")
+        else:
+            copy = frozen_v4._require_ref_zone(copy, "pending_spell_copy.copy", ("Stack",))
+            frozen_v4._require_ref_controller(copy, pending_spell_copy["player"], "pending_spell_copy.copy")
+            if copy["arena_id"] == parent["arena_id"]:
+                raise FeatureSchemaError("pending_spell_copy copy must be distinct from its parent")
+
+    pending_effect = engine["pending_effect"]
+    if pending_effect is not None:
+        source = frozen_v4._require_ref(pending_effect["source"], "pending_effect.source")
+        frozen_v4._require_ref_controller(source, pending_effect["controller"], "pending_effect.source")
+        if frozen_v4._historical_pending_source_v7(extensions) is None:
+            raise FeatureSchemaError("pending_effect.source requires its exact V7 historical context")
+        choice = pending_effect["choice"]
+        if admission.marker is not None:
+            # (a) The interposed menu belongs to its own live source; the
+            # suspended effect stays visible as it is (B23, B26).
+            if choice is None:
+                return
+        else:
+            if choice is None:
+                raise FeatureSchemaError("an observed pending_effect must be waiting for a choice")
+            frozen_v4._require_actor(actor, choice["player"], "pending_effect")
+        choice_kind = choice["choice_kind"]
+        if choice_kind == "options":
+            if choice["option_count"] < 2:
+                raise FeatureSchemaError("pending effect option choice must expose at least two options")
+        elif choice_kind == "targets":
+            selected_count = len(choice["selected_targets"])
+            if choice["min_targets"] > choice["max_targets"]:
+                raise FeatureSchemaError("pending effect target choice min_targets exceeds max_targets")
+            if selected_count > choice["max_targets"]:
+                raise FeatureSchemaError("pending effect target choice selected_targets exceeds max_targets")
+            if choice["can_finish"] != (selected_count >= choice["min_targets"]):
+                raise FeatureSchemaError("pending effect target choice can_finish disagrees with its minimum")
+            selected_keys = [frozen_v4._sort_key(target) for target in choice["selected_targets"]]
+            legal_keys = [frozen_v4._sort_key(target) for target in choice["legal_targets"]]
+            if len(selected_keys) != len(set(selected_keys)) or len(legal_keys) != len(set(legal_keys)):
+                raise FeatureSchemaError("pending effect target choices must not repeat targets")
+            if set(selected_keys).intersection(legal_keys):
+                raise FeatureSchemaError("pending effect selected_targets and legal_targets must be disjoint")
+            if selected_count + len(legal_keys) < choice["min_targets"]:
+                raise FeatureSchemaError("pending effect target choice cannot still reach min_targets")
+            if selected_count >= choice["max_targets"] and legal_keys:
+                raise FeatureSchemaError("pending effect target choice cannot expose legal targets at max_targets")
+        elif choice_kind == "color":
+            if not choice["legal_colors"] or len(choice["legal_colors"]) != len(set(choice["legal_colors"])):
+                raise FeatureSchemaError("pending effect color choice must expose unique legal colors")
+        elif choice_kind == "number":
+            if choice["minimum"] > choice["maximum"]:
+                raise FeatureSchemaError("pending effect number choice minimum exceeds maximum")
+
+
+def _validate_engine_surface_tuple_v12(projection: dict[str, Any], engine: dict[str, Any], surface: dict[str, Any], actor: str,
+                                      admission: _AdmissionV12) -> None:
+    """V7's ``_validate_engine_surface_tuple`` with the B26 exceptions (a) and (b) and ruling B-F."""
+    engine_stage = engine["current_stage"]
+    surface_stage = surface["current_stage"]
+    if surface_stage == "priority":
+        if engine_stage in ("priority", "halted"):
+            return
+        if engine_stage in ("pending_cast", "pending_activation") and engine["pending_discard"] is None:
+            pending_key = engine_stage
+            frozen_v4._require_actor(actor, engine[pending_key]["controller"], engine_stage)
+            return
+        if engine_stage == "pending_spell_copy":
+            frozen_v4._require_actor(actor, engine["pending_spell_copy"]["player"], engine_stage)
+            return
+        if engine_stage == "pending_effect":
+            if admission.marker is not None:
+                # (a) The actor is the issuer's player (checked by B25).
+                return
+            choice = engine["pending_effect"]["choice"]
+            if choice is None:
+                raise FeatureSchemaError("pending_effect priority tuple requires an active choice")
+            frozen_v4._require_actor(actor, choice["player"], engine_stage)
+            return
+        if engine_stage == "pending_optional_cost_sacrifice":
+            frozen_v4._require_actor(actor, engine["pending_optional_cost_sacrifice"]["player"], engine_stage)
+            return
+        if engine_stage == "pending_triggers":
+            if admission.legend is not None:
+                # (b) B13: the legend choice belongs to the current group's
+                # controller, whatever triggers wait.
+                frozen_v4._require_actor(actor, admission.legend[admission.legend_current]["controller"],
+                                         "pending legend rule")
+                return
+            pending_triggers = engine["pending_triggers"]
+            if admission.trigger_targets:
+                # Ruling B-F: the first pending trigger's own target menu.
+                frozen_v4._require_actor(actor, pending_triggers[0]["controller"], engine_stage)
+                return
+            if len(pending_triggers) < 2 or pending_triggers[1]["controller"] != pending_triggers[0]["controller"]:
+                raise FeatureSchemaError("pending_triggers priority tuple requires a same-controller first trigger group")
+            frozen_v4._require_actor(actor, pending_triggers[0]["controller"], engine_stage)
+            return
+        raise FeatureSchemaError("engine/surface tuple is impossible for Rust priority projection")
+
+    if surface_stage == "declare_blockers_for_attacker":
+        if engine_stage != "priority":
+            raise FeatureSchemaError("blockers surface reshape must sit over engine priority")
+        private_blockers = surface["private_blockers"]
+        current_attacker = private_blockers["current_attacker"]
+        if current_attacker is None:
+            raise FeatureSchemaError("blockers surface reshape requires a current attacker")
+        if current_attacker["controller"] != projection["active_player"]:
+            raise FeatureSchemaError("blockers current attacker must match active player")
+        frozen_v4._require_actor(actor, "p1" if current_attacker["controller"] == "p0" else "p0", surface_stage)
+        return
+
+    if surface_stage == "discard_pick":
+        discard = engine["pending_discard"]
+        if discard is None:
+            raise FeatureSchemaError("discard surface reshape requires engine pending_discard")
+        if actor != discard["player"]:
+            raise FeatureSchemaError("discard surface actor must be the pending discard player")
+        if engine_stage == "pending_cast":
+            pending_cast = engine["pending_cast"]
+            if pending_cast is None or discard["resume_stage"] != "finish_cast" or discard["player"] != pending_cast["controller"]:
+                raise FeatureSchemaError("paused cast discard tuple does not match Rust FinishCast shape")
+            return
+        if engine_stage == "pending_activation":
+            pending_activation = engine["pending_activation"]
+            if pending_activation is None or discard["resume_stage"] != "finish_activation" or discard["player"] != pending_activation["controller"]:
+                raise FeatureSchemaError("paused activation discard tuple does not match Rust FinishActivation shape")
+            return
+        if engine_stage == "pending_discard":
+            if discard["resume_stage"] in ("finish_cast", "finish_activation"):
+                raise FeatureSchemaError("FinishCast/FinishActivation discard must coexist with its paused engine context")
+            return
+        raise FeatureSchemaError("discard surface reshape cannot coexist with this engine stage")
+
+    if surface_stage in ("optional_cost_use", "optional_cost_which"):
+        optional = engine["pending_optional_cost"]
+        private_optional = surface["private_optional_cost"]
+        if engine_stage != "pending_optional_cost" or optional is None:
+            raise FeatureSchemaError("optional-cost surface reshape requires engine pending_optional_cost")
+        if actor != optional["player"]:
+            raise FeatureSchemaError("optional-cost surface actor must be the pending optional-cost player")
+        if private_optional["discard_payable"] != optional["discard_payable"] or private_optional["sacrifice_payable"] != optional["sacrifice_payable"]:
+            raise FeatureSchemaError("surface optional-cost payable flags must match engine pending_optional_cost")
+        if surface_stage == "optional_cost_which" and not (optional["discard_payable"] and optional["sacrifice_payable"]):
+            raise FeatureSchemaError("optional_cost_which is only emitted when both costs are payable")
+        return
+
+    raise FeatureSchemaError(f"unknown surface stage {surface_stage!r}")
+
+
+def _validate_observation_semantics_v12(observation: dict[str, Any], admission: _AdmissionV12) -> None:
+    """V7's ``_validate_observation_semantics``, calling the V12 copies."""
+    p = observation["projection"]
+    turn = p["turn"]
+    actor_index = 0 if observation["acting_player"] == "p0" else 1
+    public_cards = [
+        card
+        for zone in p["battlefield"] + p["graveyards"] + [p["exile"]]
+        for card in zone
+    ]
+    observed_node_keys = {
+        frozen_v4._stable_key(card["stable"])
+        for card in public_cards
+    }
+    observed_node_keys.update(frozen_v4._stable_key(card["stable"]) for card in observation["own_hand"])
+    observed_node_keys.update(
+        frozen_v4._stable_key(entry["card"]["stable"])
+        for owner_entries in observation["known_library_cards"]
+        for entry in owner_entries
+    )
+    observed_node_keys.update(
+        frozen_v4._stable_key(card["stable"])
+        for owner_entries in observation["known_hand_cards"]
+        for card in owner_entries
+    )
+    historical_stack_target_refs = [
+        target["object"]
+        for item in p["stack"]
+        for target in item["targets"]
+        if target["target_kind"] == "object"
+    ]
+    historical_stack_target_ids = {id(ref) for ref in historical_stack_target_refs}
+    historical_source_refs_v7 = []
+    for record in observation["extensions"]["historical_public_sources"]:
+        historical_source_refs_v7.append(record["source"])
+        context = record["context"]
+        if context["kind"] == "stack":
+            historical_source_refs_v7.append(p["stack"][context["stack_index"]]["source"])
+        elif context["kind"] == "pending_effect":
+            historical_source_refs_v7.append(p["engine_context"]["pending_effect"]["source"])
+        else:
+            # pending_trigger: the live source is intentionally hidden
+            # (unrevealed in the owner's library), so
+            # engine_context.pending_triggers[position]["source"] is None
+            # for exactly that reason -- there is no live counterpart ref to
+            # add here beyond record["source"], already appended above.
+            if context["kind"] != "pending_trigger":
+                raise FeatureSchemaError(f"unknown historical source context kind: {context['kind']}")
+    historical_source_ids_v7 = {id(ref) for ref in historical_source_refs_v7}
+    identity_by_key: dict[tuple[int, int], tuple[int, str, str, str]] = {}
+    for ref in frozen_v4._iter_card_refs_by_schema(observation, frozen_v4.OBSERVATION_SPEC):
+        if id(ref) in historical_stack_target_ids or id(ref) in historical_source_ids_v7:
+            continue
+        key = frozen_v4._stable_key(ref)
+        identity = frozen_v4._stable_identity(ref)
+        previous = identity_by_key.get(key)
+        if previous is not None and previous != identity:
+            raise FeatureSchemaError("inconsistent repeated stable reference for same incarnation")
+        identity_by_key[key] = identity
+    for ref in historical_stack_target_refs:
+        key = frozen_v4._stable_key(ref)
+        previous = identity_by_key.get(key)
+        if previous is not None and (
+            previous[0],
+            previous[1],
+            previous[3],
+        ) != frozen_v4._historical_stack_target_identity(ref):
+            raise FeatureSchemaError(
+                "inconsistent historical stack target reference for same incarnation"
+            )
+        if previous is None:
+            identity_by_key[key] = frozen_v4._stable_identity(ref)
+    for ref in historical_source_refs_v7:
+        key = frozen_v4._stable_key(ref)
+        previous = identity_by_key.get(key)
+        if previous is not None and (previous[0], previous[1], previous[3]) != frozen_v4._historical_stack_target_identity(ref):
+            raise FeatureSchemaError("historical source changes immutable facts of the same incarnation")
+        if previous is None:
+            identity_by_key[key] = frozen_v4._stable_identity(ref)
+    for card in public_cards:
+        characteristics = card["characteristics"]
+        keywords = characteristics["effective_keywords"]
+        if characteristics["effective_color_mask"] >= (1 << len(frozen_v4.MANA_COLORS)):
+            raise FeatureSchemaError("effective_color_mask uses bits outside the stable WUBRGC mask")
+        if keywords["landwalk_mask"] >= (1 << len(frozen_v4.MANA_COLORS)):
+            raise FeatureSchemaError("landwalk_mask uses bits outside the stable WUBRGC mask")
+        subtype_ids = characteristics["effective_subtype_ids"]
+        if subtype_ids != sorted(set(subtype_ids)):
+            raise FeatureSchemaError("effective_subtype_ids must be sorted and unique")
+        uses = card["ability_uses_this_turn"]
+        use_keys = [(entry["ability_kind"], entry["ability_index"]) for entry in uses]
+        kind_order = {"mana": 0, "activated": 1}
+        sorted_keys = sorted(set(use_keys), key=lambda key: (kind_order[key[0]], key[1]))
+        if use_keys != sorted_keys or any(entry["uses"] == 0 for entry in uses):
+            raise FeatureSchemaError("ability_uses_this_turn must have sorted unique kind/index keys and positive uses")
+        goads = card["goaded_by"]
+        goad_players = [entry["player"] for entry in goads]
+        if goad_players != sorted(set(goad_players), key=frozen_v4.SEATS.index):
+            raise FeatureSchemaError("goaded_by must be sorted and unique by player")
+        if any(entry["expires_at_turn"] < turn for entry in goads):
+            raise FeatureSchemaError("goaded_by expiry cannot precede projection.turn")
+        for field in ("plotted_turn", "entered_battlefield_turn"):
+            value = card[field]
+            if value is not None and value > turn:
+                raise FeatureSchemaError(f"{field} cannot be in the future relative to projection.turn")
+    for status in p["player_status"]:
+        dungeon = status["dungeon"]
+        if (dungeon["dungeon_id"] is None) != (dungeon["room_id"] is None):
+            raise FeatureSchemaError("dungeon_id and room_id must be present or absent together")
+        completed = dungeon["completed_dungeons"]
+        if completed != sorted(set(completed)):
+            raise FeatureSchemaError("completed_dungeons must be sorted and unique")
+    stack_by_key: dict[tuple[int, int], tuple[int, dict[str, Any]]] = {}
+    for i, item in enumerate(p["stack"]):
+        if item["stack_index"] != i:
+            raise FeatureSchemaError("stack_index must match recorded stack position")
+        if item["is_copy"] and item["stack_item_kind"] != "spell":
+            raise FeatureSchemaError("only spell stack items may be marked as copies")
+        key = frozen_v4._stable_key(item["source"])
+        if key in stack_by_key:
+            prior_item = stack_by_key[key][1]
+            if (
+                prior_item["stack_item_kind"] == "spell"
+                or item["stack_item_kind"] == "spell"
+            ):
+                raise FeatureSchemaError(
+                    "spell stack items must have distinct stable object incarnations"
+                )
+            # Multiple activated/triggered abilities from the same source
+            # may coexist legally (for example sacrificing Experimental
+            # Synthesizer places its activated ability and leaves trigger on
+            # the stack). Their ordered item semantics remain in the
+            # canonical observation digest; object-graph references share
+            # the one physical source node. Keep the topmost entry for
+            # pending-effect source validation below.
+        stack_by_key[key] = (i, item)
+        observed_node_keys.add(key)
+        if item["stack_item_kind"] == "spell":
+            if item["cast_method"] is None:
+                raise FeatureSchemaError("spell stack items must expose cast_method")
+        elif item["cast_method"] is not None:
+            raise FeatureSchemaError("non-spell stack items cannot expose cast_method")
+        paid_keys = [frozen_v4._stable_key(ref) for ref in item["paid_cost_refs"]]
+        if len(paid_keys) != len(set(paid_keys)):
+            raise FeatureSchemaError("paid_cost_refs must not repeat an object incarnation")
+        for target in item["targets"]:
+            if (
+                target["target_kind"] == "object"
+                and target["object"]["zone"] not in {"Battlefield", "Stack", "Graveyard"}
+            ):
+                raise FeatureSchemaError(
+                    "historical object stack targets must have Battlefield, Stack, or Graveyard provenance"
+                )
+    combat = p["combat"]
+    attacker_keys = [frozen_v4._stable_key(ref) for ref in combat["ordered_attackers"]]
+    if len(attacker_keys) != len(set(attacker_keys)):
+        raise FeatureSchemaError("ordered_attackers must not repeat an object incarnation")
+    if any(key not in observed_node_keys for key in attacker_keys):
+        raise FeatureSchemaError("ordered_attackers must resolve to observed object nodes")
+    blocked_attacker_keys: list[tuple[int, int]] = []
+    for attacker, blockers in combat["attacker_to_ordered_blockers"]:
+        attacker_key = frozen_v4._stable_key(attacker)
+        blocked_attacker_keys.append(attacker_key)
+        blocker_keys = [frozen_v4._stable_key(blocker) for blocker in blockers]
+        if attacker_key not in set(attacker_keys):
+            raise FeatureSchemaError(
+                "blocked attacker must appear in ordered_attackers"
+            )
+        if len(blocker_keys) != len(set(blocker_keys)):
+            raise FeatureSchemaError(
+                "ordered blockers must not repeat an object incarnation"
+            )
+        if any(key not in observed_node_keys for key in blocker_keys):
+            raise FeatureSchemaError(
+                "ordered blockers must resolve to observed object nodes"
+            )
+    if len(blocked_attacker_keys) != len(set(blocked_attacker_keys)):
+        raise FeatureSchemaError(
+            "attacker_to_ordered_blockers must not repeat an attacker"
+        )
+    _validate_engine_context_v12(p["engine_context"], observation["acting_player"], p["stack"], observation["extensions"],
+                                 admission)
+    for owner_index, entries in enumerate(observation["known_library_cards"]):
+        owner = "p0" if owner_index == 0 else "p1"
+        positions: list[int] = []
+        identities: set[tuple[int, int]] = set()
+        for entry in entries:
+            position = entry["position"]
+            ref = entry["card"]["stable"]
+            if ref["zone"] != "Library" or ref["owner"] != owner:
+                raise FeatureSchemaError("known library card must belong to the indexed owner and remain in Library")
+            if position >= p["library_counts"][owner_index]:
+                raise FeatureSchemaError("known library position is outside the visible library count")
+            if frozen_v4._stable_key(ref) in identities:
+                raise FeatureSchemaError("known library knowledge repeats one object incarnation")
+            identities.add(frozen_v4._stable_key(ref))
+            positions.append(position)
+        if positions != sorted(set(positions)):
+            raise FeatureSchemaError("known library positions must be unique and strictly sorted")
+    if observation["known_hand_cards"][actor_index]:
+        raise FeatureSchemaError("known_hand_cards must not duplicate the acting player's own_hand")
+    for owner_index, entries in enumerate(observation["known_hand_cards"]):
+        owner = "p0" if owner_index == 0 else "p1"
+        identities: set[tuple[int, int]] = set()
+        for card in entries:
+            ref = card["stable"]
+            if ref["zone"] != "Hand" or ref["owner"] != owner:
+                raise FeatureSchemaError("known hand card must belong to the indexed owner and remain in Hand")
+            key = frozen_v4._stable_key(ref)
+            if key in identities:
+                raise FeatureSchemaError("known hand knowledge repeats one object incarnation")
+            identities.add(key)
+        if len(entries) > p["hand_counts"][owner_index]:
+            raise FeatureSchemaError("known hand identities exceed the visible hand count")
+    relation_keys: set[str] = set()
+    for relation in p["object_relations"]:
+        kind = relation["relation_kind"]
+        object_key = frozen_v4._stable_key(relation["object"])
+        related_key = frozen_v4._stable_key(relation["attached_to"] if kind == "attached_to" else relation["exiled_by"])
+        if object_key not in observed_node_keys or related_key not in observed_node_keys:
+            raise FeatureSchemaError("object relation endpoints must resolve to observed object nodes")
+        relation_key = frozen_v4._sort_key(relation)
+        if relation_key in relation_keys:
+            raise FeatureSchemaError("object_relations must not repeat a relation")
+        relation_keys.add(relation_key)
+    for effect in p["continuous_effects"]:
+        for field in ("add_color_mask", "remove_color_mask", "add_landwalk_mask", "remove_landwalk_mask", "prevent_damage_from_color_mask"):
+            if effect[field] >= (1 << len(frozen_v4.MANA_COLORS)):
+                raise FeatureSchemaError(f"{field} uses bits outside the stable WUBRGC mask")
+        for field in ("add_subtype_ids", "remove_subtype_ids"):
+            values = effect[field]
+            if values != sorted(set(values)):
+                raise FeatureSchemaError(f"{field} must be sorted and unique")
+        if effect["source"] is not None and frozen_v4._stable_key(effect["source"]) not in observed_node_keys:
+            raise FeatureSchemaError("continuous effect source must resolve to an observed object node")
+        if any(frozen_v4._stable_key(ref) not in observed_node_keys for ref in effect["affected_objects"]):
+            raise FeatureSchemaError("continuous effect affected_objects must resolve to observed object nodes")
+        affected_players = effect["affected_players"]
+        if affected_players != sorted(set(affected_players), key=frozen_v4.SEATS.index):
+            raise FeatureSchemaError("continuous effect affected_players must be sorted and unique")
+        if not effect["global"] and not effect["affected_objects"] and not affected_players:
+            raise FeatureSchemaError("continuous effect must declare an object, player, or global scope")
+    pending_spell_copy = p["engine_context"]["pending_spell_copy"]
+    if pending_spell_copy is not None:
+        parent = frozen_v4._require_ref(pending_spell_copy["parent"], "pending_spell_copy.parent")
+        parent_entry = stack_by_key.get(frozen_v4._stable_key(parent))
+        if parent_entry is None or parent_entry[1]["stack_item_kind"] != "spell":
+            raise FeatureSchemaError("pending_spell_copy parent must resolve to a live spell on the stack")
+        parent_index, parent_item = parent_entry
+        if parent_item["targets"] != [pending_spell_copy["inherited_target"]]:
+            raise FeatureSchemaError("pending_spell_copy inherited_target must match its parent spell target")
+        if pending_spell_copy["stage"] == "payment":
+            if parent_index != len(p["stack"]) - 1:
+                raise FeatureSchemaError("pending_spell_copy payment parent must be the top stack item")
+        else:
+            copy = frozen_v4._require_ref(pending_spell_copy["copy"], "pending_spell_copy.copy")
+            copy_entry = stack_by_key.get(frozen_v4._stable_key(copy))
+            if copy_entry is None:
+                raise FeatureSchemaError("pending_spell_copy copy must resolve to a live stack item")
+            copy_index, copy_item = copy_entry
+            if not copy_item["is_copy"] or copy_item["stack_item_kind"] != "spell":
+                raise FeatureSchemaError("pending_spell_copy copy must resolve to a copied spell")
+            if copy_item["controller"] != pending_spell_copy["player"]:
+                raise FeatureSchemaError("pending_spell_copy stack-item controller must match the copying player")
+            if copy_item["targets"] != [pending_spell_copy["inherited_target"]]:
+                raise FeatureSchemaError("pending_spell_copy inherited_target must match the copied spell target")
+            if copy_index != len(p["stack"]) - 1 or copy_index != parent_index + 1:
+                raise FeatureSchemaError("pending_spell_copy copy must be directly above its parent on the stack")
+    frozen_v4._validate_surface_context(p["surface_context"], p, observation["acting_player"])
+    _validate_engine_surface_tuple_v12(p, p["engine_context"], p["surface_context"], observation["acting_player"],
+                                       admission)
+    for permission in p["exile_play_permissions"]:
+        if permission["zone_change_generation"] != permission["object"]["zone_change_count"]:
+            raise FeatureSchemaError("permission zone_change_generation does not match object incarnation")
+
