@@ -415,7 +415,12 @@ fn m1_resident_in_process_matrix() {
 
     // ---- C: every publication crash point, the device alive throughout.
     let _ = fs::remove_dir_all(&directory);
-    let (_, publications, _) = with_crash_point_v1(&directory, None, || run_native_expanded_training_v1(&config, None));
+    // The durable publisher numbers publications under the canonical path
+    // (on Windows the verbatim \\?\ form), so the plan's root is canonical too.
+    std::fs::create_dir_all(&parent).unwrap();
+    let crash_root = parent.canonicalize().unwrap().join(directory.file_name().unwrap());
+    let (_, publications, _) =
+        with_crash_point_v1(&crash_root, None, || run_native_expanded_training_v1(&config, None));
     let _ = fs::remove_dir_all(&directory);
     // Labels only: the uninterrupted run's files in modification order
     // (parallel trajectory publications may share a slot).
@@ -443,7 +448,7 @@ fn m1_resident_in_process_matrix() {
             let started = Instant::now();
             let before = take_log();
             let (crashed_run, _, crashed) =
-                with_crash_point_v1(&directory, Some((index, point)), || run_native_expanded_training_v1(&config, None));
+                with_crash_point_v1(&crash_root, Some((index, point)), || run_native_expanded_training_v1(&config, None));
             let resumed = run_native_expanded_training_v1(&config, None);
             let after = take_log();
             let (ok, detail) = match &resumed {
@@ -468,10 +473,14 @@ fn m1_resident_in_process_matrix() {
         }
     }
 
+    matrix.row(json!({"case": "C publications", "publications": publications}), publications >= 20);
+
     // ---- E: device fault cases at the second update (predecessor step 1).
+    // Sticky device errors (the traps) run last: on this driver a sticky
+    // error is not recoverable in the process even after a primary-context
+    // reset, so their recovery (a fresh process resuming from the durable
+    // checkpoint) is the process runner's; here they must fail closed.
     for (site, expect_error) in [
-        ("trap-compute", true),
-        ("trap-copy", true),
         ("oom", true),
         ("witness", true),
         ("validation", true),
@@ -491,7 +500,7 @@ fn m1_resident_in_process_matrix() {
         );
     }
     // The first update too, for the commit points.
-    for site in ["fail-before-marker", "fail-before-promotion", "trap-compute"] {
+    for site in ["fail-before-marker", "fail-before-promotion"] {
         faulted_row(&mut matrix, &format!("E fault {site}@0"), &config, &format!("{site}@0"), true, &gpu_files, &gpu_identity);
     }
 
@@ -593,7 +602,35 @@ fn m1_resident_in_process_matrix() {
         let run = if name == "wide" { &wide } else { &record_v2 };
         let (_, identity, files) = gpu_references[name].clone();
         faulted_row(&mut matrix, &format!("W {name} fail-before-promotion@1"), run, "fail-before-promotion@1", true, &files, &identity);
-        faulted_row(&mut matrix, &format!("W {name} trap-compute@1"), run, "trap-compute@1", true, &files, &identity);
+    }
+
+    // ---- S: a sticky device error, last: the update fails, every later use
+    // of the device in this process fails closed, and the run directory holds
+    // only the durable prefix (the completed iterations, equal to the
+    // uninterrupted run's); the fresh-process resume is the process runner's.
+    {
+        let _ = fs::remove_dir_all(&directory);
+        batched_v2::set_fault_for_test(Some("trap-compute@1"));
+        let first = run_native_expanded_training_v1(&config, None);
+        let fired = batched_v2::fault_fired_for_test();
+        batched_v2::set_fault_for_test(None);
+        let again = run_native_expanded_training_v1(&config, None);
+        let (files, incomplete) = normalized_run_v1(&directory);
+        // Only completed attempts survive normalization: what is left must
+        // be the uninterrupted run's bytes, iteration 0 included.
+        let prefix_ok = !files.is_empty()
+            && files.keys().any(|key| key.contains("complete.json"))
+            && files.iter().all(|(key, bytes)| gpu_files.get(key) == Some(bytes));
+        let ok = fired
+            && first.as_ref().is_err_and(|e| e.contains("CUDA"))
+            && again.as_ref().is_err_and(|e| e.contains("CUDA"))
+            && prefix_ok;
+        matrix.row(
+            json!({"case": "S sticky trap-compute@1 fails closed in process", "fired": fired,
+                "first_error": first.err(), "second_error": again.err(), "durable_prefix_equal": prefix_ok,
+                "incomplete_attempts": incomplete}),
+            ok,
+        );
     }
 
     let _ = parent;
