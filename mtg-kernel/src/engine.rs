@@ -2425,7 +2425,7 @@ fn spell_copy_origin_chain(
                 || (parent.zone_change_count == origin.parent_stack_zone_change_count
                     && parent.zone != Zone::Stack)
         }
-        || !spell_copy_parent_controller_matches_v1(state, child, origin, parent)?
+        || !spell_copy_parent_matches_v1(state, child, origin, parent)?
     {
         return Err("spell copy origin no longer identifies its exact parent ancestry".to_string());
     }
@@ -2458,12 +2458,12 @@ fn spell_copy_origin_chain(
 }
 
 /// The creation record of the virtual spell copy `copy`: its index, its
-/// stack incarnation and the controller it recorded for its parent. Copies
-/// from builds before the record have none.
+/// stack incarnation and the origin it recorded for its parent. Copies from
+/// builds before the record have none.
 fn spell_copy_creation_v1(
     state: &GameState,
     copy: ObjectId,
-) -> Result<Option<(usize, StackItemId, PlayerId)>, String> {
+) -> Result<Option<(usize, StackItemId, SpellCopyOriginV4)>, String> {
     let mut records = state
         .engine
         .event_history
@@ -2472,8 +2472,8 @@ fn spell_copy_creation_v1(
             CommittedEvent::SpellCopyCreatedV1 {
                 copy: created,
                 stack_item_id,
-                parent_controller,
-            } if *created == copy => Some((at, *stack_item_id, *parent_controller)),
+                origin,
+            } if *created == copy => Some((at, *stack_item_id, *origin)),
             _ => None,
         });
     let record = records.next();
@@ -2502,48 +2502,50 @@ fn spell_copy_departures_v1(
 }
 
 /// Records the creation of the virtual spell copy `copy` at `stack_item_id`
-/// with the parent controller its origin names.
+/// with the origin it names for its parent.
 fn record_spell_copy_creation_v1(
     state: &mut GameState,
     copy: ObjectId,
     stack_item_id: StackItemId,
 ) {
-    let parent_controller = state
+    let origin = state
         .objects
         .get(copy)
         .spell_copy_origin
-        .expect("a virtual spell copy has an origin")
-        .parent_controller;
+        .expect("a virtual spell copy has an origin");
     state
         .engine
         .event_history
         .push(CommittedEvent::SpellCopyCreatedV1 {
             copy,
             stack_item_id,
-            parent_controller,
+            origin,
         });
 }
 
-/// Whether `origin` names the controller its copy `child` recorded for its
-/// parent. A copy restores against its own creation record, whatever its
-/// parent's controller is now: Commandeer changes a stacked spell's
-/// controller within one incarnation, before or after it is copied.
+/// Whether `origin` names the parent its copy `child` was created from.
 ///
-/// Copies made before the creation record keep the merge base's rule: while
-/// the parent incarnation is still on the stack, the copy names its live
-/// controller. Commandeer (Eternal only) is the one exception that build
-/// could produce, and it recorded only the original caster, while the
-/// spell's row stays on the stack (`e7b.casters`): a parent with that record,
-/// or a ceased copy parent whose row and record are gone, names no controller
-/// a copy could be checked against. A departed parent kept no record either.
-fn spell_copy_parent_controller_matches_v1(
+/// A copy with a creation record keeps the whole origin it recorded: the
+/// parent's arena object, that parent's stack incarnation and the
+/// controller it had then. Commandeer changes a stacked spell's controller
+/// within one incarnation, before or after it is copied, so the record, not
+/// the parent's live controller, says which controller the copy names.
+///
+/// Every copy also keeps the merge base's rule: while the parent
+/// incarnation is still on the stack, the copy names its live controller.
+/// Commandeer (Eternal only) is the one exception, and it records only the
+/// original caster, while the spell's row stays on the stack
+/// (`e7b.casters`): a parent with that record, or a ceased copy parent whose
+/// row and record are gone, names no controller a copy could be checked
+/// against. A departed parent kept no record either.
+fn spell_copy_parent_matches_v1(
     state: &GameState,
     child: ObjectId,
     origin: SpellCopyOriginV4,
     parent: &crate::state::GameObject,
 ) -> Result<bool, String> {
-    if let Some((_, _, recorded)) = spell_copy_creation_v1(state, child)? {
-        return Ok(recorded == origin.parent_controller);
+    if spell_copy_creation_v1(state, child)?.is_some_and(|(_, _, recorded)| recorded != origin) {
+        return Ok(false);
     }
     if parent.zone != Zone::Stack
         || parent.zone_change_count != origin.parent_stack_zone_change_count
@@ -2561,9 +2563,11 @@ fn spell_copy_parent_controller_matches_v1(
 
 /// Binds a virtual spell copy with no stack row to its creation and its
 /// departure: a copy this build created left the stack exactly once, after
-/// its creation, from the stack incarnation it was created with. A row that
-/// disappeared from a live copy leaves no departure record. Copies from
-/// builds before the records carry neither.
+/// its creation, from the stack incarnation it was created with. A copy
+/// with a creation and no departure has not left: only a replay-owned scene
+/// can hold it detached (see [`validate_detached_spell_copy_v1`]), and a row
+/// that disappeared from any other live copy leaves no departure record.
+/// Copies from builds before the records carry neither.
 fn validate_ceased_spell_copy_v1(state: &GameState, copy: ObjectId) -> Result<(), String> {
     let creation = spell_copy_creation_v1(state, copy)?;
     let mut departures = spell_copy_departures_v1(state, copy);
@@ -2577,10 +2581,102 @@ fn validate_ceased_spell_copy_v1(state: &GameState, copy: ObjectId) -> Result<()
         {
             Ok(())
         }
-        (Some(_), None) => Err("a live spell copy lost its stack row".into()),
+        (Some(_), None) => validate_detached_spell_copy_v1(state, copy),
         (Some(_), Some(_)) => Err("spell copy departure does not follow its creation".into()),
         (None, _) => Ok(()),
     }
+}
+
+/// A replay-owned intermediate scene can suspend while a virtual copy
+/// resolves (graveyard ordering inside its effect): the resolver popped the
+/// copy's row, and the copy has not left the stack yet. The pending
+/// operation's original world still holds that row, which must be the live
+/// row of the copy's own creation there and here. The owning route then
+/// replays that operation and compares the whole scene before it accepts a
+/// choice. A copy no original world holds lost its row.
+fn validate_detached_spell_copy_v1(state: &GameState, copy: ObjectId) -> Result<(), String> {
+    let (original, item) =
+        replay_owned_spell_row_v1(state, copy).ok_or("a live spell copy lost its stack row")?;
+    validate_spell_stack_source(original, item)?;
+    validate_live_spell_copy_v1(original, item)?;
+    validate_spell_source_contract_fields(state, item)?;
+    validate_live_spell_copy_v1(state, item)
+}
+
+/// The row that a pending replay-owned operation's original world holds for
+/// the spell source `object`, with that world. A replay-owned intermediate
+/// scene can suspend while its spell is detached: the resolver popped the
+/// row before the spell left the stack.
+fn replay_owned_spell_row_v1(
+    state: &GameState,
+    object: ObjectId,
+) -> Option<(&GameState, &StackItem)> {
+    let original = crate::graveyard_order_v1::pending_original(state).or_else(|| {
+        crate::linked_aura_operation_v1::pending_original_operation(state)
+            .map(|(original, _)| original)
+    })?;
+    let item = original
+        .stack
+        .iter()
+        .find(|item| item.kind == StackItemKind::Spell && item.source == object)?;
+    Some((original, item))
+}
+
+/// Binds every copy record to the object it names, as the checks of copy
+/// rows and rowless copies bind each copy to its own records. A creation
+/// names a virtual spell copy that carries the origin it recorded, and a
+/// departure names a virtual copy that left the stack (its arena object
+/// keeps the stack zone and has no row), each at most once. A record moved
+/// onto another object would otherwise leave its copy without one, which
+/// alone is a save from before the records.
+fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
+    let mut created = std::collections::BTreeSet::new();
+    let mut ceased = std::collections::BTreeSet::new();
+    for (_, event) in state.engine.event_history.of_kinds_v2(&[
+        EventKindV1::SpellCopyCreatedV1,
+        EventKindV1::SpellCopyCeasedV1,
+    ]) {
+        let (copy, named, first) = match event {
+            CommittedEvent::SpellCopyCreatedV1 { copy, origin, .. } => (
+                *copy,
+                state
+                    .objects
+                    .try_get(*copy)
+                    .is_some_and(|object| object.spell_copy_origin == Some(*origin)),
+                created.insert(*copy),
+            ),
+            CommittedEvent::SpellCopyCeasedV1 { copy, .. } => (
+                *copy,
+                state.objects.try_get(*copy).is_some_and(|object| {
+                    object.spell_copy_origin.is_some() && object.zone == Zone::Stack
+                }) && !state
+                    .stack
+                    .iter()
+                    .any(|item| item.kind == StackItemKind::Spell && item.source == *copy),
+                ceased.insert(*copy),
+            ),
+            _ => continue,
+        };
+        // A record naming no object halts on no particular source.
+        let source = if state.objects.try_get(copy).is_some() {
+            copy
+        } else {
+            ObjectId(0)
+        };
+        if !named {
+            return Err((
+                source,
+                "a spell copy record names no matching virtual copy".into(),
+            ));
+        }
+        if !first {
+            return Err((
+                source,
+                "spell copy has duplicate records of one kind".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Binds a virtual spell copy's stack row to its creation: a copy this build
@@ -6021,22 +6117,12 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         // A replay-owned intermediate scene can suspend while its spell
         // is detached. The owning route authenticates the scene against
         // the original operation before exposing or accepting its choice.
-        let original = crate::graveyard_order_v1::pending_original(state).or_else(|| {
-            crate::linked_aura_operation_v1::pending_original_operation(state)
-                .map(|(original, _)| original)
-        });
-        let owner = original.and_then(|original| {
-            let item = original
-                .stack
-                .iter()
-                .find(|item| item.kind == StackItemKind::Spell && item.source == object)?;
-            Some((original, item))
-        });
-        let (original, item) =
-            owner.ok_or_else(|| (object, "physical stack source has no spell row".into()))?;
+        let (original, item) = replay_owned_spell_row_v1(state, object)
+            .ok_or_else(|| (object, "physical stack source has no spell row".into()))?;
         validate_spell_stack_source(original, item).map_err(|error| (object, error))?;
         validate_spell_source_contract_fields(state, item).map_err(|error| (object, error))?;
     }
+    validate_spell_copy_records_v1(state)?;
     state.restored_cast_receipts_v1.0 = false;
     Ok(())
 }
@@ -45718,6 +45804,203 @@ mod tests {
         }
     }
 
+    /// A Lightning Bolt cast by each player, P1's above P0's, and a copy of
+    /// P0's Bolt made for P0 above both.
+    fn two_bolts_with_a_copy() -> (GameState, ObjectId, ObjectId, ObjectId) {
+        let mut state = ready_game_in_main1(1);
+        put_on_battlefield(&mut state, PlayerId::P1, "Mountain");
+        let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        let other = put_in_hand(&mut state, PlayerId::P1, "Lightning Bolt");
+        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        for player in [PlayerId::P0, PlayerId::P1] {
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { player: actor, .. } if actor == player
+            ));
+            if player == PlayerId::P0 {
+                step(&mut state, Action::Pass).unwrap();
+            }
+        }
+        step(&mut state, Action::CastSpell(other)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P0)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let (copy, _) = copy_spell_for(&mut state, bolt, PlayerId::P0).unwrap();
+        assert_eq!(
+            state.stack.iter().map(|row| row.source).collect::<Vec<_>>(),
+            [bolt, other, copy]
+        );
+        assert_eq!(state.objects.get(other).controller, PlayerId::P1);
+        (state, bolt, other, copy)
+    }
+
+    /// `state` with the copy's arena origin, and its row's source contract
+    /// while it has a row, set to `origin`; with `record` its creation
+    /// record's origin as well.
+    fn with_copy_origin(
+        state: &GameState,
+        copy: ObjectId,
+        origin: SpellCopyOriginV4,
+        record: bool,
+    ) -> GameState {
+        let mut state = state.clone();
+        state.objects.get_mut(copy).spell_copy_origin = Some(origin);
+        if let Some(row) = state.stack.iter_mut().find(|row| row.source == copy) {
+            row.v4.source_contract.as_mut().unwrap().spell_copy_origin = Some(origin);
+        }
+        if record {
+            let history = &mut state.engine.event_history;
+            let at = (0..history.len())
+                .find(|&at| event_variant_name(history.get(at).unwrap()) == "SpellCopyCreatedV1")
+                .unwrap();
+            let mut event = serde_json::to_value(history.remove(at)).unwrap();
+            let fields = &mut event["SpellCopyCreatedV1"];
+            assert_eq!(fields["copy"], serde_json::json!(copy.0));
+            // A build whose record kept only the parent controller keeps it.
+            if let Some(recorded) = fields.get_mut("origin") {
+                *recorded = serde_json::to_value(origin).unwrap();
+            }
+            history.insert(at, serde_json::from_value(event).unwrap());
+        }
+        state
+    }
+
+    /// A copy's creation binds its parent's arena object and that parent's
+    /// stack incarnation, not only the controller it recorded. A copy of
+    /// P0's Bolt redirected to P1's Bolt (the parent owner changed to match,
+    /// the recorded parent controller kept), or to its Bolt's earlier
+    /// incarnation, is refused, live and ceased. So is the redirect with the
+    /// creation record changed to match it: P1's Bolt, still on the stack,
+    /// has only ever had P1 as its controller.
+    #[test]
+    fn cast_receipt_restore_binds_a_spell_copy_to_its_parent_and_incarnation() {
+        let (live, bolt, other, copy) = two_bolts_with_a_copy();
+        let mut ceased = live.clone();
+        while ceased.stack.iter().any(|row| row.source == copy) {
+            assert!(matches!(
+                advance_until_decision(&mut ceased),
+                Decision::CastSpellOrPass { .. }
+            ));
+            step(&mut ceased, Action::Pass).unwrap();
+        }
+        assert_eq!(
+            ceased
+                .stack
+                .iter()
+                .map(|row| row.source)
+                .collect::<Vec<_>>(),
+            [bolt, other]
+        );
+        for base in [&live, &ceased] {
+            assert_restores(base);
+            let origin = base.objects.get(copy).spell_copy_origin.unwrap();
+            assert_eq!(
+                (origin.parent, origin.parent_controller),
+                (bolt, PlayerId::P0)
+            );
+            let parent = base.objects.get(other);
+            let redirected = SpellCopyOriginV4 {
+                parent: other,
+                parent_owner: parent.owner,
+                parent_stack_zone_change_count: parent.zone_change_count,
+                ..origin
+            };
+            let earlier = SpellCopyOriginV4 {
+                parent_stack_zone_change_count: origin.parent_stack_zone_change_count - 1,
+                ..origin
+            };
+            for (changed, record) in [(redirected, false), (earlier, false), (redirected, true)] {
+                let mut changed = serde_round_trip(&with_copy_origin(base, copy, changed, record));
+                assert!(step(&mut changed.clone(), Action::Pass)
+                    .unwrap_err()
+                    .contains("exact parent ancestry"));
+                assert_restore_halts(&mut changed, copy);
+            }
+        }
+    }
+
+    /// Moves the record of kind `name` that names `copy` to name `named`.
+    fn move_copy_record(state: &mut GameState, name: &str, copy: ObjectId, named: ObjectId) {
+        let history = &mut state.engine.event_history;
+        let at = (0..history.len())
+            .find(|&at| {
+                serde_json::to_value(history.get(at).unwrap())
+                    .unwrap()
+                    .get(name)
+                    .is_some_and(|fields| fields["copy"] == serde_json::json!(copy.0))
+            })
+            .unwrap();
+        let mut event = serde_json::to_value(history.remove(at)).unwrap();
+        event[name]["copy"] = serde_json::json!(named.0);
+        history.insert(at, serde_json::from_value(event).unwrap());
+    }
+
+    /// Every copy record names the object it describes, as each copy names
+    /// its own records. A creation record moved from a live copy to its
+    /// physical parent leaves the copy without one, which alone is how a
+    /// save from before the records looks; but the record then names a
+    /// spell that is no virtual copy, and restore refuses it. So it does for
+    /// a ceased copy's creation and departure moved together, and for
+    /// records moved to an object that does not exist.
+    #[test]
+    fn cast_receipt_restore_binds_each_copy_record_to_the_object_it_names() {
+        let mut live = ready_game_in_main1(1);
+        let live_bolt = put_in_hand(&mut live, PlayerId::P0, "Lightning Bolt");
+        step(&mut live, Action::CastSpell(live_bolt)).unwrap();
+        step(
+            &mut live,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut live),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let (live_copy, _) = copy_spell_for(&mut live, live_bolt, PlayerId::P0).unwrap();
+        let (ceased, ceased_bolt, ceased_copy) = bolt_with_a_ceased_copy(PlayerId::P1, |_, _| {});
+        let cases: [(&GameState, ObjectId, ObjectId, &[&str]); 2] = [
+            (&live, live_bolt, live_copy, &["SpellCopyCreatedV1"]),
+            (
+                &ceased,
+                ceased_bolt,
+                ceased_copy,
+                &["SpellCopyCreatedV1", "SpellCopyCeasedV1"],
+            ),
+        ];
+        for (base, bolt, copy, records) in cases {
+            assert_restores(base);
+            let mut recordless = base.clone();
+            assert_eq!(
+                strip_history_events(&mut recordless, records),
+                records.len()
+            );
+            assert_restores(&recordless);
+            // A halt names the object a record names, or no particular one.
+            for (named, halted) in [(bolt, bolt), (ObjectId(u32::MAX), ObjectId(0))] {
+                let mut moved = base.clone();
+                for name in records {
+                    move_copy_record(&mut moved, name, copy, named);
+                }
+                let mut moved = serde_round_trip(&moved);
+                assert!(step(&mut moved.clone(), Action::Pass)
+                    .unwrap_err()
+                    .contains("names no matching virtual copy"));
+                assert_restore_halts(&mut moved, halted);
+            }
+        }
+    }
+
     #[test]
     fn cast_receipt_restore_refuses_each_cached_v1_blocker_before_any_pick() {
         use crate::surface::{HarnessSurfaceV1, SurfaceAction, SurfaceDecision};
@@ -48645,6 +48928,33 @@ mod tests {
         fence_check_substituted_sage(&mut state, second, earlier, false);
     }
 
+    /// `state` as a build before the copy records holds it: no copy records,
+    /// and each cast receipt's history index moved back over the records
+    /// that preceded its cast.
+    #[cfg(feature = "eternal-fixtures")]
+    fn without_copy_records(state: &GameState) -> GameState {
+        let mut state = state.clone();
+        let mut removed = Vec::new();
+        let mut kept = Vec::new();
+        for (at, event) in state.engine.event_history.iter().enumerate() {
+            if event_variant_name(event).starts_with("SpellCopy") {
+                removed.push(at as u64);
+            } else {
+                kept.push(event.clone());
+            }
+        }
+        assert!(!removed.is_empty());
+        for event in &mut kept {
+            if let CommittedEvent::PublishedCastIdentityV1 { receipt } = event {
+                let cast = receipt.spell_cast_history_index;
+                receipt.spell_cast_history_index -=
+                    removed.iter().filter(|&&at| at < cast).count() as u64;
+            }
+        }
+        state.engine.event_history = kept.into();
+        state
+    }
+
     #[cfg(feature = "eternal-fixtures")]
     fn fence_check_substituted_sage(
         state: &mut GameState,
@@ -48788,9 +49098,13 @@ mod tests {
         fence_check_substituted_sage(&mut resolved, resolved_token, origin, false);
 
         // In one main phase both countered parents can fit the later entry.
+        // The later token's creation record names its own parent, so the
+        // earlier token's claim is refused. A save from before the records
+        // cannot tell the two parents apart and accepts it.
         let later = fence_counter_sage_while_its_copy_waits(&mut state, second);
         fence_bolt_targeting_token(&mut state, later);
-        fence_check_substituted_sage(&mut state, later, origin, true);
+        fence_check_substituted_sage(&mut without_copy_records(&state), later, origin, true);
+        fence_check_substituted_sage(&mut state, later, origin, false);
         assert!(authenticate_resolved_permanent_copy(&state, token, origin).is_ok());
     }
 
@@ -48947,6 +49261,12 @@ mod tests {
                 .unwrap();
             claim.parent = other;
             claim.parent_stack_zone_change_count = other_receipt.stack_zone_change_count;
+            // The creation record names the Sage whose trigger made the
+            // copy, so the other Sage's claim is refused. A save from before
+            // the records cannot tell the two casts apart: it accepts the
+            // claim and the Bolt resolves.
+            fence_check_substituted_sage(&mut state.clone(), token, claim, false);
+            let mut state = without_copy_records(&state);
             fence_check_substituted_sage(&mut state, token, claim, true);
             pass_until_stack_resolves(&mut state);
             assert!(state.engine.halted.is_none());

@@ -2371,13 +2371,15 @@ pub enum CommittedEvent {
         item: Box<crate::state::StackItem>,
     },
     /// A virtual spell copy (707.10) was put on the stack: its arena object,
-    /// its stack incarnation, and the controller it recorded for its parent.
-    /// A copy restores against its own creation, not against its parent's
-    /// later controller (Commandeer changes that within one incarnation).
+    /// its stack incarnation, and the origin it recorded for its parent (the
+    /// parent's arena object, that parent's stack incarnation and the
+    /// controller it had then). A copy restores against its own creation,
+    /// not against its parent's later controller (Commandeer changes that
+    /// within one incarnation).
     SpellCopyCreatedV1 {
         copy: ObjectId,
         stack_item_id: StackItemId,
-        parent_controller: PlayerId,
+        origin: crate::state::SpellCopyOriginV4,
     },
     /// That virtual spell copy left the stack and ceased to exist. Its arena
     /// object keeps its last zone, so this is the proof that it left.

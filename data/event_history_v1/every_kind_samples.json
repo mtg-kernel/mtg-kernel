@@ -343,6 +343,6 @@
 {"PaidCostCardCastAbortedV1":{"restored":{"object":117,"expected_zone":"Hand","expected_zone_change_count":4}}},
 {"PrepareCopyCeasedV1":{"stack_item_id":1}},
 {"SpellResolutionOptionalCostOfferedV1":{"stack_item_id":3,"item":{"kind":"Spell","source":83,"controller":0,"targets":[],"is_copy":false,"inline_effect":null,"discarded":[],"is_flashback":false,"mode_chosen":0,"madness_offer":false,"kicked":false,"v4":{"stack_item_id":3,"cast_method":"normal","face_index":0,"x_value":0,"paid_cost_refs":[],"source_contract":{"source":83,"card_def":415,"owner":0,"controller":0,"zone":"Stack","zone_change_count":1,"spell_copy_origin":null,"spell_cast_origin":{"origin_zone":"Hand","origin_zone_change_count":0,"route":"Hand","finalized_method":"normal"},"cast_method":"normal","finalized_cast_binding":{"x_value":0}},"madness_source_contract":null,"target_spec":"None","target_contracts":[],"activated_ability_index":null,"hidden_ability_source":null,"ability_source_contract":null}}}},
-{"SpellCopyCreatedV1":{"copy":84,"stack_item_id":4,"parent_controller":0}},
+{"SpellCopyCreatedV1":{"copy":84,"stack_item_id":4,"origin":{"parent":83,"parent_card_def":415,"parent_owner":0,"parent_controller":0,"parent_stack_zone_change_count":1,"parent_was_copy":false}}},
 {"SpellCopyCeasedV1":{"copy":84,"stack_item_id":4}}
 ]
