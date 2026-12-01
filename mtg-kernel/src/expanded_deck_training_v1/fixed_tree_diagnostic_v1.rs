@@ -1011,6 +1011,68 @@ fn describe_v2_difference_v1<D: NetDimsV1>(
     )
 }
 
+/// Per-arm CPU sets (`MTG_ARCHIVED_ARM_CPUS`, for example
+/// `cpu_v2_portable=0-1,14-23;gpu_v2_batched=4-5`): each arm's step runs
+/// with the calling thread (and so every worker it spawns) on its own set,
+/// and the process's own set is restored after the step.
+#[cfg(feature = "gpu-exact-v1")]
+fn arm_cpu_sets_v1() -> Result<std::collections::BTreeMap<String, Vec<usize>>, String> {
+    let mut sets = std::collections::BTreeMap::new();
+    let Ok(spec) = std::env::var("MTG_ARCHIVED_ARM_CPUS") else {
+        return Ok(sets);
+    };
+    for part in spec.split(';').filter(|part| !part.is_empty()) {
+        let (arm, cpus) = part
+            .split_once('=')
+            .ok_or("MTG_ARCHIVED_ARM_CPUS entries are ARM=CPUS")?;
+        let mut set = Vec::new();
+        for token in cpus.split(',') {
+            let (first, last) = token.split_once('-').unwrap_or((token, token));
+            let (first, last): (usize, usize) = (
+                first.parse().map_err(err)?,
+                last.parse().map_err(err)?,
+            );
+            ensure(first <= last && last < 1024, "CPU range out of order")?;
+            set.extend(first..=last);
+        }
+        ensure(!set.is_empty(), "empty CPU set")?;
+        sets.insert(arm.to_owned(), set);
+    }
+    Ok(sets)
+}
+
+#[cfg(all(feature = "gpu-exact-v1", target_os = "linux"))]
+fn thread_affinity_v1(set: Option<&[usize]>) -> Result<Vec<usize>, String> {
+    extern "C" {
+        fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+        fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+    }
+    let mut mask = [0u64; 16];
+    if let Some(set) = set {
+        for &cpu in set {
+            mask[cpu / 64] |= 1u64 << (cpu % 64);
+        }
+        // SAFETY: a valid 1024-bit mask; pid 0 is the calling thread.
+        if unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) } != 0 {
+            return Err(format!("sched_setaffinity: {}", std::io::Error::last_os_error()));
+        }
+    }
+    let mut current = [0u64; 16];
+    // SAFETY: as above.
+    if unsafe { sched_getaffinity(0, std::mem::size_of_val(&current), current.as_mut_ptr()) } != 0 {
+        return Err(format!("sched_getaffinity: {}", std::io::Error::last_os_error()));
+    }
+    Ok((0..1024).filter(|cpu| current[cpu / 64] >> (cpu % 64) & 1 == 1).collect())
+}
+
+#[cfg(all(feature = "gpu-exact-v1", not(target_os = "linux")))]
+fn thread_affinity_v1(set: Option<&[usize]>) -> Result<Vec<usize>, String> {
+    match set {
+        Some(_) => Err("per-arm CPU sets need Linux".into()),
+        None => Ok(Vec::new()),
+    }
+}
+
 #[cfg(feature = "gpu-exact-v1")]
 #[allow(clippy::too_many_arguments)]
 fn measure_archived_v1<D: NetDimsV1>(
@@ -1117,6 +1179,16 @@ where
     // first CPU v2 run and the first batched GPU run, when asked for.
     let witness_dir = std::env::var_os("MTG_ARCHIVED_WITNESS_DIR").map(std::path::PathBuf::from);
     let mut witnessed = [false; 4];
+    let arm_cpus = arm_cpu_sets_v1()?;
+    let process_cpus = thread_affinity_v1(None)?;
+    ensure(
+        arm_cpus.keys().all(|arm| arm_names.contains(arm))
+            && arm_cpus
+                .values()
+                .flatten()
+                .all(|cpu| process_cpus.contains(cpu)),
+        "MTG_ARCHIVED_ARM_CPUS names an absent arm or a CPU outside the process's set",
+    )?;
     // One full warm-up of each arm before the mirrored timing order.
     let warmups = arms.len();
     for (turn, arm) in arms
@@ -1156,11 +1228,19 @@ where
                 crate::gpu_exact_v1::batched_v2::arm_witness()?;
             }
         }
+        let pinned = arm_cpus.get(labels[arm]);
+        let step_cpus = match pinned {
+            Some(set) => thread_affinity_v1(Some(set))?,
+            None => process_cpus.clone(),
+        };
         let (stepped, device_phases) = if arm >= 2 {
             archived_timing_v1::run(trace, run_step)?
         } else {
             (run_step(), Value::Null)
         };
+        if pinned.is_some() {
+            thread_affinity_v1(Some(&process_cpus))?;
+        }
         if witness_this {
             let lines = if arm == 1 {
                 crate::native_policy_train_step_v1::fixed_tree_witness_v1::take_v1()
@@ -1224,6 +1304,7 @@ where
                 "adam_inclusive_s": seconds.adam_math,
                 "finalization_s": seconds.finalization,
                 "full_state_hash_and_comparison_s": verified,
+                "step_cpus": step_cpus,
                 "device_phases": device_phases,
                 "batched_spans": if arm == 3 {
                     crate::gpu_exact_v1::batched_v2::last_spans()

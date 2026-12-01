@@ -1380,6 +1380,7 @@ struct SpansV2 {
     download: Duration,
     chunks: usize,
     rows: usize,
+    h2d_ms: f64,
 }
 
 impl BatchedDeviceV2 {
@@ -1630,7 +1631,7 @@ impl BatchedDeviceV2 {
             // The packer: packs chunk c into slot c % 2 once the driver hands
             // the slot back, uploads it on the copy stream, and reports.
             let (slot_tx, slot_rx): (SyncSender<usize>, Receiver<usize>) = sync_channel(2);
-            let (done_tx, done_rx) = sync_channel::<Result<ChunkPack, String>>(2);
+            let (done_tx, done_rx) = sync_channel::<(Result<ChunkPack, String>, Option<(CudaEvent, CudaEvent)>)>(2);
             slot_tx.send(0).expect("packer channel");
             if chunks > 1 {
                 slot_tx.send(1).expect("packer channel");
@@ -1644,6 +1645,7 @@ impl BatchedDeviceV2 {
                 for chunk in 0..chunks {
                     let Ok(slot) = slot_rx.recv() else { break };
                     let began = Instant::now();
+                    let mut h2d = None;
                     let result = (|| -> Result<ChunkPack, String> {
                         // The slot's previous upload has finished before its
                         // host memory is rewritten.
@@ -1661,6 +1663,8 @@ impl BatchedDeviceV2 {
                             .copy_from_slice(&scratch.ints[..pack.ints]);
                         // The device slot's previous chunk has finished its compute.
                         copy_stream.wait(&used[slot]).map_err(err("slot wait"))?;
+                        let timed = cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
+                        let h2d_start = copy_stream.record_event(Some(timed)).map_err(err("event"))?;
                         // SAFETY: staging and device slots are sized for the
                         // largest chunk; the events above order every reuse.
                         unsafe {
@@ -1677,12 +1681,14 @@ impl BatchedDeviceV2 {
                             )
                             .map_err(err("index upload"))?;
                         }
+                        let h2d_end = copy_stream.record_event(Some(timed)).map_err(err("event"))?;
+                        h2d = Some((h2d_start, h2d_end));
                         copied[slot].record(&copy_stream).map_err(err("record"))?;
                         Ok(pack)
                     })();
                     busy += began.elapsed();
                     let stop = !matches!(&result, Ok(pack) if pack.valid);
-                    if done_tx.send(result).is_err() || stop {
+                    if done_tx.send((result, h2d)).is_err() || stop {
                         break;
                     }
                 }
@@ -1697,9 +1703,10 @@ impl BatchedDeviceV2 {
                 for chunk in 0..chunks {
                     let slot = chunk % 2;
                     let waited = Instant::now();
-                    let pack = done_rx
+                    let (pack, h2d) = done_rx
                         .recv()
-                        .map_err(|_| "batched v2 packer stopped".to_string())??;
+                        .map_err(|_| "batched v2 packer stopped".to_string())?;
+                    let pack = pack?;
                     spans.pack_wait += waited.elapsed();
                     if !pack.valid {
                         return Ok(PassEndV2::Stopped);
@@ -1739,6 +1746,10 @@ impl BatchedDeviceV2 {
                         Ok(())
                     })?;
                     compute.synchronize().map_err(err("forward"))?;
+                    // The chunk's upload finished before its forward began.
+                    if let Some((start, end)) = &h2d {
+                        spans.h2d_ms += f64::from(start.elapsed_ms(end).map_err(err("h2d span"))?);
+                    }
                     counters.d2h_bytes += 4 * (pack.na + 2 * pack.s) as u64;
                     let lossed = Instant::now();
                     dlogits_host.clear();
@@ -1861,6 +1872,7 @@ impl BatchedDeviceV2 {
             "pack_thread_s": spans.pack_thread.as_secs_f64(),
             "pack_wait_exposed_s": spans.pack_wait.as_secs_f64(),
             "host_loss_s": spans.loss_host.as_secs_f64(),
+            "h2d_copy_stream_s": spans.h2d_ms / 1000.0,
             "chunks": spans.chunks,
             "rows": spans.rows,
             "chunk_leaves": chunk_leaves,
