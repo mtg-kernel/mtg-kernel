@@ -204,6 +204,9 @@ enum ModeV1 {
     Sequential,
     /// The fixed tree, on the given threads.
     FixedTree,
+    /// The fixed tree on the batched GPU learner (`gpu_exact_v1::batched_v2`).
+    #[cfg(feature = "gpu-exact-v1")]
+    BatchedGpu,
 }
 
 /// One learner step's wall seconds, whole and by phase.
@@ -272,6 +275,17 @@ fn step_v1<D: NetDimsV1>(
                 &mut recorder,
             ),
             ModeV1::FixedTree => copy.train_step_gae_feature_transfer_fixed_tree_dims_v1(
+                generation,
+                groups,
+                value_targets,
+                advantages,
+                value_coefficient,
+                learning_rate,
+                threads,
+                &mut recorder,
+            ),
+            #[cfg(feature = "gpu-exact-v1")]
+            ModeV1::BatchedGpu => copy.train_step_gae_feature_transfer_batched_gpu_dims_v1(
                 generation,
                 groups,
                 value_targets,
@@ -866,6 +880,57 @@ fn bind_witness_groups_v1<'a>(
         .collect()
 }
 
+/// Bitwise SHA-256 digests of one v2 step (`tensor_differences_v1`'s
+/// framing: per tensor, the u64 LE name length, the name, the u64 LE value
+/// count, then each value's LE bytes): the raw gradient root with the
+/// scorer bias restored from the gauge, the announcement buffer, the
+/// parameters and both moments after Adam, and the logits digest. f32
+/// `PartialEq` treats +0 and -0 as equal; these do not.
+#[cfg(feature = "gpu-exact-v1")]
+fn bitwise_digests_v1<D: NetDimsV1>(
+    result: &NativePolicyTrainStepResultV1,
+    capture: &ArithmeticCaptureV2,
+    after: &NativePolicyValueTrainStateDimsV1<D>,
+) -> Result<Value, String> {
+    use sha2::{Digest, Sha256};
+    fn digest<'a>(tensors: impl Iterator<Item = (&'a str, &'a [f32])>) -> String {
+        let mut hash = Sha256::new();
+        for (name, values) in tensors {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update((values.len() as u64).to_le_bytes());
+            for value in values {
+                hash.update(value.to_le_bytes());
+            }
+        }
+        format!("{:x}", hash.finalize())
+    }
+    let mut raw = result.gradients.clone();
+    let bias = raw
+        .iter_mut()
+        .find(|tensor| tensor.name == "scorer.2.bias")
+        .ok_or("scorer manifest")?;
+    bias.values[0] = result.scorer_bias_gauge.raw_gradient_residual;
+    let tensors = after.tensors_dims_v1().map_err(err)?;
+    let section = |part: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
+        digest(part.iter().map(|t| (t.name, t.values)))
+    };
+    Ok(serde_json::json!({
+        "raw_gradient": digest(raw.iter().map(|t| (t.name, t.values.as_slice()))),
+        "announcement_raw_gradient": capture.announcement.as_ref().map(|buffer| {
+            digest(raw.iter().zip(buffer).map(|(t, values)| (t.name, values.as_slice())))
+        }),
+        "parameters": section(&tensors.parameters),
+        "first_moments": section(&tensors.first_moments),
+        "second_moments": section(&tensors.second_moments),
+        "logits_and_values": hex(&capture.logits_sha256),
+        "loss_bits": result.loss.to_bits(),
+        "policy_sum_bits": result.policy_sum.to_bits(),
+        "value_sum_bits": result.value_sum.to_bits(),
+        "gauge_high_precision_residual_bits": result.scorer_bias_gauge.high_precision_residual.to_bits(),
+    }))
+}
+
 #[cfg(feature = "gpu-exact-v1")]
 #[allow(clippy::too_many_arguments)]
 fn measure_archived_v1<D: NetDimsV1>(
@@ -919,26 +984,58 @@ where
             targets_hash.update(value.to_bits().to_le_bytes());
         }
     }
-    let order = [0, 1, 2, 2, 1, 0];
-    let labels = ["cpu_v1_sequential", "cpu_v2_portable", "gpu_v2_portable"];
+    // The arms, in the mirrored order per repeat (forward, then reversed).
+    // The default is the three arms of the original bracket.
+    let arm_names: Vec<String> = std::env::var("MTG_ARCHIVED_ARMS")
+        .unwrap_or_else(|_| "cpu_v1_sequential,cpu_v2_portable,gpu_v2_portable".into())
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let known = ["cpu_v1_sequential", "cpu_v2_portable", "gpu_v2_portable", "gpu_v2_batched"];
+    ensure(
+        !arm_names.is_empty()
+            && arm_names.iter().all(|arm| known.contains(&arm.as_str()))
+            && arm_names
+                .iter()
+                .enumerate()
+                .all(|(i, arm)| !arm_names[..i].contains(arm)),
+        "MTG_ARCHIVED_ARMS lists distinct arms among cpu_v1_sequential, cpu_v2_portable, gpu_v2_portable, gpu_v2_batched",
+    )?;
+    let arms: Vec<usize> = arm_names
+        .iter()
+        .map(|arm| known.iter().position(|k| k == arm).expect("checked"))
+        .collect();
+    ensure(
+        !arms.contains(&2) || arithmetic_v2_receipt().is_some(),
+        "gpu_v2_portable needs --gpu-arithmetic-v2",
+    )?;
+    ensure(
+        !arms.contains(&3) || crate::gpu_exact_v1::batched_v2_receipt().is_some(),
+        "gpu_v2_batched needs --gpu-batched-v2",
+    )?;
+    let order: Vec<usize> = arms.iter().chain(arms.iter().rev()).copied().collect();
+    let labels = known;
     let mut samples = Vec::new();
     let mut v1_reference = expected_after.clone();
     let mut v2_reference = None;
+    let mut v2_digests: Option<Value> = None;
     // One full warm-up of each arm before the mirrored timing order.
-    for (turn, arm) in [0, 1, 2]
-        .into_iter()
+    let warmups = arms.len();
+    for (turn, arm) in arms
+        .iter()
+        .copied()
         .chain(order.repeat(options.repeats))
         .enumerate()
     {
-        let warmup = turn < 3;
+        let warmup = turn < warmups;
         // First bracket measures whole-step wall with device tracing off.
         // A second bracket reports phase samples for the same inputs.
-        let trace = !warmup && (turn - 3) / order.len() % 2 == 1;
+        let trace = !warmup && (turn - warmups) / order.len() % 2 == 1;
         let input = if arm == 0 { state } else { &portable };
-        let mode = if arm == 0 {
-            ModeV1::Sequential
-        } else {
-            ModeV1::FixedTree
+        let mode = match arm {
+            0 => ModeV1::Sequential,
+            3 => ModeV1::BatchedGpu,
+            _ => ModeV1::FixedTree,
         };
         let run_step = || {
             step_v1(
@@ -953,7 +1050,7 @@ where
                 learning_rate,
             )
         };
-        let (stepped, device_phases) = if arm == 2 {
+        let (stepped, device_phases) = if arm >= 2 {
             archived_timing_v1::run(trace, run_step)?
         } else {
             (run_step(), Value::Null)
@@ -961,6 +1058,11 @@ where
         let (result, after, seconds, capture) = stepped?;
         let verify = std::time::Instant::now();
         let sha = hex(&after.state_sha256_dims_v1().map_err(err)?);
+        let digests = if arm == 0 {
+            Value::Null
+        } else {
+            bitwise_digests_v1(&result, &capture, &after)?
+        };
         if arm == 0 {
             if let Some(expected) = &v1_reference {
                 ensure(&sha == expected, "CPU v1 successor differs from reference")?;
@@ -972,8 +1074,13 @@ where
                 &sha == expected_sha && &result == expected_result && &capture == expected_capture,
                 "CPU and GPU v2 results differ",
             )?;
+            ensure(
+                v2_digests.as_ref() == Some(&digests),
+                "CPU and GPU v2 bitwise digests differ",
+            )?;
         } else {
             v2_reference = Some((sha.clone(), result, capture));
+            v2_digests = Some(digests.clone());
         }
         let verified = verify.elapsed().as_secs_f64();
         if !warmup {
@@ -981,6 +1088,7 @@ where
                 "arm": labels[arm],
                 "instrumented": trace,
                 "after_state_sha256": sha,
+                "bitwise_digests": digests,
                 "learner_wall_s": seconds.step,
                 "setup_validation_s": seconds.setup_validation,
                 "forward_loss_inclusive_s": seconds.forward_loss,
@@ -989,13 +1097,29 @@ where
                 "finalization_s": seconds.finalization,
                 "full_state_hash_and_comparison_s": verified,
                 "device_phases": device_phases,
+                "batched_spans": if arm == 3 {
+                    crate::gpu_exact_v1::batched_v2::last_spans()
+                } else {
+                    Value::Null
+                },
             }));
         }
     }
-    let cuda = arithmetic_v2_receipt().ok_or("GPU arm did not install a device")?;
+    let cuda = arithmetic_v2_receipt();
     ensure(
-        cuda["adam_updates"].as_u64().is_some_and(|n| n > 0),
+        !arms.contains(&2)
+            || cuda
+                .as_ref()
+                .is_some_and(|cuda| cuda["adam_updates"].as_u64().is_some_and(|n| n > 0)),
         "GPU performed no updates",
+    )?;
+    let batched = crate::gpu_exact_v1::batched_v2_receipt();
+    ensure(
+        !arms.contains(&3)
+            || batched
+                .as_ref()
+                .is_some_and(|b| b["updates"].as_u64().is_some_and(|n| n > 0)),
+        "batched GPU performed no updates",
     )?;
     Ok(serde_json::json!({
         "schema": "mtg-kernel-archived-b120-learner-timing/v1",
@@ -1017,7 +1141,10 @@ where
         "behavior_replay_s": batch.behavior_replay_seconds,
         "threads": threads,
         "cpu_gpu_v2_same_bits": true,
+        "arms": arm_names,
+        "v2_bitwise_digests": v2_digests,
         "cuda": cuda,
+        "batched": batched,
         "samples": samples,
     }))
 }

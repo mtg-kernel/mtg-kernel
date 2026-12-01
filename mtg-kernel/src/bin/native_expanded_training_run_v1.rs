@@ -339,12 +339,13 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     };
     use mtg_kernel::expanded_deck_training_v1::ExpandedTrainingCommandV1;
     let usage = "usage: native_expanded_training_run_v1 --fixed-tree-diagnostic \
-                 ABS_UPDATE_COMMAND.json [--threads N] [--repeats N] [--relative-floor X] [--gpu-arithmetic-v2 ORDINAL]";
+                 ABS_UPDATE_COMMAND.json [--threads N] [--repeats N] [--relative-floor X] [--gpu-arithmetic-v2 ORDINAL] [--gpu-batched-v2 ORDINAL]";
     let mut args = std::env::args_os().skip(2);
     let path = PathBuf::from(args.next().ok_or(usage)?);
     let mut options = FixedTreeDiagnosticOptionsV1::default();
     let mut ordinal = None;
-    let mut seen = [false; 4];
+    let mut batched = None;
+    let mut seen = [false; 5];
     while let Some(flag) = args.next() {
         let value = args
             .next()
@@ -355,6 +356,7 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
             Some("--repeats") => (1, "--repeats"),
             Some("--relative-floor") => (2, "--relative-floor"),
             Some("--gpu-arithmetic-v2") => (3, "--gpu-arithmetic-v2"),
+            Some("--gpu-batched-v2") => (4, "--gpu-batched-v2"),
             _ => return Err(format!("unknown option; {usage}")),
         };
         if std::mem::replace(&mut seen[index], true) {
@@ -375,6 +377,13 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
             }
             3 => {
                 ordinal = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|error| format!("{name}: {error}"))?,
+                );
+            }
+            4 => {
+                batched = Some(
                     value
                         .parse::<usize>()
                         .map_err(|error| format!("{name}: {error}"))?,
@@ -408,9 +417,15 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
         {
             use mtg_kernel::expanded_deck_training_v1::fixed_tree_diagnostic_v1::diagnose_archive_pool_v1;
             let plan = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-            install_arithmetic_device(
-                ordinal.ok_or("archived pool needs an explicit GPU ordinal")?,
-            )?;
+            if ordinal.is_none() && batched.is_none() {
+                return Err("archived pool needs an explicit GPU ordinal".into());
+            }
+            if let Some(ordinal) = ordinal {
+                install_arithmetic_device(ordinal)?;
+            }
+            if let Some(ordinal) = batched {
+                mtg_kernel::gpu_exact_v1::install_batched_v2(ordinal)?;
+            }
             let result = diagnose_archive_pool_v1(plan, options)?;
             println!(
                 "{}",
@@ -424,15 +439,25 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     let command: ExpandedTrainingCommandV1 =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if std::env::var_os("MTG_ARCHIVED_LEARNER_AFTER_SHA").is_some() {
-        install_arithmetic_device(
-            ordinal.ok_or("archived learner timing needs an explicit GPU ordinal")?,
-        )?;
+        if ordinal.is_none() && batched.is_none() {
+            return Err("archived learner timing needs an explicit GPU ordinal".into());
+        }
+        if let Some(ordinal) = ordinal {
+            install_arithmetic_device(ordinal)?;
+        }
+        #[cfg(feature = "gpu-exact-v1")]
+        if let Some(ordinal) = batched {
+            mtg_kernel::gpu_exact_v1::install_batched_v2(ordinal)?;
+        }
         let result = diagnose_fixed_tree_v1(command, options)?;
         println!(
             "{}",
             serde_json::to_string(&result).map_err(|error| error.to_string())?
         );
         return Ok(());
+    }
+    if batched.is_some() {
+        return Err("--gpu-batched-v2 runs only in the archived learner and pool modes".into());
     }
     let reference = if let Some(device) = ordinal {
         let control = diagnose_fixed_tree_v1(command.clone(), options)?;

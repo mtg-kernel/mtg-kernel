@@ -67,6 +67,19 @@ pub use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmet
 pub(crate) use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::installed as arithmetic_v2_installed;
 
 pub(crate) mod archived_timing_v1;
+pub(crate) mod batched_v2;
+
+/// Opens device `ordinal` for the batched strict arithmetic-v2 learner
+/// (`batched_v2`, E4 M0). Only an explicit caller (the archived diagnostic's
+/// `gpu_v2_batched` arm) runs it.
+pub fn install_batched_v2(ordinal: usize) -> Result<(), String> {
+    batched_v2::install(ordinal)
+}
+
+/// The batched learner's device identity, programs and counters.
+pub fn batched_v2_receipt() -> Option<serde_json::Value> {
+    batched_v2::receipt()
+}
 
 pub fn arithmetic_v2_receipt() -> Option<serde_json::Value> {
     crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::receipt()

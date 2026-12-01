@@ -31,7 +31,7 @@ pub(crate) enum AuxiliaryTermsSourceV1<'a> {
     External(&'a archive_distillation_v1::ExternalAuxiliaryInputV1<'a>),
 }
 
-fn validate_gae_inputs_v1(
+pub(super) fn validate_gae_inputs_v1(
     groups: &[NativePolicyPhysicalDecisionV1<'_>],
     value_targets: &[f32],
     advantages: &[f32],

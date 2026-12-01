@@ -217,6 +217,7 @@ pub(super) fn capture_v1(
             "before_state_sha256": before, "after_state_sha256": after,
             "episodes": episodes, "groups": groups.len(),
             "substeps": groups.iter().map(|group| group.substeps.len()).sum::<usize>(),
+            "one_step_settings": state.one_step_settings_v1(),
         }));
         Ok(Value::Null)
     })

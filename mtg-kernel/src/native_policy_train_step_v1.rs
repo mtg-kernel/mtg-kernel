@@ -86,6 +86,8 @@ use std::thread;
 
 mod accumulate_transposed_v1;
 mod archive_distillation_v1;
+#[cfg(feature = "gpu-exact-v1")]
+mod batched_gpu_step_v1;
 mod carryover_probe_v1;
 mod e_supported_policy_v1;
 pub(crate) mod exact_parallel_backward_v1;
