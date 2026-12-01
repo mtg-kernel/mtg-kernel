@@ -114,6 +114,78 @@ fn commit_v1<D: NetDimsV1>(
     })
 }
 
+/// `score_witnesses_v1` over `threads` workers: the same rows and digest
+/// (each group is scored by one worker; the digest is taken in order).
+fn score_witnesses_parallel_v1<D: NetDimsV1>(
+    state: &NativePolicyValueTrainStateDimsV1<D>,
+    generation: FreshLineageGenerationV1,
+    groups: &[NativePolicyPhysicalDecisionV1<'_>],
+    threads: usize,
+) -> Result<ScoreWitnessesV1, String>
+where
+    D::Net: ArchiveScorerV1 + Sync,
+{
+    use crate::training_math_v1::TrainingMathV1;
+    let math = TrainingMathV1::PortableV1;
+    let model = state.model_dims_v1();
+    let threads = threads.clamp(1, 32);
+    let span = groups.len().div_ceil(threads).max(1);
+    type Rows = Vec<Vec<(Vec<u32>, u32)>>;
+    let parts: Vec<Result<Rows, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = groups
+            .chunks(span)
+            .map(|part| {
+                scope.spawn(move || -> Result<Rows, String> {
+                    let mut out = Vec::with_capacity(part.len());
+                    for group in part {
+                        let mut rows = Vec::with_capacity(group.substeps.len());
+                        for row in group.substeps {
+                            let NativePolicyForwardInputV1::Encoded(view) = &row.forward else {
+                                return Err("archived companion needs original encoded views".into());
+                            };
+                            let scored = model.score_archived_v1(generation, **view, math)?;
+                            ensure(
+                                scored.logits.len() == row.expected_raw_action_logit_bits.len(),
+                                "independent scorer changed the archived action shape",
+                            )?;
+                            rows.push((scored.logits.iter().map(|l| l.to_bits()).collect(), scored.value.to_bits()));
+                        }
+                        out.push(rows);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("witness worker panicked".into()))).collect()
+    });
+    let mut rows = Vec::with_capacity(groups.len());
+    for part in parts {
+        rows.extend(part?);
+    }
+    let mut witness_hash = Sha256::new();
+    witness_hash.update(b"mtg-archived-fixed-scoring-witness/v1");
+    witness_hash.update(serde_json::to_vec(&math).map_err(err)?);
+    let (mut changed_logit_bits, mut changed_value_bits) = (0usize, 0usize);
+    for (group, scored) in groups.iter().zip(&rows) {
+        witness_hash.update((group.substeps.len() as u64).to_le_bytes());
+        for (row, (logits, value)) in group.substeps.iter().zip(scored) {
+            witness_hash.update((logits.len() as u64).to_le_bytes());
+            for (&bits, &archived) in logits.iter().zip(row.expected_raw_action_logit_bits) {
+                witness_hash.update(bits.to_le_bytes());
+                changed_logit_bits += usize::from(bits != archived);
+            }
+            witness_hash.update(value.to_le_bytes());
+            changed_value_bits += usize::from(*value != row.expected_value_bits);
+        }
+    }
+    Ok(ScoreWitnessesV1 {
+        rows,
+        sha256: format!("{:x}", witness_hash.finalize()),
+        label_logit_differences: changed_logit_bits,
+        label_value_differences: changed_value_bits,
+    })
+}
+
 /// The transfer counters of the batched device, for per-update deltas.
 fn counters() -> Value {
     crate::gpu_exact_v1::batched_v2_receipt()
@@ -137,7 +209,7 @@ pub(super) fn run_v1<D: NetDimsV1>(
     codec: ChainCodecV1<'_, D>,
 ) -> Result<Value, String>
 where
-    D::Net: ArchiveScorerV1,
+    D::Net: ArchiveScorerV1 + Sync,
 {
     use crate::training_math_v1::TrainingMathV1;
     ensure(batched_v2::resident_installed(), "the resident chain needs --gpu-batched-v2-resident")?;
@@ -166,7 +238,19 @@ where
     for k in 0..updates {
         // The predecessor's own scorer witnesses (outside the timed spans).
         let witness_started = Instant::now();
-        let witnesses = score_witnesses_v1(&current, generation, groups, TrainingMathV1::PortableV1)?;
+        let witnesses = if k == 0 {
+            // The first update's witnesses by the M0 scorer itself, and the
+            // parallel scorer must give the same digest.
+            let serial = score_witnesses_v1(&current, generation, groups, TrainingMathV1::PortableV1)?;
+            let parallel = score_witnesses_parallel_v1(&current, generation, groups, threads)?;
+            ensure(
+                parallel.sha256 == serial.sha256 && parallel.rows == serial.rows,
+                "the parallel witness scorer differs from the serial one",
+            )?;
+            serial
+        } else {
+            score_witnesses_parallel_v1(&current, generation, groups, threads)?
+        };
         let rows = bind_witness_rows_v1(groups, &witnesses);
         let bound = bind_witness_groups_v1(groups, &rows);
         let witness_s = witness_started.elapsed().as_secs_f64();
