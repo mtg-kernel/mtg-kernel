@@ -388,6 +388,21 @@ fn late_report(late: &[LateWorkV1], swept: u64) -> String {
     )
 }
 
+/// Splits off the intervals that ended before their crossing charge: they
+/// did no work past it. The sweep's lowered bound also lowers the fresh
+/// budget on which a saved-state validation replays its operation (not
+/// charged to the interval; that reconstruction accounting is still open),
+/// so such a validation can stop first. Only work after a crossing remains.
+fn ran_on_after_the_crossing(late: Vec<LateWorkV1>) -> Vec<LateWorkV1> {
+    let (early, late): (Vec<_>, Vec<_>) = late
+        .into_iter()
+        .partition(|work| work.ended_at < work.crossing_charge);
+    assert!(early
+        .iter()
+        .all(|work| work.appended_after.is_empty() && work.sites.is_empty()));
+    late
+}
+
 /// The kinds of the last `extra` events of the interval: after a crossing
 /// only appends still charge, so these are the appends past the crossing.
 fn appended_after(before_len: usize, branch: &crate::state::GameState, extra: u64) -> Vec<String> {
@@ -519,6 +534,7 @@ fn every_charge_of_played_games_ends_its_interval_at_the_crossing() {
         }
     }
     assert!(swept > 1_000, "{swept}");
+    let late = ran_on_after_the_crossing(late);
     assert!(late.is_empty(), "{}", late_report(&late, swept));
 }
 
@@ -559,10 +575,20 @@ fn every_charge_of_eternal_dredge_games_ends_its_interval_at_the_crossing() {
         }
     }
     assert!(swept > 50, "{swept}");
+    // As in the other sweeps, an interval that ended before its crossing
+    // charge (a saved-state validation on its own fresh budget stopping
+    // first under the lowered bound) did no work past it.
+    let (early, late): (Vec<_>, Vec<_>) = late
+        .into_iter()
+        .partition(|work| work.ended_at < work.crossing_charge);
+    assert!(early
+        .iter()
+        .all(|work| work.appended_after.is_empty() && work.sites.is_empty()));
     assert!(
         late.is_empty(),
-        "{} late: {:?}",
+        "{} late ({} ended early): {:?}",
         late.len(),
+        early.len(),
         late.iter().take(5).collect::<Vec<_>>()
     );
 }

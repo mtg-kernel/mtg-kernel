@@ -5714,12 +5714,14 @@ mod runner_serde_tests {
     fn step_bound_a_crossing_behind_an_earlier_halt_exhausts_the_reconstruction() {
         use crate::step_bound_v1::STEP_BOUND_V1;
 
-        let mut crossed = crate::event_history_v1::StepBudgetV1::default();
-        crossed.steps = STEP_BOUND_V1 + 1;
-        crossed.halt_before_overrun = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            crate::ids::ObjectId(3),
-        ));
+        let crossed = crate::event_history_v1::StepBudgetV1 {
+            steps: STEP_BOUND_V1 + 1,
+            halt_before_overrun: Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                crate::ids::ObjectId(3),
+            )),
+            ..Default::default()
+        };
         assert!(crossed.halt_source.is_none());
         assert!(ValidationReplayV1(Some(crossed)).exhausted());
         let mut at_bound = crossed;

@@ -812,7 +812,11 @@ fn dredge(
         .take(usize::from(count))
         .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
         .collect::<Vec<_>>();
-    event::propose_and_commit_batch(state, milled);
+    // The mill may be the crossing: the dredged card does not return, and
+    // the replaced draw is over (`step_bound_v1`).
+    if event::try_propose_and_commit_batch(state, milled).is_err() {
+        return true;
+    }
     if link_live_in(state, link, Zone::Graveyard) {
         event::propose_and_commit(
             state,

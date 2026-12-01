@@ -374,6 +374,20 @@ mod tests {
         GameState::new_from_libraries(&[], &[], |c| format!("card-{c}"), 1)
     }
 
+    /// The mana test answers the decision its world stands at, as the
+    /// harness calls it right after its driver exposed that decision: a
+    /// world a test set up by hand has that decision issued on a copy.
+    fn mana_test(
+        state: &GameState,
+        player: PlayerId,
+        sources: &[ObjectId],
+        all_sources: bool,
+    ) -> ManaTestV1 {
+        let mut issued = state.clone();
+        crate::engine::issue_standing_decision_v1(&mut issued).unwrap();
+        mana_enables_action_v1(&issued, player, sources, all_sources)
+    }
+
     fn put(
         state: &mut GameState,
         player: PlayerId,
@@ -468,7 +482,7 @@ mod tests {
         let mut state = game();
         let mountain = put(&mut state, PlayerId::P0, "Mountain", Zone::Battlefield);
         at(&mut state, Step::Upkeep, PlayerId::P0, PlayerId::P0);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &[mountain], false);
+        let test = mana_test(&state, PlayerId::P0, &[mountain], false);
         if !cfg!(feature = "eternal-fixtures") {
             assert_eq!(test.hand_only_sources, 0);
         }
@@ -514,7 +528,7 @@ mod tests {
         put(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
         let petal = put(&mut state, PlayerId::P0, "Lotus Petal", Zone::Battlefield);
         at(&mut state, Step::Main1, PlayerId::P0, PlayerId::P0);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &[petal], false);
+        let test = mana_test(&state, PlayerId::P0, &[petal], false);
         assert_eq!(test.hand_only_sources, 1, "Lotus Petal pays only by hand");
         assert!(test.enables);
         assert!(!test.cap_reached);
@@ -549,7 +563,7 @@ mod tests {
         };
         let mut state = fixture();
         let petal = state.players[0].battlefield[0];
-        assert!(!mana_enables_action_v1(&state, PlayerId::P0, &[petal], false).enables);
+        assert!(!mana_test(&state, PlayerId::P0, &[petal], false).enables);
         let mut ruled = surface(P0_ACTS);
         ruled.next_decision(&mut state);
         let first = &ruled.suppressions()[0];
@@ -625,7 +639,7 @@ mod tests {
         let gate = put(&mut state, PlayerId::P0, "Heap Gate", Zone::Battlefield);
         let island = put(&mut state, PlayerId::P0, "Island", Zone::Battlefield);
         at(&mut state, Step::Main1, PlayerId::P0, PlayerId::P0);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &[gate, island], false);
+        let test = mana_test(&state, PlayerId::P0, &[gate, island], false);
         assert!(test.enables, "{test:?}");
         let mut ruled = surface(P0_ACTS);
         let decision = ruled.next_decision(&mut state);
@@ -681,7 +695,7 @@ mod tests {
                 assert_eq!(mana_abilities.len(), 2);
                 assert!(mana_abilities.contains(&first) && mana_abilities.contains(&second));
 
-                let mana = mana_enables_action_v1(&state, defender, &mana_abilities, false);
+                let mana = mana_test(&state, defender, &mana_abilities, false);
                 let mut ruled_state = state.clone();
                 let mut rules = [SeatPriorityWindowsV1::HarnessV2; 2];
                 rules[defender.index()] = SeatPriorityWindowsV1::ActionWindowsV1;
@@ -788,8 +802,7 @@ mod tests {
                 .get_mut(if sick_first { first } else { second })
                 .summoning_sick = true;
             at(&mut state, Step::Main1, PlayerId::P0, PlayerId::P0);
-            let test =
-                mana_enables_action_v1(&state, PlayerId::P0, &[caretaker, first, second], false);
+            let test = mana_test(&state, PlayerId::P0, &[caretaker, first, second], false);
             assert!(test.enables, "sick first {sick_first}: {test:?}");
         }
     }
@@ -811,7 +824,7 @@ mod tests {
             sources.push(put(&mut state, PlayerId::P0, name, Zone::Battlefield));
         }
         at(&mut state, Step::Main1, PlayerId::P0, PlayerId::P0);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &sources, false);
+        let test = mana_test(&state, PlayerId::P0, &sources, false);
         if cfg!(feature = "eternal-fixtures") {
             // Every activation is searched there and orders are not merged
             // (the state hash covers the event history), so five sources can
@@ -885,7 +898,7 @@ mod tests {
         assert_eq!(mana_abilities, vec![ranger]);
 
         // One pair, each printed color once: red pays the Bolt.
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &mana_abilities, false);
+        let test = mana_test(&state, PlayerId::P0, &mana_abilities, false);
         assert!(test.enables, "{test:?}");
         assert!(!test.cap_reached, "{test:?}");
         assert!((1..=5).contains(&test.activations), "{test:?}");
@@ -943,7 +956,7 @@ mod tests {
     #[test]
     fn a_two_object_mana_cost_that_enables_nothing_is_not_offered() {
         let (mut state, ranger, _) = rangers_in_upkeep(&[]);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &[ranger], false);
+        let test = mana_test(&state, PlayerId::P0, &[ranger], false);
         assert!(!test.enables, "{test:?}");
         assert!(!test.cap_reached, "{test:?}");
         assert!((1..=5).contains(&test.activations), "{test:?}");

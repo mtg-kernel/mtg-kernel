@@ -35233,7 +35233,11 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                 controller: object.controller,
             };
             state.engine.event_log.push(event.clone());
-            state.engine.event_history.push(event).defer_crossing_v1();
+            // A crossing marker ends the declaration: no capture, receipt or
+            // further marker follows it (`step_bound_v1`).
+            if state.engine.event_history.push(event).is_err() {
+                return;
+            }
             let declaration = state.engine.event_history.len() - 1;
             crate::etali_primal_storm_receipts_v1::record_attack(state, source);
             crate::effect::sphinx_lore_v1::record_attack(state, source);
@@ -35248,7 +35252,13 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                     halted_source,
                 ));
             }
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
         }
+    }
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
     }
     crate::eternal_cube_c6c_v1::capture_attack(state);
     if !state.engine.combat.attackers.is_empty() {
@@ -35282,7 +35292,9 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                     controller: attacker,
                 };
                 state.engine.event_log.push(event.clone());
-                state.engine.event_history.push(event).defer_crossing_v1();
+                if state.engine.event_history.push(event).is_err() {
+                    return;
+                }
             }
         }
     }

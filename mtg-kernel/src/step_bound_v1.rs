@@ -891,9 +891,11 @@ pub(crate) mod late_charges_v1 {
         inner: Option<SiteV1>,
     }
 
+    /// The crossing charge's site, then each later charge's (crossing, late).
+    type LateChargesV1 = (Option<ChargeSiteV1>, Vec<(ChargeSiteV1, ChargeSiteV1)>);
+
     thread_local! {
-        static LATE_V1: RefCell<(Option<ChargeSiteV1>, Vec<(ChargeSiteV1, ChargeSiteV1)>)> =
-            const { RefCell::new((None, Vec::new())) };
+        static LATE_V1: RefCell<LateChargesV1> = const { RefCell::new((None, Vec::new())) };
         static CONTEXT_V1: RefCell<Vec<SiteV1>> = const { RefCell::new(Vec::new()) };
     }
 

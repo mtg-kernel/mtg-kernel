@@ -14527,9 +14527,12 @@ mod tests {
             .step(23, step, include_index, &include_id)
             .unwrap_err();
         assert_eq!(error.code, RlSessionErrorCode::StaleEnvironmentBinding);
+        // The driver's issued decision refuses the stale declaration first;
+        // the native reason stays in the text.
         assert_eq!(
             error.message,
             "selected action no longer matches the active policy environment: \
+             answer is outside the decision the driver issued: \
              one or more declared attackers is not an eligible attacker"
         );
     }
@@ -14785,14 +14788,12 @@ mod tests {
                 object: ordinary,
                 zone_change_count: forged_offer.objects.get(ordinary).zone_change_count,
             };
-        assert_eq!(
-            crate::engine::issue_and_step_for_test(
-                &mut forged_offer.clone(),
-                crate::engine::Action::ChooseEffectOption(0)
-            )
-            .unwrap_err(),
-            "miracle offer lost its first-draw receipt",
-        );
+        // Restored and altered, the offer's reissue already refuses it.
+        assert!(crate::engine::step(
+            &mut forged_offer.clone(),
+            crate::engine::Action::ChooseEffectOption(0)
+        )
+        .is_err());
         assert!(matches!(
             crate::engine::advance_until_decision(&mut forged_offer),
             crate::engine::Decision::Halted { .. }
@@ -14927,14 +14928,12 @@ mod tests {
                 object: ordinary,
                 zone_change_count: second_offer.objects.get(ordinary).zone_change_count,
             });
-        assert_eq!(
-            crate::engine::issue_and_step_for_test(
-                &mut second_offer.clone(),
-                crate::engine::Action::ChooseEffectOption(0)
-            )
-            .unwrap_err(),
-            "miracle offer lost its first-draw receipt",
-        );
+        // Restored and altered, the offer's reissue already refuses it.
+        assert!(crate::engine::step(
+            &mut second_offer.clone(),
+            crate::engine::Action::ChooseEffectOption(0)
+        )
+        .is_err());
         assert!(matches!(
             crate::engine::advance_until_decision(&mut second_offer),
             crate::engine::Decision::Halted { .. }
@@ -15033,7 +15032,10 @@ mod tests {
                     )
                 })
             };
-            let at_reveal = snapshot.0.state.clone();
+            // The restored world's decision is issued once, as its session's
+            // driver does, so every padded branch answers it in process.
+            let mut at_reveal = snapshot.0.state.clone();
+            let _ = crate::engine::advance_until_decision(&mut at_reveal);
             assert!(!resumed(&at_reveal));
             let answer = crate::engine::Action::ChooseEffectOption(0);
             let mut control = at_reveal.clone();

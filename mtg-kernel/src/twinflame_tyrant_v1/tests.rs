@@ -749,13 +749,16 @@ mod future_printed {
             let mut applied = control.clone();
             engine::issue_and_step_for_test(&mut applied, answer.clone()).unwrap();
             assert_ne!(shield(&applied), before);
+            // The shield menu is the driver's next decision: it is issued
+            // first, then the interval is padded to the bound.
             let mut crossed = control.clone();
+            let _ = engine::advance_until_decision(&mut crossed);
             let mut budget = crossed.engine.event_history.step_budget_v1();
             budget.steps = STEP_BOUND_V1;
             crossed.engine.event_history.set_step_budget_v1(budget);
             let history_len = crossed.engine.event_history.len();
             combat::take_drive_menus_v1();
-            engine::issue_and_step_for_test(&mut crossed, answer.clone()).unwrap();
+            engine::step(&mut crossed, answer.clone()).unwrap();
             assert_eq!(combat::take_drive_menus_v1(), 0);
             assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
             assert_eq!(crossed.engine.event_history.len(), history_len + 1);

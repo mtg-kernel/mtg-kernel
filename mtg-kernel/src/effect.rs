@@ -26503,16 +26503,14 @@ fn execute_in_departure_scope_v1(
                 {
                     // A transferred source can itself be a legal opponent permanent.
                     // Its initial exile also ends this exact source duration.
-                    // A crossing there stops this effect at once.
-                    if return_cards_exiled_until_source_leaves(
+                    // This is the effect's last step, so a crossing there
+                    // already ends it; the enclosing boundary settles it.
+                    return_cards_exiled_until_source_leaves(
                         state,
                         ctx.source,
                         source_contract.zone_change_count,
                     )
-                    .is_err()
-                    {
-                        return;
-                    }
+                    .defer_crossing_v1();
                 }
             }
         }

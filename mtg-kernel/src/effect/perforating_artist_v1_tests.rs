@@ -141,10 +141,14 @@ fn genuine_v64_raid_sacrifice_discard_privacy_and_answered_restore_both_seats() 
                 assert_eq!(public::capture(&hidden_world, actor).unwrap(), hidden);
                 assert_ne!(public::capture(&hidden_world, payer).unwrap(), shown);
                 if mode == 1 {
-                    engine::issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(Target::Object(card)))
-                        .unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseEffectTarget(Target::Object(card)),
+                    )
+                    .unwrap();
                 } else {
-                    engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection)
+                        .unwrap();
                 }
             }
             let mut copy = restored(&state);
@@ -233,7 +237,8 @@ fn genuine_v64_paid_control_response_keeps_original_raid_controller_and_public_r
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(artist)))
         );
-        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(artist))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(artist)))
+            .unwrap();
         let mut copy = restored(&state);
         for game in [&mut state, &mut copy] {
             resolve_response(game, employment);
@@ -264,7 +269,11 @@ fn genuine_v64_paid_control_response_keeps_original_raid_controller_and_public_r
                 .unwrap()
                 .iter()
                 .any(|r| r.object == artist.0 && r.controller == payer.into()));
-            engine::issue_and_step_for_test(game, Action::ChooseEffectTarget(Target::Object(artist))).unwrap();
+            engine::issue_and_step_for_test(
+                game,
+                Action::ChooseEffectTarget(Target::Object(artist)),
+            )
+            .unwrap();
             drain(game);
             assert_eq!(game.objects.get(artist).zone, Zone::Graveyard);
             assert!(game.players[actor.index()].graveyard.contains(&artist));
@@ -498,9 +507,11 @@ fn genuine_non_target_nonland_roster_includes_hexproof_and_excludes_paid_animate
         assert!(!legal.contains(&Target::Object(land)));
         assert!(!legal.contains(&Target::Object(artist)));
         let before = serde_json::to_vec(&state).unwrap();
-        assert!(
-            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(Target::Object(land))).is_err()
-        );
+        assert!(engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(land))
+        )
+        .is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         engine::issue_and_step_for_test(
             &mut state,
@@ -537,7 +548,8 @@ fn genuine_paid_flash_control_response_keeps_captured_payer_and_allows_source_sa
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(artist)))
         );
-        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(artist))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(artist)))
+            .unwrap();
         let mut response_restore = restored(&state);
         for game in [&mut state, &mut response_restore] {
             resolve_response(game, employment);
@@ -545,7 +557,11 @@ fn genuine_paid_flash_control_response_keeps_captured_payer_and_allows_source_sa
             assert_eq!(game.objects.get(artist).owner, actor);
             assert_eq!(game.stack.last(), Some(&original));
             assert!(payment(game, payer).contains(&Target::Object(artist)));
-            engine::issue_and_step_for_test(game, Action::ChooseEffectTarget(Target::Object(artist))).unwrap();
+            engine::issue_and_step_for_test(
+                game,
+                Action::ChooseEffectTarget(Target::Object(artist)),
+            )
+            .unwrap();
         }
         assert_same(&state, &response_restore);
         let mut answer_restore = restored(&state);
@@ -598,11 +614,13 @@ fn genuine_no_attack_and_paid_source_departure_reentry_preserve_original_trigger
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(artist)))
         );
-        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(artist))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(artist)))
+            .unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(other)))
         );
-        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(other))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(other)))
+            .unwrap();
         resolve_response(&mut state, bounce);
         assert_eq!(state.objects.get(artist).zone, Zone::Hand);
         priority(&mut state, actor);
@@ -627,7 +645,11 @@ fn genuine_no_attack_and_paid_source_departure_reentry_preserve_original_trigger
         );
         let mut copy = restored(&state);
         for game in [&mut state, &mut copy] {
-            engine::issue_and_step_for_test(game, Action::ChooseEffectTarget(Target::Object(victim))).unwrap();
+            engine::issue_and_step_for_test(
+                game,
+                Action::ChooseEffectTarget(Target::Object(victim)),
+            )
+            .unwrap();
             drain(game);
             assert_eq!(game.objects.get(artist).zone, Zone::Battlefield);
             assert_eq!(game.objects.get(victim).zone, Zone::Graveyard);
@@ -826,7 +848,8 @@ fn genuine_paid_fiery_sacrifice_replacement_and_discard_madness_keep_cost_paid_b
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(victim)))
         );
-        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(victim)))
+            .unwrap();
         assert!(matches!(
             next(&mut state),
             Decision::ChooseTargets {
@@ -876,7 +899,8 @@ fn genuine_paid_fiery_sacrifice_replacement_and_discard_madness_keep_cost_paid_b
                     assert!(game.engine.pending_effect.is_none());
                     assert_eq!(game.objects.get(temper).zone, Zone::Exile);
                     offered = true;
-                    engine::issue_and_step_for_test(game, Action::ChooseMadnessCast(false)).unwrap();
+                    engine::issue_and_step_for_test(game, Action::ChooseMadnessCast(false))
+                        .unwrap();
                     break;
                 }
                 quiet(game, decision);
