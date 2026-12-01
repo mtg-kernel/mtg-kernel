@@ -9457,8 +9457,10 @@ fn animate_dead_receipt_then_graveyard() -> (GameState, ObjectId, ObjectId, u32)
 /// `state` as a snapshot whose first copy-producer receipt claims `by`
 /// generations earlier than its evidenced entry.
 fn earlier_receipt(state: &GameState, by: u64) -> serde_json::Value {
-    let mut forged = serde_json::to_value(state).unwrap();
-    let history = forged["engine"]["event_history"].as_array_mut().unwrap();
+    let mut mismatched = serde_json::to_value(state).unwrap();
+    let history = mismatched["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap();
     let at = history
         .iter()
         .position(|event| event.get("CopyProducerAbilityPublishedV1").is_some())
@@ -9466,7 +9468,7 @@ fn earlier_receipt(state: &GameState, by: u64) -> serde_json::Value {
     let counted = &mut history[at]["CopyProducerAbilityPublishedV1"]["publication"]["source"]
         ["zone_change_count"];
     *counted = serde_json::json!(counted.as_u64().unwrap() - by);
-    forged
+    mismatched
 }
 
 /// Every action the next priority decision offers applies.
@@ -9559,18 +9561,18 @@ fn a_first_animate_dead_cast_from_the_graveyard_publishes_one_receipt() {
     every_priority_action_applies(&mut state);
 }
 
-/// Native movement evidence only authenticates real moves: a forged
+/// Native movement evidence only validates real moves: a mismatched
 /// receipt, a Draw event with no draw and an unevidenced incarnation change
 /// are all refused before the action applies.
 #[test]
-fn animate_dead_receipts_refuse_forged_or_unevidenced_incarnations() {
+fn animate_dead_receipts_refuse_mismatched_or_unevidenced_incarnations() {
     let (state, animate, _, _) = animate_dead_receipt_then_graveyard();
     let mut genuine = roundtrip_snapshot(&state);
     act(&mut genuine, Action::Pass);
 
     assert_copy_restore_refused(earlier_receipt(&state, 1), Action::Pass);
 
-    let fabricated_draw = || {
+    let invented_draw = || {
         let mut drawn = state.clone();
         drawn
             .engine
@@ -9581,16 +9583,16 @@ fn animate_dead_receipts_refuse_forged_or_unevidenced_incarnations() {
             });
         drawn
     };
-    let mut drawn = fabricated_draw();
+    let mut drawn = invented_draw();
     let before = drawn.state_hash();
     assert!(engine::step(&mut drawn, Action::Pass).is_err());
     assert_eq!(before, drawn.state_hash());
 
-    // Both together: the earlier generation and the fabricated draw raise
+    // Both together: the earlier generation and the invented draw raise
     // both sides of the count by one, but no draw can leave the graveyard.
-    assert_copy_restore_refused(earlier_receipt(&fabricated_draw(), 1), Action::Pass);
+    assert_copy_restore_refused(earlier_receipt(&invented_draw(), 1), Action::Pass);
 
-    // A fabricated abort that keeps the Aura's actual graveyard zone and
+    // An invented abort that keeps the Aura's actual graveyard zone and
     // generation, with a receipt two generations early: its native producer
     // needs a live stack payment reference, which this state lacks.
     let mut aborted = state.clone();
@@ -9614,7 +9616,7 @@ fn animate_dead_receipts_refuse_forged_or_unevidenced_incarnations() {
 }
 
 /// A native draw takes the card from the drawing player's library: a draw of
-/// P0's Aura attributed to P1 does not authenticate its receipt.
+/// P0's Aura attributed to P1 does not validate its receipt.
 #[test]
 fn animate_dead_receipts_refuse_a_draw_by_the_wrong_player() {
     let (mut state, animate, _, _) = animate_dead_receipt_then_graveyard();
@@ -9641,7 +9643,7 @@ fn animate_dead_receipts_refuse_a_draw_by_the_wrong_player() {
 }
 
 /// A finalized cast is bound to its published cast identity: an identity
-/// naming another origin zone does not authenticate the receipt.
+/// naming another origin zone does not validate the receipt.
 #[test]
 fn animate_dead_receipts_refuse_a_cast_identity_from_another_zone() {
     let (mut state, animate, angler, _) = animate_dead_receipt_then_graveyard();
@@ -9719,10 +9721,10 @@ fn animate_dead_receipt_survives_its_aura_phasing_out_and_in() {
 
 /// The entry generation is bound to the entry's own cast identity, which
 /// names the stack incarnation directly before it. A receipt claiming an
-/// earlier entry is refused even when fabricated moves make up the
+/// earlier entry is refused even when invented moves make up the
 /// difference with a continuous chain that ends in the live zone.
 #[test]
-fn animate_dead_receipts_refuse_an_early_entry_that_fabricated_moves_explain() {
+fn animate_dead_receipts_refuse_an_early_entry_that_invented_moves_explain() {
     let (mut state, animate, _, entered) = animate_dead_receipt_then_graveyard();
     mtg_kernel::event::propose_and_commit(
         &mut state,
@@ -9732,12 +9734,12 @@ fn animate_dead_receipts_refuse_an_early_entry_that_fabricated_moves_explain() {
     let mut genuine = roundtrip_snapshot(&state);
     act(&mut genuine, Action::Pass);
 
-    let fabricated = |moves: Vec<mtg_kernel::event::CommittedEvent>| {
-        let mut forged = state.clone();
+    let invented = |moves: Vec<mtg_kernel::event::CommittedEvent>| {
+        let mut changed = state.clone();
         for event in moves {
-            forged.engine.event_history.push(event);
+            changed.engine.event_history.push(event);
         }
-        forged
+        changed
     };
     let zone_change = |from: Zone, to: Zone| mtg_kernel::event::CommittedEvent::ZoneChange {
         object: animate,
@@ -9746,7 +9748,7 @@ fn animate_dead_receipts_refuse_an_early_entry_that_fabricated_moves_explain() {
         controller_before: P0,
     };
     // An owner draw and a return to the library: two more generations.
-    let drawn_and_returned = fabricated(vec![
+    let drawn_and_returned = invented(vec![
         mtg_kernel::event::CommittedEvent::Draw {
             player: P0,
             object: Some(animate),
@@ -9755,7 +9757,7 @@ fn animate_dead_receipts_refuse_an_early_entry_that_fabricated_moves_explain() {
     ]);
     assert_copy_restore_refused(earlier_receipt(&drawn_and_returned, 2), Action::Pass);
     // A move that stays in the library: one more generation.
-    let stayed = fabricated(vec![zone_change(Zone::Library, Zone::Library)]);
+    let stayed = invented(vec![zone_change(Zone::Library, Zone::Library)]);
     assert_copy_restore_refused(earlier_receipt(&stayed, 1), Action::Pass);
 }
 
