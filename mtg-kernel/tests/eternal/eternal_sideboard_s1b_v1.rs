@@ -9797,10 +9797,34 @@ fn animate_dead_receipts_refuse_a_battlefield_to_battlefield_first_move() {
 
 /// After a genuine departure, a cast identity and a receipt moved one
 /// generation earlier together still agree with each other, but the card's
-/// live incarnation counts one more move than the history holds.
+/// live incarnation counts one more move than the history holds. The Aura is
+/// drawn before its cast, so its cast origin generation is above zero.
 #[test]
 fn animate_dead_receipts_refuse_a_cast_identity_shifted_with_its_receipt() {
-    let (state, animate, _, _) = animate_dead_receipt_then_graveyard();
+    let mut state = islands();
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    let animate = put(&mut state, P0, "Animate Dead", Zone::Hand);
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
+    );
+    assert_eq!(state.players[0].library[0], animate, "on top");
+    mtg_kernel::event::propose_and_commit(&mut state, mtg_kernel::event::ProposedEvent::draw(P0));
+    assert_eq!(zone(&state, animate), Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 1);
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Graveyard),
+    );
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Graveyard);
+    let mut genuine = roundtrip_snapshot(&state);
+    act(&mut genuine, Action::Pass);
+
     let mut shifted = earlier_receipt(&state, 1);
     let object = serde_json::to_value(animate).unwrap();
     let identity = shifted["engine"]["event_history"]
@@ -9811,7 +9835,8 @@ fn animate_dead_receipts_refuse_a_cast_identity_shifted_with_its_receipt() {
         .unwrap();
     for field in ["origin_zone_change_count", "stack_zone_change_count"] {
         let generation = &mut identity["PublishedCastIdentityV1"]["receipt"][field];
-        *generation = serde_json::json!(generation.as_u64().unwrap() - 1);
+        let earlier = generation.as_u64().and_then(|value| value.checked_sub(1));
+        *generation = serde_json::json!(earlier.expect("a positive cast generation"));
     }
     assert_copy_restore_refused(shifted, Action::Pass);
 }
