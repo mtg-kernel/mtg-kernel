@@ -525,6 +525,7 @@ pub(super) fn measure_v1(
             batch,
             threads,
             Some(std::env::var("MTG_ARCHIVED_LEARNER_AFTER_SHA").map_err(err)?),
+            None,
         );
     }
     let floor = options.relative_floor;
@@ -1011,6 +1012,92 @@ fn describe_v2_difference_v1<D: NetDimsV1>(
     )
 }
 
+/// 2^-130, a subnormal: the W3 subnormal fixture's scale.
+#[cfg(feature = "gpu-exact-v1")]
+const SUBNORMAL_SCALE_BITS_V1: u32 = 0x0008_0000;
+
+#[cfg(feature = "gpu-exact-v1")]
+fn subnormal_count_v1(values: &[f32]) -> usize {
+    values.iter().filter(|value| value.is_subnormal()).count()
+}
+
+/// The W3 subnormal fixture (`MTG_ARCHIVED_SUBNORMAL_FIXTURE=1`): the
+/// predecessor's parameters and both moments multiplied by 2^-130 on the host
+/// (round to nearest, gradual underflow) for the whole first edge-encoder
+/// layer and every third element of every other tensor except the gauge's
+/// scorer bias. Activations after that layer are subnormal, so the next
+/// layer's weight-gradient products and their leaf and tree partial sums are
+/// too, and the forward, input-gradient and Adam paths mix subnormal and
+/// normal operands. Both arms start from the same scaled bits.
+#[cfg(feature = "gpu-exact-v1")]
+fn apply_subnormal_fixture_v1<D: NetDimsV1>(
+    state: &mut NativePolicyValueTrainStateDimsV1<D>,
+) -> Result<Value, String> {
+    let scale = f32::from_bits(SUBNORMAL_SCALE_BITS_V1);
+    let mut snapshot = state.snapshot_dims_v1().map_err(err)?;
+    let mut counts = serde_json::Map::new();
+    for (label, section) in [
+        ("parameters", &mut snapshot.parameters),
+        ("first_moments", &mut snapshot.first_moments),
+        ("second_moments", &mut snapshot.second_moments),
+    ] {
+        let mut subnormal = 0usize;
+        for tensor in section.iter_mut() {
+            if tensor.name == "scorer.2.bias" {
+                continue;
+            }
+            let whole = tensor.name.starts_with("edge_encoder.0.");
+            for (index, value) in tensor.values.iter_mut().enumerate() {
+                if whole || index % 3 == 0 {
+                    *value *= scale;
+                }
+            }
+            subnormal += subnormal_count_v1(&tensor.values);
+        }
+        counts.insert(label.into(), serde_json::json!(subnormal));
+    }
+    state.replace_snapshot_dims_v1(&snapshot).map_err(err)?;
+    Ok(serde_json::json!({
+        "scale_bits": format!("{SUBNORMAL_SCALE_BITS_V1:#010x}"),
+        "whole_layer": "edge_encoder.0",
+        "every_third_element": "every other tensor except scorer.2.bias",
+        "predecessor_subnormal_elements": counts,
+        "fixture_state_sha256": hex(&state.state_sha256_dims_v1().map_err(err)?),
+    }))
+}
+
+/// Subnormal elements of one v2 step's raw gradient (per tensor, nonzero
+/// counts only) and of the state after Adam.
+#[cfg(feature = "gpu-exact-v1")]
+fn subnormal_census_v1<D: NetDimsV1>(
+    result: &NativePolicyTrainStepResultV1,
+    after: &NativePolicyValueTrainStateDimsV1<D>,
+) -> Result<Value, String> {
+    let mut gradient = serde_json::Map::new();
+    for tensor in &result.gradients {
+        let count = subnormal_count_v1(&tensor.values);
+        if count > 0 {
+            gradient.insert(tensor.name.into(), serde_json::json!(count));
+        }
+    }
+    let tensors = after.tensors_dims_v1().map_err(err)?;
+    let sum = |part: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
+        part.iter().map(|tensor| subnormal_count_v1(tensor.values)).sum::<usize>()
+    };
+    Ok(serde_json::json!({
+        "raw_gradient_by_tensor": gradient,
+        "parameters": sum(&tensors.parameters),
+        "first_moments": sum(&tensors.first_moments),
+        "second_moments": sum(&tensors.second_moments),
+    }))
+}
+
+/// A v2 successor's checkpoint encodings (W3), from the caller that knows
+/// the concrete state type.
+#[cfg(feature = "gpu-exact-v1")]
+pub(super) type SuccessorEncodingsV1<'a, D> =
+    &'a dyn Fn(&NativePolicyValueTrainStateDimsV1<D>) -> Result<Value, String>;
+
 /// Per-arm CPU sets (`MTG_ARCHIVED_ARM_CPUS`, for example
 /// `cpu_v2_portable=0-1,14-23;gpu_v2_batched=4-5`): each arm's step runs
 /// with the calling thread (and so every worker it spawns) on its own set,
@@ -1087,6 +1174,7 @@ fn measure_archived_v1<D: NetDimsV1>(
     batch: PreparedBatchV1,
     threads: usize,
     expected_after: Option<String>,
+    encodings: Option<SuccessorEncodingsV1<'_, D>>,
 ) -> Result<Value, String>
 where
     D::Net: ArchiveScorerV1,
@@ -1110,11 +1198,34 @@ where
         before == batch.before_state_sha256,
         "portable learner clone changed the predecessor bits",
     )?;
+    // W3 subnormal fixture: both v2 arms start from the scaled predecessor,
+    // and its scorer witnesses come from the scaled parameters.
+    let subnormal = std::env::var_os("MTG_ARCHIVED_SUBNORMAL_FIXTURE").is_some();
+    let mut fixture_platform = None;
+    let subnormal_fixture = if subnormal {
+        ensure(
+            expected_after.is_none(),
+            "the subnormal fixture is not an archived update's successor",
+        )?;
+        let mut platform = state.clone();
+        let report = apply_subnormal_fixture_v1(&mut platform)?;
+        portable = platform.clone();
+        portable.set_training_math_dims_v1(TrainingMathV1::PortableV1);
+        fixture_platform = Some(platform);
+        report
+    } else {
+        Value::Null
+    };
     // The behavior replay above used the original archive. Portable math has
     // its own scorer witnesses, generated by the independent inference
     // forward on the same encoded views and the same parameter bits.
     let witness_start = std::time::Instant::now();
-    let witnesses = score_witnesses_v1(state, generation, groups, TrainingMathV1::PortableV1)?;
+    let witnesses = score_witnesses_v1(
+        fixture_platform.as_ref().unwrap_or(state),
+        generation,
+        groups,
+        TrainingMathV1::PortableV1,
+    )?;
     let portable_rows = bind_witness_rows_v1(groups, &witnesses);
     let portable_groups = bind_witness_groups_v1(groups, &portable_rows);
     let witness_seconds = witness_start.elapsed().as_secs_f64();
@@ -1150,6 +1261,10 @@ where
     ensure(
         !arms.contains(&2) || arithmetic_v2_receipt().is_some(),
         "gpu_v2_portable needs --gpu-arithmetic-v2",
+    )?;
+    ensure(
+        !subnormal || !arms.contains(&0),
+        "the subnormal fixture compares v2 arms only",
     )?;
     ensure(
         !arms.contains(&3) || crate::gpu_exact_v1::batched_v2_receipt().is_some(),
@@ -1260,11 +1375,20 @@ where
         let (result, after, seconds, capture) = stepped?;
         let verify = std::time::Instant::now();
         let sha = hex(&after.state_sha256_dims_v1().map_err(err)?);
-        let digests = if arm == 0 {
+        let mut digests = if arm == 0 {
             Value::Null
         } else {
             bitwise_digests_v1(&result, &capture, &after)?
         };
+        // Part of the digests, so every v2 arm and repeat must agree on them.
+        if arm != 0 {
+            if subnormal {
+                digests["subnormal_census"] = subnormal_census_v1(&result, &after)?;
+            }
+            if let Some(encode) = encodings {
+                digests["checkpoint_encodings"] = encode(&after)?;
+            }
+        }
         if arm == 0 {
             if let Some(expected) = &v1_reference {
                 ensure(&sha == expected, "CPU v1 successor differs from reference")?;
@@ -1353,6 +1477,7 @@ where
         "arms": arm_names,
         "v2_bitwise_digests": v2_digests,
         "batched_split_refusal": split_refusal,
+        "subnormal_fixture": subnormal_fixture,
         "cuda": cuda,
         "batched": batched,
         "samples": samples,

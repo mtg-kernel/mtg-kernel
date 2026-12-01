@@ -1174,6 +1174,8 @@ pub(crate) struct BatchedDeviceV2 {
     last_spans: serde_json::Value,
     /// Qualification witnesses of the passes run while armed.
     witness: Option<Vec<String>>,
+    /// Every device buffer of the last allocation, counted (W3 bound).
+    allocation: Option<serde_json::Value>,
 }
 
 static DEVICE: OnceLock<Mutex<BatchedDeviceV2>> = OnceLock::new();
@@ -1240,6 +1242,7 @@ pub fn install(ordinal: usize) -> Result<(), String> {
         pinned_staging: true,
         last_spans: serde_json::Value::Null,
         witness: None,
+        allocation: None,
     };
     DEVICE
         .set(Mutex::new(device))
@@ -1280,6 +1283,7 @@ pub fn receipt() -> Option<serde_json::Value> {
         "pinned_staging": device.pinned_staging,
         "chunk_leaves": device.work.as_ref().map(|w| w.chunk_leaves),
         "device_buffer_bytes": device.work.as_ref().map(|w| w.bytes),
+        "allocation": device.allocation,
         "updates": c.updates, "passes": c.passes, "chunks": c.chunks,
         "state_uploads": c.state_uploads, "host_to_device_bytes": c.h2d_bytes,
         "device_to_host_bytes": c.d2h_bytes, "cpu_resolutions": c.cpu_resolutions,
@@ -1564,6 +1568,27 @@ impl BatchedDeviceV2 {
         let work = self.work.as_ref().expect("allocated");
         self.pinned_staging = work.stage_floats.iter().all(|b| b.pinned)
             && work.stage_ints.iter().all(|b| b.pinned);
+        // Every device allocation this device makes, by kind: the work
+        // buffers' floats (`device_buffer_bytes`), their two integer staging
+        // buffers, the nonfinite flags, the resident predecessor (counted
+        // twice: a new one is uploaded before the old one is released) and
+        // the tanh proof's counters.
+        let int_bytes = 2 * 4 * work.max_ints.max(1);
+        let flag_bytes = 4 * work.cap.s.max(1);
+        let resident_bytes = 2 * 4 * 3 * net.total;
+        let proof_bytes = 2 * 4;
+        self.allocation = Some(serde_json::json!({
+            "cap": {"s": work.cap.s, "no": work.cap.no, "ne": work.cap.ne, "nr": work.cap.nr, "na": work.cap.na},
+            "max_ints": work.max_ints,
+            "chunk_leaves": work.chunk_leaves,
+            "roots_cap": work.roots_cap,
+            "float_work_bytes": work.bytes,
+            "int_staging_bytes": int_bytes,
+            "nonfinite_flag_bytes": flag_bytes,
+            "resident_state_bytes_twice": resident_bytes,
+            "tanh_proof_bytes": proof_bytes,
+            "all_device_buffer_bytes": work.bytes + int_bytes + flag_bytes + resident_bytes + proof_bytes,
+        }));
         Ok(())
     }
 

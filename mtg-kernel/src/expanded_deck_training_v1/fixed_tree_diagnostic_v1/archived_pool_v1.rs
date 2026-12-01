@@ -278,9 +278,15 @@ pub fn diagnose_archive_pool_v1(
     )?;
     ensure(!active_v1(), "nested archive pool")?;
     ARCHIVE_CAPTURE.set(Some(Capture::default()));
+    let mut predecessor_checkpoint = None;
     let outcome = (|| -> Result<(), String> {
         for pin in &plan.updates {
             let command = checked_command_v1(pin)?;
+            if predecessor_checkpoint.is_none() {
+                if let ExpandedTrainingCommandV1::Update { source, .. } = &command {
+                    predecessor_checkpoint = source.checkpoint.clone();
+                }
+            }
             ARCHIVE_CAPTURE.with_borrow_mut(|capture| {
                 capture.as_mut().expect("active").expected = Some((
                     pin.before_state_sha256.clone(),
@@ -322,6 +328,8 @@ pub fn diagnose_archive_pool_v1(
             baseline_bits: group.baseline_bits,
         })
         .collect();
+    // W3: both checkpoint encodings of every v2 successor, when asked for.
+    let encodings = std::env::var_os("MTG_ARCHIVED_CHECKPOINT_ENCODINGS").is_some();
     let mut result = if let Some(pin) = plan.wide_state {
         ensure(pin.path.is_absolute(), "wide state path must be absolute")?;
         let bytes = std::fs::read(&pin.path).map_err(err)?;
@@ -339,6 +347,19 @@ pub fn diagnose_archive_pool_v1(
         // Set the CPU reference arithmetic on the copy only. The pinned
         // encoded container has already passed its original version check.
         wide.set_training_math_dims_v1(TrainingMathV1::PlatformLibm);
+        let encode_wide = |after: &crate::native_policy_train_step_v1::NativePolicyValueTrainStateWideV1|
+         -> Result<Value, String> {
+            let bytes = crate::expanded_deck_training_v1::w_learner_v1::encode_w_state_v1(after)?;
+            let decoded = crate::expanded_deck_training_v1::w_learner_v1::decode_w_state_v1(&bytes)?;
+            ensure(
+                decoded.state_sha256_dims_v1().map_err(err)? == after.state_sha256_dims_v1().map_err(err)?,
+                "wide container round trip differs",
+            )?;
+            Ok(serde_json::json!({
+                "w128_container_sha256": format!("{:x}", Sha256::digest(&bytes)),
+                "w128_container_bytes": bytes.len(),
+            }))
+        };
         let mut report = time_pooled_v1(
             &wide,
             anchor.generation,
@@ -356,7 +377,14 @@ pub fn diagnose_archive_pool_v1(
                 behavior_replay_seconds,
             },
             None,
+            encodings.then_some(&encode_wide as SuccessorEncodingsV1<'_, _>),
         )?;
+        if encodings {
+            report["checkpoint_encodings"] = serde_json::json!({
+                "predecessor": {"archived_encoding": "w128-container", "sha256": pin.sha256},
+                "successor": "the wide learner's container (encode_w_state_v1), decoded back to the same state digest",
+            });
+        }
         report["width_128_anchor"] = serde_json::json!({
             "container_sha256": pin.sha256, "state_sha256": pin.state_sha256,
             "scope": "existing wide checkpoint fixture, original archive rows and frozen v1 targets",
@@ -365,7 +393,21 @@ pub fn diagnose_archive_pool_v1(
     } else {
         let v1_expected =
             (plan.updates.len() == 1).then(|| plan.updates[0].after_state_sha256.clone());
-        time_pooled_v1(
+        let (record, predecessor) = if encodings {
+            let pin = predecessor_checkpoint.ok_or("the first archived update has no checkpoint")?;
+            let (record, report) = predecessor_encodings_v1(&pin)?;
+            ensure(
+                record.state_sha256 == anchor.before_state_sha256,
+                "predecessor checkpoint is not the pooled predecessor",
+            )?;
+            (Some(record), report)
+        } else {
+            (None, Value::Null)
+        };
+        let encode_net8 = |after: &NativePolicyValueTrainStateV1| -> Result<Value, String> {
+            successor_encodings_v1(record.as_ref().expect("encodings asked for"), after)
+        };
+        let mut report = time_pooled_v1(
             &anchor.state,
             anchor.generation,
             &archived_groups,
@@ -382,11 +424,105 @@ pub fn diagnose_archive_pool_v1(
                 behavior_replay_seconds,
             },
             v1_expected,
-        )?
+            record.is_some().then_some(&encode_net8 as SuccessorEncodingsV1<'_, _>),
+        )?;
+        if encodings {
+            report["checkpoint_encodings"] = serde_json::json!({
+                "predecessor": predecessor,
+                "successor": "the predecessor's record with the successor's tensors, Adam step, anchor, state digest and math: v1 JSON and the v2 container; the container exports exactly the v1 bytes and decodes",
+            });
+        }
+        report
     };
     result["source_tapes"] = serde_json::json!(tape_results);
     result["pooled_common_predecessor"] = serde_json::json!(plan.updates.len() > 1);
     Ok(result)
+}
+
+/// The first archived update's checkpoint in both encodings: its archived
+/// bytes, and the other encoding by the production converter (v1 JSON to
+/// container) or export (container to v1 JSON). Both must decode to the same
+/// checkpoint.
+fn predecessor_encodings_v1(pin: &PinnedFileV1) -> Result<(ExpandedCheckpointV1, Value), String> {
+    use crate::expanded_deck_training_v1::checkpoint_container_v1 as container;
+    let bytes = std::fs::read(&pin.path).map_err(err)?;
+    ensure(
+        format!("{:x}", Sha256::digest(&bytes)) == pin.sha256,
+        "predecessor checkpoint pin differs",
+    )?;
+    let opened = crate::expanded_deck_training_v1::record_envelope_v1::open_v1(&bytes, MAX_FILE_BYTES)?;
+    let archived_container = container::is_container_v1(&opened);
+    let (json, packed) = if archived_container {
+        (container::export_v1(&opened)?, opened.to_vec())
+    } else {
+        (opened.to_vec(), container::convert_v1_bytes(&opened)?)
+    };
+    let from_json: ExpandedCheckpointV1 = serde_json::from_slice(&json).map_err(err)?;
+    let from_container = container::decode_v1(&packed)?;
+    ensure(
+        serde_json::to_vec(&from_json).map_err(err)? == serde_json::to_vec(&from_container).map_err(err)?,
+        "the predecessor's two encodings decode differently",
+    )?;
+    let record = container::parse_checkpoint_v1(&bytes)?;
+    ensure(
+        serde_json::to_vec(&record).map_err(err)? == serde_json::to_vec(&from_json).map_err(err)?,
+        "the archived predecessor differs from its encodings",
+    )?;
+    let report = serde_json::json!({
+        "archived_encoding": if archived_container { "v2-container" } else { "v1-json" },
+        "sealed": &*opened != bytes.as_slice(),
+        "file_sha256": pin.sha256,
+        "v1_json_sha256": format!("{:x}", Sha256::digest(&json)),
+        "v2_container_sha256": format!("{:x}", Sha256::digest(&packed)),
+        "state_sha256": record.state_sha256,
+    });
+    Ok((record, report))
+}
+
+/// A v2 successor in both encodings: the predecessor's record with the
+/// successor's tensors, Adam step, anchor, state digest and math, written as
+/// v1 JSON (the bytes `publish_json` writes) and as the v2 container, which
+/// must export exactly the v1 bytes and decode.
+fn successor_encodings_v1(
+    record: &ExpandedCheckpointV1,
+    after: &NativePolicyValueTrainStateV1,
+) -> Result<Value, String> {
+    use crate::expanded_deck_training_v1::checkpoint_container_v1 as container;
+    let tensors = after.tensors_dims_v1().map_err(err)?;
+    let bits = |part: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
+        part.iter()
+            .map(|tensor| ParameterBitsV1 {
+                name: tensor.name.to_owned(),
+                shape: tensor.shape.clone(),
+                values: tensor.values.iter().map(|value| value.to_bits()).collect(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut successor = record.clone();
+    successor.parameters = bits(&tensors.parameters);
+    successor.first_moments = bits(&tensors.first_moments);
+    successor.second_moments = bits(&tensors.second_moments);
+    successor.adam_step = tensors.adam_step;
+    successor.scorer_bias_anchor_bits = tensors.scorer_bias_anchor_bits;
+    successor.state_sha256 = hex(&after.state_sha256_dims_v1().map_err(err)?);
+    successor.training_math = after.training_math_dims_v1();
+    let json = serde_json::to_vec(&successor).map_err(err)?;
+    let packed = container::encode_v1(&successor)?;
+    ensure(
+        container::export_v1(&packed)? == json,
+        "the successor's container does not export its v1 bytes",
+    )?;
+    let decoded = container::decode_v1(&packed)?;
+    ensure(
+        decoded.state_sha256 == successor.state_sha256 && decoded.adam_step == successor.adam_step,
+        "the successor's container round trip differs",
+    )?;
+    Ok(serde_json::json!({
+        "v1_json_sha256": format!("{:x}", Sha256::digest(&json)),
+        "v1_json_bytes": json.len(),
+        "v2_container_sha256": format!("{:x}", Sha256::digest(&packed)),
+        "v2_container_bytes": packed.len(),
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -401,6 +537,7 @@ fn time_pooled_v1<D: NetDimsV1>(
     options: &FixedTreeDiagnosticOptionsV1,
     batch: PreparedBatchV1,
     expected: Option<String>,
+    encodings: Option<SuccessorEncodingsV1<'_, D>>,
 ) -> Result<Value, String>
 where
     D::Net: ArchiveScorerV1,
@@ -434,6 +571,7 @@ where
         batch,
         options.threads.unwrap_or(1),
         expected,
+        encodings,
     )?;
     if let Some(witness) = common_v1 {
         result["pooled_v1_witness_sha256"] = serde_json::json!(witness.sha256);
