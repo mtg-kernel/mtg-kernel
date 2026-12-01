@@ -127,75 +127,104 @@ fn timing_key(key: &str) -> bool {
         .any(|part| key.contains(part))
 }
 
-/// Strips timing members, and replaces the digest of every pin to a file
-/// inside the run (each of those files is compared itself).
-fn normalize_json(value: &mut Value, run: &str) {
+/// Strips timing members; in every string, replaces the run directory (in
+/// either its plain or its canonical `\\?\` form) by `<RUN>`; and replaces the
+/// digest of every pin to a file inside the run by `*` (each of those files
+/// is compared itself, so a digest that differs only through an embedded
+/// attempt path does not cascade).
+fn normalize_json(value: &mut Value, runs: &[String]) {
     match value {
-        Value::Object(map) => {
-            let is_pin = map.len() == 2 && map.contains_key("path") && map.contains_key("sha256");
-            if is_pin && map["path"].as_str().is_some_and(|p| p.starts_with(run)) {
-                map.insert("sha256".into(), json!("*"));
-                return;
-            }
-            map.retain(|key, _| !timing_key(key));
-            for item in map.values_mut() {
-                normalize_json(item, run);
+        Value::String(text) => {
+            for run in runs {
+                if text.contains(run.as_str()) {
+                    *text = text.replace(run.as_str(), "<RUN>");
+                }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| normalize_json(item, run)),
+        Value::Object(map) => {
+            map.retain(|key, _| !timing_key(key));
+            for item in map.values_mut() {
+                normalize_json(item, runs);
+            }
+            let is_pin = map.len() == 2 && map.contains_key("path") && map.contains_key("sha256");
+            if is_pin && map["path"].as_str().is_some_and(|p| p.starts_with("<RUN>")) {
+                map.insert("sha256".into(), json!("*"));
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| normalize_json(item, runs)),
         _ => {}
     }
 }
 
-/// The run directory as compared: completed attempts only (earlier,
-/// incomplete attempts are counted), attempt numbers replaced, staging
-/// files and the lock skipped, JSON documents normalized.
+/// The run directory as compared, independent of how many attempts an
+/// iteration took: every attempt's files are merged under `attempt-N`, the
+/// highest attempt's copy winning (a resumed iteration may reuse an earlier
+/// attempt's collection); attempt numbers and the run directory are
+/// normalized in names and contents; staging files, the lock and the
+/// driver's `restarts.log` (present only after a restart) are left out.
+/// Returns the files and the number of iterations that took more than one
+/// attempt.
 fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
-    let run_plain = directory.to_string_lossy().to_string();
-    let mut incomplete = 0usize;
-    let mut skip_prefixes = Vec::new();
-    let iterations = directory.join("iterations");
-    if iterations.is_dir() {
-        for iteration in fs::read_dir(&iterations).unwrap() {
-            let iteration = iteration.unwrap().path();
-            let mut attempts: Vec<PathBuf> = fs::read_dir(&iteration)
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("attempt-"))
-                .collect();
-            attempts.sort();
-            let complete = attempts
-                .iter()
-                .rposition(|a| a.join("update").join("update.json").is_file());
-            for (n, attempt) in attempts.iter().enumerate() {
-                if Some(n) != complete {
-                    incomplete += 1;
-                    skip_prefixes.push(attempt.strip_prefix(directory).unwrap().to_path_buf());
-                }
+    let mut runs = vec![directory.to_string_lossy().to_string()];
+    if let Ok(canonical) = directory.canonicalize() {
+        runs.insert(0, canonical.to_string_lossy().to_string());
+    }
+    let mut chosen: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+    let mut multi = std::collections::BTreeSet::new();
+    for (path, _) in files_under_v1(directory) {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name == "run.lock" || name == "restarts.log" || (name.starts_with('.') && name.contains(".stage")) {
+            continue;
+        }
+        let text = path.to_string_lossy().to_string();
+        let attempt = text
+            .find("attempt-")
+            .map(|i| text[i + 8..i + 14].to_owned())
+            .unwrap_or_default();
+        if let Some(i) = text.find("attempt-") {
+            if attempt != "000000" {
+                multi.insert(text[..i].to_owned());
+            }
+        }
+        let key = String::from_utf8(replace_attempt_numbers(text.as_bytes())).unwrap();
+        match chosen.get(&key) {
+            Some((existing, _)) if existing.as_str() >= attempt.as_str() => {}
+            _ => {
+                chosen.insert(key, (attempt, path));
             }
         }
     }
     let mut out = BTreeMap::new();
-    for (path, bytes) in files_under_v1(directory) {
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        if name == "run.lock" || (name.starts_with('.') && name.contains(".stage")) {
-            continue;
-        }
-        if skip_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
-            continue;
-        }
-        let key = String::from_utf8(replace_attempt_numbers(path.to_string_lossy().as_bytes())).unwrap();
-        let bytes = replace_attempt_numbers(&bytes);
+    for (key, (_, path)) in chosen {
+        let bytes = replace_attempt_numbers(&fs::read(directory.join(&path)).unwrap());
         let bytes = match serde_json::from_slice::<Value>(&bytes) {
-            Ok(mut value) if name.ends_with(".json") => {
-                normalize_json(&mut value, &run_plain);
+            Ok(mut value) if key.ends_with(".json") => {
+                normalize_json(&mut value, &runs);
                 serde_json::to_vec(&value).unwrap()
             }
-            _ => bytes,
+            _ => {
+                let mut bytes = bytes;
+                for run in &runs {
+                    let run = run.as_bytes();
+                    let mut next = Vec::with_capacity(bytes.len());
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if bytes[i..].starts_with(run) {
+                            next.extend_from_slice(b"<RUN>");
+                            i += run.len();
+                        } else {
+                            next.push(bytes[i]);
+                            i += 1;
+                        }
+                    }
+                    bytes = next;
+                }
+                bytes
+            }
         };
         out.insert(key, bytes);
     }
-    (out, incomplete)
+    (out, multi.len())
 }
 
 /// Every difference between two normalized runs, by file.
@@ -458,7 +487,8 @@ fn m1_resident_in_process_matrix() {
                     let identity = final_identity(result);
                     (
                         crashed && crashed_run.is_err() && differences.is_empty() && identity == gpu_identity,
-                        json!({"differences": differences, "incomplete_attempts": incomplete}),
+                        json!({"differences": differences, "restarted_iterations": incomplete,
+                            "identity_equal": identity == gpu_identity, "state_sha256": identity.0}),
                     )
                 }
                 Err(error) => (false, json!({"resume_error": error})),
