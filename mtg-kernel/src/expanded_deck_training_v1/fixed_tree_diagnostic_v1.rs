@@ -1099,6 +1099,10 @@ where
     let mut v1_reference = expected_after.clone();
     let mut v2_reference = None;
     let mut v2_digests: Option<Value> = None;
+    // Qualification witnesses (every leaf and tree node, per layer) of the
+    // first CPU v2 run and the first batched GPU run, when asked for.
+    let witness_dir = std::env::var_os("MTG_ARCHIVED_WITNESS_DIR").map(std::path::PathBuf::from);
+    let mut witnessed = [false; 4];
     // One full warm-up of each arm before the mirrored timing order.
     let warmups = arms.len();
     for (turn, arm) in arms
@@ -1130,11 +1134,35 @@ where
                 learning_rate,
             )
         };
+        let witness_this = witness_dir.is_some() && (arm == 1 || arm == 3) && !witnessed[arm];
+        if witness_this {
+            if arm == 1 {
+                crate::native_policy_train_step_v1::fixed_tree_witness_v1::install_v1();
+            } else {
+                crate::gpu_exact_v1::batched_v2::arm_witness()?;
+            }
+        }
         let (stepped, device_phases) = if arm >= 2 {
             archived_timing_v1::run(trace, run_step)?
         } else {
             (run_step(), Value::Null)
         };
+        if witness_this {
+            let lines = if arm == 1 {
+                crate::native_policy_train_step_v1::fixed_tree_witness_v1::take_v1()
+            } else {
+                crate::gpu_exact_v1::batched_v2::take_witness()
+            }
+            .unwrap_or_default();
+            let path = witness_dir
+                .as_ref()
+                .expect("witness directory")
+                .join(format!("{}.jsonl", labels[arm]));
+            let mut text = lines.join("\n");
+            text.push('\n');
+            std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
+            witnessed[arm] = true;
+        }
         let (result, after, seconds, capture) = stepped?;
         let verify = std::time::Instant::now();
         let sha = hex(&after.state_sha256_dims_v1().map_err(err)?);

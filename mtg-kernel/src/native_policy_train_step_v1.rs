@@ -111,8 +111,8 @@ pub(crate) use e_supported_policy_v1::{
     ESupportedPolicyInputV1, ESupportedPolicyRowV1, SoftTargetPolicyInputV1, SoftTargetPolicyRowV1,
 };
 pub(crate) use fixed_tree_backward_v1::{
-    fixed_tree_chunk_count_v1, FIXED_TREE_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1,
-    FIXED_TREE_CHUNK_ROWS_V1,
+    fixed_tree_chunk_count_v1, witness_v1 as fixed_tree_witness_v1,
+    FIXED_TREE_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1, FIXED_TREE_CHUNK_ROWS_V1,
 };
 pub(crate) use head_only_mask_v1::{
     HeadOnlyMaskV1, HEAD_ONLY_MASK_VERSION_V1, HEAD_ONLY_TRAINABLE_TENSORS_V1,

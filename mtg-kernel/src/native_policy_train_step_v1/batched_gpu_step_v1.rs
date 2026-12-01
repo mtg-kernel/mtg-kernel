@@ -476,6 +476,11 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             device
                 .ensure_state(&net, &parameter_slices, &first_slices, &second_slices)
                 .map_err(FailureV2::Backend)?;
+            // Every pass's buffers at once: no later pass may reallocate the
+            // buffer an earlier pass's root lives in.
+            device
+                .reserve(&net, &[main_views.as_slice(), announcement_views.as_slice()])
+                .map_err(FailureV2::Backend)?;
             let main_inputs = LossInputsV2 {
                 kind: main_kind,
                 rows: &main_rows,
@@ -490,19 +495,9 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                 london: settings.london.as_ref(),
                 priority: settings.priority.as_ref(),
             };
-            let end = device
-                .run_pass(&net, &config, &main_views, false, &mut |chunk| {
-                    host_loss_v2(&main_inputs, &mut main_state, chunk)
-                })
-                .map_err(FailureV2::Backend)?;
-            if end == PassEndV2::Stopped {
-                return Err(resolve(
-                    main_state
-                        .failure
-                        .take()
-                        .unwrap_or_else(|| "input validation".into()),
-                ));
-            }
+            // The announcement pass first, as the CPU step runs it: its root
+            // moves to the announcement buffer, and the main pass's root then
+            // stays where Adam reads it.
             if split {
                 let announcement_inputs = LossInputsV2 {
                     kind: PassKindV2::Announcement,
@@ -522,6 +517,19 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                             .unwrap_or_else(|| "input validation".into()),
                     ));
                 }
+            }
+            let end = device
+                .run_pass(&net, &config, &main_views, false, &mut |chunk| {
+                    host_loss_v2(&main_inputs, &mut main_state, chunk)
+                })
+                .map_err(FailureV2::Backend)?;
+            if end == PassEndV2::Stopped {
+                return Err(resolve(
+                    main_state
+                        .failure
+                        .take()
+                        .unwrap_or_else(|| "input validation".into()),
+                ));
             }
             Ok(())
         })

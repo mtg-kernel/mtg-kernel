@@ -367,6 +367,8 @@ fn accumulate_chunk_dims_v1<D: NetDimsV1>(
 struct TreeV1<'s> {
     shape: &'s NodeShapeV1,
     chunks: usize,
+    /// The pass, for qualification witnesses only.
+    pass: &'static str,
     /// Finished nodes whose partner is not finished yet, by level and index.
     waiting: Mutex<BTreeMap<(u32, usize), NodeSumV1>>,
     /// Nodes whose sums moved into their left sibling, kept for reuse.
@@ -375,10 +377,11 @@ struct TreeV1<'s> {
 }
 
 impl<'s> TreeV1<'s> {
-    fn new_v1(shape: &'s NodeShapeV1, chunks: usize) -> Self {
+    fn new_v1(shape: &'s NodeShapeV1, chunks: usize, pass: &'static str) -> Self {
         Self {
             shape,
             chunks,
+            pass,
             waiting: Mutex::new(BTreeMap::new()),
             spare: Mutex::new(Vec::new()),
             root: Mutex::new(None),
@@ -407,6 +410,9 @@ impl<'s> TreeV1<'s> {
     /// left operand.
     fn complete_v1(&self, mut level: u32, mut index: usize, mut sum: NodeSumV1) {
         loop {
+            if level > 0 {
+                witness_v1::emit(self.pass, level, index, &sum);
+            }
             let width = level_width_v1(self.chunks, level);
             if width == 1 {
                 *self.root.lock().unwrap_or_else(PoisonError::into_inner) = Some(sum);
@@ -555,7 +561,12 @@ pub(super) fn fixed_tree_backward_dims_v1<D: NetDimsV1>(
         record_effective_backward_workers_for_test_v1(workers);
         FIXED_TREE_RUNS_FOR_TEST_V1.with(|runs| runs.set(runs.get() + 1));
     }
-    let tree = TreeV1::new_v1(&shape, chunks);
+    let pass = match part {
+        BackwardPartV1::All => "all",
+        BackwardPartV1::Rest(_) => "rest",
+        BackwardPartV1::Announcement(_) => "announcement",
+    };
+    let tree = TreeV1::new_v1(&shape, chunks, pass);
     let first_failure = AtomicUsize::new(usize::MAX);
     let mut outcomes = Vec::with_capacity(chunks);
     outcomes.resize_with(chunks, || ChunkOutcomeV1::Skipped);
@@ -589,6 +600,7 @@ pub(super) fn fixed_tree_backward_dims_v1<D: NetDimsV1>(
             }));
             *outcome = match computed {
                 Ok(Ok(sum)) => {
+                    witness_v1::emit(pass, 0, chunk, &sum);
                     tree.complete_v1(0, chunk, sum);
                     ChunkOutcomeV1::Completed
                 }
@@ -639,6 +651,82 @@ pub(super) fn fixed_tree_backward_dims_v1<D: NetDimsV1>(
     };
     tensors.gradients[CARD_EMBEDDING] = card_table;
     Ok((tensors.into_gradients_v1(), gauge))
+}
+
+/// Qualification witnesses of the fixed tree (E4 M0 diagnostics, off unless
+/// a caller installs the sink): for every node at every level of every pass,
+/// one SHA-256 per layer over the node's values in manifest order (the
+/// weight `[out][in]`, then the bias) and one over the card rows it holds
+/// (each row's token as u32 little-endian, then its values), as one JSON
+/// line. The batched GPU learner writes the same lines from its own leaves
+/// and levels, so the first differing node localizes a difference.
+pub(crate) mod witness_v1 {
+    use super::NodeSumV1;
+    use sha2::{Digest, Sha256};
+    use std::sync::{Mutex, PoisonError};
+
+    static SINK: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+    /// Collects the witnesses of every fixed-tree pass from now on.
+    pub(crate) fn install_v1() {
+        *SINK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
+    }
+
+    /// The lines collected since `install_v1`, and stops collecting.
+    pub(crate) fn take_v1() -> Option<Vec<String>> {
+        SINK.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub(super) fn emit(pass: &str, level: u32, index: usize, node: &NodeSumV1) {
+        if SINK.lock().unwrap_or_else(PoisonError::into_inner).is_none() {
+            return;
+        }
+        let tensors = &node.tensors;
+        let hidden = tensors.hidden;
+        let mut digests = Vec::with_capacity(17);
+        for layer in 0..16 {
+            let (weight, bias) = (1 + 2 * layer, 2 + 2 * layer);
+            let mut hash = Sha256::new();
+            let transposed = &tensors.input_major[weight];
+            if transposed.is_empty() {
+                for value in &tensors.gradients[weight] {
+                    hash.update(value.to_bits().to_le_bytes());
+                }
+            } else {
+                let inputs = transposed.len() / hidden;
+                for output in 0..hidden {
+                    for input in 0..inputs {
+                        hash.update(transposed[input * hidden + output].to_bits().to_le_bytes());
+                    }
+                }
+            }
+            for value in &tensors.gradients[bias] {
+                hash.update(value.to_bits().to_le_bytes());
+            }
+            digests.push(hex(&hash.finalize()));
+        }
+        let mut hash = Sha256::new();
+        let width = node.card_width;
+        for (token, slot) in &node.card_slots {
+            hash.update((*token as u32).to_le_bytes());
+            for value in &node.card_rows[slot * width..(slot + 1) * width] {
+                hash.update(value.to_bits().to_le_bytes());
+            }
+        }
+        digests.push(hex(&hash.finalize()));
+        let line = serde_json::json!({
+            "pass": pass, "level": level, "node": index, "digests": digests,
+            "card_rows": node.card_slots.len(),
+        })
+        .to_string();
+        if let Some(lines) = SINK.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            lines.push(line);
+        }
+    }
 }
 
 /// Test-only failure injection and chunk size, read on the calling thread;

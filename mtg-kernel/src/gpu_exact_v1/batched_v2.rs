@@ -1172,6 +1172,8 @@ pub(crate) struct BatchedDeviceV2 {
     counters: CountersV2,
     pinned_staging: bool,
     last_spans: serde_json::Value,
+    /// Qualification witnesses of the passes run while armed.
+    witness: Option<Vec<String>>,
 }
 
 static DEVICE: OnceLock<Mutex<BatchedDeviceV2>> = OnceLock::new();
@@ -1237,6 +1239,7 @@ pub fn install(ordinal: usize) -> Result<(), String> {
         counters: CountersV2::default(),
         pinned_staging: true,
         last_spans: serde_json::Value::Null,
+        witness: None,
     };
     DEVICE
         .set(Mutex::new(device))
@@ -1281,6 +1284,22 @@ pub fn receipt() -> Option<serde_json::Value> {
         "state_uploads": c.state_uploads, "host_to_device_bytes": c.h2d_bytes,
         "device_to_host_bytes": c.d2h_bytes, "cpu_resolutions": c.cpu_resolutions,
     }))
+}
+
+/// Collects qualification witnesses (every leaf and tree node of every pass,
+/// per layer) for the steps run from now until `take_witness`.
+pub(crate) fn arm_witness() -> Result<(), String> {
+    with_device(|device| device.witness = Some(Vec::new()))
+}
+
+/// The witness lines collected since `arm_witness`, and stops collecting.
+pub(crate) fn take_witness() -> Option<Vec<String>> {
+    DEVICE
+        .get()?
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .witness
+        .take()
 }
 
 /// SHA-256 over `deterministic_math_v1::tanh_f32_v1`'s output bits (u32,
@@ -1488,6 +1507,65 @@ impl BatchedDeviceV2 {
         Ok(true)
     }
 
+    /// Sizes the work buffers for the largest chunk of every pass in
+    /// `passes` (and every chunk root), so that no pass of one step
+    /// reallocates a buffer another pass's result lives in.
+    pub(crate) fn reserve(
+        &mut self,
+        net: &NetShapeV2,
+        passes: &[&[&NativeEncodedDecisionViewV1<'_>]],
+    ) -> Result<(), String> {
+        let chunk_leaves = Self::chunk_leaves(net.hidden)?;
+        let chunk_rows = chunk_leaves * LEAF;
+        let mut cap = ChunkSize::default();
+        let mut max_ints = 0usize;
+        let mut chunks = 1usize;
+        for rows in passes {
+            chunks = chunks.max(rows.len().div_ceil(chunk_rows));
+            for chunk in rows.chunks(chunk_rows) {
+                let size = ChunkSize::of(chunk);
+                cap.s = cap.s.max(size.s);
+                cap.no = cap.no.max(size.no);
+                cap.ne = cap.ne.max(size.ne);
+                cap.nr = cap.nr.max(size.nr);
+                cap.na = cap.na.max(size.na);
+                max_ints = max_ints.max(size.ints());
+            }
+        }
+        if self
+            .work
+            .as_ref()
+            .is_some_and(|w| w.fits(net, &cap, max_ints, chunk_leaves, chunks))
+        {
+            return Ok(());
+        }
+        // Grow with headroom so similar batches reuse the buffers.
+        let grow = |n: usize| n + n / 8;
+        self.compute.synchronize().map_err(err("sync"))?;
+        self.copy.synchronize().map_err(err("sync"))?;
+        self.work = None;
+        let cap = ChunkSize {
+            s: grow(cap.s),
+            no: grow(cap.no),
+            ne: grow(cap.ne),
+            nr: grow(cap.nr),
+            na: grow(cap.na),
+        };
+        self.work = Some(WorkV2::allocate(
+            &self.ctx,
+            &self.compute,
+            net,
+            cap,
+            grow(cap.ints().max(max_ints)),
+            chunk_leaves,
+            grow(chunks),
+        )?);
+        let work = self.work.as_ref().expect("allocated");
+        self.pinned_staging = work.stage_floats.iter().all(|b| b.pinned)
+            && work.stage_ints.iter().all(|b| b.pinned);
+        Ok(())
+    }
+
     /// Runs one backward pass over `rows` (visiting order): every chunk's
     /// forward, the host loss through `loss`, the backward and the chunk
     /// root; then the tree over the chunk roots. With `announcement`, the
@@ -1507,48 +1585,7 @@ impl BatchedDeviceV2 {
         let chunk_leaves = Self::chunk_leaves(net.hidden)?;
         let chunk_rows = chunk_leaves * LEAF;
         let chunks = rows.len().div_ceil(chunk_rows);
-        // Size the work buffers for the largest chunk (and every chunk root).
-        let mut cap = ChunkSize::default();
-        let mut max_ints = 0usize;
-        for chunk in rows.chunks(chunk_rows) {
-            let size = ChunkSize::of(chunk);
-            cap.s = cap.s.max(size.s);
-            cap.no = cap.no.max(size.no);
-            cap.ne = cap.ne.max(size.ne);
-            cap.nr = cap.nr.max(size.nr);
-            cap.na = cap.na.max(size.na);
-            max_ints = max_ints.max(size.ints());
-        }
-        // Grow with headroom so similar batches reuse the buffers.
-        let grow = |n: usize| n + n / 8;
-        if !self
-            .work
-            .as_ref()
-            .is_some_and(|w| w.fits(net, &cap, max_ints, chunk_leaves, chunks.max(1)))
-        {
-            self.compute.synchronize().map_err(err("sync"))?;
-            self.copy.synchronize().map_err(err("sync"))?;
-            self.work = None;
-            let cap = ChunkSize {
-                s: grow(cap.s),
-                no: grow(cap.no),
-                ne: grow(cap.ne),
-                nr: grow(cap.nr),
-                na: grow(cap.na),
-            };
-            self.work = Some(WorkV2::allocate(
-                &self.ctx,
-                &self.compute,
-                net,
-                cap,
-                grow(cap.ints().max(max_ints)),
-                chunk_leaves,
-                grow(chunks.max(1)),
-            )?);
-            let work = self.work.as_ref().expect("allocated");
-            self.pinned_staging = work.stage_floats.iter().all(|b| b.pinned)
-                && work.stage_ints.iter().all(|b| b.pinned);
-        }
+        self.reserve(net, &[rows])?;
         self.counters.passes += 1;
         if rows.is_empty() {
             // No row: every gradient is +0.
@@ -1569,6 +1606,10 @@ impl BatchedDeviceV2 {
         let k = &self.programs[program].k;
         let counters = &mut self.counters;
         let act = self.activation as usize;
+        let witness = &mut self.witness;
+        let pass_name = if announcement { "announcement" } else { "main" };
+        let level_m = chunk_leaves.trailing_zeros() as usize;
+        let mut chunk_tokens: Vec<Vec<u32>> = Vec::new();
         let resident = self
             .resident
             .as_ref()
@@ -1743,9 +1784,22 @@ impl BatchedDeviceV2 {
                         backward(compute, k, net, &geo, &bufs, params)
                     })?;
                     let root = bufs.roots + 4 * (chunk * net.total) as u64;
+                    let tree_done = match witness.as_mut() {
+                        Some(lines) => {
+                            chunk_tokens.push(witness_chunk(
+                                compute, k, net, &geo, &bufs, chunk, chunk_leaves, pass_name, lines,
+                            )?);
+                            true
+                        }
+                        None => false,
+                    };
                     timing::on_stream(compute, Phase::Reduce, || {
-                        reduce(compute, k, net, &geo, &bufs, root)
+                        reduce(compute, k, net, &geo, &bufs, root, tree_done)
                     })?;
+                    if let Some(lines) = witness.as_mut() {
+                        let tokens = chunk_tokens.last().map_or(&[][..], Vec::as_slice);
+                        witness_chunk_root(compute, net, root, chunk, level_m, pass_name, lines, tokens)?;
+                    }
                     used[slot].record(compute).map_err(err("record"))?;
                     if chunk + 2 < chunks {
                         slot_tx.send(slot).map_err(|_| "batched v2 packer stopped".to_string())?;
@@ -1755,15 +1809,20 @@ impl BatchedDeviceV2 {
                 }
                 // The tree over the chunk roots; node 0 is the pass's root.
                 let roots = roots_ptr;
-                timing::on_stream(compute, Phase::Reduce, || {
-                    launch(
-                        compute,
-                        &k.tree,
-                        grid1(net.total, 256),
-                        &[p(roots), net.total as u64, i(chunks), net.total as u64],
-                        "root tree",
-                    )
-                })?;
+                match witness.as_mut() {
+                    Some(lines) => witness_roots(
+                        compute, k, net, roots, chunks, level_m, pass_name, lines, &chunk_tokens,
+                    )?,
+                    None => timing::on_stream(compute, Phase::Reduce, || {
+                        launch(
+                            compute,
+                            &k.tree,
+                            grid1(net.total, 256),
+                            &[p(roots), net.total as u64, i(chunks), net.total as u64],
+                            "root tree",
+                        )
+                    })?,
+                }
                 if announcement {
                     let target = ann_ptr;
                     unsafe {
@@ -2618,15 +2677,18 @@ fn reduce(
     geo: &Geometry,
     b: &Buffers,
     root: u64,
+    tree_done: bool,
 ) -> Result<(), String> {
     let dense = net.dense();
-    launch(
-        s,
-        &k.tree,
-        grid1(dense, 256),
-        &[p(b.partial), dense as u64, i(geo.leaves), dense as u64],
-        "leaf tree",
-    )?;
+    if !tree_done {
+        launch(
+            s,
+            &k.tree,
+            grid1(dense, 256),
+            &[p(b.partial), dense as u64, i(geo.leaves), dense as u64],
+            "leaf tree",
+        )?;
+    }
     unsafe {
         cudarc::driver::result::memcpy_dtod_async(root, b.partial, 4 * dense, s.cu_stream())
             .map_err(err("chunk root"))?;
@@ -2672,4 +2734,278 @@ fn reduce(
         ],
         "embedding tree",
     )
+}
+
+// ---------------------------------------------------------- qualification
+
+type CardRowsV2 = std::collections::BTreeMap<u32, Vec<f32>>;
+
+/// One node's witness line (`fixed_tree_backward_v1::witness_v1`'s format):
+/// per layer the SHA-256 of the weight in manifest order (`[out][in]`) and
+/// then the bias, and one over the card rows (token as u32 LE, then values).
+fn witness_line(
+    net: &NetShapeV2,
+    pass: &str,
+    level: usize,
+    node: usize,
+    dense: &[f32],
+    rows: &CardRowsV2,
+) -> String {
+    let mut digests = Vec::with_capacity(LAYERS + 1);
+    for (l, shape) in net.layers.iter().enumerate() {
+        let base = net.off[l];
+        let mut hash = Sha256::new();
+        for o in 0..shape.n {
+            for k in 0..shape.k {
+                hash.update(dense[base + k * shape.n + o].to_bits().to_le_bytes());
+            }
+        }
+        for o in 0..shape.n {
+            hash.update(dense[base + shape.k * shape.n + o].to_bits().to_le_bytes());
+        }
+        digests.push(hex(&hash.finalize()));
+    }
+    let mut hash = Sha256::new();
+    for (token, row) in rows {
+        hash.update(token.to_le_bytes());
+        for value in row {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+    }
+    digests.push(hex(&hash.finalize()));
+    serde_json::json!({
+        "pass": pass, "level": level, "node": node, "digests": digests, "card_rows": rows.len(),
+    })
+    .to_string()
+}
+
+/// Two nodes' card rows combined as the CPU tree combines them: rows both
+/// hold are added (left first), a row only one holds is carried.
+fn combine_rows(left: &CardRowsV2, right: Option<&CardRowsV2>) -> CardRowsV2 {
+    let mut out = left.clone();
+    if let Some(right) = right {
+        for (token, row) in right {
+            match out.get_mut(token) {
+                Some(sum) => {
+                    for (a, b) in sum.iter_mut().zip(row) {
+                        *a += *b;
+                    }
+                }
+                None => {
+                    out.insert(*token, row.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn download_f32(s: &Arc<CudaStream>, src: u64, len: usize) -> Result<Vec<f32>, String> {
+    let mut host = vec![0.0f32; len];
+    if len > 0 {
+        unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut host[..], src, s.cu_stream()) }
+            .map_err(err("witness download"))?;
+        s.synchronize().map_err(err("witness download"))?;
+    }
+    Ok(host)
+}
+
+fn download_i32(s: &Arc<CudaStream>, src: u64, len: usize) -> Result<Vec<i32>, String> {
+    let mut host = vec![0i32; len];
+    if len > 0 {
+        unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut host[..], src, s.cu_stream()) }
+            .map_err(err("witness download"))?;
+        s.synchronize().map_err(err("witness download"))?;
+    }
+    Ok(host)
+}
+
+/// The chunk's leaves and in-chunk levels, witnessed: the leaf tree runs one
+/// level per launch (the same operations as `b2_tree`), each level's nodes
+/// are read back, and the card rows are combined on the host. Returns the
+/// chunk's tokens. Global node indices: level `l` node `j` of chunk `c` is
+/// `c * (chunk_leaves >> l) + j`.
+#[allow(clippy::too_many_arguments)]
+fn witness_chunk(
+    s: &Arc<CudaStream>,
+    k: &KernelsV2,
+    net: &NetShapeV2,
+    geo: &Geometry,
+    b: &Buffers,
+    chunk: usize,
+    chunk_leaves: usize,
+    pass: &str,
+    lines: &mut Vec<String>,
+) -> Result<Vec<u32>, String> {
+    let dense = net.dense();
+    let e = net.emb;
+    s.synchronize().map_err(err("witness"))?;
+    // The leaves' card rows, from the per-(token, leaf) segment sums.
+    let tok_seg = download_i32(s, geo.tok_seg, geo.ntok + 1)?;
+    let tok_id = download_i32(s, geo.tok_id, geo.ntok)?;
+    let seg_leaf = download_i32(s, geo.seg_leaf, geo.nseg)?;
+    // `reduce` fills the segment sums too; the same kernel runs here first
+    // (same inputs, same bits) so the leaves' rows can be read back.
+    if geo.nseg > 0 {
+        segsum(
+            s,
+            k,
+            SegSumV2 {
+                out: b.segval,
+                ld_o: e,
+                starts: geo.seg_start,
+                list: geo.seg_occ,
+                src: b.dx0,
+                ld_s: e,
+                n_dest: geo.nseg,
+                width: e,
+                ..SegSumV2::default()
+            },
+        )?;
+    }
+    let segval = download_f32(s, b.segval, geo.nseg * e)?;
+    let mut rows: Vec<CardRowsV2> = vec![CardRowsV2::new(); geo.leaves];
+    for t in 0..geo.ntok {
+        for seg in tok_seg[t] as usize..tok_seg[t + 1] as usize {
+            rows[seg_leaf[seg] as usize].insert(tok_id[t] as u32, segval[seg * e..(seg + 1) * e].to_vec());
+        }
+    }
+    for (l, leaf_rows) in rows.iter().enumerate() {
+        let node = download_f32(s, b.partial + 4 * (l * dense) as u64, dense)?;
+        lines.push(witness_line(net, pass, 0, chunk * chunk_leaves + l, &node, leaf_rows));
+    }
+    let levels = chunk_leaves.trailing_zeros() as usize;
+    let mut count = geo.leaves;
+    for level in 1..=levels {
+        let stride = 1usize << (level - 1);
+        if stride < geo.leaves {
+            launch(
+                s,
+                &k.tree_level,
+                grid1(dense, 256),
+                &[p(b.partial), dense as u64, i(geo.leaves), dense as u64, i(stride)],
+                "witness leaf level",
+            )?;
+        }
+        let next = count.div_ceil(2);
+        let mut combined = Vec::with_capacity(next);
+        for j in 0..next {
+            let left = &rows[2 * j];
+            combined.push(combine_rows(left, rows.get(2 * j + 1)));
+        }
+        rows = combined;
+        count = next;
+        for (j, node_rows) in rows.iter().enumerate() {
+            let position = j << level;
+            let node = download_f32(s, b.partial + 4 * (position * dense) as u64, dense)?;
+            lines.push(witness_line(
+                net,
+                pass,
+                level,
+                chunk * (chunk_leaves >> level) + j,
+                &node,
+                node_rows,
+            ));
+        }
+    }
+    // The host's level-m card rows, for the chunk-root cross-check.
+    let tokens: Vec<u32> = tok_id.iter().map(|&t| t as u32).collect();
+    let expected = rows.into_iter().next().unwrap_or_default();
+    lines.push(
+        serde_json::json!({
+            "pass": pass, "check": "host-card-rows", "chunk": chunk,
+            "rows": expected.len(),
+            "sha256": hex(&Sha256::digest(
+                expected.iter().flat_map(|(t, row)| {
+                    t.to_le_bytes().into_iter().chain(row.iter().flat_map(|v| v.to_bits().to_le_bytes()))
+                }).collect::<Vec<u8>>()
+            )),
+        })
+        .to_string(),
+    );
+    Ok(tokens)
+}
+
+/// The device's chunk root (level m): its dense part and its card rows for
+/// the chunk's tokens, as written by `b2_emb_tree`. The comparison checks it
+/// against the host's level-m line of the same node.
+#[allow(clippy::too_many_arguments)]
+fn witness_chunk_root(
+    s: &Arc<CudaStream>,
+    net: &NetShapeV2,
+    root: u64,
+    chunk: usize,
+    level_m: usize,
+    pass: &str,
+    lines: &mut Vec<String>,
+    tokens: &[u32],
+) -> Result<(), String> {
+    s.synchronize().map_err(err("witness"))?;
+    let all = download_f32(s, root, net.total)?;
+    let dense = net.dense();
+    let e = net.emb;
+    let rows: CardRowsV2 = tokens
+        .iter()
+        .map(|&t| (t, all[dense + t as usize * e..dense + (t as usize + 1) * e].to_vec()))
+        .collect();
+    let mut line: serde_json::Value =
+        serde_json::from_str(&witness_line(net, pass, level_m, chunk, &all[..dense], &rows)).expect("json");
+    line["source"] = serde_json::json!("device-chunk-root");
+    lines.push(line.to_string());
+    Ok(())
+}
+
+/// The tree over the chunk roots, one level per launch, every node read back.
+#[allow(clippy::too_many_arguments)]
+fn witness_roots(
+    s: &Arc<CudaStream>,
+    k: &KernelsV2,
+    net: &NetShapeV2,
+    roots: u64,
+    chunks: usize,
+    level_m: usize,
+    pass: &str,
+    lines: &mut Vec<String>,
+    chunk_tokens: &[Vec<u32>],
+) -> Result<(), String> {
+    let total = net.total;
+    let dense = net.dense();
+    let e = net.emb;
+    let mut tokens: Vec<std::collections::BTreeSet<u32>> = chunk_tokens
+        .iter()
+        .map(|t| t.iter().copied().collect())
+        .collect();
+    let mut stride = 1usize;
+    let mut level = level_m;
+    while stride < chunks {
+        launch(
+            s,
+            &k.tree_level,
+            grid1(total, 256),
+            &[p(roots), total as u64, i(chunks), total as u64, i(stride)],
+            "witness root level",
+        )?;
+        level += 1;
+        let next = tokens.len().div_ceil(2);
+        tokens = (0..next)
+            .map(|j| {
+                let mut set = tokens[2 * j].clone();
+                if let Some(right) = tokens.get(2 * j + 1) {
+                    set.extend(right);
+                }
+                set
+            })
+            .collect();
+        for (j, set) in tokens.iter().enumerate() {
+            let position = j * 2 * stride;
+            let node = download_f32(s, roots + 4 * (position * total) as u64, total)?;
+            let rows: CardRowsV2 = set
+                .iter()
+                .map(|&t| (t, node[dense + t as usize * e..dense + (t as usize + 1) * e].to_vec()))
+                .collect();
+            lines.push(witness_line(net, pass, level, j, &node[..dense], &rows));
+        }
+        stride *= 2;
+    }
+    Ok(())
 }
