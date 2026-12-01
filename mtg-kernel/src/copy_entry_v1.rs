@@ -380,9 +380,6 @@ pub(crate) fn ability_publication_evidence_matches(
             let Some(live) = state.objects.try_get(publication.source.source) else {
                 return false;
             };
-            let Some(later) = source_moves_after_evidence(state, publication) else {
-                return false;
-            };
             publication.targets.is_empty()
                 && live.owner == publication.source.owner
                 && matches!(
@@ -394,49 +391,42 @@ pub(crate) fn ability_publication_evidence_matches(
                         ..
                     }) if *object == publication.source.source && *from != Zone::Battlefield
                 )
-                && live
-                    .zone_change_count
-                    .checked_sub(publication.source.zone_change_count)
-                    == Some(later)
+                && entered_incarnation_matches(state, publication)
         }
         _ => false,
     }
 }
 
-/// Incarnation changes of a receipt's source since its evidenced battlefield
-/// entry, each bound to the record its native producer writes.
+/// Whether an Animate Dead receipt names the battlefield incarnation its
+/// evidenced entry created.
 ///
-/// The entry generation itself is bound first. An entry from the stack is the
-/// resolution of a finalized cast: the source's last event before the entry
-/// must be that cast's `SpellCast`, whose published cast identity passes the
-/// engine's own validator (`cast_identity_v1::checked_printing`) and names the
-/// stack incarnation directly before the receipt's.
+/// When the source's last event before the entry is a finalized cast, the
+/// entry resolved that cast: no production path takes a finalized spell off
+/// the stack without a zone change. The entry must then come from the stack,
+/// and the cast's published identity must pass the engine's own validator
+/// (`cast_identity_v1::checked_printing`) and name the stack incarnation
+/// directly before the receipt's. That binds the receipt from history alone.
+/// Until the source leaves the battlefield it must still have that
+/// incarnation (phasing keeps it). Once it leaves, the card is a new object
+/// (400.7) and no consumer of the receipt reads it, so its later draws, casts
+/// and moves are not reconciled.
 ///
-/// Then each later move must continue from the chain's current zone and
-/// generation:
-///
-/// - a committed zone change, from the current zone to its `to` zone;
-/// - a draw, from the owner's library to the owner's hand, by the owner;
-/// - a finalized cast, from a zone a spell is cast from to the stack, whose
-///   published cast identity passes the same validator and names the current
-///   zone and generation as its origin;
-/// - a cast announced and not yet finalized, which commits no event until
-///   `finalize_cast`: the pending cast, its stack source contract and the
-///   spell's own cast origin must name the current zone and generation.
-///
-/// The chain must end in the live zone, or, for a permanent that phased out
-/// (702.26d: no zone change, same incarnation), on the battlefield with its
-/// phasing record still holding that incarnation. Aborted-cast markers are
-/// not counted: their producers' preconditions (a live stack payment
-/// reference, or Harvester's creature announcement) are not recorded in
-/// history. Anything else returns None and fails the receipt.
-fn source_moves_after_evidence(
-    state: &GameState,
-    publication: &AbilityPublicationV1,
-) -> Option<u32> {
+/// Any other entry, such as one Show and Tell makes, has no such record and
+/// keeps the merge base's rule: the source's incarnation change since the
+/// receipt equals its later zone changes.
+fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicationV1) -> bool {
     let source = publication.source.source;
-    let live = state.objects.try_get(source)?;
-    let cast_from = |zone: Zone| !matches!(zone, Zone::Stack | Zone::Battlefield);
+    let generation = publication.source.zone_change_count;
+    let Some(live) = state.objects.try_get(source) else {
+        return false;
+    };
+    let history = &state.engine.event_history;
+    let Some(CommittedEvent::ZoneChange {
+        from: entered_from, ..
+    }) = history.get(publication.evidence_at)
+    else {
+        return false;
+    };
     let names_source = |event: &CommittedEvent| match event {
         CommittedEvent::ZoneChange { object, .. } => *object == source,
         CommittedEvent::Draw {
@@ -446,87 +436,38 @@ fn source_moves_after_evidence(
         CommittedEvent::SpellCast { spell, .. } => *spell == source,
         _ => false,
     };
-    let history = &state.engine.event_history;
-    if matches!(
-        history.get(publication.evidence_at),
-        Some(CommittedEvent::ZoneChange {
-            from: Zone::Stack,
-            ..
-        })
-    ) {
-        let (cast_at, cast) = history
-            .range_v2(..publication.evidence_at)
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, event)| names_source(event))?;
-        if !matches!(cast, CommittedEvent::SpellCast { .. })
-            || finalized_cast(state, cast_at, live.owner)?
-                .stack_zone_change_count
-                .checked_add(1)
-                != Some(publication.source.zone_change_count)
-        {
-            return None;
-        }
+    let later = history.range_v2(publication.evidence_at + 1..);
+    let previous = history
+        .range_v2(..publication.evidence_at)
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, event)| names_source(event));
+    if let Some((cast_at, CommittedEvent::SpellCast { .. })) = previous {
+        return *entered_from == Zone::Stack
+            && finalized_cast(state, cast_at, publication.source.owner).is_some_and(|cast| {
+                cast.stack_zone_change_count.checked_add(1) == Some(generation)
+            })
+            && match later.iter().find(|event| names_source(event)) {
+                None => live.zone_change_count == generation,
+                Some(departure) => matches!(
+                    departure,
+                    CommittedEvent::ZoneChange {
+                        from: Zone::Battlefield,
+                        ..
+                    }
+                ),
+            };
     }
-    let mut zone = Zone::Battlefield;
-    let mut generation = publication.source.zone_change_count;
-    let first = publication.evidence_at + 1;
-    for (offset, event) in history.range_v2(first..).iter().enumerate() {
-        if !names_source(event) {
-            continue;
-        }
-        zone = match event {
-            CommittedEvent::ZoneChange { from, to, .. } if *from == zone => *to,
-            CommittedEvent::Draw { player, .. }
-                if zone == Zone::Library && *player == live.owner =>
-            {
-                Zone::Hand
-            }
-            CommittedEvent::SpellCast { .. } if cast_from(zone) => {
-                let receipt = finalized_cast(state, first.checked_add(offset)?, live.owner)?;
-                if receipt.origin_zone != zone || receipt.origin_zone_change_count != generation {
-                    return None;
-                }
-                Zone::Stack
-            }
-            _ => return None,
-        };
-        generation = generation.checked_add(1)?;
-    }
-    if let Some(pending) = state
-        .engine
-        .pending_cast
-        .as_ref()
-        .filter(|pending| pending.spell == source)
-    {
-        let origin = live.v4.spell_cast_origin.as_ref()?;
-        let contract = &pending.source_contract;
-        let announced = generation.checked_add(1)?;
-        if !cast_from(zone)
-            || live.zone != Zone::Stack
-            || live.zone_change_count != announced
-            || origin.finalized_method.is_some()
-            || origin.origin_zone != zone
-            || origin.origin_zone_change_count != generation
-            || contract.source != source
-            || contract.owner != live.owner
-            || contract.zone != Zone::Stack
-            || contract.zone_change_count != announced
-            || contract.spell_cast_origin.as_ref() != Some(origin)
-        {
-            return None;
-        }
-        zone = Zone::Stack;
-        generation = announced;
-    }
-    let phased_out = zone == Zone::Battlefield
-        && live.zone == Zone::Command
-        && crate::state::object_is_phased_out(state, source);
-    if zone != live.zone && !phased_out {
-        return None;
-    }
-    generation.checked_sub(publication.source.zone_change_count)
+    let moves = later
+        .iter()
+        .filter(
+            |event| matches!(event, CommittedEvent::ZoneChange { object, .. } if *object == source),
+        )
+        .count();
+    live.zone_change_count
+        .checked_sub(generation)
+        .is_some_and(|delta| delta as usize == moves)
 }
 
 /// The published cast identity of the finalized cast whose `SpellCast` is at
