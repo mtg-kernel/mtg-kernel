@@ -634,8 +634,34 @@ fn m1_resident_in_process_matrix() {
     }
 
     let _ = parent;
+    // No silent sections: every section has its expected, nonzero row count.
+    let crash_rows = 2 * publications.div_ceil(stride);
+    let expected: BTreeMap<&str, usize> = [
+        ("A", 3),
+        ("B", 3),
+        ("C", 1 + crash_rows),
+        ("E", 9),
+        ("F", 4),
+        ("D", 4),
+        ("K", 2),
+        ("W", 2),
+        ("S", 1),
+    ]
+    .into_iter()
+    .collect();
+    let mut actual: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &matrix.rows {
+        let section = row["case"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_owned();
+        *actual.entry(section).or_default() += 1;
+    }
+    let counts_ok = publications >= 20
+        && expected.iter().all(|(section, want)| *want > 0 && actual.get(*section) == Some(want));
+    if !counts_ok {
+        matrix.failures.push("section row counts".into());
+    }
     let summary = json!({"case": "summary", "rows": matrix.rows.len(), "failures": matrix.failures,
-        "resident_log": take_log(), "receipt": crate::gpu_exact_v1::batched_v2_receipt()});
+        "section_rows_expected": expected, "section_rows_actual": actual, "publications": publications,
+        "crash_stride": stride, "resident_log": take_log(), "receipt": crate::gpu_exact_v1::batched_v2_receipt()});
     let ok = matrix.failures.is_empty();
     matrix.row(summary, ok);
     assert!(ok, "M1 matrix failures: {:?}", matrix.failures);
