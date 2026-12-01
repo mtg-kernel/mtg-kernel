@@ -60,8 +60,55 @@ impl fmt::Display for ObjectId {
 /// changes whenever the same physical source is cast or activated again.
 /// Zero is reserved for legacy/default-constructed test state; engine-created
 /// stack items always receive a positive, monotonically increasing value.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 pub struct StackItemId(pub u64);
+
+#[cfg(test)]
+thread_local! {
+    static STACK_ITEM_ID_TAGGING_V1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Prefix of a tagged stack-item id (see [`StackItemIdTaggingV1`]).
+#[cfg(test)]
+pub(crate) const STACK_ITEM_ID_TAG_PREFIX_V1: &str = "\u{1}stack:";
+
+/// Test builds only: while alive on this thread, every [`StackItemId`]
+/// serializes as the string `"\u{1}stack:<id>"` instead of its number, so a
+/// test can find and renumber every stack-item reference of a serialized
+/// state (the FlatV9 invariance property test, design v8 B21), as
+/// [`ObjectIdTaggingV1`] does for arena ids. Without a guard, and in every
+/// non-test build, the serialization is the derived one, byte for byte.
+#[cfg(test)]
+pub(crate) struct StackItemIdTaggingV1 {
+    previous: bool,
+}
+
+#[cfg(test)]
+impl StackItemIdTaggingV1 {
+    pub(crate) fn begin() -> Self {
+        let previous = STACK_ITEM_ID_TAGGING_V1.with(|t| t.replace(true));
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for StackItemIdTaggingV1 {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        STACK_ITEM_ID_TAGGING_V1.with(|t| t.set(previous));
+    }
+}
+
+impl Serialize for StackItemId {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[cfg(test)]
+        if STACK_ITEM_ID_TAGGING_V1.with(std::cell::Cell::get) {
+            return serializer.serialize_str(&format!("{STACK_ITEM_ID_TAG_PREFIX_V1}{}", self.0));
+        }
+        serializer.serialize_newtype_struct("StackItemId", &self.0)
+    }
+}
 
 thread_local! {
     static STACK_ITEM_ID_HASH_BASE_V1: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };

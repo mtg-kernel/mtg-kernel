@@ -6318,6 +6318,79 @@ impl FastActorSessionV1 {
         session
     }
 
+    /// Test builds only (the FlatV9 invariance property test, design v8 B21):
+    /// `state` presented as a fresh session with this session's
+    /// configuration and surface settings (its priority mode and windows, the
+    /// limited40 trigger order and the Limited appendix), carrying a combat,
+    /// discard, optional-cost or madness reshape in progress renamed by `ids`
+    /// (old arena id to new), as `import_infoset_with_surface_v1` carries a
+    /// payload's. With this session's own state it presents this session's
+    /// decision; the infoset import instead starts from the default surface.
+    #[cfg(test)]
+    pub(crate) fn rebuilt_with_state_v1(
+        &self,
+        state: crate::state::GameState,
+        ids: &std::collections::BTreeMap<u64, u64>,
+    ) -> FastActorSessionV1 {
+        let context = self.payload_surface_context_v1(ids);
+        let mut surface = PolicySurfaceV5::new_with_priority_mode_v1(
+            self.surface.harness_surface().priority_mode_v1(),
+            SuppressionAuditMode::Off,
+        );
+        surface
+            .set_action_window_seats_v1(self.surface.harness_surface().action_window_seats_v1())
+            .expect("a fresh session surface accepts any priority-window rules");
+        if self.surface.limited40_trigger_order_next_v1() {
+            surface.set_limited40_trigger_order_next_v1();
+        }
+        surface.set_limited_appendix_v1(self.surface.limited_appendix_v1());
+        if let Some(combat) = context.as_ref().and_then(|c| c.combat.as_ref()) {
+            surface.set_combat_context_v1(combat, 0);
+        }
+        if let Some(discard) = context.as_ref().and_then(|c| c.discard.as_ref()) {
+            if let Some((_, _, choices)) = crate::engine::pending_discard_decision_v1(&state) {
+                let remaining = choices
+                    .into_iter()
+                    .filter(|x| !discard.chosen.contains(x))
+                    .collect();
+                surface.set_discard_context_v1(discard, remaining);
+            }
+        }
+        if let Some(o) = context.as_ref().and_then(|c| c.optional_cost.as_ref()) {
+            surface.set_optional_cost_reshape_v1(o);
+        }
+        if let Some(card) = context.as_ref().and_then(|c| c.madness_reprompt) {
+            surface.set_madness_reprompt_v1(card);
+        }
+        let mut session = FastActorSessionV1 {
+            deck_ids: self.deck_ids.clone(),
+            deck_hashes: self.deck_hashes,
+            episode_id: self.episode_id,
+            max_physical_decisions: self.max_physical_decisions,
+            max_policy_steps: self.max_policy_steps,
+            max_stack_objects: self.max_stack_objects,
+            state,
+            surface,
+            environment_revision: 0,
+            policy_step_count: self.policy_step_count,
+            physical_decision_count: self.physical_decision_count,
+            current: None,
+            flat_action_contract_mode: self.flat_action_contract_mode,
+            v3_spell_target_reference_adapter: false,
+            #[cfg(feature = "gameplay-decision-trace-v1")]
+            trace_pending: crate::gameplay_trace_v1::TraceSlot::default(),
+            flat_action_cache_spare: None,
+            flat_action_cache_spare_v2: None,
+            pauper_london_v1: None,
+            terminal: None,
+        };
+        session.advance_to_decision_or_terminal();
+        if let Some(context) = context {
+            session.surface.set_infoset_context_v1(context);
+        }
+        session
+    }
+
     /// The (event-history length, journal length) of every decision this
     /// session presented to `seat`, oldest first (lead ruling 7 (a)): the
     /// bounds of the batches `seat`'s bot-facing transcript receives.

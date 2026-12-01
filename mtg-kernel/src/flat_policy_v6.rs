@@ -672,13 +672,15 @@ impl crate::rl_session::FastActorSessionV1 {
             let _relaxed = relaxed_scope_v1();
             self.encode_current_flat_scoring_decision_owned_v4(expected, encoder, buffers)?
         };
-        // Rule H and the canonical order (design v8 B20), on a decision A4
-        // admits for S only.
-        if rule_h_v1::s_decision_v1(
-            &observation,
-            self.current_origin_and_candidates_v9()
-                .map(|(_, candidates)| candidates),
-        ) {
+        // Rule H and the canonical order (design v8 B20): only under the B2
+        // decision flag, on a decision A4 admits for S.
+        if v4.extensions.cube_flat_action_v9
+            && rule_h_v1::s_decision_v1(
+                &observation,
+                self.current_origin_and_candidates_v9()
+                    .map(|(_, candidates)| candidates),
+            )
+        {
             rule_h_v1::rewrite_v1(&observation, &mut v4, buffers, &mut || {
                 let _relaxed = relaxed_scope_v1();
                 self.v4_action_slice_objects_v9(expected)

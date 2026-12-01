@@ -1022,6 +1022,20 @@ impl FastActorSessionV1 {
         ))
     }
 
+    /// The live menu in the frozen-source form of
+    /// [`Self::actor_visible_decision_v4`], without validating a V4 slice:
+    /// the FlatV9 Python reference reads this form, on decisions only FlatV9
+    /// encodes too.
+    #[cfg(test)]
+    pub(crate) fn actor_visible_semantics_v9(&self) -> Option<Vec<ActionSemanticV1>> {
+        Some(
+            self.diagnostic_current_action_semantics()?
+                .into_iter()
+                .map(|x| frozen_pending_trigger_semantic_v4(&self.state, x))
+                .collect(),
+        )
+    }
+
     /// Fixed-seat live human input validated by the cache-free V4 encoder.
     /// The returned binding is private and must be rederived before submission.
     pub(crate) fn human_current_decision_input_v4(
@@ -1107,6 +1121,21 @@ impl FastActorSessionV1 {
             .as_ref()
             .ok_or(FlatActionDecisionSliceErrorV1::NoCurrentDecision)?;
         flat_validate_expected_decision_v1(self, current, expected)?;
+        // Outside the V9 scope a CubeV1 decision is read with the candidates
+        // base stored (design v8 B3): B5 stores the V9-compatible order,
+        // which the frozen comparison below would otherwise refuse earlier
+        // and differently than base did. Staged trigger-order rows have no
+        // engine-surfaced raw list and keep their own.
+        let frozen;
+        let current = if self.is_cube_v1()
+            && !crate::flat_policy_v6::in_v9_scope_v1()
+            && !self.validate_trigger_order_next_origin_v1(current)?
+        {
+            frozen = super::flat_action_v3::frozen_prepared_current_v1(self, current);
+            &frozen
+        } else {
+            current
+        };
         let extension = observation_extensions_v4(self, current.actor)
             .inspect_err(|_error| {
                 #[cfg(test)]

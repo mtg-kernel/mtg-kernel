@@ -378,6 +378,36 @@ pub(super) fn prepare_and_build_v3(
     result
 }
 
+/// `current` with the candidates base stored for a CubeV1 decision (design
+/// v8 B3, B5): the raw candidates prepared with the frozen extension and
+/// normalizer, or raw where either refuses, as `prepare_and_build_frozen_v3`
+/// leaves them. Outside the V9 scope the V4 slice reads these instead of the
+/// V9-compatible order B5 stores, so FlatV4, V7 and V8 scoring of a Cube
+/// session returns exactly base's result. A raw list that cannot be rebuilt
+/// leaves `current` unchanged: the V4 comparison then refuses it as base did.
+pub(super) fn frozen_prepared_current_v1(
+    session: &FastActorSessionV1,
+    current: &FastActorCurrentDecisionV1,
+) -> FastActorCurrentDecisionV1 {
+    let mut frozen = current.clone();
+    let Ok(raw) =
+        crate::rl::core_policy_action_candidates_v5(&current.origin_decision, &session.state)
+    else {
+        return frozen;
+    };
+    frozen.candidates = raw;
+    if let Ok(extension) = extensions(session, &frozen) {
+        // On a refusal the candidates stay raw, as in the frozen preparation.
+        let _ = normalize_candidates(
+            &mut frozen.candidates,
+            &extension,
+            session,
+            &frozen.origin_decision,
+        );
+    }
+    frozen
+}
+
 fn prepare_and_build_frozen_v3(
     session: &FastActorSessionV1,
     current: &mut FastActorCurrentDecisionV1,
