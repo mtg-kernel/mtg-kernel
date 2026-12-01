@@ -7,6 +7,7 @@ use crate::event::{
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameObject, GameState, Step, Target};
+use crate::step_bound_v1::{append_v1, crossed_v1, inner_pass_v1, StopV1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,8 +521,27 @@ pub(crate) fn begin(
             publication: Box::new(original),
         });
     state.engine.twinflame_combat_v38.0 = Some(pending);
-    drive(state)?;
+    // The publication append may be the crossing: the owner it installs is
+    // bookkeeping, and nothing sizes a menu or performs a packet after it.
+    let driven = crossed_v1(state)
+        .map_err(StopV1::from)
+        .and_then(|()| drive(state));
+    settle_at_boundary(state, driven)?;
     Ok(true)
+}
+
+/// The combat operation's boundary with the driver. A crossing anywhere in
+/// the operation propagates here with `?` and is settled on the live world;
+/// the driver returns the recorded halt at its next boundary.
+fn settle_at_boundary(state: &mut GameState, result: Result<(), StopV1>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle(state);
+            Ok(())
+        }
+        Err(StopV1::Refused(refusal)) => Err(refusal),
+    }
 }
 pub(crate) fn decision(state: &GameState) -> Result<Option<Decision>, String> {
     validate(state)?;
@@ -535,7 +555,11 @@ pub(crate) fn decision(state: &GameState) -> Result<Option<Decision>, String> {
         .as_ref()
         .map_or(Ok(None), decision_for)
 }
-fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<(), String> {
+/// Every charge here either propagates its crossing at once or is the last
+/// work: the input append, the shield the replacement applies, the commit and
+/// its finishing events, and the operation append (after which only the
+/// owner bookkeeping that names that operation runs).
+fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<(), StopV1> {
     let before = state
         .engine
         .twinflame_combat_v38
@@ -546,14 +570,17 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
     let mut after = transition(&original, &before, &kind, chosen)?;
     let input = u32::try_from(state.engine.event_history.len())
         .map_err(|_| "combat input index exceeds u32")?;
-    state.engine.event_history.push(E::TwinflameCombatInputV38 {
-        input: Box::new(InputV38 {
-            index: input,
-            before: before.clone(),
-            kind: kind.clone(),
-            chosen,
-        }),
-    });
+    append_v1(
+        state,
+        E::TwinflameCombatInputV38 {
+            input: Box::new(InputV38 {
+                index: input,
+                before: before.clone(),
+                kind: kind.clone(),
+                chosen,
+            }),
+        },
+    )?;
     if let InputKindV38::Replacement(option) = kind {
         let at = before.selected.unwrap();
         if let PreventionV1::Replacement(r) = &before.packets[at].options[option as usize] {
@@ -562,6 +589,7 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
                 ProposedEvent::Damage(proposed(&before.packets[at])),
                 state,
             );
+            crossed_v1(state)?;
             let amount = match result {
                 Some(ProposedEvent::Damage(d)) => d.amount,
                 None => 0,
@@ -581,7 +609,9 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
         };
         let log_start = state.engine.event_log.len();
         crate::event::commit_twinflame_prepared_combat(state, survivors(&after.outcomes)?, &owner)?;
+        crossed_v1(state)?;
         crate::engine::finish_combat_damage_events_v38(state, log_start);
+        crossed_v1(state)?;
     }
     let index = u32::try_from(state.engine.event_history.len())
         .map_err(|_| "combat operation index exceeds u32")?;
@@ -620,7 +650,10 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
         .push(E::TwinflameCombatOperationV38 {
             operation: Box::new(operation),
         });
+    // The owner must name the operation just journaled; then the crossing,
+    // if this append was it, stops before any legacy combat resumes.
     state.engine.twinflame_combat_v38.0 = saved;
+    crossed_v1(state)?;
     if complete && original.legacy_normal_after {
         crate::engine::resume_legacy_combat_normal_v38(state);
     }
@@ -644,14 +677,11 @@ thread_local! {
 pub(crate) fn take_drive_menus_v1() -> u64 {
     DRIVE_MENUS_V1.with(|count| count.replace(0))
 }
-fn drive(state: &mut GameState) -> Result<(), String> {
+fn drive(state: &mut GameState) -> Result<(), StopV1> {
     while let Some(pending) = state.engine.twinflame_combat_v38.0.as_ref() {
-        // The publication or answer append (or the commit it completed) may
-        // already be past the bound. Settle that before sizing a menu.
-        if crate::step_bound_v1::work_exceeded_v1(state) {
-            crate::step_bound_v1::record_overrun_v1(state);
-            break; // The next driver boundary returns the recorded halt.
-        }
+        // Every charge before this point propagated its own crossing; this
+        // guards the entry of a drive whose caller's work was unmetered.
+        crossed_v1(state)?;
         #[cfg(all(
             test,
             feature = "limited-fdn-fixtures",
@@ -678,9 +708,7 @@ fn drive(state: &mut GameState) -> Result<(), String> {
         };
         perform(state, kind, false)?;
         // An inner loop of the decision driver: bounded by `step_bound_v1`.
-        if crate::step_bound_v1::inner_pass(state) {
-            break; // The next driver boundary returns the recorded halt.
-        }
+        inner_pass_v1(state)?;
     }
     Ok(())
 }
@@ -710,8 +738,8 @@ pub(crate) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
         &kind,
         true,
     )?;
-    perform(state, kind, true)?;
-    drive(state)
+    let result = perform(state, kind, true).and_then(|()| drive(state));
+    settle_at_boundary(state, result)
 }
 
 pub(crate) fn validate(state: &GameState) -> Result<(), String> {

@@ -92,7 +92,8 @@ pub(crate) fn sample_genesis_checkpoint_v69(
         true,
         Some(&input),
         None,
-    )?;
+    )
+    .map_err(crate::step_bound_v1::StopV1::into_refusal)?;
     if next.engine.event_history != state.engine.event_history
         || next.engine.event_log != state.engine.event_log
     {

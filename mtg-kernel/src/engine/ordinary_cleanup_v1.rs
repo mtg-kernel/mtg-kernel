@@ -499,10 +499,21 @@ pub(crate) fn drive(state: &mut GameState) -> Result<bool, String> {
         return Ok(false);
     }
     validate(state)?;
+    // Each stage may carry the interval past the bound: settle and stop
+    // before the next expiration, collection or phase change.
+    if super::stop_at_crossing_v1(state) {
+        return Ok(true);
+    }
     expire_cleanup_effects_v1(state).map_err(|_| "ordinary cleanup expiration failed")?;
+    if super::stop_at_crossing_v1(state) {
+        return Ok(true);
+    }
     let waiting = state.engine.pending_triggers.clone();
     let (waiting, sba_changed, triggered) =
         trigger::collect_and_process_with_sba_result_v1(state, waiting);
+    if super::stop_at_crossing_v1(state) {
+        return Ok(true);
+    }
     state.engine.pending_triggers = waiting;
     if check_game_over(state).is_some() {
         set_phase(state, PhaseV1::GameOver)?;

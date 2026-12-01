@@ -15001,6 +15001,80 @@ mod tests {
         replayed.engine.pending_effect.as_mut().unwrap().frames = stopped;
         assert!(crate::effect::validate_pending_effect_choice(&replayed).is_err());
 
+        // V7: the reveal's answer resumes the draw instruction and journals
+        // MiracleDrawResumedV1. When that append is the crossing, no further
+        // draw runs: exactly 65,537, still one draw this turn.
+        {
+            use crate::step_bound_v1::{take_driver_counts_v1, STEP_BOUND_V1};
+            let with_prior = |state: &crate::state::GameState, steps: u64| {
+                let mut state = state.clone();
+                let mut budget = state.engine.event_history.step_budget_v1();
+                budget.steps = steps;
+                state.engine.event_history.set_step_budget_v1(budget);
+                state
+            };
+            let resumed = |state: &crate::state::GameState| {
+                state.engine.event_history.iter().any(|event| {
+                    matches!(
+                        event,
+                        crate::event::CommittedEvent::MiracleDrawResumedV1 { .. }
+                    )
+                })
+            };
+            let at_reveal = snapshot.0.state.clone();
+            assert!(!resumed(&at_reveal));
+            let answer = crate::engine::Action::ChooseEffectOption(0);
+            let mut control = at_reveal.clone();
+            crate::engine::step(&mut control, answer.clone()).unwrap();
+            take_driver_counts_v1();
+            assert!(matches!(
+                crate::engine::advance_until_decision(&mut control),
+                crate::engine::Decision::Discard { .. }
+            ));
+            let total = *take_driver_counts_v1().last().unwrap();
+            assert!((2..STEP_BOUND_V1).contains(&total));
+            assert!(resumed(&control));
+            assert_eq!(control.players[1].draws_this_turn, 2);
+
+            let mut fits = with_prior(&at_reveal, STEP_BOUND_V1 - total);
+            crate::engine::step(&mut fits, answer.clone()).unwrap();
+            assert!(matches!(
+                crate::engine::advance_until_decision(&mut fits),
+                crate::engine::Decision::Discard { .. }
+            ));
+            assert_eq!(*take_driver_counts_v1().last().unwrap(), STEP_BOUND_V1);
+            assert_eq!(fits, control);
+
+            // From the full budget down, the first branch whose history holds
+            // the marker is the one whose marker append is the crossing.
+            let mut crossed_at_marker = false;
+            for prior in (STEP_BOUND_V1 + 1 - total..=STEP_BOUND_V1).rev() {
+                let mut branch = with_prior(&at_reveal, prior);
+                crate::engine::step(&mut branch, answer.clone()).unwrap();
+                let halted = crate::engine::advance_until_decision(&mut branch);
+                let count = *take_driver_counts_v1().last().unwrap();
+                assert!(
+                    matches!(
+                        halted,
+                        crate::engine::Decision::Halted {
+                            mechanic: crate::engine::UnsupportedMechanic::StepBoundExceeded,
+                            ..
+                        }
+                    ),
+                    "prior {prior}: {halted:?}"
+                );
+                if !resumed(&branch) {
+                    continue;
+                }
+                assert_eq!(count, STEP_BOUND_V1 + 1, "prior {prior}");
+                assert_eq!(branch.players[1].draws_this_turn, 1);
+                assert_eq!(branch.players[1].library.first(), Some(&second));
+                crossed_at_marker = true;
+                break;
+            }
+            assert!(crossed_at_marker, "the sweep reaches the resumption marker");
+        }
+
         for option in [0, 1] {
             session.restore_v5(&snapshot);
             assert_eq!(session.current_response(), decision);

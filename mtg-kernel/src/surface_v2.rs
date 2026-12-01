@@ -1375,8 +1375,13 @@ impl HarnessSurfaceV2 {
                                 self.engine_window = Some(SuppressionReason::StackTopIsCastersOwn);
                                 break 'harness;
                             }
-                            engine::step(state, Action::Pass)
-                                .expect("Pass is always legal in an offered priority window");
+                            if let Some(terminal) = forced_step_terminal_v1(
+                                state,
+                                Action::Pass,
+                                "Pass is always legal in an offered priority window",
+                            ) {
+                                return terminal;
+                            }
                             self.record(
                                 SuppressionReason::StackTopIsCastersOwn,
                                 || "Pass (forced: caster's own cast/activation/mana-ability still the last thing that happened this round)".to_string(),
@@ -1417,8 +1422,13 @@ impl HarnessSurfaceV2 {
                                     Some(SuppressionReason::CombatPriorityActionSpent);
                                 break 'harness;
                             }
-                            engine::step(state, Action::Pass)
-                                .expect("Pass is always legal in an offered priority window");
+                            if let Some(terminal) = forced_step_terminal_v1(
+                                state,
+                                Action::Pass,
+                                "Pass is always legal in an offered priority window",
+                            ) {
+                                return terminal;
+                            }
                             self.record(
                                 SuppressionReason::CombatPriorityActionSpent,
                                 || "Pass (forced: one action per round already taken)".to_string(),
@@ -1433,8 +1443,13 @@ impl HarnessSurfaceV2 {
                             self.engine_window = Some(SuppressionReason::StackTopIsCastersOwn);
                             break 'harness;
                         }
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::StackTopIsCastersOwn,
                             || "Pass (forced: caster's own cast/activation still unresolved on the stack this round)".to_string(),
@@ -1458,8 +1473,13 @@ impl HarnessSurfaceV2 {
                             self.engine_window = Some(reason);
                             break 'harness;
                         }
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(reason, || "Pass".to_string(), before, state);
                         continue 'decisions;
                     }
@@ -1468,8 +1488,13 @@ impl HarnessSurfaceV2 {
                     // Recorded under `NoRealOption` (the audit's reasons are
                     // HarnessV2's and stay fixed).
                     if action_windows::withhold_v1(rule, state, &options) {
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::NoRealOption,
                             || {
@@ -1484,8 +1509,13 @@ impl HarnessSurfaceV2 {
                 }
                 Decision::DeclareAttackers { eligible, .. } => {
                     if eligible.is_empty() {
-                        engine::step(state, Action::DeclareAttackers(Vec::new()))
-                            .expect("declaring zero attackers is always legal here");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::DeclareAttackers(Vec::new()),
+                            "declaring zero attackers is always legal here",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::NoEligibleAttacker,
                             || "DeclareAttackers([])".to_string(),
@@ -1917,8 +1947,13 @@ impl HarnessSurfaceV2 {
             reshape.remaining.is_empty(),
             "finish_blockers_reshape called before every attacker was asked"
         );
-        engine::step(state, Action::DeclareBlockers(reshape.accumulated))
-            .expect("accumulated blocks were already checked legal one attacker at a time");
+        // A crossing here is returned by the next in-driver advance (or the
+        // next driver call), before any suppression record or hash.
+        if let Err(refusal) = engine::step(state, Action::DeclareBlockers(reshape.accumulated)) {
+            panic!(
+                "accumulated blocks were already checked legal one attacker at a time: {refusal}"
+            );
+        }
     }
 
     /// See `DiscardReshape`'s doc. Re-presents the in-progress reshape's
@@ -3857,4 +3892,18 @@ mod tests {
             state.stack.iter().map(|si| si.source).collect::<Vec<_>>()
         );
     }
+}
+
+/// A forced answer inside one driver call. When its work crossed the bound,
+/// the call returns the terminal at once: no suppression record, hash or
+/// further advance runs after the crossing (`step_bound_v1`).
+fn forced_step_terminal_v1(
+    state: &mut GameState,
+    action: Action,
+    legal: &str,
+) -> Option<SurfaceDecision> {
+    if let Err(refusal) = engine::step(state, action) {
+        panic!("{legal}: {refusal}");
+    }
+    crate::step_bound_v1::crossed_terminal_v1(state).map(SurfaceDecision::Decision)
 }

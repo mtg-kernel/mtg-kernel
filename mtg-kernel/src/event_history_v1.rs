@@ -1155,6 +1155,11 @@ pub struct EventHistoryV1 {
     /// serialized, hashed, compared or printed; copied by a clone, empty after
     /// deserialization.
     step_budget_v1: StepBudgetV1,
+    /// The decision the driver last issued for this world and that no answer
+    /// has consumed yet (`step_bound_v1`). Transient exactly like the budget:
+    /// not serialized, hashed, compared or printed; empty after
+    /// deserialization and in a historical prefix.
+    issued_v1: Option<std::sync::Arc<crate::engine::Decision>>,
 }
 
 /// Transient work budget of one decision-driver call (`step_bound_v1`).
@@ -1358,6 +1363,7 @@ impl EventHistoryV1 {
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
+            issued_v1: None,
         }
     }
 
@@ -1526,6 +1532,17 @@ impl EventHistoryV1 {
         std::mem::take(&mut self.step_budget_v1)
     }
 
+    /// The decision the driver last issued and no answer has consumed.
+    #[inline]
+    pub(crate) fn issued_v1(&self) -> Option<&crate::engine::Decision> {
+        self.issued_v1.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn set_issued_v1(&mut self, issued: Option<crate::engine::Decision>) {
+        self.issued_v1 = issued.map(std::sync::Arc::new);
+    }
+
     pub fn remove(&mut self, index: usize) -> CommittedEvent {
         self.settle();
         self.chain.keep(index);
@@ -1584,6 +1601,7 @@ impl EventHistoryV1 {
             chain: self.chain.clone(),
             prefix: self.prefix.clone(),
             step_budget_v1: StepBudgetV1::default(),
+            issued_v1: None,
         };
         prefix.chain.keep(len);
         prefix.prefix.keep(len);
@@ -1773,6 +1791,7 @@ impl From<Vec<CommittedEvent>> for EventHistoryV1 {
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
+            issued_v1: None,
         }
     }
 }

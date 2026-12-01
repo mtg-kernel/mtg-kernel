@@ -530,6 +530,211 @@ fn step_bound_unsolicited_host_target_is_refused_before_the_operation_start() {
     }
 }
 
+fn set_prior_steps(state: &mut GameState, steps: u64) {
+    let mut budget = state.engine.event_history.step_budget_v1();
+    budget.steps = steps;
+    state.engine.event_history.set_step_budget_v1(budget);
+}
+
+fn assert_bound_halt(state: &mut GameState) {
+    let source = state
+        .engine
+        .event_history
+        .step_budget_v1()
+        .halt_source
+        .expect("crossing records its halt");
+    assert_eq!(
+        state.engine.halted,
+        Some((engine::UnsupportedMechanic::StepBoundExceeded, source))
+    );
+    assert_eq!(
+        engine::advance_until_decision(state),
+        Decision::Halted {
+            mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+            source,
+        }
+    );
+}
+
+/// F1: native `step` accepts a priority pass while the driver's decision is
+/// an attacker declaration. With a live exile link, admission at the bound
+/// reads the driver's menu, not native permissiveness: the pass is refused
+/// unchanged, and the offered declaration halts at exactly 65,537.
+#[test]
+fn step_bound_declare_attackers_pass_is_not_admitted_at_the_bound_both_seats() {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, _source, aura, _host) = linked_aura(actor);
+        let mut reached = false;
+        for _ in 0..24 {
+            match next(&mut state) {
+                Decision::DeclareAttackers { player, .. } => {
+                    assert_eq!(player, actor);
+                    reached = true;
+                    break;
+                }
+                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                other => panic!("unexpected boundary {other:?}"),
+            }
+        }
+        assert!(reached);
+        assert_eq!(state.objects.get(aura).zone, Zone::Exile);
+        assert!(!crate::linked_aura_operation_v1::has_pending(&state));
+        let declare = Action::DeclareAttackers(Vec::new());
+        let mut control = state.clone();
+        engine::step(&mut control, declare.clone()).unwrap();
+        let declare_steps = steps_since_decision_v1(&control);
+        assert!((1..STEP_BOUND_V1).contains(&declare_steps));
+        assert!(control.engine.halted.is_none());
+
+        // 65,536 at the end: the declaration completes as below the bound.
+        let mut fits = state.clone();
+        set_prior_steps(&mut fits, STEP_BOUND_V1 - declare_steps);
+        engine::step(&mut fits, declare.clone()).unwrap();
+        assert_eq!(steps_since_decision_v1(&fits), STEP_BOUND_V1);
+        assert!(fits.engine.halted.is_none());
+        assert_eq!(fits, control);
+
+        // 65,536 before the answer: the pass is not on the menu.
+        let mut at_bound = state.clone();
+        set_prior_steps(&mut at_bound, STEP_BOUND_V1);
+        let budget = at_bound.engine.event_history.step_budget_v1();
+        let mut passed = at_bound.clone();
+        assert!(engine::step(&mut passed, Action::Pass).is_err());
+        assert_eq!(passed.engine.event_history.step_budget_v1(), budget);
+        assert!(passed.engine.halted.is_none());
+        assert_eq!(passed, at_bound);
+        // The offered declaration consumes its decision: its first charge
+        // is the crossing, exactly 65,537.
+        let mut declared = at_bound.clone();
+        engine::step(&mut declared, declare.clone()).unwrap();
+        assert_eq!(steps_since_decision_v1(&declared), STEP_BOUND_V1 + 1);
+        assert_bound_halt(&mut declared);
+    }
+}
+
+/// R2: a host-capture append that crosses the bound copies no checkpoint
+/// world. Every crossing position of a real departure is swept.
+#[test]
+fn step_bound_host_capture_crossing_copies_no_checkpoint_world_both_seats() {
+    use crate::linked_aura_operation_v1::take_bound_work_counts_v1;
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (state, source, aura, host) = linked_aura(actor);
+        let departure = ProposedEvent::zone_change(source, Zone::Hand);
+        let mut control = state.clone();
+        take_bound_work_counts_v1();
+        event::propose_and_commit(&mut control, departure.clone());
+        let counts = take_bound_work_counts_v1();
+        assert_eq!((counts.snapshots, counts.crossed_snapshots), (1, 0));
+        let departure_steps = steps_since_decision_v1(&control);
+        assert!((1..STEP_BOUND_V1).contains(&departure_steps));
+        assert_owner_choice(&mut control.clone(), actor.opponent(), aura, host);
+        let captured =
+            |state: &GameState| {
+                state.engine.event_history.iter().any(|event| {
+                    matches!(event, CommittedEvent::BanishingAuraHostsCapturedV1 { .. })
+                })
+            };
+        // From the full budget down: the first branch whose history holds
+        // the capture is the one whose capture append is the crossing.
+        let mut crossed_at_capture = false;
+        for prior_steps in (STEP_BOUND_V1 - departure_steps..=STEP_BOUND_V1).rev() {
+            let mut branch = state.clone();
+            set_prior_steps(&mut branch, prior_steps);
+            event::propose_and_commit(&mut branch, departure.clone());
+            let counts = take_bound_work_counts_v1();
+            if prior_steps + departure_steps == STEP_BOUND_V1 {
+                assert_eq!((counts.snapshots, counts.crossed_snapshots), (1, 0));
+                assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1);
+                assert_eq!(branch, control);
+                continue;
+            }
+            assert_eq!(
+                counts.crossed_snapshots, 0,
+                "prior {prior_steps}: a crossed world was copied for a checkpoint"
+            );
+            if !crossed_at_capture && captured(&branch) {
+                crossed_at_capture = true;
+                assert_eq!(counts.snapshots, 0);
+            }
+            assert!(!crate::linked_aura_operation_v1::has_pending(&branch));
+            assert_bound_halt(&mut branch);
+        }
+        assert!(crossed_at_capture, "the sweep reaches the capture append");
+    }
+}
+
+/// R1: a sacrifice logged before its batch can carry the interval past the
+/// bound into the linked replay of that batch. The replay's entry guard runs
+/// before any validation, hash, copy or stage.
+#[test]
+fn step_bound_sacrifice_crossing_stages_no_linked_replay_both_seats() {
+    use crate::linked_aura_operation_v1::take_bound_work_counts_v1;
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (state, _source, aura, _host) = linked_aura(actor);
+        let mut state = state;
+        let victim = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        let batch = vec![ProposedEvent::zone_change(victim, Zone::Graveyard)];
+        let mut control = state.clone();
+        take_bound_work_counts_v1();
+        event::propose_and_commit_sacrifice_batch(&mut control, victim, batch.clone());
+        let counts = take_bound_work_counts_v1();
+        assert_eq!((counts.entry_crossings, counts.crossed_stages), (0, 0));
+        assert!(
+            counts.stages >= 1,
+            "the sacrifice batch reaches the linked replay"
+        );
+        assert_eq!(control.objects.get(victim).zone, Zone::Graveyard);
+        assert_eq!(control.objects.get(aura).zone, Zone::Exile);
+        let batch_steps = steps_since_decision_v1(&control);
+        assert!((2..STEP_BOUND_V1).contains(&batch_steps));
+
+        let mut fits = state.clone();
+        set_prior_steps(&mut fits, STEP_BOUND_V1 - batch_steps);
+        event::propose_and_commit_sacrifice_batch(&mut fits, victim, batch.clone());
+        take_bound_work_counts_v1();
+        assert_eq!(steps_since_decision_v1(&fits), STEP_BOUND_V1);
+        assert_eq!(fits, control);
+
+        // The sacrifice append is the crossing (65,537).
+        let mut crossed = state.clone();
+        set_prior_steps(&mut crossed, STEP_BOUND_V1);
+        event::propose_and_commit_sacrifice_batch(&mut crossed, victim, batch.clone());
+        let counts = take_bound_work_counts_v1();
+        assert_eq!(
+            counts.crossed_stages, 0,
+            "a crossed interval staged a replay"
+        );
+        assert_eq!(counts, Default::default());
+        assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
+        assert!(matches!(
+            crossed.engine.event_history.iter().last(),
+            Some(CommittedEvent::Sacrificed { .. })
+        ));
+        assert_eq!(crossed.objects.get(victim).zone, Zone::Battlefield);
+        assert_bound_halt(&mut crossed);
+
+        // Any other enclosing append that already crossed reaches the linked
+        // replay's entry guard, which stops before validation or staging.
+        let mut enclosed = state.clone();
+        set_prior_steps(&mut enclosed, STEP_BOUND_V1 + 1);
+        event::propose_and_commit_batch(&mut enclosed, batch.clone());
+        let counts = take_bound_work_counts_v1();
+        assert_eq!(
+            counts.crossed_stages, 0,
+            "a crossed interval staged a replay"
+        );
+        assert_eq!((counts.entry_crossings, counts.stages), (1, 0));
+        assert_eq!(enclosed.objects.get(victim).zone, Zone::Battlefield);
+        assert_bound_halt(&mut enclosed);
+    }
+}
+
 #[test]
 fn real_broken_wings_resolution_is_owned_until_attachment_and_departure_then_restores_exactly() {
     use crate::mana::ManaColor;

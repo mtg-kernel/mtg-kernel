@@ -38,6 +38,26 @@
 //! terminal. Answer application and the following automatic work share one
 //! budget. Nothing here reads a clock or a thread in production.
 //!
+//! **Crossing signal.** Past the bound the first crossing is latched: the
+//! pass helpers take no further charge and return the terminal, and every
+//! settlement returns the terminal it keeps (the bound halt with its first
+//! source, an earlier halt, or a natural result), never "continue". On the
+//! settlement-scoped paths (linked replay, graveyard order, Twinflame
+//! combat, Time Stop, ordinary cleanup, miracle and dredge draws, the
+//! sacrifice batch, combat damage markers and the surfaces' forced
+//! answers) a charge returns [`BoundCrossedV1`] or [`StopV1`] and the path
+//! propagates it with `?` to the boundary that owns the world, which
+//! settles it; no menu, list, snapshot, clone, hash, replay, append or game
+//! action runs between the crossing and that boundary. An in-driver
+//! advance never returns an ordinary decision for a crossed interval.
+//!
+//! **Issued offers.** [`drive`] records the decision it returns with the
+//! world (transient like the budget). `engine::step` settles an interval
+//! that already crossed before any work, and admits an answer only if the
+//! issued decision offers it, before the answer's first charge, whenever
+//! that charge could cross (at the bound) or the route authenticates a
+//! saved checkpoint.
+//!
 //! **Mandatory loops.** A mandatory loop that is real under the rules is a
 //! draw (rule 104.4b). The surface's detector (#957) tracks consecutive
 //! forced transitions across surface calls. An engine-legal alternative
@@ -165,17 +185,29 @@ pub(crate) fn take_driver_counts_v1() -> Vec<u64> {
 /// What a driver returns when its call exhausted the budget.
 pub(crate) trait BoundHaltV1 {
     fn terminal_v1(decision: Decision) -> Self;
+    /// The engine decision this result issues, which the next `step` answer
+    /// is validated against (`None` for a surface-only reshaping).
+    fn issued_v1(&self) -> Option<&Decision>;
 }
 
 impl BoundHaltV1 for Decision {
     fn terminal_v1(decision: Decision) -> Self {
         decision
     }
+    fn issued_v1(&self) -> Option<&Decision> {
+        Some(self)
+    }
 }
 
 impl BoundHaltV1 for crate::surface::SurfaceDecision {
     fn terminal_v1(decision: Decision) -> Self {
         Self::Decision(decision)
+    }
+    fn issued_v1(&self) -> Option<&Decision> {
+        match self {
+            Self::Decision(decision) => Some(decision),
+            _ => None,
+        }
     }
 }
 
@@ -211,8 +243,38 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
         carry_replay_budget_v1(state, budget);
         return true;
     }
+    if budget.steps > bound() {
+        // Crossed, but an earlier halt or a natural terminal established in
+        // the staged world keeps precedence: that world, as it stood at the
+        // crossing, is the terminal one. No further work runs on either.
+        std::mem::swap(state, staged);
+        return true;
+    }
     state.engine.event_history.set_step_budget_v1(budget);
     false
+}
+
+/// The terminal of an interval that crossed, settled on `state`: the bound
+/// halt with its first source, or the earlier halt or natural result that
+/// keeps precedence. `None` only when nothing crossed.
+pub(crate) fn crossed_terminal_v1(state: &mut GameState) -> Option<Decision> {
+    // Also the state-aware boundary that snapshots an earlier halt.
+    if record_overrun_v1(state).is_none() && !work_exceeded_v1(state) {
+        return None;
+    }
+    Some(
+        bound_terminal::<Decision>(state)
+            .or_else(|| {
+                state
+                    .engine
+                    .halted
+                    .map(|(mechanic, source)| Decision::Halted { mechanic, source })
+            })
+            .unwrap_or(Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source: ObjectId(0),
+            }),
+    )
 }
 
 /// Set a mechanic halt in a path that may still do metered cleanup. Record
@@ -285,13 +347,160 @@ pub(crate) fn next_charge_crosses_v1(state: &GameState) -> bool {
     budget.steps >= bound() || budget.halt_source.is_some()
 }
 
-/// A budget with room for exactly one more charge: an admission probe of an
-/// answer whose first charge is a fixed preamble crosses at the answer's own
-/// first charge, never at the preamble.
-pub(crate) fn room_for_one_charge_v1() -> crate::event_history_v1::StepBudgetV1 {
-    crate::event_history_v1::StepBudgetV1 {
-        steps: bound() - 1,
-        ..Default::default()
+/// Proof that a metered charge crossed the bound on a settlement-scoped path
+/// (linked replay, graveyard order, Twinflame combat, Time Stop, miracle
+/// draws). Only this module constructs it, and it is `#[must_use]`: a path
+/// that charges through [`append_v1`], [`crossed_v1`] or [`inner_pass_v1`]
+/// gets a `Result` it must handle, and propagates it with `?` to the
+/// boundary that owns the world, which consumes it with [`Self::settle`]
+/// (or [`Self::settle_unstaged`] when no world was staged). Between the
+/// crossing and that boundary the path does no further menu, list, snapshot,
+/// clone, hash, replay, append or game action.
+#[must_use = "a step-bound crossing must propagate to its settlement"]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BoundCrossedV1(());
+
+impl BoundCrossedV1 {
+    /// Record the crossing on the world that carries the work: the bound
+    /// halt, or the precedence an earlier halt or natural terminal keeps.
+    pub(crate) fn settle(self, state: &mut GameState) -> Option<ObjectId> {
+        record_overrun_v1(state)
+    }
+
+    /// As [`Self::settle`], with the source of the item being processed in a
+    /// held continuation.
+    #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+    pub(crate) fn settle_at(self, state: &mut GameState, source: ObjectId) -> Option<ObjectId> {
+        record_overrun_at(state, Some(source))
+    }
+
+    /// Settle on a live world and return what the driver will return.
+    pub(crate) fn settle_decision(self, state: &mut GameState) -> Decision {
+        crossed_terminal_v1(state).unwrap_or(Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: ObjectId(0),
+        })
+    }
+
+    /// A linked replay hook returns to native engine code that only knows
+    /// refusals. The hook does no further work and refuses; the native
+    /// error path stops, and the enclosing replay settles the bound on the
+    /// staged world before it reads anything the operation produced. The
+    /// counter is past the bound with no earlier halt snapshot, so that
+    /// settlement records the bound halt over the refusal's halt reason.
+    pub(crate) fn defer_to_replay(self) -> String {
+        "the decision driver's work bound was crossed inside a linked replay".into()
+    }
+
+    /// Settle a crossing detected before a replay staged `world`: the budget
+    /// receives exactly what staging a copy of `world` and settling it would
+    /// record, without the copy. Returns the recorded bound halt source.
+    pub(crate) fn settle_unstaged(
+        self,
+        world: &GameState,
+        budget: &mut crate::event_history_v1::StepBudgetV1,
+    ) -> Option<ObjectId> {
+        let previous = budget.halt_source.or(match world.engine.halted {
+            Some((UnsupportedMechanic::StepBoundExceeded, source)) => Some(source),
+            _ => None,
+        });
+        let source = match previous {
+            Some(source) => source,
+            None if budget.steps > bound() => {
+                if budget.halt_before_overrun.is_some()
+                    || crate::engine::check_game_over(world).is_some()
+                {
+                    return None;
+                }
+                halt_source(world).unwrap_or(ObjectId(0))
+            }
+            None => return None,
+        };
+        budget.halt_source = Some(source);
+        Some(source)
+    }
+}
+
+/// A settlement-scoped path stopped: either its metered work crossed the
+/// bound, or it refused. Plain refusals convert with `?` from `String` and
+/// `&str`, crossings from [`BoundCrossedV1`].
+#[must_use]
+#[derive(Debug)]
+pub(crate) enum StopV1 {
+    Crossed(BoundCrossedV1),
+    Refused(String),
+}
+
+impl StopV1 {
+    /// For a consumer whose input carries no live interval (a saved origin
+    /// or a sampled copy): a crossing there is a refusal like any other.
+    pub(crate) fn into_refusal(self) -> String {
+        match self {
+            Self::Crossed(crossed) => crossed.defer_to_replay(),
+            Self::Refused(refusal) => refusal,
+        }
+    }
+}
+
+impl From<BoundCrossedV1> for StopV1 {
+    fn from(crossed: BoundCrossedV1) -> Self {
+        Self::Crossed(crossed)
+    }
+}
+
+impl From<String> for StopV1 {
+    fn from(refusal: String) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<&str> for StopV1 {
+    fn from(refusal: &str) -> Self {
+        Self::Refused(refusal.into())
+    }
+}
+
+/// Err once any charge of this interval crossed the bound. Called directly
+/// after work this path cannot meter itself (a native routine it invokes).
+#[inline]
+pub(crate) fn crossed_v1(state: &GameState) -> Result<(), BoundCrossedV1> {
+    if work_exceeded_v1(state) {
+        Err(BoundCrossedV1(()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Err when a budget (of a world not yet staged) already crossed.
+#[inline]
+pub(crate) fn budget_crossed_v1(
+    budget: crate::event_history_v1::StepBudgetV1,
+) -> Result<(), BoundCrossedV1> {
+    if budget.steps > bound() || budget.halt_source.is_some() {
+        Err(BoundCrossedV1(()))
+    } else {
+        Ok(())
+    }
+}
+
+/// The metered history append of settlement-scoped paths: one charge, and
+/// the crossing signal if this or an earlier charge is past the bound.
+#[inline]
+pub(crate) fn append_v1(
+    state: &mut GameState,
+    event: crate::event::CommittedEvent,
+) -> Result<(), BoundCrossedV1> {
+    state.engine.event_history.push(event);
+    crossed_v1(state)
+}
+
+/// [`inner_pass`] with the crossing as a signal.
+#[inline]
+pub(crate) fn inner_pass_v1(state: &mut GameState) -> Result<(), BoundCrossedV1> {
+    if inner_pass(state) {
+        Err(BoundCrossedV1(()))
+    } else {
+        Ok(())
     }
 }
 
@@ -339,6 +548,10 @@ pub(crate) fn drive<T: BoundHaltV1>(
             bound_terminal(state).unwrap_or(decision)
         }
     };
+    state
+        .engine
+        .event_history
+        .set_issued_v1(decision.issued_v1().cloned());
     finish(state);
     decision
 }
@@ -369,6 +582,16 @@ fn bound_terminal<T: BoundHaltV1>(state: &mut GameState) -> Option<T> {
 /// different halt currently on the state cannot claim that boundary.
 #[inline]
 fn charge_pass(state: &mut GameState) -> u64 {
+    // Latched: an interval that already crossed takes no further pass
+    // charge; the caller only reads the terminal.
+    if work_exceeded_v1(state) {
+        return state
+            .engine
+            .event_history
+            .step_budget_v1()
+            .steps
+            .max(bound() + 1);
+    }
     let steps = state.engine.event_history.note_step_v1();
     if steps == bound() + 1 {
         if let Some(halt) = state.engine.halted {

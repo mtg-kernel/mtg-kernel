@@ -624,9 +624,10 @@ mod future_printed {
                 // The answer's append crossed: the driver settles before it
                 // sizes the selected packet's replacement menu.
                 assert_eq!(combat::take_drive_menus_v1(), 0);
-                if prior_steps + answer_steps == STEP_BOUND_V1 + 1 {
-                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
-                }
+                // Whether the crossing is the answer's last charge or, from a
+                // full budget, its first (the input append), nothing is
+                // charged after it: exactly 65,537.
+                assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
                 let source = branch
                     .engine
                     .event_history
@@ -645,6 +646,50 @@ mod future_printed {
                     }
                 );
             }
+            // The selected packet's shield menu. A real replacement answer
+            // applies the shared shield; from 65,536 its input append is the
+            // crossing, so no shield applies and nothing commits.
+            let shield = |state: &GameState| {
+                state
+                    .engine
+                    .active_replacements
+                    .iter()
+                    .find(|replacement| replacement.id == 90_050)
+                    .cloned()
+            };
+            assert!(matches!(
+                combat::decision(&control).unwrap(),
+                Some(Decision::ChooseEffectOption { .. })
+            ));
+            let before = shield(&control);
+            assert!(before.is_some());
+            let mut applied = control.clone();
+            engine::step(&mut applied, answer.clone()).unwrap();
+            assert_ne!(shield(&applied), before);
+            let mut crossed = control.clone();
+            let mut budget = crossed.engine.event_history.step_budget_v1();
+            budget.steps = STEP_BOUND_V1;
+            crossed.engine.event_history.set_step_budget_v1(budget);
+            let history_len = crossed.engine.event_history.len();
+            combat::take_drive_menus_v1();
+            engine::step(&mut crossed, answer.clone()).unwrap();
+            assert_eq!(combat::take_drive_menus_v1(), 0);
+            assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
+            assert_eq!(crossed.engine.event_history.len(), history_len + 1);
+            assert_eq!(shield(&crossed), before);
+            let source = crossed
+                .engine
+                .event_history
+                .step_budget_v1()
+                .halt_source
+                .expect("crossing records its halt");
+            assert_eq!(
+                engine::advance_until_decision(&mut crossed),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    source,
+                }
+            );
         }
     }
     #[test]

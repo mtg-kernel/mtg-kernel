@@ -1121,6 +1121,20 @@ pub(crate) fn record(state: &mut GameState, journal: JournalV1) {
         });
 }
 
+/// [`record`] on a step-bound settlement path: the crossing, if this append
+/// is it (or follows it), returns to the caller (`step_bound_v1`).
+pub(crate) fn record_metered(
+    state: &mut GameState,
+    journal: JournalV1,
+) -> Result<(), crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::append_v1(
+        state,
+        CommittedEvent::MeddlingMageEntryV1 {
+            journal: Box::new(journal),
+        },
+    )
+}
+
 /// The paid producer must still be resolving during the noncast entry.
 fn producer_resolution_matches(
     state: &GameState,
@@ -2762,7 +2776,7 @@ pub(crate) fn commit(
         zone_change_count: source.zone_change_count,
     };
     s1b_state(state).mage_names.push((link, named));
-    record(
+    record_metered(
         state,
         JournalV1::Named {
             operation,
@@ -2772,6 +2786,6 @@ pub(crate) fn commit(
             source,
             named,
         },
-    );
-    Ok(())
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::defer_to_replay)
 }

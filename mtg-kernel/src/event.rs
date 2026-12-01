@@ -7381,6 +7381,12 @@ pub fn propose_and_commit_sacrifice_batch(
         return;
     }
     log_sacrifice(state, sacrificed);
+    // The sacrifice append may be the crossing: no filter, preview, copy or
+    // replay of the batch runs after it (`step_bound_v1`).
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle(state);
+        return;
+    }
     commit_prepared_batch_unaudited(state, events);
     finish_batch_audit(state);
 }

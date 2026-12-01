@@ -2028,6 +2028,136 @@ pub enum Action {
     ActivateManaAbilityWithTwoCostTargetsV1(ObjectId, ManaColor, [ObjectId; 2]),
 }
 
+/// Whether `decision`, as the driver exposed it, offers `action`: the
+/// answer's kind matches the decision's, and an answer naming an object,
+/// target, mode or option names one the decision lists. The native step
+/// may accept more (a priority pass while attackers must be declared, for
+/// example); this is the menu itself. Kinds whose menu is built by a later
+/// surface (variable cast, entry color/type, Eternal opening) admit any
+/// non-priority answer, which their own native owner then checks.
+pub(crate) fn decision_offers_v1(decision: &Decision, action: &Action) -> bool {
+    let priority_action = matches!(
+        action,
+        Action::PlayLand(_)
+            | Action::CastSpell(_)
+            | Action::ActivateManaAbility(_)
+            | Action::ActivateAbility(..)
+            | Action::Pass
+            | Action::PlotSpell(_)
+            | Action::ActivateManaAbilityChoice(..)
+            | Action::ActivateManaAbilityWithCostTarget(..)
+            | Action::ActivateManaAbilityWithTwoCostTargetsV1(..)
+    );
+    match (decision, action) {
+        (Decision::GameOver { .. } | Decision::Halted { .. }, _) => false,
+        (
+            Decision::CastSpellOrPass {
+                castable_spells,
+                mana_abilities,
+                land_drops,
+                activatable_abilities,
+                plot_actions,
+                ..
+            },
+            action,
+        ) => match action {
+            Action::Pass => true,
+            Action::PlayLand(id) => land_drops.contains(id),
+            Action::CastSpell(id) => castable_spells.contains(id),
+            Action::ActivateManaAbility(id)
+            | Action::ActivateManaAbilityChoice(id, _)
+            | Action::ActivateManaAbilityWithCostTarget(id, ..)
+            | Action::ActivateManaAbilityWithTwoCostTargetsV1(id, ..) => {
+                mana_abilities.contains(id)
+            }
+            Action::ActivateAbility(id, index) => activatable_abilities.contains(&(*id, *index)),
+            Action::PlotSpell(id) => plot_actions.contains(id),
+            _ => false,
+        },
+        (_, _) if priority_action => false,
+        (
+            Decision::ChooseTargets {
+                legal_targets,
+                can_finish,
+                ..
+            },
+            action,
+        ) => match action {
+            Action::ChooseTarget(target) => legal_targets.contains(target),
+            Action::FinishEffectSelection => *can_finish,
+            _ => false,
+        },
+        (Decision::ChooseCostTargets { candidates, .. }, Action::ChooseCostTarget(id)) => {
+            candidates.contains(id)
+        }
+        (Decision::ChooseCastMode { options, .. }, Action::ChooseCastMode(mode)) => {
+            options.contains(mode)
+        }
+        (Decision::ChooseKicker { .. }, Action::ChooseKicker(_)) => true,
+        (Decision::ChooseSpellMode { legal_modes, .. }, Action::ChooseSpellMode(mode)) => {
+            legal_modes.contains(mode)
+        }
+        (Decision::ChooseTriggerMode { legal_modes, .. }, Action::ChooseTriggerMode(mode)) => {
+            legal_modes.contains(mode)
+        }
+        (Decision::ChooseEffectOption { option_count, .. }, Action::ChooseEffectOption(index)) => {
+            index < option_count
+        }
+        (Decision::ChooseFullRangeCastXValueV59 { .. }, Action::ChooseEffectOption(_)) => true,
+        (Decision::ChooseMeddlingMageNameV1 { options, .. }, Action::ChooseEffectOption(index)) => {
+            usize::from(*index) < options.len()
+        }
+        (
+            Decision::ChooseEffectTargets {
+                legal_targets,
+                can_finish,
+                ..
+            },
+            action,
+        ) => match action {
+            Action::ChooseEffectTarget(target) => legal_targets.contains(target),
+            Action::FinishEffectSelection => *can_finish,
+            _ => false,
+        },
+        (Decision::ChooseEffectBoolean { .. }, Action::ChooseEffectBoolean(_)) => true,
+        (
+            Decision::ChooseOptionalCost { .. },
+            Action::ChooseOptionalCost(_) | Action::ChooseOptionalCostStage(_),
+        ) => true,
+        (Decision::ChooseSpellCopyPayment { .. }, Action::ChooseSpellCopyPayment(_)) => true,
+        (Decision::ChooseSpellCopyRetarget { .. }, Action::ChooseSpellCopyRetarget(_)) => true,
+        (Decision::ChooseMadnessCast { .. }, Action::ChooseMadnessCast(_)) => true,
+        (Decision::Discard { choices, .. }, Action::Discard(cards)) => {
+            cards.iter().all(|card| choices.contains(card))
+        }
+        (Decision::DeclareAttackers { eligible, .. }, Action::DeclareAttackers(attackers)) => {
+            attackers.iter().all(|attacker| eligible.contains(attacker))
+        }
+        (Decision::DeclareBlockers { .. }, Action::DeclareBlockers(_)) => true,
+        (Decision::OrderTriggers { .. }, Action::OrderTriggers(_)) => true,
+        (Decision::ChooseCombatDamageRange { .. }, Action::ChooseCombatDamageRange { .. }) => true,
+        (Decision::ChooseLegendPermanent { candidates, .. }, Action::ChooseLegendPermanent(id)) => {
+            candidates.contains(id)
+        }
+        (Decision::ChooseLondonMulligan { .. }, Action::ChooseLondonMulligan { .. }) => true,
+        (Decision::ChooseLondonBottom { candidates, .. }, Action::ChooseLondonBottom(id)) => {
+            candidates.contains(id)
+        }
+        (Decision::ChooseAttackTarget { candidates, .. }, Action::ChooseAttackTarget(target)) => {
+            candidates.contains(target)
+        }
+        (
+            Decision::ChooseVariableCastTargets { .. }
+            | Decision::ChooseVariableCastKicker { .. }
+            | Decision::ChooseEntryColorV36 { .. }
+            | Decision::ChooseEntryCreatureTypeV1 { .. }
+            | Decision::ChooseEternalOpeningV1 { .. },
+            _,
+        ) => true,
+        _ => false,
+    }
+}
+
 const CHAIN_COPY_COST: Cost = Cost {
     pips: &[
         mana::Pip::Colored(mana::ManaColor::R),
@@ -16961,6 +17091,19 @@ pub fn advance_until_decision(state: &mut GameState) -> Decision {
 /// [`advance_until_decision`] inside an enclosing driver call, whose step
 /// budget it continues.
 pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Decision {
+    let decision = advance_loop_in_driver_v1(state);
+    // A decision reached after a charge crossed (an append right before the
+    // loop returned) is not offered: the latched terminal is returned, so no
+    // caller answers, records or hashes a menu of a spent interval.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
+            return terminal;
+        }
+    }
+    decision
+}
+
+fn advance_loop_in_driver_v1(state: &mut GameState) -> Decision {
     use crate::full_text_v1::{donor_refusal_at, DonorCheckSiteV1};
 
     // A game drawn by a mandatory loop (104.4b) is over: no automatic work
@@ -30583,7 +30726,24 @@ pub(crate) fn commit_combat_damage_events_inner(
     finish_combat_damage_events_v38(state, event_start);
     false
 }
+/// The boundary of a native routine that cannot return the typed crossing:
+/// settle it on this world and report that the routine must stop now.
+fn stop_at_crossing_v1(state: &mut GameState) -> bool {
+    match crate::step_bound_v1::crossed_v1(state) {
+        Ok(()) => false,
+        Err(crossed) => {
+            crossed.settle(state);
+            true
+        }
+    }
+}
+
 pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start: usize) {
+    // The damage commit may be the crossing: no hit scan, marker or
+    // initiative transfer runs after it.
+    if stop_at_crossing_v1(state) {
+        return;
+    }
     if crate::effect::kaito_cunning_v75::bind_wave(state, event_start).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return;
@@ -30617,6 +30777,9 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
     for (source, source_zone_change_count, player, amount) in combat_player_damage {
         let marker_history_index = state.engine.event_history.len() as u64;
         event::log_combat_damage_to_player(state, source, source_zone_change_count, player, amount);
+        if stop_at_crossing_v1(state) {
+            return;
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_legacy_e7a_v1::curie::record_combat(state, marker_history_index as usize);
         if !lathril_captures.is_empty()
@@ -30640,6 +30803,9 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
     }
     if crate::drake_hatcher_v1::custody::finish_combat(state).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+        return;
+    }
+    if stop_at_crossing_v1(state) {
         return;
     }
     if let Some(holder) = state.initiative {
@@ -31250,14 +31416,61 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     ) {
         return Err("the decision driver already halted at its work bound".into());
     }
+    // An interval an earlier append already carried past the bound admits
+    // no answer: settle it here, before any validation or dispatch.
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle(state);
+        return Err("the decision driver's interval already crossed its work bound".into());
+    }
+    admit_issued_offer_v1(state, &action)?;
     let result = step_inner(state, action);
     // A valid answer whose automatic work crosses the driver budget still
     // consumes its decision. Surface and session callers see the typed halt
     // on advance, rather than treating the result as a rejected action.
     if crate::step_bound_v1::answer_reached_terminal_v1(state) {
+        state.engine.event_history.set_issued_v1(None);
         return Ok(());
     }
+    if result.is_ok() {
+        state.engine.event_history.set_issued_v1(None);
+    }
     result
+}
+
+/// Validates an answer against the decision the driver actually issued,
+/// before the answer's first charge, whenever that charge (or the
+/// authentication of a saved checkpoint, which reads restored candidate
+/// lists) could be the crossing: at the bound for every route, and for a
+/// saved linked, graveyard or combat checkpoint whenever the driver's issued
+/// decision is on record. An unissued answer returns Err with the world, its
+/// meter and its receipts untouched. Below the bound an ordinary native
+/// answer keeps main's behavior (the native step checks its own legality).
+///
+/// The issued decision is the one `step_bound_v1::drive` recorded with the
+/// world (transient, like the meter). A world without one (deserialized, or
+/// answered without an intervening advance) re-derives it in the same cases:
+/// `advance` on a disposable copy with its own fresh budget, the decision
+/// the driver would issue for this world (nothing is carried back). A
+/// tampered checkpoint therefore issues nothing and admits nothing.
+fn admit_issued_offer_v1(state: &GameState, action: &Action) -> Result<(), String> {
+    let at_bound = crate::step_bound_v1::next_charge_crosses_v1(state);
+    let checkpoint = crate::graveyard_order_v1::has_pending(state)
+        || crate::linked_aura_operation_v1::has_pending(state)
+        || crate::twinflame_tyrant_v1::combat::has_pending(state);
+    let offered = match state.engine.event_history.issued_v1() {
+        Some(issued) if at_bound || checkpoint => decision_offers_v1(issued, action),
+        None if at_bound || checkpoint => {
+            let mut copy = state.clone();
+            copy.engine.event_history.take_step_budget_v1();
+            decision_offers_v1(&advance_until_decision_in_driver_v1(&mut copy), action)
+        }
+        _ => return Ok(()),
+    };
+    if offered {
+        Ok(())
+    } else {
+        Err("answer is outside the decision the driver issued".into())
+    }
 }
 
 fn step_inner(state: &mut GameState, action: Action) -> Result<(), String> {
@@ -40982,7 +41195,7 @@ mod tests {
             .options
             .resize(STEP_BOUND_V1 as usize, choice.options[0]);
         let snapshot = serde_json::to_vec(&state).unwrap();
-        let mut restored: GameState = serde_json::from_slice(&snapshot).unwrap();
+        let restored: GameState = serde_json::from_slice(&snapshot).unwrap();
         assert!(matches!(
             advance_until_decision(&mut restored.clone()),
             Decision::Halted {
@@ -40991,25 +41204,46 @@ mod tests {
             }
         ));
 
-        let offered = Action::ChooseEffectOption(0);
-        assert!(step(&mut restored, offered.clone()).is_err());
-        assert_eq!(steps_since_decision_v1(&restored), 0);
-        for _ in 0..STEP_BOUND_V1 {
-            restored.engine.event_history.note_step_v1();
-        }
-        assert!(matches!(
-            advance_until_decision(&mut restored.clone()),
-            Decision::Halted {
-                mechanic: UnsupportedMechanic::StepBoundExceeded,
-                ..
+        // The restored world's padded saved menu issues nothing (its own
+        // advance is an invalid-continuation halt): every answer is refused
+        // with the world and meter untouched, below and at the bound.
+        for prior_steps in [0, STEP_BOUND_V1] {
+            let mut forged = restored.clone();
+            for _ in 0..prior_steps {
+                forged.engine.event_history.note_step_v1();
             }
-        ));
-        assert!(step(&mut restored, Action::FinishEffectSelection).is_err());
-        assert_eq!(steps_since_decision_v1(&restored), STEP_BOUND_V1);
-        step(&mut restored, offered).unwrap();
-        assert_eq!(steps_since_decision_v1(&restored), STEP_BOUND_V1 + 1);
+            let before = forged.clone();
+            let budget = forged.engine.event_history.step_budget_v1();
+            for answer in [
+                Action::ChooseEffectOption(0),
+                Action::ChooseEffectOption(5),
+                Action::FinishEffectSelection,
+            ] {
+                assert!(step(&mut forged, answer).is_err());
+                assert_eq!(forged, before);
+                assert_eq!(forged.engine.event_history.step_budget_v1(), budget);
+                assert!(forged.engine.halted.is_none());
+            }
+        }
+
+        // The decision the driver actually issued (five options) is on
+        // record with the live world. At the bound the padded option 5 is
+        // refused untouched; the genuine option 0 is admitted and its first
+        // charge is the crossing: exactly 65,537.
+        for _ in 0..STEP_BOUND_V1 {
+            state.engine.event_history.note_step_v1();
+        }
+        let before = state.clone();
+        let budget = state.engine.event_history.step_budget_v1();
+        assert!(step(&mut state, Action::ChooseEffectOption(5)).is_err());
+        assert_eq!(state, before);
+        assert_eq!(state.engine.event_history.step_budget_v1(), budget);
+        assert!(step(&mut state, Action::FinishEffectSelection).is_err());
+        assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1);
+        step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+        assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1 + 1);
         assert!(matches!(
-            advance_until_decision(&mut restored),
+            advance_until_decision(&mut state),
             Decision::Halted {
                 mechanic: UnsupportedMechanic::StepBoundExceeded,
                 ..

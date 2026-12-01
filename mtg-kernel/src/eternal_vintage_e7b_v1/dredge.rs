@@ -240,12 +240,24 @@ pub(crate) fn drive_draws(
     path: Vec<u16>,
 ) -> Result<bool, String> {
     let drawer = continuation.ctx.resolve_player(player, state);
+    // An attempt receipt or draw may be the crossing: no further attempt,
+    // menu or frame copy follows it; the frame settles with its source.
+    let stop = |state: &mut GameState, source| match crate::step_bound_v1::crossed_v1(state) {
+        Ok(()) => Ok(()),
+        Err(crossed) => {
+            crossed.settle_at(state, source);
+            Err(String::from("effect continuation halted"))
+        }
+    };
     while count != 0 {
+        stop(state, continuation.ctx.source)?;
         let Some((kind, cards)) =
             replacement_options(state, continuation, drawer, &path, &continuation.frames)
         else {
             owned_draws_v1::staged::note_attempt(state, continuation, &path, drawer);
+            stop(state, continuation.ctx.source)?;
             commit_resolution_draw(state, continuation, drawer, &path);
+            stop(state, continuation.ctx.source)?;
             count -= 1;
             if !owned_draws_v1::draw_stage_matches(
                 state,
@@ -837,6 +849,11 @@ fn drive_draw_step_draws(state: &mut GameState, player: PlayerId, mut remaining:
         && state.engine.halted.is_none()
         && !owned_draws_v1::draw_won_game(state, player)
     {
+        // A draw may be the crossing: settle it before the next attempt.
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+            crossed.settle(state);
+            return;
+        }
         if draw_step_choice(state, player).is_some() {
             let e7b = e7b_state(state);
             e7b.dredge_draw = Some(player);
@@ -1160,6 +1177,10 @@ pub(crate) fn resume_draw_step_after_miracle(state: &mut GameState) {
                 state,
                 owned_draws_v1::JournalV1::DrawStepMiracleResumedV1 { player, draw_at },
             );
+            if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+                crossed.settle(state);
+                return;
+            }
         }
     }
     let Some(remaining) = remaining else {

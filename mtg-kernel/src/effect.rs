@@ -14439,13 +14439,19 @@ fn drive_resumable_in_departure_scope_v1(
                     )?;
                     // This suspension is spent: its remainder cannot be
                     // replayed from a later stage of the same resolution.
-                    state
-                        .engine
-                        .event_history
-                        .push(event::CommittedEvent::MiracleDrawResumedV1 {
+                    // The append may be the crossing: no further draw or
+                    // dredge menu runs; the frame settles as the next frame
+                    // charge would, with this continuation's source.
+                    if let Err(crossed) = crate::step_bound_v1::append_v1(
+                        state,
+                        event::CommittedEvent::MiracleDrawResumedV1 {
                             stack_item_id: continuation.resolving_item.v4.stack_item_id,
                             path: path.clone(),
-                        });
+                        },
+                    ) {
+                        crossed.settle_at(state, continuation.ctx.source);
+                        return Err("effect continuation halted".into());
+                    }
                     // A replacement that needs its drawer's choice (a
                     // dredge) keeps offering it for each later attempt.
                     if remaining > 0
@@ -18715,6 +18721,12 @@ fn drive_resumable_in_departure_scope_v1(
                     )? {
                         for attempt in 1..=attempts {
                             crate::eternal_cards_v1::owned_draws_v1::staged::note_attempt(state,&continuation,&path,player);
+                            // The attempt receipt may be the crossing: no
+                            // draw follows it (`step_bound_v1`).
+                            if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+                                crossed.settle_at(state, continuation.ctx.source);
+                                return Err("effect continuation halted".into());
+                            }
                             event::propose_draw_attempt(state, player);
                             if !event::draw_instruction_continues(state, player) {
                                 break;

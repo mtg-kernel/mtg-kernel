@@ -129,9 +129,8 @@ fn set_phase(state: &mut GameState, next: PhaseV1) -> Result<(), String> {
 fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
     // An earlier append may already be past the bound. Settle it before the
     // retained-journal validation, the world capture or the staged copy.
-    if crate::step_bound_v1::work_exceeded_v1(state)
-        && crate::step_bound_v1::record_overrun_v1(state).is_some()
-    {
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle(state);
         return Ok(());
     }
     validate(state)?;
@@ -482,6 +481,13 @@ pub(crate) fn leave_cleanup(state: &mut GameState) -> Result<(), String> {
     run(state, OperationV1::Repeat)
 }
 
+/// Inside `apply`, on the staged copy: once a charge crossed, the operation
+/// does no further work and returns; `run` settles the crossing on the live
+/// world with the staged meter and discards the staged copy.
+fn crossed(state: &GameState) -> bool {
+    crate::step_bound_v1::work_exceeded_v1(state)
+}
+
 fn apply(state: &mut GameState, operation: &OperationV1) -> Result<(), String> {
     match operation {
         OperationV1::Dispose { item } => dispose_stack(state, item),
@@ -532,6 +538,9 @@ fn dispose_stack(state: &mut GameState, item: &StackItem) -> Result<(), String> 
         .map(|row| ProposedEvent::zone_change(row.source, Zone::Exile))
         .collect();
     event::propose_and_commit_batch(state, proposals);
+    if crossed(state) {
+        return Ok(());
+    }
     if state.engine.halted.is_some() {
         return Err("end-turn stack exile failed".into());
     }
@@ -608,11 +617,23 @@ fn before_cleanup(state: &mut GameState) -> Result<(), String> {
         .iter()
         .filter(|row| row.kind == StackItemKind::Spell && row.is_copy)
     {
+        if crossed(state) {
+            return Ok(());
+        }
         event::cease_to_exist(state, row.source);
+    }
+    if crossed(state) {
+        return Ok(());
     }
     // No priority or placement, but retain newly created trigger captures.
     trigger::sba_fixed_point(state);
+    if crossed(state) {
+        return Ok(());
+    }
     let new = trigger::capture_triggers_without_sba(state);
+    if crossed(state) {
+        return Ok(());
+    }
     state.engine.pending_triggers.extend(new);
     if check_game_over(state).is_some() {
         return set_phase(state, PhaseV1::GameOver);
@@ -673,8 +694,14 @@ fn discard(state: &mut GameState, chosen: &[ObjectId]) -> Result<(), String> {
         commit_discarded_cards(state, chosen);
     } else {
         for &id in chosen {
+            if crossed(state) {
+                return Ok(());
+            }
             commit_discarded_card(state, id);
         }
+    }
+    if crossed(state) {
+        return Ok(());
     }
     set_phase(state, PhaseV1::Expiration)
 }
@@ -708,9 +735,15 @@ fn expire(state: &mut GameState) -> Result<(), String> {
         return Err("end-turn expiration preceded its discard".into());
     }
     expire_cleanup_effects_v1(state).map_err(|_| "end-turn cleanup expiration failed")?;
+    if crossed(state) {
+        return Ok(());
+    }
     let waiting = state.engine.pending_triggers.clone();
     let (waiting, sba_changed, triggered) =
         trigger::collect_and_process_with_sba_result_v1(state, waiting);
+    if crossed(state) {
+        return Ok(());
+    }
     state.engine.pending_triggers = waiting;
     if check_game_over(state).is_some() {
         return set_phase(state, PhaseV1::GameOver);
