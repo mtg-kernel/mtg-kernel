@@ -1655,6 +1655,15 @@ fn replay_general_input_v1(
     if let Some(budget) = validation_budget.as_deref() {
         staged.engine.event_history.set_step_budget_v1(*budget);
     }
+    // An enclosing operation's append may already be past the bound. Settle
+    // it before this operation stages, appends or invokes anything.
+    if crate::step_bound_v1::work_exceeded_v1(&staged) {
+        if let Some(halt) =
+            settle_replayed_overrun(&mut staged, validation_budget.as_deref_mut(), false)
+        {
+            return Ok((staged, Some(halt)));
+        }
+    }
     staged.engine.linked_aura_operation_v1.runtime = Some(Box::new(runner));
     if returns_aura {
         staged
@@ -1898,6 +1907,17 @@ fn replay_general_input_v1(
             .engine
             .event_history
             .push(CommittedEvent::BannerEntryOperationCompletedV1 { operation, entries });
+    }
+    // A completion journal append may be the crossing. Settle it before the
+    // Drake enclosure serializes the original and output worlds.
+    if crate::step_bound_v1::work_exceeded_v1(&staged) {
+        if let Some(halt) = settle_replayed_overrun(
+            &mut staged,
+            validation_budget.as_deref_mut(),
+            dry_run_graveyard,
+        ) {
+            return Ok((staged, Some(halt)));
+        }
     }
     let enclosed = if let Some(original) = original {
         crate::drake_hatcher_v1::custody::enclose(
@@ -2941,9 +2961,39 @@ fn step_in_order(
         *state = next;
         return Ok(());
     }
+    refuse_unadmitted_step_at_bound(state, &action)?;
     let (next, _) = replay(state, &OperationV1::Step(action), &[])?;
     *state = next;
     Ok(())
+}
+
+/// A fresh Step charges its operation start append before the native step
+/// reads the action. When that append would be the crossing, the replay
+/// settles it before invoking the step, so the action itself must be admitted
+/// first: an action the native step refuses (an unsolicited host target at
+/// ordinary priority, say) returns Err with the world and meter unchanged.
+/// The probe is the same replay on a discarded copy whose meter has room for
+/// exactly the start append; a native refusal returns its Err before any
+/// further charge, while any charge by the action itself crosses there and
+/// admits it. The admitted action then halts at the start append as before.
+fn refuse_unadmitted_step_at_bound(state: &GameState, action: &Action) -> Result<(), String> {
+    if !potentially_returns_aura(state) || !crate::step_bound_v1::next_charge_crosses_v1(state) {
+        return Ok(());
+    }
+    let mut probe_budget = crate::step_bound_v1::room_for_one_charge_v1();
+    replay_general_input_v1(
+        ReplayInputV1::Borrowed {
+            original: state,
+            validation_budget: Some(&mut probe_budget),
+        },
+        &OperationV1::Step(action.clone()),
+        &[],
+        false,
+        None,
+        None,
+        None,
+    )
+    .map(|_| ())
 }
 
 fn pending_bound_halt(state: &GameState) -> Option<Decision> {

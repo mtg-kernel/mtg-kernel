@@ -452,6 +452,85 @@ fn step_bound_linked_host_rejects_invalid_answers_without_spending_the_interval(
 }
 
 #[test]
+fn step_bound_unsolicited_host_target_is_refused_before_the_operation_start() {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, source, aura, host) = linked_aura(actor);
+        // Ordinary priority with a live exile link and no pending host
+        // choice: a fresh Step is the linked operation, whose start append
+        // is charged before the native step reads the action.
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert!(!crate::linked_aura_operation_v1::has_pending(&state));
+        assert_eq!(state.objects.get(aura).zone, Zone::Exile);
+        let mut control = state.clone();
+        engine::step(&mut control, Action::Pass).unwrap();
+        // The start append is the pass's first charge.
+        let pass_steps = steps_since_decision_v1(&control);
+        assert!((1..STEP_BOUND_V1).contains(&pass_steps));
+        assert!(control.engine.halted.is_none());
+
+        for prior_steps in [
+            STEP_BOUND_V1 - pass_steps,
+            STEP_BOUND_V1 + 1 - pass_steps,
+            STEP_BOUND_V1,
+        ] {
+            let mut at_boundary = state.clone();
+            let mut budget = at_boundary.engine.event_history.step_budget_v1();
+            budget.steps = prior_steps;
+            at_boundary.engine.event_history.set_step_budget_v1(budget);
+            let budget = at_boundary.engine.event_history.step_budget_v1();
+            for unsolicited in [
+                Action::ChooseEffectTarget(Target::Object(host)),
+                Action::ChooseEffectTarget(Target::Object(aura)),
+                Action::ChooseEffectTarget(Target::Object(source)),
+                Action::ChooseEffectOption(0),
+                Action::FinishEffectSelection,
+            ] {
+                let mut branch = at_boundary.clone();
+                assert!(engine::step(&mut branch, unsolicited).is_err());
+                assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
+                assert!(branch.engine.halted.is_none());
+                assert_eq!(branch, at_boundary);
+            }
+            // The legal pass consumes its decision: exactly at the bound it
+            // completes, and at the bound its start append is the crossing,
+            // settled before the step does any work.
+            let mut passed = at_boundary.clone();
+            engine::step(&mut passed, Action::Pass).unwrap();
+            if prior_steps + pass_steps == STEP_BOUND_V1 {
+                assert_eq!(steps_since_decision_v1(&passed), STEP_BOUND_V1);
+                assert!(passed.engine.halted.is_none());
+                assert_eq!(passed, control);
+                continue;
+            }
+            if prior_steps == STEP_BOUND_V1 || pass_steps == 1 {
+                assert_eq!(steps_since_decision_v1(&passed), STEP_BOUND_V1 + 1);
+            } else {
+                assert!(steps_since_decision_v1(&passed) > STEP_BOUND_V1);
+            }
+            let source = passed
+                .engine
+                .event_history
+                .step_budget_v1()
+                .halt_source
+                .expect("crossing records its halt");
+            assert_eq!(
+                passed.engine.halted,
+                Some((engine::UnsupportedMechanic::StepBoundExceeded, source))
+            );
+            assert_eq!(
+                engine::advance_until_decision(&mut passed),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    source,
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn real_broken_wings_resolution_is_owned_until_attachment_and_departure_then_restores_exactly() {
     use crate::mana::ManaColor;
     for actor in [PlayerId::P0, PlayerId::P1] {

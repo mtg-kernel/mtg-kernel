@@ -278,6 +278,23 @@ pub(crate) fn work_exceeded_v1(state: &GameState) -> bool {
     budget.steps > bound() || budget.halt_source.is_some()
 }
 
+/// Whether the next charge (an append or a loop pass) is past the bound.
+#[inline]
+pub(crate) fn next_charge_crosses_v1(state: &GameState) -> bool {
+    let budget = state.engine.event_history.step_budget_v1();
+    budget.steps >= bound() || budget.halt_source.is_some()
+}
+
+/// A budget with room for exactly one more charge: an admission probe of an
+/// answer whose first charge is a fixed preamble crosses at the answer's own
+/// first charge, never at the preamble.
+pub(crate) fn room_for_one_charge_v1() -> crate::event_history_v1::StepBudgetV1 {
+    crate::event_history_v1::StepBudgetV1 {
+        steps: bound() - 1,
+        ..Default::default()
+    }
+}
+
 /// Outcome mutations must stop once an earlier charge crossed the bound.
 /// The driver then settles against the terminal flags as they stood at the
 /// crossing, including when the charge came from a history append.
