@@ -7,6 +7,7 @@ use mtg_kernel::expanded_deck_training_v1::{
 use mtg_kernel::native_expanded_training_run_v1::interval_clock_v1::{
     publish_interval_record_v1, IntervalClockV1, T9_THROUGH_UPDATES_V1,
 };
+use mtg_kernel::native_expanded_training_run_v1::trajectory_archive_v1;
 use mtg_kernel::native_expanded_training_run_v1::{
     run_native_expanded_training_timed_v1, run_native_expanded_training_v1,
     NativeExpandedTrainingRunV1,
@@ -61,6 +62,8 @@ fn run() -> Result<(), String> {
         }
         Some("--write-portable-chain") => return write_portable_chain(),
         Some("--inspect-portable-chain") => return inspect_portable_chain(),
+        Some("--verify-trajectory-archive") => return verify_trajectory_archive(),
+        Some("--regenerate-trajectories") => return regenerate_trajectories(),
         Some("--validate-config") => {
             // Only the read-only parser uses this stack.
             return std::thread::Builder::new()
@@ -340,6 +343,62 @@ fn inspect_portable_chain() -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string(&identity).map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+/// Archive-light audit (`trajectory_archive_v1`): verifies a run's stored
+/// archive (every receipt pin, the trajectory chain and every retained
+/// trajectory file) and prints its record. It reads only.
+fn verify_trajectory_archive() -> Result<(), String> {
+    let usage =
+        "usage: native_expanded_training_run_v1 --verify-trajectory-archive ABS_RUN_DIRECTORY";
+    let mut args = std::env::args_os().skip(2);
+    let root = PathBuf::from(args.next().ok_or(usage)?);
+    if !root.is_absolute() || args.next().is_some() {
+        return Err(usage.into());
+    }
+    let record = trajectory_archive_v1::verify_trajectory_archive_v1(&root)?;
+    println!(
+        "{}",
+        serde_json::to_string(&record).map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+/// Archive-light resolution (`trajectory_archive_v1`): regenerates committed
+/// updates FIRST..=LAST from their retained collecting checkpoints into a
+/// fresh scratch directory with this build, which must be the run's pinned
+/// build, and prints the record. Any digest mismatch fails. The regenerated
+/// trajectory files stay only with `--keep-trajectories`.
+fn regenerate_trajectories() -> Result<(), String> {
+    let usage = concat!(
+        "usage: native_expanded_training_run_v1 --regenerate-trajectories ",
+        "ABS_RUN_DIRECTORY FIRST LAST ABS_SCRATCH_DIRECTORY [--keep-trajectories]"
+    );
+    let mut args = std::env::args_os().skip(2);
+    let root = PathBuf::from(args.next().ok_or(usage)?);
+    let mut iteration = || {
+        args.next()
+            .and_then(|value| value.to_str().and_then(|text| text.parse::<usize>().ok()))
+            .ok_or(usage)
+    };
+    let first = iteration()?;
+    let last = iteration()?;
+    let scratch = PathBuf::from(args.next().ok_or(usage)?);
+    let keep = match args.next() {
+        None => false,
+        Some(flag) if flag == "--keep-trajectories" => true,
+        Some(_) => return Err(usage.into()),
+    };
+    if !root.is_absolute() || !scratch.is_absolute() || args.next().is_some() {
+        return Err(usage.into());
+    }
+    let record =
+        trajectory_archive_v1::regenerate_trajectories_v1(&root, first, last, &scratch, keep)?;
+    println!(
+        "{}",
+        serde_json::to_string(&record).map_err(|error| error.to_string())?
     );
     Ok(())
 }

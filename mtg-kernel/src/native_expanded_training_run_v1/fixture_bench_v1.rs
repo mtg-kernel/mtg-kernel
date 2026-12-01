@@ -184,6 +184,7 @@ fn config_v1(
 ) -> NativeExpandedTrainingRunV1 {
     NativeExpandedTrainingRunV1 {
         card_semantics: None,
+        trajectory_archive: Default::default(),
         schema: SCHEMA.into(),
         initial_source,
         opponents: vec![],

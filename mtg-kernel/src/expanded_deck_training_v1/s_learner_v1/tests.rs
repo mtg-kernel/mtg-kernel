@@ -469,6 +469,7 @@ fn run_config(
     let fixed = || ExpandedOpponentAssignmentV1::Fixed { id: "net8".into() };
     NativeExpandedTrainingRunV1 {
         card_semantics: None,
+        trajectory_archive: Default::default(),
         schema: "mtg-kernel-native-expanded-training-run/v1".into(),
         initial_source: initial_source.clone(),
         opponents: vec![NamedExpandedOpponentV1 {

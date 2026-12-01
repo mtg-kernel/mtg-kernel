@@ -555,6 +555,18 @@ pub struct NativeExpandedTrainingRunV1 {
         deserialize_with = "crate::expanded_deck_training_v1::card_semantics_e1::deserialize_present_v1"
     )]
     pub card_semantics: Option<crate::expanded_deck_training_v1::CardSemanticsConfigV1>,
+    // Trailing on purpose, after card_semantics: a positional config from
+    // before this option still decodes.
+    /// Archive-light (`trajectory_archive_v1`): which committed trajectory
+    /// files the run keeps. Absent means `full`, which is never serialized,
+    /// so every existing config keeps its wire bytes, its run identity and
+    /// its receipts. It changes no training byte, only which trajectory files
+    /// stay on disk after their iteration commits.
+    #[serde(
+        default,
+        skip_serializing_if = "trajectory_archive_v1::TrajectoryArchiveV1::is_default_full"
+    )]
+    pub trajectory_archive: trajectory_archive_v1::TrajectoryArchiveV1,
 }
 
 fn is_zero_non_natural_fraction(value: &f32) -> bool {
@@ -757,6 +769,7 @@ impl NativeExpandedTrainingRunV1 {
                 "portable training math requires the CPU update without the recovery loss, line (b) or E",
             )?;
         }
+        self.trajectory_archive.validate_v1(self)?;
         crate::expanded_deck_training_v1::validate_collection_workers_v1(self.collection_workers)?;
         crate::expanded_deck_training_v1::validate_preparation_workers_v1(
             self.preparation_workers,
@@ -1978,6 +1991,15 @@ fn record_loss_selection_execution(config: &NativeExpandedTrainingRunV1, documen
     }
 }
 
+/// Writes the trajectory archive options into `document` exactly when they
+/// are not the default full archive, so a legacy config's manifest and
+/// completion gain no new key.
+fn record_trajectory_archive_v1(config: &NativeExpandedTrainingRunV1, document: &mut Value) {
+    if !config.trajectory_archive.is_default_full() {
+        document["trajectory_archive"] = json!(config.trajectory_archive);
+    }
+}
+
 fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &mut Value) {
     config.collection_sampler.record_v1(document);
     config.training_math.record_v1(document);
@@ -2308,13 +2330,19 @@ fn run_native_expanded_training_observed_v1(
     config.update_backend.record_run_execution_v1(&mut manifest);
     record_loss_selection_execution(config, &mut manifest);
     record_collection_execution(config, &mut manifest);
+    record_trajectory_archive_v1(config, &mut manifest);
     let manifest_path = root.join("run.json");
     let fresh_output = !manifest_path.exists();
     if !fresh_output {
+        let saved = read_json(&manifest_path, SMALL_CAP)?;
+        // The archive mode never switches in place (`trajectory_archive_v1`).
         check(
-            read_json(&manifest_path, SMALL_CAP)? == manifest,
-            "resume plan or implementation differs",
+            saved["config"].get("trajectory_archive")
+                == manifest["config"].get("trajectory_archive"),
+            "trajectory archive options differ from the run's pinned options; the archive \
+             mode never switches in place: continue from a checkpoint in a new output directory",
         )?;
+        check(saved == manifest, "resume plan or implementation differs")?;
     } else {
         check(
             !root.join("iterations").exists() && !root.join("completion.json").exists(),
@@ -2345,6 +2373,11 @@ fn run_native_expanded_training_observed_v1(
             (loaded.identity, None, loaded.carried)
         }
     };
+    // A non-default archive chains its updates' trajectory digests from here,
+    // after a continued receipt is checked against the start identity.
+    let archive = &config.trajectory_archive;
+    let mut chain = archive.start_chain_v1(&current_identity)?;
+    let mut retained_iterations = Vec::new();
     // Validate the complete fixed roster before spending episode compute.
     for opponent in &config.opponents {
         check(
@@ -2419,18 +2452,33 @@ fn run_native_expanded_training_observed_v1(
                     && receipt["episodes_sha256"] == episode_digest,
                 "completed iteration schedule differs",
             )?;
+            archive.check_receipt_options_v1(&receipt)?;
             let collection = parse_pin(&receipt, "collection")?;
-            let trajectories = validate_collection(
-                &collection,
-                &current,
-                &episodes,
-                &current_identity,
-                config.collection_sampler,
-                config.training_math,
-                input_contract.as_ref(),
-                void_validation,
-                config.trajectory_batch_bytes_v1(),
-            )?;
+            // The update's lineage position decides its sample (`trajectory_archive_v1`).
+            let lineage_update = current_identity.adam_step;
+            let trajectories = if archive.pruned_v1(lineage_update, &collection)? {
+                trajectory_archive_v1::validate_pruned_collection_v1(
+                    &collection,
+                    &current,
+                    &episodes,
+                    &current_identity,
+                    config.collection_sampler,
+                    config.training_math,
+                    input_contract.as_ref(),
+                )?
+            } else {
+                validate_collection(
+                    &collection,
+                    &current,
+                    &episodes,
+                    &current_identity,
+                    config.collection_sampler,
+                    config.training_math,
+                    input_contract.as_ref(),
+                    void_validation,
+                    config.trajectory_batch_bytes_v1(),
+                )?
+            };
             let update = parse_pin(&receipt, "update")?;
             let (next, after, next_projection) = validate_update(
                 &update,
@@ -2459,6 +2507,28 @@ fn run_native_expanded_training_observed_v1(
                 receipt["output_identity"] == value(&after)?,
                 "iteration checkpoint identity differs",
             )?;
+            if let Some(previous) = &chain {
+                let link = archive.check_iteration_record_v1(
+                    &receipt,
+                    previous,
+                    index,
+                    lineage_update,
+                    &current_identity.state_sha256,
+                    &trajectories,
+                )?;
+                // Finishes a prune a crash interrupted; nothing otherwise.
+                archive.prune_committed_v1(
+                    root,
+                    index,
+                    lineage_update,
+                    &collection,
+                    &trajectories,
+                )?;
+                if archive.retains_update_v1(lineage_update) {
+                    retained_iterations.push(index);
+                }
+                chain = Some(link);
+            }
             // A recovered boundary at or past the source's stop value stops
             // the run before any new work (a relaunch never passes R_i).
             if let (Some(stop), Some(usec)) = (
@@ -2771,9 +2841,26 @@ fn run_native_expanded_training_observed_v1(
             projection.as_ref(),
         )?;
         update_validation_seconds += started.elapsed().as_secs_f64();
+        // Every committed trajectory is still on disk and verified here.
+        let lineage_update = current_identity.adam_step;
+        let archive_record = chain
+            .as_deref()
+            .map(|previous| {
+                archive.iteration_record_v1(
+                    previous,
+                    index,
+                    lineage_update,
+                    &current_identity.state_sha256,
+                    &trajectories,
+                )
+            })
+            .transpose()?;
         let mut receipt = json!({"schema":"mtg-kernel-native-expanded-iteration/v1", "iteration":index,
             "source":current,"episodes_sha256":episode_digest,"collection":collection,"update":update,
             "output_identity":after,"engine":engine});
+        if let Some(record) = &archive_record {
+            receipt["trajectory_archive"] = record.clone();
+        }
         if config.record_process_cpu {
             receipt["driver_process_cpu_seconds"] =
                 json!(crate::regret_census_v1::stage4a::process_cpu::seconds()?);
@@ -2813,6 +2900,20 @@ fn run_native_expanded_training_observed_v1(
         let published = publish(&directory, "complete.json", &receipt)?;
         if let Some(clock) = clock.as_deref_mut() {
             clock.published_v1(index);
+        }
+        // Committed: a light archive drops an unretained update's trajectory
+        // files. A crash before or during the prune leaves files that the
+        // resume verifies and deletes.
+        if let Some(record) = archive_record {
+            #[cfg(test)]
+            if trajectory_archive_v1::take_fail_before_prune_for_test_v1(index) {
+                return Err("failpoint: before prune".into());
+            }
+            archive.prune_committed_v1(root, index, lineage_update, &collection, &trajectories)?;
+            if record["retained"] == true {
+                retained_iterations.push(index);
+            }
+            chain = record["chain"].as_str().map(str::to_owned);
         }
         receipts.push(published);
         carried = pending_carried.and_then(|pending| pending.commit_v1(&next, &after));
@@ -2855,6 +2956,11 @@ fn run_native_expanded_training_observed_v1(
     config.update_backend.record_run_execution_v1(&mut result);
     record_loss_selection_execution(config, &mut result);
     record_collection_execution(config, &mut result);
+    if let Some(head) = &chain {
+        result["trajectory_archive"] = json!({"options":archive,
+            "chain_genesis":trajectory_archive_v1::chain_genesis_v1(archive.previous_iteration_v1()),
+            "chain":head,"retained_iterations":retained_iterations});
+    }
     let final_path = root.join("completion.json");
     if complete {
         if final_path.exists() {
@@ -2925,6 +3031,8 @@ fn run_after_iteration_commit_for_test_v1(iteration: usize, has_carried: bool) {
 
 pub mod interval_clock_v1;
 
+pub mod trajectory_archive_v1;
+
 #[cfg(test)]
 mod fixture_bench_v1;
 
@@ -2934,6 +3042,9 @@ mod verified_pin_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod trajectory_archive_tests;
+
     /// The final state of `portable_math_run_trains_one_state_on_every_system_and_worker_count`,
     /// the same on every system. Native236 and CI39598628050 observe this CPU
     /// regression state after the CR 117.3c/117.5 caster-priority correction.
@@ -3033,6 +3144,7 @@ mod tests {
         let registered = [list("Affinity"), list("Elves")];
         NativeExpandedTrainingRunV1 {
             card_semantics: None,
+            trajectory_archive: Default::default(),
             schema: SCHEMA.into(),
             initial_source: source.clone(),
             opponents: vec![NamedExpandedOpponentV1 {
@@ -4842,6 +4954,7 @@ mod tests {
             root,
             NativeExpandedTrainingRunV1 {
                 card_semantics: None,
+                trajectory_archive: Default::default(),
                 schema: SCHEMA.into(),
                 initial_source,
                 opponents: vec![],
