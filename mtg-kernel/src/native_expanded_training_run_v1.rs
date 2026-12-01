@@ -2104,6 +2104,42 @@ struct ConvertedInitialV1 {
     carried: Option<CarriedLearnerV1>,
 }
 
+/// A run's start: its loaded identity, a converted source's contract digest
+/// and the carried learner.
+type RunStartV1 = (
+    ExpandedInferenceIdentityV1,
+    Option<String>,
+    Option<CarriedLearnerV1>,
+);
+
+/// Loads the run's start from its converted initial source when it has one
+/// (loaded before the plan), and from its ordinary initial source otherwise.
+fn load_run_start_v1(
+    config: &NativeExpandedTrainingRunV1,
+    converted_initial: Option<ConvertedInitialV1>,
+    want_initial_carried: bool,
+    projection: &mut Option<CardSemanticsV1>,
+) -> Result<RunStartV1, String> {
+    Ok(match converted_initial {
+        Some(initial) => (
+            initial.identity,
+            Some(initial.contract_digest),
+            initial.carried,
+        ),
+        None => {
+            let loaded = scoped_v1(LoadRoleV1::RunInitial, || {
+                load_initial_for_run_v1(
+                    &config.initial_source,
+                    config.training_math,
+                    want_initial_carried,
+                    projection,
+                )
+            })?;
+            (loaded.identity, None, loaded.carried)
+        }
+    })
+}
+
 /// Never inlined: the loaded policy stays out of the driver's frame. Run
 /// validation refuses card semantics for a converted source, so `projection`
 /// is None: a run-start training load refuses a checkpoint section through
@@ -2361,7 +2397,27 @@ fn run_native_expanded_training_observed_v1(
              executable whose SHA-256 run.json records",
         )?;
         check(saved == manifest, "resume plan or implementation differs")?;
-    } else {
+    }
+    // A non-default archive chains its updates' trajectory digests from the
+    // start, after a continued receipt is checked against the start identity.
+    // A new continuation loads its start and checks that receipt before its
+    // plan is published, so a refused continuation leaves no immutable
+    // run.json behind and a corrected retry at the same destination can start
+    // (`trajectory_archive_v1`). Every other run keeps its order.
+    let archive = &config.trajectory_archive;
+    let mut converted_initial = converted_initial;
+    let mut started = None;
+    if fresh_output && archive.previous_iteration_v1().is_some() {
+        let start = load_run_start_v1(
+            config,
+            converted_initial.take(),
+            want_initial_carried,
+            &mut projection,
+        )?;
+        let chain = archive.start_chain_v1(root, &start.0)?;
+        started = Some((start, chain));
+    }
+    if fresh_output {
         check(
             !root.join("iterations").exists() && !root.join("completion.json").exists(),
             "run artifacts exist without their original plan",
@@ -2373,28 +2429,19 @@ fn run_native_expanded_training_observed_v1(
     }
     let iterations_root = root.join("iterations");
     fs::create_dir_all(&iterations_root).map_err(err)?;
-    let (mut current_identity, initial_contract, mut carried) = match converted_initial {
-        Some(initial) => (
-            initial.identity,
-            Some(initial.contract_digest),
-            initial.carried,
-        ),
+    let ((mut current_identity, initial_contract, mut carried), mut chain) = match started {
+        Some(started) => started,
         None => {
-            let loaded = scoped_v1(LoadRoleV1::RunInitial, || {
-                load_initial_for_run_v1(
-                    &config.initial_source,
-                    config.training_math,
-                    want_initial_carried,
-                    &mut projection,
-                )
-            })?;
-            (loaded.identity, None, loaded.carried)
+            let start = load_run_start_v1(
+                config,
+                converted_initial,
+                want_initial_carried,
+                &mut projection,
+            )?;
+            let chain = archive.start_chain_v1(root, &start.0)?;
+            (start, chain)
         }
     };
-    // A non-default archive chains its updates' trajectory digests from here,
-    // after a continued receipt is checked against the start identity.
-    let archive = &config.trajectory_archive;
-    let mut chain = archive.start_chain_v1(root, &current_identity)?;
     let mut retained_iterations = Vec::new();
     // Validate the complete fixed roster before spending episode compute.
     for opponent in &config.opponents {
@@ -2539,7 +2586,14 @@ fn run_native_expanded_training_observed_v1(
                 )?;
                 // Finishes a prune a crash interrupted, after the receipt's
                 // directory entries are made durable; nothing otherwise.
-                archive.prune_committed_v1(root, index, &collection, &trajectories, &kept)?;
+                archive.prune_committed_v1(
+                    root,
+                    index,
+                    &collection,
+                    &update,
+                    &trajectories,
+                    &kept,
+                )?;
                 if archive.retains_update_v1(lineage_update) {
                     retained_iterations.push(index);
                 }
@@ -2927,7 +2981,7 @@ fn run_native_expanded_training_observed_v1(
                 return Err("failpoint: before prune".into());
             }
             let kept = archive.kept_slots_v1(config, index, lineage_update);
-            archive.prune_committed_v1(root, index, &collection, &trajectories, &kept)?;
+            archive.prune_committed_v1(root, index, &collection, &update, &trajectories, &kept)?;
             if record["retained"] == true {
                 retained_iterations.push(index);
             }
