@@ -283,7 +283,11 @@ pub fn diagnose_archive_pool_v1(
         for pin in &plan.updates {
             let command = checked_command_v1(pin)?;
             if predecessor_checkpoint.is_none() {
-                if let ExpandedTrainingCommandV1::Update { source, .. } = &command {
+                // The archived updates are prepared updates; plain ones carry
+                // the same source pin.
+                if let ExpandedTrainingCommandV1::Update { source, .. }
+                | ExpandedTrainingCommandV1::UpdatePrepared { source, .. } = &command
+                {
                     predecessor_checkpoint = source.checkpoint.clone();
                 }
             }
