@@ -150,6 +150,14 @@ where
         std::fs::read_dir(&root).map_err(err)?.next().is_none(),
         "MTG_ARCHIVED_CHAIN_DIR must be empty",
     )?;
+    // Per-arm CPU sets (MTG_ARCHIVED_ARM_CPUS with the arms cpu_v2 and
+    // gpu_resident; Linux): each arm's step and commit run on its own set.
+    let arm_cpus = arm_cpu_sets_v1()?;
+    ensure(
+        arm_cpus.keys().all(|arm| arm == "cpu_v2" || arm == "gpu_resident"),
+        "MTG_ARCHIVED_ARM_CPUS names an arm other than cpu_v2 or gpu_resident",
+    )?;
+    let process_cpus = thread_affinity_v1(None)?;
     let mut current = state.clone();
     current.set_training_math_dims_v1(TrainingMathV1::PortableV1);
     let start_sha256 = hex(&current.state_sha256_dims_v1().map_err(err)?);
@@ -168,6 +176,11 @@ where
         let mut outcomes = Vec::new();
         for arm in order {
             let gpu = arm == "gpu_resident";
+            let pinned = arm_cpus.get(arm);
+            let step_cpus = match pinned {
+                Some(set) => thread_affinity_v1(Some(set))?,
+                None => process_cpus.clone(),
+            };
             let counters_before = counters();
             if gpu {
                 batched_v2::begin_update_v1(batched_v2::ExpectedPredecessorV2 {
@@ -198,11 +211,15 @@ where
             } else {
                 None
             };
+            if pinned.is_some() {
+                thread_affinity_v1(Some(&process_cpus))?;
+            }
             arms.insert(
                 arm.to_owned(),
                 serde_json::json!({"learner_s": seconds.step, "commit": committed.spans, "promote_s": promote_s,
                     "batched_spans": spans, "counters_before": counters_before, "counters_after": counters(),
                     "checkpoint_sha256": committed.checkpoint_sha256, "checkpoint_bytes": committed.checkpoint_bytes,
+                    "step_cpus": step_cpus,
                     "state_sha256": committed.state_sha256,
                     "logits_sha256": hex(&capture.logits_sha256)}),
             );
