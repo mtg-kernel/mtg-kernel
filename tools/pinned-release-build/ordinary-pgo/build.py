@@ -42,6 +42,8 @@ def verify_profile(manifest, guide):
     for key in ("source_commit", "source_tree"):
         need(hex_pin(manifest[key], 40), f"invalid {key}")
     need(manifest["llvm_version"] == LLVM, "profile LLVM version differs")
+    epoch = manifest["source_date_epoch"]
+    need(type(epoch) is int and 0 <= epoch <= 253402300799, "invalid SOURCE_DATE_EPOCH")
     for field in ("profdata_sha256", "instrumented_elf_sha256", "llvm_profdata_sha256"):
         need(hex_pin(manifest[field]), f"invalid {field}")
     need(sha(guide) == manifest["profdata_sha256"], "profdata SHA-256 differs")
@@ -97,7 +99,7 @@ def verify_tools():
                      "rust_lld_sha256": RUST_LLD_SHA256}
 
 
-def build_environment(source, target, guide, sysroot, cargo_home):
+def build_environment(source, target, guide, sysroot, cargo_home, epoch):
     # Cargo reads config from the invocation directory and all its ancestors,
     # then from CARGO_HOME. A release override in any of them would make an
     # expected-hash-free candidate misleading, even in a clean environment.
@@ -111,6 +113,7 @@ def build_environment(source, target, guide, sysroot, cargo_home):
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "TZ": "UTC",
+        "SOURCE_DATE_EPOCH": str(epoch),
         "CARGO_HOME": str(cargo_home),
         "CARGO_TARGET_DIR": str(target),
         "CARGO_INCREMENTAL": "0",
@@ -145,7 +148,7 @@ def run(args):
     verify_profile(manifest, guide)
     sysroot, tools = verify_tools()
     cargo_home = args.cargo_home.resolve(strict=True)
-    env = build_environment(source, target, guide, sysroot, cargo_home)
+    env = build_environment(source, target, guide, sysroot, cargo_home, manifest["source_date_epoch"])
     verify_source(source, manifest, env)
     if args.expected_elf_sha256 is not None:
         need(hex_pin(args.expected_elf_sha256), "invalid expected ELF SHA-256")

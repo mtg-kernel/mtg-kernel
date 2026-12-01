@@ -17,7 +17,7 @@ Add `--check` for preflight. The builder verifies the manifest digest, Git commi
 
 For a new profile or source pin, first run without `--expected-elf-sha256` to obtain a candidate digest. The receipt records null for `elf_matches_expected_sha256` when no expected digest was supplied. Repeat under the same pins with clean target state and supply the candidate digest. Both artifacts stay outside the lineage launcher until archive qualification.
 
-The E1 reference manifest is [e1-profile.json](e1-profile.json), SHA-256 `dceb5667c994072e16932ba03e05282f05184f6d3ce2fa61bbe249edaa80cb9a`. The reference ELF is `217cbac899e0ff6c3372531bbf90ee358d58671fa788f3b0514f580b38abd5db`. The E1 private archive and toolchain custody records retain the original absolute paths and the profile bytes.
+The E1 reference manifest is [e1-profile.json](e1-profile.json), SHA-256 `ec8c4b10375058631249e9a20fcd44f7b94cb2184a57e096d329c708b98b752e`. The reference ELF is `217cbac899e0ff6c3372531bbf90ee358d58671fa788f3b0514f580b38abd5db`. The E1 private archive and toolchain custody records retain the original absolute paths and the profile bytes. The manifest's `source_date_epoch` pins the build clock for C dependencies that embed a date or time. E1 matches the allocator timestamp in the qualified ELF. For a new profile or source manifest, choose the source commit's UTC epoch and keep it fixed across the two builds.
 
 ## Profile generation and refresh
 
