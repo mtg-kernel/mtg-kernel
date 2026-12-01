@@ -309,3 +309,6 @@ cast Prepare copy ceases without a zone change.
 
 `SpellResolutionOptionalCostOfferedV1` is a hand-built sample of the stack ID
 recorded when a physical spell enters its standalone resolution cost prompt.
+
+`SpellControlChangedV1` is a hand-built sample of the spell incarnation and
+the controllers recorded when Commandeer gains control of a spell.

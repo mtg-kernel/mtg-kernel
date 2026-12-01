@@ -2270,6 +2270,7 @@ fn export_versioned(
     }
     crate::effect::refresh_binding_fingerprints_v1(&mut out);
     static_assertions(&out, &handles, v)?;
+    stack_continuation_assertions(&out)?;
     // Lead ruling 19: every other test passed, so the reveal-triggered rule
     // is the sole refusing test: ineligible by definition, not C5.
     if !hand.reveal.is_empty() || reveal_used.get() {
@@ -2295,6 +2296,26 @@ fn export_versioned(
         handles,
         tracked_natives: tracked,
     })
+}
+
+/// The import authenticates every stack spell and resolution continuation
+/// before its first decision. Refuse any canonical state it would refuse, so
+/// every published payload loads (a detached input spell, or an optional cost
+/// whose resolving row is gone).
+fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
+    let mut restored = out.clone();
+    restored.restored_cast_receipts_v1.0 = true;
+    crate::engine::validate_storm_cast_receipts_v1(&restored)
+        .and_then(|()| {
+            crate::engine::validate_restored_cast_receipts_v1(&mut restored)
+                .map_err(|(_, error)| error)
+        })
+        .map_err(|error| {
+            refuse(
+                RefusalCodeV1::R2,
+                format!("the export's stack continuation does not authenticate: {error}"),
+            )
+        })
 }
 
 /// Lead ruling 7 (a), R1 `same_name_batch`: the first (epoch, ending span

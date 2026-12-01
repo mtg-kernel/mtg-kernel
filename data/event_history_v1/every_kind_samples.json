@@ -342,5 +342,6 @@
 {"CopyProducerAbilityPublishedV1":{"publication":{"item":1,"kind":"ActivatedAbility","source":{"source":0,"card_def":753,"owner":0,"controller":0,"zone":"Battlefield","zone_change_count":0},"targets":[{"Object":1},{"Object":2}],"evidence_at":0}}},
 {"PaidCostCardCastAbortedV1":{"restored":{"object":117,"expected_zone":"Hand","expected_zone_change_count":4}}},
 {"PrepareCopyCeasedV1":{"stack_item_id":1}},
-{"SpellResolutionOptionalCostOfferedV1":{"stack_item_id":1}}
+{"SpellResolutionOptionalCostOfferedV1":{"stack_item_id":1}},
+{"SpellControlChangedV1":{"spell":82,"zone_change_count":1,"previous":0,"controller":1}}
 ]

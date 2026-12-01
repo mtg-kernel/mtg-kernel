@@ -2367,6 +2367,15 @@ pub enum CommittedEvent {
     SpellResolutionOptionalCostOfferedV1 {
         stack_item_id: StackItemId,
     },
+    /// A spell's controller changed without a new incarnation (Commandeer).
+    /// The spell copies of that incarnation authenticate the controller they
+    /// recorded for their parent against this history.
+    SpellControlChangedV1 {
+        spell: ObjectId,
+        zone_change_count: u32,
+        previous: PlayerId,
+        controller: PlayerId,
+    },
 }
 
 pub use crate::fixed_source_damage_v3::OutcomeV3 as FixedDamageOutcomeV3;

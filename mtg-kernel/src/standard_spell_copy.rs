@@ -2,6 +2,13 @@
 use super::*;
 
 pub(crate) fn validate_copy_snapshot(state: &GameState, spell: &StackItem) -> Result<(), String> {
+    // A history snapshot an infoset export rewrote stands for its live row.
+    if let Some(current) = state.stack.iter().find(|current| {
+        current.v4.stack_item_id == spell.v4.stack_item_id
+            && infoset_cast_snapshot_matches(state, current, spell)
+    }) {
+        return validate_copy_snapshot(state, current);
+    }
     let source = spell
         .v4
         .source_contract
