@@ -9454,6 +9454,21 @@ fn animate_dead_receipt_then_graveyard() -> (GameState, ObjectId, ObjectId, u32)
     (state, animate, angler, entered)
 }
 
+/// `state` as a snapshot whose first copy-producer receipt claims `by`
+/// generations earlier than its evidenced entry.
+fn earlier_receipt(state: &GameState, by: u64) -> serde_json::Value {
+    let mut forged = serde_json::to_value(state).unwrap();
+    let history = forged["engine"]["event_history"].as_array_mut().unwrap();
+    let at = history
+        .iter()
+        .position(|event| event.get("CopyProducerAbilityPublishedV1").is_some())
+        .unwrap();
+    let counted = &mut history[at]["CopyProducerAbilityPublishedV1"]["publication"]["source"]
+        ["zone_change_count"];
+    *counted = serde_json::json!(counted.as_u64().unwrap() - by);
+    forged
+}
+
 /// Every action the next priority decision offers applies.
 fn every_priority_action_applies(state: &mut GameState) {
     let Decision::CastSpellOrPass {
@@ -9553,19 +9568,6 @@ fn animate_dead_receipts_refuse_forged_or_unevidenced_incarnations() {
     let mut genuine = roundtrip_snapshot(&state);
     act(&mut genuine, Action::Pass);
 
-    // The receipt claims `by` generations earlier than its evidenced entry.
-    let earlier_receipt = |state: &GameState, by: u64| {
-        let mut forged = serde_json::to_value(state).unwrap();
-        let history = forged["engine"]["event_history"].as_array_mut().unwrap();
-        let at = history
-            .iter()
-            .position(|event| event.get("CopyProducerAbilityPublishedV1").is_some())
-            .unwrap();
-        let counted = &mut history[at]["CopyProducerAbilityPublishedV1"]["publication"]["source"]
-            ["zone_change_count"];
-        *counted = serde_json::json!(counted.as_u64().unwrap() - by);
-        forged
-    };
     assert_copy_restore_refused(earlier_receipt(&state, 1), Action::Pass);
 
     let fabricated_draw = || {
@@ -9666,4 +9668,119 @@ fn animate_dead_receipts_refuse_a_cast_identity_from_another_zone() {
     identity["PublishedCastIdentityV1"]["receipt"]["origin_zone"] =
         serde_json::to_value(Zone::Hand).unwrap();
     assert_copy_restore_refused(moved, Action::Pass);
+}
+
+/// The Aura phases out with the creature it returned (702.26g). It takes the
+/// command-zone marker with its incarnation and no zone change, and its
+/// phasing record names that incarnation, so the receipt holds while it is
+/// phased out and after it phases back in.
+#[test]
+fn animate_dead_receipt_survives_its_aura_phasing_out_and_in() {
+    let mut state = islands();
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    let animate = put(&mut state, P0, "Animate Dead", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(state.objects.get(angler).attachments, vec![animate]);
+    assert_eq!(copy_receipts(&state), 1);
+    let entered = state.objects.get(animate).zone_change_count;
+    let phased_out = |state: &GameState| mtg_kernel::state::object_is_phased_out(state, animate);
+
+    // Talon Gates of Madara, put onto the battlefield from hand, phases the
+    // creature out with its entry trigger.
+    let gates = put(&mut state, P0, "Talon Gates of Madara", Zone::Hand);
+    pool(&mut state, P0, &[], 4);
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    act(&mut state, Action::ActivateAbility(gates, 0));
+    run_until(&mut state, phased_out, |_, decision| match decision {
+        Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(angler))),
+        _ => None,
+    });
+    settled(&mut state);
+    assert!(phased_out(&state), "phased out indirectly");
+    assert_eq!(zone(&state, animate), Zone::Command);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered);
+    every_priority_action_applies(&mut state);
+    let mut restored = roundtrip_snapshot(&state);
+    act(&mut restored, Action::Pass);
+    assert_copy_restore_refused(earlier_receipt(&state, 1), Action::Pass);
+
+    // Both phase in during P0's next untap step.
+    pass_until(&mut state, |state| state.active_player == P1);
+    pass_until(&mut state, |state| {
+        state.active_player == P0 && state.step == Step::Main1 && state.stack.is_empty()
+    });
+    assert!(!phased_out(&state));
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered);
+    every_priority_action_applies(&mut state);
+}
+
+/// The entry generation is bound to the entry's own cast identity, which
+/// names the stack incarnation directly before it. A receipt claiming an
+/// earlier entry is refused even when fabricated moves make up the
+/// difference with a continuous chain that ends in the live zone.
+#[test]
+fn animate_dead_receipts_refuse_an_early_entry_that_fabricated_moves_explain() {
+    let (mut state, animate, _, entered) = animate_dead_receipt_then_graveyard();
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
+    );
+    assert_eq!(state.objects.get(animate).zone_change_count, entered + 2);
+    let mut genuine = roundtrip_snapshot(&state);
+    act(&mut genuine, Action::Pass);
+
+    let fabricated = |moves: Vec<mtg_kernel::event::CommittedEvent>| {
+        let mut forged = state.clone();
+        for event in moves {
+            forged.engine.event_history.push(event);
+        }
+        forged
+    };
+    let zone_change = |from: Zone, to: Zone| mtg_kernel::event::CommittedEvent::ZoneChange {
+        object: animate,
+        from,
+        to,
+        controller_before: P0,
+    };
+    // An owner draw and a return to the library: two more generations.
+    let drawn_and_returned = fabricated(vec![
+        mtg_kernel::event::CommittedEvent::Draw {
+            player: P0,
+            object: Some(animate),
+        },
+        zone_change(Zone::Hand, Zone::Library),
+    ]);
+    assert_copy_restore_refused(earlier_receipt(&drawn_and_returned, 2), Action::Pass);
+    // A move that stays in the library: one more generation.
+    let stayed = fabricated(vec![zone_change(Zone::Library, Zone::Library)]);
+    assert_copy_restore_refused(earlier_receipt(&stayed, 1), Action::Pass);
+}
+
+/// A finalized cast counts only if the engine's own cast identity validator
+/// accepts its published identity: one with no stack item does not.
+#[test]
+fn animate_dead_receipts_refuse_a_cast_identity_with_no_stack_item() {
+    let (mut state, animate, angler, _) = animate_dead_receipt_then_graveyard();
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    let mut genuine = roundtrip_snapshot(&state);
+    act(&mut genuine, Action::Pass);
+
+    let mut malformed = serde_json::to_value(&state).unwrap();
+    let object = serde_json::to_value(animate).unwrap();
+    let identity = malformed["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .rev()
+        .find(|event| event["PublishedCastIdentityV1"]["receipt"]["spell"] == object)
+        .unwrap();
+    identity["PublishedCastIdentityV1"]["receipt"]["stack_item_id"] =
+        serde_json::to_value(mtg_kernel::ids::StackItemId::default()).unwrap();
+    assert_copy_restore_refused(malformed, Action::Pass);
 }
