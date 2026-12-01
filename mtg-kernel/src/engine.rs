@@ -5643,6 +5643,25 @@ fn ceased_prepare_cast_v1(
     Ok(true)
 }
 
+/// The native offers recorded for the stack incarnation `stack_item_id`,
+/// with the row each kept.
+fn native_optional_cost_offers_v1(
+    state: &GameState,
+    stack_item_id: StackItemId,
+) -> impl Iterator<Item = (usize, &StackItem)> + '_ {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellResolutionOptionalCostOfferedV1])
+        .filter_map(move |(at, event)| match event {
+            CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
+                stack_item_id: offered,
+                item,
+            } if *offered == stack_item_id => Some((at, &**item)),
+            _ => None,
+        })
+}
+
 /// Authenticates the spell an optional-cost continuation will move once its
 /// resolution finishes. The native resolver records the offer and keeps the
 /// spell's own row on the stack, so a restore must show both. A row from
@@ -5687,22 +5706,18 @@ fn validate_optional_cost_spell_resume_v1(
     if stack_item_id == StackItemId::default() || item.v4.stack_item_id != stack_item_id {
         return Err("resolving spell row does not own its cast receipt".into());
     }
-    let mut offers = state
-        .engine
-        .event_history
-        .of_kinds_v2(&[EventKindV1::SpellResolutionOptionalCostOfferedV1])
-        .filter_map(|(at, event)| match event {
-            CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
-                stack_item_id: offered,
-            } if *offered == stack_item_id => Some(at),
-            _ => None,
-        });
-    if offers
-        .next()
-        .is_none_or(|at| (at as u64) <= receipt.spell_cast_history_index)
-        || offers.next().is_some()
-    {
-        return Err("resolving spell lost its native resolution cost offer".into());
+    let mut offers = native_optional_cost_offers_v1(state, stack_item_id);
+    let offered = match (offers.next(), offers.next()) {
+        (Some((at, offered)), None) if (at as u64) > receipt.spell_cast_history_index => offered,
+        _ => return Err("resolving spell lost its native resolution cost offer".into()),
+    };
+    // The resolver keeps exactly the row it resolved, on top of the stack,
+    // until the cost is answered.
+    if state.stack.last() != Some(item) {
+        return Err("resolving spell row is no longer the top of the stack".into());
+    }
+    if item != offered && !infoset_cast_snapshot_matches(state, item, offered) {
+        return Err("resolving spell row differs from the row its offer kept".into());
     }
 
     let def = card_def::CARD_DEFS
@@ -5839,8 +5854,25 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         }
     }
 
-    if let Some((source, claim, resume)) = optional_cost_continuation_v1(state)? {
+    let continuation = optional_cost_continuation_v1(state)?;
+    if let Some((source, claim, resume)) = continuation {
         validate_optional_cost_owner_v1(state, source, claim, resume)?;
+    }
+    // A row the native resolver kept for its offer stays only while that
+    // offer's continuation is pending; without one it would resolve again.
+    let claimed = continuation.and_then(|(_, claim, _)| claim.map(|(spell, _)| spell));
+    for item in state.stack.iter() {
+        if item.kind == StackItemKind::Spell
+            && claimed != Some(item.source)
+            && native_optional_cost_offers_v1(state, item.v4.stack_item_id)
+                .next()
+                .is_some()
+        {
+            return Err((
+                item.source,
+                "a native optional-cost offer row has no pending continuation".into(),
+            ));
+        }
     }
 
     for (object, source) in state.objects.iter() {
@@ -27876,6 +27908,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                 .event_history
                 .push(CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
                     stack_item_id: item.v4.stack_item_id,
+                    item: Box::new(item.clone()),
                 });
             keep_spell_on_stack_until_resolved(state, item);
         } else {
@@ -41887,7 +41920,7 @@ mod tests {
         let history = &mut legacy.engine.event_history;
         let before = history.len();
         history.retain(|event| {
-            !matches!(event, CommittedEvent::SpellResolutionOptionalCostOfferedV1 { stack_item_id }
+            !matches!(event, CommittedEvent::SpellResolutionOptionalCostOfferedV1 { stack_item_id, .. }
                 if *stack_item_id == cast_id)
         });
         assert_eq!(history.len() + 1, before);
@@ -41963,6 +41996,57 @@ mod tests {
         step(&mut native, Action::Discard(vec![discard])).unwrap();
         assert_eq!(native.players[0].graveyard, [discard, robbery]);
         assert!(!native.stack.iter().any(|row| row.source == robbery));
+    }
+
+    /// The row the resolver keeps for its offer lives only while the offer's
+    /// continuation is pending. Removing the pending slot outright, at the
+    /// offer, discard or land-sacrifice stage, cannot let the row resolve again.
+    #[test]
+    fn cast_receipt_restore_refuses_an_offer_row_without_its_continuation() {
+        let mut state = ready_game_in_main1(2);
+        let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
+        put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
+        put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseOptionalCost { .. }
+        ));
+        let mut discard = state.clone();
+        step(
+            &mut discard,
+            Action::ChooseOptionalCost(OptionalCostChoice::Discard),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut discard),
+            Decision::Discard { .. }
+        ));
+        let mut sacrifice = state.clone();
+        step(
+            &mut sacrifice,
+            Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut sacrifice),
+            Decision::ChooseCostTargets { .. }
+        ));
+        for base in [&state, &discard, &sacrifice] {
+            assert_restores(base);
+            let mut removed = base.clone();
+            removed.engine.pending_optional_cost = None;
+            removed.engine.pending_optional_cost_sacrifice = None;
+            removed.engine.pending_discard = None;
+            assert_eq!(removed.stack.last().unwrap().source, robbery);
+            let mut restored = serde_round_trip(&removed);
+            let hand = restored.players[0].hand.len();
+            assert!(step(&mut restored.clone(), Action::Pass)
+                .unwrap_err()
+                .contains("has no pending continuation"));
+            assert_restore_halts(&mut restored, robbery);
+            assert_eq!(restored.players[0].hand.len(), hand);
+        }
     }
 
     /// Every optional-cost continuation of a spell's own resolution names
@@ -42109,6 +42193,52 @@ mod tests {
         .unwrap_err()
         .contains("changed its printed payment or effect"));
         assert_restore_halts(&mut forged, blast);
+
+        // The kept row is the one the offer recorded: a consistently
+        // retargeted row is refused.
+        let other = put_on_battlefield(&mut state, PlayerId::P1, "Myr Enforcer");
+        let mut retargeted = state.clone();
+        let target = Target::Object(other);
+        let contract = StackTargetContractV4::capture(&retargeted, target);
+        let row = retargeted.stack.last_mut().unwrap();
+        row.targets = vec![target];
+        row.v4.target_contracts = vec![contract];
+        let mut retargeted = serde_resolving_spell(&retargeted, blast);
+        assert!(step(
+            &mut retargeted.clone(),
+            Action::ChooseOptionalCost(OptionalCostChoice::Decline)
+        )
+        .unwrap_err()
+        .contains("differs from the row its offer kept"));
+        assert_restore_halts(&mut retargeted, blast);
+    }
+
+    /// The kept row stays on top of the stack until its offer is answered.
+    #[test]
+    fn cast_receipt_restore_requires_the_offer_row_on_top_of_the_stack() {
+        let mut state = ready_game_in_main1(2);
+        let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
+        put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
+        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseOptionalCost { .. }
+        ));
+        assert_restores(&state);
+
+        // Another genuine row above the kept one.
+        let mut covered = state.clone();
+        copy_spell_for(&mut covered, robbery, PlayerId::P0).unwrap();
+        assert_eq!(covered.stack.len(), 2);
+        assert_eq!(covered.stack[0].source, robbery);
+        let mut covered = serde_round_trip(&covered);
+        assert!(step(
+            &mut covered.clone(),
+            Action::ChooseOptionalCost(OptionalCostChoice::Decline)
+        )
+        .unwrap_err()
+        .contains("no longer the top of the stack"));
+        assert_restore_halts(&mut covered, robbery);
     }
 
     #[test]

@@ -2364,8 +2364,11 @@ pub enum CommittedEvent {
         stack_item_id: StackItemId,
     },
     /// A physical spell reached its standalone resolution-time cost prompt.
+    /// `item` is the exact row the resolver keeps on top of the stack until
+    /// the cost is answered.
     SpellResolutionOptionalCostOfferedV1 {
         stack_item_id: StackItemId,
+        item: Box<crate::state::StackItem>,
     },
     /// A spell's controller changed without a new incarnation (Commandeer).
     /// The spell copies of that incarnation authenticate the controller they
