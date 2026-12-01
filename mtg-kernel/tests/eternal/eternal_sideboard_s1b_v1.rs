@@ -9553,8 +9553,8 @@ fn animate_dead_receipts_refuse_forged_or_unevidenced_incarnations() {
     let mut genuine = roundtrip_snapshot(&state);
     act(&mut genuine, Action::Pass);
 
-    // The receipt claims one generation earlier than its evidenced entry.
-    let earlier_receipt = |state: &GameState| {
+    // The receipt claims `by` generations earlier than its evidenced entry.
+    let earlier_receipt = |state: &GameState, by: u64| {
         let mut forged = serde_json::to_value(state).unwrap();
         let history = forged["engine"]["event_history"].as_array_mut().unwrap();
         let at = history
@@ -9563,10 +9563,10 @@ fn animate_dead_receipts_refuse_forged_or_unevidenced_incarnations() {
             .unwrap();
         let counted = &mut history[at]["CopyProducerAbilityPublishedV1"]["publication"]["source"]
             ["zone_change_count"];
-        *counted = serde_json::json!(counted.as_u64().unwrap() - 1);
+        *counted = serde_json::json!(counted.as_u64().unwrap() - by);
         forged
     };
-    assert_copy_restore_refused(earlier_receipt(&state), Action::Pass);
+    assert_copy_restore_refused(earlier_receipt(&state, 1), Action::Pass);
 
     let fabricated_draw = || {
         let mut drawn = state.clone();
@@ -9586,11 +9586,84 @@ fn animate_dead_receipts_refuse_forged_or_unevidenced_incarnations() {
 
     // Both together: the earlier generation and the fabricated draw raise
     // both sides of the count by one, but no draw can leave the graveyard.
-    assert_copy_restore_refused(earlier_receipt(&fabricated_draw()), Action::Pass);
+    assert_copy_restore_refused(earlier_receipt(&fabricated_draw(), 1), Action::Pass);
+
+    // A fabricated abort that keeps the Aura's actual graveyard zone and
+    // generation, with a receipt two generations early: its native producer
+    // needs a live stack payment reference, which this state lacks.
+    let mut aborted = state.clone();
+    let live = aborted.objects.get(animate);
+    let restored = mtg_kernel::effect::EffectObjectBinding {
+        object: animate,
+        expected_zone: live.zone,
+        expected_zone_change_count: live.zone_change_count,
+    };
+    aborted
+        .engine
+        .event_history
+        .push(mtg_kernel::event::CommittedEvent::PaidCostCardCastAbortedV1 { restored });
+    assert_copy_restore_refused(earlier_receipt(&aborted, 2), Action::Pass);
 
     let mut bumped = state.clone();
     bumped.objects.get_mut(animate).zone_change_count += 1;
     let before = bumped.state_hash();
     assert!(engine::step(&mut bumped, Action::Pass).is_err());
     assert_eq!(before, bumped.state_hash());
+}
+
+/// A native draw takes the card from the drawing player's library: a draw of
+/// P0's Aura attributed to P1 does not authenticate its receipt.
+#[test]
+fn animate_dead_receipts_refuse_a_draw_by_the_wrong_player() {
+    let (mut state, animate, _, _) = animate_dead_receipt_then_graveyard();
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
+    );
+    mtg_kernel::event::propose_and_commit(&mut state, mtg_kernel::event::ProposedEvent::draw(P0));
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    let mut genuine = roundtrip_snapshot(&state);
+    act(&mut genuine, Action::Pass);
+
+    let mut wrong = serde_json::to_value(&state).unwrap();
+    let object = serde_json::to_value(animate).unwrap();
+    let draw = wrong["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .rev()
+        .find(|event| event["Draw"]["object"] == object)
+        .unwrap();
+    draw["Draw"]["player"] = serde_json::to_value(P1).unwrap();
+    assert_copy_restore_refused(wrong, Action::Pass);
+}
+
+/// A finalized cast is bound to its published cast identity: an identity
+/// naming another origin zone does not authenticate the receipt.
+#[test]
+fn animate_dead_receipts_refuse_a_cast_identity_from_another_zone() {
+    let (mut state, animate, angler, _) = animate_dead_receipt_then_graveyard();
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    let mut genuine = roundtrip_snapshot(&state);
+    act(&mut genuine, Action::Pass);
+
+    let mut moved = serde_json::to_value(&state).unwrap();
+    let object = serde_json::to_value(animate).unwrap();
+    let identity = moved["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .rev()
+        .find(|event| event["PublishedCastIdentityV1"]["receipt"]["spell"] == object)
+        .unwrap();
+    assert_eq!(
+        identity["PublishedCastIdentityV1"]["receipt"]["origin_zone"],
+        serde_json::to_value(Zone::Graveyard).unwrap()
+    );
+    identity["PublishedCastIdentityV1"]["receipt"]["origin_zone"] =
+        serde_json::to_value(Zone::Hand).unwrap();
+    assert_copy_restore_refused(moved, Action::Pass);
 }
