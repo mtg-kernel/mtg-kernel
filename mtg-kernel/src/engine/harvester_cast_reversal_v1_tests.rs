@@ -15,7 +15,9 @@ fn priority(state: &mut GameState, actor: PlayerId) {
     for _ in 0..16 {
         match advance_until_decision(state) {
             Decision::CastSpellOrPass { player, .. } if player == actor => return,
-            Decision::CastSpellOrPass { .. } => step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             other => panic!("genuine native cast priority: {other:?}"),
         }
         assert!(state.engine.halted.is_none());
@@ -40,12 +42,12 @@ fn paid(
 ) {
     priority(state, actor);
     let before = taps(state, actor);
-    step(state, Action::CastSpell(card)).unwrap();
+    issue_and_step_for_test(state, Action::CastSpell(card)).unwrap();
     if let Some(target) = target {
         assert!(matches!(advance_until_decision(state),
             Decision::ChooseTargets { player, ref legal_targets, .. }
                 if player == actor && legal_targets.contains(&target)));
-        step(state, Action::ChooseTarget(target)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
     }
     assert!(matches!(advance_until_decision(state),
         Decision::CastSpellOrPass { player, .. } if player == actor));
@@ -60,7 +62,7 @@ fn paid(
         if state.stack.is_empty() {
             return;
         }
-        step(state, Action::Pass).unwrap();
+        issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("genuine native paid cast did not resolve");
 }
@@ -119,7 +121,7 @@ fn genuine_paid_harvester_native_cast_abort_rebinds_original_hand_and_graveyard_
             assert!(matches!(advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { ref castable_spells, .. }
                     if castable_spells.contains(&creature)));
-            step(&mut state, Action::CastSpell(creature)).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(creature)).unwrap();
             assert_eq!(state.objects.get(creature).zone, Zone::Stack);
             assert_eq!(
                 state.objects.get(creature).zone_change_count,

@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 #[test]
 fn empty_registered_path_preserves_serde_hash_and_event_history_both_seats() {
     use std::hash::{Hash, Hasher};
@@ -55,7 +57,7 @@ fn registered_rod_and_elves_actual_cast_equip_and_departed_grant_resolve_without
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            crate::engine::step(state, Action::Pass).unwrap();
+            crate::engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("registered Rod fixture did not finish");
     }
@@ -93,17 +95,18 @@ fn registered_rod_and_elves_actual_cast_equip_and_departed_grant_resolve_without
         );
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-        crate::engine::step(&mut state, Action::CastSpell(rod)).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(rod)).unwrap();
         finish(&mut state);
         assert_eq!(state.objects.get(rod).zone, Zone::Battlefield);
         state.priority_player = actor;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-        crate::engine::step(&mut state, Action::ActivateAbility(rod, 0)).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(rod, 0))
+            .unwrap();
         assert!(
             matches!(crate::engine::advance_until_decision(&mut state),Decision::ChooseTargets {legal_targets,..}
             if legal_targets.contains(&crate::state::Target::Object(host)))
         );
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(crate::state::Target::Object(host)),
         )
@@ -120,12 +123,12 @@ fn registered_rod_and_elves_actual_cast_equip_and_departed_grant_resolve_without
         );
         state.priority_player = actor;
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        crate::engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         assert!(matches!(
             crate::engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(crate::state::Target::Player(actor)),
         )
@@ -154,11 +157,12 @@ fn registered_rod_and_elves_actual_cast_equip_and_departed_grant_resolve_without
                     boundary: None,
                     counter: None,
                 }),
-            });
+            })
+            .defer_crossing_v1();
         let mut fake: GameState =
             serde_json::from_slice(&serde_json::to_vec(&fake).unwrap()).unwrap();
         let bytes = serde_json::to_vec(&fake).unwrap();
-        assert!(crate::engine::step(&mut fake, Action::Pass).is_err());
+        assert!(crate::engine::issue_and_step_for_test(&mut fake, Action::Pass).is_err());
         assert_eq!(bytes, serde_json::to_vec(&fake).unwrap());
         let mut expected = fake.clone();
         expected.engine.halted = Some((
@@ -212,7 +216,7 @@ fn registered_rod_and_elves_actual_cast_equip_and_departed_grant_resolve_without
             .event_history
             .retain(|e| !matches!(e, CommittedEvent::EquipmentDamageClosedV4 { .. }));
         let bytes = serde_json::to_vec(&erased).unwrap();
-        assert!(crate::engine::step(&mut erased, Action::Pass).is_err());
+        assert!(crate::engine::issue_and_step_for_test(&mut erased, Action::Pass).is_err());
         assert_eq!(bytes, serde_json::to_vec(&erased).unwrap());
         event::propose_and_commit(&mut state, ProposedEvent::zone_change(host, Zone::Hand));
         event::propose_and_commit(
@@ -230,7 +234,7 @@ fn registered_rod_and_elves_actual_cast_equip_and_departed_grant_resolve_without
         let mut erased: GameState =
             serde_json::from_slice(&serde_json::to_vec(&erased).unwrap()).unwrap();
         let bytes = serde_json::to_vec(&erased).unwrap();
-        assert!(crate::engine::step(&mut erased, Action::Pass).is_err());
+        assert!(crate::engine::issue_and_step_for_test(&mut erased, Action::Pass).is_err());
         assert_eq!(bytes, serde_json::to_vec(&erased).unwrap());
         let mut expected = erased.clone();
         expected.engine.halted = Some((

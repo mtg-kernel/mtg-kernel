@@ -89,7 +89,7 @@ fn pass(s: &mut GameState, d: Decision) {
         ),
         d => panic!("Moon native priority {d:?}"),
     };
-    step(s, action).unwrap();
+    issue_and_step_for_test(s, action).unwrap();
 }
 fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..32 {
@@ -148,7 +148,7 @@ fn pay(
             })
             .collect::<Vec<_>>()
     );
-    step(s, Action::CastSpell(card)).unwrap();
+    issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..48 {
         let action = match next(s) {
@@ -212,8 +212,8 @@ fn pay(
         };
         // The restored decision is answered independently through native step.
         let mut r = restore(s);
-        step(&mut r, action.clone()).unwrap();
-        step(s, action).unwrap();
+        issue_and_step_for_test(&mut r, action.clone()).unwrap();
+        issue_and_step_for_test(s, action).unwrap();
         assert_eq!(*s, r);
     }
     panic!("selected cast not paid");
@@ -289,7 +289,7 @@ fn paid_creature_actual_land_play_and_full_ajani_targets_preserve_identity_both_
                 1 => {
                     priority(&mut s, p);
                     let c = put(&mut s, p, "Forest", Zone::Hand);
-                    step(&mut s, Action::PlayLand(c)).unwrap();
+                    issue_and_step_for_test(&mut s, Action::PlayLand(c)).unwrap();
                     finish(&mut s);
                     c
                 }
@@ -515,8 +515,8 @@ fn paid_young_creature_new_colorless_manual_and_automatic_mana_control_restore_b
         assert_eq!(available_mana_ability_choices(p, host, &s), [ManaColor::C]);
         assert!(available_mana_ability_choices(p.opponent(), host, &s).is_empty());
         let mut r = restore(&s);
-        step(&mut s, Action::ActivateManaAbility(host)).unwrap();
-        step(&mut r, Action::ActivateManaAbility(host)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ActivateManaAbility(host)).unwrap();
+        issue_and_step_for_test(&mut r, Action::ActivateManaAbility(host)).unwrap();
         assert_eq!(s, r);
         assert!(s.objects.get(host).tapped);
         assert_eq!(s.players[p.index()].mana_pool, [0, 0, 0, 0, 0, 1]);
@@ -709,8 +709,10 @@ fn paid_replication_copied_moon_season_real_host_choice_and_restore_both_seats()
                     assert!(!targeted);
                     assert!(legal_targets.contains(&Target::Object(original)));
                     let mut r = restore(&s);
-                    step(&mut s, Action::ChooseTarget(Target::Object(original))).unwrap();
-                    step(&mut r, Action::ChooseTarget(Target::Object(original))).unwrap();
+                    issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(original)))
+                        .unwrap();
+                    issue_and_step_for_test(&mut r, Action::ChooseTarget(Target::Object(original)))
+                        .unwrap();
                     assert_eq!(s, r);
                     targeted = true;
                 }
@@ -731,8 +733,16 @@ fn paid_replication_copied_moon_season_real_host_choice_and_restore_both_seats()
                     assert_eq!(menu.total_hosts, 2);
                     assert_eq!(menu.selected_hosts.len(), attached);
                     let mut r = restore(&s);
-                    step(&mut s, Action::ChooseEffectTarget(Target::Object(elf))).unwrap();
-                    step(&mut r, Action::ChooseEffectTarget(Target::Object(elf))).unwrap();
+                    issue_and_step_for_test(
+                        &mut s,
+                        Action::ChooseEffectTarget(Target::Object(elf)),
+                    )
+                    .unwrap();
+                    issue_and_step_for_test(
+                        &mut r,
+                        Action::ChooseEffectTarget(Target::Object(elf)),
+                    )
+                    .unwrap();
                     assert_eq!(s, r);
                     attached += 1;
                 }

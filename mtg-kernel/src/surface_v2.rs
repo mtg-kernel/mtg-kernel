@@ -1906,8 +1906,9 @@ impl HarnessSurfaceV2 {
         loop {
             let popped = self.blockers.as_mut()?.remaining.pop_front();
             let Some((attacker, legal_blockers)) = popped else {
-                self.finish_blockers_reshape(state);
-                return None;
+                // The drained reshape applies its combined pick; a crossing
+                // is returned at once (no record, hash or advance after it).
+                return self.finish_blockers_reshape(state);
             };
             let already_used: Vec<ObjectId> = self
                 .blockers
@@ -1938,7 +1939,10 @@ impl HarnessSurfaceV2 {
         }
     }
 
-    fn finish_blockers_reshape(&mut self, state: &mut GameState) {
+    /// Applies the combined pick. The terminal when its work crossed the
+    /// bound: the caller returns it with no suppression record, hash or
+    /// further advance (`step_bound_v1`).
+    fn finish_blockers_reshape(&mut self, state: &mut GameState) -> Option<SurfaceDecision> {
         let reshape = self
             .blockers
             .take()
@@ -1947,13 +1951,11 @@ impl HarnessSurfaceV2 {
             reshape.remaining.is_empty(),
             "finish_blockers_reshape called before every attacker was asked"
         );
-        // A crossing here is returned by the next in-driver advance (or the
-        // next driver call), before any suppression record or hash.
-        if let Err(refusal) = engine::step(state, Action::DeclareBlockers(reshape.accumulated)) {
-            panic!(
-                "accumulated blocks were already checked legal one attacker at a time: {refusal}"
-            );
-        }
+        forced_step_terminal_v1(
+            state,
+            Action::DeclareBlockers(reshape.accumulated),
+            "accumulated blocks were already checked legal one attacker at a time",
+        )
     }
 
     /// See `DiscardReshape`'s doc. Re-presents the in-progress reshape's

@@ -6,6 +6,8 @@ use crate::ids::ObjectId;
 use crate::state::{
     AbilitySourceContractV4, FirstLifeGainCaptureV1, GameState, LifeGainTurnV1, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::{PendingTrigger, TriggerCondition};
 
 pub(crate) fn initialize_for_pool(state: &mut GameState) {
@@ -43,7 +45,8 @@ fn begin_turn(state: &mut GameState) {
         .push(CommittedEvent::LifeGainTurnBeganV1 {
             turn: state.turn_key_v1(),
             active_player: state.active_player,
-        });
+        })
+        .defer_crossing_v1();
     state.life_gain_turn_v1 = Some(LifeGainTurnV1 {
         turn: state.turn_key_v1(),
         active_player: state.active_player,
@@ -466,7 +469,8 @@ mod tests {
             .push(CommittedEvent::LifeGainTurnBeganV1 {
                 turn: state.turn_key_v1(),
                 active_player: state.active_player,
-            });
+            })
+            .defer_crossing_v1();
         assert!(event_ordinals(&state, &[]).unwrap_err().contains("newer"));
         state = valid;
         assert!(event_ordinals(

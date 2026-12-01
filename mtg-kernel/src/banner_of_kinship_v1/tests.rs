@@ -86,7 +86,9 @@ mod native_primitives {
         for _ in 0..32 {
             match engine::advance_until_decision(state) {
                 Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("paid prerequisite resolution: {other:?}"),
             }
         }
@@ -106,17 +108,17 @@ mod native_primitives {
                     .map(|_| put(&mut state, actor, "Forest", Zone::Battlefield))
                     .collect::<Vec<_>>();
                 let elf = put(&mut state, actor, "Llanowar Elves", Zone::Hand);
-                engine::step(&mut state, Action::CastSpell(elf)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(elf)).unwrap();
                 settle(&mut state);
                 assert_eq!(state.objects.get(elf).zone, Zone::Battlefield);
                 if season {
                     let source = put(&mut state, actor, "Doubling Season", Zone::Hand);
-                    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
                     settle(&mut state);
                     assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
                 }
                 let heraldic = put(&mut state, actor, "Heraldic Banner", Zone::Hand);
-                engine::step(&mut state, Action::CastSpell(heraldic)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(heraldic)).unwrap();
                 let mut reached = false;
                 for _ in 0..16 {
                     match engine::advance_until_decision(&mut state) {
@@ -126,7 +128,7 @@ mod native_primitives {
                             break;
                         }
                         Decision::CastSpellOrPass { .. } => {
-                            engine::step(&mut state, Action::Pass).unwrap()
+                            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                         }
                         other => panic!("actual Heraldic entry: {other:?}"),
                     }
@@ -183,7 +185,7 @@ mod native_primitives {
                     .answer(&changed, CreatureTypeV60::Elf.choice_index())
                     .is_err());
                 for branch in [&mut state, &mut restored] {
-                    engine::step(branch, Action::ChooseEffectOption(0)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(0)).unwrap();
                     assert_eq!(branch.objects.get(heraldic).zone, Zone::Battlefield);
                     assert_eq!(branch.objects.get(heraldic).counters.fellowship, 0);
                 }

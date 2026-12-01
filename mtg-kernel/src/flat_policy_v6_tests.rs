@@ -679,10 +679,10 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     }
     crate::flat_v9_history_v1::enable_v1(&mut state);
     let land = put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
-    engine::step(&mut state, Action::PlayLand(land)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
     let walk = put(&mut state, PlayerId::P0, "Time Walk", Zone::Hand);
     state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(walk)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(walk)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -695,7 +695,9 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
         }
         match engine::advance_until_decision(&mut state) {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("expected Time Walk to resolve, got {other:?}"),
         }
     }

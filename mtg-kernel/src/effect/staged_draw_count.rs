@@ -1,5 +1,7 @@
 //! Recover the count at entry to a staged draw from its generating effect and committed events.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 /// Mark the beginning of the generating batch. Its zone changes, including
 /// replacements to exile, determine the count independently of the draw frame.
@@ -184,7 +186,8 @@ pub(crate) fn retain_legacy_draw_offer(
             path: choice.path.clone(),
             player: choice.player,
             attempts: draw_choice_attempts(choice),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 /// The draw kinds whose replacement choices the released interpreter paused

@@ -20,7 +20,7 @@ fn pay(s: &mut GameState, p: PlayerId, name: &str, targets: &[Target], cost: usi
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
     let before = tapped(s, p);
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..32 {
         match next(s) {
@@ -31,12 +31,12 @@ fn pay(s: &mut GameState, p: PlayerId, name: &str, targets: &[Target], cost: usi
             } => {
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&targets[chosen]));
-                engine::step(s, Action::ChooseTarget(targets[chosen])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(targets[chosen])).unwrap();
                 chosen += 1;
             }
             Decision::ChooseKicker { player, .. } => {
                 assert_eq!(player, p);
-                engine::step(s, Action::ChooseKicker(false)).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseKicker(false)).unwrap();
             }
             Decision::CastSpellOrPass { player, .. } => {
                 assert_eq!(player, p);
@@ -80,10 +80,10 @@ fn finish(s: &mut GameState) {
                 } else {
                     Action::ChooseEffectTarget(legal_targets[0])
                 };
-                engine::step(s, a).unwrap();
+                engine::issue_and_step_for_test(s, a).unwrap();
             }
             Decision::ChooseTargets { legal_targets, .. } => {
-                engine::step(s, Action::ChooseTarget(legal_targets[0])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(legal_targets[0])).unwrap();
             }
             d => pass(s, d),
         }
@@ -110,7 +110,7 @@ fn activate(s: &mut GameState, p: PlayerId, v: ObjectId, index: u8) -> StackItem
         crate::doubling_season_v48::CounterOriginV48::Cost,
     )
     .unwrap();
-    engine::step(s, Action::ActivateAbility(v, index)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ActivateAbility(v, index)).unwrap();
     let d = next(s);
     assert!(matches!(d,Decision::CastSpellOrPass{player,..}if player==p));
     assert!(s.engine.pending_activation.is_none());
@@ -178,7 +178,7 @@ fn answer(s: &mut GameState, objects: &[ObjectId]) {
         let (_, _, legal, can_finish) = prompt(s);
         assert!(!can_finish);
         assert!(legal.contains(&Target::Object(o)));
-        engine::step(s, Action::ChooseEffectTarget(Target::Object(o))).unwrap();
+        engine::issue_and_step_for_test(s, Action::ChooseEffectTarget(Target::Object(o))).unwrap();
     }
     let p = s.engine.pending_effect.as_ref().unwrap();
     assert!(p.choice.is_none());
@@ -196,7 +196,7 @@ fn refuses(s: &GameState) {
     let mut bad = restore(s);
     let before = bad.clone();
     assert!(validate_state(&bad).is_err());
-    assert!(engine::step(&mut bad, Action::Pass).is_err());
+    assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
     assert_eq!(bad, before);
 }
 

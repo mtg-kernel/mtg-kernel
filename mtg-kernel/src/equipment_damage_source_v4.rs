@@ -7,6 +7,8 @@ use crate::ids::{ObjectId, StackItemId};
 use crate::state::{
     AbilitySourceContractV4, GameObject, GameState, StackItem, StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PublicationV4 {
@@ -176,7 +178,8 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
                 item,
                 public_snapshot,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 fn publication(state: &GameState, id: StackItemId) -> Result<&PublicationV4, String> {
@@ -411,7 +414,8 @@ fn before_departure_with_waiting(
                 snapshot,
                 facts,
             }),
-        });
+        })
+        .defer_crossing_v1();
 }
 pub(crate) fn before_protected_departures(
     state: &mut GameState,
@@ -539,7 +543,8 @@ pub(crate) fn prepare_owned(
                 departure,
                 snapshot,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 fn prepared(state: &GameState, id: StackItemId) -> Result<&PreparationV4, String> {
@@ -636,7 +641,8 @@ pub(crate) fn record_countered(
                 publication: owner.publication,
                 item: Box::new(owner.item.clone()),
             }),
-        });
+        })
+        .defer_crossing_v1();
     close(
         state,
         &owner,
@@ -711,7 +717,8 @@ fn close(
                 boundary,
                 counter,
             }),
-        });
+        })
+        .defer_crossing_v1();
     validate_state(state)
 }
 pub(crate) fn validate_state(state: &GameState) -> Result<(), String> {

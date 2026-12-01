@@ -621,12 +621,12 @@ mod tests {
         state.players[0].hand.push(source);
         state.players[0].mana_pool[mana::ManaColor::R.pool_index()] = 1;
         state.players[0].mana_pool[5] = 1;
-        step(&mut state, Action::CastSpell(source)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -708,12 +708,12 @@ mod tests {
         let mut restored: GameState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         for state in [&mut state, &mut restored] {
-            step(state, Action::Pass).unwrap();
+            issue_and_step_for_test(state, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(state),
                 Decision::CastSpellOrPass { .. }
             ));
-            step(state, Action::Pass).unwrap();
+            issue_and_step_for_test(state, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(state),
                 Decision::CastSpellOrPass { .. }

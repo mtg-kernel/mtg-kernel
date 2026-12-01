@@ -155,11 +155,11 @@ fn pay_draw(state: &mut GameState, actor: PlayerId, amulet: ObjectId) -> ObjectI
     let chosen = put(state, actor, "Llanowar Elves", Zone::Battlefield);
     let spare = put(state, actor, "Llanowar Elves", Zone::Battlefield);
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-    engine::step(state, Action::ActivateAbility(amulet, 0)).unwrap();
+    engine::issue_and_step_for_test(state, Action::ActivateAbility(amulet, 0)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(state), Decision::ChooseCostTargets { ref candidates, .. } if candidates.contains(&chosen) && candidates.contains(&spare))
     );
-    engine::step(state, Action::ChooseCostTarget(chosen)).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseCostTarget(chosen)).unwrap();
     paid_priority(state, actor);
     chosen
 }
@@ -225,7 +225,7 @@ fn genuine_paid_live_draw_countered_loss_restore_and_legacy_refusal_both_seats()
         assert_eq!(state, restored);
         advance_to_next_main_for(&mut state, actor);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 4;
-        engine::step(&mut state, Action::ActivateAbility(amulet, 1)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(amulet, 1)).unwrap();
         paid_priority(&mut state, actor);
         assert_current(&state);
         let loss_live = current(&state).3;

@@ -38,7 +38,7 @@ fn restore(state: &GameState) -> GameState {
 }
 fn refuses(state: &mut GameState, action: Action) {
     let before = bytes(state);
-    assert!(engine::step(state, action).is_err());
+    assert!(engine::issue_and_step_for_test(state, action).is_err());
     assert_eq!(bytes(state), before);
 }
 fn next(state: &mut GameState) -> Decision {
@@ -56,7 +56,9 @@ fn resolve(state: &mut GameState, source: ObjectId) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             decision => panic!("unexpected response {decision:?}"),
         }
     }
@@ -69,9 +71,10 @@ fn target(
     recipient: ObjectId,
 ) -> Decision {
     assert_eq!(state.priority_player, actor);
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     assert!(matches!(next(state), Decision::ChooseTargets { .. }));
-    engine::step(state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(recipient)))
+        .unwrap();
     next(state)
 }
 
@@ -82,7 +85,7 @@ fn absent_definition_and_foreign_mandatory_stage_refuse() {
         let mut state = ready(actor);
         let spell = put(&mut state, actor, "Counterspell", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 4;
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap_err();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap_err();
         assert!(exact_recipe(state.objects.get(spell).card_def).is_err());
         let value =
             crate::rules_meaning_eaten_alive_v1::printed_meaning(state.objects.get(spell).card_def);
@@ -159,7 +162,11 @@ fn actual_both_branches_payment_restore_exile_and_receipt_refusal_both_seats() {
                 .mandatory_additional_cost = None;
             refuses(&mut erased, Action::ChooseEffectOption(0));
             state = restore(&state);
-            engine::step(&mut state, Action::ChooseEffectOption(u16::from(pay_mana))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseEffectOption(u16::from(pay_mana)),
+            )
+            .unwrap();
             assert!(
                 matches!(next(&mut state),Decision::CastSpellOrPass{player,..} if player==actor)
             );
@@ -238,7 +245,7 @@ fn actual_mana_branch_needs_two_black_and_cost_reducer_changes_only_generic_both
                 ..
             }
         ));
-        engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         assert!(matches!(next(&mut state),Decision::CastSpellOrPass{player,..} if player==actor));
         assert_eq!(
             state.players[actor.index()].mana_pool[ManaColor::B.pool_index()],
@@ -277,7 +284,7 @@ fn actual_target_sacrificed_as_cost_or_reentered_fizzles_without_refund_both_sea
                 target(&mut state, actor, spell, recipient),
                 Decision::ChooseEffectOption { .. }
             ));
-            engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
             next(&mut state);
             assert_eq!(state.objects.get(own).zone, Zone::Graveyard);
             if !self_target {
@@ -323,7 +330,7 @@ fn actual_forced_sacrifice_keeps_original_storm_target_face_both_seats() {
                 state.thousand_year_storm_consumer_v1 = storm;
                 let ghoul = put(&mut state, actor, "Hungry Ghoul", Zone::Hand);
                 fund(&mut state, actor, 1, 1);
-                engine::step(&mut state, Action::CastSpell(ghoul)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(ghoul)).unwrap();
                 assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
                 resolve(&mut state, ghoul);
                 assert_eq!(state.objects.get(ghoul).zone, Zone::Battlefield);
@@ -342,9 +349,9 @@ fn actual_forced_sacrifice_keeps_original_storm_target_face_both_seats() {
                 let printing = state.objects.get(recipient).card_def;
                 let spell = put(&mut state, actor, "Eaten Alive", Zone::Hand);
                 fund(&mut state, actor, 1, 0);
-                engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
                 assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-                engine::step(&mut state, Action::ChooseTarget(chosen)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(chosen)).unwrap();
 
                 let mut restored = restore(&state);
                 for branch in [&mut state, &mut restored] {
@@ -419,13 +426,17 @@ fn actual_planeswalker_target_and_an_offer_response_keep_paid_costs_both_seats()
                     Zone::Hand,
                 );
                 state.players[actor.opponent().index()].mana_pool[ManaColor::U.pool_index()] = 1;
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 assert!(
                     matches!(next(&mut state),Decision::CastSpellOrPass{player,..} if player==actor.opponent())
                 );
-                engine::step(&mut state, Action::CastSpell(offer)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(offer)).unwrap();
                 assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(spell))).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(spell)),
+                )
+                .unwrap();
                 next(&mut state);
             }
             state = restore(&state);
@@ -466,7 +477,7 @@ fn actual_sacrifice_current_control_keeps_physical_owner_and_accepted_copy_pays_
             self::target(&mut state, actor, spell, target),
             Decision::ChooseEffectOption { .. }
         ));
-        engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
         next(&mut state);
         assert_eq!(state.objects.get(stolen).owner, actor.opponent());
         assert_eq!(state.objects.get(stolen).zone, Zone::Graveyard);
@@ -515,11 +526,15 @@ fn actual_snakeskin_response_protects_target_without_refunding_mana_both_seats()
         ));
         let veil = put(&mut state, actor.opponent(), "Snakeskin Veil", Zone::Hand);
         state.players[actor.opponent().index()].mana_pool[4] = 1;
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         next(&mut state);
-        engine::step(&mut state, Action::CastSpell(veil)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(veil)).unwrap();
         assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+        engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Object(recipient)),
+        )
+        .unwrap();
         next(&mut state);
         state = restore(&state);
         resolve(&mut state, veil);
@@ -591,7 +606,7 @@ fn actual_unpayable_selected_branch_refuses_without_rewinding_cast_both_seats() 
             assert_eq!(forged.objects.get(spell).zone, Zone::Stack);
             assert!(forged.engine.pending_cast.is_some());
         }
-        engine::step(&mut state, Action::ChooseCostTarget(first)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(first)).unwrap();
         assert!(matches!(next(&mut state),Decision::CastSpellOrPass{player,..} if player==actor));
         assert_eq!(state.objects.get(first).zone, Zone::Graveyard);
         resolve(&mut state, spell);
@@ -616,7 +631,11 @@ fn actual_finalized_publication_requires_unique_original_row_until_real_departur
                     ..
                 }
             ));
-            engine::step(&mut state, Action::ChooseEffectOption(u16::from(pay_mana))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseEffectOption(u16::from(pay_mana)),
+            )
+            .unwrap();
             next(&mut state);
             let published = state.stack.last().unwrap().clone();
             let original_history = state.engine.event_history.clone();

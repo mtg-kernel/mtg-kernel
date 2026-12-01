@@ -77,7 +77,7 @@ fn prior_keeps_a_waiting_ability_source_shuffled_into_the_library() {
     state.players[opp.index()].mana_pool[ManaColor::C.pool_index()] = 2;
     state.active_player = opp;
     state.priority_player = opp;
-    engine::step(&mut state, Action::ActivateAbility(lembas, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(lembas, 0)).unwrap();
     // Pass until Lembas's leave trigger has shuffled it into the library and
     // the actor holds priority over the waiting Food ability.
     let mut reached = false;
@@ -91,7 +91,7 @@ fn prior_keeps_a_waiting_ability_source_shuffled_into_the_library() {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     assert!(reached, "fixture did not reach the waiting Food ability");
     let item = state.stack.last().expect("Food ability waits");

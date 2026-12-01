@@ -1,4 +1,6 @@
 //! Public evidence captured at Fiend Artisan's actual sacrifice, move and counter commits.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::CostComponent,
     effect::{fiend_artisan_v1 as native, EffectObjectBinding},
@@ -86,7 +88,8 @@ fn push(state: &mut GameState, journal: JournalV1) {
         .event_history
         .push(E::FiendArtisanConsumerReceiptV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn payment_owner(

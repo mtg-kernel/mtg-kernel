@@ -1,5 +1,7 @@
 //! Original-source authority for the native positional Drakuseth damage batch.
 //! This does not admit the printing to an owning policy consumer.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{TargetSpec, CARD_DEFS},
     effect::{EffectOp, ExecCtx},
@@ -63,7 +65,8 @@ fn append(state: &mut GameState, journal: JournalV76) {
         .event_history
         .push(E::DrakusethDamageSourceV76 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
 }
 pub(crate) fn owns_definition(id: u16) -> bool {
     cfg!(all(

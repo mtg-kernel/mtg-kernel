@@ -79,11 +79,11 @@ fn cast_herald_on_turn(actor: PlayerId, active_player: PlayerId) -> (GameState, 
         Decision::CastSpellOrPass { .. }
     ));
     if active_player != actor {
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, .. } if player == actor));
     }
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     for _ in 0..12 {
         let decision = engine::advance_until_decision(&mut state);
         if state.objects.get(source).zone == Zone::Battlefield {
@@ -95,7 +95,7 @@ fn cast_herald_on_turn(actor: PlayerId, active_player: PlayerId) -> (GameState, 
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     panic!("genuine Herald cast did not resolve");
 }
@@ -228,18 +228,20 @@ fn actual_opponent_turn_flash_payment_and_paid_counter_response_restore_both_sea
             state.players[caster.index()].mana_pool[ManaColor::W.pool_index()] = 2;
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, .. } if player == active_player));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, ref castable_spells, .. }
                 if player == caster && !castable_spells.contains(&herald)));
             let before = state.clone();
-            assert!(engine::step(&mut state, Action::CastSpell(herald)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(herald)).is_err()
+            );
             assert_eq!(state, before);
             state.players[caster.index()].mana_pool[ManaColor::W.pool_index()] = 3;
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, ref castable_spells, .. }
                 if player == caster && castable_spells.contains(&herald)));
-            engine::step(&mut state, Action::CastSpell(herald)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(herald)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -248,18 +250,19 @@ fn actual_opponent_turn_flash_payment_and_paid_counter_response_restore_both_sea
             assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
             assert_eq!(state.objects.get(herald).zone, Zone::Stack);
             assert!(!cannot_lose(&state, caster));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             if counter {
                 state.players[active_player.index()].mana_pool[ManaColor::C.pool_index()] = 1;
                 state.players[active_player.index()].mana_pool[ManaColor::U.pool_index()] = 1;
                 assert!(matches!(engine::advance_until_decision(&mut state),
                     Decision::CastSpellOrPass { player, ref castable_spells, .. }
                     if player == active_player && castable_spells.contains(&counterspell)));
-                engine::step(&mut state, Action::CastSpell(counterspell)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(counterspell))
+                    .unwrap();
                 assert!(matches!(engine::advance_until_decision(&mut state),
                     Decision::ChooseTargets { ref legal_targets, .. }
                     if legal_targets == &[crate::state::Target::Object(herald)]));
-                engine::step(
+                engine::issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(crate::state::Target::Object(herald)),
                 )
@@ -282,7 +285,7 @@ fn actual_opponent_turn_flash_payment_and_paid_counter_response_restore_both_sea
                     if branch.stack.is_empty() && branch.engine.pending_cast.is_none() {
                         break;
                     }
-                    engine::step(branch, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::Pass).unwrap();
                 }
                 assert!(branch.stack.is_empty());
                 assert_eq!(
@@ -333,11 +336,11 @@ fn actual_witness_protection_removes_herald_prohibition_and_restore_keeps_the_lo
             Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&witness)),
             "actual Witness cast menu: {decision:?}"
         );
-        engine::step(&mut state, Action::CastSpell(witness)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(witness)).unwrap();
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { ref legal_targets, .. }
             if legal_targets.contains(&crate::state::Target::Object(herald))));
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(crate::state::Target::Object(herald)),
         )
@@ -359,7 +362,7 @@ fn actual_witness_protection_removes_herald_prohibition_and_restore_keeps_the_lo
                 if branch.objects.get(witness).zone == Zone::Battlefield {
                     break;
                 }
-                engine::step(branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(branch, Action::Pass).unwrap();
             }
             assert_eq!(branch.objects.get(witness).zone, Zone::Battlefield);
             assert_eq!(
@@ -489,7 +492,8 @@ fn actual_paid_herald_legend_pass_preserves_predeparture_loss_scope_and_restore(
                 let mut replay: GameState =
                     serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
                 for branch in [&mut state, &mut replay] {
-                    engine::step(branch, Action::ChooseLegendPermanent(first)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::ChooseLegendPermanent(first))
+                        .unwrap();
                     // The action records the kept legend; actual advancement
                     // commits the simultaneous departure/SBA pass.
                     let decision = engine::advance_until_decision(branch);
@@ -598,11 +602,11 @@ fn actual_involuntary_employment_moves_loss_protection_to_new_controller_with_re
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, ref castable_spells, .. }
             if player == thief && castable_spells.contains(&spell)));
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { ref legal_targets, .. }
             if legal_targets.contains(&crate::state::Target::Object(herald))));
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(crate::state::Target::Object(herald)),
         )
@@ -624,7 +628,7 @@ fn actual_involuntary_employment_moves_loss_protection_to_new_controller_with_re
                 if branch.stack.is_empty() && branch.engine.pending_effect.is_none() {
                     break;
                 }
-                engine::step(branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(branch, Action::Pass).unwrap();
             }
             assert_eq!(branch.objects.get(spell).zone, Zone::Graveyard);
             assert_eq!(branch.objects.get(herald).owner, owner);

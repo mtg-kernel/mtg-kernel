@@ -6,6 +6,8 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, StackItem, StackItemKind, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +77,8 @@ fn append(state: &mut GameState, journal: JournalV2) -> u64 {
     state
         .engine
         .event_history
-        .push(CommittedEvent::AshrootDispatchV2 { journal });
+        .push(CommittedEvent::AshrootDispatchV2 { journal })
+        .defer_crossing_v1();
     at
 }
 pub(crate) fn capture_of(op: &EffectOp) -> Option<u64> {
@@ -142,7 +145,11 @@ pub(crate) fn record_attack(state: &mut GameState, source: ObjectId) {
     let capture = CommittedEvent::AshrootDispatchV2 {
         journal: JournalV2::Capture { attack },
     };
-    state.engine.event_history.push(capture.clone());
+    state
+        .engine
+        .event_history
+        .push(capture.clone())
+        .defer_crossing_v1();
     state.engine.event_log.push(capture);
 }
 fn indices(state: &GameState) -> Vec<u64> {
@@ -939,11 +946,16 @@ mod tests {
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::DeclareAttackers {eligible,..} if eligible.contains(&source))
             );
-            engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+                .unwrap();
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::ChooseTargets {legal_targets,..} if legal_targets.contains(&Target::Object(target)))
             );
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -974,7 +986,7 @@ mod tests {
                 );
                 append(&mut bad, JournalV2::Completed { capture, operation });
                 let before = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&bad).unwrap(), before);
             }
             engine::counter_stack_item_by_id(&mut state, original.v4.stack_item_id).unwrap();
@@ -1008,10 +1020,10 @@ mod tests {
                     }),
                 }
                 let before = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&bad).unwrap(), before);
                 let mut again: GameState = serde_json::from_slice(&before).unwrap();
-                assert!(engine::step(&mut again, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut again, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&again).unwrap(), before);
             }
         }

@@ -1,6 +1,8 @@
 //! Definition-owned private Curator look/partition/opponent-pile program.
 //! No predecessor public projection or caller-authored operation supplies authority.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     state::StackItemKind,
     trigger::{TriggerCondition, TriggeredAbilityDef},
@@ -210,7 +212,7 @@ pub(crate) fn record_entry(state: &mut GameState, entry: usize) {
         source,
     };
     state.engine.event_log.push(receipt.clone());
-    state.engine.event_history.push(receipt);
+    state.engine.event_history.push(receipt).defer_crossing_v1();
 }
 pub(crate) fn entry_source(
     state: &GameState,
@@ -317,7 +319,8 @@ pub(crate) fn collect(
             .event_history
             .push(event::CommittedEvent::CuratorCollectedV1 {
                 entry_history_index,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(found)
 }
@@ -431,7 +434,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
         .push(event::CommittedEvent::CuratorPublishedV1 {
             entry_history_index,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn finish(state: &mut GameState, item: &StackItem) -> Result<(), String> {
@@ -441,7 +445,8 @@ pub(crate) fn finish(state: &mut GameState, item: &StackItem) -> Result<(), Stri
         .event_history
         .push(event::CommittedEvent::CuratorFinishedV1 {
             entry_history_index,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -720,7 +725,8 @@ fn stage(state: &mut GameState, p: &mut EffectContinuation, c: ChoiceV1) -> Resu
         .push(event::CommittedEvent::CuratorProgressV1 {
             entry_history_index: c.entry,
             choice: Box::new(c.clone()),
-        });
+        })
+        .defer_crossing_v1();
     if c.phase == 1 {
         p.choice = Some(PendingEffectChoice::ChooseBoolean {
             player: c.player.opponent(),

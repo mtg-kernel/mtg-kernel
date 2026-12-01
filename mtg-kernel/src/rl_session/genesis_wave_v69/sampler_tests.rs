@@ -2,6 +2,8 @@
 //! every tested Wave is genuinely paid. Rust/runtime qualification is UNRUN.
 use super::tests::Pair;
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     ids::ObjectId, policy_observation_v6::tests::put, rl::ActionSemanticV1 as A, state::Zone,
 };
@@ -259,7 +261,11 @@ fn genuine_paid_wave_sampler_as_enters_preserves_parent_receipts_and_exact_deriv
         assert!((1..STEP_BOUND_V1).contains(&answer_steps));
         for mut exact in [decoded.clone(), clone.fixture_state_v69().clone()] {
             for _ in 0..STEP_BOUND_V1 - answer_steps {
-                exact.engine.event_history.note_step_v1();
+                exact
+                    .engine
+                    .event_history
+                    .note_step_v1()
+                    .defer_crossing_v1();
             }
             crate::engine::step(&mut exact, choose.clone()).unwrap();
             assert_eq!(steps_since_decision_v1(&exact), STEP_BOUND_V1);

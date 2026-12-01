@@ -1564,7 +1564,7 @@ fn miracle_draw_step_wait_cannot_be_replayed_after_resumption() {
         .find(|entry| matches!(entry, CommittedEvent::EternalOwnedDrawV1 { .. }))
         .cloned()
         .unwrap();
-    dup.engine.event_history.push(receipt);
+    let _ = dup.engine.event_history.push(receipt);
     assert_miracle_wait_rejected(&dup);
 
     act(&mut state, Action::ChooseEffectOption(0));

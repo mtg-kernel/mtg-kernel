@@ -13902,12 +13902,16 @@ mod tests {
         let map = add_battlefield_object(&mut state, PlayerId::P0, "Map Token");
         let creature = add_battlefield_object(&mut state, PlayerId::P0, "Voldaren Epicure");
         state.players[0].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
-        crate::engine::step(&mut state, crate::engine::Action::ActivateAbility(map, 0)).unwrap();
+        crate::engine::issue_and_step_for_test(
+            &mut state,
+            crate::engine::Action::ActivateAbility(map, 0),
+        )
+        .unwrap();
         assert!(matches!(
             crate::engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut state,
             crate::engine::Action::ChooseTarget(crate::state::Target::Object(creature)),
         )
@@ -13916,7 +13920,8 @@ mod tests {
         for _ in 0..16 {
             match crate::engine::advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } => {
-                    crate::engine::step(&mut state, crate::engine::Action::Pass).unwrap();
+                    crate::engine::issue_and_step_for_test(&mut state, crate::engine::Action::Pass)
+                        .unwrap();
                 }
                 Decision::ChooseEffectOption {
                     player,
@@ -13951,7 +13956,7 @@ mod tests {
         // continue rejecting the unsupported source instead of inventing a row.
         for option in 0..2 {
             let mut engine_only = state.clone();
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut engine_only,
                 crate::engine::Action::ChooseEffectOption(option),
             )
@@ -14745,9 +14750,12 @@ mod tests {
         assert!(session.state.engine.pending_discard.is_none());
         assert_eq!(session.state.players[1].draws_this_turn, 1);
         let mut refused = snapshot.0.state.clone();
-        assert_eq!(
-            crate::engine::step(&mut refused, crate::engine::Action::Pass).unwrap_err(),
-            "only the active miracle reveal may be answered",
+        // Restored from bytes, the reveal is reissued (on a staged copy) and
+        // a Pass is outside it: refused before the native reveal check.
+        assert!(
+            crate::engine::step(&mut refused, crate::engine::Action::Pass)
+                .unwrap_err()
+                .starts_with("answer is outside the decision the driver issued"),
         );
         assert_eq!(serde_json::to_vec(&refused).unwrap(), state_bytes);
 
@@ -14778,7 +14786,7 @@ mod tests {
                 zone_change_count: forged_offer.objects.get(ordinary).zone_change_count,
             };
         assert_eq!(
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut forged_offer.clone(),
                 crate::engine::Action::ChooseEffectOption(0)
             )
@@ -14920,7 +14928,7 @@ mod tests {
                 zone_change_count: second_offer.objects.get(ordinary).zone_change_count,
             });
         assert_eq!(
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut second_offer.clone(),
                 crate::engine::Action::ChooseEffectOption(0)
             )
@@ -14989,7 +14997,11 @@ mod tests {
             .unwrap()
             .frames
             .clone();
-        crate::engine::step(&mut prevented, crate::engine::Action::ChooseEffectOption(0)).unwrap();
+        crate::engine::issue_and_step_for_test(
+            &mut prevented,
+            crate::engine::Action::ChooseEffectOption(0),
+        )
+        .unwrap();
         assert!(matches!(
             crate::engine::advance_until_decision(&mut prevented),
             crate::engine::Decision::Discard { .. }
@@ -15025,7 +15037,7 @@ mod tests {
             assert!(!resumed(&at_reveal));
             let answer = crate::engine::Action::ChooseEffectOption(0);
             let mut control = at_reveal.clone();
-            crate::engine::step(&mut control, answer.clone()).unwrap();
+            crate::engine::issue_and_step_for_test(&mut control, answer.clone()).unwrap();
             take_driver_counts_v1();
             assert!(matches!(
                 crate::engine::advance_until_decision(&mut control),
@@ -15037,7 +15049,7 @@ mod tests {
             assert_eq!(control.players[1].draws_this_turn, 2);
 
             let mut fits = with_prior(&at_reveal, STEP_BOUND_V1 - total);
-            crate::engine::step(&mut fits, answer.clone()).unwrap();
+            crate::engine::issue_and_step_for_test(&mut fits, answer.clone()).unwrap();
             assert!(matches!(
                 crate::engine::advance_until_decision(&mut fits),
                 crate::engine::Decision::Discard { .. }
@@ -15050,7 +15062,7 @@ mod tests {
             let mut crossed_at_marker = false;
             for prior in (STEP_BOUND_V1 + 1 - total..=STEP_BOUND_V1).rev() {
                 let mut branch = with_prior(&at_reveal, prior);
-                crate::engine::step(&mut branch, answer.clone()).unwrap();
+                crate::engine::issue_and_step_for_test(&mut branch, answer.clone()).unwrap();
                 let halted = crate::engine::advance_until_decision(&mut branch);
                 let count = *take_driver_counts_v1().last().unwrap();
                 assert!(
@@ -15410,12 +15422,16 @@ mod tests {
             let serialized = serde_json::to_vec(&session.state).unwrap();
             let before_second_target = session.current_response();
             let mut forged = session.state.clone();
-            assert!(engine::step(&mut forged, Action::OrderTriggers(vec![0, 1])).is_err());
+            assert!(engine::issue_and_step_for_test(
+                &mut forged,
+                Action::OrderTriggers(vec![0, 1])
+            )
+            .is_err());
             answer(&mut session, &target);
             assert_eq!(session.state.stack.len(), 2);
             assert_eq!(session.state.stack[1].source, second);
             let mut forged = session.state.clone();
-            assert!(engine::step(&mut forged, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut forged, Action::Pass).is_err());
             let next_batch = session.current_response();
             let placed = session.state.clone();
             session.restore_v5(&snapshot);
@@ -15517,7 +15533,7 @@ mod tests {
                 assert_eq!(restored, forged, "{name}");
                 let mut stepped = restored.clone();
                 assert!(
-                    engine::step(&mut stepped, action.clone()).is_err(),
+                    engine::issue_and_step_for_test(&mut stepped, action.clone()).is_err(),
                     "{name}: {action:?} must be refused"
                 );
                 assert_eq!(stepped, restored, "{name}: refused before any mutation");
@@ -15562,7 +15578,7 @@ mod tests {
             assert_eq!(spell, second);
             let choose = Action::ChooseTarget(legal_targets[0]);
             // The state placement made is accepted.
-            engine::step(&mut legit.clone(), choose.clone()).unwrap();
+            engine::issue_and_step_for_test(&mut legit.clone(), choose.clone()).unwrap();
 
             assert_forgeries_refused(
                 &legit,
@@ -15604,7 +15620,7 @@ mod tests {
             offer.madness_offer = true;
             offer.inline_effect = None;
             above_trigger.stack.push(offer);
-            engine::step(&mut above_trigger, choose.clone()).unwrap();
+            engine::issue_and_step_for_test(&mut above_trigger, choose.clone()).unwrap();
 
             // The batch's last trigger placed with its capture still waiting:
             // the next checkpoint has offered nothing, so nothing answers it.
@@ -15613,7 +15629,7 @@ mod tests {
             for action in [Action::Pass, choose] {
                 let mut stepped = placed.clone();
                 assert!(
-                    engine::step(&mut stepped, action.clone()).is_err(),
+                    engine::issue_and_step_for_test(&mut stepped, action.clone()).is_err(),
                     "{action:?}"
                 );
                 assert_eq!(stepped, placed);
@@ -15637,7 +15653,7 @@ mod tests {
             );
             assert!(pending.iter().all(|trigger| !trigger.placement_ordered));
             let reorder = Action::OrderTriggers(vec![1, 0]);
-            engine::step(&mut legit.clone(), reorder.clone()).unwrap();
+            engine::issue_and_step_for_test(&mut legit.clone(), reorder.clone()).unwrap();
 
             assert_forgeries_refused(
                 &legit,
@@ -15697,7 +15713,7 @@ mod tests {
             };
             assert_eq!(spell, first);
             let choose = Action::ChooseTarget(legal_targets[0]);
-            engine::step(&mut legit.clone(), choose.clone()).unwrap();
+            engine::issue_and_step_for_test(&mut legit.clone(), choose.clone()).unwrap();
 
             assert_forgeries_refused(
                 &legit,
@@ -16025,7 +16041,7 @@ mod tests {
     /// P0's empty library. P0 keeps an untapped Mountain and a Lightning
     /// Bolt, so a priority decision after the loss is a real choice.
     fn highway_robbery_loss_session(rules: crate::engine::RuntimeRulesV1) -> FastActorSessionV1 {
-        use crate::engine::{advance_until_decision, step, Action, Decision, OptionalCostChoice};
+        use crate::engine::{advance_until_decision, Action, Decision, OptionalCostChoice};
         let mut state = GameState::new_from_libraries(&[], &[], card_name, 91);
         state.step = Step::Main1;
         state.active_player = PlayerId::P0;
@@ -16056,7 +16072,7 @@ mod tests {
             state.players[0].hand.push(id);
             hand.push(id);
         }
-        step(&mut state, Action::CastSpell(hand[0])).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(hand[0])).unwrap();
         loop {
             let action = match advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => Action::Pass,
@@ -16069,13 +16085,17 @@ mod tests {
                         .into_iter()
                         .find(|&land| state.objects.get(land).tapped)
                         .expect("a Mountain tapped to cast Highway Robbery");
-                    step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+                    crate::engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseCostTarget(land),
+                    )
+                    .unwrap();
                     assert!(!state.players[0].has_lost, "the draw has not happened yet");
                     return FastActorSessionV1::from_v2_fixture_state(state);
                 }
                 other => panic!("unexpected decision before the loss: {other:?}"),
             };
-            step(&mut state, action).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, action).unwrap();
         }
     }
 
@@ -17506,13 +17526,15 @@ mod tests {
             }
         ));
         for land in [first_land, second_land] {
-            engine::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
         }
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         let mut offered = false;
         for _ in 0..16 {
             match engine::advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::ChooseOptionalCost {
                     player: PlayerId::P0,
                     sacrifice_payable: true,
@@ -17529,7 +17551,7 @@ mod tests {
         assert!(state.objects.get(first_land).tapped && state.objects.get(second_land).tapped);
         assert!(state.engine.event_history.iter().any(|event| matches!(event,
             crate::event::CommittedEvent::SpellCast { spell, controller: PlayerId::P0 } if *spell == source)));
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
         )
@@ -23418,11 +23440,12 @@ mod tests {
         }
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::G.pool_index()] = 1;
         // Forestcycling: search for a Forest card.
-        crate::engine::step(&mut state, Action::ActivateAbility(ent, 0)).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(ent, 0))
+            .unwrap();
         loop {
             match crate::engine::advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } => {
-                    crate::engine::step(&mut state, Action::Pass).unwrap();
+                    crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
                 Decision::ChooseEffectTargets { .. } => break,
                 other => panic!("unexpected decision {other:?}"),

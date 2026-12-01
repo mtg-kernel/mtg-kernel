@@ -2,6 +2,8 @@
 use super::*;
 use crate::card_def::{CostComponent, PermanentFilter, TargetSpec};
 use crate::state::{AbilitySourceContractV4, BombardmentLkiV1, BombardmentPaidV1};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) const COST: CostComponent = CostComponent::SacrificeControlled {
     count: 1,
@@ -224,7 +226,8 @@ pub(crate) fn before_departure(state: &mut GameState, object: ObjectId) {
         state
             .engine
             .event_history
-            .push(CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source });
+            .push(CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source })
+            .defer_crossing_v1();
     }
 }
 

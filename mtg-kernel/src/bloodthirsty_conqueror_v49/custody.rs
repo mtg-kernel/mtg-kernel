@@ -3,6 +3,8 @@ use super::*;
 use crate::effect::{EffectOp, ExecCtx};
 use crate::event_history_v1::EventKindV1;
 use crate::state::{StackItem, StackItemKind, StackStateV4};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -77,7 +79,8 @@ fn append(state: &mut GameState, journal: JournalV49) -> u64 {
         .event_history
         .push(CommittedEvent::ConquerorJournalV49 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 fn journal(state: &GameState, at: u64) -> Result<&JournalV49, String> {
@@ -325,7 +328,8 @@ pub(crate) fn resolve_owned(
             .push(CommittedEvent::ConquerorGainReplayBorrowV49 {
                 input_history_index: input,
                 borrow,
-            });
+            })
+            .defer_crossing_v1();
     } else if let Some(borrow) =
         crate::linked_aura_operation_v1::capture_conqueror_runner_borrow_v49(state)
     {
@@ -337,7 +341,8 @@ pub(crate) fn resolve_owned(
                 .push(CommittedEvent::ConquerorGainReplayBorrowV49 {
                     input_history_index: input,
                     borrow,
-                });
+                })
+                .defer_crossing_v1();
         }
     }
     let start = state.engine.event_history.len();
@@ -388,7 +393,7 @@ fn runner_needed(
     };
     let mut plain = world.restore(state, input)?;
     let marker = state.engine.event_history[input as usize].clone();
-    plain.engine.event_history.push(marker);
+    plain.engine.event_history.push(marker).defer_crossing_v1();
     let start = plain.engine.event_history.len();
     crate::event::propose_and_commit(&mut plain, gain.clone());
     let mut real = state.clone();
@@ -470,7 +475,7 @@ fn validate_gain(state: &GameState, at: u64) -> Result<u64, String> {
     // Exclude this ownership marker from the actual operation replay, then
     // compare its entire produced event sequence, including gain observers.
     let marker = state.engine.event_history[*input as usize].clone();
-    replay.engine.event_history.push(marker);
+    replay.engine.event_history.push(marker).defer_crossing_v1();
     let sidecars = state
         .engine
         .event_history
@@ -496,7 +501,11 @@ fn validate_gain(state: &GameState, at: u64) -> Result<u64, String> {
             // This history-only sidecar precedes the genuine operation. It can
             // reinstall a Runner only in this disposable verification world,
             // after the unchanged original Advance/full-row/unique-ID checks.
-            replay.engine.event_history.push((*event).clone());
+            replay
+                .engine
+                .event_history
+                .push((*event).clone())
+                .defer_crossing_v1();
             let start = replay.engine.event_history.len();
             crate::linked_aura_operation_v1::with_panda_replay_borrow_v1(
                 &mut replay,
@@ -540,7 +549,11 @@ fn validate_gain(state: &GameState, at: u64) -> Result<u64, String> {
             {
                 return Err("Conqueror gain recorded a Runner its replay does not need".into());
             }
-            replay.engine.event_history.push((*event).clone());
+            replay
+                .engine
+                .event_history
+                .push((*event).clone())
+                .defer_crossing_v1();
             let start = replay.engine.event_history.len();
             crate::linked_aura_operation_v1::with_conqueror_runner_borrow_v49(
                 &mut replay,

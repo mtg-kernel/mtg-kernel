@@ -25,6 +25,8 @@ use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{
     AbilityKindV4, AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
@@ -419,7 +421,7 @@ impl FullTextV1 {
 
     pub(crate) fn record_wall_mana_use(self, state: &mut GameState) {
         let used = restricted_use_event(state, self.host, self.donor, AbilityKindV4::Mana, 0);
-        state.engine.event_history.push(used);
+        state.engine.event_history.push(used).defer_crossing_v1();
     }
 
     fn restricted_use(self, state: &GameState, kind: AbilityKindV4, index: u8) -> bool {
@@ -811,7 +813,8 @@ pub(crate) fn record_control_gained(state: &mut GameState, object: ObjectId) {
                     zone_change_count: live.zone_change_count,
                 },
                 controller: live.controller,
-            });
+            })
+            .defer_crossing_v1();
     }
     // A new controller makes a Shapeshifter read that player's graveyard.
     let _ = donor_refusal_at(state, DonorCheckSiteV1::ControlChange);
@@ -927,12 +930,17 @@ fn queue_donated_trigger(
     let captured = text.freeze_trigger(state, kind)?;
     let capture = u64::try_from(state.engine.event_history.len())
         .map_err(|_| "full-text trigger capture exceeds u64")?;
-    state
+    // The capture receipt may be the crossing: nothing is queued after it.
+    if state
         .engine
         .event_history
         .push(CommittedEvent::FullTextTriggerCapturedV1 {
             capture: Box::new(captured),
-        });
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
     let target = kind.target_spec();
     crate::eternal_premodern_p1a_v1::queue_trigger(
         state,
@@ -1003,7 +1011,7 @@ pub(crate) fn record_entry_trigger(
         // Freeze the native entry and its text now, then evaluate trigger
         // suppression with all simultaneous entrants and departures applied.
         batch.push(u64::try_from(state.engine.event_history.len()).map_err(|_| source)?);
-        state.engine.event_history.push(marker);
+        state.engine.event_history.push(marker).defer_crossing_v1();
         return Ok(());
     }
     if entry_trigger_suppressed(state, index, source) {
@@ -1794,7 +1802,7 @@ impl FullTextActivationRecordV1 {
             };
             let event =
                 restricted_use_event(state, record.host, donor, AbilityKindV4::Activated, printed);
-            state.engine.event_history.push(event);
+            state.engine.event_history.push(event).defer_crossing_v1();
         }
     }
 

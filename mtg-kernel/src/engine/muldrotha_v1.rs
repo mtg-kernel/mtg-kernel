@@ -1,5 +1,7 @@
 //! FDN243. An explicit source/type permission, never a blanket graveyard grant.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -464,7 +466,8 @@ pub(super) fn begin(
     state
         .engine
         .event_history
-        .push(CommittedEvent::MuldrothaOptionsV1 { options });
+        .push(CommittedEvent::MuldrothaOptionsV1 { options })
+        .defer_crossing_v1();
     state.engine.muldrotha_v1.0 = Some(PendingV1 {
         options_history_index: index,
         selected: None,
@@ -527,7 +530,8 @@ pub(super) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::MuldrothaSelectedV1 { pending: p });
+        .push(CommittedEvent::MuldrothaSelectedV1 { pending: p })
+        .defer_crossing_v1();
     state.engine.muldrotha_v1.0 = if permission.is_some() { Some(p) } else { None };
     if o.land {
         let d = &card_def::CARD_DEFS[o.card_def as usize];
@@ -738,7 +742,8 @@ pub(super) fn record_cast(state: &mut GameState, p: &PendingCast) -> Result<(), 
                 turn: o.turn,
                 spell: Some((p.source_contract, stack_item_id)),
             },
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(super) fn land_input(
@@ -779,7 +784,8 @@ pub(super) fn record_land(state: &mut GameState, input: Option<PlayedV1>) {
         state
             .engine
             .event_history
-            .push(CommittedEvent::MuldrothaPlayedV1 { played });
+            .push(CommittedEvent::MuldrothaPlayedV1 { played })
+            .defer_crossing_v1();
         state.engine.muldrotha_v1.0 = None;
     }
 }

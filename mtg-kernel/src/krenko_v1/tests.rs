@@ -6,6 +6,8 @@ use crate::ids::PlayerId;
 ))]
 use crate::policy_observation_v6::tests::ready_state;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[test]
 #[cfg(all(
@@ -203,7 +205,7 @@ mod future {
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -215,7 +217,7 @@ mod future {
     fn refuses(mut state: GameState) {
         let bytes = serde_json::to_vec(&state).unwrap();
         assert!(validate_state(&state).is_err());
-        assert!(engine::step(&mut state, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut state, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
         let restored: GameState = serde_json::from_slice(&bytes).unwrap();
         assert!(validate_state(&restored).is_err());
@@ -242,7 +244,8 @@ mod future {
                         sample: None,
                         token_history: vec![],
                     }),
-                });
+                })
+                .defer_crossing_v1();
             refuses(closed_only);
             // Coherent removal+completion still lacks the independently
             // committed actual input; preserve every original journal.
@@ -261,7 +264,8 @@ mod future {
                         kind: RemovalV1::Countered,
                         input: index,
                     }),
-                });
+                })
+                .defer_crossing_v1();
             fake_counter
                 .engine
                 .event_history
@@ -272,7 +276,8 @@ mod future {
                         sample: None,
                         token_history: vec![],
                     }),
-                });
+                })
+                .defer_crossing_v1();
             refuses(fake_counter);
             let mut controller_rewrite = state.clone();
             let source = item.source;

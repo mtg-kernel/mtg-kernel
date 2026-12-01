@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::{EventKindV1, ProvedV1};
 use crate::ids::ObjectId;
 use crate::state::{AbilitySourceContractV4, GameObject, GameState, StackItem, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -395,7 +397,8 @@ fn record_entry(state: &mut GameState, entry: EntryV1) {
             effective_creature: creature,
             effective_power: power,
             sources: sources.clone(),
-        });
+        })
+        .defer_crossing_v1();
     for (source, root) in sources {
         let capture = CaptureV1 {
             history_index: state.engine.event_history.len() as u64,
@@ -404,7 +407,11 @@ fn record_entry(state: &mut GameState, entry: EntryV1) {
             root,
         };
         let marker = CommittedEvent::GarrukDrawCaptureV1 { capture };
-        state.engine.event_history.push(marker.clone());
+        state
+            .engine
+            .event_history
+            .push(marker.clone())
+            .defer_crossing_v1();
         state.engine.event_log.push(marker);
     }
 }
@@ -553,7 +560,8 @@ pub(crate) fn collect(
             .event_history
             .push(CommittedEvent::GarrukDrawCollectedV1 {
                 capture_history_index,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(pending)
 }
@@ -708,7 +716,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
         .push(CommittedEvent::GarrukDrawPublishedV1 {
             capture_history_index: index,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -769,7 +778,8 @@ fn record_removal(
             capture_history_index: owner.index,
             item: Box::new(owner.item.clone()),
             kind,
-        });
+        })
+        .defer_crossing_v1();
     Ok(at)
 }
 pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> Result<(), String> {
@@ -781,7 +791,8 @@ pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> R
             capture_history_index: owner.index,
             removal_history_index: removal as u64,
             draw_history_index: None,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn resolve_removed(
@@ -835,7 +846,8 @@ pub(crate) fn resolve_removed(
             capture_history_index: owner.index,
             removal_history_index: removal as u64,
             draw_history_index: draw,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 

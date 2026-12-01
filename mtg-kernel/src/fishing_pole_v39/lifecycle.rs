@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, StackItemId};
 use crate::state::{AbilitySourceContractV4, GameState, StackItem, StackItemKind, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -79,7 +81,8 @@ fn append(state: &mut GameState, journal: JournalV39) -> u64 {
         .event_history
         .push(CommittedEvent::FishingPoleJournalV39 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 fn source(state: &GameState, original: AbilitySourceContractV4) -> Result<(), String> {
@@ -195,7 +198,11 @@ pub(crate) fn record_untap(state: &mut GameState, host: AbilitySourceContractV4)
         let event = CommittedEvent::FishingPoleJournalV39 {
             journal: Box::new(JournalV39::Captured { untap, pole }),
         };
-        state.engine.event_history.push(event.clone());
+        state
+            .engine
+            .event_history
+            .push(event.clone())
+            .defer_crossing_v1();
         state.engine.event_log.push(event);
     }
 }

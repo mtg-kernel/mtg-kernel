@@ -22,7 +22,7 @@ fn paid_damage_allocation_zero_two_eight_original_contracts_before_payment_both_
                 .map(|_| put(&mut s, p.opponent(), "Axgard Cavalry", Zone::Battlefield))
                 .collect::<Vec<_>>();
             priority(&mut s, p);
-            engine::step(&mut s, Action::ActivateAbility(c, 2)).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(c, 2)).unwrap();
             let _ = next(&mut s);
             let f = capture(&s, p.opponent());
             let a = f.pending_allocation.as_ref().unwrap();
@@ -35,11 +35,15 @@ fn paid_damage_allocation_zero_two_eight_original_contracts_before_payment_both_
                 _ => targets.clone(),
             };
             if units.is_empty() {
-                engine::step(&mut s, Action::FinishEffectSelection).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::FinishEffectSelection).unwrap();
             } else {
                 for (i, id) in units.iter().enumerate() {
                     assert!(matches!(next(&mut s), Decision::ChooseEffectTargets { .. }));
-                    engine::step(&mut s, Action::ChooseEffectTarget(Target::Object(*id))).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut s,
+                        Action::ChooseEffectTarget(Target::Object(*id)),
+                    )
+                    .unwrap();
                     let f = capture(&s, p);
                     let a = f.pending_allocation.as_ref().unwrap();
                     assert_eq!(a.remaining_units, 7 - i as u8);
@@ -122,11 +126,11 @@ fn paid_public_exile_choice_sourcegone_ordinary_spell_cost_land_quota_and_expiry
                 assert_eq!(e.grant_for_land, Some(land));
                 assert!(e.permission_present && !e.expired);
                 if land {
-                    engine::step(branch, Action::PlayLand(chosen)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::PlayLand(chosen)).unwrap();
                     assert_eq!(branch.players[p.index()].lands_played_this_turn, 1);
                 } else {
                     let before = tapped(branch, p);
-                    engine::step(branch, Action::CastSpell(chosen)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::CastSpell(chosen)).unwrap();
                     priority(branch, p);
                     assert_eq!(tapped(branch, p) - before, 1);
                     assert_eq!(
@@ -374,7 +378,8 @@ fn paid_actual_crystal_affected_options_and_original_menu_index_restore_both_sea
             let start = s.engine.event_history.len();
             let mut replay = restore(&s);
             for branch in [&mut s, &mut replay] {
-                engine::step(branch, Action::ChooseEffectOption(option)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(option))
+                    .unwrap();
                 while branch
                     .engine
                     .pending_effect
@@ -382,7 +387,7 @@ fn paid_actual_crystal_affected_options_and_original_menu_index_restore_both_sea
                     .is_some_and(|p| p.choice.is_some())
                 {
                     let _ = next(branch);
-                    engine::step(branch, Action::ChooseEffectOption(0)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(0)).unwrap();
                 }
                 finish(branch);
                 assert!(capture(branch, p).pending_damage.is_none());

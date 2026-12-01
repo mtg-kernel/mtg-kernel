@@ -5,6 +5,8 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{PlayerId, StackItemId};
 use crate::state::{GameState, StackItem, StackItemKind, Step};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -167,7 +169,8 @@ pub(crate) fn record_publication(state: &mut GameState, id: StackItemId) {
             .event_history
             .push(CommittedEvent::ExtraTurnOwnerPublishedV1 {
                 item: Box::new(item),
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 fn publication(state: &GameState, item: &StackItem) -> Result<usize, String> {
@@ -204,7 +207,8 @@ pub(crate) fn record_countered(state: &mut GameState, owner: Option<ResolutionOw
             .push(CommittedEvent::ExtraTurnOwnerRemovedV1 {
                 item: Box::new(owner.item),
                 outcome: RemovalV1::Countered,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 pub(crate) fn record_other_departure(state: &mut GameState, owner: Option<ResolutionOwnerV1>) {
@@ -215,7 +219,8 @@ pub(crate) fn record_other_departure(state: &mut GameState, owner: Option<Resolu
             .push(CommittedEvent::ExtraTurnOwnerRemovedV1 {
                 item: Box::new(owner.item),
                 outcome: RemovalV1::LeftStackWithoutResolving,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 
@@ -284,7 +289,8 @@ pub(crate) fn schedule_owned(
         .push(CommittedEvent::ExtraTurnOwnerRemovedV1 {
             item: Box::new(owner.item.clone()),
             outcome: RemovalV1::Resolved,
-        });
+        })
+        .defer_crossing_v1();
     if state.extra_turn_v1.is_none() {
         let initial = ExtraTurnStateV1 {
             occurrence: state.turn,
@@ -306,7 +312,8 @@ pub(crate) fn schedule_owned(
                 initial: initial.clone(),
                 round: state.turn,
                 active_player: state.active_player,
-            });
+            })
+            .defer_crossing_v1();
         state.extra_turn_v1 = Some(initial);
     }
     state
@@ -314,7 +321,8 @@ pub(crate) fn schedule_owned(
         .event_history
         .push(CommittedEvent::ExtraTurnScheduledV1 {
             item: Box::new(owner.item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     state
         .extra_turn_v1
         .as_mut()
@@ -396,7 +404,8 @@ pub(crate) fn begin_next_turn(state: &mut GameState) -> Result<bool, String> {
             after: after.clone(),
             round,
             active_player: player,
-        });
+        })
+        .defer_crossing_v1();
     state.extra_turn_v1 = Some(after);
     state.turn = round;
     state.active_player = player;

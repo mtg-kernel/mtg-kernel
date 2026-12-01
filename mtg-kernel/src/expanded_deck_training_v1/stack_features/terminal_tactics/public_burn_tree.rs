@@ -278,7 +278,7 @@ mod tests {
             }
         }
         state.players[own.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }

@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::linked_aura_operation_v1::{GeneralAnswerV36, GeneralChoiceV36, OperationV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -1118,7 +1120,8 @@ pub(crate) fn record(state: &mut GameState, journal: JournalV1) {
         .event_history
         .push(CommittedEvent::MeddlingMageEntryV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 /// [`record`] on a step-bound settlement path: the crossing, if this append

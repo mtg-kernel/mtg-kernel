@@ -1,6 +1,8 @@
 //! Native end-turn disposal and cleanup. A journal is a replayable outcome,
 //! never an instruction or a substitute for a live source contract.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,7 +156,8 @@ fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
                 operation,
                 output,
             }),
-        });
+        })
+        .defer_crossing_v1();
     // Disposal has removed the spell from the staged stack. Settle the
     // journal's charge while the original stack still identifies its source.
     if crate::step_bound_v1::carry_staged_work_v1(state, &mut prepared) {
@@ -550,6 +553,9 @@ fn dispose_stack(state: &mut GameState, item: &StackItem) -> Result<(), String> 
     }
     // A real end-turn resolution replaces any ordinary cleanup priority window.
     ordinary_cleanup_v1::replaced_by_time_stop(state)?;
+    if crossed(state) {
+        return Ok(());
+    }
     let disposal = u64::try_from(state.engine.event_history.len())
         .map_err(|_| "end-turn disposal index exceeds u64")?;
     state.engine.time_stop_v1 = StateV1(Some(CleanupV1 {

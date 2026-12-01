@@ -2,6 +2,8 @@ use super::*;
 use crate::ids::PlayerId;
 use crate::policy_observation_v6::tests::put;
 use crate::state::Zone;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn basic(actor: PlayerId, hidden: &str) -> crate::state::GameState {
     let mut state = crate::policy_observation_v6::tests::ready_state_with_turn_authority(actor);
@@ -165,11 +167,14 @@ mod printed {
         for _ in 0..80 {
             match next(state) {
                 Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
-                Decision::OrderTriggers { pending, .. } => {
-                    engine::step(state, Action::OrderTriggers((0..pending.len()).collect()))
-                        .unwrap()
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
                 }
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                    state,
+                    Action::OrderTriggers((0..pending.len()).collect()),
+                )
+                .unwrap(),
                 other => panic!("unexpected real resolution {other:?}"),
             }
         }
@@ -181,7 +186,7 @@ mod printed {
         assert!(
             matches!(next(state), Decision::CastSpellOrPass { player, .. } if player == caster)
         );
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
         assert!(state.engine.pending_cast.is_none());
         source
@@ -219,12 +224,16 @@ mod printed {
                 break;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::DeclareAttackers { .. } => {
-                    engine::step(&mut state, Action::DeclareAttackers(vec![])).unwrap()
+                    engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![]))
+                        .unwrap()
                 }
                 Decision::DeclareBlockers { .. } => {
-                    engine::step(&mut state, Action::DeclareBlockers(vec![])).unwrap()
+                    engine::issue_and_step_for_test(&mut state, Action::DeclareBlockers(vec![]))
+                        .unwrap()
                 }
                 other => panic!("unexpected ordinary turn {other:?}"),
             }
@@ -245,8 +254,10 @@ mod printed {
                 return (state, source, entrant);
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
-                Decision::OrderTriggers { pending, .. } => engine::step(
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                     &mut state,
                     Action::OrderTriggers((0..pending.len()).collect()),
                 )
@@ -418,7 +429,11 @@ mod printed {
                     }
                     1 => {
                         let event = corrupted.engine.event_history[index].clone();
-                        corrupted.engine.event_history.push(event);
+                        corrupted
+                            .engine
+                            .event_history
+                            .push(event)
+                            .defer_crossing_v1();
                     }
                     2 => {
                         let CommittedEvent::AuthorityEntryPublicFactsV1 { capture } =
@@ -456,7 +471,7 @@ mod printed {
                     1
                 )
                 .is_err());
-                assert!(engine::step(&mut corrupted, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut corrupted, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&corrupted).unwrap(), before);
                 let session = FastActorSessionV1::from_authority_v17_fixture_state(corrupted);
                 assert!(matches!(
@@ -592,7 +607,7 @@ mod printed {
                     1
                 )
                 .is_err());
-                assert!(engine::step(&mut probe, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut probe, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&probe).unwrap(), before);
             }
         }
@@ -625,7 +640,7 @@ mod printed {
                 1
             )
             .is_err());
-            assert!(engine::step(&mut replayed, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut replayed, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&replayed).unwrap(), before);
         }
     }

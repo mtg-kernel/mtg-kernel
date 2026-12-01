@@ -220,6 +220,15 @@ fn full_pool_courtyard_root_replays_from_paired_sampled_origins_both_seats() {
             assert_eq!(state.objects.get(source).card_def, courtyard);
             state.objects.get_mut(source).zone = Zone::Hand;
             player.hand.push(source);
+            // The land play answers a priority window the driver genuinely
+            // issued: that issuance stays with the world the checkpoint's
+            // origin is copied from, and a sampled replay of that origin
+            // must still accept the Courtyard's own type answer.
+            assert!(matches!(
+                paid::next(&mut state),
+                crate::engine::Decision::CastSpellOrPass { player, land_drops, .. }
+                    if player == actor && land_drops.contains(&source)
+            ));
             paid::action(&mut state, Action::PlayLand(source));
             let native = FastActorSessionV1::from_kaito_v75_fixture_state_scoped(
                 state,
@@ -312,8 +321,14 @@ fn closed_list_v3_paid_partial_roots_ignore_hidden_composition_both_seats() {
                 // checkpoint. Editing only one side of that receipt is tampering.
                 let mut paired = state.clone();
                 change_opponent_unknown_cards(&mut paired, actor);
-                paid::action(&mut state, crate::engine::Action::PlayLand(land));
-                paid::action(&mut paired, crate::engine::Action::PlayLand(land));
+                for world in [&mut state, &mut paired] {
+                    assert!(matches!(
+                        paid::next(world),
+                        crate::engine::Decision::CastSpellOrPass { land_drops, .. }
+                            if land_drops.contains(&land)
+                    ));
+                    paid::action(world, crate::engine::Action::PlayLand(land));
+                }
                 Some(paired)
             } else {
                 let cost = usize::from(definition.cost.generic) + definition.cost.pips.len();

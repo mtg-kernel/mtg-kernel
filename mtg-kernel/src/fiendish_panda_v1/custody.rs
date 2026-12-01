@@ -2,6 +2,8 @@
 use super::*;
 use crate::event_history_v1::EventKindV1;
 use crate::state::{GameObject, StackItem, StackItemKind, StackStateV4, StackTargetContractV4};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,7 +102,8 @@ fn append(state: &mut GameState, journal: JournalV1) -> Result<u64, String> {
         .event_history
         .push(CommittedEvent::FiendishPandaJournalV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
     Ok(index)
 }
 fn journal(state: &GameState, index: u64) -> Result<&JournalV1, String> {
@@ -590,7 +593,8 @@ fn validate_operation(state: &GameState, operation: u64) -> Result<(), String> {
     replay
         .engine
         .event_history
-        .push(state.engine.event_history[*input as usize].clone());
+        .push(state.engine.event_history[*input as usize].clone())
+        .defer_crossing_v1();
     crate::linked_aura_operation_v1::with_panda_replay_borrow_v1(
         &mut replay,
         item,

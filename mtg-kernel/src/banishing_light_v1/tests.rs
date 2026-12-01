@@ -9,6 +9,8 @@ use crate::engine::{self, Action, Decision};
 use crate::event::{self, ProposedEvent};
 use crate::ids::PlayerId;
 use crate::state::{GameObject, ObjectStateV4, Step, Target};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn put(state: &mut GameState, owner: PlayerId, name: &str, zone: Zone) -> ObjectId {
     let card_def = card_id_by_name(name).expect("genuine future registration required");
@@ -315,7 +317,11 @@ fn step_bound_linked_host_answer_uses_the_live_budget_after_restore() {
     let actor = PlayerId::P0;
     let (mut original, source, aura, host) = linked_aura(actor);
     for _ in 0..12 {
-        original.engine.event_history.note_step_v1();
+        original
+            .engine
+            .event_history
+            .note_step_v1()
+            .defer_crossing_v1();
     }
     event::propose_and_commit(
         &mut original,
@@ -331,23 +337,31 @@ fn step_bound_linked_host_answer_uses_the_live_budget_after_restore() {
         Decision::ChooseEffectTargets { source, .. } if source == aura)
     );
     let validation_steps = steps_since_decision_v1(&validated);
-    let mut measured = replay(&original);
+    // In process the issued answer pays its own validation and
+    // application. Restored, it is a legacy checkpoint and first pays the
+    // driver's reissue of its decision (charged once, before admission).
+    let mut measured = original.clone();
     engine::step(&mut measured, action.clone()).unwrap();
     let answer_steps = steps_since_decision_v1(&measured);
     assert!((1..answer_steps).contains(&validation_steps));
     let application_steps = answer_steps - validation_steps;
+    let mut reissue = replay(&original);
+    engine::advance_until_decision_in_driver_v1(&mut reissue);
+    let reissue_steps = steps_since_decision_v1(&reissue);
+    assert!(reissue_steps >= 1);
     for restored in [false, true] {
         let at_boundary = if restored {
             replay(&original)
         } else {
             original.clone()
         };
+        let steps = answer_steps + if restored { reissue_steps } else { 0 };
         let mut allowed = at_boundary.clone();
-        with_bound_v1(answer_steps, || {
+        with_bound_v1(steps, || {
             engine::step(&mut allowed, action.clone()).unwrap()
         });
         assert_eq!(allowed, measured);
-        assert_eq!(steps_since_decision_v1(&allowed), answer_steps);
+        assert_eq!(steps_since_decision_v1(&allowed), steps);
         assert_eq!(
             allowed.objects.get(aura).v4.attached_to.unwrap().object,
             host
@@ -360,7 +374,11 @@ fn step_bound_linked_host_answer_uses_the_live_budget_after_restore() {
         for prior_steps in [0, bound - validation_steps + 1] {
             let mut exceeded = at_boundary.clone();
             for _ in 0..prior_steps {
-                exceeded.engine.event_history.note_step_v1();
+                exceeded
+                    .engine
+                    .event_history
+                    .note_step_v1()
+                    .defer_crossing_v1();
             }
             with_bound_v1(bound, || {
                 engine::step(&mut exceeded, action.clone()).unwrap();
@@ -397,56 +415,99 @@ fn step_bound_linked_host_rejects_invalid_answers_without_spending_the_interval(
     let answer_steps = steps_since_decision_v1(&control);
     assert!((1..STEP_BOUND_V1).contains(&answer_steps));
 
-    // This is an offered target, but the captured world no longer matches.
-    // Refusing after the replay must also roll its meter back.
+    let mut reissue = replay(&original);
+    engine::advance_until_decision_in_driver_v1(&mut reissue);
+    let reissue_steps = steps_since_decision_v1(&reissue);
+    assert!((1..answer_steps).contains(&reissue_steps));
+
+    // An offered target, but the captured world no longer matches, and the
+    // restore lost the in-process evidence: the reissue's validation
+    // refuses the checkpoint, so nothing is admitted. That reissue is the
+    // driver's work and is charged once; a repeated answer charges nothing.
     let mut changed = replay(&original);
     changed.players[actor.index()].life += 1;
+    let altered = changed.clone();
     assert!(engine::step(&mut changed, legal.clone()).is_err());
-    assert_eq!(steps_since_decision_v1(&changed), 0);
+    let charged = steps_since_decision_v1(&changed);
+    assert!(charged >= 1);
     assert!(changed.engine.halted.is_none());
+    assert_eq!(changed, altered);
+    assert!(engine::step(&mut changed, legal.clone()).is_err());
+    assert_eq!(steps_since_decision_v1(&changed), charged);
+    assert_eq!(changed, altered);
 
-    for checkpoint in [original.clone(), replay(&original)] {
-        for prior_steps in [
-            STEP_BOUND_V1 - answer_steps,
-            STEP_BOUND_V1 + 1 - answer_steps,
-            STEP_BOUND_V1,
-        ] {
-            let mut branch = checkpoint.clone();
-            for _ in 0..prior_steps {
-                branch.engine.event_history.note_step_v1();
+    let invalid_answers = [
+        Action::Pass,
+        Action::FinishEffectSelection,
+        Action::ChooseEffectOption(0),
+        Action::ChooseEffectTarget(Target::Object(source)),
+    ];
+    // In process: unissued answers never charge or change anything, at any
+    // budget; the issued answer fits exactly or crosses.
+    for prior_steps in [
+        STEP_BOUND_V1 - answer_steps,
+        STEP_BOUND_V1 + 1 - answer_steps,
+        STEP_BOUND_V1,
+    ] {
+        let mut branch = original.clone();
+        set_prior_steps(&mut branch, prior_steps);
+        let budget = branch.engine.event_history.step_budget_v1();
+        for _ in 0..=answer_steps {
+            for invalid in invalid_answers.clone() {
+                assert!(engine::step(&mut branch, invalid).is_err());
+                assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
+                assert_eq!(branch, original);
             }
-            let budget = branch.engine.event_history.step_budget_v1();
-            for _ in 0..=answer_steps {
-                for invalid in [
-                    Action::Pass,
-                    Action::FinishEffectSelection,
-                    Action::ChooseEffectOption(0),
-                    Action::ChooseEffectTarget(Target::Object(source)),
-                ] {
-                    assert!(engine::step(&mut branch, invalid).is_err());
-                    assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
-                    assert_eq!(branch, checkpoint);
-                }
-            }
-
-            engine::step(&mut branch, legal.clone()).unwrap();
-            if prior_steps + answer_steps == STEP_BOUND_V1 {
-                assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1);
-                assert_eq!(branch, control);
+        }
+        engine::step(&mut branch, legal.clone()).unwrap();
+        if prior_steps + answer_steps == STEP_BOUND_V1 {
+            assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1);
+            assert_eq!(branch, control);
+        } else {
+            if prior_steps == STEP_BOUND_V1 {
+                assert_eq!(branch.objects.get(aura).zone, Zone::Exile);
             } else {
-                if prior_steps == STEP_BOUND_V1 {
-                    assert_eq!(branch.objects.get(aura).zone, Zone::Exile);
-                } else {
-                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
-                }
-                assert!(matches!(
-                    engine::advance_until_decision(&mut branch),
-                    Decision::Halted {
-                        mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
-                        ..
-                    }
-                ));
+                assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
             }
+            assert_bound_halt(&mut branch);
+        }
+    }
+    // Restored: the first answer, offered or not, pays the reissue; after
+    // it, unissued answers charge nothing and the issued one runs as in
+    // process. At the bound the reissue itself is the crossing.
+    for prior_steps in [
+        STEP_BOUND_V1 - reissue_steps - answer_steps,
+        STEP_BOUND_V1 + 1 - reissue_steps - answer_steps,
+        STEP_BOUND_V1,
+    ] {
+        let restored = replay(&original);
+        let mut branch = restored.clone();
+        set_prior_steps(&mut branch, prior_steps);
+        if prior_steps == STEP_BOUND_V1 {
+            engine::step(&mut branch, Action::Pass).unwrap();
+            assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+            assert_eq!(branch.objects.get(aura).zone, Zone::Exile);
+            assert_bound_halt(&mut branch);
+            continue;
+        }
+        assert!(engine::step(&mut branch, Action::Pass).is_err());
+        let budget = branch.engine.event_history.step_budget_v1();
+        assert_eq!(budget.steps, prior_steps + reissue_steps);
+        assert_eq!(branch, restored);
+        for _ in 0..=answer_steps {
+            for invalid in invalid_answers.clone() {
+                assert!(engine::step(&mut branch, invalid).is_err());
+                assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
+                assert_eq!(branch, restored);
+            }
+        }
+        engine::step(&mut branch, legal.clone()).unwrap();
+        if prior_steps + reissue_steps + answer_steps == STEP_BOUND_V1 {
+            assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1);
+            assert_eq!(branch, control);
+        } else {
+            assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+            assert_bound_halt(&mut branch);
         }
     }
 }
@@ -1456,7 +1517,7 @@ fn actual_printed_cast_and_etb_meaning_public_binding_both_seats() {
         let source = put(&mut state, actor, "Banishing Light", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
         for _ in 0..12 {
             match next(&mut state) {
@@ -1561,7 +1622,7 @@ fn origin_digest_v2_ignores_the_chain_cache_and_binds_the_history() {
     assert_eq!(digests(&replay(&state)), (v1, warm.clone()));
     let mut appended = state.clone();
     let last = appended.engine.event_history.last().unwrap().clone();
-    appended.engine.event_history.push(last);
+    appended.engine.event_history.push(last).defer_crossing_v1();
     let extended = digests(&appended).1;
     assert_ne!(extended, warm);
     assert_eq!(digests(&replay(&appended)).1, extended);
@@ -1586,4 +1647,272 @@ fn origin_digest_v2_ignores_the_chain_cache_and_binds_the_history() {
     let mut moved = state.clone();
     moved.turn += 1;
     assert_ne!(digests(&moved).1, warm);
+}
+
+/// With a live exile link every fresh answer is a linked operation whose
+/// start append is its first charge, before the native step validates the
+/// answer. Exact membership refuses an unissued attacker declaration,
+/// blocker assignment or trigger order before that charge, at the bound
+/// included, with the world, meter and receipts untouched; the issued
+/// answers are admitted and their start append is the crossing.
+#[test]
+fn step_bound_unissued_combat_and_order_answers_are_refused_before_the_operation_start() {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    fn refused_untouched(state: &GameState, action: Action) {
+        let mut branch = state.clone();
+        let budget = branch.engine.event_history.step_budget_v1();
+        let refusal = engine::step(&mut branch, action.clone()).unwrap_err();
+        assert!(
+            refusal.starts_with("answer is outside the decision the driver issued"),
+            "{action:?}: {refusal}"
+        );
+        assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
+        assert!(branch.engine.halted.is_none());
+        assert_eq!(&branch, state);
+    }
+
+    fn crosses_at_its_start_append(state: &GameState, action: Action) {
+        let mut branch = state.clone();
+        set_prior_steps(&mut branch, STEP_BOUND_V1);
+        engine::step(&mut branch, action).unwrap();
+        assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+        assert_bound_halt(&mut branch);
+    }
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, _source, aura, host) = linked_aura(actor);
+        assert_eq!(state.objects.get(aura).zone, Zone::Exile);
+        let first = put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
+        let second = put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
+        let bolt = state.players[actor.index()]
+            .hand
+            .iter()
+            .copied()
+            .find(|&card| state.objects.get(card).name == "Lightning Bolt")
+            .unwrap();
+
+        // Two Guttersnipe triggers of one controller need an order.
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+        let order = loop {
+            match next(&mut state) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    let target = Target::Player(actor.opponent());
+                    assert!(legal_targets.contains(&target));
+                    engine::step(&mut state, Action::ChooseTarget(target)).unwrap();
+                }
+                decision @ Decision::OrderTriggers { .. } => break decision,
+                other => panic!("expected the Guttersnipe order, got {other:?}"),
+            }
+        };
+        let Decision::OrderTriggers { pending, .. } = &order else {
+            unreachable!()
+        };
+        assert_eq!(pending.len(), 2);
+        for prior_steps in [0, STEP_BOUND_V1] {
+            let mut at_boundary = state.clone();
+            set_prior_steps(&mut at_boundary, prior_steps);
+            for unissued in [
+                Action::OrderTriggers(vec![0, 0]),
+                Action::OrderTriggers(vec![1]),
+                Action::OrderTriggers(vec![0, 1, 2]),
+                Action::Pass,
+            ] {
+                refused_untouched(&at_boundary, unissued);
+            }
+        }
+        crosses_at_its_start_append(&state, Action::OrderTriggers(vec![1, 0]));
+        engine::step(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
+
+        // Resolve the stack, then reach the actor's attack declaration.
+        let attack = loop {
+            match next(&mut state) {
+                decision @ Decision::DeclareAttackers { .. } => break decision,
+                Decision::CastSpellOrPass { .. } => {
+                    engine::step(&mut state, Action::Pass).unwrap();
+                }
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    let target = Target::Player(actor.opponent());
+                    assert!(legal_targets.contains(&target));
+                    engine::step(&mut state, Action::ChooseTarget(target)).unwrap();
+                }
+                other => panic!("expected the attack declaration, got {other:?}"),
+            }
+        };
+        let Decision::DeclareAttackers { eligible, .. } = &attack else {
+            unreachable!()
+        };
+        assert!(eligible.contains(&first) && eligible.contains(&second));
+        for prior_steps in [0, STEP_BOUND_V1] {
+            let mut at_boundary = state.clone();
+            set_prior_steps(&mut at_boundary, prior_steps);
+            for unissued in [
+                Action::DeclareAttackers(vec![first, first]),
+                Action::DeclareAttackers(vec![first, host]),
+                Action::Pass,
+            ] {
+                refused_untouched(&at_boundary, unissued);
+            }
+        }
+        crosses_at_its_start_append(&state, Action::DeclareAttackers(vec![first, second]));
+        engine::step(&mut state, Action::DeclareAttackers(vec![first, second])).unwrap();
+
+        // The defender's blocks: the host can block one Guttersnipe once.
+        let blocks = loop {
+            match next(&mut state) {
+                decision @ Decision::DeclareBlockers { .. } => break decision,
+                Decision::CastSpellOrPass { .. } => {
+                    engine::step(&mut state, Action::Pass).unwrap();
+                }
+                other => panic!("expected the block declaration, got {other:?}"),
+            }
+        };
+        let Decision::DeclareBlockers { legal_blockers, .. } = &blocks else {
+            unreachable!()
+        };
+        assert!(legal_blockers
+            .iter()
+            .any(|(attacker, blockers)| *attacker == first && blockers.contains(&host)));
+        for prior_steps in [0, STEP_BOUND_V1] {
+            let mut at_boundary = state.clone();
+            set_prior_steps(&mut at_boundary, prior_steps);
+            for unissued in [
+                Action::DeclareBlockers(vec![(host, first), (host, second)]),
+                Action::DeclareBlockers(vec![(second, first)]),
+                Action::DeclareBlockers(vec![(host, host)]),
+                Action::DeclareAttackers(Vec::new()),
+            ] {
+                refused_untouched(&at_boundary, unissued);
+            }
+        }
+        crosses_at_its_start_append(&state, Action::DeclareBlockers(vec![(host, first)]));
+    }
+}
+
+/// A restored linked checkpoint is a legacy checkpoint: its answer first
+/// reissues the decision through the metered driver, whose validation
+/// is charged to the interval. A budget the answer alone fits in therefore
+/// crosses with the reissue, at the reissue's own operation.
+#[test]
+fn step_bound_restored_linked_checkpoint_charges_its_reissue() {
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+    let actor = PlayerId::P0;
+    let (mut original, source, aura, host) = linked_aura(actor);
+    event::propose_and_commit(
+        &mut original,
+        ProposedEvent::zone_change(source, Zone::Hand),
+    );
+    assert_owner_choice(&mut original, actor.opponent(), aura, host);
+    let action = Action::ChooseEffectTarget(Target::Object(host));
+    let mut control = original.clone();
+    engine::step(&mut control, action.clone()).unwrap();
+    let answer_steps = steps_since_decision_v1(&control);
+    let mut reissue = replay(&original);
+    let reissued = engine::advance_until_decision_in_driver_v1(&mut reissue);
+    assert!(matches!(reissued, Decision::ChooseEffectTargets { .. }));
+    let reissue_steps = steps_since_decision_v1(&reissue);
+    assert!(reissue_steps >= 1);
+
+    // In process the answer alone fits exactly.
+    let mut fits = original.clone();
+    set_prior_steps(&mut fits, STEP_BOUND_V1 - answer_steps);
+    engine::step(&mut fits, action.clone()).unwrap();
+    assert_eq!(steps_since_decision_v1(&fits), STEP_BOUND_V1);
+    assert!(fits.engine.halted.is_none());
+
+    // Restored, the same budget pays the reissue first and crosses.
+    let mut restored = replay(&original);
+    set_prior_steps(&mut restored, STEP_BOUND_V1 - answer_steps);
+    engine::step(&mut restored, action).unwrap();
+    assert!(steps_since_decision_v1(&restored) > STEP_BOUND_V1);
+    assert_bound_halt(&mut restored);
+}
+
+/// The crossing sweep over games with a live exile link, where every fresh
+/// answer is a linked operation (start receipt, capture, owner choice,
+/// checkpoint, replay, completion journals): each charge of each interval,
+/// made the crossing, ends that interval there.
+#[test]
+fn step_bound_every_charge_of_linked_games_ends_its_interval_at_the_crossing() {
+    let mut swept = 0;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for seed in 0..3u64 {
+            let (mut state, _source, _aura, _host) = linked_aura(actor);
+            put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Llanowar Elves",
+                Zone::Battlefield,
+            );
+            for player in [actor, actor.opponent()] {
+                put(&mut state, player, "Lightning Bolt", Zone::Hand);
+                put(&mut state, player, "Mountain", Zone::Battlefield);
+            }
+            let (count, found) = crate::step_bound_v1::sweep_v1::sweep(state, 40, seed);
+            swept += count;
+            late.extend(found);
+        }
+    }
+    assert!(swept > 100, "{swept}");
+    assert!(
+        late.is_empty(),
+        "{} late: {:?}",
+        late.len(),
+        late.iter().take(5).collect::<Vec<_>>()
+    );
+}
+
+/// The crossing sweep over the departure of a live exile link's source and
+/// the owner's host answer that follows: capture, owner choice, checkpoint,
+/// then the answer's replay, return batch and receipts. Every charge of each
+/// interval, made the crossing, ends that interval there.
+#[test]
+fn step_bound_every_charge_of_a_linked_source_departure_ends_its_interval_at_the_crossing() {
+    use crate::step_bound_v1::{take_driver_counts_v1, with_bound_v1};
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (original, source, aura, host) = linked_aura(actor);
+        let depart = |world: &mut GameState| {
+            event::propose_and_commit(world, ProposedEvent::zone_change(source, Zone::Hand));
+            engine::advance_until_decision(world)
+        };
+        let mut chosen = original.clone();
+        take_driver_counts_v1();
+        assert!(
+            matches!(depart(&mut chosen), Decision::ChooseEffectTargets { source, .. }
+            if source == aura)
+        );
+        let departure_cost = take_driver_counts_v1().into_iter().sum::<u64>();
+        assert!(departure_cost > 2);
+        for k in 1..=departure_cost {
+            let mut branch = original.clone();
+            with_bound_v1(k - 1, || {
+                take_driver_counts_v1();
+                depart(&mut branch);
+                let ended = take_driver_counts_v1().into_iter().sum::<u64>();
+                assert_eq!(ended, k, "departure crossing at charge {k} ran on");
+            });
+        }
+        let answer = Action::ChooseEffectTarget(Target::Object(host));
+        let mut answered = chosen.clone();
+        take_driver_counts_v1();
+        engine::step(&mut answered, answer.clone()).unwrap();
+        engine::advance_until_decision(&mut answered);
+        let answer_cost = take_driver_counts_v1().into_iter().sum::<u64>();
+        assert!(answer_cost > 2);
+        for k in 1..=answer_cost {
+            let mut branch = chosen.clone();
+            with_bound_v1(k - 1, || {
+                take_driver_counts_v1();
+                let _ = engine::step(&mut branch, answer.clone());
+                engine::advance_until_decision(&mut branch);
+                let ended = take_driver_counts_v1().into_iter().sum::<u64>();
+                assert_eq!(ended, k, "answer crossing at charge {k} ran on");
+            });
+        }
+    }
 }

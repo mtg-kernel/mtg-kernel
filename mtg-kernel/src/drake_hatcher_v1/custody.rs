@@ -1,6 +1,8 @@
 //! Private ownership for genuine combat captures and paid Drake activations.
 //! Whole enclosing operations are replayed, including all prior family history.
 use super::SourceCounterKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{CostComponent, TargetSpec, CARD_DEFS},
     effect::{EffectOp, ExecCtx},
@@ -792,13 +794,15 @@ pub(crate) fn check_logical_world_prefix_for_test(state: &GameState) {
     // A later suffix must neither enter the restored original nor prevent a
     // valid bounded restore. Exact bytes cover all other retained checkpoints.
     let mut extended = history.clone();
-    extended.push(
-        history
-            .iter()
-            .find(|e| journal(e).is_none())
-            .unwrap()
-            .clone(),
-    );
+    extended
+        .push(
+            history
+                .iter()
+                .find(|e| journal(e).is_none())
+                .unwrap()
+                .clone(),
+        )
+        .defer_crossing_v1();
     let bounded = restore_world(&saved, &extended, history.len()).unwrap();
     assert_eq!(bounded, state);
     assert_eq!(
@@ -903,7 +907,11 @@ fn check_checkpoint_serde_for_test(state: &GameState, first: usize) {
             },
         }),
     };
-    unproved.engine.event_history.push(row.clone());
+    unproved
+        .engine
+        .event_history
+        .push(row.clone())
+        .defer_crossing_v1();
     let shared_history = unproved.engine.event_history.clone();
     *inner_history(&mut unproved) = shared_history;
     let compacted = world_serde_v1::checkpoint_value(&unproved).unwrap();
@@ -1018,7 +1026,8 @@ fn emit(state: &mut GameState, value: JournalV1) -> Result<u64, String> {
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: Arc::new(RecordV1 { index, value }),
-        });
+        })
+        .defer_crossing_v1();
     state.engine.drake_ledger_v1.issued = next;
     Ok(index)
 }
@@ -2062,7 +2071,8 @@ pub(crate) fn enclose(
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: Arc::new(record),
-        });
+        })
+        .defer_crossing_v1();
     output.engine.drake_ledger_v1.issued = count;
     Ok(())
 }

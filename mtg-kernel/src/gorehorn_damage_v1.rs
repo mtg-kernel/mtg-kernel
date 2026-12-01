@@ -8,6 +8,8 @@ use crate::state::{
     AbilitySourceContractV4, AttackDeclarationTurnV1, GameObject, GameState, StackItem,
     StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DepartureV1 {
@@ -287,7 +289,8 @@ pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
                 snapshot,
                 facts,
             }),
-        });
+        })
+        .defer_crossing_v1();
 }
 pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), String> {
     let row = state
@@ -327,7 +330,8 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
         .event_history
         .push(CommittedEvent::GorehornPublishedV1 {
             publication: Box::new(PublicationV1 { index, item }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 fn publication(state: &GameState, id: StackItemId) -> Result<&PublicationV1, String> {
@@ -744,7 +748,8 @@ fn record_preparation(
                 departure,
                 snapshot,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(index)
 }
 fn record_operation(
@@ -779,7 +784,8 @@ fn record_operation(
                 raid_result: result,
                 damage_operation,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn record_removed(

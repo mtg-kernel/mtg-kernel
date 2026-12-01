@@ -2,6 +2,8 @@
 //! History is the existing native mutable-world authority, not an external capability.
 use super::*;
 use crate::state::{AbilitySourceContractV4, SpellCastRouteV4};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,7 +49,8 @@ fn append(state: &mut GameState, journal: JournalV1) -> u64 {
     state
         .engine
         .event_history
-        .push(event::CommittedEvent::SphinxLoreV1 { journal });
+        .push(event::CommittedEvent::SphinxLoreV1 { journal })
+        .defer_crossing_v1();
     index
 }
 pub(crate) fn marker() -> EffectOp {
@@ -83,7 +86,11 @@ pub(crate) fn record_attack(state: &mut GameState, id: ObjectId) {
         turn: state.turn_key_v1(),
     };
     let event = event::CommittedEvent::SphinxLoreV1 { journal };
-    state.engine.event_history.push(event.clone());
+    state
+        .engine
+        .event_history
+        .push(event.clone())
+        .defer_crossing_v1();
     state.engine.event_log.push(event);
 }
 pub(crate) fn source_at(state: &GameState, index: u64) -> Result<AbilitySourceContractV4, String> {

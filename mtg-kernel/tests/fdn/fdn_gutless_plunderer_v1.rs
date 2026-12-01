@@ -613,7 +613,7 @@ fn manufactured_closed_boundary_cannot_skip_the_actual_private_graveyard_operati
         forged.previous_history_index = Some(last.history_index);
         forged.ordinal += 1;
         forged.pending = None;
-        corrupt
+        let _ = corrupt
             .engine
             .event_history
             .push(event::CommittedEvent::SquadRallierResolutionBoundaryV1 { receipt: forged });

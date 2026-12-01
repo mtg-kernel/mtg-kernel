@@ -2,6 +2,8 @@
 //! All source fixtures remain uncompiled/unrun; no complete consumer admission.
 use super::*;
 use crate::engine::{EffectDuration, UntilEndOfTurnEffect};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{card_def, event::CommittedEvent as E, ids::StackItemId, state::StackItemKind};
 use serde::{Deserialize, Serialize};
 // This source is intentionally independent of Kaito, Bane of Nightmares.
@@ -324,9 +326,13 @@ fn rows(state: &GameState) -> impl DoubleEndedIterator<Item = (usize, &JournalV7
         })
 }
 fn append(state: &mut GameState, journal: JournalV75) {
-    state.engine.event_history.push(E::KaitoCunningV75 {
-        journal: Box::new(journal),
-    });
+    state
+        .engine
+        .event_history
+        .push(E::KaitoCunningV75 {
+            journal: Box::new(journal),
+        })
+        .defer_crossing_v1();
 }
 fn at(state: &GameState, i: u64) -> Result<&JournalV75, String> {
     match usize::try_from(i)
@@ -936,7 +942,11 @@ impl WaveV75 {
             let event = E::KaitoCunningV75 {
                 journal: Box::new(journal),
             };
-            state.engine.event_history.push(event.clone());
+            state
+                .engine
+                .event_history
+                .push(event.clone())
+                .defer_crossing_v1();
             state.engine.event_log.push(event);
         }
         Ok(())
@@ -944,7 +954,12 @@ impl WaveV75 {
 }
 // A raw is_combat proposal cannot bind a trigger. Only the genuine engine
 // combat-wave finish calls this function, before trigger collection/priority.
-pub(crate) fn bind_wave(state: &mut GameState, start: usize) -> Result<(), String> {
+/// Binds each combat capture of the wave. A crossing at one binding stops
+/// the wave at once: no further binding receipt or scan runs.
+pub(crate) fn bind_wave(
+    state: &mut GameState,
+    start: usize,
+) -> Result<(), crate::step_bound_v1::StopV1> {
     let events = state
         .engine
         .event_log
@@ -984,9 +999,16 @@ pub(crate) fn bind_wave(state: &mut GameState, start: usize) -> Result<(), Strin
         }
         bound.push((*index, capture.clone()));
     }
-    for (capture, original) in bound {
-        append(state, JournalV75::Bound { capture, original });
-    }
+    state
+        .engine
+        .event_history
+        .try_extend(
+            bound
+                .into_iter()
+                .map(|(capture, original)| E::KaitoCunningV75 {
+                    journal: Box::new(JournalV75::Bound { capture, original }),
+                }),
+        )?;
     Ok(())
 }
 pub(crate) fn archived_sources_v1(event: &E) -> Vec<AbilitySourceContractV4> {
@@ -1043,7 +1065,11 @@ pub(crate) fn record_cast(state: &mut GameState, cast: usize) -> Result<(), Stri
                 spell: Box::new(item.clone()),
             }),
         };
-        state.engine.event_history.push(e.clone());
+        state
+            .engine
+            .event_history
+            .push(e.clone())
+            .defer_crossing_v1();
         state.engine.event_log.push(e);
     }
     Ok(())

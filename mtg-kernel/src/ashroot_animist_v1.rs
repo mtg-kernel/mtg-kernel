@@ -9,6 +9,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn root() -> EffectOp {
     EffectOp::BindAshrootAttackBoostV1
@@ -120,7 +122,8 @@ fn record(state: &mut GameState, source: ObjectLinkV4, owner: PlayerId, power: i
             source,
             owner,
             power,
-        });
+        })
+        .defer_crossing_v1();
 }
 pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
     before_departure_with_power(state, id, None);

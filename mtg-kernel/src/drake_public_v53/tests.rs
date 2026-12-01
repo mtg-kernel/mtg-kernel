@@ -13,13 +13,15 @@ fn restore(state: &GameState) -> GameState {
 fn finish(state: &mut GameState) {
     for _ in 0..64 {
         match engine::advance_until_decision(state) {
-            Decision::OrderTriggers { pending, .. } => engine::step(
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                 state,
                 Action::OrderTriggers((0..pending.len()).rev().collect()),
             )
             .unwrap(),
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             other => panic!("genuine V53 stack: {other:?}"),
         }
     }
@@ -50,7 +52,7 @@ fn paid(actor: PlayerId, hidden: bool) -> (GameState, ObjectId) {
     let drake = put(&mut state, actor, "Drake Hatcher", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(drake)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(drake)).unwrap();
     finish(&mut state);
     assert_eq!(state.objects.get(drake).zone, Zone::Battlefield);
     assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
@@ -261,7 +263,7 @@ fn actual_paid_prowess_current_temporary_form_final_damage_activation_restore_an
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
         state.priority_player = actor;
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         finish(&mut state);
         let facts = checked(&state);
         assert_eq!(
@@ -319,7 +321,7 @@ fn actual_paid_prowess_current_temporary_form_final_damage_activation_restore_an
             }
         );
         state.priority_player = actor;
-        engine::step(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
         let _ = engine::advance_until_decision(&mut state);
         let paid = checked(&state);
         assert_eq!(paid.activations.len(), 1);
@@ -450,7 +452,7 @@ fn original_source_controller_and_new_incarnation_are_distinct_both_seats() {
         );
         assert_eq!(card(&facts, drake).counters.incubation, 3);
         state.priority_player = actor.opponent();
-        engine::step(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
         let _ = engine::advance_until_decision(&mut state);
         crate::standard_cards_v1::gain_control(&mut state, drake, actor);
         finish(&mut state);
@@ -731,13 +733,17 @@ fn actual_combat_zero_prevention_block_suppression_and_strike_waves_both_seats()
                 }
                 match decision {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     Decision::DeclareAttackers { .. } => {
-                        engine::step(&mut state, Action::DeclareAttackers(vec![drake])).unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut state,
+                            Action::DeclareAttackers(vec![drake]),
+                        )
+                        .unwrap();
                         attacked = true;
                     }
-                    Decision::DeclareBlockers { .. } => engine::step(
+                    Decision::DeclareBlockers { .. } => engine::issue_and_step_for_test(
                         &mut state,
                         Action::DeclareBlockers(if mode == 1 {
                             vec![(blocker, drake)]

@@ -3,6 +3,8 @@ use super::*;
 use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::state::{AbilitySourceContractV4, GameObject, Step};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -146,7 +148,8 @@ pub(crate) fn begin_resolution(state: &mut GameState) -> Result<(), String> {
             timestamp: state.engine.next_effect_timestamp,
             turn: state.turn,
             active_player: state.active_player,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -211,7 +214,8 @@ pub(super) fn install(state: &mut GameState, ctx: &ExecCtx, object: ObjectId, ti
         .event_history
         .push(CommittedEvent::TemporaryControlInstalledV1 {
             installation: Box::new(capture),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 /// Only actual Cleanup calls this function, before removing any active row.
@@ -248,7 +252,8 @@ pub(super) fn expire(state: &mut GameState) {
             turn: state.turn,
             active_player: state.active_player,
             installations: installations.clone(),
-        });
+        })
+        .defer_crossing_v1();
     for installation_history_index in installations {
         state
             .engine
@@ -256,7 +261,8 @@ pub(super) fn expire(state: &mut GameState) {
             .push(CommittedEvent::TemporaryControlExpiredV1 {
                 installation_history_index,
                 cleanup_history_index,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 

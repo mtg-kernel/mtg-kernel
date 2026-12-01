@@ -2,6 +2,8 @@
 //! Pinned Mage a5c90fe180021e70e2a644ade00eeab07f857a40,
 //! Mage.Sets/src/mage/cards/c/ChandraFlameshaper.java. No consumer admission.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{card_def, event::CommittedEvent as E, ids::StackItemId};
 use serde::{Deserialize, Serialize};
 #[path = "chandra_flameshaper_public_v74.rs"]
@@ -241,9 +243,13 @@ fn rows(state: &GameState) -> impl Iterator<Item = (usize, &JournalV74)> {
         })
 }
 fn append(state: &mut GameState, journal: JournalV74) {
-    state.engine.event_history.push(E::ChandraFlameshaperV74 {
-        journal: Box::new(journal),
-    });
+    state
+        .engine
+        .event_history
+        .push(E::ChandraFlameshaperV74 {
+            journal: Box::new(journal),
+        })
+        .defer_crossing_v1();
 }
 fn at(state: &GameState, index: u64) -> Result<&JournalV74, String> {
     match usize::try_from(index)

@@ -6,6 +6,8 @@ use crate::card_def::CARD_DEFS;
 use crate::event::CommittedEvent;
 use crate::ids::PlayerId;
 use crate::state::{GameState, LifeLossTurnV1};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -26,7 +28,8 @@ fn begin_turn(state: &mut GameState) {
         .push(CommittedEvent::LifeLossTurnBeganV1 {
             turn: state.turn_key_v1(),
             active_player: state.active_player,
-        });
+        })
+        .defer_crossing_v1();
     state.life_loss_turn_v1 = Some(LifeLossTurnV1 {
         turn: state.turn_key_v1(),
         active_player: state.active_player,

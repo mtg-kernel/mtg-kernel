@@ -1,5 +1,7 @@
 //! Progenitus native protection and mandatory reveal/shuffle replacement.
 //! Native Partial480 only; no consumer admission or serialized execution permission.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{self, CardType, Keywords},
     effect::{EffectOp, ObjectRef},
@@ -107,7 +109,8 @@ impl PlanV1 {
             .event_history
             .push(CommittedEvent::ProgenitusInputV1 {
                 input: Box::new(self.input.clone()),
-            });
+            })
+            .defer_crossing_v1();
         at
     }
     pub(crate) fn finish(
@@ -146,7 +149,7 @@ impl PlanV1 {
         // Revealing the selected source is public, while shuffling clears all
         // library-position knowledge through the existing RNG transaction.
         state.engine.event_log.push(receipt.clone());
-        state.engine.event_history.push(receipt);
+        state.engine.event_history.push(receipt).defer_crossing_v1();
         state
             .commit_library_shuffle(source.owner, self.shuffle)
             .map_err(|_| source.source)

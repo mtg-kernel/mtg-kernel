@@ -20,6 +20,8 @@ use crate::state::{
     AbilitySourceContractV4, GameState, InitiativeTriggerKindV1, PaidCostRefV4,
     StackTargetContractV4, Target, UndercityRoomV1, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "standard-magezero-fixtures")]
@@ -5137,7 +5139,7 @@ fn sba_fixed_point_with_protected_triggers(
         // Every sweep counts against the driver call's step budget
         // (`step_bound_v1`): a sweep that keeps reporting a change halts
         // there instead of spinning.
-        if crate::step_bound_v1::inner_pass(state) {
+        if crate::step_bound_v1::inner_pass(state).is_err() {
             return any_changed;
         }
         // Refuse the entire sweep before legend/death/detachment mutations.
@@ -5243,6 +5245,12 @@ fn sba_fixed_point_with_protected_triggers(
                 protected_triggers,
             );
             crate::event::commit_sba_death_batch_v1(state, dying, protected_triggers);
+            // A departure may be the crossing: the sweep stops there (no
+            // counter, attachment, Role, Saga, loss or token step follows);
+            // the enclosing boundary returns the terminal.
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
             if (cfg!(feature = "eternal-fixtures") || crate::graveyard_order_v1::enabled(state))
                 && state.engine.halted.is_some()
             {
@@ -5300,6 +5308,9 @@ fn sba_fixed_point_with_protected_triggers(
         // that lacks Equipment, is a creature, or is attached to itself or an
         // illegal/protected host.
         changed |= unattach_illegal_non_aura_attachments(state);
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return true;
+        }
         if !ordered_graveyard {
             let invalid_auras = state
                 .objects
@@ -5312,6 +5323,9 @@ fn sba_fixed_point_with_protected_triggers(
                     crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
                 );
                 changed = true;
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return true;
+                }
                 #[cfg(feature = "eternal-fixtures")]
                 if crate::full_text_v1::donor_refusal_at(
                     state,
@@ -5362,6 +5376,9 @@ fn sba_fixed_point_with_protected_triggers(
                 crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
             );
             changed = true;
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
             #[cfg(feature = "eternal-fixtures")]
             if crate::full_text_v1::donor_refusal_at(
                 state,
@@ -5410,6 +5427,9 @@ fn sba_fixed_point_with_protected_triggers(
                 crate::event::ProposedEvent::zone_change(id, Zone::Graveyard),
             );
             changed = true;
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
             #[cfg(feature = "eternal-fixtures")]
             if crate::full_text_v1::donor_refusal_at(
                 state,
@@ -5459,6 +5479,9 @@ fn sba_fixed_point_with_protected_triggers(
             .map(|(id, _)| id)
             .collect();
         for id in leaving {
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return true;
+            }
             if crate::event::cease_to_exist(state, id) {
                 changed = true;
                 #[cfg(feature = "eternal-fixtures")]
@@ -5501,6 +5524,10 @@ pub fn collect_and_process(state: &mut GameState) -> Vec<PendingTrigger> {
 /// spells; each cast must capture its triggers before the next one changes
 /// spell counts, source membership, or other trigger conditions.
 pub(crate) fn capture_triggers_without_sba(state: &mut GameState) -> Vec<PendingTrigger> {
+    // A crossed interval captures nothing: no event or object scan.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Vec::new();
+    }
     crate::engine::refresh_face_down_lookers(state);
     let mut waiting = crate::wildwood_scourge_v1::take_captures(state);
     waiting.extend(crate::raid_entry_custody_v1::take_captures(state));
@@ -5577,7 +5604,8 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     state: &mut GameState,
     mut waiting: Vec<PendingTrigger>,
 ) -> (Vec<PendingTrigger>, bool, bool) {
-    if state.pending_legend_rule_v1.is_some()
+    if crate::step_bound_v1::work_exceeded_v1(state)
+        || state.pending_legend_rule_v1.is_some()
         || crate::engine::halt_on_invalid_battlefield_pt(state)
     {
         return (Vec::new(), false, false);
@@ -5601,6 +5629,11 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
         }
     }
     let pre_sba = capture_triggers_without_sba(state);
+    // A crossing in the capture ends the checkpoint: no SBA sweep, second
+    // capture or target scan; the caller leaves its queue as it stood.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return (Vec::new(), false, false);
+    }
     // This checkpoint ends the resolving item's ownership of its kick marker.
     state.engine.pending_kicked_source = None;
     state.engine.battlemage_entry_v1.0 = None;
@@ -5627,7 +5660,10 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     // checkpoint, not some later action. Match that second batch only after
     // the fixed point, then order both batches together under 603.3b.
     let sba_changed = sba_fixed_point_with_protected_triggers(state, &new_triggers);
-    if state.engine.halted.is_some() || state.pending_legend_rule_v1.is_some() {
+    if state.engine.halted.is_some()
+        || state.pending_legend_rule_v1.is_some()
+        || crate::step_bound_v1::work_exceeded_v1(state)
+    {
         return (Vec::new(), sba_changed, !new_triggers.is_empty());
     }
     // SBA entry/replacement work can itself commit counters. Merge those
@@ -5648,6 +5684,9 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
         );
     }
     let post_sba = triggers_from_events(state, &sba_events, None);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return (Vec::new(), sba_changed, false);
+    }
     #[cfg(feature = "eternal-fixtures")]
     if eternal_checkpoint_hold {
         new_triggers = crate::eternal_vintage_e7b_v1::dredge::take_captures(state);
@@ -6157,11 +6196,18 @@ fn triggers_from_events(
     // Consume only after every new capture in this batch validates. Refusal
     // leaves committed history intact, and a replay cannot collect again.
     for history_index in death_capture_authorities {
-        state.engine.event_history.push(
-            CommittedEvent::ControlledCreatureDeathCaptureCollectedV1 {
+        // A collection receipt may be the crossing: no further receipt and
+        // no event or object scan follows it.
+        if state
+            .engine
+            .event_history
+            .push(CommittedEvent::ControlledCreatureDeathCaptureCollectedV1 {
                 capture_history_index: u64::try_from(history_index).expect("bounded event history"),
-            },
-        );
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
     }
     let may_trigger = card_defs_with_event_triggers();
     let mut copied_definitions = Vec::new();
@@ -8179,7 +8225,8 @@ mod tests {
             let attacker = put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
             let entrant = put(&mut state, actor, "Guttersnipe", Zone::Hand);
             state.step = Step::DeclareAttackers;
-            engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker]))
+                .unwrap();
             crate::event::propose_and_commit(
                 &mut state,
                 crate::event::ProposedEvent::zone_change(entrant, Zone::Battlefield),
@@ -8225,11 +8272,19 @@ mod tests {
                 match engine::advance_until_decision(&mut stale) {
                     engine::Decision::CastSpellOrPass { .. } => {}
                     engine::Decision::DeclareBlockers { .. } => {
-                        engine::step(&mut stale, Action::DeclareBlockers(Vec::new())).unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut stale,
+                            Action::DeclareBlockers(Vec::new()),
+                        )
+                        .unwrap();
                         continue;
                     }
                     engine::Decision::DeclareAttackers { .. } => {
-                        engine::step(&mut stale, Action::DeclareAttackers(Vec::new())).unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut stale,
+                            Action::DeclareAttackers(Vec::new()),
+                        )
+                        .unwrap();
                         continue;
                     }
                     other => panic!("unexpected real Raid turn transition {other:?}"),
@@ -8237,7 +8292,7 @@ mod tests {
                 if stale.turn != original_turn {
                     break;
                 }
-                engine::step(&mut stale, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut stale, Action::Pass).unwrap();
             }
             assert_ne!(stale.turn, original_turn);
             assert!(stale.attack_declaration_turn_v1.is_none());
@@ -8259,7 +8314,7 @@ mod tests {
         for actor in [PlayerId::P0, PlayerId::P1] {
             let mut state = ready_state_for(actor);
             state.step = Step::DeclareAttackers;
-            engine::step(&mut state, Action::DeclareAttackers(vec![])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![])).unwrap();
             let source = put(&mut state, actor, "Guttersnipe", Zone::Hand);
             crate::event::propose_and_commit(
                 &mut state,
@@ -8311,7 +8366,8 @@ mod tests {
                     decision,
                     crate::engine::Decision::CastSpellOrPass { .. }
                 ));
-                crate::engine::step(&mut state, crate::engine::Action::Pass).unwrap();
+                crate::engine::issue_and_step_for_test(&mut state, crate::engine::Action::Pass)
+                    .unwrap();
             }
             assert_eq!(state.step, crate::state::Step::BeginCombat);
             assert_eq!(state.engine.event_history.iter().filter(|event| {

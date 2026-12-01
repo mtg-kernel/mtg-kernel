@@ -10,7 +10,7 @@ fn exsanguinate_native_mixed_pool_quote_and_wide_pending_selection_both_seats() 
         state.players[actor.index()].mana_pool = [u8::MAX; 6];
         let spell =
             crate::policy_observation_v6::tests::put(&mut state, actor, "Exsanguinate", Zone::Hand);
-        step(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(
             matches!(advance_until_decision(&mut state), Decision::ChooseEffectOption { player, source, option_count } if player==actor && source==spell && option_count==maximum+1)
         );
@@ -22,7 +22,7 @@ fn exsanguinate_native_mixed_pool_quote_and_wide_pending_selection_both_seats() 
             ),
             Some(maximum)
         );
-        step(&mut state, Action::ChooseEffectOption(maximum)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(maximum)).unwrap();
         let pending = state.engine.pending_cast.as_ref().unwrap();
         assert_eq!(pending.selected_x_v59(), Some(maximum));
         assert_eq!(pending.x_value, None);
@@ -72,7 +72,7 @@ fn u16_x_boundary_primitive_keeps_65535_and_65536_choice_cardinality_without_cas
             "Wildwood Scourge",
             Zone::Hand,
         );
-        step(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::ChooseEffectOption {
@@ -80,7 +80,7 @@ fn u16_x_boundary_primitive_keeps_65535_and_65536_choice_cardinality_without_cas
                 ..
             }
         ));
-        step(&mut state, Action::ChooseEffectOption(255)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(255)).unwrap();
         assert_eq!(
             state.engine.pending_cast.as_ref().unwrap().x_value,
             Some(255)

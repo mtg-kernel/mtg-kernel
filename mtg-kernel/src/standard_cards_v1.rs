@@ -11,6 +11,8 @@ use crate::event::{self, CommittedEvent, DamageProposed, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::state::{GameState, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -4670,7 +4672,11 @@ fn set_class_level(state: &mut GameState, object: ObjectId, level: u8) {
         level,
     };
     state.engine.event_log.push(committed.clone());
-    state.engine.event_history.push(committed);
+    state
+        .engine
+        .event_history
+        .push(committed)
+        .defer_crossing_v1();
 }
 
 pub fn gain_level_two() -> EffectOp {

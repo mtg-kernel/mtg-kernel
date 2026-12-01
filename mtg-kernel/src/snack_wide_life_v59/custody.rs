@@ -2,6 +2,8 @@
 use super::*;
 use crate::effect::{EffectOp, ExecCtx};
 use crate::state::{StackItem, StackItemKind, StackStateV4};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,7 +80,8 @@ fn append(state: &mut GameState, journal: JournalV59) -> u64 {
         .event_history
         .push(CommittedEvent::ConquerorJournalV59 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 fn journal(state: &GameState, at: u64) -> Result<&JournalV59, String> {
@@ -423,7 +426,7 @@ fn validate_gain(state: &GameState, at: u64) -> Result<u64, String> {
     // Exclude this ownership marker from the actual operation replay, then
     // compare its entire produced event sequence, including gain observers.
     let marker = state.engine.event_history[*input as usize].clone();
-    replay.engine.event_history.push(marker);
+    replay.engine.event_history.push(marker).defer_crossing_v1();
     let start = replay.engine.event_history.len();
     // Serde intentionally does not restore an executable enclosing Runner.
     // Borrow only the original scoped Advance input for this local replay;

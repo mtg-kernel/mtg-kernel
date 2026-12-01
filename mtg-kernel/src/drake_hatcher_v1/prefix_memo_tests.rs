@@ -11,6 +11,8 @@ use crate::limited_match_v1::{
     RulesAdmissionV1, SessionKindV1,
 };
 use crate::state::GameState;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 const SAMPLE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -314,6 +316,7 @@ fn altered(state: &GameState) -> Vec<(String, GameState)> {
         s.engine
             .event_history
             .push(CommittedEvent::DrakeHistoryRefV1 { index: 0 })
+            .defer_crossing_v1()
     });
     add("journal in trigger log".into(), &|s: &mut GameState| {
         let last = s
@@ -344,9 +347,12 @@ fn altered(state: &GameState) -> Vec<(String, GameState)> {
                     if reindex {
                         row.index = s.engine.event_history.len() as u64;
                     }
-                    s.engine.event_history.push(CommittedEvent::DrakeJournalV1 {
-                        record: std::sync::Arc::new(row),
-                    });
+                    s.engine
+                        .event_history
+                        .push(CommittedEvent::DrakeJournalV1 {
+                            record: std::sync::Arc::new(row),
+                        })
+                        .defer_crossing_v1();
                     s.engine.drake_ledger_v1.issued += 1;
                 },
             );
@@ -548,7 +554,8 @@ fn collection_tail_matches_full_scan_on_append_divergence_and_tamper() {
             .event_history
             .push(CommittedEvent::DrakeJournalV1 {
                 record: Arc::new(record),
-            });
+            })
+            .defer_crossing_v1();
         branch.engine.drake_ledger_v1.issued += 1;
         assert_eq!(
             branch.engine.event_history.prefix_memo_v1().unwrap().0,
@@ -573,7 +580,8 @@ fn collection_tail_matches_full_scan_on_append_divergence_and_tamper() {
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: Arc::new(collection),
-        });
+        })
+        .defer_crossing_v1();
     branch.engine.drake_ledger_v1.issued += 1;
     compare(&branch, Ok(&[]));
 
@@ -649,7 +657,8 @@ fn checked_relations_skip_enclosing_rows_and_reject_backward_tamper() {
             .event_history
             .push(CommittedEvent::DrakeJournalV1 {
                 record: Arc::new(row),
-            });
+            })
+            .defer_crossing_v1();
         branch.engine.drake_ledger_v1.issued += 1;
         branch
     };
@@ -715,7 +724,10 @@ fn a_copy_adopts_the_longer_prefix_another_copy_accepted() {
     let copy = |added: &[CommittedEvent]| {
         let mut copy = later.clone();
         copy.engine.event_history = earlier.engine.event_history.clone();
-        copy.engine.event_history.extend(added.iter().cloned());
+        copy.engine
+            .event_history
+            .try_extend(added.iter().cloned())
+            .defer_crossing_v1();
         assert_eq!(covered(&copy), Some(start));
         copy
     };
@@ -784,7 +796,8 @@ fn prefixes_expire_with_their_histories_when_added_worlds_hold_older_prefixes() 
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: std::sync::Arc::new(record),
-        });
+        })
+        .defer_crossing_v1();
     custody::extend_prefix_for_test(&longer.engine.event_history);
     let extended = memo(&longer);
     assert!(!extended.ptr_eq(&shorter));

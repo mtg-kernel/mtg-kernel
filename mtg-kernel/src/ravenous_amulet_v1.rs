@@ -1,6 +1,8 @@
 //! Paid activation and operation ownership for the Partial Ravenous candidate.
 //! Registration enables real printing checks; Full admission remains unqualified.
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{
         ActivationTargetFilter, CardType, CostComponent, PermanentFilter, TargetSpec, CARD_DEFS,
@@ -483,7 +485,8 @@ fn remove_owned(
                 replay_borrow: (kind == RemovalKindV1::Resolving)
                     .then(|| owner.replay_borrow.clone()),
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(index)
 }
 fn complete(state: &mut GameState, removed: u64, operation: OperationV1) -> Result<(), String> {
@@ -499,7 +502,8 @@ fn complete(state: &mut GameState, removed: u64, operation: OperationV1) -> Resu
                 operation,
                 output_world,
             }),
-        });
+        })
+        .defer_crossing_v1();
     crate::soul_counters_v1::validate(state)
 }
 pub(crate) fn countered(state: &mut GameState, owner: Option<OwnerV1>) -> Result<(), String> {
@@ -1104,6 +1108,7 @@ pub(crate) fn record_paid(
         .event_history
         .push(CommittedEvent::RavenousPaymentV1 {
             paid: Box::new(paid),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }

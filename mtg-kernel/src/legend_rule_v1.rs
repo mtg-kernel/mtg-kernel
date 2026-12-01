@@ -259,6 +259,10 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
             candidates: group.objects.iter().map(|binding| binding.object).collect(),
         }));
     }
+    // A crossed interval commits nothing more of this pass.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(None);
+    }
     let mut graveyard = pending.pass.graveyard.clone();
     for (group, kept) in pending.pass.groups.iter().zip(&pending.kept) {
         graveyard.extend(
@@ -288,6 +292,12 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
             .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
             .collect(),
     );
+    // The batch may be the crossing: the pass stops there whatever it still
+    // holds (losses, ceasing tokens, triggers), and its record stays as it
+    // stood; the enclosing boundary returns the terminal.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(None);
+    }
     let pending = state.pending_legend_rule_v1.take().unwrap();
     if crate::graveyard_order_v1::paused(state)
         || ((cfg!(feature = "eternal-fixtures") || crate::graveyard_order_v1::enabled(state))
@@ -302,6 +312,9 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
         state.players[player.index()].has_lost = true;
     }
     for binding in pending.pass.ceasing {
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Ok(None);
+        }
         event::cease_to_exist(state, binding.object);
         #[cfg(feature = "eternal-fixtures")]
         if crate::full_text_v1::donor_refusal_at(
@@ -313,7 +326,13 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
             return Ok(None);
         }
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(None);
+    }
     let triggers = trigger::collect_and_process_with_waiting(state, pending.waiting_triggers);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(None);
+    }
     state.engine.pending_triggers.extend(triggers);
     Ok(None)
 }

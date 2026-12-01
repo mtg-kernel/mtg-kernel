@@ -1,5 +1,7 @@
 //! Definition-scoped native Tinybones prerequisites. No generic exile permission.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 /// A lexical mana-matching grant. It is neither serialized nor constructible by
 /// a public caller and does not authorize playing or casting its bound card.
@@ -457,7 +459,8 @@ fn push(state: &mut GameState, journal: JournalV72) -> u64 {
         .event_history
         .push(CommittedEvent::TinybonesV72 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
     at
 }
 fn journal(state: &GameState, index: u64) -> Result<&JournalV72, String> {

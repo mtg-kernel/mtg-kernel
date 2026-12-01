@@ -47,7 +47,7 @@ fn cleanup(state: &mut GameState) {
         }
         match decision {
             crate::engine::Decision::CastSpellOrPass { .. } => {
-                crate::engine::step(state, crate::engine::Action::Pass).unwrap();
+                crate::engine::issue_and_step_for_test(state, crate::engine::Action::Pass).unwrap();
             }
             other => panic!("unexpected cleanup decision {other:?}"),
         }
@@ -242,7 +242,7 @@ fn control_change_removes_real_attackers_from_combat() {
             Zone::Battlefield,
         );
         let source = put(&mut state, controller, "Lightning Bolt", Zone::Hand);
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut state,
             crate::engine::Action::DeclareAttackers(vec![target]),
         )

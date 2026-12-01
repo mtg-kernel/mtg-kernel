@@ -29,6 +29,8 @@ use crate::state::{
     AbilitySourceContractV4, CreatureDeathTurnV1, DayNightV1, DescendedTurnV1, GameState, SpeedV1,
     StackItem, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 /// Definitions with "Start your engines!". The eternal catalog's Momentum
 /// Breaker has it too (`eternal_e9b_v1`).
@@ -425,7 +427,7 @@ pub(crate) fn before_zone_change_with_power(
             power: frozen.unwrap_or_else(|| crate::engine::effective_power(state, object)),
         };
         state.engine.event_log.push(marker.clone());
-        state.engine.event_history.push(marker);
+        state.engine.event_history.push(marker).defer_crossing_v1();
     }
     let live = state.objects.get(object);
     if live.zone == Zone::Battlefield
@@ -437,7 +439,7 @@ pub(crate) fn before_zone_change_with_power(
             zone_change_count: live.zone_change_count,
         };
         state.engine.event_log.push(marker.clone());
-        state.engine.event_history.push(marker);
+        state.engine.event_history.push(marker).defer_crossing_v1();
     }
     record_descended_zone_change_v1(state, object, to);
 }

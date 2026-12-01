@@ -206,7 +206,7 @@ pub(crate) mod tests {
                 }
                 other => panic!("unexpected real fixture End transition {other:?}"),
             };
-            engine::step(state, action).unwrap();
+            engine::issue_and_step_for_test(state, action).unwrap();
         }
         panic!("fixture did not reach the requested real End step");
     }
@@ -226,13 +226,15 @@ pub(crate) mod tests {
             }
             match decision {
                 engine::Decision::CastSpellOrPass { .. } => {
-                    engine::step(state, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
                 }
                 engine::Decision::DeclareAttackers { .. } => {
-                    engine::step(state, Action::DeclareAttackers(Vec::new())).unwrap();
+                    engine::issue_and_step_for_test(state, Action::DeclareAttackers(Vec::new()))
+                        .unwrap();
                 }
                 engine::Decision::DeclareBlockers { .. } => {
-                    engine::step(state, Action::DeclareBlockers(Vec::new())).unwrap();
+                    engine::issue_and_step_for_test(state, Action::DeclareBlockers(Vec::new()))
+                        .unwrap();
                 }
                 other => panic!("unexpected real fixture turn transition {other:?}"),
             }
@@ -287,8 +289,12 @@ pub(crate) mod tests {
             .map(|name| put(&mut state, PlayerId::P0, name, Zone::Hand));
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 8;
         for spell in spells {
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(terror)),
+            )
+            .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -300,7 +306,9 @@ pub(crate) mod tests {
     pub(crate) fn reach_ward_payment(state: &mut GameState) {
         for _ in 0..16 {
             match engine::advance_until_decision(state) {
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 Decision::ChooseEffectBoolean { .. } => return,
                 other => panic!("Ward payment expected, got {other:?}"),
             }
@@ -330,27 +338,36 @@ pub(crate) mod tests {
         );
         let forest = put(&mut state, PlayerId::P0, "Forest", Zone::Battlefield);
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 8;
-        engine::step(&mut state, Action::ActivateAbility(timberwatch, 0)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(timberwatch, 0))
+            .unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         let _ = engine::advance_until_decision(&mut state);
-        engine::step(&mut state, Action::ActivateAbility(ranger, 0)).unwrap();
-        engine::step(
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(ranger, 0)).unwrap();
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Object(timberwatch)),
         )
         .unwrap();
-        engine::step(&mut state, Action::ChooseCostTarget(forest)).unwrap();
+        // A single cost candidate is chosen by the driver itself; it is
+        // answered only when the driver asks for it.
+        let decision = engine::advance_until_decision(&mut state);
+        if engine::decision_offers_v1(&state, &decision, &Action::ChooseCostTarget(forest)) {
+            engine::step(&mut state, Action::ChooseCostTarget(forest)).unwrap();
+        }
         for _ in 0..8 {
             let decision = engine::advance_until_decision(&mut state);
             if !state.objects.get(timberwatch).tapped {
                 break;
             }
             assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(!state.objects.get(timberwatch).tapped);
-        engine::step(&mut state, Action::ActivateAbility(timberwatch, 0)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(timberwatch, 0))
+            .unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         let _ = engine::advance_until_decision(&mut state);
         (state, timberwatch)
     }
@@ -384,7 +401,7 @@ pub(crate) mod tests {
                 .targeting_stack_index,
             queued[1].payment.targeting_stack_index
         );
-        engine::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -430,7 +447,7 @@ pub(crate) mod tests {
                 .generic,
             2
         );
-        engine::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -467,7 +484,7 @@ pub(crate) mod tests {
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
         state.players[1].mana_pool[ManaColor::U.pool_index()] = 2;
 
-        engine::step(&mut state, Action::CastSpell(chrysalis)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(chrysalis)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -478,19 +495,23 @@ pub(crate) mod tests {
             "the spell and its cast trigger must both be on the stack"
         );
 
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        engine::step(&mut state, Action::CastSpell(counterspell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(counterspell)).unwrap();
         match engine::advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(legal_targets, vec![Target::Object(chrysalis)]);
             }
             other => panic!("expected Counterspell's target decision, got {other:?}"),
         }
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(chrysalis))).unwrap();
+        engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Object(chrysalis)),
+        )
+        .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -506,7 +527,9 @@ pub(crate) mod tests {
         let starting_len = state.stack.len();
         loop {
             match engine::advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected decision while resolving Counterspell: {other:?}"),
             }
             if state.stack.len() < starting_len {
@@ -605,7 +628,8 @@ pub(crate) mod tests {
 
         for pay in [false, true] {
             let mut answered = state.clone();
-            engine::step(&mut answered, Action::ChooseEffectBoolean(pay)).unwrap();
+            engine::issue_and_step_for_test(&mut answered, Action::ChooseEffectBoolean(pay))
+                .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut answered),
                 Decision::CastSpellOrPass { .. }
@@ -752,8 +776,9 @@ pub(crate) mod tests {
         // Keep every incomplete cost prefix a real choice, including the last
         // pick. A singleton remainder is correctly suppressed by the session.
         put(&mut state, PlayerId::P0, "Brainstorm", Zone::Graveyard);
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         (state, spell, picks)
     }
 
@@ -800,7 +825,8 @@ pub(crate) mod tests {
                     .contains("staged Escape")
             );
             if let Some(pick) = pick {
-                engine::step(&mut state, Action::ChooseCostTarget(*pick)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(*pick))
+                    .unwrap();
             }
         }
         assert!(hashes.windows(2).all(|pair| pair[0] != pair[1]));
@@ -844,10 +870,12 @@ pub(crate) mod tests {
             state.players[0].library.reverse();
         }
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         for _ in 0..16 {
             match engine::advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::ChooseEffectTargets { .. } => return state,
                 other => panic!("expected forest search, got {other:?}"),
             }
@@ -959,12 +987,15 @@ pub(crate) mod tests {
             Zone::Battlefield,
         );
         state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
-        engine::step(&mut state, Action::ActivateAbility(map, 0)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(map, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(creature)))
+            .unwrap();
         let mut reached = false;
         for _ in 0..16 {
             match engine::advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::ChooseEffectOption {
                     option_count: 2, ..
                 } => {
@@ -1012,7 +1043,8 @@ pub(crate) mod tests {
                 ..
             }
         ));
-        engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker]))
+            .unwrap();
         for _ in 0..64 {
             let decision = engine::advance_until_decision(&mut state);
             if state.stack.iter().any(|item| {
@@ -1024,13 +1056,19 @@ pub(crate) mod tests {
                 return state;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::DeclareBlockers {
                     player: PlayerId::P1,
                     ..
-                } => engine::step(&mut state, Action::DeclareBlockers(Vec::new())).unwrap(),
+                } => {
+                    engine::issue_and_step_for_test(&mut state, Action::DeclareBlockers(Vec::new()))
+                        .unwrap()
+                }
                 Decision::OrderTriggers { ref pending, .. } if pending.len() == 1 => {
-                    engine::step(&mut state, Action::OrderTriggers(vec![0])).unwrap()
+                    engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0]))
+                        .unwrap()
                 }
                 other => panic!("unexpected path to Initiative transfer: {other:?}"),
             }
@@ -1152,7 +1190,8 @@ pub(crate) mod tests {
         let mut observations = Vec::new();
         for option in [0, 1] {
             let mut state = base.clone();
-            engine::step(&mut state, Action::ChooseEffectOption(option)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(option))
+                .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseCostTargets { .. }

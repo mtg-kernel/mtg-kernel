@@ -93,13 +93,15 @@ fn cube_flat_observation_reports_the_extra_turn_schedule() {
     assert!(cube(&state).unwrap().projection.turn_schedule.is_none());
     let walk = put(&mut state, PlayerId::P0, "Time Walk", Zone::Hand);
     state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(walk)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(walk)).unwrap();
     for _ in 0..32 {
         if state.extra_turn_v1.is_some() && state.stack.is_empty() {
             break;
         }
         match engine::advance_until_decision(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("expected Time Walk to resolve, got {other:?}"),
         }
     }

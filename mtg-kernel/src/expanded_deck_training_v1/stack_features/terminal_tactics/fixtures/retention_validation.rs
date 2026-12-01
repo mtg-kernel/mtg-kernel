@@ -77,6 +77,8 @@ fn position(
         }
     }
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+    // The built world stands at its priority decision: issue it first.
+    engine::issue_standing_decision_v1(&mut state).map_err(err)?;
     engine::step(&mut state, Action::CastSpell(spell)).map_err(err)?;
     ensure(
         matches!(

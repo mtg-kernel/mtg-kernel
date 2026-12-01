@@ -5,6 +5,8 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, StackTargetContractV4, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn legal_targets(state: &GameState, prefix: &[Target]) -> Vec<Target> {
     if prefix.len() >= 2 {
@@ -89,7 +91,8 @@ pub(crate) fn record_entry(state: &mut GameState, source: ObjectId, entry_event_
         .push(CommittedEvent::SingleGraveyardEntryV1 {
             source_contract,
             entry_event_index,
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn validate_source(

@@ -1,4 +1,6 @@
 //! Native ownership of the atomic Niv-Mizzet draw and counter routes.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     effect::{EffectOp, ExecCtx},
     event::{self, CommittedEvent as E},
@@ -125,7 +127,8 @@ pub(super) fn resolve(state: &mut GameState, owner: RemovedDrawV1) -> Result<(),
                 first_history_index,
                 cards_drawn,
             },
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -137,7 +140,8 @@ pub(super) fn counter(state: &mut GameState, owner: RemovedDrawV1) -> Result<(),
         .push(E::NivMizzetVisionaryDrawEndedV1 {
             stack_item_id: owner.id,
             outcome: EndV1::Countered,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 

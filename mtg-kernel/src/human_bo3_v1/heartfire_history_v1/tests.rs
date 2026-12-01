@@ -183,8 +183,9 @@ fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -368,7 +369,7 @@ mod copied_printed {
         state.players[actor.opponent().index()].mana_pool[ManaColor::U.pool_index()] = 2;
         let donor = put(&mut state, actor, "Heartfire Immolator", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(donor)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(donor)).unwrap();
         for _ in 0..30 {
             let decision = engine::advance_until_decision(&mut state);
             if matches!(decision, Decision::CastSpellOrPass { .. }) && state.stack.is_empty() {
@@ -378,7 +379,7 @@ mod copied_printed {
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(state.objects.get(donor).zone, Zone::Battlefield);
         event::propose_and_commit(&mut state, ProposedEvent::zone_change(donor, Zone::Exile));
@@ -436,12 +437,13 @@ mod copied_printed {
     }
     fn announced(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
         let (mut state, source, target) = copied(actor);
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }

@@ -89,7 +89,7 @@ fn pass(s: &mut GameState, d: Decision) {
         ),
         d => panic!("Fiend Artisan native priority {d:?}"),
     };
-    step(s, action).unwrap();
+    issue_and_step_for_test(s, action).unwrap();
 }
 pub(crate) fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..32 {
@@ -148,7 +148,7 @@ fn pay(
             })
             .collect::<Vec<_>>()
     );
-    step(s, Action::CastSpell(card)).unwrap();
+    issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..48 {
         let action = match next(s) {
@@ -212,8 +212,8 @@ fn pay(
         };
         // The restored decision is answered independently through native step.
         let mut r = restore(s);
-        step(&mut r, action.clone()).unwrap();
-        step(s, action).unwrap();
+        issue_and_step_for_test(&mut r, action.clone()).unwrap();
+        issue_and_step_for_test(s, action).unwrap();
         assert_eq!(*s, r);
     }
     panic!("selected cast not paid");
@@ -270,7 +270,7 @@ fn activate(
 ) -> StackItem {
     priority(s, p);
     assert!(available_activatable_abilities(p, s).contains(&(source, 0)));
-    step(s, Action::ActivateAbility(source, 0)).unwrap();
+    issue_and_step_for_test(s, Action::ActivateAbility(source, 0)).unwrap();
     assert!(
         matches!(next(s),Decision::ChooseEffectOption{player,source:c,option_count}
         if player==p && c==source && x<option_count)
@@ -283,8 +283,8 @@ fn activate(
         .mana_x_v1
         .is_none());
     let mut restored = restore(s);
-    step(s, Action::ChooseEffectOption(x)).unwrap();
-    step(&mut restored, Action::ChooseEffectOption(x)).unwrap();
+    issue_and_step_for_test(s, Action::ChooseEffectOption(x)).unwrap();
+    issue_and_step_for_test(&mut restored, Action::ChooseEffectOption(x)).unwrap();
     assert_eq!(*s, restored);
     for _ in 0..8 {
         match next(s) {
@@ -294,8 +294,8 @@ fn activate(
                 assert_eq!(player, p);
                 assert!(candidates.contains(&sacrifice));
                 let mut r = restore(s);
-                step(s, Action::ChooseCostTarget(sacrifice)).unwrap();
-                step(&mut r, Action::ChooseCostTarget(sacrifice)).unwrap();
+                issue_and_step_for_test(s, Action::ChooseCostTarget(sacrifice)).unwrap();
+                issue_and_step_for_test(&mut r, Action::ChooseCostTarget(sacrifice)).unwrap();
                 assert_eq!(*s, r);
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -337,8 +337,8 @@ pub(crate) fn answer(s: &mut GameState, target: Option<ObjectId>) {
         Action::ChooseEffectTarget(Target::Object(c))
     });
     let mut r = restore(s);
-    step(&mut r, a.clone()).unwrap();
-    step(s, a).unwrap();
+    issue_and_step_for_test(&mut r, a.clone()).unwrap();
+    issue_and_step_for_test(s, a).unwrap();
     assert_eq!(*s, r);
     // Snapshot after a real answer, before its bound frame executes.
     crate::effect::validate_pending_effect_choice(s).unwrap();
@@ -510,7 +510,7 @@ fn paid_x_row_input_pending_and_search_forgeries_refuse_readonly_both_seats() {
         let elf = cast(&mut s, p, "Llanowar Elves", (false, 0, false), &[], None, 1);
         finish(&mut s);
         mature(&mut s, p, source);
-        step(&mut s, Action::ActivateAbility(source, 0)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(next(&mut s), Decision::ChooseEffectOption { .. }));
         let original = restore(&s);
         let mut wrong_timing = original.clone();
@@ -531,7 +531,7 @@ fn paid_x_row_input_pending_and_search_forgeries_refuse_readonly_both_seats() {
                 .contains_key("mana_x_v1")
         );
         let before = s.clone();
-        assert!(step(&mut s, Action::ChooseEffectOption(256)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::ChooseEffectOption(256)).is_err());
         assert_eq!(s, before);
         let mut bad = original.clone();
         bad.engine.pending_activation.as_mut().unwrap().mana_x_v1 = Some(255);
@@ -542,12 +542,12 @@ fn paid_x_row_input_pending_and_search_forgeries_refuse_readonly_both_seats() {
         );
         assert_eq!(bad, before);
         s = original;
-        step(&mut s, Action::ChooseEffectOption(2)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseEffectOption(2)).unwrap();
         loop {
             match next(&mut s) {
                 Decision::ChooseCostTargets { candidates, .. } => {
                     assert!(candidates.contains(&elf));
-                    step(&mut s, Action::ChooseCostTarget(elf)).unwrap();
+                    issue_and_step_for_test(&mut s, Action::ChooseCostTarget(elf)).unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 d => panic!("{d:?}"),
@@ -880,9 +880,9 @@ fn paid_selected_sacrifice_final_pt_overflow_refuses_before_any_payment_both_sea
             checked_effective_pt(&s, source).unwrap(),
             (i32::MAX, i32::MAX)
         );
-        step(&mut s, Action::ActivateAbility(source, 0)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(next(&mut s), Decision::ChooseEffectOption { .. }));
-        step(&mut s, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseEffectOption(0)).unwrap();
         // The sole actual another creature is automatically selected by Advance;
         // snapshot before that boundary and preserve its real selection on error.
         assert_eq!(s.objects.get(elf).zone, Zone::Battlefield);
@@ -928,8 +928,10 @@ fn paid_replication_real_upkeep_copy_and_removed_spell_copy_target_both_seats() 
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&Target::Object(source)));
                 let mut r = restore(&s);
-                step(&mut s, Action::ChooseTarget(Target::Object(source))).unwrap();
-                step(&mut r, Action::ChooseTarget(Target::Object(source))).unwrap();
+                issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(source)))
+                    .unwrap();
+                issue_and_step_for_test(&mut r, Action::ChooseTarget(Target::Object(source)))
+                    .unwrap();
                 assert_eq!(s, r);
                 chosen = true;
                 break;

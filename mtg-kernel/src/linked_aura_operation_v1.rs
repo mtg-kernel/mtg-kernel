@@ -10,6 +10,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::ids::PlayerId;
 use crate::linked_aura_return_v1::HostChoiceV1;
 use crate::state::{GameState, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::step_bound_v1::StopV1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -861,7 +863,7 @@ impl<'a> CourtyardSampleV1<'a> {
     }
 
     pub(crate) fn replay(&self, sampled: &GameState) -> Result<GameState, String> {
-        let (next, _) =
+        let (mut next, _) =
             replay_general(sampled, &self.0.operation, &[], false).map_err(StopV1::into_refusal)?;
         let pending = next
             .engine
@@ -874,6 +876,15 @@ impl<'a> CourtyardSampleV1<'a> {
         {
             return Err("sampled Courtyard checkpoint binding changed".into());
         }
+        // The sampled world answers its own rebuilt checkpoint, not the
+        // priority window its saved origin was issued: that replay's exact
+        // menu is the offer on record for the sampled world.
+        let rebuilt = decision(&next)?;
+        crate::step_bound_v1::record_issued_v1(
+            &mut next,
+            rebuilt,
+            crate::step_bound_v1::IssuerV1::Replayed,
+        );
         Ok(next)
     }
 }
@@ -920,19 +931,19 @@ pub(crate) fn defer_departure(
     }
     true
 }
-pub(crate) fn end_batch(state: &mut GameState) {
+pub(crate) fn end_batch(state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
     let Some(runtime) = state.engine.linked_aura_operation_v1.runtime.as_mut() else {
-        return;
+        return Ok(());
     };
     runtime.batch_depth = runtime
         .batch_depth
         .checked_sub(1)
         .expect("paired actual batch owner");
     if runtime.batch_depth != 0 {
-        return;
+        return Ok(());
     }
     let departures = std::mem::take(&mut runtime.deferred_departures);
-    return_departures(state, &departures);
+    return_departures(state, &departures)
 }
 
 fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decision>, String> {
@@ -1413,18 +1424,7 @@ pub(crate) fn as_recorded<T>(mut check: impl FnMut() -> Result<T, String>) -> Re
     v1.or(current)
 }
 
-fn replay(
-    original: &GameState,
-    operation: &OperationV1,
-    answers: &[AnswerV1],
-) -> Result<(GameState, Option<Decision>), StopV1> {
-    let answers = answers
-        .iter()
-        .cloned()
-        .map(GeneralAnswerV36::Host)
-        .collect::<Vec<_>>();
-    replay_general(original, operation, &answers, false)
-}
+#[cfg(feature = "limited-fdn-fixtures")]
 fn replay_general(
     original: &GameState,
     operation: &OperationV1,
@@ -1587,9 +1587,20 @@ impl ValidationReplayV1 {
         Ok(expected)
     }
 
+    /// Any crossing of the metered interval, whether it recorded the bound
+    /// halt or kept an earlier halt's or natural result's precedence: the
+    /// reconstruction is over, with no comparison and no retry.
     fn exhausted(&self) -> bool {
-        self.0.is_some_and(|budget| budget.halt_source.is_some())
+        self.0
+            .is_some_and(|budget| crate::step_bound_v1::budget_crossed_v1(budget).is_err())
     }
+}
+
+/// A replay of a live answer or operation and the interval's meter after
+/// its work, reported on every outcome (a refusal after work ran included).
+struct ReplayedV1 {
+    replayed: Result<(GameState, Option<Decision>), StopV1>,
+    meter: crate::event_history_v1::StepBudgetV1,
 }
 
 fn replay_pending_step_v1(
@@ -1599,27 +1610,52 @@ fn replay_pending_step_v1(
     answers: &[GeneralAnswerV36],
     used_banner: bool,
     current_slots: Option<&genesis_current_slots_v69::InputV69>,
-) -> Result<(GameState, Option<Decision>), StopV1> {
+) -> ReplayedV1 {
+    // The answer belongs to the live interval. The saved origin must not
+    // import work done before this checkpoint was exposed.
+    let mut meter = state.engine.event_history.step_budget_v1();
     // Before the seeded copy: an interval already past the bound replays
     // nothing (the live caller settles it). Validation settles first, so a
     // driver answer does not reach this with a crossed interval.
-    crate::step_bound_v1::budget_crossed_v1(state.engine.event_history.step_budget_v1())?;
+    if let Err(crossed) = crate::step_bound_v1::budget_crossed_v1(meter) {
+        return ReplayedV1 {
+            replayed: Err(crossed.into()),
+            meter,
+        };
+    }
     let mut seeded = original.clone();
     crate::graveyard_order_v1::copy_runner_for_entry_replay(state, &mut seeded);
-    // The answer belongs to the live interval. The saved origin must not
-    // import work done before this checkpoint was exposed.
-    seeded
-        .engine
-        .event_history
-        .set_step_budget_v1(state.engine.event_history.step_budget_v1());
-    replay_general_current_slots_v69(
-        &seeded,
+    let replayed = replay_general_input_v1(
+        ReplayInputV1::Borrowed {
+            original: &seeded,
+            validation_budget: Some(&mut meter),
+        },
         operation,
         answers,
         used_banner,
         current_slots,
         None,
-    )
+        None,
+    );
+    ReplayedV1 { replayed, meter }
+}
+
+/// A fresh operation of the live world, metered on its interval.
+fn replay_live_v1(state: &GameState, operation: &OperationV1) -> ReplayedV1 {
+    let mut meter = state.engine.event_history.step_budget_v1();
+    let replayed = replay_general_input_v1(
+        ReplayInputV1::Borrowed {
+            original: state,
+            validation_budget: Some(&mut meter),
+        },
+        operation,
+        &[],
+        false,
+        None,
+        None,
+        None,
+    );
+    ReplayedV1 { replayed, meter }
 }
 
 enum ReplayInputV1<'a> {
@@ -1794,6 +1830,13 @@ fn replay_general_input_v1(
     if let Some(budget) = validation_budget.as_deref() {
         staged.engine.event_history.set_step_budget_v1(*budget);
     }
+    // The origin's issued offer belongs to the world that was answered, not
+    // to this replay: a replayed world records only what its own driver
+    // issues.
+    staged
+        .engine
+        .event_history
+        .set_issuance_v1(crate::step_bound_v1::IssuanceV1::Unissued);
     #[cfg(all(
         test,
         feature = "limited-fdn-fixtures",
@@ -1804,6 +1847,17 @@ fn replay_general_input_v1(
         counts.crossed_stages +=
             u64::from(crate::step_bound_v1::budget_crossed_v1(entry_budget).is_err());
     });
+    // From here on every return reports the staged work to the interval's
+    // meter, including a refusal after work ran (the work is counted once,
+    // whatever the replay's outcome).
+    macro_rules! refuse_after {
+        ($world:expr, $refusal:expr) => {{
+            if let Some(meter) = validation_budget.as_deref_mut() {
+                *meter = $world.engine.event_history.step_budget_v1();
+            }
+            return Err(StopV1::from($refusal));
+        }};
+    }
     staged.engine.linked_aura_operation_v1.runtime = Some(Box::new(runner));
     if returns_aura {
         // The start append can itself be the first charge past the bound.
@@ -1835,17 +1889,27 @@ fn replay_general_input_v1(
     ) {
         return Ok((staged, Some(halt)));
     }
-    let runner = runner.ok_or("entry operation lost synchronous owner")?;
+    let Some(runner) = runner else {
+        refuse_after!(staged, "entry operation lost synchronous owner");
+    };
     if runner.cursor != answers.len() {
-        return Err("entry replay did not consume every confirmed answer".into());
+        refuse_after!(
+            staged,
+            "entry replay did not consume every confirmed answer"
+        );
     }
     if let Some((mut checkpoint, choice)) = runner.checkpoint {
         // A suspended operation must retain its exact original world. Only
         // this uncommon path reconstructs the owned validation input again;
         // a completed Drake replay consumes its input without a second copy.
         let restored = if original.is_none() {
-            let restore = restore_original.ok_or("owned Drake replay lost its original factory")?;
-            Some(restore()?)
+            let Some(restore) = restore_original else {
+                refuse_after!(staged, "owned Drake replay lost its original factory");
+            };
+            match restore() {
+                Ok(restored) => Some(restored),
+                Err(refusal) => refuse_after!(staged, refusal),
+            }
         } else {
             None
         };
@@ -1853,6 +1917,10 @@ fn replay_general_input_v1(
         let mut clean_original = original.clone();
         crate::graveyard_order_v1::clear_runner_for_entry_checkpoint(&mut clean_original);
         clean_original.engine.event_history.take_step_budget_v1();
+        clean_original
+            .engine
+            .event_history
+            .set_issuance_v1(crate::step_bound_v1::IssuanceV1::Unissued);
         checkpoint
             .engine
             .event_history
@@ -1863,7 +1931,10 @@ fn replay_general_input_v1(
                 || runner.kinship_start.is_some()
                 || runner.attachment_input_v48.is_some())
         {
-            return Err("Genesis current-slot replay changed its exact color-entry owner".into());
+            refuse_after!(
+                checkpoint,
+                "Genesis current-slot replay changed its exact color-entry owner"
+            );
         }
         checkpoint.engine.linked_aura_operation_v1.damage_order =
             hallow_replay::checkpoint_marker(original, &checkpoint);
@@ -1958,22 +2029,27 @@ fn replay_general_input_v1(
                 operation: operation.clone(),
                 answers: answers.to_vec(),
                 choice,
-                operation_history_index: runner
-                    .banner_start
-                    .ok_or("Banner checkpoint lost actual operation")?,
+                operation_history_index: match runner.banner_start {
+                    Some(start) => start,
+                    None => refuse_after!(checkpoint, "Banner checkpoint lost actual operation"),
+                },
                 genesis_current_slots_v69: current_slots.cloned(),
             }));
         } else {
             let GeneralChoiceV36::Host { choice, capture } = choice else {
-                return Err("legacy host checkpoint changed kind".into());
+                refuse_after!(checkpoint, "legacy host checkpoint changed kind");
             };
-            let answers = answers
+            let answers = match answers
                 .iter()
                 .map(|answer| match answer {
                     GeneralAnswerV36::Host(host) => Ok(host.clone()),
                     _ => Err("legacy host checkpoint contains color answer"),
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(answers) => answers,
+                Err(refusal) => refuse_after!(checkpoint, refusal),
+            };
             checkpoint.engine.linked_aura_operation_v1.pending = Some(Box::new(CheckpointV1 {
                 original: Box::new(clean_original),
                 operation: operation.clone(),
@@ -1989,18 +2065,28 @@ fn replay_general_input_v1(
             runner.used_banner,
             &mut checkpoint,
         );
-        if let Some(halt) =
-            settle_replayed_overrun(&mut checkpoint, validation_budget, dry_run_graveyard)
-        {
+        if let Some(halt) = settle_replayed_overrun(
+            &mut checkpoint,
+            validation_budget.as_deref_mut(),
+            dry_run_graveyard,
+        ) {
             return Ok((*checkpoint, Some(halt)));
         }
-        enclosed?;
+        if let Err(refusal) = enclosed {
+            refuse_after!(checkpoint, refusal);
+        }
         if dry_run_graveyard {
-            crate::graveyard_order_v1::finish_dry_run_runner(&mut checkpoint)?;
+            if let Err(refusal) = crate::graveyard_order_v1::finish_dry_run_runner(&mut checkpoint)
+            {
+                refuse_after!(checkpoint, refusal);
+            }
         }
         return Ok((*checkpoint, None));
     }
-    let result = result?;
+    let result = match result {
+        Ok(result) => result,
+        Err(refusal) => refuse_after!(staged, refusal),
+    };
     // Completion journals: each append propagates its crossing, so a
     // crossing at one stops before the next sort or append.
     if let Err(crossed) = complete_entry_journals(&mut staged, &runner) {
@@ -2014,7 +2100,7 @@ fn replay_general_input_v1(
                 );
                 return Ok((staged, Some(halt)));
             }
-            StopV1::Refused(refusal) => return Err(StopV1::Refused(refusal)),
+            StopV1::Refused(refusal) => refuse_after!(staged, refusal),
         }
     }
     let enclosed = if let Some(original) = original {
@@ -2028,12 +2114,20 @@ fn replay_general_input_v1(
     } else {
         Ok(())
     };
-    if let Some(halt) = settle_replayed_overrun(&mut staged, validation_budget, dry_run_graveyard) {
+    if let Some(halt) = settle_replayed_overrun(
+        &mut staged,
+        validation_budget.as_deref_mut(),
+        dry_run_graveyard,
+    ) {
         return Ok((staged, Some(halt)));
     }
-    enclosed?;
+    if let Err(refusal) = enclosed {
+        refuse_after!(staged, refusal);
+    }
     if dry_run_graveyard {
-        crate::graveyard_order_v1::finish_dry_run_runner(&mut staged)?;
+        if let Err(refusal) = crate::graveyard_order_v1::finish_dry_run_runner(&mut staged) {
+            refuse_after!(staged, refusal);
+        }
     }
     Ok((staged, result))
 }
@@ -2225,7 +2319,14 @@ fn choose(
 /// All selected until-event effects triggered by the same event return in one
 /// entry batch. A creature entering in that batch cannot be a chosen Aura host
 /// because host legality is determined before any member enters (303.4f).
-pub(crate) fn return_departures(state: &mut GameState, departures: &[(crate::ids::ObjectId, u32)]) {
+///
+/// A crossing inside returns at once as the typed signal: no further
+/// capture, owner choice, checkpoint copy, batch, answer receipt or expiry
+/// runs, and the caller stops too.
+pub(crate) fn return_departures(
+    state: &mut GameState,
+    departures: &[(crate::ids::ObjectId, u32)],
+) -> crate::step_bound_v1::ChargeV1 {
     use crate::banishing_light_v1::NoReturnV1;
     use crate::state::Zone;
     let mut records = Vec::new();
@@ -2238,7 +2339,7 @@ pub(crate) fn return_departures(state: &mut GameState, departures: &[(crate::ids
         !selected
     });
     if records.is_empty() {
-        return;
+        return Ok(());
     }
     let result = (|| -> Result<(), String> {
         let mut reasons = vec![None; records.len()];
@@ -2309,13 +2410,19 @@ pub(crate) fn return_departures(state: &mut GameState, departures: &[(crate::ids
             hook_crossed(state)?;
             crate::banishing_light_v1::record_expiry(state, record, start, reason);
         }
-        Ok(())
+        hook_crossed(state)
     })();
-    if result.is_err() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            departures[0].0,
-        ));
+    match result.map_err(|refusal| crate::step_bound_v1::classify_refusal_v1(state, refusal)) {
+        Ok(()) => Ok(()),
+        // The latched crossing returns to the caller, which stops.
+        Err(StopV1::Crossed(crossed)) => Err(crossed),
+        Err(StopV1::Refused(_)) => {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                departures[0].0,
+            ));
+            Ok(())
+        }
     }
 }
 
@@ -2858,7 +2965,6 @@ pub(crate) fn step_with_validation(
     } else if !saved_choice_offers(state, &action) {
         return Err("answer is outside the current linked operation menu".into());
     }
-    let budget = state.engine.event_history.step_budget_v1();
     let marker = state.engine.linked_aura_operation_v1.damage_order;
     let order = marker
         .unwrap_or(hallow_replay::Order::Expanded)
@@ -2866,12 +2972,9 @@ pub(crate) fn step_with_validation(
     if pending_bound_halt(state).is_some() {
         return Ok(());
     }
-    let result = order.and_then(|order| apply(state, action, Some(ValidatedAnswer(order))));
-    // A rejected answer keeps the same decision open and restores its meter.
-    if result.is_err() {
-        state.engine.event_history.set_step_budget_v1(budget);
-    }
-    result
+    // An issued answer this owner then refuses keeps the same decision open,
+    // and the validation it ran still counts against the interval.
+    order.and_then(|order| apply(state, action, Some(ValidatedAnswer(order))))
 }
 
 pub(crate) fn apply_step(
@@ -2968,9 +3071,18 @@ fn step_in_order(
                 None,
             )
         });
+        let ReplayedV1 { replayed, meter } = replayed;
         let (mut next, _) = match replayed {
             Ok(replayed) => replayed,
-            Err(stop) => return install_replayed(state, Err(stop)),
+            Err(stop) => {
+                return install_replayed(
+                    state,
+                    ReplayedV1 {
+                        replayed: Err(stop),
+                        meter,
+                    },
+                )
+            }
         };
         if marker.is_none()
             && order != hallow_replay::Order::Expanded
@@ -3135,17 +3247,14 @@ fn step_in_order(
     }
     // A fresh Step's start append can be its first charge: `engine::step`
     // admitted the action against the issued decision before any charge.
-    let replayed = replay(state, &OperationV1::Step(action), &[]);
+    let replayed = replay_live_v1(state, &OperationV1::Step(action));
     install_replayed(state, replayed)
 }
 
 /// The live boundary of a replayed driver answer. A crossing settles on the
 /// live world (the replay staged nothing); a replayed world replaces it.
-fn install_replayed(
-    state: &mut GameState,
-    replayed: Result<(GameState, Option<Decision>), StopV1>,
-) -> Result<(), String> {
-    match replayed {
+fn install_replayed(state: &mut GameState, answer: ReplayedV1) -> Result<(), String> {
+    match answer.replayed {
         Ok((next, _)) => {
             *state = next;
             Ok(())
@@ -3154,7 +3263,12 @@ fn install_replayed(
             crossed.settle(state);
             Ok(())
         }
-        Err(StopV1::Refused(refusal)) => Err(refusal),
+        Err(StopV1::Refused(refusal)) => {
+            // The replayed world is discarded; the work it ran still counts
+            // against this interval (`step_bound_v1`).
+            crate::step_bound_v1::carry_replay_budget_v1(state, answer.meter);
+            Err(refusal)
+        }
     }
 }
 
@@ -3211,7 +3325,8 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
     if locally_owned(state) || !potential_operation(state) {
         return crate::engine::advance_without_linked_aura_v1(state);
     }
-    match replay(state, &OperationV1::Advance, &[]) {
+    let ReplayedV1 { replayed, meter } = replay_live_v1(state, &OperationV1::Advance);
+    match replayed {
         Ok((next, result)) => {
             *state = next;
             result
@@ -3221,6 +3336,10 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
         Err(StopV1::Refused(_error)) => {
             #[cfg(test)]
             eprintln!("Linked operation advance rejected: {_error}");
+            // The discarded advance's work still counts against this call.
+            if let Some(source) = crate::step_bound_v1::carry_replay_budget_v1(state, meter) {
+                return bound_halt(source);
+            }
             Decision::Halted {
                 mechanic: crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                 source: crate::ids::ObjectId(0),
@@ -3278,14 +3397,18 @@ pub(crate) fn event(state: &mut GameState, operation: OperationV1) -> bool {
     ) {
         return false;
     }
-    match replay(state, &operation, &[]) {
+    let ReplayedV1 { replayed, meter } = replay_live_v1(state, &operation);
+    match replayed {
         Ok((next, _)) => *state = next,
         // Crossed before staging (an enclosing append, such as a sacrifice
         // logged before its batch): settle on this world, stage nothing.
         Err(StopV1::Crossed(crossed)) => {
             crossed.settle(state);
         }
-        Err(StopV1::Refused(_)) => {}
+        // The discarded operation's work still counts against the interval.
+        Err(StopV1::Refused(_)) => {
+            crate::step_bound_v1::carry_replay_budget_v1(state, meter);
+        }
     }
     true
 }
@@ -3634,12 +3757,10 @@ fn hook_record_mage(state: &mut GameState, journal: mage_entry::JournalV1) -> Re
 }
 
 /// A crossing by native work a hook invoked (a capture, a return batch).
-/// Only inside a linked replay: a departure processed without an operation
-/// owner keeps main's native behavior.
+/// The hook stops with a refusal its native caller classifies as the
+/// latched crossing (`step_bound_v1::classify_refusal_v1`), so that caller
+/// stops too; inside a linked replay the replay settles it.
 fn hook_crossed(state: &GameState) -> Result<(), String> {
-    if state.engine.linked_aura_operation_v1.runtime.is_none() {
-        return Ok(());
-    }
     crate::step_bound_v1::crossed_v1(state)
         .map_err(crate::step_bound_v1::BoundCrossedV1::defer_to_replay)
 }
@@ -3719,6 +3840,7 @@ pub(crate) fn resolve_show_and_tell(
     // choices before paying discard costs or committing any Show and Tell
     // choice receipts.
     for &physical in &entrants {
+        hook_crossed(state)?;
         if !prepare_registered_entry(
             state,
             physical.source,
@@ -3733,6 +3855,9 @@ pub(crate) fn resolve_show_and_tell(
     }
     let mut proposals = Vec::new();
     for physical in entrants {
+        // A payment or replacement before may be the crossing: no copy clone,
+        // choice journal or batch follows it.
+        hook_crossed(state)?;
         let mut copy = metamorph_mage_copy(state, physical.source);
         let ProposedEvent::ZoneChange(mut proposal) =
             ProposedEvent::zone_change(physical.source, Zone::Battlefield)
@@ -4327,6 +4452,9 @@ fn pay_copy_entry_cost(
     if let Some(crate::copy_entry_v1::EntryAnswer::Discard(Some(land))) = copy.entry_answer {
         let before = state.engine.event_history.len();
         crate::engine::commit_discarded_card_for_copy_entry(state, land.source);
+        // The discard may be the crossing: no history scan or payment
+        // receipt follows it, and the caller stops at the same latch.
+        hook_crossed(state)?;
         let offset = state.engine.event_history[before..].iter().position(|e| matches!(e, CommittedEvent::ZoneChange {object, from:Zone::Hand, to, ..} if *object == land.source && *to != Zone::Hand)).ok_or("Mox Diamond copy lost its discarded land")?;
         let discard_at = before + offset;
         copy.discarded_at = Some(discard_at);
@@ -4337,6 +4465,7 @@ fn pay_copy_entry_cost(
             land,
             discard_at,
         );
+        hook_crossed(state)?;
     }
     Ok(())
 }
@@ -5421,7 +5550,7 @@ pub(crate) fn run_drake_operation_v1(
     operation: &OperationV1,
 ) -> Result<(), String> {
     crate::drake_hatcher_v1::custody::validate(state)?;
-    let replayed = replay_general(state, operation, &[], false);
+    let replayed = replay_live_v1(state, operation);
     install_replayed(state, replayed)
 }
 #[cfg(all(
@@ -5578,6 +5707,28 @@ mod runner_serde_tests {
         }
     }
 
+    /// Rows 7 and 18: a crossing that kept an earlier halt's precedence
+    /// records no bound source, yet it ends a reconstruction all the same:
+    /// no whole-world comparison or retry follows it.
+    #[test]
+    fn step_bound_a_crossing_behind_an_earlier_halt_exhausts_the_reconstruction() {
+        use crate::step_bound_v1::STEP_BOUND_V1;
+
+        let mut crossed = crate::event_history_v1::StepBudgetV1::default();
+        crossed.steps = STEP_BOUND_V1 + 1;
+        crossed.halt_before_overrun = Some((
+            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+            crate::ids::ObjectId(3),
+        ));
+        assert!(crossed.halt_source.is_none());
+        assert!(ValidationReplayV1(Some(crossed)).exhausted());
+        let mut at_bound = crossed;
+        at_bound.steps = STEP_BOUND_V1;
+        at_bound.halt_before_overrun = None;
+        assert!(!ValidationReplayV1(Some(at_bound)).exhausted());
+        assert!(!ValidationReplayV1(None).exhausted());
+    }
+
     #[test]
     fn step_bound_padded_hallow_menu_refuses_unoffered_index_without_metering() {
         use crate::eternal_pauper_pf1c_v1::ordinary_damage::OrdinaryV1;
@@ -5628,16 +5779,45 @@ mod runner_serde_tests {
                 choice: Box::new(choice),
                 used_banner: false,
             }));
-        let mut restored: GameState =
+        let restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        for _ in 0..STEP_BOUND_V1 {
-            restored.engine.event_history.note_step_v1();
+        // Restored, the padded checkpoint is a legacy checkpoint: the answer
+        // first reissues the decision through the metered driver. Below the
+        // bound that reissue (charged once) exposes no option, so nothing is
+        // admitted and repeated answers charge nothing more; the world is
+        // never changed.
+        let mut below = restored.clone();
+        assert!(crate::engine::step(&mut below, answer.clone()).is_err());
+        let reissued = steps_since_decision_v1(&below);
+        assert!(reissued >= 1);
+        assert_eq!(below, restored);
+        assert!(below.engine.halted.is_none());
+        for _ in 0..3 {
+            assert!(crate::engine::step(&mut below, answer.clone()).is_err());
+            assert_eq!(steps_since_decision_v1(&below), reissued);
+            assert_eq!(below, restored);
         }
-        let before = restored.clone();
-        assert!(crate::engine::step(&mut restored, answer).is_err());
-        assert_eq!(restored, before);
-        assert_eq!(steps_since_decision_v1(&restored), STEP_BOUND_V1);
-        assert!(restored.engine.halted.is_none());
+        // At the bound the reissue's first charge is the crossing: it
+        // settles with its own source, before any answer is admitted.
+        let mut at_bound = restored.clone();
+        for _ in 0..STEP_BOUND_V1 {
+            at_bound
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
+        }
+        crate::engine::step(&mut at_bound, answer).unwrap();
+        assert_eq!(steps_since_decision_v1(&at_bound), STEP_BOUND_V1 + 1);
+        assert!(matches!(
+            at_bound.engine.halted,
+            Some((crate::engine::UnsupportedMechanic::StepBoundExceeded, _))
+        ));
+        assert_eq!(at_bound, {
+            let mut expected = restored.clone();
+            expected.engine.halted = at_bound.engine.halted;
+            expected
+        });
     }
 
     #[test]

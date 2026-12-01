@@ -8,6 +8,8 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 
 pub(crate) fn attack_program() -> EffectOp {
@@ -74,7 +76,11 @@ pub(crate) fn capture_attack(state: &mut GameState, declaration: usize) {
         turn_key: state.turn_key_v1(),
         active_player: state.active_player,
     };
-    state.engine.event_history.push(event.clone());
+    state
+        .engine
+        .event_history
+        .push(event.clone())
+        .defer_crossing_v1();
     state.engine.event_log.push(event);
 }
 fn capture_at(state: &GameState, index: usize) -> Result<AbilitySourceContractV4, String> {
@@ -172,7 +178,8 @@ pub(crate) fn collect_attacks(
             .event_history
             .push(CommittedEvent::HighSocietyHunterAttackCollectedV1 {
                 capture_history_index: index,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(pending)
 }

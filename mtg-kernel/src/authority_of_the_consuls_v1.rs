@@ -5,6 +5,8 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::{PendingTrigger, TriggerCondition};
 use serde::{Deserialize, Serialize};
 
@@ -167,7 +169,8 @@ pub(crate) fn record_entry(state: &mut GameState, entry_history_index: usize) {
             entrant_controller,
             visibility,
             sources: sources.clone(),
-        });
+        })
+        .defer_crossing_v1();
     crate::authority_public_capture_v1::record_entry(state, observer_authority_index);
     for source in sources {
         let capture = AuthorityEntryCaptureV1 {
@@ -181,7 +184,7 @@ pub(crate) fn record_entry(state: &mut GameState, entry_history_index: usize) {
         };
         let event = CommittedEvent::AuthorityEntryCaptureV1 { capture };
         state.engine.event_log.push(event.clone());
-        state.engine.event_history.push(event);
+        state.engine.event_history.push(event).defer_crossing_v1();
     }
 }
 
@@ -317,7 +320,8 @@ pub(crate) fn collect(
             .event_history
             .push(CommittedEvent::AuthorityEntryCollectedV1 {
                 capture_history_index,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(pending)
 }
@@ -411,7 +415,8 @@ pub(crate) fn publish(state: &mut GameState, item: &crate::state::StackItem) -> 
         .push(CommittedEvent::AuthorityEntryPublishedV1 {
             capture_history_index: *capture_history_index,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -473,7 +478,8 @@ pub(crate) fn finish(state: &mut GameState, item: &crate::state::StackItem) {
             capture_history_index: *capture_history_index,
             stack_item_id: item.v4.stack_item_id,
             operation_history_index: u64::try_from(*operation_index).expect("bounded history"),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 /// The accepted counter primitive calls this with its validated removed item.
@@ -503,7 +509,8 @@ pub(crate) fn record_countered(state: &mut GameState, item: &crate::state::Stack
             stack_item_id: item.v4.stack_item_id,
             source,
             kind: AuthorityEntryOperationKindV1::CounterCommitted,
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn resolve(state: &mut GameState, ctx: &ExecCtx, capture_history_index: u64) {
@@ -566,7 +573,8 @@ pub(crate) fn resolve(state: &mut GameState, ctx: &ExecCtx, capture_history_inde
                 life_gain_history_index: u64::try_from(start + gain_index)
                     .expect("bounded history"),
             },
-        });
+        })
+        .defer_crossing_v1();
 }
 
 fn validate_operation(state: &GameState, index: usize) -> Result<(), String> {

@@ -1,5 +1,7 @@
 use super::*;
 use crate::effect::{self, ExecCtx};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn ready(actor: PlayerId) -> GameState {
     let forest = card_def::card_id_by_name("Forest").unwrap();
@@ -105,13 +107,13 @@ pub(crate) mod future_printed {
                 matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor.opponent()),
                 "actual Temporal priority {decision:?}"
             );
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         assert!(
             matches!(next(state), Decision::CastSpellOrPass { player, castable_spells, .. }
             if player == actor && castable_spells.contains(&source))
         );
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
         assert!(state.engine.pending_cast.is_none());
         assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
@@ -124,7 +126,7 @@ pub(crate) mod future_printed {
             Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
             other => panic!("unexpected actual traversal {other:?}"),
         };
-        engine::step(state, action).unwrap();
+        engine::issue_and_step_for_test(state, action).unwrap();
     }
     pub(crate) fn resolve(state: &mut GameState) {
         for _ in 0..20 {
@@ -244,13 +246,13 @@ pub(crate) mod future_printed {
                     1 => {
                         let cease = corrupt.engine.event_history.iter().find(|event|matches!(event,
                             CommittedEvent::ExtraTurnVirtualCeasedV1 {stack_item_id,..} if *stack_item_id==copy_id)).unwrap().clone();
-                        corrupt.engine.event_history.push(cease);
+                        corrupt.engine.event_history.push(cease).defer_crossing_v1();
                     }
                     _ => unreachable!(),
                 }
                 let mut restored = restore(&corrupt);
                 let before = serde_json::to_vec(&restored).unwrap();
-                assert!(engine::step(&mut restored, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut restored, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&restored).unwrap(), before);
             }
             let queued = &state.extra_turn_v1.as_ref().unwrap().queued;
@@ -301,7 +303,9 @@ pub(crate) mod future_printed {
             state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 2;
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
             let before = serde_json::to_vec(&state).unwrap();
-            assert!(engine::step(&mut state, Action::CastSpell(source)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).is_err()
+            );
             assert_eq!(before, serde_json::to_vec(&state).unwrap());
             let original = cast(&mut state, actor);
             for mutation in 0..3 {
@@ -328,20 +332,20 @@ pub(crate) mod future_printed {
                     _ => unreachable!(),
                 }
                 let before = serde_json::to_vec(&corrupt).unwrap();
-                assert!(engine::step(&mut corrupt, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut corrupt, Action::Pass).is_err());
                 assert_eq!(before, serde_json::to_vec(&corrupt).unwrap());
             }
             let counter = put(&mut state, actor.opponent(), "Counterspell", Zone::Hand);
             state.players[actor.opponent().index()].mana_pool[ManaColor::U.pool_index()] = 2;
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(
                 matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor.opponent())
             );
-            engine::step(&mut state, Action::CastSpell(counter)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
             assert!(
                 matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets == vec![Target::Object(original.source)])
             );
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::Object(original.source)),
             )
@@ -365,7 +369,7 @@ pub(crate) mod future_printed {
             let mut dropped = restore(&state);
             dropped.stack.clear();
             let before = dropped.state_hash();
-            assert!(engine::step(&mut dropped, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut dropped, Action::Pass).is_err());
             assert_eq!(dropped.state_hash(), before);
             dropped
                 .engine
@@ -373,10 +377,11 @@ pub(crate) mod future_printed {
                 .push(CommittedEvent::ExtraTurnOwnerRemovedV1 {
                     item: Box::new(item.clone()),
                     outcome: RemovalV1::Countered,
-                });
+                })
+                .defer_crossing_v1();
             let mut forged = restore(&dropped);
             let before = forged.state_hash();
-            assert!(engine::step(&mut forged, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut forged, Action::Pass).is_err());
             assert_eq!(forged.state_hash(), before);
             let mut erased = restore(&state);
             erased
@@ -384,7 +389,7 @@ pub(crate) mod future_printed {
                 .event_history
                 .retain(|event| !matches!(event, CommittedEvent::ExtraTurnOwnerPublishedV1 { .. }));
             let before = erased.state_hash();
-            assert!(engine::step(&mut erased, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut erased, Action::Pass).is_err());
             assert_eq!(erased.state_hash(), before);
         }
     }
@@ -403,25 +408,29 @@ pub(crate) mod future_printed {
             let mut forged = restore(&paid);
             forged.stack.clear();
             forged.extra_turn_v1 = resolved.extra_turn_v1.clone();
-            forged.engine.event_history.extend(
-                resolved
-                    .engine
-                    .event_history
-                    .iter()
-                    .filter(|event| {
-                        matches!(event,
-                            CommittedEvent::ExtraTurnOwnerRemovedV1 {item,..}
-                                | CommittedEvent::ExtraTurnScheduledV1 {item}
-                                if item.v4.stack_item_id==original.v4.stack_item_id
-                        ) || matches!(event, CommittedEvent::ExtraTurnStartedV1 { .. })
-                    })
-                    .cloned(),
-            );
+            forged
+                .engine
+                .event_history
+                .try_extend(
+                    resolved
+                        .engine
+                        .event_history
+                        .iter()
+                        .filter(|event| {
+                            matches!(event,
+                                CommittedEvent::ExtraTurnOwnerRemovedV1 {item,..}
+                                    | CommittedEvent::ExtraTurnScheduledV1 {item}
+                                    if item.v4.stack_item_id==original.v4.stack_item_id
+                            ) || matches!(event, CommittedEvent::ExtraTurnStartedV1 { .. })
+                        })
+                        .cloned(),
+                )
+                .defer_crossing_v1();
             for _ in 0..2 {
                 let mut restored = restore(&forged);
                 let before = serde_json::to_vec(&restored).unwrap();
                 assert!(validate(&restored).is_err());
-                assert!(engine::step(&mut restored, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut restored, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&restored).unwrap(), before);
             }
             let mut erased = restore(&resolved);
@@ -430,7 +439,7 @@ pub(crate) mod future_printed {
                 CommittedEvent::ZoneChange {object,from:Zone::Stack,..} if *object==original.source)
             });
             let before = erased.state_hash();
-            assert!(engine::step(&mut erased, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut erased, Action::Pass).is_err());
             assert_eq!(erased.state_hash(), before);
         }
     }
@@ -453,7 +462,7 @@ pub(crate) mod future_printed {
                 .event_history
                 .retain(|event| !matches!(event, CommittedEvent::ExtraTurnVirtualCeasedV1 { .. }));
             let before = erased.state_hash();
-            assert!(engine::step(&mut erased, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut erased, Action::Pass).is_err());
             assert_eq!(erased.state_hash(), before);
             resolve(&mut state);
             assert_eq!(state.extra_turn_v1.as_ref().unwrap().queued.len(), 1);
@@ -502,7 +511,7 @@ pub(crate) mod future_printed {
             let mut wrong_round = restore(&state);
             wrong_round.life_loss_turn_v1.as_mut().unwrap().turn = wrong_round.turn;
             let before = serde_json::to_vec(&wrong_round).unwrap();
-            assert!(engine::step(&mut wrong_round, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut wrong_round, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&wrong_round).unwrap(), before);
             let gain = CommittedEvent::LifeGain {
                 player: actor.opponent(),
@@ -580,7 +589,11 @@ pub(crate) mod future_printed {
                 {
                     assert_eq!(player, actor);
                     assert!(legal_targets.contains(&Target::Object(source)));
-                    engine::step(state, Action::ChooseTarget(Target::Object(source))).unwrap();
+                    engine::issue_and_step_for_test(
+                        state,
+                        Action::ChooseTarget(Target::Object(source)),
+                    )
+                    .unwrap();
                     choices += 1;
                 } else {
                     pass(state, decision);
@@ -645,7 +658,7 @@ pub(crate) mod future_printed {
                 for _ in 0..2 {
                     let mut restored = restore(&corrupt);
                     let before = serde_json::to_vec(&restored).unwrap();
-                    assert!(engine::step(&mut restored, Action::Pass).is_err());
+                    assert!(engine::issue_and_step_for_test(&mut restored, Action::Pass).is_err());
                     assert_eq!(before, serde_json::to_vec(&restored).unwrap());
                 }
             }

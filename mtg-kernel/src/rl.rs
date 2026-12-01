@@ -5842,7 +5842,8 @@ fn genuine_paid_conqueror_projection_proof_keeps_original_state_rows_and_full_pr
         }
         for published in [false, true] {
             if published {
-                engine::step(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0, 1]))
+                    .unwrap();
                 assert!(state.engine.pending_triggers.is_empty());
                 let proof = ValidatedStateV49::new(&state).unwrap();
                 let rows = state
@@ -16998,11 +16999,11 @@ mod glint_hawk_optional_cost_tests {
         put_object(&mut state, "Ichor Wellspring", Zone::Battlefield);
         state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
 
-        engine::step(&mut state, Action::CastSpell(hawk)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(hawk)).unwrap();
         let decision = loop {
             match engine::advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } => {
-                    engine::step(&mut state, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
                 other => break other,
             }
@@ -17046,7 +17047,7 @@ mod glint_hawk_optional_cost_tests {
                 panic!("expected a direct Action candidate");
             };
             let mut applied = state.clone();
-            engine::step(&mut applied, action)
+            engine::issue_and_step_for_test(&mut applied, action)
                 .unwrap_or_else(|error| panic!("candidate action failed to apply: {error}"));
         }
     }
@@ -17101,7 +17102,7 @@ mod delver_of_secrets_reveal_tests {
         let decision = loop {
             match engine::advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } => {
-                    engine::step(&mut state, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
                 other => break other,
             }
@@ -17137,7 +17138,7 @@ mod delver_of_secrets_reveal_tests {
                 panic!("expected a direct Action candidate");
             };
             let mut applied = state.clone();
-            engine::step(&mut applied, action)
+            engine::issue_and_step_for_test(&mut applied, action)
                 .unwrap_or_else(|error| panic!("candidate action failed to apply: {error}"));
         }
     }
@@ -17221,7 +17222,7 @@ mod adventure_and_monarch_rl_tests {
             panic!("expected a direct Action candidate");
         };
         let mut applied = state.clone();
-        engine::step(&mut applied, action)
+        engine::issue_and_step_for_test(&mut applied, action)
             .unwrap_or_else(|error| panic!("candidate action failed to apply: {error}"));
         assert!(
             applied.stack.iter().any(|item| item.source == fang_dragon),
@@ -17250,7 +17251,7 @@ mod adventure_and_monarch_rl_tests {
             panic!("expected a direct Action candidate");
         };
         let mut applied = state.clone();
-        engine::step(&mut applied, action)
+        engine::issue_and_step_for_test(&mut applied, action)
             .unwrap_or_else(|error| panic!("candidate action failed to apply: {error}"));
         assert!(
             applied.stack.iter().any(|item| item.source == fang_dragon),
@@ -17401,10 +17402,14 @@ mod adventure_and_monarch_rl_tests {
         fn cast_disguised_bloom(state: &mut GameState) -> ObjectId {
             let bloom = put_object(state, PlayerId::P0, "Flourishing Bloom-Kin", Zone::Hand);
             state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
-            engine::step(state, Action::CastSpell(bloom)).unwrap();
+            engine::issue_and_step_for_test(state, Action::CastSpell(bloom)).unwrap();
             let decision = next(state);
             if matches!(decision, Decision::ChooseCastMode { .. }) {
-                engine::step(state, Action::ChooseCastMode(CastMode::Alternative)).unwrap();
+                engine::issue_and_step_for_test(
+                    state,
+                    Action::ChooseCastMode(CastMode::Alternative),
+                )
+                .unwrap();
                 assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
             } else {
                 assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
@@ -17430,7 +17435,7 @@ mod adventure_and_monarch_rl_tests {
             let physical = state.objects.get(bloom).card_def;
             let generation = state.objects.get(bloom).zone_change_count;
             let sentinel = card_id_by_name("Face-down creature").unwrap();
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(matches!(
                 next(&mut state),
                 Decision::CastSpellOrPass {
@@ -17442,16 +17447,17 @@ mod adventure_and_monarch_rl_tests {
             state.players[1].mana_pool[ManaColor::U.pool_index()] = 1;
             state.players[1].mana_pool[ManaColor::B.pool_index()] = 1;
             state.players[1].mana_pool[ManaColor::C.pool_index()] = 2;
-            engine::step(&mut state, Action::CastSpell(ertai)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(ertai)).unwrap();
             let mut chose_counter_mode = false;
             for _ in 0..8 {
                 match next(&mut state) {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     Decision::ChooseTriggerMode { legal_modes, .. } => {
                         assert!(legal_modes.contains(&0));
-                        engine::step(&mut state, Action::ChooseTriggerMode(0)).unwrap();
+                        engine::issue_and_step_for_test(&mut state, Action::ChooseTriggerMode(0))
+                            .unwrap();
                         chose_counter_mode = true;
                         break;
                     }
@@ -17484,7 +17490,7 @@ mod adventure_and_monarch_rl_tests {
             assert!(!serde_json::to_string(&candidate.record)
                 .unwrap()
                 .contains("Flourishing Bloom-Kin"));
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::StackItem(bloom_stack_id)),
             )
@@ -17531,7 +17537,7 @@ mod adventure_and_monarch_rl_tests {
                 Target::StackItem(state.stack.last().unwrap().v4.stack_item_id),
             );
             for _ in 0..2 {
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             }
             assert!(state.stack.is_empty());
@@ -17553,12 +17559,13 @@ mod adventure_and_monarch_rl_tests {
                 ProposedEvent::zone_change(vehicle, Zone::Battlefield),
             );
             next(&mut state);
-            engine::step(&mut state, Action::ActivateAbility(vehicle, 1)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(vehicle, 1))
+                .unwrap();
             assert!(matches!(
                 next(&mut state),
                 Decision::ChooseEffectTargets { .. }
             ));
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseEffectTarget(Target::Object(bloom)),
             )
@@ -17570,7 +17577,7 @@ mod adventure_and_monarch_rl_tests {
                     ..
                 }
             ));
-            engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert!(state.objects.get(bloom).tapped);
             let paid = state.stack.last().unwrap().v4.paid_cost_refs[0];
@@ -17632,8 +17639,12 @@ mod crystal_resolving_source_ref_native84_tests {
             });
             let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
             state.players[caster.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             let _ = engine::advance_until_decision(&mut state);
             for _ in 0..12 {
                 let d = engine::advance_until_decision(&mut state);
@@ -17641,7 +17652,7 @@ mod crystal_resolving_source_ref_native84_tests {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::ChooseEffectOption { player, .. } if player == receiver)

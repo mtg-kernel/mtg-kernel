@@ -1,6 +1,8 @@
 //! Native FDN248 Thousand-Year Storm: finalized cast snapshots and independent copies.
 //! No predecessor public projection or caller-authored operation supplies authority.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 mod casts;
 pub(crate) mod targets;
 pub use casts::CastFormV1;
@@ -295,7 +297,7 @@ fn append(state: &mut GameState, journal: JournalV1, visible_to_collector: bool)
     if visible_to_collector {
         state.engine.event_log.push(event.clone());
     }
-    state.engine.event_history.push(event);
+    state.engine.event_history.push(event).defer_crossing_v1();
 }
 fn at(state: &GameState, index: u64) -> Result<&JournalV1, String> {
     match state

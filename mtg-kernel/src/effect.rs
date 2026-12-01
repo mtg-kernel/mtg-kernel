@@ -28,6 +28,8 @@ pub(crate) mod sphinx_lore_v1;
 mod standard_ward;
 pub(crate) mod thousand_year_storm_v1;
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use standard_ward::WardPaymentChoice;
 mod standard_look;
 use standard_look::ConvokeLookChoice;
@@ -10683,19 +10685,23 @@ pub(crate) fn record_draw_replacement_choice(
     }
     let stack_item_id = pending.resolving_item.v4.stack_item_id;
     let path = choice.path.clone();
-    state.engine.event_history.push(if answered {
-        event::CommittedEvent::ResolutionDrawChoiceAnsweredV1 {
-            stack_item_id,
-            path,
-        }
-    } else {
-        event::CommittedEvent::ResolutionDrawChoiceOfferedV1 {
-            stack_item_id,
-            player: choice.player,
-            attempts: draw_choice_attempts(choice),
-            path,
-        }
-    });
+    state
+        .engine
+        .event_history
+        .push(if answered {
+            event::CommittedEvent::ResolutionDrawChoiceAnsweredV1 {
+                stack_item_id,
+                path,
+            }
+        } else {
+            event::CommittedEvent::ResolutionDrawChoiceOfferedV1 {
+                stack_item_id,
+                player: choice.player,
+                attempts: draw_choice_attempts(choice),
+                path,
+            }
+        })
+        .defer_crossing_v1();
 }
 
 /// The attempts of its draw a replacement choice leaves, counting its own:
@@ -13972,7 +13978,8 @@ pub(crate) fn suspend_miracle_draw(
             path: path.to_vec(),
             drawn: link,
             remaining,
-        });
+        })
+        .defer_crossing_v1();
     continuation
         .frames
         .push(EffectFrame::MiracleDrawRemainderV1 {
@@ -14289,8 +14296,20 @@ fn shuffle_after_search_move(
     staged: &mut GameState,
     player: PlayerId,
 ) -> Result<(), String> {
+    // The staged move may have crossed the driver's bound: its work is
+    // carried to the live world, which settles it there, and no reveal
+    // follow-up, shuffle or installation runs (`step_bound_v1`).
+    if crate::step_bound_v1::work_exceeded_v1(staged) {
+        crate::step_bound_v1::carry_staged_work_v1(state, staged);
+        return Err("effect continuation halted".into());
+    }
     if staged.engine.halted.is_some() {
         state.engine.halted = staged.engine.halted;
+        // The discarded move's work still counts against the interval.
+        state
+            .engine
+            .event_history
+            .set_step_budget_v1(staged.engine.event_history.step_budget_v1());
         return Err("library search move halted".into());
     }
     staged
@@ -14328,6 +14347,13 @@ fn drive_resumable_in_departure_scope_v1(
 
     let mut resolution_answer = None;
     loop {
+        // The frame just run (the last one included) may have ended with the
+        // crossing: no Miracle lookup, further frame or completion follows,
+        // and the crossing records this continuation's source.
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+            crossed.settle_at(state, continuation.ctx.source);
+            return Err("effect continuation halted".into());
+        }
         // An owned draw instruction stops only between its attempts, where
         // its next attempt is staged (its validator authenticates that stage).
         // A program with nothing left to do does not stop: nothing else
@@ -14362,7 +14388,7 @@ fn drive_resumable_in_departure_scope_v1(
         };
         // Frames can push frames, so this loop is bounded by the driver
         // call's step budget (`step_bound_v1`), which records the halt.
-        if crate::step_bound_v1::effect_frame(state, continuation.ctx.source)
+        if crate::step_bound_v1::effect_frame(state, continuation.ctx.source).is_err()
             || state.engine.halted.is_some()
         {
             return Err("effect continuation halted".into());
@@ -15108,11 +15134,14 @@ fn drive_resumable_in_departure_scope_v1(
                         &answered_frame,
                     )?;
                     continuation.answered_choice_guard = None;
-                    event::log_sacrifice(state, chosen.object);
-                    event::propose_and_commit(
-                        state,
-                        event::ProposedEvent::zone_change(chosen.object, Zone::Graveyard),
-                    );
+                    // A crossing marker moves nothing: the sacrifice ends
+                    // there (`step_bound_v1`).
+                    if event::log_sacrifice_owned(state, chosen.object, None).is_ok() {
+                        event::propose_and_commit(
+                            state,
+                            event::ProposedEvent::zone_change(chosen.object, Zone::Graveyard),
+                        );
+                    }
                 }
                 EffectFrame::PayManaThen {
                     player,
@@ -17406,7 +17435,7 @@ fn drive_resumable_in_departure_scope_v1(
                 let start_history_index = state.engine.event_history.len() as u64;
                 state.engine.event_history.push(event::CommittedEvent::SphinxsTutelageMillStartedV1 {
                     item: Box::new(continuation.resolving_item.clone()), library,
-                });
+                }).defer_crossing_v1();
                 continuation.frames.push(EffectFrame::SphinxsTutelageMillV1 {
                     start_history_index, previous_batch: None, ordered: None,
                 });
@@ -18789,7 +18818,7 @@ fn drive_resumable_in_departure_scope_v1(
                                     player,
                                     hand: hand_links(&original_hand),
                                 },
-                            );
+                            ).defer_crossing_v1();
                         }
                         continuation.frames.push(EffectFrame::Program {
                             op: leaf.clone(),
@@ -20473,21 +20502,24 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
     state: &mut GameState,
     source: ObjectId,
     left_zone_change_count: u32,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     if crate::linked_aura_operation_v1::defer_departure(state, source, left_zone_change_count) {
-        return;
+        return Ok(());
     }
     if state.engine.linked_exile_records.iter().any(|record| {
         record.source.source == source
             && record.source.zone_change_count == left_zone_change_count
             && crate::banishing_light_v1::owns_definition(record.source.card_def)
     }) {
+        // A crossing in the linked return stops this scan of the remaining
+        // links before any further work.
         crate::linked_aura_operation_v1::return_departures(
             state,
             &[(source, left_zone_change_count)],
-        );
+        )?;
     }
     loop {
+        crate::step_bound_v1::crossed_v1(state)?;
         let position = state.engine.linked_exile_records.iter().position(|record| {
             record.source.source == source
                 && record.source.zone_change_count == left_zone_change_count
@@ -20528,9 +20560,11 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
                                             capture_history_index,
                                         },
                                     ),
-                                    Err(_) => {
+                                    Err(refusal) => {
+                                        crate::step_bound_v1::classify_refusal_v1(state, refusal)
+                                            .into_crossing_v1()?;
                                         state.engine.halted=Some((crate::engine::UnsupportedMechanic::InvalidEffectContinuation,source));
-                                        return;
+                                        return Ok(());
                                     }
                                 }
                             }
@@ -20546,28 +20580,33 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
                                         continue;
                                     }
                                     Ok(false) => continue,
-                                    Err(_) => {
+                                    Err(refusal) => {
+                                        crate::step_bound_v1::classify_refusal_v1(state, refusal)
+                                            .into_crossing_v1()?;
                                         state.engine.halted=Some((crate::engine::UnsupportedMechanic::InvalidEffectContinuation,source));
-                                        return;
+                                        return Ok(());
                                     }
                                 }
                             }
-                            Err(_) => {
+                            Err(refusal) => {
+                                crate::step_bound_v1::classify_refusal_v1(state, refusal)
+                                    .into_crossing_v1()?;
                                 state.engine.halted = Some((
                                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                                     source,
                                 ));
-                                return;
+                                return Ok(());
                             }
                         }
                     }
                 }
-                Err(_) => {
+                Err(refusal) => {
+                    crate::step_bound_v1::classify_refusal_v1(state, refusal).into_crossing_v1()?;
                     state.engine.halted = Some((
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         source,
                     ));
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -20586,9 +20625,11 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
                 state,
                 event::ProposedEvent::zone_change_preserving_known_identity(record.exiled, to),
             );
+            crate::step_bound_v1::crossed_v1(state)?;
         }
         crate::banishing_light_v1::record_expiry(state, record, return_start, no_return_reason);
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -22673,8 +22714,10 @@ fn execute_in_departure_scope_v1(
             for inner in ops {
                 execute_native_child_v1(inner, ctx, state, native_row);
                 // A player who won the game ends it at once (104.1): the
-                // later instructions do not happen.
+                // later instructions do not happen. Nor do they after a
+                // child's work crossed the driver's bound (`step_bound_v1`).
                 if state.engine.halted.is_some()
+                    || crate::step_bound_v1::work_exceeded_v1(state)
                     || crate::eternal_cards_v1::owned_draws_v1::program_stops_after_win(state)
                 {
                     break;
@@ -23284,11 +23327,13 @@ fn execute_in_departure_scope_v1(
                         live.controller,
                     ))
             {
-                event::log_sacrifice(state, object);
-                event::propose_and_commit(
-                    state,
-                    event::ProposedEvent::zone_change(object, Zone::Graveyard),
-                );
+                // A crossing marker moves nothing (`step_bound_v1`).
+                if event::log_sacrifice_owned(state, object, None).is_ok() {
+                    event::propose_and_commit(
+                        state,
+                        event::ProposedEvent::zone_change(object, Zone::Graveyard),
+                    );
+                }
             }
         }
         EffectOp::PutSourceOntoBattlefieldAttachedToTarget { target } => {
@@ -26458,11 +26503,16 @@ fn execute_in_departure_scope_v1(
                 {
                     // A transferred source can itself be a legal opponent permanent.
                     // Its initial exile also ends this exact source duration.
-                    return_cards_exiled_until_source_leaves(
+                    // A crossing there stops this effect at once.
+                    if return_cards_exiled_until_source_leaves(
                         state,
                         ctx.source,
                         source_contract.zone_change_count,
-                    );
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
                 }
             }
         }
@@ -28153,7 +28203,11 @@ mod tests {
             let target = state.draw_card(player).unwrap();
             state.players[player.index()].mana_pool[crate::mana::ManaColor::U.pool_index()] = 1;
             crate::engine::advance_until_decision(&mut state);
-            crate::engine::step(&mut state, crate::engine::Action::CastSpell(target)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                crate::engine::Action::CastSpell(target),
+            )
+            .unwrap();
             assert!(matches!(
                 crate::engine::advance_until_decision(&mut state),
                 crate::engine::Decision::CastSpellOrPass { .. }
@@ -28219,7 +28273,11 @@ mod tests {
             state.players[player.index()].mana_pool[crate::mana::ManaColor::U.pool_index()] = 2;
             state.players[player.index()].mana_pool[crate::mana::ManaColor::G.pool_index()] = 2;
             crate::engine::advance_until_decision(&mut state);
-            crate::engine::step(&mut state, crate::engine::Action::CastSpell(target)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                crate::engine::Action::CastSpell(target),
+            )
+            .unwrap();
             assert!(matches!(
                 crate::engine::advance_until_decision(&mut state),
                 crate::engine::Decision::CastSpellOrPass { .. }
@@ -29717,7 +29775,8 @@ fn run_tutelage_batch_v1(
                 members,
                 repeat,
             })),
-        });
+        })
+        .defer_crossing_v1();
     if repeat {
         pending.frames.push(EffectFrame::SphinxsTutelageMillV1 {
             start_history_index: start,
@@ -30494,7 +30553,8 @@ pub(crate) fn begin_owned_lathril_v1(
         .event_history
         .push(event::CommittedEvent::LathrilCombatResolvedV1 {
             capture_history_index: owner.capture,
-        });
+        })
+        .defer_crossing_v1();
     *state = staged;
     Ok(())
 }
@@ -31400,18 +31460,23 @@ fn execute_copied_token_sacrifice_v1(
     }
     event::validate_published_copied_token_v1(state, &owner.item)?;
     let (_, _, _, source) = event::copied_token_trigger_v1(state, &owner.item)?;
-    state
+    if state
         .engine
         .event_history
         .push(event::CommittedEvent::CopiedTokenSacrificeFinishedV1 {
             stack_item_id: owner.item.v4.stack_item_id,
-        });
+        })
+        .is_err()
+    {
+        // The finishing receipt is the crossing: nothing is sacrificed.
+        return Ok(());
+    }
     if state.objects.try_get(source.source).is_some_and(|o| {
         o.zone == Zone::Battlefield
             && o.zone_change_count == source.zone_change_count
             && o.controller == source.controller
-    }) {
-        event::log_sacrifice(state, source.source);
+    }) && event::log_sacrifice_owned(state, source.source, None).is_ok()
+    {
         event::propose_and_commit(
             state,
             event::ProposedEvent::zone_change(source.source, Zone::Graveyard),
@@ -32018,7 +32083,8 @@ pub(crate) mod fiend_artisan_v1 {
                     source,
                     pending: p.clone(),
                 }),
-            });
+            })
+            .defer_crossing_v1();
         Ok(Some(at))
     }
     pub(crate) fn record_paid(
@@ -32041,7 +32107,8 @@ pub(crate) mod fiend_artisan_v1 {
             .push(event::CommittedEvent::FiendArtisanPaidV1 {
                 input_index,
                 item: Box::new(item.clone()),
-            });
+            })
+            .defer_crossing_v1();
         paid_x(state, &item).map(|_| ())
     }
     pub(crate) fn selected(state: &GameState, item: &StackItem) -> bool {
@@ -32198,7 +32265,8 @@ pub(crate) mod fiend_artisan_v1 {
             .push(event::CommittedEvent::FiendArtisanSearchStartedV1 {
                 stack_item_id: p.resolving_item.v4.stack_item_id,
                 library: bind_library_exact(state, p.ctx.controller),
-            });
+            })
+            .defer_crossing_v1();
         Ok(())
     }
     pub(super) fn finish(state: &mut GameState, item: &StackItem) {
@@ -32207,7 +32275,8 @@ pub(crate) mod fiend_artisan_v1 {
             .event_history
             .push(event::CommittedEvent::FiendArtisanSearchFinishedV1 {
                 stack_item_id: item.v4.stack_item_id,
-            });
+            })
+            .defer_crossing_v1();
     }
     pub(super) fn validate_pending(state: &GameState) -> Result<(), String> {
         let Some(p) = &state.engine.pending_effect else {

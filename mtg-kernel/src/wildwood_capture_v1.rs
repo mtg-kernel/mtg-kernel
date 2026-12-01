@@ -7,6 +7,8 @@ use crate::ids::{ObjectId, StackItemId};
 use crate::state::{
     AbilitySourceContractV4, GameState, StackItem, StackItemKind, StackTargetContractV4, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +70,8 @@ pub(crate) fn capture(
         .event_history
         .push(CommittedEvent::WildwoodCounterCaptureV1 {
             capture: Box::new(record),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 
@@ -173,7 +176,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) {
             .event_history
             .push(CommittedEvent::WildwoodTriggerPublishedV1 {
                 item: Box::new(item.clone()),
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 
@@ -217,7 +221,8 @@ pub(crate) fn begin(state: &mut GameState, item: &StackItem) -> Result<(), Strin
         .event_history
         .push(CommittedEvent::WildwoodTriggerResolvingV1 {
             stack_item_id: item.v4.stack_item_id,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -292,7 +297,8 @@ pub(crate) fn execute(state: &mut GameState, ctx: &ExecCtx, op: &EffectOp) -> Re
         .push(CommittedEvent::WildwoodTriggerOperationV1 {
             stack_item_id: id,
             counter_event_index,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -304,7 +310,8 @@ pub(crate) fn close(state: &mut GameState, item: &StackItem, countered: bool) {
                 .event_history
                 .push(CommittedEvent::WildwoodTriggerCounteredV1 {
                     item: Box::new(item.clone()),
-                });
+                })
+                .defer_crossing_v1();
         }
         state
             .engine
@@ -312,7 +319,8 @@ pub(crate) fn close(state: &mut GameState, item: &StackItem, countered: bool) {
             .push(CommittedEvent::WildwoodTriggerClosedV1 {
                 stack_item_id: item.v4.stack_item_id,
                 countered,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 

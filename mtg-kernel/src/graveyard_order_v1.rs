@@ -10,6 +10,8 @@ use crate::engine::{Action, Decision, UnsupportedMechanic};
 use crate::event::{CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameState, ObjectLinkV4, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::step_bound_v1::StopV1;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -189,12 +191,6 @@ pub(crate) fn owns_operation(state: &GameState) -> bool {
         && state.engine.graveyard_order_v1.runner.is_none()
 }
 
-/// A saved ordering checkpoint is open: its answer authenticates restored
-/// candidate lists before it can apply.
-pub(crate) fn has_pending(state: &GameState) -> bool {
-    state.engine.graveyard_order_v1.pending.is_some()
-}
-
 pub(crate) fn paused(state: &GameState) -> bool {
     state
         .engine
@@ -215,12 +211,16 @@ pub(crate) fn paused_decision(state: &GameState) -> Option<Decision> {
         .map(|(_, choice)| choice.decision())
 }
 
+/// Replays `operation` from `original` on the interval's `meter`, which
+/// seeds the staged world and receives its work on every outcome, a refusal
+/// after work ran included.
 fn replay(
     original: &GameState,
     operation: &OperationV1,
     answers: &[AnswerV1],
-    budget: crate::event_history_v1::StepBudgetV1,
+    meter: &mut crate::event_history_v1::StepBudgetV1,
 ) -> Result<(GameState, Option<Decision>), StopV1> {
+    let budget = *meter;
     // An enclosing append may already be past the bound (a sacrifice logged
     // before its batch, a direct sweep inside another operation). Stop before
     // any check, copy or stage; the caller settles on the world it owns.
@@ -246,6 +246,11 @@ fn replay(
     // The retained origin is serialized without runtime bookkeeping. Seed the
     // replay from the live decision, including after an ordinary restore.
     staged.engine.event_history.set_step_budget_v1(budget);
+    // A replayed world records only what its own driver issues.
+    staged
+        .engine
+        .event_history
+        .set_issuance_v1(crate::step_bound_v1::IssuanceV1::Unissued);
     staged.engine.graveyard_order_v1.runner = Some(Box::new(RunnerV1 {
         answers: answers.to_vec(),
         consumed: 0,
@@ -260,8 +265,10 @@ fn replay(
         OperationV1::Advance => Ok(Some(crate::engine::advance_until_decision_in_driver_v1(
             &mut staged,
         ))),
+        // A confirmed answer was admitted against its issued decision when
+        // it was given; its replay applies it without a second admission.
         OperationV1::Step(action) => {
-            crate::engine::step(&mut staged, action.clone()).map(|()| None)
+            crate::engine::step_admitted_v1(&mut staged, action.clone()).map(|()| None)
         }
         OperationV1::EffectBatch(events) => {
             crate::event::propose_and_commit_batch(&mut staged, events.clone());
@@ -272,16 +279,15 @@ fn replay(
             Ok(None)
         }
     };
-    let runner = staged
-        .engine
-        .graveyard_order_v1
-        .runner
-        .take()
-        .ok_or("graveyard order lost its private operation owner")?;
+    let runner = staged.engine.graveyard_order_v1.runner.take();
     // Every terminal kind ends the replay before it reads the runner.
     if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(&mut staged) {
+        *meter = staged.engine.event_history.step_budget_v1();
         return Ok((staged, Some(terminal)));
     }
+    // From here every outcome reports the staged work.
+    *meter = staged.engine.event_history.step_budget_v1();
+    let runner = runner.ok_or("graveyard order lost its private operation owner")?;
     if runner.consumed != answers.len() {
         return Err("graveyard order replay did not consume every exact answer".into());
     }
@@ -318,31 +324,37 @@ pub(crate) fn take_stages_v1() -> (u64, u64) {
     STAGES_V1.with(|count| count.replace((0, 0)))
 }
 
+/// Validates the pending checkpoint by its replay on `meter`, which
+/// receives the replay's work on every outcome. A crossing ends the
+/// validation with no comparison, whatever terminal it keeps; a refusal
+/// still carries the work done.
 fn validate_pending_replay(
     state: &GameState,
     pending: &PendingV1,
-    budget: crate::event_history_v1::StepBudgetV1,
-) -> Result<crate::event_history_v1::StepBudgetV1, String> {
+    meter: &mut crate::event_history_v1::StepBudgetV1,
+) -> Result<(), String> {
     let (rebuilt, _) = match replay(
         &pending.original,
         &pending.operation,
         &pending.answers,
-        budget,
+        meter,
     ) {
         Ok(replayed) => replayed,
         // Crossed before staging: the budget a staged copy would settle.
         Err(StopV1::Crossed(crossed)) => {
-            let mut budget = budget;
-            crossed.settle_unstaged(&pending.original, &mut budget);
-            return Ok(budget);
+            crossed.settle_unstaged(&pending.original, meter);
+            return Ok(());
         }
         Err(StopV1::Refused(refusal)) => return Err(refusal),
     };
-    let budget = rebuilt.engine.event_history.step_budget_v1();
-    if budget.halt_source.is_none() && rebuilt != *state {
+    *meter = rebuilt.engine.event_history.step_budget_v1();
+    if crate::step_bound_v1::budget_crossed_v1(*meter).is_err() {
+        return Ok(());
+    }
+    if rebuilt != *state {
         return Err("graveyard order checkpoint differs from its native replay".into());
     }
-    Ok(budget)
+    Ok(())
 }
 
 fn carry_replay_budget(
@@ -373,8 +385,9 @@ pub(crate) fn public_boundary(
     let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() else {
         return Ok(None);
     };
-    let budget = validate_pending_replay(state, pending, Default::default())?;
-    if budget.halt_source.is_some() {
+    let mut budget = Default::default();
+    validate_pending_replay(state, pending, &mut budget)?;
+    if crate::step_bound_v1::budget_crossed_v1(budget).is_err() {
         return Err("graveyard order checkpoint validation exceeded its budget".into());
     }
     let choice = &pending.choice;
@@ -412,10 +425,12 @@ pub(crate) fn public_boundary(
 
 pub(crate) fn advance(state: &mut GameState) -> Decision {
     let result = if let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() {
-        let validation =
-            validate_pending_replay(state, pending, state.engine.event_history.step_budget_v1());
-        validation.map(|budget| {
-            carry_replay_budget(state, budget).unwrap_or_else(|| {
+        let mut meter = state.engine.event_history.step_budget_v1();
+        let validation = validate_pending_replay(state, pending, &mut meter);
+        // The validation's work counts on every outcome.
+        match carry_replay_budget(state, meter) {
+            Some(halt) => Ok(halt),
+            None => validation.map(|()| {
                 state
                     .engine
                     .graveyard_order_v1
@@ -424,21 +439,20 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
                     .expect("successful validation retains the graveyard order")
                     .choice
                     .decision()
-            })
-        })
+            }),
+        }
     } else {
-        match replay(
-            state,
-            &OperationV1::Advance,
-            &[],
-            state.engine.event_history.step_budget_v1(),
-        ) {
+        let mut meter = state.engine.event_history.step_budget_v1();
+        match replay(state, &OperationV1::Advance, &[], &mut meter) {
             Ok((next, decision)) => {
                 *state = next;
                 Ok(decision.expect("native advance returns a decision"))
             }
             Err(StopV1::Crossed(crossed)) => Ok(crossed.settle_decision(state)),
-            Err(StopV1::Refused(refusal)) => Err(refusal),
+            Err(StopV1::Refused(refusal)) => match carry_replay_budget(state, meter) {
+                Some(halt) => Ok(halt),
+                None => Err(refusal),
+            },
         }
     };
     result.unwrap_or_else(|_| {
@@ -452,45 +466,57 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
         let Action::ChooseEffectTarget(Target::Object(object)) = action else {
             return Err("only an exact graveyard ordering choice is available".into());
         };
-        let card = pending
+        let card = *pending
             .choice
             .remaining
             .iter()
             .find(|card| card.binding.object == object)
             .ok_or("graveyard order choice is not in the native batch")?;
-        let budget =
-            validate_pending_replay(state, pending, state.engine.event_history.step_budget_v1())?;
-        if budget.halt_source.is_some() {
-            let _ = carry_replay_budget(state, budget);
+        let mut meter = state.engine.event_history.step_budget_v1();
+        let validation = validate_pending_replay(state, pending, &mut meter);
+        // An issued answer's validation counts on every outcome: a
+        // crossing settles here, a refusal keeps its charge.
+        if carry_replay_budget(state, meter).is_some()
+            || crate::step_bound_v1::budget_crossed_v1(meter).is_err()
+        {
             return Ok(());
         }
+        validation?;
+        let pending = state
+            .engine
+            .graveyard_order_v1
+            .pending
+            .as_ref()
+            .expect("validated graveyard order");
         let mut answers = pending.answers.clone();
         answers.push(AnswerV1 {
             choice: pending.choice.clone(),
-            card: *card,
+            card,
         });
-        match replay(&pending.original, &pending.operation, &answers, budget) {
+        match replay(&pending.original, &pending.operation, &answers, &mut meter) {
             Ok(replayed) => replayed,
             // Only when validation kept an earlier terminal's precedence.
             Err(StopV1::Crossed(crossed)) => {
                 crossed.settle(state);
                 return Ok(());
             }
-            Err(StopV1::Refused(refusal)) => return Err(refusal),
+            Err(StopV1::Refused(refusal)) => {
+                carry_replay_budget(state, meter);
+                return Err(refusal);
+            }
         }
     } else {
-        match replay(
-            state,
-            &OperationV1::Step(action),
-            &[],
-            state.engine.event_history.step_budget_v1(),
-        ) {
+        let mut meter = state.engine.event_history.step_budget_v1();
+        match replay(state, &OperationV1::Step(action), &[], &mut meter) {
             Ok(replayed) => replayed,
             Err(StopV1::Crossed(crossed)) => {
                 crossed.settle(state);
                 return Ok(());
             }
-            Err(StopV1::Refused(refusal)) => return Err(refusal),
+            Err(StopV1::Refused(refusal)) => {
+                carry_replay_budget(state, meter);
+                return Err(refusal);
+            }
         }
     };
     *state = next;
@@ -510,19 +536,18 @@ fn direct(state: &mut GameState, operation: OperationV1) {
     if !state.engine.graveyard_order_v1.is_empty() {
         return;
     }
-    match replay(
-        state,
-        &operation,
-        &[],
-        state.engine.event_history.step_budget_v1(),
-    ) {
+    let mut meter = state.engine.event_history.step_budget_v1();
+    match replay(state, &operation, &[], &mut meter) {
         Ok((next, _)) => *state = next,
         // Crossed before staging: settle on this world, copy nothing.
         Err(StopV1::Crossed(crossed)) => {
             crossed.settle(state);
         }
         Err(StopV1::Refused(_)) => {
-            halt(state);
+            // The discarded operation's work still counts.
+            if carry_replay_budget(state, meter).is_none() {
+                halt(state);
+            }
         }
     }
 }
@@ -640,7 +665,7 @@ pub(crate) fn defer_donated_entry(
     let index = u64::try_from(state.engine.event_history.len())
         .map_err(|_| "ordered entry history index exceeds u64")?;
     scene.deferred_triggers.push(index);
-    state.engine.event_history.push(marker);
+    state.engine.event_history.push(marker).defer_crossing_v1();
     Ok(true)
 }
 
@@ -973,14 +998,16 @@ impl PreparedBatchV1 {
             .text_scenes
             .pop()
             .ok_or("graveyard order batch lost its frozen departure scene")?;
-        if runner.quoting || state.engine.halted.is_some() || paused(state) {
-            return Ok(());
-        }
+        let quoting = runner.quoting;
         // A history append only counts its step; it does not halt. A batch
-        // whose commit crossed the bound settles here, before it collects
-        // arrivals, sizes the menu, clones candidates or snapshots the world.
+        // whose commit crossed the bound settles here, quoting or not,
+        // before it collects arrivals, sizes the menu, clones candidates,
+        // snapshots the world or records a deferred trigger.
         if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
             crossed.settle(state);
+            return Ok(());
+        }
+        if quoting || state.engine.halted.is_some() || paused(state) {
             return Ok(());
         }
         let actual = self.actual_arrivals(state)?;
@@ -1005,6 +1032,10 @@ impl PreparedBatchV1 {
             return Err("graveyard entry quote lost its selected final text".into());
         }
         for index in scene.deferred_triggers {
+            // A capture receipt may be the crossing: no later trigger follows.
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return Ok(());
+            }
             crate::full_text_v1::record_batch_entry_trigger(state, index)?;
         }
         Ok(())
@@ -1137,7 +1168,11 @@ mod tests {
         put(&mut state, owner.opponent(), "Masticore", Zone::Graveyard);
         state.engine.event_history.take_step_budget_v1();
         for _ in 1..STEP_BOUND_V1 {
-            state.engine.event_history.note_step_v1();
+            state
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
         }
 
         let donor_halt = (UnsupportedMechanic::FullTextDonorOutsideSetV1, source);
@@ -1151,7 +1186,8 @@ mod tests {
             state
                 .engine
                 .event_history
-                .push(CommittedEvent::UpkeepBegan { player: owner });
+                .push(CommittedEvent::UpkeepBegan { player: owner })
+                .defer_crossing_v1();
             Decision::Halted {
                 mechanic: donor_halt.0,
                 source,
@@ -1165,7 +1201,11 @@ mod tests {
             }
         );
 
-        state.engine.event_history.note_step_v1();
+        state
+            .engine
+            .event_history
+            .note_step_v1()
+            .defer_crossing_v1();
         crate::standard_cards_v1::gain_control(&mut state, source, owner.opponent());
         assert!(matches!(state.engine.event_history.last(),
             Some(CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, .. })
@@ -1204,7 +1244,11 @@ mod tests {
         for extra in [0, 1] {
             let mut branch = state.clone();
             for _ in 0..(STEP_BOUND_V1 - quote_steps + extra) {
-                branch.engine.event_history.note_step_v1();
+                branch
+                    .engine
+                    .event_history
+                    .note_step_v1()
+                    .defer_crossing_v1();
             }
             with_bound_v1(STEP_BOUND_V1, || {
                 crate::event::propose_and_commit_batch(&mut branch, events.clone());
@@ -1242,7 +1286,8 @@ mod tests {
         );
 
         let pending = state.engine.graveyard_order_v1.pending.as_ref().unwrap();
-        let validation = validate_pending_replay(&state, pending, Default::default()).unwrap();
+        let mut validation = Default::default();
+        validate_pending_replay(&state, pending, &mut validation).unwrap();
         assert!(validation.steps > 0);
         let card = *pending
             .choice
@@ -1259,7 +1304,7 @@ mod tests {
             &pending.original,
             &pending.operation,
             &answers,
-            Default::default(),
+            &mut Default::default(),
         )
         .unwrap();
         let application_steps = crate::step_bound_v1::steps_since_decision_v1(&answered);

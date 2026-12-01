@@ -1,6 +1,8 @@
 //! Exact wide life operations and distinct Conqueror capture successor.
 //! Frozen V49 records, journals, DTOs and ordinary events remain unchanged.
 use crate::bloodthirsty_conqueror_v49::{observers, owns_definition};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::TargetSpec,
     effect::EffectOp,
@@ -115,7 +117,8 @@ impl RecorderV59 {
                     original_world: self.original_world,
                     observer_world,
                 }),
-            });
+            })
+            .defer_crossing_v1();
         let batch_index = state.engine.event_history.len() as u64;
         let captures = observers
             .iter()
@@ -138,13 +141,18 @@ impl RecorderV59 {
                     observers,
                     input_history_index,
                 }),
-            });
+            })
+            .defer_crossing_v1();
         for observer in captures {
             let capture = CommittedEvent::ConquerorCapturedV59 {
                 batch_history_index: batch_index,
                 observer_index: observer,
             };
-            state.engine.event_history.push(capture.clone());
+            state
+                .engine
+                .event_history
+                .push(capture.clone())
+                .defer_crossing_v1();
             state.engine.event_log.push(capture);
         }
     }
@@ -452,7 +460,8 @@ pub(crate) fn collect(
             .event_history
             .push(CommittedEvent::ConquerorCollectedV59 {
                 capture_history_index: *capture,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(pending)
 }

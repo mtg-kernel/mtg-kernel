@@ -4,6 +4,8 @@
 //! not a public execution permit. Existing entry replay owns the entire native
 //! Step/Advance, including Aura hosts and simultaneous as-enters choices.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn definition(id: u16) -> bool {
     cfg!(all(
@@ -808,7 +810,8 @@ pub(crate) fn finish_terminal(
             departure_start: owner.departure_start as u64,
             departure_end: end as u64,
             departure,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -849,7 +852,8 @@ fn issue(state: &mut GameState, p: &mut EffectContinuation, c: ChoiceV1) -> Resu
         .push(event::CommittedEvent::GenesisWaveProgressV1 {
             item: Box::new(p.resolving_item.clone()),
             choice: Box::new(c.clone()),
-        });
+        })
+        .defer_crossing_v1();
     let rows = candidates(state, p, &c)?;
     let count = u16::try_from(rows.len()).map_err(|_| "Genesis Wave choice exceeds paid u16 X")?;
     if matches!(c.phase, PhaseV1::Graveyard { .. })
@@ -1000,7 +1004,8 @@ pub(crate) fn apply(
                 .push(event::CommittedEvent::GenesisWaveProgressV1 {
                     item: Box::new(p.resolving_item.clone()),
                     choice: Box::new(committed),
-                });
+                })
+                .defer_crossing_v1();
             return Ok(false);
         }
     }

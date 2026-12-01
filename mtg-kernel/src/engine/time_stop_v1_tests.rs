@@ -2,6 +2,8 @@
 //! explicitly labelled below are native primitives, not invented paid spells.
 use super::*;
 use crate::policy_observation_v6::tests::put;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn id(name: &str) -> u16 {
     card_def::card_id_by_name(name).unwrap()
@@ -187,7 +189,11 @@ fn step_bound_preserves_an_overrun_in_the_staged_time_stop_transaction() {
     assert!((2..STEP_BOUND_V1).contains(&steps_with_journal));
     let mut allowed = state.clone();
     for _ in 0..(STEP_BOUND_V1 - steps_with_journal) {
-        allowed.engine.event_history.note_step_v1();
+        allowed
+            .engine
+            .event_history
+            .note_step_v1()
+            .defer_crossing_v1();
     }
     let mut journal_overrun = allowed.clone();
     begin(&mut allowed, &item).unwrap();
@@ -196,7 +202,11 @@ fn step_bound_preserves_an_overrun_in_the_staged_time_stop_transaction() {
 
     // Disposal fits. The journal is the only step past the bound, and its
     // source is the resolving spell even though the staged stack is empty.
-    journal_overrun.engine.event_history.note_step_v1();
+    journal_overrun
+        .engine
+        .event_history
+        .note_step_v1()
+        .defer_crossing_v1();
     begin(&mut journal_overrun, &item).unwrap();
     assert_eq!(steps_since_decision_v1(&journal_overrun), STEP_BOUND_V1 + 1);
     assert_eq!(
@@ -210,7 +220,11 @@ fn step_bound_preserves_an_overrun_in_the_staged_time_stop_transaction() {
     assert_eq!(advance_until_decision(&mut journal_overrun), expected);
 
     for _ in 0..STEP_BOUND_V1 {
-        state.engine.event_history.note_step_v1();
+        state
+            .engine
+            .event_history
+            .note_step_v1()
+            .defer_crossing_v1();
     }
     begin(&mut state, &item).unwrap();
     assert_eq!(state.objects.get(source).zone, Zone::Stack);
@@ -368,7 +382,11 @@ fn paid_cleanup_discard_precedes_damage_and_duration_expiration_both_seats() {
             .find(|e| matches!(e, CommittedEvent::TimeStopJournalV1 { .. }))
             .unwrap()
             .clone();
-        duplicated.engine.event_history.push(saved);
+        duplicated
+            .engine
+            .event_history
+            .push(saved)
+            .defer_crossing_v1();
         refuses(duplicated);
         let mut phase = before.clone();
         phase.engine.time_stop_v1.0.as_mut().unwrap().phase = PhaseV1::Expiration;
@@ -718,7 +736,8 @@ fn paid_heartfire_disposal_cannot_gain_a_second_finished_or_live_outcome_both_se
                     .event_history
                     .push(CommittedEvent::SourcePowerActivationFinishedV1 {
                         stack_item_id: original.v4.stack_item_id,
-                    });
+                    })
+                    .defer_crossing_v1();
             } else {
                 forged.stack.push(original.clone());
             }
@@ -729,4 +748,42 @@ fn paid_heartfire_disposal_cannot_gain_a_second_finished_or_live_outcome_both_se
             assert!(crate::source_power_activation_v1::validate_state(&restore(&forged)).is_err());
         }
     }
+}
+
+/// The crossing sweep through an end-turn resolution with a cleanup
+/// discard, its expiration and the turn that follows: every charge of each
+/// interval, made the crossing, ends that interval there.
+#[test]
+fn step_bound_every_charge_through_an_end_turn_ends_its_interval_at_the_crossing() {
+    let mut swept = 0;
+    let mut late = Vec::new();
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(player);
+        for _ in 0..9 {
+            put(&mut state, player, "Island", Zone::Hand);
+        }
+        cast(&mut state, player, "Time Stop", &[], 6);
+        for seed in 0..2 {
+            let (count, found) = crate::step_bound_v1::sweep_v1::sweep(state.clone(), 30, seed);
+            swept += count;
+            late.extend(found);
+        }
+    }
+    assert!(swept > 50, "{swept}");
+    // An interval that ends before its crossing charge did no work past it:
+    // the sweep's lowered bound also lowers the fresh budget on which the
+    // end-turn journal validation replays its saved operation (not charged
+    // to the interval, the reconstruction accounting still open), so that
+    // validation stops first. Only work after the crossing is asserted here.
+    let (early, late): (Vec<_>, Vec<_>) = late
+        .into_iter()
+        .partition(|work| work.ended_at < work.crossing_charge);
+    assert!(early.iter().all(|work| work.appended_after.is_empty()));
+    assert!(
+        late.is_empty(),
+        "{} late ({} ended early): {:?}",
+        late.len(),
+        early.len(),
+        late.iter().take(5).collect::<Vec<_>>()
+    );
 }

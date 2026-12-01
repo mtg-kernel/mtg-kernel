@@ -316,7 +316,10 @@ fn original_target_return_incarnation_and_unselected_mode_do_not_rebind() {
         let source = native::paid(&mut state, actor);
         native::start(&mut state, actor, source);
         let before = state.clone();
-        assert!(engine::step(&mut state, NativeAction::ChooseTriggerMode(0)).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut state, NativeAction::ChooseTriggerMode(0))
+                .is_err()
+        );
         assert_eq!(state, before);
         let numeric = KaitoSession::from_session(fixture(&state)).unwrap();
         let d = decision(&numeric);

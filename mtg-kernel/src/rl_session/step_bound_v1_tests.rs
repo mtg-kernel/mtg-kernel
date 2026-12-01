@@ -2,8 +2,10 @@
 //! trainer collects through and the JSONL session (`RlEpisodeSessionV1`,
 //! which `LimitedJsonlServerV1`, the census runners, the cube pod runner and
 //! the rules-only mode use). A bound halt is an ordinary halted terminal, the
-//! budget is zero at every decision boundary, and a game restored at a
-//! boundary halts at the same step as the uninterrupted game. A constructed
+//! budget is zero at every decision boundary, and a game restored in process
+//! at a boundary halts at the same step as the uninterrupted game; one
+//! restored through bytes (a legacy checkpoint) pays one metered reissue in
+//! its first answer's interval and otherwise plays the same. A constructed
 //! loop injected into the engine (a step that re-triggers itself without
 //! reaching priority, and a state-based-action sweep that never settles)
 //! halts under the real bound on both routes.
@@ -115,7 +117,7 @@ fn flat_route_reports_a_bound_halt_as_an_ordinary_halt_and_restores_at_a_boundar
         let Some((at, bound)) = record_after_opening(&largest) else {
             continue;
         };
-        with_bound_v1(bound, || {
+        let snapshot = with_bound_v1(bound, || {
             take_driver_counts_v1();
             let mut uninterrupted = FastActorSessionV1::reset(1, seed, MAX_DECISIONS);
             run_fast(&mut uninterrupted, None);
@@ -138,14 +140,30 @@ fn flat_route_reports_a_bound_halt_as_an_ordinary_halt_and_restores_at_a_boundar
             run_fast(&mut restored, None);
             assert_eq!(fast_terminal(&restored), expected);
 
-            // Restored with its game state through bytes (the budget is not
-            // serialized, so it restarts at zero, which it is at a boundary).
+            // Restored with its game state through bytes: a legacy
+            // checkpoint (neither the budget nor the issued offer is
+            // serialized). Its first answer first reissues the decision
+            // through the metered driver, in that answer's interval: under
+            // this lowered bound that interval may be the one that halts,
+            // otherwise the game is the uninterrupted one.
             let mut through_bytes = snapshot.0.clone();
             through_bytes.state =
                 serde_json::from_slice(&serde_json::to_vec(&through_bytes.state).unwrap()).unwrap();
             run_fast(&mut through_bytes, None);
-            assert_eq!(fast_terminal(&through_bytes), expected);
+            let legacy = fast_terminal(&through_bytes);
+            assert_bound_halt(&legacy);
+            if legacy != expected {
+                assert_eq!(legacy.policy_step_count, snapshot_step + 1);
+            }
+            snapshot
         });
+        // Under the real bound the reissue changes nothing: the legacy
+        // restore ends as the natural game, which never crosses.
+        let mut through_bytes = snapshot.0.clone();
+        through_bytes.state =
+            serde_json::from_slice(&serde_json::to_vec(&through_bytes.state).unwrap()).unwrap();
+        run_fast(&mut through_bytes, None);
+        assert_eq!(fast_terminal(&through_bytes), fast_terminal(&natural));
         return;
     }
     panic!("no seed produced a record boundary after the opening");
@@ -160,7 +178,7 @@ fn jsonl_route_reports_a_bound_halt_and_restores_at_a_boundary() {
         let Some((at, bound)) = record_after_opening(&largest) else {
             continue;
         };
-        with_bound_v1(bound, || {
+        let snapshot = with_bound_v1(bound, || {
             take_driver_counts_v1();
             let mut uninterrupted = RlEpisodeSessionV1::reset(1, seed, MAX_DECISIONS);
             run_jsonl(&mut uninterrupted, None);
@@ -181,12 +199,23 @@ fn jsonl_route_reports_a_bound_halt_and_restores_at_a_boundary() {
             run_jsonl(&mut restored, None);
             assert_eq!(restored.terminal.clone().unwrap(), expected);
 
+            // A legacy checkpoint, as on the flat route.
             let mut through_bytes = snapshot.0.clone();
             through_bytes.state =
                 serde_json::from_slice(&serde_json::to_vec(&through_bytes.state).unwrap()).unwrap();
             run_jsonl(&mut through_bytes, None);
-            assert_eq!(through_bytes.terminal.clone().unwrap(), expected);
+            let legacy = through_bytes.terminal.clone().unwrap();
+            assert_bound_halt(&legacy);
+            if legacy != expected {
+                assert_eq!(legacy.policy_step_count, snapshot_step + 1);
+            }
+            snapshot
         });
+        let mut through_bytes = snapshot.0.clone();
+        through_bytes.state =
+            serde_json::from_slice(&serde_json::to_vec(&through_bytes.state).unwrap()).unwrap();
+        run_jsonl(&mut through_bytes, None);
+        assert_eq!(through_bytes.terminal, natural.terminal);
         return;
     }
     panic!("no seed produced a record boundary after the opening");
@@ -330,4 +359,210 @@ fn an_injected_unsettled_sba_sweep_halts_on_the_flat_route() {
 #[test]
 fn an_injected_unsettled_sba_sweep_halts_on_the_jsonl_route() {
     injected_jsonl(InjectedLoopV1::SbaFixedPoint);
+}
+
+/// One sweep step's outcome: the charge `k` that crossed, the interval's
+/// count at its end, and what was appended to the history after the crossing.
+#[derive(Debug)]
+#[allow(dead_code)] // Read through `Debug` in the failure message.
+struct LateWorkV1 {
+    seed: u64,
+    step: u64,
+    crossing_charge: u64,
+    ended_at: u64,
+    appended_after: Vec<String>,
+    /// `crossing site -> late site` of every charge past the crossing.
+    sites: Vec<String>,
+}
+
+/// The late intervals and where their first late charge came from, most
+/// frequent site first.
+fn late_report(late: &[LateWorkV1], swept: u64) -> String {
+    format!(
+        "{} of {swept} crossings ran on after the crossing; first: {:?}\nfirst late sites:\n{}",
+        late.len(),
+        late.iter().take(5).collect::<Vec<_>>(),
+        crate::step_bound_v1::late_charges_v1::histogram(
+            late.iter().map(|work| work.sites.as_slice())
+        )
+    )
+}
+
+/// The kinds of the last `extra` events of the interval: after a crossing
+/// only appends still charge, so these are the appends past the crossing.
+fn appended_after(before_len: usize, branch: &crate::state::GameState, extra: u64) -> Vec<String> {
+    let history = &branch.engine.event_history;
+    let extra = usize::try_from(extra).unwrap_or(usize::MAX);
+    let from = history.len().saturating_sub(extra).max(before_len);
+    history
+        .iter()
+        .skip(from)
+        .map(|event| format!("{:?}", event.kind_v1()))
+        .collect()
+}
+
+/// Sweeps a flat actor session: every charge of each of `decisions` played
+/// driver intervals is made the crossing in turn (the bound lowered to one
+/// below it), and the interval must end at exactly that charge.
+fn sweep_fast(
+    mut session: FastActorSessionV1,
+    seed: u64,
+    decisions: u64,
+) -> (u64, Vec<LateWorkV1>) {
+    let mut late = Vec::new();
+    let mut swept = 0u64;
+    take_driver_counts_v1();
+    for _ in 0..decisions {
+        let FastActorResponseV1::Decision(decision) = session.current_response() else {
+            break;
+        };
+        let index = pick(decision.step, decision.legal_action_count as usize) as u32;
+        let before = session.clone();
+        take_driver_counts_v1();
+        session
+            .step(decision.episode_id, decision.step, index)
+            .unwrap();
+        let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+        for k in 1..=cost {
+            let mut branch = before.clone();
+            let before_len = branch.state.engine.event_history.len();
+            with_bound_v1(k - 1, || {
+                take_driver_counts_v1();
+                crate::step_bound_v1::late_charges_v1::take();
+                let _ = branch.step(decision.episode_id, decision.step, index);
+                let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                let sites = crate::step_bound_v1::late_charges_v1::take();
+                swept += 1;
+                if ended_at != k {
+                    late.push(LateWorkV1 {
+                        seed,
+                        step: decision.step,
+                        crossing_charge: k,
+                        ended_at,
+                        appended_after: appended_after(
+                            before_len,
+                            &branch.state,
+                            ended_at.saturating_sub(k),
+                        ),
+                        sites,
+                    });
+                }
+            });
+        }
+    }
+    (swept, late)
+}
+
+/// Every charge of every driver interval of a played game is made the
+/// crossing in turn (the bound lowered to one below it). The interval must
+/// end at exactly that charge: nothing is appended after the crossing, on
+/// the flat actor route (whose surface answers forced decisions itself) and
+/// on the JSONL route. A bound halt or a terminal that keeps precedence is
+/// the result; play before the crossing is the game's own.
+#[test]
+fn every_charge_of_played_games_ends_its_interval_at_the_crossing() {
+    const SEEDS: std::ops::Range<u64> = 1..9;
+    const DECISIONS: u64 = 120;
+    let mut late = Vec::new();
+    let mut swept = 0u64;
+    for seed in SEEDS {
+        let (count, found) = sweep_fast(
+            FastActorSessionV1::reset(1, seed, MAX_DECISIONS),
+            seed,
+            DECISIONS,
+        );
+        swept += count;
+        late.extend(found);
+        // JSONL route.
+        let mut session = RlEpisodeSessionV1::reset(1, seed, MAX_DECISIONS);
+        take_driver_counts_v1();
+        for _ in 0..DECISIONS {
+            if session.terminal.is_some() {
+                break;
+            }
+            let step = session.policy_step_count;
+            let current = session.current.as_ref().unwrap();
+            let index = pick(step, current.candidates.len());
+            let id = current.candidates[index].record.stable_id.clone();
+            let before = session.clone();
+            take_driver_counts_v1();
+            session
+                .step(session.episode_id, step, index as u32, &id)
+                .unwrap();
+            let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            for k in 1..=cost {
+                let mut branch = before.clone();
+                let before_len = branch.state.engine.event_history.len();
+                with_bound_v1(k - 1, || {
+                    take_driver_counts_v1();
+                    crate::step_bound_v1::late_charges_v1::take();
+                    let _ = branch.step(branch.episode_id, step, index as u32, &id);
+                    let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    let sites = crate::step_bound_v1::late_charges_v1::take();
+                    swept += 1;
+                    if ended_at != k {
+                        late.push(LateWorkV1 {
+                            seed,
+                            step,
+                            crossing_charge: k,
+                            ended_at,
+                            appended_after: appended_after(
+                                before_len,
+                                &branch.state,
+                                ended_at.saturating_sub(k),
+                            ),
+                            sites,
+                        });
+                    }
+                });
+            }
+        }
+    }
+    assert!(swept > 1_000, "{swept}");
+    assert!(late.is_empty(), "{}", late_report(&late, swept));
+}
+
+/// The same sweep through dredge: a draw instruction whose draws a
+/// graveyard card may replace (the dredge choice, its mill and return, the
+/// draws that follow) and the turn after it, in both seats. Every charge of
+/// each interval, made the crossing, ends that interval there.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn every_charge_of_eternal_dredge_games_ends_its_interval_at_the_crossing() {
+    use crate::engine::Action;
+    use crate::mana::ManaColor;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::Zone;
+
+    let mut late = Vec::new();
+    let mut swept = 0u64;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        for player in [actor, actor.opponent()] {
+            for _ in 0..12 {
+                put(&mut state, player, "Swamp", Zone::Library);
+            }
+        }
+        put(&mut state, actor, "Golgari Thug", Zone::Graveyard);
+        put(&mut state, actor, "Stinkweed Imp", Zone::Graveyard);
+        let whisper = put(&mut state, actor, "Night's Whisper", Zone::Hand);
+        state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 2;
+        for seed in 0..3 {
+            let (count, found) = crate::step_bound_v1::sweep_v1::sweep_scripted(
+                state.clone(),
+                &[Action::CastSpell(whisper)],
+                30,
+                seed,
+            );
+            swept += count;
+            late.extend(found);
+        }
+    }
+    assert!(swept > 50, "{swept}");
+    assert!(
+        late.is_empty(),
+        "{} late: {:?}",
+        late.len(),
+        late.iter().take(5).collect::<Vec<_>>()
+    );
 }

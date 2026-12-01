@@ -1878,7 +1878,11 @@ mod tests {
                 } => assert!(activatable_abilities.contains(&(monolith, 0))),
                 other => panic!("expected priority, got {other:?}"),
             }
-            crate::engine::step(&mut state, Action::ActivateAbility(monolith, 0)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                Action::ActivateAbility(monolith, 0),
+            )
+            .unwrap();
         }
         (state, monolith)
     }

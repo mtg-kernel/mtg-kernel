@@ -668,7 +668,7 @@ fn birchlore_pair_has_a_fixed_seat_human_prompt() {
         else {
             unreachable!();
         };
-        engine::step(&mut state, action).unwrap();
+        engine::issue_and_step_for_test(&mut state, action).unwrap();
         assert!(state.objects.get(ranger).tapped && state.objects.get(elf).tapped);
         assert_eq!(
             state.players[actor.index()].mana_pool[ManaColor::R.pool_index()],
@@ -697,12 +697,12 @@ fn thornscape_white_kicker_has_a_fixed_seat_human_prompt() {
             pool[color.pool_index()] = 1;
         }
         pool[ManaColor::C.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseKicker { spell: source, .. } if source == spell
         ));
-        engine::step(&mut state, Action::ChooseKicker(true)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseKicker(true)).unwrap();
         let decision = engine::advance_until_decision(&mut state);
         assert!(matches!(
             decision,
@@ -725,7 +725,8 @@ fn thornscape_white_kicker_has_a_fixed_seat_human_prompt() {
             .label
             .starts_with("Pay the additional kicker cost {W} for Thornscape Battlemage ["));
 
-        engine::step(&mut state, Action::ChooseEffectOption(indices[1] as u16)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(indices[1] as u16))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseEffectOption { source, option_count: 2, .. } if source == spell
@@ -739,7 +740,7 @@ fn thornscape_white_kicker_has_a_fixed_seat_human_prompt() {
                 .thornscape_white_kicker_v1,
             Some(true)
         );
-        engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -772,7 +773,7 @@ fn bone_shards_cost_choice_has_a_fixed_seat_human_prompt() {
             Zone::Battlefield,
         );
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         let decision = engine::advance_until_decision(&mut state);
         let Decision::ChooseSpellMode { legal_modes, .. } = &decision else {
             panic!("{decision:?}");
@@ -3125,7 +3126,7 @@ mod next_five_native_label_tests {
             }
             other => panic!("unexpected native Replication fixture decision: {other:?}"),
         };
-        crate::engine::step(state, action).unwrap();
+        crate::engine::issue_and_step_for_test(state, action).unwrap();
     }
 
     fn paid_replication_at_own_upkeep(
@@ -3161,14 +3162,18 @@ mod next_five_native_label_tests {
                 Decision::CastSpellOrPass { player, castable_spells, .. }
                     if player == actor && castable_spells.contains(&spell)
             ));
-            engine::step(state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
             if let Some(target) = target {
                 assert!(matches!(
                     engine::advance_until_decision(state),
                     Decision::ChooseTargets { spell: source, legal_targets, .. }
                         if source == spell && legal_targets.contains(&Target::Object(target))
                 ));
-                engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                engine::issue_and_step_for_test(
+                    state,
+                    Action::ChooseTarget(Target::Object(target)),
+                )
+                .unwrap();
             }
             assert!(matches!(
                 engine::advance_until_decision(state),
@@ -3268,7 +3273,7 @@ mod next_five_native_label_tests {
                 Decision::CastSpellOrPass { player, castable_spells, .. }
                     if player == actor && castable_spells.contains(&vessel)
             ));
-            engine::step(&mut state, Action::CastSpell(vessel)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(vessel)).unwrap();
             let mut resolved = false;
             for _ in 0..32 {
                 let decision = engine::advance_until_decision(&mut state);
@@ -3341,7 +3346,7 @@ mod next_five_native_label_tests {
                         castable_spells,
                         ..
                     } if player == actor && castable_spells.contains(&spell) => {
-                        engine::step(state, Action::CastSpell(spell)).unwrap();
+                        engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
                     }
                     other => quiet_actual_step(state, other),
                 }
@@ -3652,18 +3657,22 @@ mod next_five_native_label_tests {
                 Decision::CastSpellOrPass { player, castable_spells, .. }
                     if player == caster && castable_spells.contains(&goblin)
             ));
-            engine::step(&mut state, Action::CastSpell(goblin)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(goblin)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { legal_targets, .. }
                     if legal_targets.contains(&Target::Object(target))
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseEffectOption { option_count, .. } if option_count > 3
             ));
-            engine::step(&mut state, Action::ChooseEffectOption(3)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(3)).unwrap();
 
             // High Fae Trickster makes the real sorcery a legal response. Both
             // spells pay through native cast decisions; the target's physical
@@ -3673,26 +3682,30 @@ mod next_five_native_label_tests {
                 Decision::CastSpellOrPass { player, castable_spells, .. }
                     if player == caster && !castable_spells.contains(&employment)
             ));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, castable_spells, .. }
                     if player == human && castable_spells.contains(&employment)
             ));
-            engine::step(&mut state, Action::CastSpell(employment)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(employment)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { legal_targets, .. }
                     if legal_targets.contains(&Target::Object(target))
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             for _ in 0..8 {
                 let decision = engine::advance_until_decision(&mut state);
                 if state.objects.get(employment).zone == Zone::Graveyard && state.stack.len() == 1 {
                     break;
                 }
                 assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.objects.get(employment).zone, Zone::Graveyard);
             assert_eq!(state.stack.len(), 1);
@@ -3715,10 +3728,10 @@ mod next_five_native_label_tests {
                 }
                 match decision {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap();
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                     }
                     Decision::OrderTriggers { pending, .. } => {
-                        engine::step(
+                        engine::issue_and_step_for_test(
                             &mut state,
                             Action::OrderTriggers((0..pending.len()).collect()),
                         )

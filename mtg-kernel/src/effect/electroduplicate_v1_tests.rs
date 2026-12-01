@@ -2,6 +2,8 @@
 //! target, payment/publication and response windows. Control/counter primitives
 //! are labelled explicitly; there is no invented paid ability-counter card.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::{self, Action, Decision},
     event::CommittedEvent,
@@ -63,7 +65,7 @@ fn quiet(s: &mut GameState, d: Decision) {
         }
         d => panic!("actual FDN85 native decision {d:?}"),
     };
-    engine::step(s, a).unwrap();
+    engine::issue_and_step_for_test(s, a).unwrap();
     assert!(s.engine.halted.is_none(), "{:?}", s.engine.halted);
 }
 fn priority(s: &mut GameState, actor: PlayerId) {
@@ -124,7 +126,7 @@ pub(crate) fn cast_card(
             .collect::<Vec<_>>()
     );
     let before = taps(s, p);
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut next = 0;
     for _ in 0..16 {
         match engine::advance_until_decision(s) {
@@ -136,7 +138,7 @@ pub(crate) fn cast_card(
                 assert_eq!(player, p);
                 let target = targets[next];
                 assert!(legal_targets.contains(&target));
-                engine::step(s, Action::ChooseTarget(target)).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(target)).unwrap();
                 next += 1;
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -250,7 +252,8 @@ pub(crate) fn publish_end(s: &mut GameState, d: Decision) -> Vec<StackItem> {
 fn quiet_if_order(s: &mut GameState, d: Decision) {
     match d {
         Decision::OrderTriggers { pending, .. } => {
-            engine::step(s, Action::OrderTriggers((0..pending.len()).collect())).unwrap();
+            engine::issue_and_step_for_test(s, Action::OrderTriggers((0..pending.len()).collect()))
+                .unwrap();
             let d = engine::advance_until_decision(s);
             assert!(matches!(d, Decision::CastSpellOrPass { .. }));
         }
@@ -334,7 +337,8 @@ fn genuine_paid_haste_uses_original_native_attacker_commit_and_restores_both_sea
                 assert!(!eligible.contains(&source));
                 let mut r = restore(&s);
                 for b in [&mut s, &mut r] {
-                    engine::step(b, Action::DeclareAttackers(vec![token])).unwrap();
+                    engine::issue_and_step_for_test(b, Action::DeclareAttackers(vec![token]))
+                        .unwrap();
                     assert_eq!(b.engine.combat.attackers, vec![token]);
                     assert!(b.objects.get(token).tapped);
                     assert_eq!(b.objects.get(token).controller, actor);
@@ -573,10 +577,10 @@ fn genuine_paid_season_one_batch_and_animated_land_copiable_values_restore_both_
         let mut s = ready(actor);
         priority(&mut s, actor);
         let land = put(&mut s, actor, "Soulstone Sanctuary", Zone::Hand);
-        engine::step(&mut s, Action::PlayLand(land)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::PlayLand(land)).unwrap();
         priority(&mut s, actor);
         let before = taps(&s, actor);
-        engine::step(&mut s, Action::ActivateAbility(land, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(land, 0)).unwrap();
         priority(&mut s, actor);
         assert_eq!(taps(&s, actor) - before, 4);
         finish(&mut s);
@@ -674,7 +678,7 @@ fn genuine_paid_native_source_frame_and_public_resume_forgery_refusals_both_seat
             .v4
             .copied_end_step_sacrifices_v1 = 0;
         let before = erased.clone();
-        assert!(engine::step(&mut erased, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut erased, Action::Pass).is_err());
         assert_eq!(erased, before);
         cast(&mut s, actor, NAME, &[Target::Object(token)], 3);
         let row = s.stack.last().unwrap().clone();
@@ -706,7 +710,7 @@ fn genuine_paid_native_source_frame_and_public_resume_forgery_refusals_both_seat
                 }
                 1 => {
                     let copy = bad.engine.event_history[receipt].clone();
-                    bad.engine.event_history.push(copy);
+                    bad.engine.event_history.push(copy).defer_crossing_v1();
                 }
                 2 => {
                     bad.engine.event_history.swap(receipt, receipt - 1);
@@ -1184,8 +1188,8 @@ fn finish_zombie_copy(s: &mut GameState, target: Option<ObjectId>) {
                 Action::FinishEffectSelection
             };
             let mut replay = restore(s);
-            engine::step(s, action.clone()).unwrap();
-            engine::step(&mut replay, action).unwrap();
+            engine::issue_and_step_for_test(s, action.clone()).unwrap();
+            engine::issue_and_step_for_test(&mut replay, action).unwrap();
             assert_eq!(*s, replay);
         } else {
             quiet(s, d);
@@ -1301,14 +1305,15 @@ pub(crate) fn hv_activate(
         if activatable_abilities.contains(&(source,0)))
     );
     let before = taps(s, p);
-    engine::step(s, Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ActivateAbility(source, 0)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(s),Decision::ChooseTargets {spell,player,ref legal_targets,..}
         if spell==source && player==p && legal_targets.contains(&Target::Object(target)))
     );
     let mut replay = restore(s);
-    engine::step(s, Action::ChooseTarget(Target::Object(target))).unwrap();
-    engine::step(&mut replay, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(s, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut replay, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     let d = engine::advance_until_decision(s);
     assert_eq!(d, engine::advance_until_decision(&mut replay));
     assert_eq!(*s, replay);
@@ -1362,7 +1367,9 @@ fn genuine_paid_harvester_printing_sickness_any_graveyard_and_original_target_re
                 if !activatable_abilities.contains(&(h,0)))
             );
             let before = s.clone();
-            assert!(engine::step(&mut s, Action::ActivateAbility(h, 0)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(h, 0)).is_err()
+            );
             assert_eq!(s, before);
             hv_main(&mut s, p);
             let elf = if victim_owner == p {
@@ -1668,8 +1675,8 @@ fn hv_finish_mill(s: &mut GameState) {
         };
         if let Some(action) = action {
             let mut replay = restore(s);
-            engine::step(s, action.clone()).unwrap();
-            engine::step(&mut replay, action).unwrap();
+            engine::issue_and_step_for_test(s, action.clone()).unwrap();
+            engine::issue_and_step_for_test(&mut replay, action).unwrap();
             assert_eq!(*s, replay);
         } else {
             quiet(s, d);
@@ -1728,13 +1735,13 @@ fn genuine_paid_harvester_discard_and_mill_from_anywhere_are_eligible_both_seats
         priority(&mut s, p);
         let thrill = put(&mut s, p, "Thrill of Possibility", Zone::Hand);
         let before = taps(&s, p);
-        engine::step(&mut s, Action::CastSpell(thrill)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(thrill)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut s),Decision::Discard{player,count:1,ref choices} if player==p && choices.contains(&discard))
         );
         let mut replay = restore(&s);
-        engine::step(&mut s, Action::Discard(vec![discard])).unwrap();
-        engine::step(&mut replay, Action::Discard(vec![discard])).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::Discard(vec![discard])).unwrap();
+        engine::issue_and_step_for_test(&mut replay, Action::Discard(vec![discard])).unwrap();
         assert_eq!(
             engine::advance_until_decision(&mut s),
             engine::advance_until_decision(&mut replay)
@@ -1816,7 +1823,8 @@ fn genuine_paid_condemn_then_draw_and_flashback_keep_physical_generation_history
             if let Decision::DeclareAttackers { player, eligible } = d {
                 assert_eq!(player, p);
                 assert!(eligible.contains(&elf));
-                engine::step(&mut s, Action::DeclareAttackers(vec![elf])).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::DeclareAttackers(vec![elf]))
+                    .unwrap();
                 break;
             }
             quiet(&mut s, d);

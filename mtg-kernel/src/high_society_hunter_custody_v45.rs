@@ -5,6 +5,8 @@ use crate::event_history_v1::EventKindV1;
 use crate::state::{
     AbilitySourceContractV4, GameObject, GameState, StackItem, StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -168,7 +170,8 @@ fn append(state: &mut GameState, j: JournalV45) -> Result<u64, String> {
         .event_history
         .push(CommittedEvent::HighSocietyHunterJournalV45 {
             journal: Box::new(j),
-        });
+        })
+        .defer_crossing_v1();
     Ok(at)
 }
 pub(crate) fn captures(state: &GameState) -> Vec<u64> {

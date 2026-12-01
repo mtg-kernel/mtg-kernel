@@ -3516,7 +3516,7 @@ fn smithy_taps_exactly_five_and_barracks_tracks_floating_mana_after_untap() {
     }
     let marker = mtg_kernel::event::CommittedEvent::BeginningPrecombatMainV1 { active_player: P0 };
     state.engine.event_log.push(marker.clone());
-    state.engine.event_history.push(marker);
+    let _ = state.engine.event_history.push(marker);
     loop {
         match next(&mut state) {
             Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),

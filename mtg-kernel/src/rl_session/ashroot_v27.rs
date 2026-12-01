@@ -205,7 +205,8 @@ mod tests {
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::DeclareAttackers {eligible,..} if eligible.contains(&source))
             );
-            engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+                .unwrap();
             let mut session = FastActorSessionV1::from_ashroot_v27_fixture_state(state);
             let FastActorResponseV1::Decision(expected) = session.current_response() else {
                 panic!("actual mandatory target decision");

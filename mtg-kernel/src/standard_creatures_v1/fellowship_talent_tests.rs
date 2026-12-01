@@ -16,7 +16,9 @@ fn settle(state: &mut GameState) {
     for _ in 0..32 {
         match engine::advance_until_decision(state) {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             other => panic!("genuine Talent resolution: {other:?}"),
         }
     }
@@ -30,17 +32,21 @@ fn paid_talents(actor: PlayerId, count: usize, level: u8, reserve: usize) -> (Ga
         .map(|_| put(&mut state, actor, "Forest", Zone::Battlefield))
         .collect::<Vec<_>>();
     let elf = put(&mut state, actor, "Llanowar Elves", Zone::Hand);
-    engine::step(&mut state, Action::CastSpell(elf)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(elf)).unwrap();
     settle(&mut state);
     assert_eq!(state.objects.get(elf).zone, Zone::Battlefield);
     for _ in 0..count {
         let talent = put(&mut state, actor, "Innkeeper's Talent", Zone::Hand);
-        engine::step(&mut state, Action::CastSpell(talent)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(talent)).unwrap();
         settle(&mut state);
         assert_eq!(crate::standard_cards_v1::class_level(&state, talent), 1);
         for (ability, expected) in [(0, 2), (1, 3)] {
             if expected <= level {
-                engine::step(&mut state, Action::ActivateAbility(talent, ability)).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ActivateAbility(talent, ability),
+                )
+                .unwrap();
                 settle(&mut state);
                 assert_eq!(
                     crate::standard_cards_v1::class_level(&state, talent),
@@ -88,16 +94,17 @@ fn paid_talent_level_two_gives_fellowship_only_permanent_real_ward_one_both_seat
         );
         put(&mut state, actor.opponent(), "Mountain", Zone::Battlefield);
         let bolt = put(&mut state, actor.opponent(), "Lightning Bolt", Zone::Hand);
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor.opponent())
         );
-        engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(elf))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(elf)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -171,7 +178,7 @@ fn paid_talents_without_season_checked_fellowship_entry_quote_doubles_or_refuses
             // All level-three modifiers are genuine, individually paid Classes.
             let (mut state, _) = paid_talents(actor, count, 3, 1);
             let entering = put(&mut state, actor, "Gingerbrute", Zone::Hand);
-            engine::step(&mut state, Action::CastSpell(entering)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(entering)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }

@@ -1,5 +1,7 @@
 //! Native opening-hand action for Leyline Axe.
 //! Its equipment bonuses/equip payment reuse the ordinary native attachment path.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{self, CardType, Keywords},
     effect::{EffectOp, ObjectRef},
@@ -453,7 +455,8 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
                     .event_history
                     .push(CommittedEvent::LeylineOpeningV1 {
                         record: RecordV1::Input(Box::new(input)),
-                    });
+                    })
+                    .defer_crossing_v1();
                 state.leyline_opening_v1 = Some(opening);
             }
         }
@@ -470,7 +473,8 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
                 record: RecordV1::Finished {
                     input_history_index: opening.input_history_index,
                 },
-            });
+            })
+            .defer_crossing_v1();
         state.leyline_opening_v1 = None;
         validate(state)?;
         return Ok(None);
@@ -533,7 +537,8 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
                 accept: option == 1,
                 entry_history_index: entry,
             },
-        });
+        })
+        .defer_crossing_v1();
     scene.leyline_opening_v1 = Some(OpeningV1 {
         next: pending
             .next

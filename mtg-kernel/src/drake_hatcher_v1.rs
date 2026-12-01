@@ -1,4 +1,6 @@
 //! Genuine Partial Drake Hatcher source. Consumer qualification is deferred.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     effect::{EffectOp, ExecCtx},
     ids::ObjectId,
@@ -145,13 +147,15 @@ mod tests {
     pub(super) fn finish(state: &mut GameState) {
         for _ in 0..32 {
             match engine::advance_until_decision(state) {
-                Decision::OrderTriggers { pending, .. } => engine::step(
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                     state,
                     Action::OrderTriggers((0..pending.len()).rev().collect()),
                 )
                 .unwrap(),
                 Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("Drake stack: {other:?}"),
             }
         }
@@ -167,7 +171,7 @@ mod tests {
         let drake = put(&mut state, actor, "Drake Hatcher", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(drake)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(drake)).unwrap();
         finish(&mut state);
         assert_eq!(state.objects.get(drake).zone, Zone::Battlefield);
         assert_eq!(
@@ -187,7 +191,7 @@ mod tests {
             let spell = put(&mut state, actor, "Think Twice", Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             finish(&mut state);
             assert_eq!(engine::effective_power(&state, drake), 2);
             // Use the production combat damage commit boundary. It records final
@@ -209,6 +213,9 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             for branch in [&mut state, &mut restored] {
                 branch.priority_player = actor;
+                // Each world, in process or restored, answers the decision
+                // its driver issues for it.
+                let _ = engine::advance_until_decision(branch);
                 engine::step(branch, Action::ActivateAbility(drake, 0)).unwrap();
                 let _ = engine::advance_until_decision(branch);
                 assert_eq!(branch.objects.get(drake).counters.incubation, 0);
@@ -335,14 +342,17 @@ mod tests {
                     }
                     match decision {
                         Decision::CastSpellOrPass { .. } => {
-                            engine::step(&mut state, Action::Pass).unwrap()
+                            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                         }
                         Decision::DeclareAttackers { .. } => {
-                            engine::step(&mut state, Action::DeclareAttackers(vec![drake]))
-                                .unwrap();
+                            engine::issue_and_step_for_test(
+                                &mut state,
+                                Action::DeclareAttackers(vec![drake]),
+                            )
+                            .unwrap();
                             attacked = true;
                         }
-                        Decision::DeclareBlockers { .. } => engine::step(
+                        Decision::DeclareBlockers { .. } => engine::issue_and_step_for_test(
                             &mut state,
                             Action::DeclareBlockers(if mode == 1 {
                                 vec![(blocker, drake)]
@@ -399,7 +409,10 @@ mod tests {
             assert_eq!(state.objects.get(drake).counters.incubation, 3);
             state.priority_player = actor.opponent();
             let before = state.clone();
-            assert!(engine::step(&mut state, Action::ActivateAbility(drake, 0)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(drake, 0))
+                    .is_err()
+            );
             assert_eq!(
                 state.objects.get(drake).counters.incubation,
                 before.objects.get(drake).counters.incubation
@@ -493,7 +506,7 @@ mod tests {
     }
     fn reject_readonly(mut state: GameState) {
         let bytes = serde_json::to_vec(&state).unwrap();
-        assert!(engine::step(&mut state, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut state, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
     }
     pub(super) fn damage_three(state: &mut GameState, drake: ObjectId, actor: PlayerId) {
@@ -601,7 +614,7 @@ mod tests {
                             })
                             .unwrap()
                             .clone();
-                        bad.engine.event_history.push(row);
+                        bad.engine.event_history.push(row).defer_crossing_v1();
                         bad.engine.drake_ledger_v1.issued += 1;
                     }
                     5 => bad.engine.event_history.retain(|e| {
@@ -623,7 +636,7 @@ mod tests {
             assert_eq!(state.objects.get(drake).counters.incubation, 3);
             custody::validate(&state).unwrap();
             state.priority_player = actor;
-            engine::step(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
             let _ = engine::advance_until_decision(&mut state);
             assert_eq!(state.objects.get(drake).counters.incubation, 0);
             custody::validate(&state).unwrap();
@@ -687,7 +700,7 @@ mod tests {
                             .find(|e| journal(e).is_some_and(|r| matches!(r.value, J::Paid { .. })))
                             .unwrap()
                             .clone();
-                        bad.engine.event_history.push(row);
+                        bad.engine.event_history.push(row).defer_crossing_v1();
                         bad.engine.drake_ledger_v1.issued += 1;
                     }
                     _ => bad.stack.last_mut().unwrap().controller = actor.opponent(),
@@ -781,7 +794,7 @@ mod tests {
             state.priority_player = actor;
             let banner = put(&mut state, actor, "Heraldic Banner", Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-            engine::step(&mut state, Action::CastSpell(banner)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(banner)).unwrap();
             let mut reached = false;
             for _ in 0..24 {
                 match engine::advance_until_decision(&mut state) {
@@ -791,7 +804,7 @@ mod tests {
                         break;
                     }
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     other => panic!("genuine Drake/Banner checkpoint: {other:?}"),
                 }
@@ -884,11 +897,14 @@ mod tests {
                 }
                 let mut bad = restored(&bad);
                 let bytes = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::ChooseEffectOption(1)).is_err());
+                assert!(
+                    engine::issue_and_step_for_test(&mut bad, Action::ChooseEffectOption(1))
+                        .is_err()
+                );
                 assert_eq!(serde_json::to_vec(&bad).unwrap(), bytes);
             }
             for branch in [&mut state, &mut original] {
-                engine::step(branch, Action::ChooseEffectOption(1)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(1)).unwrap();
                 finish(branch);
                 custody::validate(branch).unwrap();
                 assert_eq!(branch.objects.get(banner).zone, Zone::Battlefield);
@@ -917,7 +933,7 @@ mod tests {
             let mut state = ready_state_for(actor);
             let land = put(&mut state, actor, "Island", Zone::Hand);
             let mut old = state.clone();
-            engine::step(&mut state, Action::PlayLand(land)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
             engine::step_without_linked_aura_v1(&mut old, Action::PlayLand(land)).unwrap();
             assert_eq!(state, old);
             assert!(state.engine.drake_ledger_v1.is_empty());
@@ -940,7 +956,7 @@ mod tests {
             let bow = put(&mut state, actor, "Viridian Longbow", Zone::Hand);
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
             state.priority_player = actor;
-            engine::step(&mut state, Action::CastSpell(bow)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(bow)).unwrap();
             finish(&mut state);
             assert_eq!(
                 state.players[actor.index()].mana_pool[ManaColor::C.pool_index()],
@@ -948,12 +964,16 @@ mod tests {
             );
             state.priority_player = actor;
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-            engine::step(&mut state, Action::ActivateAbility(bow, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(bow, 0)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(drake))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(drake)),
+            )
+            .unwrap();
             finish(&mut state);
             assert_eq!(state.objects.get(bow).v4.attached_to.unwrap().object, drake);
             assert_eq!(
@@ -965,12 +985,15 @@ mod tests {
                 branch.priority_player = actor;
                 assert!(!branch.objects.get(drake).summoning_sick);
                 let life = branch.players[actor.opponent().index()].life;
+                // Each world, in process or restored, answers the decision
+                // its driver issues for it.
+                let _ = engine::advance_until_decision(branch);
                 engine::step(branch, Action::ActivateAbility(drake, 1)).unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(branch),
                     Decision::ChooseTargets { .. }
                 ));
-                engine::step(
+                engine::issue_and_step_for_test(
                     branch,
                     Action::ChooseTarget(Target::Player(actor.opponent())),
                 )
@@ -1000,7 +1023,7 @@ mod tests {
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
         state.priority_player = actor;
-        engine::step(&mut state, Action::CastSpell(ordinary)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(ordinary)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, .. } if player == actor
@@ -1022,7 +1045,7 @@ mod tests {
         finish(&mut state);
         assert_eq!(state.objects.get(drake).counters.incubation, 3);
         state.priority_player = actor;
-        engine::step(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
         let _ = engine::advance_until_decision(&mut state);
         assert_eq!(state.objects.get(drake).counters.incubation, 0);
         assert_eq!(
@@ -1497,7 +1520,7 @@ mod tests {
                 });
                 assert!(!custody::relevant(&state));
                 assert!(require_public_counter(&state, source).is_ok());
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 assert!(state.engine.drake_ledger_v1.is_empty());
                 engine::commit_combat_damage_events(
                     &mut state,

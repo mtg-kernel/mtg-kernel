@@ -692,27 +692,34 @@ mod tests {
                 // The source identity is decisive: only sacrificing the spare
                 // leaves the blocking Wall in play to pay R and deal damage.
                 let mut wrong = state.clone();
-                engine::step(&mut wrong, Action::ActivateManaAbility(blocker)).unwrap();
+                engine::issue_and_step_for_test(&mut wrong, Action::ActivateManaAbility(blocker))
+                    .unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(&mut wrong),
                     Decision::CastSpellOrPass { player, activatable_abilities, .. }
                     if player == defender && activatable_abilities.is_empty()
                 ));
                 let red = ManaColor::R.pool_index();
-                engine::step(&mut state, Action::ActivateManaAbility(spare)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(spare))
+                    .unwrap();
                 assert_eq!(state.players[defender.index()].mana_pool[red], 2);
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
                     Decision::CastSpellOrPass { player, activatable_abilities, .. }
                     if player == defender && activatable_abilities.contains(&(blocker, 0))
                 ));
-                engine::step(&mut state, Action::ActivateAbility(blocker, 0)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(blocker, 0))
+                    .unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
                     Decision::ChooseTargets { player, legal_targets, .. }
                     if player == defender && legal_targets == vec![Target::Object(attacker)]
                 ));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(attacker))).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(attacker)),
+                )
+                .unwrap();
                 let _ = engine::advance_until_decision(&mut state);
                 assert_eq!(state.objects.get(blocker).zone, Zone::Graveyard);
                 assert_eq!(state.players[defender.index()].mana_pool[red], 1);
@@ -723,7 +730,7 @@ mod tests {
                     }
                     match engine::advance_until_decision(&mut state) {
                         Decision::CastSpellOrPass { .. } => {
-                            engine::step(&mut state, Action::Pass).unwrap()
+                            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                         }
                         other => panic!("unexpected decision resolving Tinder Wall {other:?}"),
                     }
@@ -890,7 +897,7 @@ mod tests {
             Action::ActivateManaAbility(ranger),
             Action::ActivateManaAbilityChoice(ranger, ManaColor::R),
         ] {
-            assert!(engine::step(&mut state.clone(), action).is_err());
+            assert!(engine::issue_and_step_for_test(&mut state.clone(), action).is_err());
         }
 
         // The action seat is handed the upkeep window HarnessV2 passes.

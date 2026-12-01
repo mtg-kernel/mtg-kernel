@@ -1,5 +1,7 @@
 //! Quilled Greatwurm native source, exact counter costs and final combat waves.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 /// Native storage kinds, in fixed menu order. No signed or unsigned width is lost.
@@ -272,7 +274,11 @@ impl WaveV1 {
                     amount,
                 }),
             };
-            state.engine.event_history.push(receipt.clone());
+            state
+                .engine
+                .event_history
+                .push(receipt.clone())
+                .defer_crossing_v1();
             state.engine.event_log.push(receipt);
         }
         Ok(())
@@ -280,7 +286,12 @@ impl WaveV1 {
 }
 /// Called only by the existing actual native combat finish owner, including
 /// the private Twinflame replacement owner. A generic event commit lacks it.
-pub(crate) fn bind_wave(state: &mut GameState, log_start: usize) -> Result<(), String> {
+/// Binds each Greatwurm capture of the wave. A crossing at one binding
+/// stops the wave at once: no further binding receipt or scan runs.
+pub(crate) fn bind_wave(
+    state: &mut GameState,
+    log_start: usize,
+) -> Result<(), crate::step_bound_v1::StopV1> {
     let events = state
         .engine
         .event_log
@@ -320,15 +331,19 @@ pub(crate) fn bind_wave(state: &mut GameState, log_start: usize) -> Result<(), S
             indices.push((*index, capture.clone()));
         }
     }
-    for (capture_history_index, original) in indices {
-        state
-            .engine
-            .event_history
-            .push(event::CommittedEvent::GreatwurmCombatBoundV1 {
-                capture_history_index,
-                original,
-            });
-    }
+    state
+        .engine
+        .event_history
+        .try_extend(
+            indices
+                .into_iter()
+                .map(|(capture_history_index, original)| {
+                    event::CommittedEvent::GreatwurmCombatBoundV1 {
+                        capture_history_index,
+                        original,
+                    }
+                }),
+        )?;
     Ok(())
 }
 pub(crate) fn capture(state: &GameState, index: u64) -> Result<&CaptureV1, String> {
@@ -451,7 +466,8 @@ pub(crate) fn collect(
             .push(event::CommittedEvent::GreatwurmCollectedV1 {
                 capture_history_index,
                 observer,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(pending)
 }
@@ -528,7 +544,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
             capture_history_index,
             observer,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn validate_published(state: &GameState, item: &StackItem) -> Result<(), String> {
@@ -634,7 +651,8 @@ pub(super) fn execute(
         .event_history
         .push(event::CommittedEvent::GreatwurmFinishedV1 {
             stack_item_id: proof.owner.item.v4.stack_item_id,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn refuse_legacy(state: &GameState) -> Result<(), String> {

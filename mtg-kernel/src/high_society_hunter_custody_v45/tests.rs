@@ -11,6 +11,8 @@ use crate::engine::{self, Action, Decision};
 use crate::ids::ObjectId;
 use crate::ids::PlayerId;
 use crate::policy_observation_v6::tests::put;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[test]
 fn predecessor_wrapper_empty_bytes_hash_and_foreign_owned_recipe_refusal() {
@@ -60,7 +62,7 @@ fn attack_state(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
     ));
     let other = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
     put(&mut state, actor, "Forest", Zone::Hand);
-    engine::step(&mut state, Action::DeclareAttackers(vec![hunter])).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![hunter])).unwrap();
     (state, hunter, other)
 }
 #[cfg(all(
@@ -189,7 +191,11 @@ fn original_journals_preserved_fresh_published_suspended_and_answer_erasure_refu
             controller: actor,
         };
         let declaration_index = uncollected.engine.event_history.len();
-        uncollected.engine.event_history.push(declaration.clone());
+        uncollected
+            .engine
+            .event_history
+            .push(declaration.clone())
+            .defer_crossing_v1();
         uncollected.engine.event_log.push(declaration);
         crate::high_society_hunter_v1::capture_attack(&mut uncollected, declaration_index);
         let capture = captures(&uncollected).into_iter().next().unwrap();
@@ -240,7 +246,7 @@ fn original_journals_preserved_fresh_published_suspended_and_answer_erasure_refu
                     append(&mut bad,JournalV45::Closed{removal,operation:None}).unwrap();
                 },
                 4=>bad.stack.last_mut().unwrap().controller=actor.opponent(),
-                5=>{let publication=bad.engine.event_history.iter().find(|e|matches!(e,CommittedEvent::HighSocietyHunterJournalV45{journal}if matches!(journal.as_ref(),JournalV45::Published{..}))).unwrap().clone();bad.engine.event_history.push(publication);},
+                5=>{let publication=bad.engine.event_history.iter().find(|e|matches!(e,CommittedEvent::HighSocietyHunterJournalV45{journal}if matches!(journal.as_ref(),JournalV45::Published{..}))).unwrap().clone();bad.engine.event_history.push(publication).defer_crossing_v1();},
                 _=>bad.stack.last_mut().unwrap().v4.high_society_hunter_started_v45.0=None,
             }
             readonly_refusal_at(
@@ -370,7 +376,11 @@ fn completed_actual_payment_and_draw_inputs_cannot_omit_real_outputs_or_fake_sou
         }
         let mut duplicate: GameState = serde_json::from_slice(&original).unwrap();
         let phase=duplicate.engine.event_history.iter().find(|event|matches!(event,CommittedEvent::HighSocietyHunterJournalV45{journal}if matches!(journal.as_ref(),JournalV45::SelectionInput{..}))).unwrap().clone();
-        duplicate.engine.event_history.push(phase);
+        duplicate
+            .engine
+            .event_history
+            .push(phase)
+            .defer_crossing_v1();
         readonly_refusal(&duplicate, Action::Pass);
     }
 }
@@ -408,26 +418,54 @@ fn padded_native_host_menu_crosses_at_the_first_charge(checkpoint: &[u8], host: 
         .original_candidates
         .resize(STEP_BOUND_V1 as usize, offered);
     let answer = Action::ChooseEffectTarget(crate::state::Target::Object(host));
-    // Restored, the padded world issues nothing (its own advance refuses
-    // the tampered checkpoint): the answer is refused untouched, below and
-    // at the bound.
+    // Restored from bytes, the padded world is a legacy checkpoint: its first
+    // answer reissues the decision through the metered driver, whose own
+    // validation refuses the padded checkpoint, so nothing is admitted.
+    // That reissue is charged once; repeated answers charge nothing more and
+    // never change the world. At the bound the reissue itself crosses and
+    // settles with its own source.
     let restored: GameState =
         serde_json::from_slice(&serde_json::to_vec(&padded).unwrap()).unwrap();
     for prior_steps in [0, STEP_BOUND_V1] {
-        let mut forged = restored.clone();
-        let mut budget = forged.engine.event_history.step_budget_v1();
+        let mut padded_world = restored.clone();
+        let mut budget = padded_world.engine.event_history.step_budget_v1();
         budget.steps = prior_steps;
-        forged.engine.event_history.set_step_budget_v1(budget);
-        let before = forged.clone();
-        assert!(engine::step(&mut forged, answer.clone()).is_err());
-        assert_eq!(forged.engine.event_history.step_budget_v1(), budget);
-        assert!(forged.engine.halted.is_none());
-        assert_eq!(forged, before);
+        padded_world.engine.event_history.set_step_budget_v1(budget);
+        let before = padded_world.clone();
+        if prior_steps == 0 {
+            assert!(engine::step(&mut padded_world, answer.clone()).is_err());
+            let reissued = padded_world.engine.event_history.step_budget_v1();
+            assert!(reissued.steps > 0);
+            assert!(padded_world.engine.halted.is_none());
+            assert_eq!(padded_world, before);
+            for _ in 0..3 {
+                assert!(engine::step(&mut padded_world, answer.clone()).is_err());
+                assert_eq!(padded_world.engine.event_history.step_budget_v1(), reissued);
+                assert_eq!(padded_world, before);
+            }
+        } else {
+            engine::step(&mut padded_world, answer.clone()).unwrap();
+            assert_eq!(steps_since_decision_v1(&padded_world), STEP_BOUND_V1 + 1);
+            let source = padded_world
+                .engine
+                .event_history
+                .step_budget_v1()
+                .halt_source
+                .expect("the reissue's crossing records its halt");
+            assert_eq!(
+                padded_world.engine.halted,
+                Some((engine::UnsupportedMechanic::StepBoundExceeded, source))
+            );
+        }
     }
     // In process, the genuinely issued host is admitted; its metered
-    // authentication refuses the tampered checkpoint below the bound.
+    // validation refuses the altered checkpoint below the bound, and
+    // that work still counts: a refused issued answer is not free.
     assert!(engine::step(&mut padded, answer.clone()).is_err());
-    assert_eq!(steps_since_decision_v1(&padded), 0);
+    let refused_steps = steps_since_decision_v1(&padded);
+    assert!((1..STEP_BOUND_V1).contains(&refused_steps));
+    assert!(engine::step(&mut padded, answer.clone()).is_err());
+    assert_eq!(steps_since_decision_v1(&padded), 2 * refused_steps);
     let mut budget = padded.engine.event_history.step_budget_v1();
     budget.steps = STEP_BOUND_V1;
     padded.engine.event_history.set_step_budget_v1(budget);
@@ -575,9 +613,37 @@ fn coexisting_native_combat_menu_routes_before_linked_membership(
             serde_json::from_slice(&serde_json::to_vec(&coexisting).unwrap()).unwrap();
         assert!(crate::linked_aura_operation_v1::has_pending(&coexisting));
         assert!(combat::native_route(&coexisting));
+        // The combat menu a driver issues for a genuine owner of this width
+        // is on record, as if the checkpoint was altered after issuance:
+        // routing then starts from an admitted answer.
+        let Some(issued) = combat::saved_menu_decision_for_test(&coexisting) else {
+            // A menu of this width has no representable option count: the
+            // driver issues none, so no answer is admitted and the world is
+            // never changed.
+            assert!(width > usize::from(u16::MAX));
+            for action in [
+                Action::ChooseEffectOption(0),
+                Action::ChooseEffectOption(u16::MAX),
+                Action::ChooseEffectTarget(crate::state::Target::Object(host)),
+            ] {
+                let mut branch = coexisting.clone();
+                assert!(engine::step(&mut branch, action).is_err());
+                assert_eq!(branch, coexisting);
+            }
+            continue;
+        };
+        assert!(
+            matches!(issued, Decision::ChooseEffectOption { option_count, .. }
+            if usize::from(option_count) == width)
+        );
         let last = u16::try_from(width - 1).unwrap();
         for prior_steps in [0, STEP_BOUND_V1] {
             let mut at_boundary = coexisting.clone();
+            crate::step_bound_v1::record_issued_v1(
+                &mut at_boundary,
+                issued.clone(),
+                crate::step_bound_v1::IssuerV1::Engine,
+            );
             let mut budget = at_boundary.engine.event_history.step_budget_v1();
             budget.steps = prior_steps;
             at_boundary.engine.event_history.set_step_budget_v1(budget);
@@ -592,7 +658,10 @@ fn coexisting_native_combat_menu_routes_before_linked_membership(
             }
             for action in outside {
                 let mut branch = at_boundary.clone();
-                assert!(engine::step(&mut branch, action).is_err());
+                assert_eq!(
+                    engine::step(&mut branch, action).unwrap_err(),
+                    "answer is outside the decision the driver issued"
+                );
                 assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
                 assert_eq!(branch, at_boundary);
             }
@@ -601,11 +670,19 @@ fn coexisting_native_combat_menu_routes_before_linked_membership(
                 let mut advanced = at_boundary.clone();
                 let decision = engine::advance_until_decision(&mut advanced);
                 if prior_steps == 0 {
+                    // Admitted, then routed to the combat menu before any
+                    // linked membership: the checkpoint's metered
+                    // validation refuses the graft, and its work counts.
+                    let refusal =
+                        engine::step(&mut branch, Action::ChooseEffectOption(index)).unwrap_err();
                     assert_ne!(
-                        engine::step(&mut branch, Action::ChooseEffectOption(index)).unwrap_err(),
+                        refusal,
                         "answer is outside the current linked operation menu"
                     );
-                    assert_eq!(steps_since_decision_v1(&branch), 0);
+                    assert_ne!(refusal, "answer is outside the current combat menu");
+                    assert_ne!(refusal, "answer is outside the decision the driver issued");
+                    assert!((1..STEP_BOUND_V1).contains(&steps_since_decision_v1(&branch)));
+                    assert!(branch.engine.halted.is_none());
                     assert_eq!(branch, at_boundary);
                     assert!(matches!(
                         decision,
@@ -615,21 +692,29 @@ fn coexisting_native_combat_menu_routes_before_linked_membership(
                         }
                     ));
                 } else {
-                    // The grafted world issues no menu (its own advance
-                    // refuses the graft), so no index is admitted at the
-                    // bound: refused with the world and meter untouched.
-                    // The driver's own advance crosses in authentication.
-                    assert!(engine::step(&mut branch, Action::ChooseEffectOption(index)).is_err());
-                    assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
-                    assert!(branch.engine.halted.is_none());
-                    assert_eq!(branch, at_boundary);
-                    assert!(matches!(
+                    // Validation crosses first: the typed bound halt,
+                    // not a narrowed combat menu or a membership refusal,
+                    // with the same source the driver's own advance halts
+                    // with.
+                    engine::step(&mut branch, Action::ChooseEffectOption(index)).unwrap();
+                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                    let source = branch
+                        .engine
+                        .event_history
+                        .step_budget_v1()
+                        .halt_source
+                        .expect("crossing records its halt");
+                    assert_eq!(
+                        branch.engine.halted,
+                        Some((engine::UnsupportedMechanic::StepBoundExceeded, source))
+                    );
+                    assert_eq!(
                         decision,
                         Decision::Halted {
                             mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
-                            ..
+                            source,
                         }
-                    ));
+                    );
                 }
             }
         }
@@ -775,15 +860,41 @@ fn unoffered_combat_answers_are_refused_before_authentication(
             serde_json::from_slice(&serde_json::to_vec(&coexisting).unwrap()).unwrap();
         assert!(crate::linked_aura_operation_v1::has_pending(&coexisting));
         assert!(combat::native_route(&coexisting));
+        // On record: a combat menu wider than the saved owner's (as if the
+        // owner was altered after issuance), so every index here passes the
+        // driver's admission and the linked route's own saved-menu check is
+        // what refuses an unoffered one, before any validation.
+        let wide = Decision::ChooseEffectOption {
+            player: actor,
+            source: hunter,
+            option_count: u16::MAX,
+        };
         for prior_steps in [0, STEP_BOUND_V1] {
             let mut at_boundary = coexisting.clone();
+            crate::step_bound_v1::record_issued_v1(
+                &mut at_boundary,
+                wide.clone(),
+                crate::step_bound_v1::IssuerV1::Engine,
+            );
             let mut budget = at_boundary.engine.event_history.step_budget_v1();
             budget.steps = prior_steps;
             at_boundary.engine.event_history.set_step_budget_v1(budget);
             let budget = at_boundary.engine.event_history.step_budget_v1();
             for index in &unoffered {
                 let mut branch = at_boundary.clone();
-                assert!(engine::step(&mut branch, Action::ChooseEffectOption(*index)).is_err());
+                if *index == u16::MAX {
+                    // Outside even the wide issued menu: refused by the
+                    // driver's admission.
+                    assert_eq!(
+                        engine::step(&mut branch, Action::ChooseEffectOption(*index)).unwrap_err(),
+                        "answer is outside the decision the driver issued"
+                    );
+                } else {
+                    assert_eq!(
+                        engine::step(&mut branch, Action::ChooseEffectOption(*index)).unwrap_err(),
+                        "answer is outside the current combat menu"
+                    );
+                }
                 assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
                 assert!(branch.engine.halted.is_none());
                 assert_eq!(branch, at_boundary);
@@ -791,17 +902,23 @@ fn unoffered_combat_answers_are_refused_before_authentication(
             for index in &offered {
                 let mut branch = at_boundary.clone();
                 if prior_steps == 0 {
-                    // The graft is outside the checkpoint's captured world,
-                    // so the metered authentication refuses it unchanged.
-                    assert!(engine::step(&mut branch, Action::ChooseEffectOption(*index)).is_err());
-                    assert_eq!(steps_since_decision_v1(&branch), 0);
-                    assert_eq!(branch, at_boundary);
-                } else {
-                    // The grafted world issues no menu: refused untouched.
-                    assert!(engine::step(&mut branch, Action::ChooseEffectOption(*index)).is_err());
-                    assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
+                    // Routed to the combat menu, then to the checkpoint's
+                    // metered validation, which refuses the graft: the
+                    // world is unchanged and the validation counts.
+                    let refusal =
+                        engine::step(&mut branch, Action::ChooseEffectOption(*index)).unwrap_err();
+                    assert_ne!(refusal, "answer is outside the current combat menu");
+                    assert!((1..STEP_BOUND_V1).contains(&steps_since_decision_v1(&branch)));
                     assert!(branch.engine.halted.is_none());
                     assert_eq!(branch, at_boundary);
+                } else {
+                    // The validation's first charge is the crossing.
+                    engine::step(&mut branch, Action::ChooseEffectOption(*index)).unwrap();
+                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                    assert!(matches!(
+                        branch.engine.halted,
+                        Some((engine::UnsupportedMechanic::StepBoundExceeded, _))
+                    ));
                 }
             }
         }
@@ -879,7 +996,7 @@ fn typed_copied_banishing_checkpoint(
     let hunter = put(&mut state, actor, "High-Society Hunter", Zone::Battlefield);
     put(&mut state, actor, "Forest", Zone::Hand);
     state.step = crate::state::Step::DeclareAttackers;
-    engine::step(&mut state, Action::DeclareAttackers(vec![hunter])).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![hunter])).unwrap();
     menu(&mut state);
     engine::step(
         &mut state,

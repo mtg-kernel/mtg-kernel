@@ -8,6 +8,8 @@ use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -229,7 +231,8 @@ pub(crate) fn record_activated_ability(
         .event_history
         .push(CommittedEvent::CopyProducerAbilityPublishedV1 {
             publication: Box::new(publication),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -299,7 +302,8 @@ pub(crate) fn record_triggered_ability(
         .event_history
         .push(CommittedEvent::CopyProducerAbilityPublishedV1 {
             publication: Box::new(publication),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -667,7 +671,8 @@ fn push_provenance(state: &mut GameState, journal: ProvenanceV1) {
         .event_history
         .push(event::CommittedEvent::CopyEntryProvenanceV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
@@ -4030,7 +4035,7 @@ pub(crate) fn installed_values_match(
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod tests {
     use super::*;
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, Action, Decision};
     use crate::state::{Step, Target, Zone};
 
     fn completed_copy_state(player: PlayerId, donor_name: &str) -> GameState {
@@ -4077,9 +4082,13 @@ mod tests {
             )
         };
         advance_until_decision(&mut state);
-        step(&mut state, Action::CastSpell(spell)).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         advance_until_decision(&mut state);
-        step(&mut state, Action::ChooseTarget(Target::Object(entrant))).unwrap();
+        crate::engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Object(entrant)),
+        )
+        .unwrap();
         let mut chose = false;
         for _ in 0..24 {
             let response = advance_until_decision(&mut state);
@@ -4094,7 +4103,7 @@ mod tests {
                 Decision::CastSpellOrPass { .. } => Action::Pass,
                 other => panic!("unexpected copy decision: {other:?}"),
             };
-            step(&mut state, action).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, action).unwrap();
         }
         assert!(chose);
         assert_eq!(state.objects.get(entrant).zone, Zone::Battlefield);
@@ -4139,11 +4148,14 @@ mod tests {
                         castable_spells,
                         ..
                     } if actor == player && castable_spells.contains(&walk) => {
-                        step(&mut state, Action::CastSpell(walk)).unwrap();
+                        crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(walk))
+                            .unwrap();
                         cast = true;
                         break;
                     }
-                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                    }
                     other => panic!("unexpected Time Walk cast decision: {other:?}"),
                 }
             }
@@ -4153,7 +4165,9 @@ mod tests {
                     break;
                 }
                 match advance_until_decision(&mut state) {
-                    Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                    }
                     other => panic!("unexpected Time Walk resolution decision: {other:?}"),
                 }
             }

@@ -1,4 +1,6 @@
 //! A native, opt-in owner for actions taken from kept opening hands.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{CardDef, CARD_DEFS},
     engine::{Action, Decision},
@@ -238,7 +240,8 @@ fn publish(state: &mut GameState, record: RecordV1) -> usize {
     state
         .engine
         .event_history
-        .push(CommittedEvent::EternalOpeningV1 { record });
+        .push(CommittedEvent::EternalOpeningV1 { record })
+        .defer_crossing_v1();
     at
 }
 

@@ -3,6 +3,8 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::ObjectId;
 use crate::state::{AbilitySourceContractV4, GameState, StackItem, StackItemKind, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 
 pub(crate) fn owns_definition(id: u16) -> bool {
@@ -86,7 +88,11 @@ pub(crate) fn capture_declaration(state: &mut GameState, declaration: usize) {
         active_player: state.active_player,
         source: AbilitySourceContractV4::capture(state, id),
     };
-    state.engine.event_history.push(event.clone());
+    state
+        .engine
+        .event_history
+        .push(event.clone())
+        .defer_crossing_v1();
     state.engine.event_log.push(event);
 }
 fn captures(state: &GameState) -> Vec<u32> {
@@ -172,7 +178,8 @@ pub(crate) fn collect(
             .event_history
             .push(CommittedEvent::VampireGourmandCollectedV2 {
                 capture_history_index,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(pending)
 }
@@ -232,7 +239,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
         .push(CommittedEvent::VampireGourmandPublishedV2 {
             capture_history_index: capture,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn validate(state: &GameState, removed: Option<&StackItem>) -> Result<(), String> {
@@ -564,14 +572,16 @@ pub(crate) fn counter_removed(
         .push(CommittedEvent::VampireGourmandCounterRemovedV2 {
             publication_history_index: owner.publication,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     state
         .engine
         .event_history
         .push(CommittedEvent::VampireGourmandCounterClosedV2 {
             publication_history_index: owner.publication,
             removal_history_index,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -619,16 +629,21 @@ mod future_counter_primitive {
                 if season {
                     put(&mut state, actor, "Doubling Season", Zone::Battlefield);
                 }
-                engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+                    .unwrap();
                 let hand = state.players[actor.index()].hand.len();
                 let mut chose = false;
                 for _ in 0..12 {
                     match engine::advance_until_decision(&mut state) {
                         Decision::ChooseEffectTargets { source: id, .. } if id == source => {
                             if chose {
-                                engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+                                engine::issue_and_step_for_test(
+                                    &mut state,
+                                    Action::FinishEffectSelection,
+                                )
+                                .unwrap();
                             } else {
-                                engine::step(
+                                engine::issue_and_step_for_test(
                                     &mut state,
                                     Action::ChooseEffectTarget(Target::Object(other)),
                                 )
@@ -638,7 +653,7 @@ mod future_counter_primitive {
                         }
                         Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
                         Decision::CastSpellOrPass { .. } => {
-                            engine::step(&mut state, Action::Pass).unwrap()
+                            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                         }
                         other => panic!("{other:?}"),
                     }
@@ -659,7 +674,8 @@ mod future_counter_primitive {
             state.step = crate::state::Step::DeclareAttackers;
             // Physical true-definition setup; this primitive does not claim a cast fixture.
             let source = put(&mut state, actor, "Vampire Gourmand", Zone::Battlefield);
-            engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+                .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -691,11 +707,11 @@ mod future_counter_primitive {
                             })
                             .unwrap()
                             .clone();
-                        bad.engine.event_history.push(closed);
+                        bad.engine.event_history.push(closed).defer_crossing_v1();
                     }
                 }
                 let before = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&bad).unwrap(), before);
             }
         }

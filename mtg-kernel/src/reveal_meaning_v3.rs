@@ -369,7 +369,7 @@ mod tests {
         state.players[owner.index()].mana_pool[ManaColor::B.pool_index()] = 2;
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&spell)));
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert_eq!(state.objects.get(spell).zone, Zone::Stack);
         assert!(matches!(
             engine::advance_until_decision(&mut state),
@@ -377,7 +377,8 @@ mod tests {
         ));
         // Force the actual abort path after a genuine face-up announcement.
         state.players[owner.index()].mana_pool.fill(0);
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         // The engine advances the pending payment after the target answer.
         let _ = engine::advance_until_decision(&mut state);
         assert_eq!(state.objects.get(spell).zone, Zone::Hand);
@@ -410,24 +411,30 @@ mod tests {
         state.players[owner.index()].mana_pool[ManaColor::C.pool_index()] = 2;
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { activatable_abilities, .. } if activatable_abilities.contains(&(source, 0))));
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         for _ in 0..16 {
             match engine::advance_until_decision(&mut state) {
                 Decision::ChooseEffectTargets { legal_targets, .. }
                     if legal_targets.contains(&Target::Object(land)) =>
                 {
-                    engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(land)))
-                        .unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseEffectTarget(Target::Object(land)),
+                    )
+                    .unwrap();
                 }
                 Decision::ChooseEffectTargets {
                     can_finish: true, ..
                 } => {
-                    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection)
+                        .unwrap();
                 }
                 Decision::CastSpellOrPass { .. } if state.objects.get(land).zone == Zone::Hand => {
                     break
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected search stage {other:?}"),
             }
         }

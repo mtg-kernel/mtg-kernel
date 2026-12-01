@@ -7,6 +7,8 @@ use crate::card_def::TargetSpec;
 use crate::ids::{Arena, ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
 use crate::reveal_meaning_v3::{RevealKnowledgeV3, RevealV3};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
@@ -5350,7 +5352,8 @@ mod tests {
             .event_history
             .push(crate::event::CommittedEvent::UpkeepBegan {
                 player: PlayerId::P0,
-            });
+            })
+            .defer_crossing_v1();
         let anchor = state.engine.event_history.len();
         state.reveal_library_top(PlayerId::P1, PlayerId::P0, 1);
         state.clear_library_knowledge(PlayerId::P0);

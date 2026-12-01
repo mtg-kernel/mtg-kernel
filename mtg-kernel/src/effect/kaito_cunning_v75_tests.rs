@@ -1,6 +1,8 @@
 //! Genuine paid native Kaito source fixtures. Explicit counter/zone/combat
 //! and virtual-copy primitives below are not invented paid printing routes.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::time_stop_v1::tests::{cast, next, pass, priority, restore, tapped},
     engine::{self, Action, Decision},
@@ -32,7 +34,7 @@ pub(super) fn finish(s: &mut GameState) {
         }
         match d {
             Decision::Discard { choices, .. } => {
-                engine::step(s, Action::Discard(vec![choices[0]])).unwrap()
+                engine::issue_and_step_for_test(s, Action::Discard(vec![choices[0]])).unwrap()
             }
             d => pass(s, d),
         }
@@ -59,7 +61,7 @@ pub(super) fn activate(
     )
     .unwrap();
     let taps = tapped(s, p);
-    engine::step(s, Action::ActivateAbility(k, index)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ActivateAbility(k, index)).unwrap();
     let mut answered = false;
     for _ in 0..32 {
         match next(s) {
@@ -76,9 +78,13 @@ pub(super) fn activate(
                 assert!(!answered && can_finish);
                 if let Some(id) = target {
                     assert!(legal_targets.contains(&Target::Object(id)));
-                    engine::step(s, Action::ChooseEffectTarget(Target::Object(id))).unwrap();
+                    engine::issue_and_step_for_test(
+                        s,
+                        Action::ChooseEffectTarget(Target::Object(id)),
+                    )
+                    .unwrap();
                 } else {
-                    engine::step(s, Action::FinishEffectSelection).unwrap();
+                    engine::issue_and_step_for_test(s, Action::FinishEffectSelection).unwrap();
                 }
                 answered = true;
             }
@@ -176,7 +182,7 @@ fn refuses(s: &GameState) {
     let mut bad = restore(s);
     let before = bad.clone();
     assert!(validate_state(&bad).is_err() || validate_pending_effect_choice(&bad).is_err());
-    assert!(engine::step(&mut bad, Action::Pass).is_err());
+    assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
     assert_eq!(bad, before);
 }
 pub(super) fn next_own_main(s: &mut GameState, p: PlayerId) {
@@ -191,9 +197,11 @@ pub(super) fn next_own_main(s: &mut GameState, p: PlayerId) {
             return;
         }
         match d {
-            Decision::Discard { choices, count, .. } => {
-                engine::step(s, Action::Discard(choices[..count as usize].to_vec())).unwrap()
-            }
+            Decision::Discard { choices, count, .. } => engine::issue_and_step_for_test(
+                s,
+                Action::Discard(choices[..count as usize].to_vec()),
+            )
+            .unwrap(),
             d => pass(s, d),
         }
     }
@@ -207,7 +215,8 @@ pub(super) fn combat_trigger(s: &mut GameState, p: PlayerId, attacker: ObjectId)
             Decision::DeclareAttackers { player, eligible }
                 if player == p && eligible.contains(&attacker) =>
             {
-                engine::step(s, Action::DeclareAttackers(vec![attacker])).unwrap();
+                engine::issue_and_step_for_test(s, Action::DeclareAttackers(vec![attacker]))
+                    .unwrap();
                 declared = true;
             }
             Decision::CastSpellOrPass { .. } if declared => {
@@ -245,7 +254,7 @@ fn third_draw_matches_snacker_before_kaitos_discard_both_seats() {
                 spare
             };
             assert!(choices.contains(&discard));
-            engine::step(&mut s, Action::Discard(vec![discard])).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::Discard(vec![discard])).unwrap();
             finish(&mut s);
             if snacker_zone == Zone::Hand {
                 assert_eq!(s.objects.get(snacker).zone, Zone::Graveyard);
@@ -267,7 +276,7 @@ fn kaito_draw_and_madness_discard_order_together_both_seats() {
         activate(&mut s, p, k, 0, None);
         let choices = discard_prompt(&mut s, p);
         assert!(choices.contains(&temper));
-        engine::step(&mut s, Action::Discard(vec![temper])).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::Discard(vec![temper])).unwrap();
         assert!(matches!(next(&mut s), Decision::CastSpellOrPass { .. }));
         assert_eq!(
             s.stack.iter().map(|item| item.source).collect::<Vec<_>>(),
@@ -297,7 +306,7 @@ fn genuine_paid_zero_or_one_target_draw_discard_and_waiting_restore_both_seats()
             );
             let mut resumed = restore(&s);
             for state in [&mut s, &mut resumed] {
-                engine::step(state, Action::Discard(vec![choices[0]])).unwrap();
+                engine::issue_and_step_for_test(state, Action::Discard(vec![choices[0]])).unwrap();
                 finish(state);
                 assert_eq!(state.players[p.index()].hand.len(), hand);
                 assert!(finished(state, &row));
@@ -551,7 +560,11 @@ fn full_pool_archived_combat_survives_paid_bounce_without_authorizing_new_receip
                     ..
                 } if spell == pup => {
                     assert!(legal_targets.contains(&Target::Object(kaito)));
-                    engine::step(&mut state, Action::ChooseTarget(Target::Object(kaito))).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(kaito)),
+                    )
+                    .unwrap();
                     chosen = true;
                     break;
                 }
@@ -610,7 +623,11 @@ fn full_pool_archived_combat_survives_paid_bounce_without_authorizing_new_receip
             let mut later = world.clone();
             let new_index = later.engine.event_history.len();
             let copied_receipt = later.engine.event_history[at].clone();
-            later.engine.event_history.push(copied_receipt);
+            later
+                .engine
+                .event_history
+                .push(copied_receipt)
+                .defer_crossing_v1();
             assert!(
                 crate::sampled_history_v1::validate_source(&later, new_index, original).is_err()
             );
@@ -705,7 +722,7 @@ fn genuine_paid_source_departure_recast_and_countered_loyalty_keep_independent_o
         assert!(begin_resumable_resolution(&draw, &ctx, row.clone(), &mut bad).is_err());
         assert_eq!(bad, before);
         let choices = s.players[p.index()].hand.clone();
-        engine::step(&mut s, Action::Discard(vec![choices[0]])).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::Discard(vec![choices[0]])).unwrap();
         finish(&mut s);
         // Native departure primitive after the genuine completed ability. Recast the
         // same physical card through its real paid hand route below.
@@ -713,7 +730,7 @@ fn genuine_paid_source_departure_recast_and_countered_loyalty_keep_independent_o
         event::propose_and_commit(&mut s, event::ProposedEvent::zone_change(k, Zone::Hand));
         priority(&mut s, p);
         let before = tapped(&s, p);
-        engine::step(&mut s, Action::CastSpell(k)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(k)).unwrap();
         priority(&mut s, p);
         assert_eq!(tapped(&s, p) - before, 3);
         assert_eq!(s.players[p.index()].mana_pool, [0; 6]);
@@ -768,7 +785,7 @@ fn genuine_paid_waiting_discard_and_current_capture_forgeries_refuse_readonly_bo
         }
         refuses(&bad);
         let choices = s.players[p.index()].hand.clone();
-        engine::step(&mut s, Action::Discard(vec![choices[0]])).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::Discard(vec![choices[0]])).unwrap();
         finish(&mut s);
         let input = rows(&s)
             .find_map(|(i, j)| matches!(j, JournalV75::DiscardInput { .. }).then_some(i))
@@ -802,7 +819,7 @@ fn genuine_paid_initial_hidden_worlds_legacy_refusal_and_rule_evasion_survives_w
             let k = *s.players[p.index()].hand.last().unwrap();
             priority(s, p);
             let before = tapped(s, p);
-            engine::step(s, Action::CastSpell(k)).unwrap();
+            engine::issue_and_step_for_test(s, Action::CastSpell(k)).unwrap();
             priority(s, p);
             assert_eq!(tapped(s, p) - before, 3);
             finish(s);
@@ -847,7 +864,7 @@ fn genuine_paid_plus_one_departed_source_retains_original_controller_and_origina
         let mut replay = restore(&s);
         for state in [&mut s, &mut replay] {
             let chosen = *choices.iter().find(|id| **id != k).unwrap();
-            engine::step(state, Action::Discard(vec![chosen])).unwrap();
+            engine::issue_and_step_for_test(state, Action::Discard(vec![chosen])).unwrap();
             finish(state);
             assert!(finished(state, &row));
             assert_eq!(state.objects.get(k).zone, Zone::Hand);
@@ -948,7 +965,11 @@ fn genuine_paid_combat_multiplier_or_native_full_prevention_uses_final_positive_
                     match d {
                         Decision::DeclareAttackers { player, eligible } if player == p => {
                             assert!(eligible.contains(&creature));
-                            engine::step(state, Action::DeclareAttackers(vec![creature])).unwrap();
+                            engine::issue_and_step_for_test(
+                                state,
+                                Action::DeclareAttackers(vec![creature]),
+                            )
+                            .unwrap();
                             declared = true;
                         }
                         Decision::CastSpellOrPass { .. }

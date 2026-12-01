@@ -5,6 +5,8 @@ use crate::card_def::CARD_DEFS;
 use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::state::{AbilitySourceContractV4, VampireGourmandStartedBindingV1};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VampireGourmandResolutionReceiptV1 {
@@ -574,7 +576,8 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
             ending_player: state.active_player,
             step: state.step,
             operation_history_indices: operation_history_indices.clone(),
-        });
+        })
+        .defer_crossing_v1();
     for operation_history_index in operation_history_indices {
         state
             .engine
@@ -582,7 +585,8 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
             .push(CommittedEvent::VampireGourmandExpiredV2 {
                 operation_history_index,
                 cleanup_history_index,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(())
 }
@@ -761,7 +765,8 @@ pub(super) fn record_begin(state: &mut GameState) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::VampireGourmandResolutionBoundaryV1 { receipt });
+        .push(CommittedEvent::VampireGourmandResolutionBoundaryV1 { receipt })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -790,7 +795,8 @@ pub(super) fn record_boundary(state: &mut GameState) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::VampireGourmandResolutionBoundaryV1 { receipt });
+        .push(CommittedEvent::VampireGourmandResolutionBoundaryV1 { receipt })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -853,7 +859,8 @@ fn drive_owned(
             .event_history
             .push(CommittedEvent::VampireGourmandCostOperationV2 {
                 operation: Box::new(operation),
-            });
+            })
+            .defer_crossing_v1();
         state.engine.pending_effect = None;
         ResumableProgress::Complete(Box::new(before.resolving_item))
     };

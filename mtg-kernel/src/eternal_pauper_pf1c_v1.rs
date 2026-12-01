@@ -615,6 +615,10 @@ fn prevent_packets(
 ) -> Result<bool, String> {
     let mut steps = vec![0u32; work.iter().map(|item| item.event + 1).max().unwrap_or(0)];
     while !work.is_empty() {
+        // A packet's shield, choice or receipt may be the crossing: no later
+        // packet, child split or residual follows it (`step_bound_v1`).
+        crate::step_bound_v1::crossed_v1(state)
+            .map_err(crate::step_bound_v1::BoundCrossedV1::defer_to_replay)?;
         let at = work
             .iter()
             .enumerate()
@@ -811,6 +815,8 @@ pub(crate) fn prevent_hallow_batch(
     if !prevent_packets(state, work, Some(batch), &mut residuals)? {
         return Ok(ResultV1::Suspended);
     }
+    crate::step_bound_v1::crossed_v1(state)
+        .map_err(crate::step_bound_v1::BoundCrossedV1::defer_to_replay)?;
     let mut prepared = Vec::new();
     let mut next = Vec::new();
     for (at, event) in std::mem::take(events).into_iter().enumerate() {
@@ -864,7 +870,10 @@ pub(crate) fn replace_damage(
 pub(crate) fn gain_hallow_life(state: &mut GameState) {
     // Direct Event/Batch wrappers may return a public saved checkpoint. Its
     // original operation, not this already-returned wrapper, owns the gain.
-    if crate::linked_aura_operation_v1::has_pending(state) {
+    // A crossed interval pays nothing (`step_bound_v1`).
+    if crate::linked_aura_operation_v1::has_pending(state)
+        || crate::step_bound_v1::work_exceeded_v1(state)
+    {
         return;
     }
     let owed = match state.eternal_v1.as_mut() {
@@ -884,6 +893,9 @@ pub(crate) fn gain_hallow_life(state: &mut GameState) {
         }
     }
     for (controller, amount) in totals {
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return;
+        }
         event::propose_and_commit(state, ProposedEvent::life_gain(controller, amount));
     }
 }

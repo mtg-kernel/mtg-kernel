@@ -38,25 +38,33 @@
 //! terminal. Answer application and the following automatic work share one
 //! budget. Nothing here reads a clock or a thread in production.
 //!
-//! **Crossing signal.** Past the bound the first crossing is latched: the
+//! **Crossing signal.** Every charge returns the crossing as a typed value:
+//! `EventHistoryV1::push`, `insert`, `try_extend` and `note_step_v1` return
+//! [`ChargeV1`], and the pass helpers return the terminal or
+//! [`BoundCrossedV1`]. `Result` is `#[must_use]`, so each charging site
+//! either propagates the crossing with `?` to the boundary that owns the
+//! world (a step, a driver call or a replay's staging), which settles it,
+//! or names the one place it cannot ([`DeferCrossingV1::defer_crossing_v1`]:
+//! a native routine that only returns `()`, whose enclosing boundary settles
+//! the latched crossing). Past the bound the first crossing is latched: the
 //! pass helpers take no further charge and return the terminal, and every
 //! settlement returns the terminal it keeps (the bound halt with its first
-//! source, an earlier halt, or a natural result), never "continue". On the
-//! settlement-scoped paths (linked replay, graveyard order, Twinflame
-//! combat, Time Stop, ordinary cleanup, miracle and dredge draws, the
-//! sacrifice batch, combat damage markers and the surfaces' forced
-//! answers) a charge returns [`BoundCrossedV1`] or [`StopV1`] and the path
-//! propagates it with `?` to the boundary that owns the world, which
-//! settles it; no menu, list, snapshot, clone, hash, replay, append or game
-//! action runs between the crossing and that boundary. An in-driver
+//! source, an earlier halt, or a natural result), never "continue". On a
+//! propagating path no menu, list, snapshot, clone, hash, replay, append or
+//! game action runs between the crossing and its boundary. An in-driver
 //! advance never returns an ordinary decision for a crossed interval.
 //!
-//! **Issued offers.** [`drive`] records the decision it returns with the
-//! world (transient like the budget). `engine::step` settles an interval
-//! that already crossed before any work, and admits an answer only if the
-//! issued decision offers it, before the answer's first charge, whenever
-//! that charge could cross (at the bound) or the route authenticates a
-//! saved checkpoint.
+//! **Issued offers.** The driver keeps the exact decision it issues with
+//! the world, with its issuer ([`IssuedOfferV1`]; transient like the
+//! budget), including a decision a surface answers or reshapes itself.
+//! `engine::step` settles an interval that already crossed before any work
+//! and admits an answer only if that decision offers it, at every budget
+//! level, before the answer's first charge. A world restored from bytes is a
+//! legacy checkpoint without that evidence: its step first reissues the
+//! decision through the metered driver (a crossing there settles with that
+//! operation's source). A step with no issuance evidence at all (a world no
+//! driver exposed, or whose decision an answer already consumed) is refused
+//! without a charge.
 //!
 //! **Mandatory loops.** A mandatory loop that is real under the rules is a
 //! draw (rule 104.4b). The surface's detector (#957) tracks consecutive
@@ -184,13 +192,17 @@ pub(crate) fn take_driver_counts_v1() -> Vec<u64> {
 
 /// What a driver returns when its call exhausted the budget.
 pub(crate) trait BoundHaltV1 {
+    /// The issuer of the decisions this driver exposes.
+    const ISSUER: IssuerV1;
     fn terminal_v1(decision: Decision) -> Self;
     /// The engine decision this result issues, which the next `step` answer
-    /// is validated against (`None` for a surface-only reshaping).
+    /// is validated against (`None` for a surface-only reshaping, whose
+    /// engine decision the surface's in-driver advance already recorded).
     fn issued_v1(&self) -> Option<&Decision>;
 }
 
 impl BoundHaltV1 for Decision {
+    const ISSUER: IssuerV1 = IssuerV1::Engine;
     fn terminal_v1(decision: Decision) -> Self {
         decision
     }
@@ -200,15 +212,153 @@ impl BoundHaltV1 for Decision {
 }
 
 impl BoundHaltV1 for crate::surface::SurfaceDecision {
+    const ISSUER: IssuerV1 = IssuerV1::Surface;
     fn terminal_v1(decision: Decision) -> Self {
         Self::Decision(decision)
     }
+    /// Never the surface's own result: a surface exposes the engine decision
+    /// its in-driver advance recorded, or a reshaping of it (per-attacker
+    /// blocks, single discard picks, optional-cost stages, a capped menu),
+    /// and the engine answer it finally applies answers that engine decision.
     fn issued_v1(&self) -> Option<&Decision> {
+        None
+    }
+}
+
+/// Who issued the decision the next answer is validated against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IssuerV1 {
+    /// The engine driver: `engine::advance_until_decision`, or the in-driver
+    /// advance of an enclosing driver call.
+    Engine,
+    /// A harness surface's driver call exposed it. A decision the surface
+    /// answers itself (a forced answer) or reshapes (its final engine answer
+    /// applied by the surface) stays on record from the surface's in-driver
+    /// advance.
+    Surface,
+    /// A restored legacy checkpoint's metered driver advance reissued it
+    /// before any answer was accepted.
+    Reissued,
+    /// An validated replay of a saved checkpoint rebuilt it for a world
+    /// that replaces the issued one (a sampled search world).
+    #[cfg_attr(not(feature = "limited-fdn-fixtures"), allow(dead_code))]
+    Replayed,
+}
+
+/// The exact decision the next answer must be a member of, its issuer, and
+/// the world it was issued for.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IssuedOfferV1 {
+    pub(crate) decision: Decision,
+    /// Kept with the offer as its provenance; admission matches the decision.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) issuer: IssuerV1,
+    /// The world binding: an offer whose world was since changed outside
+    /// the engine (between issuing and answering) is not evidence for the
+    /// world now answering, which then reissues like a restored checkpoint.
+    pub(crate) world: IssuedWorldV1,
+}
+
+/// A fingerprint of the world an offer was issued for: zones, priority,
+/// pools, life, pending engine work and each object's battlefield state.
+/// The engine never changes the world between issuing a decision and
+/// receiving its answer, so in play it always matches; a change made outside
+/// the engine (a hand-edited or altered world) changes it. Transient like
+/// the offer; a deterministic in-process hash, never persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IssuedWorldV1(u64);
+
+impl IssuedWorldV1 {
+    pub(crate) fn of(state: &GameState) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        (
+            state.turn,
+            state.step,
+            state.active_player,
+            state.priority_player,
+        )
+            .hash(&mut hasher);
+        (state.stack.len(), state.exile.len(), state.objects.len()).hash(&mut hasher);
+        let engine = &state.engine;
+        (
+            engine.event_history.len(),
+            engine.priority_passes,
+            engine.pending_triggers.len(),
+            engine.active_replacements.len(),
+            engine.pending_cast.is_some(),
+            engine.pending_activation.is_some(),
+            engine.pending_effect.is_some(),
+            engine.pending_discard.is_some(),
+            engine.pending_land_play.is_some(),
+            engine.halted.is_some(),
+        )
+            .hash(&mut hasher);
+        for player in &state.players {
+            (
+                player.life,
+                player.mana_pool,
+                player.lands_played_this_turn,
+                player.hand.len(),
+                player.battlefield.len(),
+                player.graveyard.len(),
+                player.library.len(),
+            )
+                .hash(&mut hasher);
+        }
+        for (id, object) in state.objects.iter() {
+            (
+                id,
+                object.zone,
+                object.controller,
+                object.tapped,
+                object.summoning_sick,
+                object.damage,
+                object.attachments.len(),
+            )
+                .hash(&mut hasher);
+        }
+        Self(hasher.finish())
+    }
+}
+
+/// A world's issuance evidence. Transient exactly like the budget: kept in
+/// `EventHistoryV1`, copied by a clone (an in-process snapshot keeps its
+/// evidence), never serialized, hashed, compared or printed.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum IssuanceV1 {
+    /// Nothing on record: no driver exposed this world, or an answer
+    /// consumed the decision it issued. A step is refused uncharged.
+    #[default]
+    Unissued,
+    /// Restored from bytes, a legacy checkpoint without evidence: the next
+    /// step reissues the decision through the metered driver first.
+    Restored,
+    /// The exact offer, with its issuer.
+    Issued(std::sync::Arc<IssuedOfferV1>),
+}
+
+impl IssuanceV1 {
+    pub(crate) fn offer(&self) -> Option<&IssuedOfferV1> {
         match self {
-            Self::Decision(decision) => Some(decision),
-            _ => None,
+            Self::Issued(offer) => Some(offer),
+            Self::Unissued | Self::Restored => None,
         }
     }
+}
+
+/// Keep `decision` as the exact offer of this world, issued by `issuer`.
+#[inline]
+pub(crate) fn record_issued_v1(state: &mut GameState, decision: Decision, issuer: IssuerV1) {
+    let world = IssuedWorldV1::of(state);
+    state
+        .engine
+        .event_history
+        .set_issuance_v1(IssuanceV1::Issued(std::sync::Arc::new(IssuedOfferV1 {
+            decision,
+            issuer,
+            world,
+        })));
 }
 
 /// Records an overrun even when the last charged operation was a history
@@ -340,25 +490,45 @@ pub(crate) fn work_exceeded_v1(state: &GameState) -> bool {
     budget.steps > bound() || budget.halt_source.is_some()
 }
 
-/// Whether the next charge (an append or a loop pass) is past the bound.
-#[inline]
-pub(crate) fn next_charge_crosses_v1(state: &GameState) -> bool {
-    let budget = state.engine.event_history.step_budget_v1();
-    budget.steps >= bound() || budget.halt_source.is_some()
-}
-
-/// Proof that a metered charge crossed the bound on a settlement-scoped path
-/// (linked replay, graveyard order, Twinflame combat, Time Stop, miracle
-/// draws). Only this module constructs it, and it is `#[must_use]`: a path
-/// that charges through [`append_v1`], [`crossed_v1`] or [`inner_pass_v1`]
-/// gets a `Result` it must handle, and propagates it with `?` to the
+/// Proof that a metered charge crossed the bound (or that an earlier charge
+/// of this interval did). Only this module constructs it, and it is
+/// `#[must_use]`: every charge ([`ChargeV1`] from a history append or
+/// `note_step_v1`, [`crossed_v1`], [`inner_pass`], [`effect_frame`]) gives a
+/// `Result` its site must handle. A path propagates it with `?` to the
 /// boundary that owns the world, which consumes it with [`Self::settle`]
 /// (or [`Self::settle_unstaged`] when no world was staged). Between the
 /// crossing and that boundary the path does no further menu, list, snapshot,
 /// clone, hash, replay, append or game action.
 #[must_use = "a step-bound crossing must propagate to its settlement"]
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct BoundCrossedV1(());
+pub struct BoundCrossedV1(());
+
+/// The result of one metered charge: `Err` once this charge or an earlier
+/// one of the interval is past the bound.
+pub type ChargeV1 = Result<(), BoundCrossedV1>;
+
+/// The signal of a charge that brought the budget to `budget`.
+#[inline]
+pub(crate) fn charge_signal_v1(budget: crate::event_history_v1::StepBudgetV1) -> ChargeV1 {
+    budget_crossed_v1(budget)
+}
+
+/// The explicit end of a crossing signal at a site that cannot return it.
+pub(crate) trait DeferCrossingV1 {
+    /// This charging site belongs to a native routine that returns `()`: the
+    /// crossing stays latched in the meter (every later pass helper and
+    /// settlement returns the terminal), and the routine's enclosing
+    /// boundary settles it. Paths that must stop at the crossing propagate
+    /// the signal with `?` instead.
+    fn defer_crossing_v1(self);
+}
+
+impl DeferCrossingV1 for ChargeV1 {
+    #[inline]
+    fn defer_crossing_v1(self) {
+        let _latched = self;
+    }
+}
 
 impl BoundCrossedV1 {
     /// Record the crossing on the world that carries the work: the bound
@@ -369,7 +539,6 @@ impl BoundCrossedV1 {
 
     /// As [`Self::settle`], with the source of the item being processed in a
     /// held continuation.
-    #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
     pub(crate) fn settle_at(self, state: &mut GameState, source: ObjectId) -> Option<ObjectId> {
         record_overrun_at(state, Some(source))
     }
@@ -440,6 +609,15 @@ impl StopV1 {
             Self::Refused(refusal) => refusal,
         }
     }
+
+    /// The crossing as an error to propagate with `?`; a plain refusal is
+    /// left to the caller, which handles it after this returns `Ok`.
+    pub(crate) fn into_crossing_v1(self) -> ChargeV1 {
+        match self {
+            Self::Crossed(crossed) => Err(crossed),
+            Self::Refused(_) => Ok(()),
+        }
+    }
 }
 
 impl From<BoundCrossedV1> for StopV1 {
@@ -457,6 +635,16 @@ impl From<String> for StopV1 {
 impl From<&str> for StopV1 {
     fn from(refusal: &str) -> Self {
         Self::Refused(refusal.into())
+    }
+}
+
+/// A refusal returned through a native routine that only knows `String`
+/// errors: the crossing when this interval crossed (the refusal was the
+/// latched crossing, or work after it), else the refusal itself.
+pub(crate) fn classify_refusal_v1(state: &GameState, refusal: String) -> StopV1 {
+    match crossed_v1(state) {
+        Err(crossed) => StopV1::Crossed(crossed),
+        Ok(()) => StopV1::Refused(refusal),
     }
 }
 
@@ -483,25 +671,14 @@ pub(crate) fn budget_crossed_v1(
     }
 }
 
-/// The metered history append of settlement-scoped paths: one charge, and
-/// the crossing signal if this or an earlier charge is past the bound.
+/// One metered history append: its charge, and the crossing signal if this
+/// or an earlier charge is past the bound.
 #[inline]
 pub(crate) fn append_v1(
     state: &mut GameState,
     event: crate::event::CommittedEvent,
 ) -> Result<(), BoundCrossedV1> {
-    state.engine.event_history.push(event);
-    crossed_v1(state)
-}
-
-/// [`inner_pass`] with the crossing as a signal.
-#[inline]
-pub(crate) fn inner_pass_v1(state: &mut GameState) -> Result<(), BoundCrossedV1> {
-    if inner_pass(state) {
-        Err(BoundCrossedV1(()))
-    } else {
-        Ok(())
-    }
+    state.engine.event_history.push(event)
 }
 
 /// Outcome mutations must stop once an earlier charge crossed the bound.
@@ -535,7 +712,10 @@ fn finish(state: &mut GameState) {
 
 /// Preserve work carried from the previous action until this call exposes
 /// its next decision. A natural result already established at the bound
-/// takes precedence over an administrative stop.
+/// takes precedence over an administrative stop. The decision the call
+/// exposes stays on record as the exact offer of the next answer; a surface
+/// that exposes a reshaping of an engine decision keeps the engine decision
+/// its in-driver advance recorded, since the surface applies that answer.
 #[inline]
 pub(crate) fn drive<T: BoundHaltV1>(
     state: &mut GameState,
@@ -548,10 +728,21 @@ pub(crate) fn drive<T: BoundHaltV1>(
             bound_terminal(state).unwrap_or(decision)
         }
     };
-    state
-        .engine
-        .event_history
-        .set_issued_v1(decision.issued_v1().cloned());
+    match decision.issued_v1() {
+        Some(issued) => record_issued_v1(state, issued.clone(), T::ISSUER),
+        // The engine decision the surface's in-driver advance recorded stays
+        // on record, now kept by the surface that exposed it.
+        None => {
+            if let IssuanceV1::Issued(offer) = state.engine.event_history.issuance_v1() {
+                let mut offer = IssuedOfferV1::clone(offer);
+                offer.issuer = T::ISSUER;
+                state
+                    .engine
+                    .event_history
+                    .set_issuance_v1(IssuanceV1::Issued(std::sync::Arc::new(offer)));
+            }
+        }
+    }
     finish(state);
     decision
 }
@@ -592,7 +783,9 @@ fn charge_pass(state: &mut GameState) -> u64 {
             .steps
             .max(bound() + 1);
     }
-    let steps = state.engine.event_history.note_step_v1();
+    // This pass's own crossing is read back as the step count below.
+    let _crossed = state.engine.event_history.note_step_v1().is_err();
+    let steps = state.engine.event_history.step_budget_v1().steps;
     if steps == bound() + 1 {
         if let Some(halt) = state.engine.halted {
             let mut budget = state.engine.event_history.step_budget_v1();
@@ -633,17 +826,27 @@ pub(crate) fn pass(state: &mut GameState) -> Option<Decision> {
 }
 
 /// Counts one pass of an inner loop that does not return to the advance loop
-/// on its own. True past the bound, with the halt recorded: the caller stops
-/// its loop, and the advance loop returns the halt at its next pass.
+/// on its own. `Err` past the bound, with the halt recorded: the caller
+/// stops its loop and propagates the crossing (or, where its routine only
+/// returns `()`, stops and leaves it to the advance loop's next pass).
 #[inline]
-pub(crate) fn inner_pass(state: &mut GameState) -> bool {
-    exhausted(state, None)
+pub(crate) fn inner_pass(state: &mut GameState) -> ChargeV1 {
+    if exhausted(state, None) {
+        Err(BoundCrossedV1(()))
+    } else {
+        Ok(())
+    }
 }
 
-/// The resumable interpreter temporarily holds its continuation outside state.
+/// The resumable interpreter temporarily holds its continuation outside
+/// state: a crossing records the continuation's own source.
 #[inline]
-pub(crate) fn effect_frame(state: &mut GameState, source: ObjectId) -> bool {
-    exhausted(state, Some(source))
+pub(crate) fn effect_frame(state: &mut GameState, source: ObjectId) -> ChargeV1 {
+    if exhausted(state, Some(source)) {
+        Err(BoundCrossedV1(()))
+    } else {
+        Ok(())
+    }
 }
 
 /// The item being processed: a suspended effect's source, else the top of
@@ -667,6 +870,366 @@ fn halt_source(state: &GameState) -> Option<ObjectId> {
 /// Steps taken so far in the current driver call (zero at a boundary).
 pub fn steps_since_decision_v1(state: &GameState) -> u64 {
     state.engine.event_history.step_budget_v1().steps
+}
+
+/// Where charges past a crossing come from (tests only): the call site of
+/// the crossing charge and of every later charge on this thread, so a sweep
+/// that finds work after a crossing names the code that did it.
+#[cfg(test)]
+pub(crate) mod late_charges_v1 {
+    use std::cell::RefCell;
+    use std::panic::Location;
+
+    type SiteV1 = &'static Location<'static>;
+
+    /// A charge site with the callers of the commit entry points it runs
+    /// under (outermost, innermost).
+    #[derive(Clone, Copy)]
+    struct ChargeSiteV1 {
+        at: SiteV1,
+        outer: Option<SiteV1>,
+        inner: Option<SiteV1>,
+    }
+
+    thread_local! {
+        static LATE_V1: RefCell<(Option<ChargeSiteV1>, Vec<(ChargeSiteV1, ChargeSiteV1)>)> =
+            const { RefCell::new((None, Vec::new())) };
+        static CONTEXT_V1: RefCell<Vec<SiteV1>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The caller of a commit entry point while it runs (dropped on return).
+    pub(crate) struct ContextV1(());
+
+    impl Drop for ContextV1 {
+        fn drop(&mut self) {
+            CONTEXT_V1.with(|context| {
+                context.borrow_mut().pop();
+            });
+        }
+    }
+
+    pub(crate) fn enter(site: SiteV1) -> ContextV1 {
+        CONTEXT_V1.with(|context| context.borrow_mut().push(site));
+        ContextV1(())
+    }
+
+    fn site(at: SiteV1) -> ChargeSiteV1 {
+        CONTEXT_V1.with(|context| {
+            let context = context.borrow();
+            ChargeSiteV1 {
+                at,
+                outer: context.first().copied(),
+                inner: context.last().copied(),
+            }
+        })
+    }
+
+    pub(crate) fn note(steps: u64, at: SiteV1) {
+        let bound = super::bound();
+        if steps == bound.saturating_add(1) {
+            let crossing = site(at);
+            LATE_V1.with(|late| late.borrow_mut().0 = Some(crossing));
+        } else if steps > bound.saturating_add(1) {
+            let late_site = site(at);
+            LATE_V1.with(|late| {
+                let mut late = late.borrow_mut();
+                let crossing = late.0.unwrap_or(late_site);
+                late.1.push((crossing, late_site));
+            });
+        }
+    }
+
+    fn show(site: Option<SiteV1>) -> String {
+        site.map_or_else(|| "-".to_string(), |s| format!("{}:{}", s.file(), s.line()))
+    }
+
+    /// The charges past a crossing since the last take, as `crossing site
+    /// [commit caller] -> late site [outermost | innermost commit caller]`,
+    /// and clears them.
+    pub(crate) fn take() -> Vec<String> {
+        LATE_V1.with(|late| {
+            let mut late = late.borrow_mut();
+            late.0 = None;
+            std::mem::take(&mut late.1)
+                .into_iter()
+                .map(|(crossing, at)| {
+                    format!(
+                        "{} [{}] -> {} [{} | {}]",
+                        show(Some(crossing.at)),
+                        show(crossing.outer),
+                        show(Some(at.at)),
+                        show(at.outer),
+                        show(at.inner)
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// How often each first late site occurs, most frequent first.
+    pub(crate) fn histogram<'a>(firsts: impl Iterator<Item = &'a [String]>) -> String {
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        for sites in firsts {
+            if let Some(first) = sites.first() {
+                *counts.entry(first.as_str()).or_default() += 1;
+            }
+        }
+        let mut counts = counts.into_iter().collect::<Vec<_>>();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        counts
+            .into_iter()
+            .map(|(site, count)| format!("{count:6} {site}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The crossing sweep (tests only): every charge of every driver interval
+/// of a played game is made the crossing in turn, and the interval must end
+/// at exactly that charge (after a crossing only appends still charge, so a
+/// longer interval appended after its crossing).
+#[cfg(test)]
+#[allow(dead_code)] // Its users are feature-gated fixtures.
+pub(crate) mod sweep_v1 {
+    use super::*;
+    use crate::engine::{self, Action};
+
+    /// An interval that ran on after its crossing (read through `Debug`).
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    pub(crate) struct LateWorkV1 {
+        pub(crate) interval: usize,
+        pub(crate) crossing_charge: u64,
+        pub(crate) ended_at: u64,
+        pub(crate) appended_after: Vec<String>,
+        pub(crate) sites: Vec<String>,
+    }
+
+    fn pick(seed: u64, interval: usize, count: usize) -> usize {
+        let mixed = (seed ^ (interval as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            .rotate_left(31);
+        usize::try_from(mixed % count.max(1) as u64).unwrap()
+    }
+
+    /// A deterministic seeded answer among the decision's offered answers
+    /// (only answers its exact menu admits), or `None` to stop.
+    pub(crate) fn answer(
+        state: &GameState,
+        decision: &Decision,
+        seed: u64,
+        interval: usize,
+    ) -> Option<Action> {
+        let mut answers: Vec<Action> = Vec::new();
+        match decision {
+            Decision::CastSpellOrPass {
+                land_drops,
+                castable_spells,
+                activatable_abilities,
+                ..
+            } => {
+                answers.push(Action::Pass);
+                answers.extend(land_drops.iter().map(|&id| Action::PlayLand(id)));
+                answers.extend(castable_spells.iter().map(|&id| Action::CastSpell(id)));
+                answers.extend(
+                    activatable_abilities
+                        .iter()
+                        .map(|&(id, index)| Action::ActivateAbility(id, index)),
+                );
+            }
+            Decision::ChooseTargets {
+                legal_targets,
+                can_finish,
+                ..
+            } => {
+                answers.extend(legal_targets.iter().map(|&t| Action::ChooseTarget(t)));
+                if *can_finish {
+                    answers.push(Action::FinishEffectSelection);
+                }
+            }
+            Decision::ChooseEffectTargets {
+                legal_targets,
+                can_finish,
+                ..
+            } => {
+                answers.extend(legal_targets.iter().map(|&t| Action::ChooseEffectTarget(t)));
+                if *can_finish {
+                    answers.push(Action::FinishEffectSelection);
+                }
+            }
+            Decision::ChooseEffectOption { option_count, .. } => {
+                answers.extend((0..*option_count).take(8).map(Action::ChooseEffectOption));
+            }
+            Decision::ChooseCostTargets { candidates, .. } => {
+                answers.extend(candidates.iter().map(|&id| Action::ChooseCostTarget(id)));
+            }
+            Decision::ChooseCastMode { options, .. } => {
+                answers.extend(options.iter().map(|&mode| Action::ChooseCastMode(mode)));
+            }
+            Decision::ChooseKicker { .. } => {
+                answers.extend([Action::ChooseKicker(false), Action::ChooseKicker(true)]);
+            }
+            Decision::ChooseSpellMode { legal_modes, .. } => {
+                answers.extend(
+                    legal_modes
+                        .iter()
+                        .map(|&mode| Action::ChooseSpellMode(mode)),
+                );
+            }
+            Decision::ChooseTriggerMode { legal_modes, .. } => {
+                answers.extend(
+                    legal_modes
+                        .iter()
+                        .map(|&mode| Action::ChooseTriggerMode(mode)),
+                );
+            }
+            Decision::ChooseEffectBoolean { .. } => {
+                answers.extend([
+                    Action::ChooseEffectBoolean(false),
+                    Action::ChooseEffectBoolean(true),
+                ]);
+            }
+            Decision::ChooseOptionalCost { .. } => answers.push(Action::ChooseOptionalCost(
+                crate::engine::OptionalCostChoice::Decline,
+            )),
+            Decision::ChooseSpellCopyPayment { .. } => {
+                answers.push(Action::ChooseSpellCopyPayment(false))
+            }
+            Decision::ChooseSpellCopyRetarget { .. } => {
+                answers.push(Action::ChooseSpellCopyRetarget(false))
+            }
+            Decision::ChooseMadnessCast { .. } => answers.push(Action::ChooseMadnessCast(false)),
+            Decision::Discard { count, choices, .. } => answers.push(Action::Discard(
+                choices.iter().copied().take(*count as usize).collect(),
+            )),
+            Decision::DeclareAttackers { eligible, .. } => {
+                answers.push(Action::DeclareAttackers(Vec::new()));
+                if engine::validate_declare_attackers(state, eligible).is_ok() {
+                    answers.push(Action::DeclareAttackers(eligible.clone()));
+                }
+            }
+            Decision::DeclareBlockers { .. } => answers.push(Action::DeclareBlockers(Vec::new())),
+            Decision::OrderTriggers { pending, .. } => {
+                answers.push(Action::OrderTriggers((0..pending.len()).collect()));
+                answers.push(Action::OrderTriggers((0..pending.len()).rev().collect()));
+            }
+            Decision::ChooseCombatDamageRange { .. } => {
+                answers.push(Action::ChooseCombatDamageRange { upper_half: false })
+            }
+            Decision::ChooseLegendPermanent { candidates, .. } => {
+                answers.extend(
+                    candidates
+                        .iter()
+                        .map(|&id| Action::ChooseLegendPermanent(id)),
+                );
+            }
+            Decision::ChooseLondonMulligan { .. } => {
+                answers.push(Action::ChooseLondonMulligan { mulligan: false })
+            }
+            Decision::ChooseLondonBottom { candidates, .. } => {
+                answers.extend(candidates.iter().map(|&id| Action::ChooseLondonBottom(id)));
+            }
+            Decision::ChooseAttackTarget { candidates, .. } => {
+                answers.extend(candidates.iter().map(|&t| Action::ChooseAttackTarget(t)));
+            }
+            Decision::ChooseEntryColorV36 { .. } => {
+                answers.extend((0..5).map(Action::ChooseEffectOption));
+            }
+            Decision::ChooseEntryCreatureTypeV1 { types, .. } => {
+                answers.extend(
+                    types
+                        .iter()
+                        .take(4)
+                        .map(|t| Action::ChooseEffectOption(t.choice_index())),
+                );
+            }
+            Decision::ChooseMeddlingMageNameV1 { options, .. } => {
+                answers.extend(
+                    (0..options.len().min(4)).map(|index| Action::ChooseEffectOption(index as u16)),
+                );
+            }
+            _ => return None,
+        }
+        answers.retain(|answer| engine::decision_offers_v1(state, decision, answer));
+        if answers.is_empty() {
+            return None;
+        }
+        Some(answers.swap_remove(pick(seed, interval, answers.len())))
+    }
+
+    /// Plays `decisions` driver intervals from `world` with the seeded
+    /// answers and sweeps each one. Returns the intervals swept and every
+    /// one that ran on after its crossing.
+    pub(crate) fn sweep(world: GameState, decisions: usize, seed: u64) -> (u64, Vec<LateWorkV1>) {
+        sweep_scripted(world, &[], decisions, seed)
+    }
+
+    /// [`sweep`], answering the first decisions with `script` (each answer
+    /// used only when the decision offers it, else the seeded answer).
+    pub(crate) fn sweep_scripted(
+        world: GameState,
+        script: &[Action],
+        decisions: usize,
+        seed: u64,
+    ) -> (u64, Vec<LateWorkV1>) {
+        let mut world = world;
+        let mut late = Vec::new();
+        let mut swept = 0;
+        let mut decision = engine::advance_until_decision(&mut world);
+        for interval in 0..decisions {
+            let scripted = script
+                .get(interval)
+                .filter(|action| engine::decision_offers_v1(&world, &decision, action))
+                .cloned();
+            let Some(action) = scripted.or_else(|| answer(&world, &decision, seed, interval))
+            else {
+                break;
+            };
+            let before = world.clone();
+            take_driver_counts_v1();
+            if engine::step(&mut world, action.clone()).is_err() {
+                break;
+            }
+            decision = engine::advance_until_decision(&mut world);
+            let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            for k in 1..=cost {
+                let mut branch = before.clone();
+                let before_len = branch.engine.event_history.len();
+                with_bound_v1(k - 1, || {
+                    take_driver_counts_v1();
+                    late_charges_v1::take();
+                    let _ = engine::step(&mut branch, action.clone());
+                    engine::advance_until_decision(&mut branch);
+                    let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    let sites = late_charges_v1::take();
+                    swept += 1;
+                    if ended_at != k {
+                        let history = &branch.engine.event_history;
+                        let extra = usize::try_from(ended_at.saturating_sub(k)).unwrap();
+                        let from = history.len().saturating_sub(extra).max(before_len);
+                        late.push(LateWorkV1 {
+                            interval,
+                            crossing_charge: k,
+                            ended_at,
+                            appended_after: history
+                                .iter()
+                                .skip(from)
+                                .map(|event| format!("{:?}", event.kind_v1()))
+                                .collect(),
+                            sites,
+                        });
+                    }
+                });
+            }
+            if matches!(
+                decision,
+                Decision::GameOver { .. } | Decision::Halted { .. }
+            ) {
+                break;
+            }
+        }
+        (swept, late)
+    }
 }
 
 #[cfg(test)]
@@ -707,7 +1270,11 @@ mod tests {
         let hash = state.state_hash();
         let before = state.clone();
         for _ in 0..5 {
-            state.engine.event_history.note_step_v1();
+            state
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
         }
         assert_eq!(steps_since_decision_v1(&state), 5);
         assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
@@ -739,7 +1306,7 @@ mod tests {
             drive(&mut state, |state| {
                 // An inner loop passes the bound and stops; an error path
                 // then records another reason and returns it.
-                while !inner_pass(state) {}
+                while inner_pass(state).is_ok() {}
                 assert_eq!(
                     state.engine.halted.map(|(mechanic, _)| mechanic),
                     Some(UnsupportedMechanic::StepBoundExceeded)
@@ -771,7 +1338,7 @@ mod tests {
         let decision = with_bound_v1(3, || {
             drive(&mut earlier, |state| {
                 state.engine.halted = Some((other, ObjectId(0)));
-                while !inner_pass(state) {}
+                while inner_pass(state).is_ok() {}
                 Decision::Halted {
                     mechanic: other,
                     source: ObjectId(0),
@@ -793,7 +1360,11 @@ mod tests {
         let mut state = opening_state();
         state.engine.event_history.take_step_budget_v1();
         let completed = with_bound_v1(3, || {
-            state.engine.event_history.note_step_v1();
+            state
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
             drive(&mut state, |state| {
                 for _ in 0..2 {
                     state
@@ -802,7 +1373,8 @@ mod tests {
                         .push(crate::event::CommittedEvent::LifeGain {
                             player: crate::ids::PlayerId::P0,
                             amount: 1,
-                        });
+                        })
+                        .defer_crossing_v1();
                 }
                 Decision::GameOver { winner: None }
             })
@@ -811,7 +1383,11 @@ mod tests {
         assert_eq!(steps_since_decision_v1(&state), 0);
         let stopped = with_bound_v1(3, || {
             for _ in 0..2 {
-                state.engine.event_history.note_step_v1();
+                state
+                    .engine
+                    .event_history
+                    .note_step_v1()
+                    .defer_crossing_v1();
             }
             drive(&mut state, |state| {
                 for _ in 0..2 {
@@ -821,7 +1397,8 @@ mod tests {
                         .push(crate::event::CommittedEvent::LifeGain {
                             player: crate::ids::PlayerId::P0,
                             amount: 1,
-                        });
+                        })
+                        .defer_crossing_v1();
                 }
                 Decision::GameOver { winner: None }
             })
@@ -842,7 +1419,7 @@ mod tests {
         let source = ObjectId(17);
         let stopped = with_bound_v1(0, || {
             drive(&mut state, |state| {
-                assert!(effect_frame(state, source));
+                assert!(effect_frame(state, source).is_err());
                 Decision::GameOver { winner: None }
             })
         });
@@ -858,7 +1435,11 @@ mod tests {
         state.engine.event_history.take_step_budget_v1();
         let finished = with_bound_v1(1, || {
             drive(&mut state, |state| {
-                state.engine.event_history.note_step_v1();
+                state
+                    .engine
+                    .event_history
+                    .note_step_v1()
+                    .defer_crossing_v1();
                 state.players[0].has_lost = true;
                 pass(state).expect("the natural terminal is established")
             })
@@ -906,7 +1487,11 @@ mod tests {
         assert!((1..STEP_BOUND_V1).contains(&first_draw_cost));
 
         for _ in 0..(STEP_BOUND_V1 + 1 - first_draw_cost) {
-            initial.engine.event_history.note_step_v1();
+            initial
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
         }
         take_driver_counts_v1();
         let decision = drive(&mut initial, |state| {
@@ -954,7 +1539,11 @@ mod tests {
         // Answer-side work carries into the ordinary engine driver. Its last
         // step lands exactly at the bound and still exposes the same decision.
         for _ in 0..STEP_BOUND_V1 - ordinary[0] {
-            allowed.engine.event_history.note_step_v1();
+            allowed
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
         }
         assert_eq!(engine::advance_until_decision(&mut allowed), expected);
         assert_eq!(allowed, control);
@@ -964,11 +1553,11 @@ mod tests {
         let source = ObjectId(17);
         let mut over = allowed.clone();
         for _ in 0..STEP_BOUND_V1 {
-            assert!(!effect_frame(&mut over, source));
+            assert!(effect_frame(&mut over, source).is_ok());
         }
         let mut terminal = over.clone();
         let halted = drive(&mut over, |state| {
-            assert!(effect_frame(state, source));
+            assert!(effect_frame(state, source).is_err());
             expected
         });
         assert_eq!(

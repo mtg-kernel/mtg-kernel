@@ -4,6 +4,8 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::policy_observation_v6::tests::put;
 use crate::state::{GameState, StackItemKind, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn paid(actor: PlayerId, owner: PlayerId) -> (GameState, ObjectId, ObjectId) {
     let mut state = crate::extra_turn_v1::tests::ready(actor);
@@ -45,19 +47,20 @@ fn paid_on(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, mana_abilities, .. }
             if player == actor && mana_abilities.contains(&swamp))
         );
-        engine::step(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
         assert!(state.objects.get(swamp).tapped);
     }
     assert_eq!(
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()],
         2
     );
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { player, legal_targets, .. }
         if player == actor && legal_targets.contains(&Target::Object(target)))
     );
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -97,7 +100,7 @@ fn drain(state: &mut GameState) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("actual paid Fake stack did not finish")
 }
@@ -200,13 +203,14 @@ fn actual_paid_fake_creature_sacrificed_to_vampire_gourmand_draws_and_returns() 
         let (mut state, _, target) = paid_on(state, actor, target);
         drain(&mut state);
         state.step = crate::state::Step::DeclareAttackers;
-        engine::step(&mut state, Action::DeclareAttackers(vec![gourmand])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![gourmand]))
+            .unwrap();
         let hand = state.players[actor.index()].hand.len();
         let mut chose = false;
         for _ in 0..24 {
             match engine::advance_until_decision(&mut state) {
                 Decision::ChooseEffectTargets { source, .. } if source == gourmand && !chose => {
-                    engine::step(
+                    engine::issue_and_step_for_test(
                         &mut state,
                         Action::ChooseEffectTarget(Target::Object(target)),
                     )
@@ -214,14 +218,17 @@ fn actual_paid_fake_creature_sacrificed_to_vampire_gourmand_draws_and_returns() 
                     chose = true;
                 }
                 Decision::ChooseEffectTargets { source, .. } if source == gourmand => {
-                    engine::step(&mut state, Action::FinishEffectSelection).unwrap()
+                    engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection)
+                        .unwrap()
                 }
                 Decision::CastSpellOrPass { .. }
                     if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
                 {
                     break
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -310,11 +317,12 @@ fn actual_paid_fake_banner_return_borrows_original_color_row_and_restores_both_s
         for _ in 0..3 {
             let swamp = put(&mut state, actor, "Swamp", Zone::Battlefield);
             engine::advance_until_decision(&mut state);
-            engine::step(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(swamp))
+                .unwrap();
         }
-        engine::step(&mut state, Action::CastSpell(banner)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(banner)).unwrap();
         reach_banner_color(&mut state, actor);
-        engine::step(&mut state, Action::ChooseEffectOption(4)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(4)).unwrap();
         assert_eq!(
             crate::heraldic_banner_v1::authenticated_color(&state, banner).unwrap(),
             ManaColor::G
@@ -358,9 +366,9 @@ fn actual_paid_fake_banner_return_borrows_original_color_row_and_restores_both_s
         let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
         for game in [&mut state, &mut restored] {
             let before = serde_json::to_vec(game).unwrap();
-            assert!(engine::step(game, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(game, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(game).unwrap(), before);
-            engine::step(game, Action::ChooseEffectOption(2)).unwrap();
+            engine::issue_and_step_for_test(game, Action::ChooseEffectOption(2)).unwrap();
             drain(game);
             assert_eq!(game.objects.get(banner).zone, Zone::Battlefield);
             assert!(game.objects.get(banner).tapped);
@@ -399,7 +407,10 @@ fn actual_paid_fake_banner_return_borrows_original_color_row_and_restores_both_s
                 forged.stack.clear();
             }
             let before = serde_json::to_vec(&forged).unwrap();
-            assert!(engine::step(&mut forged, Action::ChooseEffectOption(2)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut forged, Action::ChooseEffectOption(2))
+                    .is_err()
+            );
             assert_eq!(serde_json::to_vec(&forged).unwrap(), before);
         }
     }
@@ -413,7 +424,9 @@ fn reach_banner_color(state: &mut GameState, actor: PlayerId) {
                 assert_eq!(colors, crate::heraldic_banner_v1::COLORS);
                 return;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             other => panic!("actual Banner color choice missing: {other:?}"),
         }
     }
@@ -525,7 +538,7 @@ fn actual_paid_fake_aura_zero_single_multiple_untargeted_hosts_return_tapped_bef
                                 break;
                             }
                             Decision::CastSpellOrPass { .. } => {
-                                engine::step(&mut state, Action::Pass).unwrap()
+                                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                             }
                             other => panic!("actual untargeted Aura owner missing: {other:?}"),
                         }
@@ -720,10 +733,17 @@ fn actual_paid_fake_aura_zero_single_multiple_untargeted_hosts_return_tapped_bef
                 for game in [&mut state, &mut restored] {
                     if host_count == 2 {
                         let before = serde_json::to_vec(game).unwrap();
-                        assert!(engine::step(game, Action::FinishEffectSelection).is_err());
+                        assert!(engine::issue_and_step_for_test(
+                            game,
+                            Action::FinishEffectSelection
+                        )
+                        .is_err());
                         assert_eq!(serde_json::to_vec(game).unwrap(), before);
-                        engine::step(game, Action::ChooseEffectTarget(Target::Object(selected)))
-                            .unwrap();
+                        engine::issue_and_step_for_test(
+                            game,
+                            Action::ChooseEffectTarget(Target::Object(selected)),
+                        )
+                        .unwrap();
                     }
                     drain(game);
                     spell_custody::validate_retained_grant_history(game).unwrap();
@@ -826,7 +846,7 @@ fn actual_paid_fake_aura_zero_single_multiple_untargeted_hosts_return_tapped_bef
                         }
                     }
                     let before = serde_json::to_vec(&erased).unwrap();
-                    assert!(engine::step(&mut erased, Action::Pass).is_err());
+                    assert!(engine::issue_and_step_for_test(&mut erased, Action::Pass).is_err());
                     assert_eq!(serde_json::to_vec(&erased).unwrap(), before);
                     if host_count == 0 {
                         let mut reordered = game.clone();
@@ -834,9 +854,15 @@ fn actual_paid_fake_aura_zero_single_multiple_untargeted_hosts_return_tapped_bef
                             &mut reordered.engine.event_history[completed.0],
                             CommittedEvent::Tap { object: aura },
                         );
-                        reordered.engine.event_history.push(completion);
+                        reordered
+                            .engine
+                            .event_history
+                            .push(completion)
+                            .defer_crossing_v1();
                         let before = serde_json::to_vec(&reordered).unwrap();
-                        assert!(engine::step(&mut reordered, Action::Pass).is_err());
+                        assert!(
+                            engine::issue_and_step_for_test(&mut reordered, Action::Pass).is_err()
+                        );
                         assert_eq!(serde_json::to_vec(&reordered).unwrap(), before);
                     }
                 }
@@ -872,7 +898,7 @@ fn actual_paid_fake_aura_zero_single_multiple_untargeted_hosts_return_tapped_bef
                             }
                         }
                         let before = serde_json::to_vec(&forged).unwrap();
-                        assert!(engine::step(
+                        assert!(engine::issue_and_step_for_test(
                             &mut forged,
                             Action::ChooseEffectTarget(Target::Object(selected))
                         )
@@ -1329,7 +1355,8 @@ fn actual_two_paid_fake_grants_hold_distinct_original_sources_and_return_once_wi
         projector.submit(&mut human, request.clone()).unwrap();
         let first_human_state = serde_json::to_vec(human.fake_human_fixture_state()).unwrap();
         let mut ordered_reference = state.clone();
-        engine::step(&mut ordered_reference, Action::OrderTriggers(vec![1, 0])).unwrap();
+        engine::issue_and_step_for_test(&mut ordered_reference, Action::OrderTriggers(vec![1, 0]))
+            .unwrap();
         let expected_decision = engine::advance_until_decision(&mut ordered_reference);
         assert!(matches!(
             expected_decision,
@@ -1369,7 +1396,7 @@ fn actual_two_paid_fake_grants_hold_distinct_original_sources_and_return_once_wi
         let bytes = serde_json::to_vec(&state).unwrap();
         let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
         for game in [&mut state, &mut restored] {
-            engine::step(game, Action::OrderTriggers(vec![1, 0])).unwrap();
+            engine::issue_and_step_for_test(game, Action::OrderTriggers(vec![1, 0])).unwrap();
             for item in &game.stack {
                 if public_v50::selected(item) {
                     let reference = public_v50::stack_source_reference(game, item)
@@ -1510,7 +1537,8 @@ fn predecessor_candidate_builders_refuse_actual_affordable_fake_in_decision_acto
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, mana_abilities, .. }
                 if player == actor && mana_abilities.contains(&swamp)));
-            engine::step(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(swamp))
+                .unwrap();
         }
         let actual = engine::advance_until_decision(&mut state);
         assert!(
@@ -1685,12 +1713,12 @@ fn actual_paid_fake_history_coexists_with_paid_heartfire_crystal_historical_sour
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, mana_abilities, .. }
                 if player == actor && mana_abilities.contains(&land)));
-            engine::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
         }
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, castable_spells, .. }
             if player == actor && castable_spells.contains(&source)));
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         drain(&mut state);
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
         let wall = put(
@@ -1724,12 +1752,13 @@ fn actual_paid_fake_history_coexists_with_paid_heartfire_crystal_historical_sour
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, mana_abilities, .. }
             if player == actor && mana_abilities.contains(&mountain)));
-        engine::step(&mut state, Action::ActivateManaAbility(mountain)).unwrap();
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(mountain)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { player, legal_targets, .. }
             if player == actor && legal_targets.contains(&Target::Object(target))));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -1746,7 +1775,7 @@ fn actual_paid_fake_history_coexists_with_paid_heartfire_crystal_historical_sour
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         crate::effect::validate_pending_effect_choice(&state).unwrap();
         let item = state
@@ -1801,17 +1830,18 @@ fn closed_fake_proof_rejects_live_state_tamper_after_cached_cursor() {
             break;
         }
         assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     for _ in 0..20 {
         let decision = engine::advance_until_decision(&mut state);
         if state.stack.is_empty() && state.engine.pending_triggers.is_empty() {
@@ -1821,7 +1851,7 @@ fn closed_fake_proof_rejects_live_state_tamper_after_cached_cursor() {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
 
     spell_custody::validate_retained_grant_history(&state).unwrap();

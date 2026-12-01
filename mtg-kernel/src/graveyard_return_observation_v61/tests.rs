@@ -232,7 +232,8 @@ fn paid_raid_prompt_published_original_and_departure_lki_keep_exact_sources_both
         let mut wrong = held.clone();
         wrong.controller = actor.opponent();
         assert!(pending_source_reference(&state, &wrong).is_err());
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         // Choosing records the answer; the native driver publishes the root.
         assert!(matches!(
             engine::advance_until_decision(&mut state),

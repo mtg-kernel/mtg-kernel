@@ -2,6 +2,8 @@
 use super::*;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::policy_observation_v6::tests::{put, ready_state, ready_state_for};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn installed(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
     let mut state = ready_state_for(actor);
@@ -80,7 +82,7 @@ fn cleanup(state: &mut GameState) {
         }
         match decision {
             crate::engine::Decision::CastSpellOrPass { .. } => {
-                crate::engine::step(state, crate::engine::Action::Pass).unwrap();
+                crate::engine::issue_and_step_for_test(state, crate::engine::Action::Pass).unwrap();
             }
             other => panic!("unexpected cleanup {other:?}"),
         }
@@ -175,7 +177,8 @@ fn actual_cleanup_authority_rejects_expiry_erasure_rewrite_duplicates_and_resurr
                 1 => forged
                     .engine
                     .event_history
-                    .push(forged.engine.event_history[index].clone()),
+                    .push(forged.engine.event_history[index].clone())
+                    .defer_crossing_v1(),
                 2 => {
                     let CommittedEvent::TemporaryControlExpiredV1 {
                         cleanup_history_index,
@@ -224,7 +227,7 @@ pub(super) fn later_cleanup_priority(actor: PlayerId) -> (GameState, ObjectId, O
                 assert_eq!(player, actor);
                 assert_eq!(count, 2);
                 assert!(choices.contains(&forest) && choices.contains(&temper));
-                crate::engine::step(
+                crate::engine::issue_and_step_for_test(
                     &mut state,
                     crate::engine::Action::Discard(vec![forest, temper]),
                 )
@@ -252,7 +255,8 @@ pub(super) fn later_cleanup_priority(actor: PlayerId) -> (GameState, ObjectId, O
                 return (state, source, recipient);
             }
             crate::engine::Decision::CastSpellOrPass { .. } => {
-                crate::engine::step(&mut state, crate::engine::Action::Pass).unwrap();
+                crate::engine::issue_and_step_for_test(&mut state, crate::engine::Action::Pass)
+                    .unwrap();
             }
             other => panic!("expected genuine Cleanup discard/priority, got {other:?}"),
         }
@@ -281,7 +285,7 @@ pub(super) fn finish_later_cleanup(state: &mut GameState, actor: PlayerId) {
             }
             other => panic!("unexpected actual later Cleanup response {other:?}"),
         };
-        crate::engine::step(state, action).unwrap();
+        crate::engine::issue_and_step_for_test(state, action).unwrap();
     }
     panic!("real repeated Cleanup did not advance to the next player");
 }

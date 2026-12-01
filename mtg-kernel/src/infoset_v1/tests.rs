@@ -171,7 +171,8 @@ fn paid_ninjutsu_keeps_the_waiting_hand_source_pristine_for_opponent_infoset() {
             state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = blue_mana;
             state.players[viewer.index()].mana_pool[ManaColor::U.pool_index()] = 2;
 
-            step(&mut state, Action::ActivateAbility(ninja, 0)).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(ninja, 0))
+                .unwrap();
             assert!(matches!(
                 advance_until_decision(&mut state),
                 Decision::ChooseCostTargets {
@@ -182,7 +183,8 @@ fn paid_ninjutsu_keeps_the_waiting_hand_source_pristine_for_opponent_infoset() {
                     candidates,
                 } if player == actor && source == ninja && candidates.contains(&attacker)
             ));
-            step(&mut state, Action::ChooseCostTarget(attacker)).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(attacker))
+                .unwrap();
             assert!(matches!(
                 advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, .. } if player == actor
@@ -204,7 +206,7 @@ fn paid_ninjutsu_keeps_the_waiting_hand_source_pristine_for_opponent_infoset() {
             assert_eq!(source.zone, Zone::Hand);
             assert_eq!(source.card_def, actor_cards[0]);
 
-            step(&mut state, Action::Pass).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, castable_spells, .. }
@@ -232,7 +234,7 @@ fn paid_ninjutsu_keeps_the_waiting_hand_source_pristine_for_opponent_infoset() {
                 .ability_uses_this_turn
                 .is_empty());
 
-            step(&mut state, Action::Pass).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, .. } if player == actor
@@ -345,7 +347,7 @@ fn bounced_token_state(
     );
     // Snap is cast from the pool: the land stays tapped for its untap.
     state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 2;
-    step(&mut state, Action::CastSpell(snap)).unwrap();
+    crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(snap)).unwrap();
     let mut guard = 0;
     loop {
         guard += 1;
@@ -357,10 +359,16 @@ fn bounced_token_state(
                 ..
             } if player == actor => {
                 assert!(legal_targets.contains(&Target::Object(token)));
-                step(&mut state, Action::ChooseTarget(Target::Object(token))).unwrap();
+                crate::engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(token)),
+                )
+                .unwrap();
             }
             Decision::ChooseEffectTargets { player, .. } if player == actor => break,
-            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected decision before the land untap: {other:?}"),
         }
     }
@@ -424,7 +432,7 @@ fn check_bounced_token(mode: &str, export: ExportModeV1) {
 
         // After the next state-based sweep the token is gone and the export
         // does not change shape for either seat.
-        step(&mut state, Action::FinishEffectSelection).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -490,7 +498,7 @@ fn ceased_hand_token_then_an_empty_hand(
 
     let owner = actor.opponent();
     let (mut state, lists, token) = bounced_token_state(actor);
-    step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }

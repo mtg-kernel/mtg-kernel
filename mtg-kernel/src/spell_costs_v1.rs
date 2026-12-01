@@ -72,6 +72,10 @@ impl PreparedSpellNonmanaV1 {
 
     fn apply(&self, state: &mut GameState, player: PlayerId, source: ObjectId) {
         for action in &self.actions {
+            // A crossing ends the payment: no further cost action runs.
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
             action.commit(state, player, source);
         }
     }
@@ -2003,9 +2007,16 @@ pub(super) struct PreparedSpellPaymentV1 {
 }
 
 impl SpellManaPaymentV1 {
+    /// A crossing in any of its commits ends the payment there (nothing
+    /// more is tapped, added, spent or exiled); the caller stops at the same
+    /// latch (`step_bound_v1`).
     pub(super) fn commit(&self, state: &mut GameState, player: PlayerId, source: ObjectId) -> u32 {
         for &object in &self.convoke_tapped {
-            super::event::propose_and_commit(state, super::ProposedEvent::tap(object));
+            if super::event::try_propose_and_commit(state, super::ProposedEvent::tap(object))
+                .is_err()
+            {
+                return 0;
+            }
         }
         if !self.convoke_tapped.is_empty() {
             state.objects.get_mut(source).v4.convoked_creatures_v1 =
@@ -2016,6 +2027,9 @@ impl SpellManaPaymentV1 {
         } else {
             u32::from(super::pay_plan(state, player, &self.mana))
         };
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return spent;
+        }
         if !self.delve_exiled.is_empty() {
             super::commit_graveyard_exile(state, &self.delve_exiled);
         }
@@ -2143,6 +2157,11 @@ impl PreparedSpellPaymentV1 {
         source: ObjectId,
     ) -> (u32, Vec<super::PaidCostRefV4>) {
         let spent = self.mana.commit(state, player, source);
+        // Each stage may be the crossing: the payment stops there and the
+        // caller stops at the same latch (`step_bound_v1`).
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, Vec::new());
+        }
         // Fling: the sacrificed creature's power as it last exists on the
         // battlefield, after mana abilities changed the board and just before
         // the sacrifice (Pauper field wave Pf1c).
@@ -2152,12 +2171,24 @@ impl PreparedSpellPaymentV1 {
             .compound
             .as_ref()
             .map_or_else(Vec::new, |payment| payment.commit(state, player, source));
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, receipts);
+        }
         self.base.apply(state, player, source);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, receipts);
+        }
         if let Some(object) = self.chosen_reveal {
             PreparedNonmanaActionV1::RevealHandCard(object).commit(state, player, source);
         }
         self.additional.apply(state, player, source);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, receipts);
+        }
         self.commit_optional(state);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return (spent, receipts);
+        }
         if let Some(plan) = self.greatwurm {
             plan.apply_committed(state);
         }

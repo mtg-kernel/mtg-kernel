@@ -6,6 +6,8 @@ use crate::effect::EffectObjectBinding;
 use crate::event::CommittedEvent;
 use crate::ids::PlayerId;
 use crate::state::{GameState, LinkedExileRecordV4, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -103,6 +105,7 @@ pub(crate) fn record_capture(state: &mut GameState, choice: HostChoiceV1) -> Res
         .event_history
         .push(CommittedEvent::BanishingAuraHostsCapturedV1 {
             choice: Box::new(choice),
-        });
+        })
+        .defer_crossing_v1();
     Ok(at)
 }

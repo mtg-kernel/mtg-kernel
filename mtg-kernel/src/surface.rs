@@ -513,7 +513,11 @@ impl HarnessSurfaceV1 {
                     }
                     // Every attacker had zero eligible blockers: nothing left
                     // to ask, apply the (empty) combined pick immediately.
-                    self.finish_blockers_reshape(state);
+                    // Its crossing ends the call at once: no record, hash
+                    // or advance after it.
+                    if let Some(terminal) = self.finish_blockers_reshape(state) {
+                        return terminal;
+                    }
                     continue;
                 }
                 _ => {}
@@ -540,7 +544,9 @@ impl HarnessSurfaceV1 {
                     reshape.accumulated.push((b, attacker));
                 }
                 if reshape.remaining.is_empty() {
-                    self.finish_blockers_reshape(state);
+                    // A crossing is the next driver call's terminal, which
+                    // it returns before any work.
+                    let _terminal = self.finish_blockers_reshape(state);
                 }
                 Ok(())
             }
@@ -585,7 +591,10 @@ impl HarnessSurfaceV1 {
 
     /// Applies the fully-accumulated blocker assignment as one combined
     /// `engine::Action::DeclareBlockers` and clears the reshape state.
-    fn finish_blockers_reshape(&mut self, state: &mut GameState) {
+    /// Applies the combined pick. The terminal when its work crossed the
+    /// bound: the caller returns it with no suppression record, hash or
+    /// further advance (`step_bound_v1`).
+    fn finish_blockers_reshape(&mut self, state: &mut GameState) -> Option<SurfaceDecision> {
         let reshape = self
             .blockers
             .take()
@@ -594,13 +603,11 @@ impl HarnessSurfaceV1 {
             reshape.remaining.is_empty(),
             "finish_blockers_reshape called before every attacker was asked"
         );
-        // A crossing here is returned by the next in-driver advance (or the
-        // next driver call), before any suppression record or hash.
-        if let Err(refusal) = engine::step(state, Action::DeclareBlockers(reshape.accumulated)) {
-            panic!(
-                "accumulated blocks were already checked legal one attacker at a time: {refusal}"
-            );
-        }
+        forced_step_terminal_v1(
+            state,
+            Action::DeclareBlockers(reshape.accumulated),
+            "accumulated blocks were already checked legal one attacker at a time",
+        )
     }
 }
 

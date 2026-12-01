@@ -6,6 +6,8 @@ use crate::event_history_v1::EventKindV1;
 use crate::ids::PlayerId;
 use crate::mana::{Cost, ManaColor, Pip};
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 pub(crate) mod custody;
 use crate::effect::EffectOp;
@@ -256,7 +258,8 @@ impl RecorderV49 {
                     original_world: self.original_world,
                     observer_world,
                 }),
-            });
+            })
+            .defer_crossing_v1();
         let batch_index = state.engine.event_history.len() as u64;
         let captures = observers
             .iter()
@@ -279,13 +282,18 @@ impl RecorderV49 {
                     observers,
                     input_history_index,
                 }),
-            });
+            })
+            .defer_crossing_v1();
         for observer in captures {
             let capture = CommittedEvent::ConquerorCapturedV49 {
                 batch_history_index: batch_index,
                 observer_index: observer,
             };
-            state.engine.event_history.push(capture.clone());
+            state
+                .engine
+                .event_history
+                .push(capture.clone())
+                .defer_crossing_v1();
             state.engine.event_log.push(capture);
         }
     }
@@ -601,7 +609,8 @@ pub(crate) fn collect(
             .event_history
             .push(CommittedEvent::ConquerorCollectedV49 {
                 capture_history_index: *capture,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(pending)
 }

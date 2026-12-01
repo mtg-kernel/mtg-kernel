@@ -3,6 +3,8 @@ use super::*;
 use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{FaceDownV1, GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn fixture() -> (GameState, [Vec<u16>; 2]) {
     let a = super::fixtures::id("Island");
@@ -144,10 +146,13 @@ fn v2_turn_up_does_not_rewrite_the_hidden_departure() {
     for (st, departed) in worlds.iter_mut().zip([hand[0], hand[1]]) {
         hidden_move(st, departed, Zone::Battlefield, true);
         st.objects.get_mut(departed).v4.face_down_v1 = None;
-        st.engine.event_history.push(CommittedEvent::TurnedFaceUp {
-            object: departed,
-            zone_change_count: st.objects.get(departed).zone_change_count,
-        });
+        st.engine
+            .event_history
+            .push(CommittedEvent::TurnedFaceUp {
+                object: departed,
+                zone_change_count: st.objects.get(departed).zone_change_count,
+            })
+            .defer_crossing_v1();
         let p = super::projection::project_v2(st, st.observation_journal.notes(), PlayerId::P1);
         assert!(p.departures.is_empty());
         assert!(p.tracked(departed));
@@ -250,12 +255,13 @@ fn v2_actual_disguise_and_morph_casts_capture_hidden_visibility() {
             engine::advance_until_decision(&mut st),
             Decision::CastSpellOrPass { .. }
         ));
-        engine::step(&mut st, Action::CastSpell(card)).unwrap();
+        engine::issue_and_step_for_test(&mut st, Action::CastSpell(card)).unwrap();
         if matches!(
             engine::advance_until_decision(&mut st),
             Decision::ChooseCastMode { .. }
         ) {
-            engine::step(&mut st, Action::ChooseCastMode(CastMode::Alternative)).unwrap();
+            engine::issue_and_step_for_test(&mut st, Action::ChooseCastMode(CastMode::Alternative))
+                .unwrap();
         }
         engine::advance_until_decision(&mut st);
         let index = st

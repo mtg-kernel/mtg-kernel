@@ -2,6 +2,8 @@
 //! A copy exception belongs to layer 1, not a timestamped subtype grant.
 use super::*;
 use crate::state::AbilitySourceContractV4;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,7 +39,8 @@ pub(crate) fn record_entry(state: &mut GameState, creation: usize) {
                 source,
                 creation_history_index: creation as u64,
             },
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn record_layer(state: &mut GameState, object: ObjectId, prior: bool) {
@@ -52,7 +55,8 @@ pub(crate) fn record_layer(state: &mut GameState, object: ObjectId, prior: bool)
     state
         .engine
         .event_history
-        .push(event::CommittedEvent::NightmareCopyLayerV1 { layer });
+        .push(event::CommittedEvent::NightmareCopyLayerV1 { layer })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn historical_nightmare(
@@ -266,7 +270,8 @@ pub(crate) fn record_graveyard_entry(state: &mut GameState, history_index: usize
     state
         .engine
         .event_history
-        .push(event::CommittedEvent::HarvesterGraveyardEntryV1 { entry });
+        .push(event::CommittedEvent::HarvesterGraveyardEntryV1 { entry })
+        .defer_crossing_v1();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -304,7 +309,8 @@ pub(crate) fn record_cast(state: &mut GameState, source: crate::state::StackSour
     state
         .engine
         .event_history
-        .push(event::CommittedEvent::HarvesterCastAnnouncedV1 { cast });
+        .push(event::CommittedEvent::HarvesterCastAnnouncedV1 { cast })
+        .defer_crossing_v1();
 }
 
 /// The positions of the rows that `generation_after` counts, by the card each
@@ -595,7 +601,8 @@ pub(crate) fn record_rollback(
         .push(event::CommittedEvent::HarvesterCastReversedV1 {
             announcement,
             restored,
-        });
+        })
+        .defer_crossing_v1();
     if restored.expected_zone != Zone::Graveyard {
         return;
     }
@@ -621,7 +628,8 @@ pub(crate) fn record_rollback(
     state
         .engine
         .event_history
-        .push(event::CommittedEvent::HarvesterGraveyardEntryV1 { entry });
+        .push(event::CommittedEvent::HarvesterGraveyardEntryV1 { entry })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn eligible(state: &GameState, object: ObjectId) -> bool {
@@ -959,7 +967,8 @@ pub(super) fn execute(
                 created,
                 exiled_others,
             },
-        });
+        })
+        .defer_crossing_v1();
     crate::harvester_receipts_v1::record_finished(state, item, outcome);
     Ok(())
 }

@@ -1,6 +1,8 @@
 //! Select and bind the permission and cost of a graveyard cast before paying it.
 use super::*;
 use crate::effect::sphinx_lore_v1 as lore;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RouteV1 {
@@ -377,7 +379,8 @@ pub(super) fn seed(
     state
         .engine
         .event_history
-        .push(CommittedEvent::SphinxLoreCastOptionsV1 { options });
+        .push(CommittedEvent::SphinxLoreCastOptionsV1 { options })
+        .defer_crossing_v1();
     Some((
         ChoiceV1 {
             options_history_index: index,
@@ -522,7 +525,8 @@ pub(super) fn record_finalized(
             choice,
             source: p.source_contract,
             stack_item_id,
-        });
+        })
+        .defer_crossing_v1();
     Ok(Some(index))
 }
 pub(super) fn validate_finalized(

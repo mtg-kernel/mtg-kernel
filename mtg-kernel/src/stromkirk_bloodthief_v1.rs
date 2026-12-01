@@ -4,6 +4,8 @@ use crate::effect::{EffectCond, EffectOp};
 use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn root() -> EffectOp {
     EffectOp::Conditional {
@@ -69,7 +71,8 @@ pub(crate) fn record_begin(state: &mut GameState, beginning: usize) {
                 beginning_index: beginning as u64,
                 turn: state.turn_key_v1(),
                 observers,
-            });
+            })
+            .defer_crossing_v1();
         crate::stromkirk_dispatch_v1::emit_captures(state, observers_index);
     }
 }

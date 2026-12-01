@@ -7,7 +7,9 @@ use crate::event::{
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameObject, GameState, Step, Target};
-use crate::step_bound_v1::{append_v1, crossed_v1, inner_pass_v1, StopV1};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{append_v1, crossed_v1, inner_pass, StopV1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,7 +521,8 @@ pub(crate) fn begin(
         .event_history
         .push(E::TwinflameCombatPublishedV38 {
             publication: Box::new(original),
-        });
+        })
+        .defer_crossing_v1();
     state.engine.twinflame_combat_v38.0 = Some(pending);
     // The publication append may be the crossing: the owner it installs is
     // bookkeeping, and nothing sizes a menu or performs a packet after it.
@@ -542,6 +545,21 @@ fn settle_at_boundary(state: &mut GameState, result: Result<(), StopV1>) -> Resu
         }
         Err(StopV1::Refused(refusal)) => Err(refusal),
     }
+}
+/// The menu `decision_for` builds from the saved owner, unvalidated (tests
+/// only): the decision a driver issues for a genuine owner of this shape.
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+pub(crate) fn saved_menu_decision_for_test(state: &GameState) -> Option<Decision> {
+    state
+        .engine
+        .twinflame_combat_v38
+        .0
+        .as_ref()
+        .and_then(|pending| decision_for(pending).ok().flatten())
 }
 pub(crate) fn decision(state: &GameState) -> Result<Option<Decision>, String> {
     validate(state)?;
@@ -644,16 +662,16 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
         gains: indices(1)?,
         combat_player_damage: indices(2)?,
     };
+    // The owner names the operation before its receipt is journaled, so the
+    // receipt append is the last write: when it is the crossing, nothing
+    // after it (no owner change, no legacy combat) touches the world.
+    state.engine.twinflame_combat_v38.0 = saved;
     state
         .engine
         .event_history
         .push(E::TwinflameCombatOperationV38 {
             operation: Box::new(operation),
-        });
-    // The owner must name the operation just journaled; then the crossing,
-    // if this append was it, stops before any legacy combat resumes.
-    state.engine.twinflame_combat_v38.0 = saved;
-    crossed_v1(state)?;
+        })?;
     if complete && original.legacy_normal_after {
         crate::engine::resume_legacy_combat_normal_v38(state);
     }
@@ -708,7 +726,7 @@ fn drive(state: &mut GameState) -> Result<(), StopV1> {
         };
         perform(state, kind, false)?;
         // An inner loop of the decision driver: bounded by `step_bound_v1`.
-        inner_pass_v1(state)?;
+        inner_pass(state)?;
     }
     Ok(())
 }

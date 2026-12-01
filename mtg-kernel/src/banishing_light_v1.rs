@@ -7,6 +7,8 @@ use crate::ids::ObjectId;
 use crate::state::{
     AbilitySourceContractV4, GameState, LinkedExileRecordV4, StackItem, StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -114,7 +116,8 @@ pub(crate) fn record_entry(state: &mut GameState, entry: usize) {
         .push(CommittedEvent::BanishingEntryV1 {
             source,
             entry_history_index: u64::try_from(entry).expect("bounded entry history"),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn validate_source(
@@ -207,7 +210,8 @@ pub(crate) fn collect(
         state
             .engine
             .event_history
-            .push(CommittedEvent::BanishingCollectedV1 { source });
+            .push(CommittedEvent::BanishingCollectedV1 { source })
+            .defer_crossing_v1();
         result.push(PendingTrigger {
             source: source.source,
             controller: source.controller,
@@ -260,7 +264,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
         .event_history
         .push(CommittedEvent::BanishingPublishedV1 {
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn discard_without_targets(state: &mut GameState, pending: &PendingTrigger) {
@@ -275,7 +280,8 @@ pub(crate) fn discard_without_targets(state: &mut GameState, pending: &PendingTr
             .event_history
             .push(CommittedEvent::BanishingNoTargetsV1 {
                 source: pending.source_contract.expect("selected original entry"),
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 
@@ -333,7 +339,8 @@ pub(crate) fn record_removed(
             .push(CommittedEvent::BanishingRemovedV1 {
                 item: Box::new(owner.item),
                 outcome,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 pub(crate) fn source_present(state: &GameState, source: AbilitySourceContractV4) -> bool {
@@ -366,7 +373,8 @@ pub(crate) fn record_install(state: &mut GameState, record: LinkedExileRecordV4,
                 record,
                 exile_history_index: u64::try_from(actual).expect("bounded exile history"),
                 recipient_was_token: state.objects.get(record.exiled).v4.is_token,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 
@@ -398,7 +406,8 @@ pub(crate) fn record_expiry(
                 return_history_index: returned
                     .map(|index| u64::try_from(index).expect("bounded return history")),
                 no_return_reason,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 
@@ -410,7 +419,8 @@ pub(crate) fn record_recipient_ceased(state: &mut GameState, records: &[LinkedEx
         state
             .engine
             .event_history
-            .push(CommittedEvent::BanishingRecipientCeasedV1 { record: *record });
+            .push(CommittedEvent::BanishingRecipientCeasedV1 { record: *record })
+            .defer_crossing_v1();
     }
 }
 
@@ -421,7 +431,8 @@ pub(crate) fn finish(state: &mut GameState, item: &StackItem) {
             .event_history
             .push(CommittedEvent::BanishingFinishedV1 {
                 stack_item_id: item.v4.stack_item_id,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 

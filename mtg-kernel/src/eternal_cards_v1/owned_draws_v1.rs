@@ -21,6 +21,8 @@ use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, StackSourceContractV4,
     StackTargetContractV4, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod bonder;
@@ -588,7 +590,8 @@ pub(crate) fn record(state: &mut GameState, journal: JournalV1) {
         .event_history
         .push(CommittedEvent::EternalOwnedDrawV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn has_started(state: &GameState, item: StackItemId) -> bool {

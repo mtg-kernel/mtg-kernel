@@ -939,12 +939,16 @@ mod limited {
             let spell = put(&mut state, actor, "Eaten Alive", Zone::Hand);
             put(&mut state, actor, "Forest", Zone::Hand);
             state.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
-            crate::engine::step(&mut state, crate::engine::Action::CastSpell(spell)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                crate::engine::Action::CastSpell(spell),
+            )
+            .unwrap();
             assert!(matches!(
                 crate::engine::advance_until_decision(&mut state),
                 crate::engine::Decision::ChooseTargets { .. }
             ));
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::ChooseTarget(Target::Object(recipient)),
             )
@@ -952,7 +956,7 @@ mod limited {
             assert!(
                 matches!(crate::engine::advance_until_decision(&mut state), crate::engine::Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&banishing) && candidates.contains(&other))
             );
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::ChooseCostTarget(banishing),
             )
@@ -993,7 +997,7 @@ mod limited {
                     _ => bad.objects.get_mut(spell).controller = actor.opponent(),
                 }
                 let before = serde_json::to_vec(&bad).unwrap();
-                assert!(crate::engine::step(
+                assert!(crate::engine::issue_and_step_for_test(
                     &mut bad,
                     crate::engine::Action::ChooseEffectTarget(Target::Object(host))
                 )

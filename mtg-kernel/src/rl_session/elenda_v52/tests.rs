@@ -194,11 +194,11 @@ fn genuine_paid_duress_revealed_hatcher_refuses_v51_v52_without_rewriting_origin
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
-        engine::step(&mut state, Action::CastSpell(duress)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(duress)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&Target::Player(actor.opponent())))
         );
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )
@@ -223,7 +223,9 @@ fn genuine_paid_duress_revealed_hatcher_refuses_v51_v52_without_rewriting_origin
                     assert_eq!(source, duress);
                     break;
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("actual Duress reveal: {other:?}"),
             }
         }
@@ -1066,7 +1068,7 @@ fn genuine_opposite_owner_aura_prompt_uses_actual_chooser_for_hidden_hand_bounda
             assert!(
                 matches!(advance(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
-            engine::step(&mut state, Action::CastSpell(banishing)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(banishing)).unwrap();
             // Pay the genuine spell, then choose the genuine ETB Aura target.
             for _ in 0..16 {
                 match advance(&mut state) {
@@ -1074,8 +1076,11 @@ fn genuine_opposite_owner_aura_prompt_uses_actual_chooser_for_hidden_hand_bounda
                         ref legal_targets, ..
                     } => {
                         assert!(legal_targets.contains(&Target::Object(aura)));
-                        engine::step(&mut state, Action::ChooseTarget(Target::Object(aura)))
-                            .unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut state,
+                            Action::ChooseTarget(Target::Object(aura)),
+                        )
+                        .unwrap();
                     }
                     Decision::CastSpellOrPass { player, .. }
                         if state.stack.is_empty()
@@ -1085,17 +1090,21 @@ fn genuine_opposite_owner_aura_prompt_uses_actual_chooser_for_hidden_hand_bounda
                         break
                     }
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     other => panic!("genuine Banishing setup:{other:?}"),
                 }
             }
             assert_eq!(state.objects.get(aura).zone, Zone::Exile);
-            engine::step(&mut state, Action::CastSpell(wings)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(wings)).unwrap();
             assert!(
                 matches!(advance(&mut state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&Target::Object(banishing)))
             );
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(banishing))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(banishing)),
+            )
+            .unwrap();
             for _ in 0..16 {
                 match advance(&mut state) {
                     Decision::ChooseEffectTargets { player, source, .. } => {
@@ -1104,7 +1113,7 @@ fn genuine_opposite_owner_aura_prompt_uses_actual_chooser_for_hidden_hand_bounda
                         break;
                     }
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     other => panic!("genuine held Aura choice:{other:?}"),
                 }

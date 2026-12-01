@@ -303,7 +303,10 @@ pub(crate) fn drive_draws(
         #[cfg(feature = "eternal-fixtures")]
         {
             crate::effect::enter_printed_choice(state, continuation, &choice);
+            stop(state, continuation.ctx.source)?;
             crate::effect::record_draw_replacement_choice(state, continuation, &choice, false);
+            // The choice's receipt may be the crossing: it is not published.
+            stop(state, continuation.ctx.source)?;
         }
         crate::eternal_cards_v1::e3::offer(continuation, choice);
         return Ok(true);
@@ -863,6 +866,11 @@ fn drive_draw_step_draws(state: &mut GameState, player: PlayerId, mut remaining:
         }
         event::propose_draw_attempt(state, player);
         remaining -= 1;
+        // The draw may be the crossing: no miracle scan or receipt follows.
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+            crossed.settle(state);
+            return;
+        }
         if wait_for_miracle(state, player, remaining) {
             return;
         }
@@ -891,6 +899,12 @@ fn wait_for_miracle(state: &mut GameState, player: PlayerId, remaining: u32) -> 
                 remaining,
             },
         );
+        // That receipt may be the crossing: nothing more is written, and
+        // the caller stops.
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+            crossed.settle(state);
+            return true;
+        }
     }
     if remaining == 0 {
         return false;

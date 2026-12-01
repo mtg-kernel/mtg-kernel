@@ -64,6 +64,8 @@ use crate::state::{
     SpellCastRouteV4, SpellCopyOriginV4, StackItem, StackItemKind, StackSourceContractV4,
     StackStateV4, StackTargetContractV4, Step, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::{self, PendingTrigger};
 use serde::{Deserialize, Serialize};
 use std::hash::Hash;
@@ -2028,14 +2030,18 @@ pub enum Action {
     ActivateManaAbilityWithTwoCostTargetsV1(ObjectId, ManaColor, [ObjectId; 2]),
 }
 
-/// Whether `decision`, as the driver exposed it, offers `action`: the
-/// answer's kind matches the decision's, and an answer naming an object,
-/// target, mode or option names one the decision lists. The native step
-/// may accept more (a priority pass while attackers must be declared, for
-/// example); this is the menu itself. Kinds whose menu is built by a later
-/// surface (variable cast, entry color/type, Eternal opening) admit any
-/// non-priority answer, which their own native owner then checks.
-pub(crate) fn decision_offers_v1(decision: &Decision, action: &Action) -> bool {
+/// Whether `decision`, exactly as the driver issued it for `state`, offers
+/// `action`: the answer is one of the answers that decision exposes. The
+/// answer's kind matches the decision's; an answer naming an object,
+/// target, mode, option, color or type names one the decision lists; and
+/// an answer whose payload the decision does not enumerate (a mana color or
+/// cost target, an attacker or blocker assignment, a trigger order, a
+/// discard selection) is checked read-only against the same rules the
+/// harness uses to enumerate that decision's answers. The native step may
+/// accept more (a priority pass while attackers must be declared, a
+/// duplicated attacker that it rejects only after its first charge); this
+/// is the menu itself, checked before any charge.
+pub(crate) fn decision_offers_v1(state: &GameState, decision: &Decision, action: &Action) -> bool {
     let priority_action = matches!(
         action,
         Action::PlayLand(_)
@@ -2052,12 +2058,12 @@ pub(crate) fn decision_offers_v1(decision: &Decision, action: &Action) -> bool {
         (Decision::GameOver { .. } | Decision::Halted { .. }, _) => false,
         (
             Decision::CastSpellOrPass {
+                player,
                 castable_spells,
                 mana_abilities,
                 land_drops,
                 activatable_abilities,
                 plot_actions,
-                ..
             },
             action,
         ) => match action {
@@ -2068,7 +2074,7 @@ pub(crate) fn decision_offers_v1(decision: &Decision, action: &Action) -> bool {
             | Action::ActivateManaAbilityChoice(id, _)
             | Action::ActivateManaAbilityWithCostTarget(id, ..)
             | Action::ActivateManaAbilityWithTwoCostTargetsV1(id, ..) => {
-                mana_abilities.contains(id)
+                mana_abilities.contains(id) && mana_action_offered_v1(state, *player, action)
             }
             Action::ActivateAbility(id, index) => activatable_abilities.contains(&(*id, *index)),
             Action::PlotSpell(id) => plot_actions.contains(id),
@@ -2077,6 +2083,11 @@ pub(crate) fn decision_offers_v1(decision: &Decision, action: &Action) -> bool {
         (_, _) if priority_action => false,
         (
             Decision::ChooseTargets {
+                legal_targets,
+                can_finish,
+                ..
+            }
+            | Decision::ChooseVariableCastTargets {
                 legal_targets,
                 can_finish,
                 ..
@@ -2094,6 +2105,9 @@ pub(crate) fn decision_offers_v1(decision: &Decision, action: &Action) -> bool {
             options.contains(mode)
         }
         (Decision::ChooseKicker { .. }, Action::ChooseKicker(_)) => true,
+        (Decision::ChooseVariableCastKicker { can_decline, .. }, Action::ChooseKicker(pay)) => {
+            *pay || *can_decline
+        }
         (Decision::ChooseSpellMode { legal_modes, .. }, Action::ChooseSpellMode(mode)) => {
             legal_modes.contains(mode)
         }
@@ -2107,6 +2121,13 @@ pub(crate) fn decision_offers_v1(decision: &Decision, action: &Action) -> bool {
         (Decision::ChooseMeddlingMageNameV1 { options, .. }, Action::ChooseEffectOption(index)) => {
             usize::from(*index) < options.len()
         }
+        (Decision::ChooseEntryColorV36 { colors, .. }, Action::ChooseEffectOption(index)) => {
+            usize::from(*index) < colors.len()
+        }
+        (Decision::ChooseEntryCreatureTypeV1 { types, .. }, Action::ChooseEffectOption(index)) => {
+            crate::creature_types_v60::CreatureTypeV60::from_choice_index(*index)
+                .is_some_and(|chosen| types.contains(&chosen))
+        }
         (
             Decision::ChooseEffectTargets {
                 legal_targets,
@@ -2119,22 +2140,63 @@ pub(crate) fn decision_offers_v1(decision: &Decision, action: &Action) -> bool {
             Action::FinishEffectSelection => *can_finish,
             _ => false,
         },
+        (Decision::ChooseEternalOpeningV1 { legal_cards, .. }, action) => match action {
+            Action::ChooseEffectTarget(Target::Object(id)) => legal_cards.contains(id),
+            Action::FinishEffectSelection => true,
+            _ => false,
+        },
         (Decision::ChooseEffectBoolean { .. }, Action::ChooseEffectBoolean(_)) => true,
         (
-            Decision::ChooseOptionalCost { .. },
-            Action::ChooseOptionalCost(_) | Action::ChooseOptionalCostStage(_),
-        ) => true,
+            Decision::ChooseOptionalCost {
+                discard_payable,
+                sacrifice_payable,
+                return_permanent_payable,
+                ..
+            },
+            Action::ChooseOptionalCost(choice),
+        ) => match choice {
+            OptionalCostChoice::Decline => true,
+            OptionalCostChoice::Discard => *discard_payable,
+            OptionalCostChoice::SacrificeLand => *sacrifice_payable,
+            OptionalCostChoice::ReturnPermanent => *return_permanent_payable,
+        },
         (Decision::ChooseSpellCopyPayment { .. }, Action::ChooseSpellCopyPayment(_)) => true,
         (Decision::ChooseSpellCopyRetarget { .. }, Action::ChooseSpellCopyRetarget(_)) => true,
         (Decision::ChooseMadnessCast { .. }, Action::ChooseMadnessCast(_)) => true,
-        (Decision::Discard { choices, .. }, Action::Discard(cards)) => {
-            cards.iter().all(|card| choices.contains(card))
+        (Decision::Discard { count, choices, .. }, Action::Discard(cards)) => {
+            u32::try_from(cards.len()).is_ok_and(|len| len == *count)
+                && cards.iter().all(|card| choices.contains(card))
+                && cards
+                    .iter()
+                    .enumerate()
+                    .all(|(index, card)| !cards[..index].contains(card))
         }
         (Decision::DeclareAttackers { eligible, .. }, Action::DeclareAttackers(attackers)) => {
-            attackers.iter().all(|attacker| eligible.contains(attacker))
+            attackers.iter().enumerate().all(|(index, attacker)| {
+                eligible.contains(attacker) && !attackers[..index].contains(attacker)
+            }) && validate_declare_attackers(state, attackers).is_ok()
         }
-        (Decision::DeclareBlockers { .. }, Action::DeclareBlockers(_)) => true,
-        (Decision::OrderTriggers { .. }, Action::OrderTriggers(_)) => true,
+        (
+            Decision::DeclareBlockers {
+                attackers,
+                legal_blockers,
+                ..
+            },
+            Action::DeclareBlockers(blocks),
+        ) => {
+            blocks.iter().all(|(blocker, attacker)| {
+                attackers.contains(attacker)
+                    && legal_blockers
+                        .iter()
+                        .any(|(listed, blockers)| listed == attacker && blockers.contains(blocker))
+            }) && validate_declare_blockers(state, blocks).is_ok()
+        }
+        (Decision::OrderTriggers { pending, .. }, Action::OrderTriggers(order)) => {
+            order.len() == pending.len()
+                && order.iter().enumerate().all(|(position, index)| {
+                    *index < pending.len() && !order[..position].contains(index)
+                })
+        }
         (Decision::ChooseCombatDamageRange { .. }, Action::ChooseCombatDamageRange { .. }) => true,
         (Decision::ChooseLegendPermanent { candidates, .. }, Action::ChooseLegendPermanent(id)) => {
             candidates.contains(id)
@@ -2146,14 +2208,55 @@ pub(crate) fn decision_offers_v1(decision: &Decision, action: &Action) -> bool {
         (Decision::ChooseAttackTarget { candidates, .. }, Action::ChooseAttackTarget(target)) => {
             candidates.contains(target)
         }
-        (
-            Decision::ChooseVariableCastTargets { .. }
-            | Decision::ChooseVariableCastKicker { .. }
-            | Decision::ChooseEntryColorV36 { .. }
-            | Decision::ChooseEntryCreatureTypeV1 { .. }
-            | Decision::ChooseEternalOpeningV1 { .. },
-            _,
-        ) => true,
+        _ => false,
+    }
+}
+
+/// Whether a mana-ability answer of `player` is one the priority menu
+/// exposes for its source: the same color, single-choice and cost-target
+/// enumeration as the harness's `rl::for_each_mana_action`.
+fn mana_action_offered_v1(state: &GameState, player: PlayerId, action: &Action) -> bool {
+    let source = match action {
+        Action::ActivateManaAbility(source)
+        | Action::ActivateManaAbilityChoice(source, _)
+        | Action::ActivateManaAbilityWithCostTarget(source, ..)
+        | Action::ActivateManaAbilityWithTwoCostTargetsV1(source, ..) => *source,
+        _ => return false,
+    };
+    if state.objects.try_get(source).is_none() {
+        return false;
+    }
+    let mut choices = available_mana_ability_choices(player, source, state);
+    let single_choice = choices.len() == 1;
+    if let Some(candidates) = two_object_mana_cost_candidates(state, player, source) {
+        if let Action::ActivateManaAbilityWithTwoCostTargetsV1(_, choice, [first, second]) = action
+        {
+            let position = |object: &ObjectId| candidates.iter().position(|c| c == object);
+            return two_object_mana_cost_choices(state, player, source)
+                .as_slice()
+                .contains(choice)
+                && matches!((position(first), position(second)), (Some(a), Some(b)) if a < b);
+        }
+        let granted = granted_tap_mana_choices(state, source);
+        choices.retain(|color| granted.contains(color));
+    } else if matches!(action, Action::ActivateManaAbilityWithTwoCostTargetsV1(..)) {
+        return false;
+    }
+    let cost_targets =
+        |choice: ManaColor| mana_ability_cost_targets_for_choice(player, source, choice, state);
+    match action {
+        Action::ActivateManaAbility(_) => {
+            single_choice
+                && choices
+                    .iter()
+                    .any(|&choice| cost_targets(choice).is_empty())
+        }
+        Action::ActivateManaAbilityChoice(_, choice) => {
+            !single_choice && choices.contains(choice) && cost_targets(*choice).is_empty()
+        }
+        Action::ActivateManaAbilityWithCostTarget(_, choice, target) => {
+            choices.contains(choice) && cost_targets(*choice).contains(target)
+        }
         _ => false,
     }
 }
@@ -7155,12 +7258,16 @@ pub(crate) fn record_different_controller_target_departure(
         }
     }
     for contract in contracts {
-        state.engine.event_history.push(
-            event::CommittedEvent::DifferentControllerTargetDepartureV1 {
-                target: contract,
-                controller_before: state.objects.get(object).controller,
-            },
-        );
+        state
+            .engine
+            .event_history
+            .push(
+                event::CommittedEvent::DifferentControllerTargetDepartureV1 {
+                    target: contract,
+                    controller_before: state.objects.get(object).controller,
+                },
+            )
+            .defer_crossing_v1();
     }
 }
 
@@ -9851,6 +9958,11 @@ fn commit_cost_components_from_plan_v1(
         }
     }
     for c in components {
+        // Each component may be the crossing: the payment stops there and
+        // the caller stops at the same latch (`step_bound_v1`).
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Some(mana_spent);
+        }
         match c {
             CostComponent::Tap => event::propose_and_commit(
                 state,
@@ -10163,17 +10275,27 @@ fn commit_sacrifice_owned(state: &mut GameState, chosen: &[ObjectId], fiend_paym
             || (fiend_payment.is_none() && event::sacrifice_batch_replaced_v1(state, chosen)))
     {
         event::commit_sacrifice_death_group_v1(state, chosen);
-        crate::linked_aura_operation_v1::end_batch(state);
+        crate::linked_aura_operation_v1::end_batch(state).defer_crossing_v1();
         return;
     }
     for &id in chosen {
-        event::log_sacrifice_owned(state, id, fiend_payment);
+        // A crossing ends the payment: no further sacrifice, receipt or
+        // deferred return runs (the interval's boundary settles it).
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return;
+        }
+        if event::log_sacrifice_owned(state, id, fiend_payment).is_err() {
+            return;
+        }
         if let Some(input) = fiend_payment {
             crate::fiend_artisan_receipts_v1::record_sacrifice(state, input, id);
         }
         event::propose_and_commit(state, ProposedEvent::zone_change(id, Zone::Graveyard));
     }
-    crate::linked_aura_operation_v1::end_batch(state);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
+    crate::linked_aura_operation_v1::end_batch(state).defer_crossing_v1();
 }
 
 /// Zone-changes `id` to its owner's hand -- the actual payment half of a
@@ -16234,8 +16356,14 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             None
         };
 
+        // Each payment and cost commit may be the crossing: the activation
+        // ends there, with no further cost, mana, damage or use record
+        // (`step_bound_v1`).
         if let Some(plan) = &mana_plan {
             pay_plan(state, player, plan);
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(());
+            }
         }
 
         match rich.cost {
@@ -16251,7 +16379,9 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                 commit_sacrifice(state, &[source]);
             }
             ManaAbilityCostDef::TapSelfAndOtherUntappedControlledCreature => {
-                event::propose_and_commit(state, ProposedEvent::tap(source));
+                if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    return Ok(());
+                }
                 event::propose_and_commit(
                     state,
                     ProposedEvent::tap(cost_target.expect("validated cost target")),
@@ -16262,11 +16392,15 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                     minus_toughness_after.expect("counter cost was preflighted");
             }
             ManaAbilityCostDef::TapAndSacrificeSelf => {
-                event::propose_and_commit(state, ProposedEvent::tap(source));
+                if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    return Ok(());
+                }
                 commit_sacrifice(state, &[source]);
             }
             ManaAbilityCostDef::TapSelfPayLife(life) => {
-                event::propose_and_commit(state, ProposedEvent::tap(source));
+                if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    return Ok(());
+                }
                 event::propose_and_commit(state, ProposedEvent::life_loss(player, i32::from(life)));
             }
             ManaAbilityCostDef::None => {}
@@ -16276,20 +16410,30 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                     commit_discarded_cards(state, &hand);
                 } else {
                     for card in hand {
+                        if crate::step_bound_v1::crossed_v1(state).is_err() {
+                            return Ok(());
+                        }
                         commit_discarded_card(state, card);
                     }
+                }
+                if crate::step_bound_v1::crossed_v1(state).is_err() {
+                    return Ok(());
                 }
                 commit_sacrifice(state, &[source]);
             }
             ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1 => {
-                event::propose_and_commit(state, ProposedEvent::tap(source));
+                if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    return Ok(());
+                }
                 commit_sacrifice(state, &[cost_target.expect("validated cost target")]);
             }
             ManaAbilityCostDef::SacrificeControlledWithSubtypeV1(_) => {
                 commit_sacrifice(state, &[cost_target.expect("validated cost target")]);
             }
             ManaAbilityCostDef::TapSelfSacrificeControlledWithSubtypeV1(_) => {
-                event::propose_and_commit(state, ProposedEvent::tap(source));
+                if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    return Ok(());
+                }
                 commit_sacrifice(state, &[cost_target.expect("validated cost target")]);
             }
             ManaAbilityCostDef::TapUntappedControlledArtifactV1 => {
@@ -16299,6 +16443,9 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                 );
             }
             ManaAbilityCostDef::NoneOwnTurnOnlyV1 => {}
+        }
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(());
         }
         // Damping Sphere: a land tapped for two or more mana produces one {C}
         // instead; its costs and other effects stay (Legacy wave S1g).
@@ -16322,6 +16469,9 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                 vec![choice; usize::from(amount)]
             };
             event::propose_and_commit(state, ProposedEvent::mana_add(player, colors));
+        }
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(());
         }
         if rich.controller_damage > 0 {
             event::propose_and_commit(
@@ -16363,6 +16513,10 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         };
         let ctx = ExecCtx::no_targets(source, player);
         effect::execute(&program, &ctx, state);
+    }
+    // Nor any floating-mana, restriction or use record after a crossing.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
     }
     crate::standard_cards_v1::record_floating_mana(state, player, source, choice);
     #[cfg(feature = "eternal-fixtures")]
@@ -16472,6 +16626,9 @@ fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result
         let plan = mana::can_pay_excluding_sources(&cost, 0, player, state, &[])
             .ok_or("turn-face-up cost is not payable")?;
         pay_plan(state, player, &plan);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(());
+        }
     } else if !can_turn_face_up(state, player, id)
         || !pay_effect_mana(player, &[ManaColor::G], 4, state)
     {
@@ -16485,7 +16642,7 @@ fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result
         zone_change_count: object.zone_change_count,
     };
     state.engine.event_log.push(event.clone());
-    state.engine.event_history.push(event);
+    state.engine.event_history.push(event).defer_crossing_v1();
     // A Bane of the Living owes its X (Premodern wave P2a).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_premodern_p2a_v1::statics::turned_face_up(state, id);
@@ -17091,15 +17248,22 @@ pub fn advance_until_decision(state: &mut GameState) -> Decision {
 /// [`advance_until_decision`] inside an enclosing driver call, whose step
 /// budget it continues.
 pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Decision {
-    let decision = advance_loop_in_driver_v1(state);
+    let mut decision = advance_loop_in_driver_v1(state);
     // A decision reached after a charge crossed (an append right before the
     // loop returned) is not offered: the latched terminal is returned, so no
     // caller answers, records or hashes a menu of a spent interval.
     if crate::step_bound_v1::work_exceeded_v1(state) {
         if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
-            return terminal;
+            decision = terminal;
         }
     }
+    // The exact offer the next answer is checked against, kept even when an
+    // enclosing surface answers or reshapes it itself.
+    crate::step_bound_v1::record_issued_v1(
+        state,
+        decision.clone(),
+        crate::step_bound_v1::IssuerV1::Engine,
+    );
     decision
 }
 
@@ -18018,6 +18182,10 @@ pub(crate) fn mid_resolution_deferring(state: &GameState) -> bool {
 }
 
 fn collect_and_queue_triggers(state: &mut GameState) {
+    // A crossed interval collects nothing: no capture, sweep or placement.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     if resolution_cast_v1::defer_triggers(state) {
         return;
     }
@@ -18062,6 +18230,10 @@ fn collect_and_queue_triggers(state: &mut GameState) {
         return;
     }
     let triggers = trigger::collect_and_process(state);
+    // A crossing in the checkpoint leaves the queue as it stood.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     state.engine.pending_triggers.extend(triggers);
 }
 
@@ -18451,7 +18623,8 @@ fn commit_discarded_cards_inner(
     } else {
         event::propose_and_commit_batch(state, events);
     }
-    if state.engine.halted.is_some() {
+    // A crossing discard records no Madness offer or receipt after it.
+    if state.engine.halted.is_some() || crate::step_bound_v1::crossed_v1(state).is_err() {
         return;
     }
     #[cfg(feature = "eternal-fixtures")]
@@ -18614,6 +18787,10 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
         DiscardResume::FinishActivation { .. }
     );
     commit_discarded_cards_inner(state, &chosen, record_effect_discard);
+    // The discard may be the crossing: nothing resumes after it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     if let Some(input) = kaito_discard {
         if effect::kaito_cunning_v75::record_discard_finished(state, input).is_err() {
             state.engine.halted =
@@ -18748,6 +18925,9 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             // deferred until the resolution-effect discard it triggered
             // (Faithless Looting) actually landed.
             event::propose_and_commit(state, ProposedEvent::zone_change(source, to_zone));
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
             collect_and_queue_triggers(state);
         }
         DiscardResume::FinishOptionalCost {
@@ -18761,11 +18941,19 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             // draw two cards).
             let ctx = ExecCtx::no_targets(source, controller);
             effect::execute(&then, &ctx, state);
+            // The unlocked effect may be the crossing: the spell does not
+            // move and no trigger is collected after it.
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
             // See `PendingOptionalCost::spell_resume`'s doc: only now is
             // the spell this optional cost belongs to *actually* fully
             // resolved -- perform the move `resolve_top_of_stack` deferred.
             if let Some((spell, to_zone)) = spell_resume {
                 event::propose_and_commit(state, ProposedEvent::zone_change(spell, to_zone));
+            }
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
             }
             collect_and_queue_triggers(state);
         }
@@ -19218,6 +19406,10 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
                 // direct discard triggers such as Madness.
                 let waiting = std::mem::take(&mut state.engine.pending_triggers);
                 let triggers = trigger::collect_and_process_with_waiting(state, waiting);
+                // A crossing in the checkpoint is this resumption's terminal.
+                if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
+                    return Some(terminal);
+                }
                 state.engine.pending_triggers.extend(triggers);
             } else {
                 collect_and_queue_triggers(state);
@@ -19286,12 +19478,23 @@ fn drain_pending_optional_cost_sacrifice_or_decide(state: &mut GameState) -> Opt
         .take()
         .expect("checked Some above");
     commit_sacrifice(state, &pending.chosen);
+    // The sacrifice or the unlocked effect may be the crossing: nothing runs
+    // after it (the advance loop's next pass returns the terminal).
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return None;
+    }
     let ctx = ExecCtx::no_targets(pending.source, pending.player);
     effect::execute(&pending.then, &ctx, state);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return None;
+    }
     // See `PendingOptionalCost::spell_resume`'s doc: only now is the spell
     // this optional cost belongs to actually fully resolved.
     if let Some((spell, to_zone)) = pending.spell_resume {
         event::propose_and_commit(state, ProposedEvent::zone_change(spell, to_zone));
+    }
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return None;
     }
     // `DiscardResume::FinishOptionalCost` (the discard-branch sibling of
     // this function, same "run `then`, then finish the spell's move"
@@ -22411,8 +22614,14 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
             if waiting.is_empty() {
                 collect_and_queue_triggers(state);
             } else {
-                state.engine.pending_triggers =
-                    trigger::collect_and_process_with_waiting(state, waiting);
+                let triggers = trigger::collect_and_process_with_waiting(state, waiting);
+                if !crate::step_bound_v1::work_exceeded_v1(state) {
+                    state.engine.pending_triggers = triggers;
+                }
+            }
+            // A crossing in the checkpoint is this placement's terminal.
+            if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
+                return Some(terminal);
             }
             if let Some(decision) = check_game_over(state) {
                 return Some(decision);
@@ -22712,6 +22921,11 @@ fn log_final_targeting_events(
     if stack_item_id == StackItemId::default() {
         return Err("a finalized targeting action lacks a stack-incarnation id".to_string());
     }
+    // A cast whose payment already crossed logs no marker: the caller stops
+    // at the same latch.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     let matches = state
         .stack
         .iter()
@@ -22752,15 +22966,23 @@ fn log_final_targeting_events(
             continue;
         }
         seen.push((object, zone_change_count));
-        event::log_targeted(
+        // A crossing marker ends the markers: the cast stops at its latch.
+        if event::log_targeted(
             state,
             object,
             zone_change_count,
             stack_item_id,
             item.controller,
-        );
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
         let targeted_event = state.engine.event_history.len() - 1;
         crate::faebloom_trick_v43::record_target_input(state, stack_item_id, targeted_event)?;
+    }
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
     }
     // "Becomes the target" triggers of players and permanents (Cephalid
     // Illusionist, Loki, God of Mischief; eternal wave E9a; Bonecrusher
@@ -25170,6 +25392,10 @@ fn plan_spell_departure(
 }
 
 fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Result<(), String> {
+    // A crossed resolution moves no spell: the boundary settles it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     let faebloom_source = match &departure {
         SpellDeparture::Move { source, .. } | SpellDeparture::Cease { source } => *source,
     };
@@ -25191,6 +25417,9 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
                 ProposedEvent::zone_change(source, to_zone)
             };
             event::propose_and_commit(state, proposed);
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(());
+            }
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_legacy_e9a_v1::after_spell_departure(state, source);
         }
@@ -25215,6 +25444,9 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
             }
             crate::eternal_vintage_e7b_v1::forget_prepare_copy(state, source);
         }
+    }
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
     }
     crate::faebloom_trick_v43::record_departure(
         state,
@@ -25382,7 +25614,8 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
             .event_history
             .push(CommittedEvent::CuratorFinishedV1 {
                 entry_history_index,
-            });
+            })
+            .defer_crossing_v1();
     }
     crate::harvester_receipts_v1::record_dispatch(
         state,
@@ -25398,7 +25631,8 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
         state
             .engine
             .event_history
-            .push(CommittedEvent::CopiedTokenSacrificeFinishedV1 { stack_item_id });
+            .push(CommittedEvent::CopiedTokenSacrificeFinishedV1 { stack_item_id })
+            .defer_crossing_v1();
     }
     if greatwurm_counter {
         crate::greatwurm_receipts_v1::record_dispatch(
@@ -25416,7 +25650,8 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
             .event_history
             .push(CommittedEvent::GreatwurmFinishedV1 {
                 stack_item_id: item.v4.stack_item_id,
-            });
+            })
+            .defer_crossing_v1();
     }
     if let Some(capture_history_index) = lathril_counter_capture {
         state
@@ -25424,7 +25659,8 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
             .event_history
             .push(CommittedEvent::LathrilCombatCounteredV1 {
                 capture_history_index,
-            });
+            })
+            .defer_crossing_v1();
     }
     crate::fake_your_own_death_v50::death_custody::finish_counter(state, fake_death_counter)?;
     crate::ajani_full_v42::lifecycle::record_removed(state, ajani_counter_owner.as_ref(), true)?;
@@ -27672,6 +27908,12 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             // `TriggerCondition::BeginningOfUpkeep` (Delver of Secrets).
             let upkeep_index = state.engine.event_history.len();
             event::log_upkeep_began(state, p);
+            // A turn marker may be the crossing: the step entry stops there
+            // (no queued trigger, draw, counter or capture); the advance
+            // loop's next pass returns the terminal.
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return;
+            }
             if let Err(source) = crate::full_text_v1::queue_upkeep_triggers(state, p, upkeep_index)
             {
                 state.engine.halted =
@@ -27735,6 +27977,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 if !dredge {
                     event::propose_and_commit(state, ProposedEvent::draw(p));
                 }
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return;
+                }
                 collect_and_queue_triggers(state);
             }
             #[cfg(feature = "eternal-fixtures")]
@@ -27748,7 +27993,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     active_player: state.active_player,
                 };
                 state.engine.event_log.push(marker.clone());
-                state.engine.event_history.push(marker);
+                if state.engine.event_history.push(marker).is_err() {
+                    return;
+                }
             }
             // 715.3c: as the precombat main phase begins, each front-face Saga
             // with one or more chapter abilities controlled by the active player
@@ -27804,7 +28051,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     active_player: state.active_player,
                 };
                 state.engine.event_log.push(marker.clone());
-                state.engine.event_history.push(marker);
+                if state.engine.event_history.push(marker).is_err() {
+                    return;
+                }
                 collect_and_queue_triggers(state);
             }
         }
@@ -27837,7 +28086,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     creature_died_this_turn: state.creature_died_this_turn_v1(),
                 };
                 state.engine.event_log.push(marker.clone());
-                state.engine.event_history.push(marker);
+                if state.engine.event_history.push(marker).is_err() {
+                    return;
+                }
                 let beginning_index = state.engine.event_history.len() - 1;
                 if event::record_copied_token_end_step_v1(state, beginning_index).is_err() {
                     state.engine.halted =
@@ -27878,7 +28129,11 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     state,
                     state.active_player,
                 );
-            if expire_cleanup_effects_v1(state).is_err() {
+            // A crossing in the expiration ends this step entry: no discard
+            // obligation or turn change follows it.
+            if expire_cleanup_effects_v1(state).is_err()
+                || crate::step_bound_v1::work_exceeded_v1(state)
+            {
                 return;
             }
             let p = state.active_player;
@@ -27904,8 +28159,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
 /// CR 514.2 expiration, separated from the 514.1 discard obligation.
 /// The historical step-entry caller retains its original ordering; ending
 /// the turn can stage the discard first without copying the expiration work.
+/// CR 514.2. Each stage that may charge is followed by a crossing check: a
+/// crossing ends the expiration at once (no later stage, scan or removal),
+/// and the caller, which checks the same latch, stops too.
 fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     crate::standard_cards_v1::cleanup(state);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     // Necromancy's cleanup sacrifice, Shifting Woodland's copy ending (wave
     // C5c), and Saheeli's until-end-of-turn copy ending (wave C8b).
     #[cfg(feature = "eternal-fixtures")]
@@ -27914,6 +28175,9 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         crate::eternal_cube_c8b_v1::begin_cleanup(state);
         crate::eternal_cube_c9a_v1::clear_extra_combat_phases(state);
         crate::eternal_cube_c9b_v1::begin_cleanup(state);
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
     }
     for player in &mut state.players {
         player.poison_prevention_v1.0 = false;
@@ -27936,11 +28200,23 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     }
     crate::text_color_change_v1::cleanup_animations(state);
     crate::standard_creatures_v1::cleanup(state);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     crate::sower_restriction_capture_v1::expire(state);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     crate::effect::temporary_control_v1::expire_at_cleanup(state);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     if effect::frenzied_goblin_resolution_v1::expire(state).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return Err(());
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
     }
     if effect::expire_vampire_gourmand_restrictions(state).is_err()
         || crate::ashroot_dispatch_v2::expire(state).is_err()
@@ -27948,9 +28224,15 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return Err(());
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     if crate::ajani_full_v42::lifecycle::cleanup(state).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return Err(());
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
     }
     let fake_cleanup = match crate::fake_your_own_death_v50::spell_custody::before_cleanup(state) {
         Ok(owner) => owner,
@@ -27960,19 +28242,31 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
             return Err(());
         }
     };
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     state.engine.until_end_of_turn.clear();
     #[cfg(feature = "eternal-fixtures")]
     {
         crate::eternal_pauper_pf2b_v1::cleanup_end_of_turn(state);
         crate::eternal_pauper_pf2c_v1::cleanup_end_of_turn(state);
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     if crate::fake_your_own_death_v50::spell_custody::finish_cleanup(state, fake_cleanup).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return Err(());
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     if let Err(source) = event::expire_exile_if_dies_replacements(state) {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return Err(());
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
     }
     state.engine.active_replacements.retain(|replacement| {
         !matches!(
@@ -27987,6 +28281,9 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     if effect::chandra_flameshaper_v1::cleanup(state).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return Err(());
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
     }
     if crate::effect::strongbox_permission_v1::cleanup(state).is_err() {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
@@ -28009,6 +28306,9 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
             | PlayPermissionExpiry::UntilHoldersNextEndStep
             | PlayPermissionExpiry::AsLongAsExiled => true,
         });
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     if crate::effect::sphinx_lore_v1::cleanup(state).is_err()
         || crate::zul_ashur_v1::note_cleanup(state).is_err()
         || crate::zul_ashur_v1::expire(state).is_err()
@@ -30744,13 +31044,24 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
     if stop_at_crossing_v1(state) {
         return;
     }
-    if crate::effect::kaito_cunning_v75::bind_wave(state, event_start).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return;
-    }
-    if crate::effect::greatwurm_v1::bind_wave(state, event_start).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return;
+    // Each binder stops at its first crossing; the crossing then ends this
+    // finalization before any further binding, scan or marker.
+    for bind in [
+        crate::effect::kaito_cunning_v75::bind_wave,
+        crate::effect::greatwurm_v1::bind_wave,
+    ] {
+        match bind(state, event_start) {
+            Ok(()) => {}
+            Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+                crossed.settle(state);
+                return;
+            }
+            Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+                return;
+            }
+        }
     }
     let lathril_captures = state.engine.event_log[event_start..]
         .iter()
@@ -31409,6 +31720,13 @@ fn action_matches_pending_activation_stage(
 /// Applies `action` in response to the last `Decision` returned by
 /// `advance_until_decision`. Returns `Err` for an action that isn't
 /// currently legal (caller bug); never silently no-ops.
+///
+/// The answer is admitted only if the decision the driver issued for this
+/// world offers it exactly (`step_bound_v1`), before the answer's first
+/// charge. An answer outside that decision leaves the world, its meter and
+/// its receipts untouched (apart from a legacy checkpoint's metered
+/// reissue), and the same decision stays open. An admitted answer that the
+/// native rules then refuse keeps its charges in the interval.
 pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     if matches!(
         state.engine.halted,
@@ -31422,55 +31740,181 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
         crossed.settle(state);
         return Err("the decision driver's interval already crossed its work bound".into());
     }
-    admit_issued_offer_v1(state, &action)?;
+    let issued = match admit_issued_offer_v1(state, &action)? {
+        AdmissionV1::Admitted(issued) => issued,
+        // The metered reissue of a restored checkpoint crossed: its own
+        // source is settled and the interval is over. Callers see the typed
+        // halt on advance, as for an answer whose work crossed.
+        AdmissionV1::ReissueCrossed => return Ok(()),
+    };
+    let result = step_admitted_v1(state, action);
+    if result.is_err() && state.engine.halted.is_none() {
+        // A refused issued answer keeps its decision open (its charges
+        // still count against this interval).
+        state.engine.event_history.set_issuance_v1(issued);
+    }
+    result
+}
+
+/// Tests: answers `action` as every driver caller does. When this world has
+/// no decision on record (a world a test built or edited by hand, restored
+/// from bytes, or whose decision an answer already consumed), the driver
+/// first issues its decision (`advance_until_decision`); then [`step`]
+/// admits the answer only if that decision offers it. A world whose advance
+/// the driver refuses with a halt (a altered or inconsistent one) is left as it
+/// is, and `step` refuses the answer untouched. `step` itself refuses a bare
+/// answer.
+#[cfg(test)]
+pub(crate) fn issue_and_step_for_test(state: &mut GameState, action: Action) -> Result<(), String> {
+    use crate::step_bound_v1::{IssuanceV1, IssuedWorldV1};
+    let current = matches!(state.engine.event_history.issuance_v1(),
+        IssuanceV1::Issued(offer) if offer.world == IssuedWorldV1::of(state));
+    if !current {
+        let mut advanced = state.clone();
+        if !matches!(
+            advance_until_decision(&mut advanced),
+            Decision::Halted { .. }
+        ) {
+            *state = advanced;
+        }
+    }
+    step(state, action)
+}
+
+/// Issues the decision a world built in place already stands at, for a
+/// builder that answers it directly (a training fixture): the driver's
+/// advance runs on a staged copy and must leave the world exactly as it is;
+/// its decision is then on record for the next [`step`]. A world the driver
+/// would still change is not at a decision, and nothing is issued. Its
+/// users are the training fixtures of a feature-gated module.
+#[cfg_attr(
+    not(feature = "experimental-burn-net8-packed-cuda-v1"),
+    allow(dead_code)
+)]
+pub(crate) fn issue_standing_decision_v1(state: &mut GameState) -> Result<Decision, String> {
+    let mut staged = state.clone();
+    let decision = advance_until_decision(&mut staged);
+    if staged != *state {
+        return Err("the world is not at a decision: advance the driver first".into());
+    }
+    crate::step_bound_v1::record_issued_v1(
+        state,
+        decision.clone(),
+        crate::step_bound_v1::IssuerV1::Engine,
+    );
+    Ok(decision)
+}
+
+/// Applies an answer already admitted against its issued decision: a live
+/// answer after [`step`]'s admission, or a saved checkpoint's replay of an
+/// answer admitted when it was given. Shares the interval's budget.
+pub(crate) fn step_admitted_v1(state: &mut GameState, action: Action) -> Result<(), String> {
     let result = step_inner(state, action);
     // A valid answer whose automatic work crosses the driver budget still
     // consumes its decision. Surface and session callers see the typed halt
     // on advance, rather than treating the result as a rejected action.
     if crate::step_bound_v1::answer_reached_terminal_v1(state) {
-        state.engine.event_history.set_issued_v1(None);
+        state
+            .engine
+            .event_history
+            .set_issuance_v1(crate::step_bound_v1::IssuanceV1::Unissued);
         return Ok(());
     }
     if result.is_ok() {
-        state.engine.event_history.set_issued_v1(None);
+        state
+            .engine
+            .event_history
+            .set_issuance_v1(crate::step_bound_v1::IssuanceV1::Unissued);
     }
     result
 }
 
-/// Validates an answer against the decision the driver actually issued,
-/// before the answer's first charge, whenever that charge (or the
-/// authentication of a saved checkpoint, which reads restored candidate
-/// lists) could be the crossing: at the bound for every route, and for a
-/// saved linked, graveyard or combat checkpoint whenever the driver's issued
-/// decision is on record. An unissued answer returns Err with the world, its
-/// meter and its receipts untouched. Below the bound an ordinary native
-/// answer keeps main's behavior (the native step checks its own legality).
+enum AdmissionV1 {
+    /// Admitted against this issuance, restored if the answer is refused.
+    Admitted(crate::step_bound_v1::IssuanceV1),
+    ReissueCrossed,
+}
+
+/// Validates an answer against the exact decision the driver issued for
+/// this world, before the answer's first charge, at every budget level.
 ///
-/// The issued decision is the one `step_bound_v1::drive` recorded with the
-/// world (transient, like the meter). A world without one (deserialized, or
-/// answered without an intervening advance) re-derives it in the same cases:
-/// `advance` on a disposable copy with its own fresh budget, the decision
-/// the driver would issue for this world (nothing is carried back). A
-/// tampered checkpoint therefore issues nothing and admits nothing.
-fn admit_issued_offer_v1(state: &GameState, action: &Action) -> Result<(), String> {
-    let at_bound = crate::step_bound_v1::next_charge_crosses_v1(state);
-    let checkpoint = crate::graveyard_order_v1::has_pending(state)
-        || crate::linked_aura_operation_v1::has_pending(state)
-        || crate::twinflame_tyrant_v1::combat::has_pending(state);
-    let offered = match state.engine.event_history.issued_v1() {
-        Some(issued) if at_bound || checkpoint => decision_offers_v1(issued, action),
-        None if at_bound || checkpoint => {
-            let mut copy = state.clone();
-            copy.engine.event_history.take_step_budget_v1();
-            decision_offers_v1(&advance_until_decision_in_driver_v1(&mut copy), action)
+/// The offer on record is the one the driver (or a surface consuming or
+/// reshaping it) recorded with the world, transient like the meter, so an
+/// in-process clone or snapshot keeps it; it is bound to the world it was
+/// issued for, and a world changed outside the engine since then has no
+/// evidence of its own. A world restored from bytes, or so changed, is a
+/// legacy checkpoint without that evidence: the driver's own advance first
+/// reissues its decision under this interval's meter, on a staged copy.
+/// Its work is charged on every outcome. A crossing there settles with that
+/// operation's source and admits no answer (the staged world, halted at its
+/// crossing, is the result, as for any advance that crosses). Otherwise the
+/// reissue must leave the world as it is: then its decision stays on record,
+/// so a repeated refused answer charges nothing more; if the reissue had to
+/// change the world, the checkpoint was not at the decision its driver
+/// issues, nothing is admitted and the world keeps no issuance. A world with
+/// no issuance at all (no driver exposed it, or an answer already consumed
+/// its decision) admits nothing: the answer is refused without a charge.
+/// Apart from that metered reissue, an unissued answer returns `Err` with
+/// the world, its meter and its receipts untouched.
+fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<AdmissionV1, String> {
+    use crate::step_bound_v1::{IssuanceV1, IssuedWorldV1, IssuerV1};
+    let stale = matches!(state.engine.event_history.issuance_v1(),
+        IssuanceV1::Issued(offer) if offer.world != IssuedWorldV1::of(state));
+    if stale
+        || matches!(
+            state.engine.event_history.issuance_v1(),
+            IssuanceV1::Restored
+        )
+    {
+        let mut staged = state.clone();
+        let reissued = advance_until_decision_in_driver_v1(&mut staged);
+        if crate::step_bound_v1::work_exceeded_v1(&staged) {
+            *state = staged;
+            return Ok(AdmissionV1::ReissueCrossed);
         }
-        _ => return Ok(()),
-    };
-    if offered {
-        Ok(())
-    } else {
-        Err("answer is outside the decision the driver issued".into())
+        state
+            .engine
+            .event_history
+            .set_step_budget_v1(staged.engine.event_history.step_budget_v1());
+        if staged != *state {
+            state
+                .engine
+                .event_history
+                .set_issuance_v1(IssuanceV1::Unissued);
+            return Err(
+                "the world is not at the decision its driver issues: advance the driver first"
+                    .into(),
+            );
+        }
+        crate::step_bound_v1::record_issued_v1(state, reissued, IssuerV1::Reissued);
     }
+    let issuance = state.engine.event_history.issuance_v1().clone();
+    let Some(offer) = issuance.offer() else {
+        return Err("no decision was issued for this answer: advance the driver first".into());
+    };
+    if !decision_offers_v1(state, &offer.decision, action) {
+        // The rule the answer broke, when the decision pins it: a combat
+        // declaration's read-only check, an unoffered land drop, or a trigger
+        // order that is not a permutation.
+        let detail = match (&offer.decision, action) {
+            (_, Action::DeclareAttackers(attackers)) => {
+                validate_declare_attackers(state, attackers).err()
+            }
+            (_, Action::DeclareBlockers(blocks)) => validate_declare_blockers(state, blocks).err(),
+            (Decision::CastSpellOrPass { .. }, Action::PlayLand(_)) => {
+                Some("not a legal land drop".to_string())
+            }
+            (Decision::OrderTriggers { .. }, Action::OrderTriggers(_)) => {
+                Some("the order is not a permutation of the pending triggers".to_string())
+            }
+            _ => None,
+        };
+        return Err(match detail {
+            Some(detail) => format!("answer is outside the decision the driver issued: {detail}"),
+            None => "answer is outside the decision the driver issued".into(),
+        });
+    }
+    Ok(AdmissionV1::Admitted(issuance))
 }
 
 fn step_inner(state: &mut GameState, action: Action) -> Result<(), String> {
@@ -31658,8 +32102,16 @@ pub(crate) fn step_without_linked_aura_v1(
         };
         crate::eternal_legacy_e5b_v1::validate_miracle_offers(state)?;
         crate::eternal_legacy_e5b_v1::answer_pending_decision(state, option)?;
+        // The answer's receipts may be the crossing: no resumed draw and no
+        // trigger collection follow it.
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Ok(());
+        }
         // A turn-based draw of several cards resumes after the reveal.
         crate::eternal_vintage_e7b_v1::dredge::resume_draw_step_after_miracle(state);
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Ok(());
+        }
         collect_and_queue_triggers(state);
         return Ok(());
     }
@@ -34390,6 +34842,9 @@ fn apply_choose_spell_copy_payment(state: &mut GameState, pay: bool) -> Result<(
         return finish_pending_spell_copy_resolution(state, &pending);
     };
     pay_plan(state, pending.player, &plan);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     if LEGACY_ROLLOUT_SPELL_COPY_V1.with(std::cell::Cell::get) {
         enter_spell_copy_retarget(state, &pending);
         return Ok(());
@@ -34400,7 +34855,8 @@ fn apply_choose_spell_copy_payment(state: &mut GameState, pay: bool) -> Result<(
         .push(CommittedEvent::SpellCopyCostPaidV1 {
             parent: pending.resolving_stack_item,
             player: pending.player,
-        });
+        })
+        .defer_crossing_v1();
     state
         .engine
         .pending_spell_copy
@@ -34699,9 +35155,17 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
             Some((state.turn_key_v1(), state.active_player, objects));
     }
     for &id in &attackers {
+        // A crossing tap ends the declaration: no further tap, cost or
+        // combat record (`step_bound_v1`).
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return;
+        }
         if !has_effective_keyword(state, id, Keywords::VIGILANCE) {
             event::propose_and_commit(state, ProposedEvent::tap(id));
         }
+    }
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
     }
     // 508.1i: the cost to attack (Archon of Absolution), paid once the
     // attackers are tapped. The declaration's check found this payment on
@@ -34769,7 +35233,7 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                 controller: object.controller,
             };
             state.engine.event_log.push(event.clone());
-            state.engine.event_history.push(event);
+            state.engine.event_history.push(event).defer_crossing_v1();
             let declaration = state.engine.event_history.len() - 1;
             crate::etali_primal_storm_receipts_v1::record_attack(state, source);
             crate::effect::sphinx_lore_v1::record_attack(state, source);
@@ -34818,7 +35282,7 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                     controller: attacker,
                 };
                 state.engine.event_log.push(event.clone());
-                state.engine.event_history.push(event);
+                state.engine.event_history.push(event).defer_crossing_v1();
             }
         }
     }
@@ -35281,7 +35745,14 @@ fn plot_spell(state: &mut GameState, player: PlayerId, id: ObjectId) {
     let plan = mana::can_pay(&cost, 0, player, state)
         .expect("legality already checked by plot_action_candidates");
     pay_plan(state, player, &plan);
+    // The payment may be the crossing: nothing is exiled or plotted after it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     event::propose_and_commit(state, ProposedEvent::zone_change(id, Zone::Exile));
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     state.objects.get_mut(id).plotted_turn = Some(state.turn_key_v1());
     collect_and_queue_triggers(state);
     state.engine.priority_passes = [false, false];
@@ -36102,6 +36573,11 @@ fn finalize_owned_cast(
     let compound_printed_discards = payment.compound_printed_discards().to_vec();
     let storm_targets = payment.storm_targets.take();
     let (mana_spent, mut paid_cost_refs) = payment.commit(state, pending.controller, pending.spell);
+    // The payment may be the crossing: the cast ends there, with no receipt,
+    // stack contract or publication after it (`step_bound_v1`).
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     if let Some((creatures, quoted)) = edict_input {
         crate::edict_receipts_v1::record_mana_committed(
             state,
@@ -36243,7 +36719,8 @@ fn finalize_owned_cast(
                 amount: x_value,
                 loss,
                 bloodletters,
-            });
+            })
+            .defer_crossing_v1();
     }
     #[cfg(feature = "eternal-fixtures")]
     if (cast_method != CastMethodV4::Omen
@@ -36388,19 +36865,32 @@ fn finalize_owned_cast(
     // trigger against the cast history, which gains this cast only with its
     // SpellCast event; count the cast together with that event.
     log_final_targeting_events(state, stack_item_id)?;
+    // From the targeting markers on, a crossing ends the cast: no further
+    // receipt, publication, replication or trigger collection follows, and
+    // the advance loop's next pass returns the terminal.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     state.players[pending.controller.index()].spells_cast_this_turn = state.players
         [pending.controller.index()]
     .spells_cast_this_turn
     .saturating_add(1);
-    crate::cast_identity_v1::publish(
+    if crate::cast_identity_v1::publish(
         state,
         finalized_source_contract,
         stack_item_id,
         library_overload,
         is_life_x_cast.then_some(x_value),
-    );
+    )
+    .is_err()
+    {
+        return Ok(());
+    }
     let cast_at = state.engine.event_history.len();
     event::log_spell_cast_with_targets(state, pending.spell, pending.controller, storm_targets);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     // Casting moves directly to the stack without event::commit's zone-change hook.
     // Record only completed casts, so an aborted attempt cannot satisfy Gau.
     #[cfg(feature = "eternal-fixtures")]
@@ -36432,11 +36922,17 @@ fn finalize_owned_cast(
             cast_at,
         )?;
     }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     crate::extra_turn_v1::record_publication(state, stack_item_id);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::note_cast(state, stack_item_id);
     crate::faebloom_trick_v43::publish_spell(state, stack_item_id)?;
     crate::fake_your_own_death_v50::spell_custody::publish_spell(state, stack_item_id)?;
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     if matches!(
         paid_optional_additional_cost,
         Some(OptionalAdditionalCostDef::Casualty(_))
@@ -36499,7 +36995,13 @@ fn finalize_owned_cast(
         });
     }
     crate::standard_cards_v1::note_spell_cast(state, pending.spell);
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     if resolution_cast_v1::finish_child(state)? {
+        return Ok(());
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
 
@@ -36691,7 +37193,8 @@ fn record_paid_cost_card_cast_abort_v1(
     state
         .engine
         .event_history
-        .push(CommittedEvent::PaidCostCardCastAbortedV1 { restored });
+        .push(CommittedEvent::PaidCostCardCastAbortedV1 { restored })
+        .defer_crossing_v1();
 }
 
 struct AbortedCastSceneV1 {
@@ -37462,7 +37965,8 @@ fn push_paid_activation(
                 item: stack_item_id,
                 source: ability_source_contract,
                 revealed,
-            });
+            })
+            .defer_crossing_v1();
     }
     if effect::fiend_artisan_v1::record_paid(state, stack_item_id, frozen.fiend_input).is_err() {
         state.engine.halted = Some((
@@ -37761,7 +38265,11 @@ fn pay_spell_plan_wide_v59(
         remaining[index] = u16::from(plan.pool_used[index] - now);
     }
     for &(id, color) in &plan.taps {
-        event::propose_and_commit(state, ProposedEvent::tap(id));
+        // A crossing ends the payment at once: no further tap, mana or pool
+        // arithmetic (`step_bound_v1`); the caller stops at the same latch.
+        if event::try_propose_and_commit(state, ProposedEvent::tap(id)).is_err() {
+            return 0;
+        }
         let index = color.pool_index();
         // At a full lane, consume an indistinguishable existing unit first;
         // the incoming primary unit replaces it rather than requiring 256 slots.
@@ -37769,7 +38277,11 @@ fn pay_spell_plan_wide_v59(
         if spent_before_add {
             state.players[player.index()].mana_pool[index] -= 1;
         }
-        event::propose_and_commit(state, ProposedEvent::mana_add(player, vec![color]));
+        if event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![color]))
+            .is_err()
+        {
+            return 0;
+        }
         if !spent_before_add {
             state.players[player.index()].mana_pool[index] -= 1;
         }
@@ -37785,13 +38297,17 @@ fn pay_spell_plan_wide_v59(
             state.players[player.index()].mana_pool[index] -=
                 u8::try_from(before_add).expect("u8 surplus headroom");
             remaining[index] -= before_add;
-            event::propose_and_commit(
+            if event::try_propose_and_commit(
                 state,
                 ProposedEvent::mana_add(
                     player,
                     vec![mana::ManaColor::ALL[index]; usize::from(amount)],
                 ),
-            );
+            )
+            .is_err()
+            {
+                return 0;
+            }
         }
         state.players[player.index()].mana_pool[index] -=
             u8::try_from(remaining[index]).expect("checked remaining pool use");
@@ -37816,11 +38332,19 @@ fn pay_spell_plan_wide_v59(
 /// Commits one payment plan and returns the amount of mana it spent (each
 /// newly tapped source's own mana plus every unit drawn from the pool), so a
 /// spell can record "the amount of mana spent to cast" it.
+///
+/// A crossing in a tap or mana commit ends the payment there: no further
+/// tap, mana, pool spend or life payment follows, nothing is spent, and the
+/// caller stops at the same latch (`step_bound_v1`).
 pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::PaymentPlan) -> u16 {
     crate::standard_cards_v1::remember_payment_sources(state, player, plan);
     for &(id, color) in &plan.taps {
-        event::propose_and_commit(state, ProposedEvent::tap(id));
-        event::propose_and_commit(state, ProposedEvent::mana_add(player, vec![color]));
+        if event::try_propose_and_commit(state, ProposedEvent::tap(id)).is_err()
+            || event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![color]))
+                .is_err()
+        {
+            return 0;
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_e5a_v1::note_tapped_for_mana(state, player, id);
         #[cfg(feature = "eternal-fixtures")]
@@ -37840,11 +38364,19 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
         if amount > 0 {
             let color = mana::ManaColor::ALL[index];
             debug_assert_eq!(color.pool_index(), index);
-            event::propose_and_commit(
+            if event::try_propose_and_commit(
                 state,
                 ProposedEvent::mana_add(player, vec![color; usize::from(amount)]),
-            );
+            )
+            .is_err()
+            {
+                return 0;
+            }
         }
+    }
+    // An eternal tap observer above may itself be the crossing.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return 0;
     }
     // Spend: every newly-tapped mana's own unit is consumed by this cost by
     // construction (the solver only taps what it needs), plus whatever
@@ -39192,7 +39724,7 @@ mod tests {
         let discarded = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
 
-        step(&mut state, Action::ActivateAbility(blood, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(blood, 0)).unwrap();
         let decision = advance_until_decision(&mut state);
 
         assert!(matches!(
@@ -39245,14 +39777,14 @@ mod tests {
             matches!(initial, Decision::CastSpellOrPass { player, .. } if player == caster.opponent()),
             "initial window for {caster:?}: {initial:?}"
         );
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         let offturn = advance_until_decision(&mut state);
         assert!(
             matches!(offturn, Decision::CastSpellOrPass { player, .. } if player == caster),
             "off-turn window for {caster:?}: {offturn:?}"
         );
-        step(&mut state, Action::CastSpell(spell)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(if ward {
                 Target::Object(trigger_source)
@@ -39302,7 +39834,7 @@ mod tests {
                 advance_until_decision(stream),
                 Decision::CastSpellOrPass { player, .. } if player == caster
             ));
-            step(stream, Action::Pass).unwrap();
+            issue_and_step_for_test(stream, Action::Pass).unwrap();
             assert!(matches!(
                 advance_until_decision(stream),
                 Decision::CastSpellOrPass { player, .. } if player == caster.opponent()
@@ -39446,7 +39978,7 @@ mod tests {
 
         let snapshot = state.snapshot();
         let pending_hash = state.state_hash();
-        step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
         let after_first = advance_until_decision(&mut state);
         let completed_hash = state.state_hash();
         assert!(state.players[0].library.is_empty());
@@ -39461,7 +39993,7 @@ mod tests {
             advance_until_decision(&mut state),
             Decision::ChooseEffectBoolean { .. }
         ));
-        step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
         let after_restore = advance_until_decision(&mut state);
         assert_eq!(state.state_hash(), completed_hash);
         assert_eq!(after_restore, after_first);
@@ -39476,7 +40008,7 @@ mod tests {
             Decision::ChooseEffectOption { .. }
         ));
         let before = state.clone();
-        assert!(step(&mut state, Action::ChooseEffectOption(2)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseEffectOption(2)).is_err());
         assert_eq!(state, before);
     }
 
@@ -39722,9 +40254,9 @@ mod tests {
         state.priority_player = PlayerId::P0;
         state.step = Step::Main1;
 
-        step(&mut state, Action::CastSpell(fireblast)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(fireblast)).unwrap();
         let target = Target::Player(PlayerId::P1);
-        step(&mut state, Action::ChooseTarget(target)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(target)).unwrap();
 
         match advance_until_decision(&mut state) {
             Decision::ChooseCastMode {
@@ -39739,7 +40271,7 @@ mod tests {
             other => panic!("expected ChooseCastMode, got {other:?}"),
         }
 
-        step(&mut state, Action::ChooseCastMode(CastMode::Alternative)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCastMode(CastMode::Alternative)).unwrap();
 
         let first_pick = match advance_until_decision(&mut state) {
             Decision::ChooseCostTargets {
@@ -39762,7 +40294,7 @@ mod tests {
             }
             other => panic!("expected ChooseCostTargets, got {other:?}"),
         };
-        step(&mut state, Action::ChooseCostTarget(first_pick)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(first_pick)).unwrap();
 
         let second_pick = match advance_until_decision(&mut state) {
             Decision::ChooseCostTargets {
@@ -39781,7 +40313,7 @@ mod tests {
             }
             other => panic!("expected second ChooseCostTargets, got {other:?}"),
         };
-        step(&mut state, Action::ChooseCostTarget(second_pick)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(second_pick)).unwrap();
 
         advance_until_decision(&mut state); // drives the remaining cast stages (cost payment, stack push)
                                             // Alternative mode: exactly the 2 chosen Mountains sacrificed, no
@@ -39838,8 +40370,8 @@ mod tests {
         state.priority_player = PlayerId::P0;
         state.step = Step::Main1;
 
-        step(&mut state, Action::CastSpell(fireblast)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(fireblast)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -39868,7 +40400,7 @@ mod tests {
             }
             other => panic!("expected ChooseCostTargets, got {other:?}"),
         };
-        step(&mut state, Action::ChooseCostTarget(first_pick)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(first_pick)).unwrap();
 
         // The second (and final) pick is now forced to the one remaining
         // Mountain -- silently auto-resolved, no second ChooseCostTargets.
@@ -39889,8 +40421,8 @@ mod tests {
         let last = put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
         let spell = put_in_hand(&mut state, PlayerId::P0, "Fireblast");
         state.step = Step::Main1;
-        step(&mut state, Action::CastSpell(spell)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -39899,7 +40431,7 @@ mod tests {
             advance_until_decision(&mut state),
             Decision::ChooseCostTargets { remaining: 2, .. }
         ));
-        step(&mut state, Action::ChooseCostTarget(first)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(first)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseCostTargets {
                 remaining: 1,
@@ -39912,7 +40444,7 @@ mod tests {
             state.players[0].graveyard.is_empty(),
             "cost commits only after the complete selection"
         );
-        step(&mut state, Action::ChooseCostTarget(last)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(last)).unwrap();
         let _ = advance_until_decision(&mut state);
         assert_eq!(state.players[0].graveyard, vec![first, last]);
         assert_eq!(state.stack.len(), 1);
@@ -39958,7 +40490,8 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(creature)))
+            .unwrap();
         let _ = advance_until_decision(&mut state);
         let item = state
             .stack
@@ -39980,12 +40513,12 @@ mod tests {
         state.step = Step::Main1;
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
         let spell = put_in_hand(&mut state, PlayerId::P0, "Nyxborn Hydra");
-        step(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::ChooseSpellMode { .. }
         ));
-        step(&mut state, Action::ChooseSpellMode(0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellMode(0)).unwrap();
         let decision = advance_until_decision(&mut state);
         assert!(matches!(
             decision,
@@ -40009,7 +40542,7 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
         let _ = advance_until_decision(&mut state);
         assert_eq!(state.stack.last().unwrap().v4.x_value, 0);
     }
@@ -40027,7 +40560,7 @@ mod tests {
             state.engine.spellbench_neutral_v1.choices = true;
             let spell = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
             let discard = put_in_hand(&mut state, PlayerId::P0, "Island");
-            step(&mut state, Action::CastSpell(spell)).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             let _ = advance_until_decision(&mut state);
             let original = state.stack.last().unwrap().clone();
             let live = |state: &GameState| {
@@ -40049,7 +40582,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(public.source.zone, Zone::Stack);
-            step(&mut state, Action::ChooseOptionalCost(choice)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseOptionalCost(choice)).unwrap();
             match choice {
                 OptionalCostChoice::Discard => {
                     assert!(matches!(
@@ -40057,7 +40590,7 @@ mod tests {
                         Decision::Discard { .. }
                     ));
                     assert!(live(&state).is_some());
-                    step(&mut state, Action::Discard(vec![discard])).unwrap();
+                    issue_and_step_for_test(&mut state, Action::Discard(vec![discard])).unwrap();
                 }
                 OptionalCostChoice::SacrificeLand => {
                     let land = match advance_until_decision(&mut state) {
@@ -40065,7 +40598,7 @@ mod tests {
                         other => panic!("expected sacrifice, got {other:?}"),
                     };
                     assert!(live(&state).is_some());
-                    step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+                    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(land)).unwrap();
                     let _ = advance_until_decision(&mut state);
                 }
                 _ => {}
@@ -40090,7 +40623,7 @@ mod tests {
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 2;
         let original = state.players[0].library.clone();
         let spell = put_in_hand(&mut state, PlayerId::P0, "Winding Way");
-        step(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         let _ = advance_until_decision(&mut state);
         assert_eq!(state.stack.len(), 1);
         assert_eq!(
@@ -40162,7 +40695,7 @@ mod tests {
             let original = state.players[0].library.clone();
             let spell = put_in_hand(&mut state, PlayerId::P0, "Winding Way");
             let hand_before = state.players[0].hand.len();
-            step(&mut state, Action::CastSpell(spell)).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             let _ = advance_until_decision(&mut state);
             assert_eq!(
                 resolve_top_of_stack(&mut state),
@@ -40252,7 +40785,7 @@ mod tests {
             } else {
                 Target::Object(creature)
             };
-            step(&mut state, Action::ChooseTarget(target)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(target)).unwrap();
             let after = crate::rl::spellbench_pending_activation_public_v2(&state, PlayerId::P0)
                 .unwrap()
                 .unwrap();
@@ -40265,7 +40798,7 @@ mod tests {
             ));
             let other_id = next_stack_item_id(&mut state);
             assert_ne!(other_id.0.to_string(), instance);
-            step(
+            issue_and_step_for_test(
                 &mut state,
                 Action::ChooseCostTarget(if name == "Makeshift Munitions" {
                     creature
@@ -40298,8 +40831,8 @@ mod tests {
         state.priority_player = PlayerId::P0;
         state.step = Step::Main1;
 
-        step(&mut state, Action::CastSpell(lava_dart)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(lava_dart)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -40322,7 +40855,7 @@ mod tests {
             }
             other => panic!("expected ChooseCostTargets, got {other:?}"),
         };
-        step(&mut state, Action::ChooseCostTarget(pick)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(pick)).unwrap();
 
         advance_until_decision(&mut state); // drives the remaining cast stages (cost payment, stack push, exile-on-resolve)
         assert_eq!(
@@ -40346,8 +40879,8 @@ mod tests {
         state.priority_player = PlayerId::P0;
         state.step = Step::Main1;
 
-        step(&mut state, Action::CastSpell(lava_dart)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(lava_dart)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -40367,7 +40900,7 @@ mod tests {
     fn illegal_action_returns_err_not_a_silent_noop() {
         let mut state = empty_game();
         let bogus = ObjectId(999);
-        let err = step(&mut state, Action::PlayLand(bogus)).unwrap_err();
+        let err = issue_and_step_for_test(&mut state, Action::PlayLand(bogus)).unwrap_err();
         assert!(err.contains("not a legal land drop"));
     }
 
@@ -40397,7 +40930,7 @@ mod tests {
 
         // Choose to place them reversed: the second source is pushed first
         // (bottom), and the first source is pushed last (top).
-        step(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
+        issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
         assert!(state.engine.pending_triggers.is_empty());
         assert_eq!(state.stack.len(), 2);
         assert_eq!(state.stack[0].source, second);
@@ -40531,7 +41064,8 @@ mod tests {
             optional_additional_cost_paid: None,
             paid_cost_refs: Vec::new(),
         });
-        let err = step(&mut state, Action::OrderTriggers(vec![0, 0])).unwrap_err();
+        let err =
+            issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0, 0])).unwrap_err();
         assert!(err.contains("permutation"));
     }
 
@@ -40562,7 +41096,7 @@ mod tests {
             paid_cost_refs: Vec::new(),
         });
 
-        step(&mut state, Action::OrderTriggers(vec![0, 1]))
+        issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0, 1]))
             .expect("valid permutation must record engine halt rather than step Err");
         assert_eq!(
             state.engine.halted,
@@ -40731,7 +41265,9 @@ mod tests {
             other => panic!("expected DeclareBlockers, got {other:?}"),
         }
 
-        let err = step(&mut state, Action::DeclareBlockers(vec![(blocker, dead)])).unwrap_err();
+        let err =
+            issue_and_step_for_test(&mut state, Action::DeclareBlockers(vec![(blocker, dead)]))
+                .unwrap_err();
         assert!(
             err.contains("is not an attacker this combat"),
             "dead attackers must be rejected even through the direct engine API: {err}"
@@ -41016,7 +41552,8 @@ mod tests {
             count: 1,
             resume: DiscardResume::None,
         });
-        step(state, Action::Discard(vec![temper])).unwrap();
+        // One card for a discard of one is forced: the driver's own advance
+        // performs it (no answer is asked), then offers priority.
         assert!(matches!(
             advance_until_decision(state),
             Decision::CastSpellOrPass { .. }
@@ -41115,7 +41652,7 @@ mod tests {
             let decision = advance_until_decision(state);
             match &decision {
                 Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                    step(state, Action::Pass).unwrap()
+                    issue_and_step_for_test(state, Action::Pass).unwrap()
                 }
                 _ => return decision,
             }
@@ -41130,7 +41667,9 @@ mod tests {
         let starting_len = state.stack.len();
         loop {
             match advance_until_decision(state) {
-                Decision::CastSpellOrPass { .. } => step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected decision while resolving one stack item: {other:?}"),
             }
             if state.stack.len() < starting_len {
@@ -41149,7 +41688,7 @@ mod tests {
         let mut state = ready_game_in_main1(0);
         let painter = put_in_hand(&mut state, PlayerId::P0, "Painter's Servant");
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
-        step(&mut state, Action::CastSpell(painter)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(painter)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseEffectOption {
@@ -41157,20 +41696,21 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         assert_eq!(state.objects.get(painter).zone, Zone::Battlefield);
 
         let metamorph = put_in_graveyard(&mut state, PlayerId::P1, "Phyrexian Metamorph");
         let reanimate = put_in_hand(&mut state, PlayerId::P0, "Reanimate");
         state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(reanimate)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(metamorph))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(reanimate)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(metamorph)))
+            .unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseEffectTargets { legal_targets, .. }
                 if legal_targets.contains(&Target::Object(painter))
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(painter)),
         )
@@ -41204,25 +41744,46 @@ mod tests {
             }
         ));
 
-        // The restored world's padded saved menu issues nothing (its own
-        // advance is an invalid-continuation halt): every answer is refused
-        // with the world and meter untouched, below and at the bound.
+        // The restored world is a legacy checkpoint: its first answer
+        // reissues the decision through the metered driver, which issues
+        // nothing for the padded saved menu (an invalid-continuation halt
+        // on its staged copy). That reissue is charged once; every answer is
+        // refused and repeated answers charge nothing more, with the world
+        // untouched. At the bound the reissue's first charge is the
+        // crossing, settled with its own source before any answer.
         for prior_steps in [0, STEP_BOUND_V1] {
-            let mut forged = restored.clone();
+            let mut padded_world = restored.clone();
             for _ in 0..prior_steps {
-                forged.engine.event_history.note_step_v1();
+                padded_world
+                    .engine
+                    .event_history
+                    .note_step_v1()
+                    .defer_crossing_v1();
             }
-            let before = forged.clone();
-            let budget = forged.engine.event_history.step_budget_v1();
+            let before = padded_world.clone();
+            if prior_steps == STEP_BOUND_V1 {
+                step(&mut padded_world, Action::ChooseEffectOption(0)).unwrap();
+                assert_eq!(steps_since_decision_v1(&padded_world), STEP_BOUND_V1 + 1);
+                assert!(matches!(
+                    padded_world.engine.halted,
+                    Some((UnsupportedMechanic::StepBoundExceeded, _))
+                ));
+                continue;
+            }
+            assert!(step(&mut padded_world, Action::ChooseEffectOption(0)).is_err());
+            let charged = padded_world.engine.event_history.step_budget_v1();
+            assert!(charged.steps > 0);
+            assert_eq!(padded_world, before);
+            assert!(padded_world.engine.halted.is_none());
             for answer in [
                 Action::ChooseEffectOption(0),
                 Action::ChooseEffectOption(5),
                 Action::FinishEffectSelection,
             ] {
-                assert!(step(&mut forged, answer).is_err());
-                assert_eq!(forged, before);
-                assert_eq!(forged.engine.event_history.step_budget_v1(), budget);
-                assert!(forged.engine.halted.is_none());
+                assert!(step(&mut padded_world, answer).is_err());
+                assert_eq!(padded_world, before);
+                assert_eq!(padded_world.engine.event_history.step_budget_v1(), charged);
+                assert!(padded_world.engine.halted.is_none());
             }
         }
 
@@ -41231,16 +41792,20 @@ mod tests {
         // refused untouched; the genuine option 0 is admitted and its first
         // charge is the crossing: exactly 65,537.
         for _ in 0..STEP_BOUND_V1 {
-            state.engine.event_history.note_step_v1();
+            state
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
         }
         let before = state.clone();
         let budget = state.engine.event_history.step_budget_v1();
-        assert!(step(&mut state, Action::ChooseEffectOption(5)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseEffectOption(5)).is_err());
         assert_eq!(state, before);
         assert_eq!(state.engine.event_history.step_budget_v1(), budget);
-        assert!(step(&mut state, Action::FinishEffectSelection).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::FinishEffectSelection).is_err());
         assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1);
-        step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
         assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1 + 1);
         assert!(matches!(
             advance_until_decision(&mut state),
@@ -41318,7 +41883,7 @@ mod tests {
             other => panic!("expected CastSpellOrPass, got {other:?}"),
         }
         let before = short.clone();
-        assert!(step(&mut short, Action::CastSpell(unaffordable)).is_err());
+        assert!(issue_and_step_for_test(&mut short, Action::CastSpell(unaffordable)).is_err());
         assert_eq!(short, before, "an unaffordable cast attempt is nonmutating");
 
         let mut payable = ready_game_in_main1(0);
@@ -41333,7 +41898,7 @@ mod tests {
             } => assert!(castable_spells.contains(&enforcer)),
             other => panic!("expected CastSpellOrPass, got {other:?}"),
         }
-        step(&mut payable, Action::CastSpell(enforcer)).unwrap();
+        issue_and_step_for_test(&mut payable, Action::CastSpell(enforcer)).unwrap();
         let _ = advance_until_decision(&mut payable);
         assert_eq!(payable.players[0].mana_pool, [0; 6]);
         assert_eq!(payable.stack.last().map(|item| item.source), Some(enforcer));
@@ -41364,7 +41929,7 @@ mod tests {
                 } => assert!(castable_spells.contains(&thoughtcast)),
                 other => panic!("expected CastSpellOrPass, got {other:?}"),
             }
-            step(state, Action::CastSpell(thoughtcast)).unwrap();
+            issue_and_step_for_test(state, Action::CastSpell(thoughtcast)).unwrap();
             pass_until_stack_resolves(state);
             assert_eq!(state.players[0].mana_pool, [0; 6]);
             assert_eq!(state.objects.get(thoughtcast).zone, Zone::Graveyard);
@@ -41383,7 +41948,7 @@ mod tests {
     fn highway_robbery_decline_draws_nothing() {
         let mut state = ready_game_in_main1(2);
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert_eq!(
             state.players[0].hand.len(),
             0,
@@ -41406,7 +41971,7 @@ mod tests {
             }
             other => panic!("expected ChooseOptionalCost, got {other:?}"),
         }
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseOptionalCost(OptionalCostChoice::Decline),
         )
@@ -41433,7 +41998,7 @@ mod tests {
         // discard would (see `drain_pending_discard_or_decide`'s doc).
         let lava_dart = put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
         let _lightning_bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         let decision = pass_until_stack_resolves(&mut state);
         assert!(matches!(
             decision,
@@ -41442,7 +42007,7 @@ mod tests {
                 ..
             }
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseOptionalCost(OptionalCostChoice::Discard),
         )
@@ -41458,7 +42023,7 @@ mod tests {
                 assert_eq!(count, 1);
                 assert_eq!(choices.len(), 2);
                 assert!(choices.contains(&lava_dart));
-                step(&mut state, Action::Discard(vec![lava_dart])).unwrap();
+                issue_and_step_for_test(&mut state, Action::Discard(vec![lava_dart])).unwrap();
             }
             other => panic!("expected Discard, got {other:?}"),
         }
@@ -41486,7 +42051,7 @@ mod tests {
         state.players[0].hand.clear(); // isolate: only Highway Robbery matters for this test
         state.players[0].hand.push(robbery);
 
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         let decision = pass_until_stack_resolves(&mut state);
         assert!(matches!(
             decision,
@@ -41495,7 +42060,7 @@ mod tests {
                 ..
             }
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
         )
@@ -41521,7 +42086,7 @@ mod tests {
             }
             other => panic!("expected ChooseCostTargets, got {other:?}"),
         };
-        step(&mut state, Action::ChooseCostTarget(picked)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(picked)).unwrap();
         advance_until_decision(&mut state); // drives the sacrifice + "draw two" resolution
 
         assert_eq!(
@@ -41581,7 +42146,7 @@ mod tests {
         // Snacker's `DrawNth(3)` threshold on the *second* draw.
         state.players[0].draws_this_turn = 1;
 
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         let decision = pass_until_stack_resolves(&mut state);
         assert!(matches!(
             decision,
@@ -41590,7 +42155,7 @@ mod tests {
                 ..
             }
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
         )
@@ -41600,7 +42165,7 @@ mod tests {
             Decision::ChooseCostTargets { candidates, .. } => candidates[0],
             other => panic!("expected ChooseCostTargets, got {other:?}"),
         };
-        step(&mut state, Action::ChooseCostTarget(picked)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(picked)).unwrap();
 
         // Driving the sacrifice + "draw two" resolution must also queue
         // Sneaky Snacker's own trigger -- observable as a fresh, unresolved
@@ -41638,7 +42203,7 @@ mod tests {
         state.engine.runtime_rules = rules;
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         let mut exposed = Vec::new();
         loop {
             let decision = advance_until_decision(&mut state);
@@ -41657,7 +42222,7 @@ mod tests {
                 ),
                 _ => return (state, exposed),
             };
-            step(&mut state, action).unwrap();
+            issue_and_step_for_test(&mut state, action).unwrap();
         }
     }
 
@@ -41678,7 +42243,7 @@ mod tests {
             }
             other => panic!("expected the historical priority decision, got {other:?}"),
         }
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert_eq!(
             advance_until_decision(&mut state),
             Decision::GameOver {
@@ -41743,7 +42308,7 @@ mod tests {
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
 
         assert_eq!(plot_action_candidates(PlayerId::P0, &state), vec![robbery]);
-        step(&mut state, Action::PlotSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::PlotSpell(robbery)).unwrap();
         assert_eq!(state.objects.get(robbery).zone, Zone::Exile);
         assert_eq!(state.objects.get(robbery).plotted_turn, Some(state.turn));
         assert_eq!(
@@ -41766,7 +42331,7 @@ mod tests {
             castable_spells(PlayerId::P0, &state).contains(&robbery),
             "Plotted card should be castable for free on a later turn"
         );
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert_eq!(state.stack.len(), 1);
         assert_eq!(state.stack[0].source, robbery);
         // Free: no Mountain should have been tapped for this cast (both were
@@ -41790,7 +42355,12 @@ mod tests {
             count: 1,
             resume: DiscardResume::None,
         });
-        step(&mut state, Action::Discard(vec![temper])).unwrap();
+        // One card for a discard of one is forced: the driver's own advance
+        // performs it (no answer is asked), then offers priority.
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
         assert_eq!(
             state.objects.get(temper).zone,
             Zone::Exile,
@@ -41811,7 +42381,7 @@ mod tests {
             }
             other => panic!("expected ChooseMadnessCast, got {other:?}"),
         }
-        step(&mut state, Action::ChooseMadnessCast(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseMadnessCast(true)).unwrap();
         assert_eq!(
             state.stack.len(),
             1,
@@ -41829,7 +42399,7 @@ mod tests {
             Decision::ChooseTargets { legal_targets, .. } => {
                 let target = Target::Player(PlayerId::P1);
                 assert!(legal_targets.contains(&target));
-                step(&mut state, Action::ChooseTarget(target)).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(target)).unwrap();
             }
             other => panic!("expected ChooseTargets, got {other:?}"),
         }
@@ -41877,7 +42447,12 @@ mod tests {
             count: 1,
             resume: DiscardResume::None,
         });
-        step(&mut state, Action::Discard(vec![temper])).unwrap();
+        // One card for a discard of one is forced: the driver's own advance
+        // performs it (no answer is asked), then offers priority.
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
         assert_eq!(
             state.objects.get(temper).zone,
             Zone::Exile,
@@ -41894,7 +42469,7 @@ mod tests {
             }
             other => panic!("expected ChooseMadnessCast (always offered, even when unaffordable), got {other:?}"),
         }
-        step(&mut state, Action::ChooseMadnessCast(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseMadnessCast(true)).unwrap();
 
         // The attempt proceeds through a real target pick, exactly like any
         // other cast -- this is the decision the reference's own
@@ -41911,7 +42486,7 @@ mod tests {
                 assert_eq!(spell, temper);
                 let target = Target::Player(PlayerId::P1);
                 assert!(legal_targets.contains(&target));
-                step(&mut state, Action::ChooseTarget(target)).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(target)).unwrap();
             }
             other => panic!("expected ChooseTargets, got {other:?}"),
         }
@@ -41968,8 +42543,8 @@ mod tests {
         let victim = put_on_battlefield(&mut state, PlayerId::P1, "Myr Enforcer"); // 4/4
         state.players[0].lands_played_this_turn = 1; // landfall satisfied
 
-        step(&mut state, Action::CastSpell(blaze)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(blaze)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -41981,7 +42556,8 @@ mod tests {
                     vec![Target::Object(victim)],
                     "only P1's own creature is legal for the second target"
                 );
-                step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(victim)))
+                    .unwrap();
             }
             other => panic!("expected ChooseTargets, got {other:?}"),
         }
@@ -42003,13 +42579,13 @@ mod tests {
         let blaze = put_in_hand(&mut state, PlayerId::P0, "Searing Blaze");
         let victim = put_on_battlefield(&mut state, PlayerId::P1, "Myr Enforcer");
 
-        step(&mut state, Action::CastSpell(blaze)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(blaze)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
         .unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
         pass_until_stack_resolves(&mut state);
         assert_eq!(state.players[1].life, 19);
         assert_eq!(state.objects.get(victim).damage, 1);
@@ -42024,13 +42600,13 @@ mod tests {
         let blaze = put_in_hand(&mut state, PlayerId::P0, "Searing Blaze");
         let victim = put_on_battlefield(&mut state, PlayerId::P1, "Voldaren Epicure");
 
-        step(&mut state, Action::CastSpell(blaze)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(blaze)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
         .unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
         let _ = advance_until_decision(&mut state);
         assert!(state.engine.pending_cast.is_none());
         // The creature leaves the battlefield before Searing Blaze resolves
@@ -42211,7 +42787,7 @@ mod tests {
 
         let victim = put_on_battlefield(&mut state, PlayerId::P1, "Voldaren Epicure");
         assert!(castable_spells(PlayerId::P0, &state).contains(&blaze));
-        step(&mut state, Action::CastSpell(blaze)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(blaze)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(legal_targets, vec![Target::Player(PlayerId::P1)]);
@@ -42219,7 +42795,7 @@ mod tests {
             other => panic!("expected filtered first target, got {other:?}"),
         }
         let before = state.state_hash();
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P0))
         )
@@ -42229,7 +42805,7 @@ mod tests {
             before,
             "an invalid dead-end pick is nonmutating"
         );
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -42266,7 +42842,7 @@ mod tests {
             only_counter.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
             let target = put_on_stack(&mut only_counter, PlayerId::P1, "Counterspell");
             let spell = put_in_hand(&mut only_counter, PlayerId::P0, name);
-            step(&mut only_counter, Action::CastSpell(spell)).unwrap();
+            issue_and_step_for_test(&mut only_counter, Action::CastSpell(spell)).unwrap();
             match advance_until_decision(&mut only_counter) {
                 Decision::ChooseTargets { legal_targets, .. } => {
                     assert_eq!(legal_targets, vec![Target::Object(target)]);
@@ -42287,7 +42863,7 @@ mod tests {
             only_destroy.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
             let permanent = put_on_battlefield(&mut only_destroy, PlayerId::P1, "Cryptic Serpent");
             let spell = put_in_hand(&mut only_destroy, PlayerId::P0, name);
-            step(&mut only_destroy, Action::CastSpell(spell)).unwrap();
+            issue_and_step_for_test(&mut only_destroy, Action::CastSpell(spell)).unwrap();
             match advance_until_decision(&mut only_destroy) {
                 Decision::ChooseTargets { legal_targets, .. } => {
                     assert_eq!(legal_targets, vec![Target::Object(permanent)]);
@@ -42310,7 +42886,7 @@ mod tests {
             put_on_stack(&mut both, PlayerId::P1, "Counterspell");
             put_on_battlefield(&mut both, PlayerId::P1, "Cryptic Serpent");
             let spell = put_in_hand(&mut both, PlayerId::P0, name);
-            step(&mut both, Action::CastSpell(spell)).unwrap();
+            issue_and_step_for_test(&mut both, Action::CastSpell(spell)).unwrap();
             let decision = advance_until_decision(&mut both);
             assert!(matches!(
                 &decision,
@@ -42333,9 +42909,9 @@ mod tests {
             .collect();
             assert_eq!(mode_indices, vec![0, 1]);
             let before = both.state_hash();
-            assert!(step(&mut both, Action::ChooseSpellMode(2)).is_err());
+            assert!(issue_and_step_for_test(&mut both, Action::ChooseSpellMode(2)).is_err());
             assert_eq!(both.state_hash(), before);
-            step(&mut both, Action::ChooseSpellMode(0)).unwrap();
+            issue_and_step_for_test(&mut both, Action::ChooseSpellMode(0)).unwrap();
         }
     }
 
@@ -42346,7 +42922,7 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P0, "Island");
         let underlying = put_on_stack(&mut state, PlayerId::P1, "Lightning Bolt");
         let counterspell = put_in_hand(&mut state, PlayerId::P0, "Counterspell");
-        step(&mut state, Action::CastSpell(counterspell)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(counterspell)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(legal_targets, vec![Target::Object(underlying)]);
@@ -42364,7 +42940,7 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P0, "Island");
         let target = put_on_stack(&mut state, PlayerId::P1, "Lightning Bolt");
         let counter = put_in_hand(&mut state, PlayerId::P0, "Counterspell");
-        step(&mut state, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
         let decision = advance_until_decision(&mut state);
 
         let action_id = crate::rl::legal_action_candidates_v1(
@@ -42385,7 +42961,7 @@ mod tests {
 
         let hash = state.state_hash();
         let snapshot = state.snapshot();
-        step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
         let _ = advance_until_decision(&mut state);
         assert_ne!(state.state_hash(), hash);
 
@@ -42421,8 +42997,9 @@ mod tests {
             }
             let target = put_on_stack(&mut state, PlayerId::P1, target_name);
             let counter = put_in_hand(&mut state, PlayerId::P0, counter_name);
-            step(&mut state, Action::CastSpell(counter)).unwrap();
-            step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+                .unwrap();
             let terminal = pass_until_stack_resolves(&mut state);
             assert!(matches!(terminal, Decision::CastSpellOrPass { .. }));
             assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
@@ -42442,8 +43019,9 @@ mod tests {
         let first = put_in_hand(&mut state, PlayerId::P0, "Counterspell");
         let second = put_in_hand(&mut state, PlayerId::P1, "Counterspell");
 
-        step(&mut state, Action::CastSpell(first)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(original))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(first)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(original)))
+            .unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -42451,7 +43029,7 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -42459,8 +43037,8 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::CastSpell(second)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(second)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
         let _ = advance_until_decision(&mut state);
         pass_until_one_stack_item_resolves(&mut state);
 
@@ -42495,8 +43073,9 @@ mod tests {
                 )
             };
             let counter = put_in_hand(&mut state, PlayerId::P0, counter_name);
-            step(&mut state, Action::CastSpell(counter)).unwrap();
-            step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+                .unwrap();
             pass_until_stack_resolves(&mut state);
             if is_copy {
                 assert_eq!(state.objects.get(target).zone, Zone::Stack);
@@ -42513,8 +43092,8 @@ mod tests {
         put_on_battlefield(&mut stale, PlayerId::P0, "Island");
         let target = put_on_stack(&mut stale, PlayerId::P1, "Lightning Bolt");
         let counter = put_in_hand(&mut stale, PlayerId::P0, "Counterspell");
-        step(&mut stale, Action::CastSpell(counter)).unwrap();
-        step(&mut stale, Action::ChooseTarget(Target::Object(target))).unwrap();
+        issue_and_step_for_test(&mut stale, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(&mut stale, Action::ChooseTarget(Target::Object(target))).unwrap();
         let _ = advance_until_decision(&mut stale);
         assert!(stale.engine.pending_cast.is_none());
         event::propose_and_commit(
@@ -42532,18 +43111,19 @@ mod tests {
         let pyroblast = put_in_hand(&mut state, PlayerId::P0, "Pyroblast");
         let counterspell = put_on_stack(&mut state, PlayerId::P1, "Counterspell"); // blue instant
 
-        step(&mut state, Action::CastSpell(pyroblast)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(pyroblast)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseSpellMode { mode_count, .. } => {
                 assert_eq!(mode_count, 2);
-                step(&mut state, Action::ChooseSpellMode(0)).unwrap(); // counter mode
+                issue_and_step_for_test(&mut state, Action::ChooseSpellMode(0)).unwrap();
+                // counter mode
             }
             other => panic!("expected ChooseSpellMode, got {other:?}"),
         }
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&Target::Object(counterspell)));
-                step(
+                issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(Target::Object(counterspell)),
                 )
@@ -42570,9 +43150,9 @@ mod tests {
         let pyroblast = put_in_hand(&mut state, PlayerId::P0, "Pyroblast");
         let copied_counterspell = put_spell_copy_on_stack(&mut state, PlayerId::P1, "Counterspell");
 
-        step(&mut state, Action::CastSpell(pyroblast)).unwrap();
-        step(&mut state, Action::ChooseSpellMode(0)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(pyroblast)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellMode(0)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Object(copied_counterspell)),
         )
@@ -42615,9 +43195,10 @@ mod tests {
                 )
             };
 
-            step(&mut state, Action::CastSpell(pyroblast)).unwrap();
-            step(&mut state, Action::ChooseSpellMode(0)).unwrap();
-            step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(pyroblast)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseSpellMode(0)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+                .unwrap();
             pass_until_stack_resolves(&mut state);
 
             if copied {
@@ -42832,9 +43413,9 @@ mod tests {
         let pyroblast = put_in_hand(&mut state, PlayerId::P0, "Pyroblast");
         let bolt = put_on_stack(&mut state, PlayerId::P1, "Lightning Bolt"); // red, not blue
 
-        step(&mut state, Action::CastSpell(pyroblast)).unwrap();
-        step(&mut state, Action::ChooseSpellMode(0)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(bolt))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(pyroblast)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellMode(0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(bolt))).unwrap();
         // Only resolve Pyroblast itself (the top of the stack) -- `bolt` was
         // planted directly via `put_on_stack` with no real targets of its
         // own, so actually letting it resolve too would panic on an empty
@@ -42858,7 +43439,7 @@ mod tests {
         let pyroblast = put_in_hand(&mut state, PlayerId::P0, "Pyroblast");
         let serpent = put_on_battlefield(&mut state, PlayerId::P1, "Cryptic Serpent"); // blue creature
 
-        step(&mut state, Action::CastSpell(pyroblast)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(pyroblast)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(
@@ -42867,7 +43448,8 @@ mod tests {
                     "destroy is the sole viable mode and keeps printed index 1"
                 );
                 assert!(legal_targets.contains(&Target::Object(serpent)));
-                step(&mut state, Action::ChooseTarget(Target::Object(serpent))).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(serpent)))
+                    .unwrap();
             }
             other => panic!("expected ChooseTargets, got {other:?}"),
         }
@@ -42882,7 +43464,7 @@ mod tests {
         let bolt = put_on_stack(&mut state, PlayerId::P1, "Lightning Bolt"); // red: illegal target
         let counterspell = put_on_stack(&mut state, PlayerId::P1, "Counterspell"); // blue: legal target
 
-        step(&mut state, Action::CastSpell(reb)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(reb)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(
@@ -42906,9 +43488,9 @@ mod tests {
         let pyroblast = put_in_hand(&mut state, PlayerId::P0, "Pyroblast");
         let counterspell = put_on_stack(&mut state, PlayerId::P1, "Counterspell");
 
-        step(&mut state, Action::CastSpell(pyroblast)).unwrap();
-        step(&mut state, Action::ChooseSpellMode(0)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(pyroblast)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellMode(0)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Object(counterspell)),
         )
@@ -42951,7 +43533,7 @@ mod tests {
         assert_eq!(state.engine.mana_ability_activations, 0);
         assert_eq!(state.engine.last_mana_ability_activator, None);
 
-        step(&mut state, Action::ActivateManaAbility(mountain)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateManaAbility(mountain)).unwrap();
 
         assert_eq!(state.engine.priority_passes, [false, false]);
         assert_eq!(state.engine.mana_ability_activations, 1);
@@ -42966,12 +43548,12 @@ mod tests {
         let voldaren = put_on_battlefield(&mut state, PlayerId::P0, "Voldaren Epicure");
         let bushwhacker = put_in_hand(&mut state, PlayerId::P0, "Goblin Bushwhacker");
 
-        step(&mut state, Action::CastSpell(bushwhacker)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bushwhacker)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseKicker { player, spell } => {
                 assert_eq!(player, PlayerId::P0);
                 assert_eq!(spell, bushwhacker);
-                step(&mut state, Action::ChooseKicker(true)).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseKicker(true)).unwrap();
             }
             other => panic!("expected ChooseKicker, got {other:?}"),
         }
@@ -43001,7 +43583,7 @@ mod tests {
     fn goblin_bushwhacker_unaffordable_kicker_auto_resolves_unkicked() {
         let mut state = ready_game_in_main1(1);
         let bushwhacker = put_in_hand(&mut state, PlayerId::P0, "Goblin Bushwhacker");
-        step(&mut state, Action::CastSpell(bushwhacker)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bushwhacker)).unwrap();
         // Only 1 Mountain in play: the combined {R}{R} kicked cost isn't
         // payable, so `Decision::ChooseKicker` is never even offered --
         // same "no real choice" shortcut as `ChooseCastMode`.
@@ -43022,9 +43604,11 @@ mod tests {
         let mut state = ready_game_in_main1(2);
         let bushwhacker = put_in_hand(&mut state, PlayerId::P0, "Goblin Bushwhacker");
 
-        step(&mut state, Action::CastSpell(bushwhacker)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bushwhacker)).unwrap();
         match advance_until_decision(&mut state) {
-            Decision::ChooseKicker { .. } => step(&mut state, Action::ChooseKicker(false)).unwrap(),
+            Decision::ChooseKicker { .. } => {
+                issue_and_step_for_test(&mut state, Action::ChooseKicker(false)).unwrap()
+            }
             other => panic!("expected ChooseKicker, got {other:?}"),
         }
 
@@ -43032,12 +43616,12 @@ mod tests {
             Decision::CastSpellOrPass { player, .. } => assert_eq!(player, PlayerId::P0),
             other => panic!("expected P0 priority after the cast, got {other:?}"),
         }
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         match advance_until_decision(&mut state) {
             Decision::CastSpellOrPass { player, .. } => assert_eq!(player, PlayerId::P1),
             other => panic!("expected P1 priority after P0 passes, got {other:?}"),
         }
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
 
         match advance_until_decision(&mut state) {
             Decision::CastSpellOrPass { player, .. } => assert_eq!(player, PlayerId::P0),
@@ -43053,9 +43637,11 @@ mod tests {
     fn goblin_bushwhacker_declined_kicker_gets_no_pump_even_though_affordable() {
         let mut state = ready_game_in_main1(2);
         let bushwhacker = put_in_hand(&mut state, PlayerId::P0, "Goblin Bushwhacker");
-        step(&mut state, Action::CastSpell(bushwhacker)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bushwhacker)).unwrap();
         match advance_until_decision(&mut state) {
-            Decision::ChooseKicker { .. } => step(&mut state, Action::ChooseKicker(false)).unwrap(),
+            Decision::ChooseKicker { .. } => {
+                issue_and_step_for_test(&mut state, Action::ChooseKicker(false)).unwrap()
+            }
             other => panic!("expected ChooseKicker, got {other:?}"),
         }
         pass_until_stack_resolves(&mut state);
@@ -43078,7 +43664,7 @@ mod tests {
         let non_human = put_on_battlefield(&mut state, PlayerId::P0, "Goblin Tomb Raider"); // Goblin Pirate, no artifact in play
         let rally = put_in_hand(&mut state, PlayerId::P0, "Rally at the Hornburg");
 
-        step(&mut state, Action::CastSpell(rally)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(rally)).unwrap();
         pass_until_stack_resolves(&mut state);
 
         let token_def = card_id_by_name("Human Soldier Token").unwrap();
@@ -43140,8 +43726,8 @@ mod tests {
     fn galvanic_blast_deals_only_2_without_metalcraft() {
         let mut state = ready_game_in_main1(1);
         let blast = put_in_hand(&mut state, PlayerId::P0, "Galvanic Blast");
-        step(&mut state, Action::CastSpell(blast)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(blast)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -43157,8 +43743,8 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P0, "Clockwork Percussionist");
         put_on_battlefield(&mut state, PlayerId::P0, "Experimental Synthesizer");
         let blast = put_in_hand(&mut state, PlayerId::P0, "Galvanic Blast");
-        step(&mut state, Action::CastSpell(blast)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(blast)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -43178,7 +43764,7 @@ mod tests {
         let p1_b = put_on_battlefield(&mut state, PlayerId::P1, "Goblin Tomb Raider");
         let p0_creature = put_on_battlefield(&mut state, PlayerId::P0, "Voldaren Epicure");
 
-        step(&mut state, Action::CastSpell(etf)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(etf)).unwrap();
         pass_until_stack_resolves(&mut state);
 
         assert_eq!(state.players[1].life, 19);
@@ -43216,7 +43802,7 @@ mod tests {
             }
             other => panic!("expected CastSpellOrPass, got {other:?}"),
         }
-        step(&mut state, Action::ActivateAbility(synth, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(synth, 0)).unwrap();
         pass_until_stack_resolves(&mut state);
 
         let samurai_def = card_id_by_name("Samurai Token").unwrap();
@@ -43241,7 +43827,7 @@ mod tests {
         state.players[0].mana_pool[mana::ManaColor::R.pool_index()] = 3;
         state.players[0].mana_pool[mana::ManaColor::G.pool_index()] = 1;
 
-        step(&mut state, Action::ActivateAbility(synth, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(synth, 0)).unwrap();
         let decision = pass_until_stack_resolves(&mut state);
         assert_eq!(
             state.players[0].mana_pool[mana::ManaColor::R.pool_index()],
@@ -43314,7 +43900,7 @@ mod tests {
         let bolt_id = set_library_top(&mut state, PlayerId::P0, "Lightning Bolt");
         let synth = put_in_hand(&mut state, PlayerId::P0, "Experimental Synthesizer");
 
-        step(&mut state, Action::CastSpell(synth)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(synth)).unwrap();
         pass_until_stack_resolves(&mut state);
 
         assert_eq!(
@@ -43359,7 +43945,9 @@ mod tests {
                 break;
             }
             match advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected decision resolving the dies trigger: {other:?}"),
             }
         }
@@ -43467,7 +44055,7 @@ mod tests {
     fn burning_tree_emissary_produces_its_etb_mana_exactly_once_and_is_never_a_mana_source() {
         let mut state = ready_game_in_main1(2);
         let bte = put_in_hand(&mut state, PlayerId::P0, "Burning-Tree Emissary");
-        step(&mut state, Action::CastSpell(bte)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bte)).unwrap();
         pass_until_stack_resolves(&mut state);
 
         // Exactly the ETB's {R}{G} floating (the 2 Mountains that paid the
@@ -43501,8 +44089,8 @@ mod tests {
     fn chain_lightning_asks_before_an_unpayable_copy_attempt_then_finishes() {
         let mut state = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -43522,7 +44110,7 @@ mod tests {
         assert_eq!(state.stack.len(), 1, "the parent stays live mid-resolution");
         assert_eq!(state.objects.get(bolt).zone, Zone::Stack);
 
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
         assert!(state.engine.pending_spell_copy.is_none());
         assert!(state.stack.is_empty());
         assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
@@ -43544,8 +44132,8 @@ mod tests {
         type Edit = fn(&mut GameState, ObjectId, &mut Receipt);
         let mut state = ready_game_in_main1(1);
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -43674,13 +44262,13 @@ mod tests {
             let mut accepted = placeholder_state(def, |_, _, _| {});
             validate_spell_stack_source(&accepted, accepted.stack.last().unwrap())
                 .unwrap_or_else(|error| panic!("template placeholder {def}: {error}"));
-            step(&mut accepted, Action::ChooseSpellCopyPayment(false)).unwrap();
+            issue_and_step_for_test(&mut accepted, Action::ChooseSpellCopyPayment(false)).unwrap();
             assert!(accepted.engine.pending_spell_copy.is_none());
             assert_eq!(accepted.engine.halted, None);
         }
 
         // The genuine offer stays accepted.
-        step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert_eq!(state.engine.halted, None);
     }
 
@@ -43688,8 +44276,8 @@ mod tests {
     fn chain_lightning_unpayable_decline_has_the_same_no_copy_terminal_shape() {
         let mut state = ready_game_in_main1(1);
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -43702,7 +44290,7 @@ mod tests {
             } if spell == chain
         ));
 
-        step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert!(state.engine.pending_spell_copy.is_none());
         assert!(state.stack.is_empty());
         assert_eq!(state.objects.get(chain).zone, Zone::Graveyard);
@@ -43720,8 +44308,8 @@ mod tests {
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
         let red = mana::ManaColor::R.pool_index();
         state.players[1].mana_pool[red] = 2;
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -43735,7 +44323,7 @@ mod tests {
         ));
         let object_count = state.objects.len();
 
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
         assert_eq!(state.players[1].mana_pool[red], 0);
         assert!(matches!(
             advance_until_decision(&mut state),
@@ -43749,9 +44337,9 @@ mod tests {
         let snapshot = serde_json::to_vec(&state).unwrap();
         let mut state: GameState = serde_json::from_slice(&snapshot).unwrap();
         let before = state.clone();
-        assert!(step(&mut state, Action::ChooseEffectOption(2)).is_err());
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(true)).is_err());
-        assert!(step(&mut state, Action::Pass).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseEffectOption(2)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::Pass).is_err());
         assert_eq!(state, before);
         let mut unearned_copy = state.clone();
         unearned_copy
@@ -43759,10 +44347,12 @@ mod tests {
             .event_history
             .truncate(unearned_copy.engine.event_history.len() - 1);
         let unearned_before = unearned_copy.clone();
-        assert!(step(&mut unearned_copy, Action::ChooseEffectOption(1)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut unearned_copy, Action::ChooseEffectOption(1)).is_err()
+        );
         assert_eq!(unearned_copy, unearned_before);
 
-        step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
         assert_eq!(state.players[1].mana_pool[red], 0);
         assert_eq!(state.players[1].life, 17);
         assert_eq!(state.players[0].graveyard, vec![chain]);
@@ -43777,7 +44367,7 @@ mod tests {
         let blood = put_on_battlefield(&mut state, PlayerId::P0, "Blood Token");
         let discarded = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
 
-        step(&mut state, Action::ActivateAbility(blood, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(blood, 0)).unwrap();
         let next = advance_until_decision(&mut state);
         assert!(
             !matches!(next, Decision::Discard { .. }),
@@ -43801,8 +44391,8 @@ mod tests {
         let red1 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         let red2 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
 
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -43814,7 +44404,7 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
 
         assert!(!state.objects.get(red1).tapped);
         assert!(!state.objects.get(red2).tapped);
@@ -43835,8 +44425,8 @@ mod tests {
         let red2 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         let arena_before_copy = state.objects.len();
 
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -43845,8 +44435,8 @@ mod tests {
             pass_until_stack_resolves(&mut state),
             Decision::ChooseSpellCopyPayment { .. }
         ));
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
 
         assert!(state.objects.get(red1).tapped && state.objects.get(red2).tapped);
         assert_eq!(state.objects.len(), arena_before_copy + 1);
@@ -43867,7 +44457,7 @@ mod tests {
             advance_until_decision(&mut state),
             Decision::ChooseSpellCopyRetarget { player: PlayerId::P1, copy: c } if c == copy
         ));
-        step(&mut state, Action::ChooseSpellCopyRetarget(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyRetarget(false)).unwrap();
 
         assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
         assert_eq!(state.stack.len(), 1);
@@ -43888,7 +44478,7 @@ mod tests {
             Decision::ChooseSpellCopyPayment { player: PlayerId::P1, spell } if spell == copy
         ));
         assert_eq!(state.players[1].life, 14);
-        step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert!(state.stack.is_empty());
         assert_eq!(state.players[0].graveyard, vec![bolt]);
         assert!(!state.players[1].graveyard.contains(&copy));
@@ -43912,8 +44502,9 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
 
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(creature)))
+            .unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseSpellCopyPayment {
@@ -43924,9 +44515,9 @@ mod tests {
         assert!(state.players[1].battlefield.contains(&creature));
         assert_eq!(state.objects.get(creature).damage, 3);
 
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
-        step(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
         let copy = state
             .engine
             .pending_spell_copy
@@ -43948,13 +44539,16 @@ mod tests {
             other => panic!("expected copy target selection, got {other:?}"),
         }
         let before_invalid = state.state_hash();
-        assert!(step(&mut state, Action::ChooseTarget(Target::Object(bolt))).is_err());
+        assert!(
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(bolt)))
+                .is_err()
+        );
         assert_eq!(
             state.state_hash(),
             before_invalid,
             "an invalid copy target is non-mutating"
         );
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P0)),
         )
@@ -43982,8 +44576,8 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         state.players[1].life = 2;
 
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -44004,8 +44598,8 @@ mod tests {
             "SBA must not fire mid-resolution"
         );
 
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseSpellCopyRetarget {
                 player: PlayerId::P1,
@@ -44030,15 +44624,15 @@ mod tests {
             put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         }
 
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
         .unwrap();
         let _ = pass_until_stack_resolves(&mut state);
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         let copy1 = state
             .engine
             .pending_spell_copy
@@ -44046,16 +44640,16 @@ mod tests {
             .unwrap()
             .copy_source
             .unwrap();
-        step(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P0)),
         )
         .unwrap();
 
         let _ = pass_until_stack_resolves(&mut state);
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         let copy2 = state
             .engine
             .pending_spell_copy
@@ -44065,15 +44659,15 @@ mod tests {
             .unwrap();
         assert_ne!(copy1, copy2);
         assert_eq!(state.stack.last().unwrap().controller, PlayerId::P0);
-        step(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
         .unwrap();
 
         let _ = pass_until_stack_resolves(&mut state);
-        step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert_eq!([state.players[0].life, state.players[1].life], [17, 14]);
         assert!(state.stack.is_empty());
         assert_eq!(state.players[0].graveyard, vec![bolt]);
@@ -44089,14 +44683,15 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
 
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(creature)))
+            .unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseSpellCopyPayment { .. }
         ));
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         let copy = state
             .engine
             .pending_spell_copy
@@ -44104,7 +44699,7 @@ mod tests {
             .unwrap()
             .copy_source
             .unwrap();
-        step(&mut state, Action::ChooseSpellCopyRetarget(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyRetarget(false)).unwrap();
 
         assert_eq!(state.objects.get(creature).zone, Zone::Graveyard);
         assert_eq!(state.stack.len(), 1);
@@ -44137,8 +44732,8 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
 
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -44149,8 +44744,8 @@ mod tests {
         ));
         let payment_snapshot = state.snapshot();
 
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         let copy = state
             .engine
             .pending_spell_copy
@@ -44158,9 +44753,9 @@ mod tests {
             .unwrap()
             .copy_source
             .unwrap();
-        step(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
         let target_snapshot = state.snapshot();
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P0)),
         )
@@ -44181,7 +44776,7 @@ mod tests {
             state.engine.pending_spell_copy.as_ref().map(|p| p.stage),
             Some(SpellCopyStage::Target)
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P0)),
         )
@@ -44189,8 +44784,8 @@ mod tests {
         assert_eq!(state.state_hash(), expected_hash);
 
         state.restore(&payment_snapshot);
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         assert_eq!(
             state
                 .engine
@@ -44201,8 +44796,8 @@ mod tests {
             Some(copy),
             "restoring before allocation must reproduce the same stable arena id"
         );
-        step(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P0)),
         )
@@ -44216,8 +44811,8 @@ mod tests {
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
         let red1 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         let red2 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -44229,7 +44824,7 @@ mod tests {
 
         state.engine.pending_spell_copy.as_mut().unwrap().player = PlayerId::P0;
         let wrong_player = state.clone();
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(true)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).is_err());
         assert_eq!(state, wrong_player);
         assert!(!state.objects.get(red1).tapped && !state.objects.get(red2).tapped);
         state.engine.pending_spell_copy.as_mut().unwrap().player = PlayerId::P1;
@@ -44241,7 +44836,7 @@ mod tests {
             .unwrap()
             .inherited_target = Target::Player(PlayerId::P0);
         let corrupted = state.clone();
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(true)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).is_err());
         assert_eq!(state, corrupted);
         assert!(!state.objects.get(red1).tapped && !state.objects.get(red2).tapped);
 
@@ -44251,8 +44846,8 @@ mod tests {
             .as_mut()
             .unwrap()
             .inherited_target = Target::Player(PlayerId::P1);
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         let copy = state
             .engine
             .pending_spell_copy
@@ -44292,8 +44887,9 @@ mod tests {
         let creature = put_on_battlefield(&mut state, PlayerId::P1, "Clockwork Percussionist");
         let red1 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         let red2 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(creature)))
+            .unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseSpellCopyPayment { .. }
@@ -44303,7 +44899,11 @@ mod tests {
         let mut forged_flashback = canonical.clone();
         forged_flashback.stack.last_mut().unwrap().is_flashback = true;
         let before = forged_flashback.clone();
-        assert!(step(&mut forged_flashback, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(issue_and_step_for_test(
+            &mut forged_flashback,
+            Action::ChooseSpellCopyPayment(false)
+        )
+        .is_err());
         assert_eq!(
             forged_flashback, before,
             "an impossible flashback parent must not exile or otherwise mutate the physical spell"
@@ -44322,7 +44922,7 @@ mod tests {
             .unwrap()
             .inherited_target_contract = Some(*contract);
         let before = state.clone();
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(true)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).is_err());
         assert_eq!(
             state, before,
             "coherent contract tamper must be non-mutating"
@@ -44333,8 +44933,8 @@ mod tests {
         let bolt = put_in_hand(&mut bolt_state, PlayerId::P0, "Lightning Bolt");
         let red1 = put_on_battlefield(&mut bolt_state, PlayerId::P1, "Great Furnace");
         let red2 = put_on_battlefield(&mut bolt_state, PlayerId::P1, "Great Furnace");
-        step(&mut bolt_state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut bolt_state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut bolt_state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -44357,7 +44957,9 @@ mod tests {
             copy_stack_item: None,
         });
         let before = bolt_state.clone();
-        assert!(step(&mut bolt_state, Action::ChooseSpellCopyPayment(true)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bolt_state, Action::ChooseSpellCopyPayment(true)).is_err()
+        );
         assert_eq!(
             bolt_state, before,
             "an injected pending slot on a non-producer spell must be non-mutating"
@@ -44371,8 +44973,8 @@ mod tests {
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
         let red1 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         let red2 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -44404,15 +45006,15 @@ mod tests {
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
         .unwrap();
         let _ = pass_until_stack_resolves(&mut state);
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         let copy = state
             .engine
             .pending_spell_copy
@@ -44440,15 +45042,15 @@ mod tests {
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
         .unwrap();
         let _ = pass_until_stack_resolves(&mut state);
-        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
         let copy = state
             .engine
             .pending_spell_copy
@@ -44493,8 +45095,8 @@ mod tests {
     fn chain_copy_rejects_reused_parent_and_target_incarnations() {
         let mut parent_reused = ready_game_in_main1(1);
         let chain = put_in_hand(&mut parent_reused, PlayerId::P0, "Chain Lightning");
-        step(&mut parent_reused, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut parent_reused, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut parent_reused,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -44528,8 +45130,8 @@ mod tests {
         let chain = put_in_hand(&mut target_reused, PlayerId::P0, "Chain Lightning");
         let target =
             put_on_battlefield(&mut target_reused, PlayerId::P1, "Clockwork Percussionist");
-        step(&mut target_reused, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut target_reused, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut target_reused,
             Action::ChooseTarget(Target::Object(target)),
         )
@@ -44569,8 +45171,9 @@ mod tests {
         let mut state = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
         let creature = put_on_battlefield(&mut state, PlayerId::P1, "Clockwork Percussionist");
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(creature)))
+            .unwrap();
         let _ = advance_until_decision(&mut state);
         assert!(state.engine.pending_cast.is_none());
         event::propose_and_commit(
@@ -44589,9 +45192,11 @@ mod tests {
     fn goblin_bushwhacker_kicked_pump_is_tagged_with_both_layers_and_a_timestamp() {
         let mut state = ready_game_in_main1(2);
         let bushwhacker = put_in_hand(&mut state, PlayerId::P0, "Goblin Bushwhacker");
-        step(&mut state, Action::CastSpell(bushwhacker)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bushwhacker)).unwrap();
         match advance_until_decision(&mut state) {
-            Decision::ChooseKicker { .. } => step(&mut state, Action::ChooseKicker(true)).unwrap(),
+            Decision::ChooseKicker { .. } => {
+                issue_and_step_for_test(&mut state, Action::ChooseKicker(true)).unwrap()
+            }
             other => panic!("expected ChooseKicker, got {other:?}"),
         }
         pass_until_stack_resolves(&mut state);
@@ -44620,11 +45225,11 @@ mod tests {
     fn mid_cast_source_contracts_round_trip_for_normal_flashback_escape_plot_and_madness() {
         let mut normal = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut normal, PlayerId::P0, "Lightning Bolt");
-        step(&mut normal, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut normal, Action::CastSpell(bolt)).unwrap();
 
         let mut flashback = ready_game_in_main1(1);
         let dart = put_in_graveyard(&mut flashback, PlayerId::P0, "Lava Dart");
-        step(&mut flashback, Action::CastSpell(dart)).unwrap();
+        issue_and_step_for_test(&mut flashback, Action::CastSpell(dart)).unwrap();
 
         let mut escape = ready_game_in_main1(0);
         for _ in 0..3 {
@@ -44635,7 +45240,7 @@ mod tests {
         for name in ["Lightning Bolt", "Fireblast", "Counterspell"] {
             put_in_graveyard(&mut escape, PlayerId::P0, name);
         }
-        step(&mut escape, Action::CastSpell(sleep)).unwrap();
+        issue_and_step_for_test(&mut escape, Action::CastSpell(sleep)).unwrap();
 
         let mut plotted = ready_game_in_main1(0);
         plotted.turn = 2;
@@ -44645,7 +45250,7 @@ mod tests {
             ProposedEvent::zone_change(robbery, Zone::Exile),
         );
         plotted.objects.get_mut(robbery).plotted_turn = Some(1);
-        step(&mut plotted, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut plotted, Action::CastSpell(robbery)).unwrap();
 
         let mut madness = ready_game_in_main1(1);
         let temper = put_in_hand(&mut madness, PlayerId::P0, "Fiery Temper");
@@ -44704,11 +45309,11 @@ mod tests {
     fn owner_only_cast_methods_reject_coherent_cross_owner_source_tamper() {
         let mut normal = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut normal, PlayerId::P0, "Lightning Bolt");
-        step(&mut normal, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut normal, Action::CastSpell(bolt)).unwrap();
 
         let mut flashback = ready_game_in_main1(1);
         let dart = put_in_graveyard(&mut flashback, PlayerId::P0, "Lava Dart");
-        step(&mut flashback, Action::CastSpell(dart)).unwrap();
+        issue_and_step_for_test(&mut flashback, Action::CastSpell(dart)).unwrap();
 
         let mut escape = ready_game_in_main1(0);
         for _ in 0..3 {
@@ -44719,7 +45324,7 @@ mod tests {
         for name in ["Lightning Bolt", "Fireblast", "Counterspell"] {
             put_in_graveyard(&mut escape, PlayerId::P0, name);
         }
-        step(&mut escape, Action::CastSpell(sleep)).unwrap();
+        issue_and_step_for_test(&mut escape, Action::CastSpell(sleep)).unwrap();
 
         let mut plotted = ready_game_in_main1(0);
         plotted.turn = 2;
@@ -44729,7 +45334,7 @@ mod tests {
             ProposedEvent::zone_change(robbery, Zone::Exile),
         );
         plotted.objects.get_mut(robbery).plotted_turn = Some(1);
-        step(&mut plotted, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut plotted, Action::CastSpell(robbery)).unwrap();
 
         let mut madness = ready_game_in_main1(1);
         let temper = put_in_hand(&mut madness, PlayerId::P0, "Fiery Temper");
@@ -44808,7 +45413,7 @@ mod tests {
 
         let mut state = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         state.stack.last_mut().unwrap().targets = vec![Target::Player(PlayerId::P1)];
         let before = state.clone();
         assert!(step(
@@ -44825,10 +45430,10 @@ mod tests {
         let mountain = put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
         put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
         let dart = put_in_graveyard(&mut state, PlayerId::P0, "Lava Dart");
-        step(&mut state, Action::CastSpell(dart)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(dart)).unwrap();
 
         let before = state.clone();
-        assert!(step(&mut state, Action::ChooseCostTarget(mountain)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseCostTarget(mountain)).is_err());
         assert_eq!(state, before);
         assert!(state
             .engine
@@ -44845,8 +45450,8 @@ mod tests {
         let first = put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
         let second = put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
         let fireblast = put_in_hand(&mut state, PlayerId::P0, "Fireblast");
-        step(&mut state, Action::CastSpell(fireblast)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(fireblast)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -44864,7 +45469,7 @@ mod tests {
         assert!(step(&mut stale_action, Action::ChooseCostTarget(first)).is_err());
         assert_eq!(stale_action, before);
 
-        step(&mut state, Action::ChooseCostTarget(first)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseCostTarget(first)).unwrap();
         event::propose_and_commit(
             &mut state,
             ProposedEvent::zone_change(second, Zone::Graveyard),
@@ -44883,12 +45488,12 @@ mod tests {
         let first = put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
         let second = put_on_battlefield(&mut state, PlayerId::P0, "Mountain");
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
-        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut state),
             Decision::ChooseOptionalCost { .. }
         ));
-        step(
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
         )
@@ -44917,7 +45522,7 @@ mod tests {
         let grab = put_in_hand(&mut state, PlayerId::P0, "Grab the Prize");
         let temper = put_in_hand(&mut state, PlayerId::P0, "Fiery Temper");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(grab)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(grab)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::Discard { count: 1, .. }
@@ -44931,7 +45536,7 @@ mod tests {
         };
         *controller = PlayerId::P1;
         let before = tampered.clone();
-        assert!(step(&mut tampered, Action::Discard(vec![temper])).is_err());
+        assert!(issue_and_step_for_test(&mut tampered, Action::Discard(vec![temper])).is_err());
         assert_eq!(tampered, before);
         assert!(crate::rl::observe_v2(
             &tampered,
@@ -44942,7 +45547,7 @@ mod tests {
         .is_err());
 
         let snapshot = state.snapshot();
-        step(&mut state, Action::Discard(vec![temper])).unwrap();
+        issue_and_step_for_test(&mut state, Action::Discard(vec![temper])).unwrap();
         assert!(state.engine.pending_cast.is_none());
         assert!(state.engine.pending_discard.is_none());
         assert_eq!(state.stack.last().map(|item| item.source), Some(grab));
@@ -44956,7 +45561,7 @@ mod tests {
         let expected = state.state_hash();
 
         state.restore(&snapshot);
-        step(&mut state, Action::Discard(vec![temper])).unwrap();
+        issue_and_step_for_test(&mut state, Action::Discard(vec![temper])).unwrap();
         assert_eq!(state.state_hash(), expected);
     }
 
@@ -44967,8 +45572,8 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P0, "Island");
         let target = put_on_stack(&mut state, PlayerId::P1, "Lightning Bolt");
         let counter = put_in_hand(&mut state, PlayerId::P0, "Counterspell");
-        step(&mut state, Action::CastSpell(counter)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
         let _ = advance_until_decision(&mut state);
         let target_item = state
             .stack
@@ -45004,7 +45609,7 @@ mod tests {
             play_or_cast: PlayOrCast::Cast,
             expiry: PlayPermissionExpiry::EndOfTurn,
         });
-        step(&mut success, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut success, Action::CastSpell(bolt)).unwrap();
         assert_eq!(success.objects.get(bolt).controller, PlayerId::P0);
         assert_eq!(
             success
@@ -45033,7 +45638,7 @@ mod tests {
         ));
         assert_eq!(permission_origin.origin_zone, Zone::Exile);
         assert_eq!(permission_origin.finalized_method, None);
-        step(
+        issue_and_step_for_test(
             &mut success,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -45065,9 +45670,9 @@ mod tests {
             play_or_cast: PlayOrCast::Cast,
             expiry: PlayPermissionExpiry::EndOfTurn,
         });
-        step(&mut aborted, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut aborted, Action::CastSpell(bolt)).unwrap();
         aborted.objects.get_mut(land).tapped = true;
-        step(
+        issue_and_step_for_test(
             &mut aborted,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -45083,7 +45688,7 @@ mod tests {
     fn lorien_activation_tamper_is_nonmutating_and_fails_rl_projection() {
         let mut state = ready_game_in_main1(1);
         let lorien = put_in_hand(&mut state, PlayerId::P0, "Lorien Revealed");
-        step(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(lorien, 0)).unwrap();
         let snapshot = state.snapshot();
         let json = serde_json::to_vec(&state).unwrap();
         let mut restored: GameState = serde_json::from_slice(&json).unwrap();
@@ -45120,12 +45725,12 @@ mod tests {
         let mut state = ready_game_in_main1(2);
         let first = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
         let second = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
-        step(&mut state, Action::CastSpell(first)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(first)).unwrap();
 
         for action in [Action::CastSpell(second), Action::Pass] {
             let mut attempt = state.clone();
             let before = attempt.clone();
-            assert!(step(&mut attempt, action).is_err());
+            assert!(issue_and_step_for_test(&mut attempt, action).is_err());
             assert_eq!(attempt, before);
         }
         assert_eq!(state.stack.len(), 1);
@@ -45137,9 +45742,12 @@ mod tests {
     fn fireblast_cast_mode_cannot_precede_targeting() {
         let mut state = ready_game_in_main1(6);
         let fireblast = put_in_hand(&mut state, PlayerId::P0, "Fireblast");
-        step(&mut state, Action::CastSpell(fireblast)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(fireblast)).unwrap();
         let before = state.clone();
-        assert!(step(&mut state, Action::ChooseCastMode(CastMode::Alternative)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut state, Action::ChooseCastMode(CastMode::Alternative))
+                .is_err()
+        );
         assert_eq!(state, before);
     }
 
@@ -45148,7 +45756,7 @@ mod tests {
         let mut activation = ready_game_in_main1(2);
         let lorien = put_in_hand(&mut activation, PlayerId::P0, "Lorien Revealed");
         let bolt = put_in_hand(&mut activation, PlayerId::P0, "Lightning Bolt");
-        step(&mut activation, Action::ActivateAbility(lorien, 0)).unwrap();
+        issue_and_step_for_test(&mut activation, Action::ActivateAbility(lorien, 0)).unwrap();
         for action in [
             Action::Pass,
             Action::CastSpell(bolt),
@@ -45165,7 +45773,7 @@ mod tests {
         let bolt = put_in_hand(&mut discard, PlayerId::P0, "Lightning Bolt");
         put_in_hand(&mut discard, PlayerId::P0, "Fiery Temper");
         put_in_hand(&mut discard, PlayerId::P0, "Lava Dart");
-        step(&mut discard, Action::ActivateAbility(blood, 0)).unwrap();
+        issue_and_step_for_test(&mut discard, Action::ActivateAbility(blood, 0)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut discard),
             Decision::Discard { .. }
@@ -45189,8 +45797,8 @@ mod tests {
         let lorien = put_in_hand(&mut state, PlayerId::P0, "Lorien Revealed");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -45232,7 +45840,7 @@ mod tests {
         let grab = put_in_hand(&mut cast, PlayerId::P0, "Grab the Prize");
         let bolt = put_in_hand(&mut cast, PlayerId::P0, "Lightning Bolt");
         put_in_hand(&mut cast, PlayerId::P0, "Fiery Temper");
-        step(&mut cast, Action::CastSpell(grab)).unwrap();
+        issue_and_step_for_test(&mut cast, Action::CastSpell(grab)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut cast),
             Decision::Discard { .. }
@@ -45249,7 +45857,7 @@ mod tests {
         let blood = put_on_battlefield(&mut activation, PlayerId::P0, "Blood Token");
         let bolt = put_in_hand(&mut activation, PlayerId::P0, "Lightning Bolt");
         put_in_hand(&mut activation, PlayerId::P0, "Fiery Temper");
-        step(&mut activation, Action::ActivateAbility(blood, 0)).unwrap();
+        issue_and_step_for_test(&mut activation, Action::ActivateAbility(blood, 0)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut activation),
             Decision::Discard { .. }
@@ -45414,7 +46022,7 @@ mod tests {
             ));
         }
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(creature)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(creature)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -45495,8 +46103,8 @@ mod tests {
         // whether resolution should exile it.
         let mut hand = ready_game_in_main1(1);
         let hand_dart = put_in_hand(&mut hand, PlayerId::P0, "Lava Dart");
-        step(&mut hand, Action::CastSpell(hand_dart)).unwrap();
-        step(
+        issue_and_step_for_test(&mut hand, Action::CastSpell(hand_dart)).unwrap();
+        issue_and_step_for_test(
             &mut hand,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -45511,8 +46119,8 @@ mod tests {
         let mut flashback = ready_game_in_main1(0);
         put_on_battlefield(&mut flashback, PlayerId::P0, "Mountain");
         let dart = put_in_graveyard(&mut flashback, PlayerId::P0, "Lava Dart");
-        step(&mut flashback, Action::CastSpell(dart)).unwrap();
-        step(
+        issue_and_step_for_test(&mut flashback, Action::CastSpell(dart)).unwrap();
+        issue_and_step_for_test(
             &mut flashback,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -45532,14 +46140,14 @@ mod tests {
         for name in ["Lightning Bolt", "Fireblast", "Counterspell"] {
             put_in_graveyard(&mut escape, PlayerId::P0, name);
         }
-        step(&mut escape, Action::CastSpell(sleep)).unwrap();
-        step(&mut escape, Action::ChooseTarget(Target::Object(target))).unwrap();
+        issue_and_step_for_test(&mut escape, Action::CastSpell(sleep)).unwrap();
+        issue_and_step_for_test(&mut escape, Action::ChooseTarget(Target::Object(target))).unwrap();
         for _ in 0..2 {
             let pick = match advance_until_decision(&mut escape) {
                 Decision::ChooseCostTargets { candidates, .. } => candidates[0],
                 other => panic!("expected Escape cost target, got {other:?}"),
             };
-            step(&mut escape, Action::ChooseCostTarget(pick)).unwrap();
+            issue_and_step_for_test(&mut escape, Action::ChooseCostTarget(pick)).unwrap();
         }
         let _ = advance_until_decision(&mut escape);
         assert_eq!(
@@ -45555,8 +46163,8 @@ mod tests {
         put_on_battlefield(&mut alternative, PlayerId::P0, "Mountain");
         put_on_battlefield(&mut alternative, PlayerId::P0, "Mountain");
         let fireblast = put_in_hand(&mut alternative, PlayerId::P0, "Fireblast");
-        step(&mut alternative, Action::CastSpell(fireblast)).unwrap();
-        step(
+        issue_and_step_for_test(&mut alternative, Action::CastSpell(fireblast)).unwrap();
+        issue_and_step_for_test(
             &mut alternative,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -45565,7 +46173,7 @@ mod tests {
             Decision::ChooseCostTargets { candidates, .. } => candidates[0],
             other => panic!("expected Fireblast cost target, got {other:?}"),
         };
-        step(&mut alternative, Action::ChooseCostTarget(first)).unwrap();
+        issue_and_step_for_test(&mut alternative, Action::ChooseCostTarget(first)).unwrap();
         let _ = advance_until_decision(&mut alternative);
         assert_eq!(
             alternative.stack.last().unwrap().v4.cast_method,
@@ -45581,8 +46189,8 @@ mod tests {
         put_on_battlefield(&mut state, PlayerId::P0, "Island");
         let target = put_on_stack(&mut state, PlayerId::P1, "Lightning Bolt");
         let counter = put_in_hand(&mut state, PlayerId::P0, "Counterspell");
-        step(&mut state, Action::CastSpell(counter)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -45635,12 +46243,12 @@ mod tests {
             ProposedEvent::zone_change(robbery, Zone::Exile),
         );
         resolved.objects.get_mut(robbery).plotted_turn = Some(1);
-        step(&mut resolved, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut resolved, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut resolved),
             Decision::ChooseOptionalCost { .. }
         ));
-        step(
+        issue_and_step_for_test(
             &mut resolved,
             Action::ChooseOptionalCost(OptionalCostChoice::Decline),
         )
@@ -45663,7 +46271,7 @@ mod tests {
         });
         resolved.engine.priority_passes = [false, false];
         resolved.priority_player = PlayerId::P0;
-        step(&mut resolved, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut resolved, Action::CastSpell(robbery)).unwrap();
         assert_eq!(
             resolved
                 .engine
@@ -45680,12 +46288,12 @@ mod tests {
         let robbery = put_in_hand(&mut retry, PlayerId::P0, "Highway Robbery");
         event::propose_and_commit(&mut retry, ProposedEvent::zone_change(robbery, Zone::Exile));
         retry.objects.get_mut(robbery).plotted_turn = Some(1);
-        step(&mut retry, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut retry, Action::CastSpell(robbery)).unwrap();
         let pending = retry.engine.pending_cast.take().unwrap();
         abort_cast(&mut retry, pending, CastMethodV4::Plotted);
         assert_eq!(retry.objects.get(robbery).zone, Zone::Exile);
         assert_eq!(retry.objects.get(robbery).plotted_turn, Some(1));
-        step(&mut retry, Action::CastSpell(robbery)).unwrap();
+        issue_and_step_for_test(&mut retry, Action::CastSpell(robbery)).unwrap();
         assert_eq!(
             retry
                 .engine
@@ -45713,7 +46321,9 @@ mod tests {
                 break;
             }
             match advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected decision resolving the dies trigger: {other:?}"),
             }
         }
@@ -45760,7 +46370,7 @@ mod tests {
 
         assert!(active_permission_for(PlayerId::P0, clue, &state).is_some());
         assert!(!land_drop_candidates(PlayerId::P0, &state).contains(&clue));
-        assert!(step(&mut state, Action::PlayLand(clue)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::PlayLand(clue)).is_err());
         assert_eq!(state.objects.get(clue).zone, Zone::Exile);
     }
 
@@ -45821,7 +46431,7 @@ mod tests {
         let before_hot = exhausted.state_hash();
         let before_diag = exhausted.diagnostic_state_hash();
         assert!(
-            step(&mut exhausted, Action::ChooseEffectBoolean(true)).is_err(),
+            issue_and_step_for_test(&mut exhausted, Action::ChooseEffectBoolean(true)).is_err(),
             "accepting a shuffle at an exhausted ordinal must fail"
         );
         assert_eq!(
@@ -45834,7 +46444,7 @@ mod tests {
 
         // The same pending choice remains answerable: declining stays legal
         // at the exhausted ordinal and consumes nothing.
-        step(&mut exhausted, Action::ChooseEffectBoolean(false))
+        issue_and_step_for_test(&mut exhausted, Action::ChooseEffectBoolean(false))
             .expect("declining stays legal at an exhausted ordinal");
         assert!(matches!(
             advance_until_decision(&mut exhausted),
@@ -45853,7 +46463,8 @@ mod tests {
         use crate::environment_randomization_v2::PhysicalOwnerV2;
         let (staged, _source) = stage_may_shuffle_choice(one_card_p0_library(1));
         let mut healthy = into_environment_v2(&staged, HEALTHY_V2_FRAGMENT);
-        step(&mut healthy, Action::ChooseEffectBoolean(true)).expect("accepting is legal");
+        issue_and_step_for_test(&mut healthy, Action::ChooseEffectBoolean(true))
+            .expect("accepting is legal");
         assert_eq!(
             healthy
                 .environment_randomization_v2()
@@ -45886,7 +46497,7 @@ mod tests {
         base.reveal_library_top(PlayerId::P1, PlayerId::P0, 1);
         let (staged, source) = stage_may_shuffle_choice(base);
         let mut accepted = into_environment_v2(&staged, HEALTHY_V2_FRAGMENT);
-        step(&mut accepted, Action::ChooseEffectBoolean(true)).expect("accept");
+        issue_and_step_for_test(&mut accepted, Action::ChooseEffectBoolean(true)).expect("accept");
         // Simulate a restore into an exhausted counter after the accepted
         // frame was staged but before it ran.
         let sabotaged_json = serde_json::to_string(&accepted)
@@ -45944,7 +46555,7 @@ mod tests {
             let drawn = library.remove(0);
             (library, drawn, rng)
         };
-        step(&mut legacy, Action::ChooseEffectBoolean(true)).expect("accept");
+        issue_and_step_for_test(&mut legacy, Action::ChooseEffectBoolean(true)).expect("accept");
         assert_eq!(
             *legacy.legacy_rng().expect("legacy state"),
             rng_at_answer,
@@ -46035,7 +46646,7 @@ mod tests {
         let chrysalis = put_in_hand(&mut state, PlayerId::P0, "Writhing Chrysalis");
         let counterspell = put_in_hand(&mut state, PlayerId::P1, "Counterspell");
 
-        step(&mut state, Action::CastSpell(chrysalis)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chrysalis)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -46050,12 +46661,12 @@ mod tests {
         assert_eq!(state.stack[1].kind, StackItemKind::TriggeredAbility);
         assert_eq!(state.stack[1].source, chrysalis);
 
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        step(&mut state, Action::CastSpell(counterspell)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(counterspell)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(
@@ -46066,7 +46677,8 @@ mod tests {
             }
             other => panic!("expected Counterspell's target decision, got {other:?}"),
         }
-        step(&mut state, Action::ChooseTarget(Target::Object(chrysalis))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(chrysalis)))
+            .unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -46133,8 +46745,8 @@ mod tests {
     fn fence_cast_prior_bolt(state: &mut GameState) {
         let bolt = put_in_hand(state, PlayerId::P0, "Lightning Bolt");
         fence_pool(state, PlayerId::P0, &[ManaColor::R], 0);
-        step(state, Action::CastSpell(bolt)).unwrap();
-        step(state, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
+        issue_and_step_for_test(state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
         pass_until_stack_resolves(state);
         assert!(state.stack.is_empty());
     }
@@ -46143,7 +46755,7 @@ mod tests {
     fn fence_resolve_sage_with_copy(state: &mut GameState, sage: ObjectId) -> ObjectId {
         let first_unused = state.objects.len();
         fence_pool(state, PlayerId::P0, &[ManaColor::W], 2);
-        step(state, Action::CastSpell(sage)).unwrap();
+        issue_and_step_for_test(state, Action::CastSpell(sage)).unwrap();
         pass_until_stack_resolves(state);
         assert!(state.engine.halted.is_none());
         state.players[PlayerId::P0.index()]
@@ -46210,8 +46822,8 @@ mod tests {
     fn fence_bolt_targeting_token(state: &mut GameState, token: ObjectId) -> StackItem {
         let bolt = put_in_hand(state, PlayerId::P0, "Lightning Bolt");
         fence_pool(state, PlayerId::P0, &[ManaColor::R], 0);
-        step(state, Action::CastSpell(bolt)).unwrap();
-        step(state, Action::ChooseTarget(Target::Object(token))).unwrap();
+        issue_and_step_for_test(state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(token))).unwrap();
         // The cast is finalized as the engine advances.
         assert!(matches!(
             advance_until_decision(state),
@@ -46289,7 +46901,7 @@ mod tests {
                 Decision::CastSpellOrPass { .. }
             ));
             assert!(!state.stack.is_empty());
-            step(state, Action::Pass).unwrap();
+            issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         assert!(matches!(
             advance_until_decision(state),
@@ -46309,9 +46921,9 @@ mod tests {
                 ..
             }
         ));
-        step(state, Action::Pass).unwrap();
-        step(state, Action::CastSpell(counter)).unwrap();
-        step(state, Action::ChooseTarget(Target::Object(sage))).unwrap();
+        issue_and_step_for_test(state, Action::Pass).unwrap();
+        issue_and_step_for_test(state, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(sage))).unwrap();
         fence_resolve_top(state);
         assert_eq!(state.objects.get(sage).zone, Zone::Graveyard);
         assert_eq!(state.objects.get(counter).zone, Zone::Graveyard);
@@ -46322,7 +46934,7 @@ mod tests {
         let player = PlayerId::P0;
         let opponent = PlayerId::P1;
         fence_pool(state, player, &[ManaColor::W], 2);
-        step(state, Action::CastSpell(sage)).unwrap();
+        issue_and_step_for_test(state, Action::CastSpell(sage)).unwrap();
         fence_resolve_top(state);
         let copy = state.stack.last().unwrap();
         assert!(copy.is_copy);
@@ -46371,7 +46983,7 @@ mod tests {
                 Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
                 other => panic!("unexpected combat decision: {other:?}"),
             };
-            step(&mut after_combat, action).unwrap();
+            issue_and_step_for_test(&mut after_combat, action).unwrap();
         }
         assert_eq!(after_combat.step, Step::Main2);
         let later = fence_counter_sage_while_its_copy_waits(&mut after_combat, second);
@@ -46405,7 +47017,7 @@ mod tests {
         let counter = put_in_hand(&mut state, p.opponent(), "Counterspell");
         fence_pool(&mut state, p, &[ManaColor::W], 2);
         fence_pool(&mut state, p.opponent(), &[ManaColor::U; 2], 0);
-        step(&mut state, Action::CastSpell(first)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(first)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -46433,13 +47045,13 @@ mod tests {
         let first = put_in_hand(&mut state, p, "Sage of the Skies");
         let second = put_in_hand(&mut state, p, "Sage of the Skies");
         fence_cast_prior_bolt(&mut state);
-        step(&mut state, Action::CastSpell(first)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(first)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
         assert_eq!(state.stack.len(), 2);
-        step(&mut state, Action::CastSpell(second)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(second)).unwrap();
         fence_resolve_top(&mut state); // second Sage's trigger
         let copy = state.stack.last().unwrap();
         assert!(copy.is_copy);
@@ -46474,7 +47086,7 @@ mod tests {
         let counter_b = put_in_hand(&mut start, p.opponent(), "Counterspell");
         fence_cast_prior_bolt(&mut start);
         fence_pool(&mut start, p.opponent(), &[ManaColor::U; 4], 0);
-        step(&mut start, Action::ActivateManaAbility(monolith)).unwrap();
+        issue_and_step_for_test(&mut start, Action::ActivateManaAbility(monolith)).unwrap();
 
         // Each schedule creates one token. The untap and copy exchange stack
         // IDs while every physical cast keeps the same receipt in both games.
@@ -46485,7 +47097,7 @@ mod tests {
                 (first, counter_a, first_produces),
                 (second, counter_b, !first_produces),
             ] {
-                step(&mut state, Action::CastSpell(sage)).unwrap();
+                issue_and_step_for_test(&mut state, Action::CastSpell(sage)).unwrap();
                 assert!(matches!(
                     advance_until_decision(&mut state),
                     Decision::CastSpellOrPass { .. }
@@ -46505,7 +47117,8 @@ mod tests {
                         sage
                     );
                 } else {
-                    step(&mut state, Action::ActivateAbility(monolith, 0)).unwrap();
+                    issue_and_step_for_test(&mut state, Action::ActivateAbility(monolith, 0))
+                        .unwrap();
                     fence_resolve_top(&mut state);
                     assert!(!state.objects.get(monolith).tapped);
                 }
@@ -46567,7 +47180,7 @@ mod tests {
         let counter = put_in_hand(&mut state, p.opponent(), "Counterspell");
         fence_pool(&mut state, p, &[ManaColor::W], 2);
         fence_pool(&mut state, p.opponent(), &[ManaColor::U; 2], 0);
-        step(&mut state, Action::CastSpell(first)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(first)).unwrap();
         fence_counter_original(&mut state, first, counter);
         let token = fence_counter_sage_while_its_copy_waits(&mut state, second);
         let history = &state.engine.event_history;
@@ -46615,7 +47228,7 @@ mod tests {
         let remand = put_in_hand(&mut state, p.opponent(), "Remand");
         set_library_top(&mut state, p.opponent(), "Island");
         fence_cast_prior_bolt(&mut state);
-        step(&mut state, Action::CastSpell(sage)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(sage)).unwrap();
         fence_resolve_top(&mut state); // original cast trigger
         let copy = state.stack.last().unwrap();
         assert!(copy.is_copy);
@@ -46623,12 +47236,12 @@ mod tests {
         let first = state.objects.get(token).spell_copy_origin.unwrap();
 
         fence_pool(&mut state, p.opponent(), &[ManaColor::U], 1);
-        step(&mut state, Action::Pass).unwrap();
-        step(&mut state, Action::CastSpell(remand)).unwrap();
-        step(&mut state, Action::ChooseTarget(Target::Object(sage))).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(remand)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(sage))).unwrap();
         fence_resolve_top(&mut state);
         assert_eq!(state.objects.get(sage).zone, Zone::Hand);
-        step(&mut state, Action::CastSpell(sage)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(sage)).unwrap();
         fence_resolve_top(&mut state); // recast trigger
         let recast_copy = state.stack.last().unwrap();
         assert!(recast_copy.is_copy);
@@ -46691,11 +47304,16 @@ mod tests {
         state
             .engine
             .event_history
-            .push(CommittedEvent::PublishedCastIdentityV1 { receipt: second });
-        state.engine.event_history.push(CommittedEvent::SpellCast {
-            spell: sage,
-            controller: first.controller,
-        });
+            .push(CommittedEvent::PublishedCastIdentityV1 { receipt: second })
+            .defer_crossing_v1();
+        state
+            .engine
+            .event_history
+            .push(CommittedEvent::SpellCast {
+                spell: sage,
+                controller: first.controller,
+            })
+            .defer_crossing_v1();
         // Each receipt passes its printing, marker and stack-ID checks in isolation.
         for (index, receipt) in [(at, first), (duplicate_at, second)] {
             assert_eq!(
@@ -46743,7 +47361,11 @@ mod tests {
             },
         ] {
             let mut restored = state.clone();
-            restored.engine.event_history.insert(entry, marker);
+            restored
+                .engine
+                .event_history
+                .insert(entry, marker)
+                .defer_crossing_v1();
             assert!(authenticate_resolved_permanent_copy(&restored, token, origin).is_err());
         }
     }
@@ -46758,12 +47380,16 @@ mod tests {
             (Zone::Battlefield, Zone::Exile),
             (Zone::Exile, Zone::Battlefield),
         ] {
-            state.engine.event_history.push(CommittedEvent::ZoneChange {
-                object: token,
-                from,
-                to,
-                controller_before: PlayerId::P0,
-            });
+            state
+                .engine
+                .event_history
+                .push(CommittedEvent::ZoneChange {
+                    object: token,
+                    from,
+                    to,
+                    controller_before: PlayerId::P0,
+                })
+                .defer_crossing_v1();
         }
         state.objects.get_mut(token).zone_change_count = 3;
         assert!(stack_targets_still_legal(&item, &state).is_err());
@@ -47161,8 +47787,8 @@ mod tests {
         let chain = put_in_hand(&mut state, PlayerId::P0, "Chain Lightning");
         let red1 = put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
         put_on_battlefield(&mut state, PlayerId::P1, "Great Furnace");
-        step(&mut state, Action::CastSpell(chain)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -47181,17 +47807,23 @@ mod tests {
             .paid_cost_refs
             .push(payment);
         let before = with_payment.clone();
-        assert!(step(&mut with_payment, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut with_payment, Action::ChooseSpellCopyPayment(false))
+                .is_err()
+        );
         assert_eq!(with_payment, before);
 
         let mut with_discard = state.clone();
         with_discard.stack.last_mut().unwrap().discarded.push(red1);
         let before = with_discard.clone();
-        assert!(step(&mut with_discard, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut with_discard, Action::ChooseSpellCopyPayment(false))
+                .is_err()
+        );
         assert_eq!(with_discard, before);
 
         // The genuine parent still offers its copy.
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     /// P0 casts Chain Lightning from their graveyard at P1, with Wrenn and
@@ -47212,7 +47844,7 @@ mod tests {
             let will = put_in_hand(&mut state, PlayerId::P0, "Yawgmoth's Will");
             state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
             state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
-            step(&mut state, Action::CastSpell(will)).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(will)).unwrap();
             assert!(matches!(
                 pass_until_stack_resolves(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -47225,23 +47857,25 @@ mod tests {
         let chain = put_in_graveyard(&mut state, PlayerId::P0, "Chain Lightning");
         let land = put_in_hand(&mut state, PlayerId::P0, "Mountain");
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
         loop {
             match advance_until_decision(&mut state) {
-                Decision::ChooseTargets { .. } => step(
+                Decision::ChooseTargets { .. } => issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
                 .unwrap(),
                 Decision::ChooseCostTargets { candidates, .. } => {
                     assert!(candidates.contains(&land));
-                    step(&mut state, Action::ChooseCostTarget(land)).unwrap()
+                    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(land)).unwrap()
                 }
                 // With both Yawgmoth's Will and the emblem, the cast chooses
                 // its route: the ordinary permission (listed before retrace).
                 Decision::ChooseEffectOption {
                     option_count: 2, ..
-                } if will && emblem => step(&mut state, Action::ChooseEffectOption(0)).unwrap(),
+                } if will && emblem => {
+                    issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap()
+                }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision casting Chain Lightning: {other:?}"),
             }
@@ -47293,11 +47927,16 @@ mod tests {
             parent.v4.paid_cost_refs.push(payment);
             parent.discarded.push(land);
             let before = forged.clone();
-            assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+            assert!(
+                issue_and_step_for_test(&mut forged, Action::ChooseSpellCopyPayment(false))
+                    .is_err()
+            );
             assert_eq!(forged, before);
 
             // The genuine parent still offers its copy.
-            assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+            assert!(
+                issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok()
+            );
         }
     }
 
@@ -47332,11 +47971,13 @@ mod tests {
         parent.v4.paid_cost_refs.clear();
         parent.discarded.clear();
         let before = stripped.clone();
-        assert!(step(&mut stripped, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut stripped, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(stripped, before);
 
         // The genuine parent still offers its copy.
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     /// Review round 3, finding 1: the parent's route payments belong to the
@@ -47359,7 +48000,7 @@ mod tests {
             Decision::ChooseSpellCopyPayment { player, .. } if player == PlayerId::P1
         ));
         assert!(state.engine.halted.is_none());
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     /// Review round 4, finding 1: whether a cast was a retrace cast is
@@ -47385,7 +48026,7 @@ mod tests {
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        step(&mut state, Action::CastSpell(will)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(will)).unwrap();
         assert_eq!(state.stack.len(), 2);
         pass_until_one_stack_item_resolves(&mut state);
         assert_eq!(state.stack.len(), 1);
@@ -47404,7 +48045,7 @@ mod tests {
             Decision::ChooseSpellCopyPayment { .. }
         ));
         assert!(state.engine.halted.is_none());
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
         assert!(state.engine.halted.is_none());
     }
 
@@ -47424,11 +48065,13 @@ mod tests {
         let mut forged = state.clone();
         forged.stack.last_mut().unwrap().discarded.push(land);
         let before = forged.clone();
-        assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(forged, before);
 
         // The genuine parent still offers its copy.
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     /// Review round 4, finding 2(b): a retrace cast cannot pay with the
@@ -47452,11 +48095,13 @@ mod tests {
         assert_eq!(payment.object, land);
         payment.object = chain;
         let before = forged.clone();
-        assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(forged, before);
 
         // The genuine parent still offers its copy.
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     #[cfg(feature = "eternal-fixtures")]
@@ -47470,11 +48115,11 @@ mod tests {
         let g2 = put_in_graveyard(&mut state, PlayerId::P0, "Mountain");
         let g3 = put_in_graveyard(&mut state, PlayerId::P0, "Mountain");
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
         let mut to_exile = vec![g1, g2, g3];
         loop {
             match advance_until_decision(&mut state) {
-                Decision::ChooseTargets { .. } => step(
+                Decision::ChooseTargets { .. } => issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
@@ -47486,7 +48131,7 @@ mod tests {
                         .find(|id| candidates.contains(id))
                         .expect("expected escape fodder in candidates");
                     to_exile.retain(|&id| id != pick);
-                    step(&mut state, Action::ChooseCostTarget(pick)).unwrap();
+                    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(pick)).unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision escaping Chain Lightning: {other:?}"),
@@ -47524,28 +48169,37 @@ mod tests {
         let decoy_ref = crate::state::PaidCostRefV4::capture(&bad_payment, decoy);
         bad_payment.stack.last_mut().unwrap().v4.paid_cost_refs[0] = decoy_ref;
         let before = bad_payment.clone();
-        assert!(step(&mut bad_payment, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_payment, Action::ChooseSpellCopyPayment(false))
+                .is_err()
+        );
         assert_eq!(bad_payment, before);
 
         // 2. Non-full visibility on an escape payment ref is rejected.
         let mut bad_vis = state.clone();
         bad_vis.stack.last_mut().unwrap().v4.paid_cost_refs[0].visible_to_mask = 0b01;
         let before = bad_vis.clone();
-        assert!(step(&mut bad_vis, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_vis, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(bad_vis, before);
 
         // 3. Spurious power LKI on an escape payment ref is rejected.
         let mut bad_lki = state.clone();
         bad_lki.stack.last_mut().unwrap().v4.paid_cost_refs[0].power_lki = Some(2);
         let before = bad_lki.clone();
-        assert!(step(&mut bad_lki, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_lki, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(bad_lki, before);
 
         // 4. Token payment object is rejected.
         let mut bad_token = state.clone();
         bad_token.objects.get_mut(exiled[0]).v4.is_token = true;
         let before = bad_token.clone();
-        assert!(step(&mut bad_token, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_token, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(bad_token, before);
 
         // 5. Mismatched `e7b.casters` entry is rejected.
@@ -47557,7 +48211,10 @@ mod tests {
             PlayerId::P1,
         );
         let before = bad_caster.clone();
-        assert!(step(&mut bad_caster, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_caster, Action::ChooseSpellCopyPayment(false))
+                .is_err()
+        );
         assert_eq!(bad_caster, before);
 
         // 6. Control-changed escaped parent with matching caster record passes.
@@ -47568,11 +48225,13 @@ mod tests {
             Decision::ChooseSpellCopyPayment { player, .. } if player == PlayerId::P1
         ));
         assert!(stolen.engine.halted.is_none());
-        assert!(step(&mut stolen, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(
+            issue_and_step_for_test(&mut stolen, Action::ChooseSpellCopyPayment(false)).is_ok()
+        );
 
         // 7. Genuine escaped parent passes.
         assert_eq!(state.stack.last().unwrap().source, chain);
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     /// Issue #987: retrace route payments and caster must authenticate against
@@ -47599,28 +48258,37 @@ mod tests {
         let decoy_ref = crate::state::PaidCostRefV4::capture(&bad_payment, decoy);
         bad_payment.stack.last_mut().unwrap().v4.paid_cost_refs[0] = decoy_ref;
         let before = bad_payment.clone();
-        assert!(step(&mut bad_payment, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_payment, Action::ChooseSpellCopyPayment(false))
+                .is_err()
+        );
         assert_eq!(bad_payment, before);
 
         // 2. Non-full visibility on the retrace payment ref is rejected.
         let mut bad_vis = state.clone();
         bad_vis.stack.last_mut().unwrap().v4.paid_cost_refs[0].visible_to_mask = 0b01;
         let before = bad_vis.clone();
-        assert!(step(&mut bad_vis, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_vis, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(bad_vis, before);
 
         // 3. Spurious power LKI on the retrace payment ref is rejected.
         let mut bad_lki = state.clone();
         bad_lki.stack.last_mut().unwrap().v4.paid_cost_refs[0].power_lki = Some(1);
         let before = bad_lki.clone();
-        assert!(step(&mut bad_lki, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_lki, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(bad_lki, before);
 
         // 4. Token payment object is rejected.
         let mut bad_token = state.clone();
         bad_token.objects.get_mut(land).v4.is_token = true;
         let before = bad_token.clone();
-        assert!(step(&mut bad_token, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_token, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(bad_token, before);
 
         // 5. Mismatched `e7b.casters` entry is rejected.
@@ -47632,11 +48300,14 @@ mod tests {
             PlayerId::P1,
         );
         let before = bad_caster.clone();
-        assert!(step(&mut bad_caster, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut bad_caster, Action::ChooseSpellCopyPayment(false))
+                .is_err()
+        );
         assert_eq!(bad_caster, before);
 
         // 6. Genuine retraced parent still passes.
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     /// Issue #987: a graveyard-cast spell with competing routes (Yawgmoth's
@@ -47664,7 +48335,7 @@ mod tests {
             Decision::ChooseSpellCopyPayment { player, .. } if player == PlayerId::P1
         ));
         assert!(state.engine.halted.is_none());
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
         assert!(state.engine.halted.is_none());
 
         // 2. Underworld Breach + Yawgmoth's Will (Breach escape route chosen,
@@ -47677,7 +48348,7 @@ mod tests {
         let will = put_in_hand(&mut breach_state, PlayerId::P0, "Yawgmoth's Will");
         breach_state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
         breach_state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
-        step(&mut breach_state, Action::CastSpell(will)).unwrap();
+        issue_and_step_for_test(&mut breach_state, Action::CastSpell(will)).unwrap();
         assert!(matches!(
             pass_until_stack_resolves(&mut breach_state),
             Decision::CastSpellOrPass { .. }
@@ -47687,16 +48358,17 @@ mod tests {
         let g2 = put_in_graveyard(&mut breach_state, PlayerId::P0, "Mountain");
         let g3 = put_in_graveyard(&mut breach_state, PlayerId::P0, "Mountain");
         breach_state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-        step(&mut breach_state, Action::CastSpell(chain2)).unwrap();
+        issue_and_step_for_test(&mut breach_state, Action::CastSpell(chain2)).unwrap();
         loop {
             match advance_until_decision(&mut breach_state) {
                 Decision::ChooseEffectOption {
                     option_count: 2, ..
                 } => {
                     // Option 0 is Breach, Option 1 is Normal (Yawgmoth's Will).
-                    step(&mut breach_state, Action::ChooseEffectOption(0)).unwrap();
+                    issue_and_step_for_test(&mut breach_state, Action::ChooseEffectOption(0))
+                        .unwrap();
                 }
-                Decision::ChooseTargets { .. } => step(
+                Decision::ChooseTargets { .. } => issue_and_step_for_test(
                     &mut breach_state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
@@ -47706,7 +48378,8 @@ mod tests {
                         .into_iter()
                         .find(|id| candidates.contains(id))
                         .expect("escape fodder");
-                    step(&mut breach_state, Action::ChooseCostTarget(pick)).unwrap();
+                    issue_and_step_for_test(&mut breach_state, Action::ChooseCostTarget(pick))
+                        .unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision in competing Breach cast: {other:?}"),
@@ -47729,7 +48402,10 @@ mod tests {
             Decision::ChooseSpellCopyPayment { player, .. } if player == PlayerId::P1
         ));
         assert!(breach_state.engine.halted.is_none());
-        assert!(step(&mut breach_state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(
+            issue_and_step_for_test(&mut breach_state, Action::ChooseSpellCopyPayment(false))
+                .is_ok()
+        );
         assert!(breach_state.engine.halted.is_none());
     }
 
@@ -47764,17 +48440,17 @@ mod tests {
 
         let chain = put_in_graveyard(&mut state, PlayerId::P0, "Chain Lightning");
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
         loop {
             match advance_until_decision(&mut state) {
-                Decision::ChooseTargets { .. } => step(
+                Decision::ChooseTargets { .. } => issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
                 .unwrap(),
                 Decision::ChooseCostTargets { candidates, .. } => {
                     assert!(candidates.contains(&land));
-                    step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+                    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(land)).unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision retracing Chain Lightning: {other:?}"),
@@ -47796,7 +48472,9 @@ mod tests {
         let mut forged = state.clone();
         forged.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = 1;
         let before = forged.clone();
-        assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(forged, before);
 
         // 2. Genuine later move of the discarded land (graveyard -> exile)
@@ -47811,7 +48489,11 @@ mod tests {
         let mut moved_forged_low = moved_exile.clone();
         moved_forged_low.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = 1;
         let before_low = moved_forged_low.clone();
-        assert!(step(&mut moved_forged_low, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(issue_and_step_for_test(
+            &mut moved_forged_low,
+            Action::ChooseSpellCopyPayment(false)
+        )
+        .is_err());
         assert_eq!(moved_forged_low, before_low);
         let mut moved_forged_high = moved_exile.clone();
         moved_forged_high
@@ -47822,13 +48504,16 @@ mod tests {
             .paid_cost_refs[0]
             .zone_change_count = 3;
         let before_high = moved_forged_high.clone();
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut moved_forged_high,
             Action::ChooseSpellCopyPayment(false)
         )
         .is_err());
         assert_eq!(moved_forged_high, before_high);
-        assert!(step(&mut moved_exile, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(
+            issue_and_step_for_test(&mut moved_exile, Action::ChooseSpellCopyPayment(false))
+                .is_ok()
+        );
 
         // 3. Genuine later move to library followed by a draw stays accepted.
         let mut moved_drawn = state.clone();
@@ -47839,10 +48524,13 @@ mod tests {
         event::propose_and_commit(&mut moved_drawn, ProposedEvent::draw(PlayerId::P0));
         assert_eq!(moved_drawn.objects.get(land).zone, Zone::Hand);
         assert_eq!(moved_drawn.objects.get(land).zone_change_count, 4);
-        assert!(step(&mut moved_drawn, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(
+            issue_and_step_for_test(&mut moved_drawn, Action::ChooseSpellCopyPayment(false))
+                .is_ok()
+        );
 
         // 4. Unchanged genuine state stays accepted.
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     /// Issue #987 review round 1, finding 1 (Escape): each escape payment ref's
@@ -47875,11 +48563,11 @@ mod tests {
         let [g1, g2, g3] = [fodder[0], fodder[1], fodder[2]];
 
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
         let mut to_exile = vec![g1, g2, g3];
         loop {
             match advance_until_decision(&mut state) {
-                Decision::ChooseTargets { .. } => step(
+                Decision::ChooseTargets { .. } => issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
@@ -47891,7 +48579,7 @@ mod tests {
                         .find(|id| candidates.contains(id))
                         .expect("expected escape fodder in candidates");
                     to_exile.retain(|&id| id != pick);
-                    step(&mut state, Action::ChooseCostTarget(pick)).unwrap();
+                    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(pick)).unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision escaping Chain Lightning: {other:?}"),
@@ -47915,7 +48603,9 @@ mod tests {
         let mut forged = state.clone();
         forged.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = 1;
         let before = forged.clone();
-        assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(forged, before);
 
         // 2. Genuine later move of the exiled card (exile -> graveyard) stays
@@ -47927,7 +48617,11 @@ mod tests {
         let mut moved_forged_low = moved.clone();
         moved_forged_low.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = 1;
         let before_low = moved_forged_low.clone();
-        assert!(step(&mut moved_forged_low, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(issue_and_step_for_test(
+            &mut moved_forged_low,
+            Action::ChooseSpellCopyPayment(false)
+        )
+        .is_err());
         assert_eq!(moved_forged_low, before_low);
         let mut moved_forged_high = moved.clone();
         moved_forged_high
@@ -47938,16 +48632,16 @@ mod tests {
             .paid_cost_refs[0]
             .zone_change_count = 3;
         let before_high = moved_forged_high.clone();
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut moved_forged_high,
             Action::ChooseSpellCopyPayment(false)
         )
         .is_err());
         assert_eq!(moved_forged_high, before_high);
-        assert!(step(&mut moved, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut moved, Action::ChooseSpellCopyPayment(false)).is_ok());
 
         // 3. Unchanged genuine state stays accepted.
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     /// Issue #1030: an aborted cast moves its card to the stack and back
@@ -47979,11 +48673,11 @@ mod tests {
         let bolt = fodder[0];
 
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
         let mut to_exile = fodder.clone();
         loop {
             match advance_until_decision(&mut state) {
-                Decision::ChooseTargets { .. } => step(
+                Decision::ChooseTargets { .. } => issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
@@ -47995,7 +48689,7 @@ mod tests {
                         .find(|id| candidates.contains(id))
                         .expect("expected escape fodder in candidates");
                     to_exile.retain(|&id| id != pick);
-                    step(&mut state, Action::ChooseCostTarget(pick)).unwrap();
+                    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(pick)).unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision escaping Chain Lightning: {other:?}"),
@@ -48019,7 +48713,7 @@ mod tests {
         assert_eq!(state.objects.get(bolt).zone_change_count, 3);
         let abort = |state: &mut GameState, card: ObjectId| {
             state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-            step(state, Action::CastSpell(card)).unwrap();
+            issue_and_step_for_test(state, Action::CastSpell(card)).unwrap();
             validate_pending_cast(state, state.engine.pending_cast.as_ref().unwrap()).unwrap();
             let pending = state.engine.pending_cast.take().unwrap();
             assert_eq!(pending.spell, card);
@@ -48063,7 +48757,10 @@ mod tests {
             forged.stack.last_mut().unwrap().v4.paid_cost_refs[bolt_ref].zone_change_count =
                 forged_zcc;
             let before = forged.clone();
-            assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+            assert!(
+                issue_and_step_for_test(&mut forged, Action::ChooseSpellCopyPayment(false))
+                    .is_err()
+            );
             assert_eq!(forged, before);
         }
         // Dropping the marker undercounts by two and refuses the genuine ref.
@@ -48073,11 +48770,13 @@ mod tests {
         events.remove(history_len);
         unmarked.engine.event_history = events.into();
         let before = unmarked.clone();
-        assert!(step(&mut unmarked, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut unmarked, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(unmarked, before);
 
         // The genuine copy offer proceeds.
-        step(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert_eq!(state.engine.halted, None);
     }
 
@@ -48130,7 +48829,11 @@ mod tests {
             card_def: mountain_def,
         };
         let before = wrong_printing.clone();
-        assert!(step(&mut wrong_printing, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(issue_and_step_for_test(
+            &mut wrong_printing,
+            Action::ChooseSpellCopyPayment(false)
+        )
+        .is_err());
         assert_eq!(wrong_printing, before);
 
         // 2. Changing only `public_identity` to `Concealed` on a face-up
@@ -48144,11 +48847,13 @@ mod tests {
         receipt.public_identity =
             crate::cast_identity_v1::PublicIdentityV1::Concealed { disguised: false };
         let before_concealed = concealed.clone();
-        assert!(step(&mut concealed, Action::ChooseSpellCopyPayment(false)).is_err());
+        assert!(
+            issue_and_step_for_test(&mut concealed, Action::ChooseSpellCopyPayment(false)).is_err()
+        );
         assert_eq!(concealed, before_concealed);
 
         // 3. Unchanged genuine escaped Chain Lightning copy offer stays accepted.
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
     }
 
     /// Issue #987 review round 2, finding 1: a paid card that later moves to
@@ -48204,17 +48909,18 @@ mod tests {
 
         // 1. Retrace Chain Lightning targeting P1, discarding Shifting Woodland.
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(chain)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(chain)).unwrap();
         loop {
             match advance_until_decision(&mut state) {
-                Decision::ChooseTargets { .. } => step(
+                Decision::ChooseTargets { .. } => issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
                 .unwrap(),
                 Decision::ChooseCostTargets { candidates, .. } => {
                     assert!(candidates.contains(&woodland));
-                    step(&mut state, Action::ChooseCostTarget(woodland)).unwrap();
+                    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(woodland))
+                        .unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision retracing Chain Lightning: {other:?}"),
@@ -48233,12 +48939,14 @@ mod tests {
         //    returns Shifting Woodland to the battlefield.
         assert_eq!(state.priority_player, PlayerId::P0);
         state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(ephemerate)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(ephemerate)).unwrap();
         loop {
             match advance_until_decision(&mut state) {
-                Decision::ChooseTargets { .. } => {
-                    step(&mut state, Action::ChooseTarget(Target::Object(titania))).unwrap()
-                }
+                Decision::ChooseTargets { .. } => issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(titania)),
+                )
+                .unwrap(),
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision casting Ephemerate: {other:?}"),
             }
@@ -48251,14 +48959,20 @@ mod tests {
             match advance_until_decision(&mut state) {
                 Decision::ChooseTargets { legal_targets, .. } => {
                     assert!(legal_targets.contains(&Target::Object(woodland)));
-                    step(&mut state, Action::ChooseTarget(Target::Object(woodland))).unwrap();
+                    issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(woodland)),
+                    )
+                    .unwrap();
                     assert!(matches!(
                         advance_until_decision(&mut state),
                         Decision::CastSpellOrPass { .. }
                     ));
                     break;
                 }
-                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("unexpected decision resolving Ephemerate: {other:?}"),
             }
         }
@@ -48266,7 +48980,7 @@ mod tests {
         while state.stack.len() > 1 {
             match advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } if state.stack.len() > 1 => {
-                    step(&mut state, Action::Pass).unwrap();
+                    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision resolving Titania ETB: {other:?}"),
@@ -48291,12 +49005,16 @@ mod tests {
             ),
             "expected P0 priority before activating Shifting Woodland, got {decision:?}"
         );
-        step(&mut state, Action::ActivateAbility(woodland, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(woodland, 0)).unwrap();
         loop {
             match advance_until_decision(&mut state) {
                 Decision::ChooseTargets { legal_targets, .. } => {
                     assert!(legal_targets.contains(&Target::Object(angler)));
-                    step(&mut state, Action::ChooseTarget(Target::Object(angler))).unwrap();
+                    issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(angler)),
+                    )
+                    .unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision activating Shifting Woodland: {other:?}"),
@@ -48306,7 +49024,7 @@ mod tests {
         while state.stack.len() > 1 {
             match advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } if state.stack.len() > 1 => {
-                    step(&mut state, Action::Pass).unwrap();
+                    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision resolving Shifting Woodland copy: {other:?}"),
@@ -48340,7 +49058,7 @@ mod tests {
             .paid_cost_refs[0]
             .card_def = angler_def;
         let before_copied_def = forged_copied_def.clone();
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut forged_copied_def,
             Action::ChooseSpellCopyPayment(false)
         )
@@ -48353,12 +49071,15 @@ mod tests {
             let mut forged = state.clone();
             forged.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone_change_count = forged_zcc;
             let before = forged.clone();
-            assert!(step(&mut forged, Action::ChooseSpellCopyPayment(false)).is_err());
+            assert!(
+                issue_and_step_for_test(&mut forged, Action::ChooseSpellCopyPayment(false))
+                    .is_err()
+            );
             assert_eq!(forged, before);
         }
 
         // 7. Genuine copy offer completes normally.
-        assert!(step(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseSpellCopyPayment(false)).is_ok());
         assert_eq!(state.engine.halted, None);
     }
 
@@ -48377,7 +49098,7 @@ mod tests {
         state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
 
-        step(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         let staged = state.clone();
         assert_eq!(
             state.engine.pending_cast.as_ref().unwrap().kicked,
@@ -48385,7 +49106,7 @@ mod tests {
             "cast starts before kicker is resolved"
         );
         assert!(
-            step(&mut state, Action::ChooseKicker(true)).is_err(),
+            issue_and_step_for_test(&mut state, Action::ChooseKicker(true)).is_err(),
             "kicked Tear Asunder cannot target an enchantment land and must be refused"
         );
         assert_eq!(state, staged);
@@ -48407,9 +49128,9 @@ mod tests {
             state.engine.pending_cast.as_ref().unwrap().kicked,
             Some(false)
         );
-        assert!(step(&mut state, Action::ChooseKicker(true)).is_err());
+        assert!(issue_and_step_for_test(&mut state, Action::ChooseKicker(true)).is_err());
 
-        step(&mut state, Action::ChooseTarget(Target::Object(saga))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(saga))).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -48438,7 +49159,7 @@ mod tests {
         state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
 
-        step(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         let decision = advance_until_decision(&mut state);
         assert!(
             matches!(
@@ -48453,7 +49174,7 @@ mod tests {
 
         // Unkicked branch: both Urza's Saga (enchantment) and Basilisk Collar (artifact) are legal.
         let mut unkicked = state.clone();
-        step(&mut unkicked, Action::ChooseKicker(false)).unwrap();
+        issue_and_step_for_test(&mut unkicked, Action::ChooseKicker(false)).unwrap();
         let unkicked_targets = advance_until_decision(&mut unkicked);
         assert!(
             matches!(
@@ -48469,7 +49190,7 @@ mod tests {
             ),
             "expected both Urza's Saga and Basilisk Collar as unkicked targets, got {unkicked_targets:?}"
         );
-        step(&mut unkicked, Action::ChooseTarget(Target::Object(saga))).unwrap();
+        issue_and_step_for_test(&mut unkicked, Action::ChooseTarget(Target::Object(saga))).unwrap();
         assert!(matches!(
             advance_until_decision(&mut unkicked),
             Decision::CastSpellOrPass { .. }
@@ -48483,7 +49204,7 @@ mod tests {
 
         // Kicked branch: only the nonland artifact is legal; Urza's Saga is a land.
         let mut kicked = state;
-        step(&mut kicked, Action::ChooseKicker(true)).unwrap();
+        issue_and_step_for_test(&mut kicked, Action::ChooseKicker(true)).unwrap();
         let kicked_targets = advance_until_decision(&mut kicked);
         assert!(
             matches!(
@@ -48499,7 +49220,8 @@ mod tests {
             ),
             "expected only Basilisk Collar (nonland) as kicked target, got {kicked_targets:?}"
         );
-        step(&mut kicked, Action::ChooseTarget(Target::Object(artifact))).unwrap();
+        issue_and_step_for_test(&mut kicked, Action::ChooseTarget(Target::Object(artifact)))
+            .unwrap();
         assert!(matches!(
             advance_until_decision(&mut kicked),
             Decision::CastSpellOrPass { .. }
@@ -48523,7 +49245,7 @@ mod tests {
         let _red_permanent = put_on_battlefield(&mut state, PlayerId::P1, "Goblin Bushwhacker");
         let spell = put_in_hand(&mut state, PlayerId::P0, "Blue Elemental Blast");
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(spell)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
 
         let def = &card_def::CARD_DEFS[state.objects.get(spell).card_def as usize];
         let mut pending = state.engine.pending_cast.clone().unwrap();
@@ -48552,11 +49274,12 @@ mod tests {
         state.players[0].mana_pool[mana::ManaColor::C.pool_index()] = 3;
 
         // Candelabra X=1 (ability 1) targets Thespian's Stage.
-        step(&mut state, Action::ActivateAbility(candelabra, 1)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(candelabra, 1)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&Target::Object(stage)));
-                step(&mut state, Action::ChooseTarget(Target::Object(stage))).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(stage)))
+                    .unwrap();
             }
             other => panic!("expected ChooseTargets for Candelabra, got {other:?}"),
         }
@@ -48569,11 +49292,12 @@ mod tests {
         ));
 
         // In response, Thespian's Stage activates (ability 0, {2}, {T}) targeting Mountain.
-        step(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&Target::Object(mountain)));
-                step(&mut state, Action::ChooseTarget(Target::Object(mountain))).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(mountain)))
+                    .unwrap();
             }
             other => panic!("expected ChooseTargets for Thespian's Stage, got {other:?}"),
         }
@@ -48587,7 +49311,7 @@ mod tests {
             }
         ));
         assert!(state.objects.get(stage).tapped);
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -48595,7 +49319,7 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -48683,7 +49407,7 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -48691,10 +49415,11 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { .. } => {
-                step(&mut state, Action::ChooseTarget(Target::Object(arbor))).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(arbor)))
+                    .unwrap();
             }
             other => panic!("expected ChooseTargets for Stage -> Dryad Arbor, got {other:?}"),
         }
@@ -48710,17 +49435,19 @@ mod tests {
 
         // P0 casts Cast into the Fire (mode 0 auto-selected with no artifacts)
         // targeting Epicure (slot 0) and Stage (slot 1).
-        step(&mut state, Action::CastSpell(cast_into_fire)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(cast_into_fire)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { .. } => {
-                step(&mut state, Action::ChooseTarget(Target::Object(epicure))).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(epicure)))
+                    .unwrap();
             }
             other => panic!("expected ChooseTargets slot 0, got {other:?}"),
         }
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&Target::Object(stage)));
-                step(&mut state, Action::ChooseTarget(Target::Object(stage))).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(stage)))
+                    .unwrap();
             }
             other => panic!("expected ChooseTargets slot 1, got {other:?}"),
         }
@@ -48733,7 +49460,7 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -48744,10 +49471,12 @@ mod tests {
         let retained_index = card_def::CARD_DEFS[usize::from(state.objects.get(stage).card_def)]
             .activated_abilities
             .len() as u8;
-        step(&mut state, Action::ActivateAbility(stage, retained_index)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(stage, retained_index))
+            .unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { .. } => {
-                step(&mut state, Action::ChooseTarget(Target::Object(mountain))).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(mountain)))
+                    .unwrap();
             }
             other => panic!("expected ChooseTargets for Stage -> Mountain, got {other:?}"),
         }
@@ -48759,7 +49488,7 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -48767,7 +49496,7 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -48862,16 +49591,20 @@ mod tests {
         state.players[1].mana_pool[mana::ManaColor::U.pool_index()] = 1;
 
         // P0 activates Goblin Bombardment sacrificing Epicure and targeting Curie.
-        step(&mut state, Action::ActivateAbility(bombardment, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(bombardment, 0)).unwrap();
         loop {
             match advance_until_decision(&mut state) {
                 Decision::ChooseTargets { legal_targets, .. } => {
                     assert!(legal_targets.contains(&Target::Object(curie)));
-                    step(&mut state, Action::ChooseTarget(Target::Object(curie))).unwrap();
+                    issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(curie)),
+                    )
+                    .unwrap();
                 }
                 Decision::ChooseCostTargets { candidates, .. } => {
                     assert!(candidates.contains(&fodder));
-                    step(&mut state, Action::ChooseCostTarget(fodder)).unwrap();
+                    issue_and_step_for_test(&mut state, Action::ChooseCostTarget(fodder)).unwrap();
                 }
                 Decision::CastSpellOrPass {
                     player: PlayerId::P0,
@@ -48884,11 +49617,11 @@ mod tests {
 
         // P0 responds by destroying Goblin Bombardment with Tear Asunder so
         // Bombardment's stack ability takes the NativeExecutionOwnerV1 LKI path.
-        step(&mut state, Action::CastSpell(tear)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(tear)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&Target::Object(bombardment)));
-                step(
+                issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(Target::Object(bombardment)),
                 )
@@ -48902,7 +49635,7 @@ mod tests {
                 advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, .. } if player == expected_player
             ));
-            step(&mut state, Action::Pass).unwrap();
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(matches!(
             advance_until_decision(&mut state),
@@ -48915,7 +49648,7 @@ mod tests {
         assert_eq!(state.stack.len(), 1);
 
         // P0 passes; P1 responds by activating Curie, exiling Phyrexian Dreadnought.
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass {
@@ -48923,10 +49656,10 @@ mod tests {
                 ..
             }
         ));
-        step(&mut state, Action::ActivateAbility(curie, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(curie, 0)).unwrap();
         if let Decision::ChooseCostTargets { candidates, .. } = advance_until_decision(&mut state) {
             assert!(candidates.contains(&dreadnought));
-            step(&mut state, Action::ChooseCostTarget(dreadnought)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseCostTarget(dreadnought)).unwrap();
         }
         assert_eq!(state.objects.get(dreadnought).zone, Zone::Exile);
 
@@ -48959,11 +49692,12 @@ mod tests {
             event::ProposedEvent::zone_change(donor, Zone::Exile),
         );
 
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&Target::Object(epicure)));
-                step(&mut state, Action::ChooseTarget(Target::Object(epicure))).unwrap();
+                issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(epicure)))
+                    .unwrap();
             }
             other => panic!("expected ChooseTargets for Lightning Bolt, got {other:?}"),
         }
@@ -49024,10 +49758,10 @@ mod tests {
         let fiery = put_in_hand(&mut state, PlayerId::P0, "Fiery Annihilation");
         state.players[0].mana_pool[mana::ManaColor::C.pool_index()] = 2;
         state.players[0].mana_pool[mana::ManaColor::R.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(fiery)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(fiery)).unwrap();
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { .. } => {
-                step(
+                issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(Target::Object(p1_creature)),
                 )
@@ -49037,7 +49771,7 @@ mod tests {
         }
         match advance_until_decision(&mut state) {
             Decision::ChooseTargets { .. } => {
-                step(&mut state, Action::FinishEffectSelection).unwrap();
+                issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
                 match advance_until_decision(&mut state) {
                     Decision::CastSpellOrPass { .. } => {}
                     other => {
@@ -49071,11 +49805,15 @@ mod tests {
         state.players[0].mana_pool[mana::ManaColor::C.pool_index()] = 1;
         state.players[0].mana_pool[mana::ManaColor::U.pool_index()] = 1;
         let _ = advance_until_decision(&mut state);
-        step(&mut state, Action::CastSpell(run_away)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(run_away)).unwrap();
         for target in [p0_creature, p1_creature] {
             match advance_until_decision(&mut state) {
                 Decision::ChooseTargets { .. } => {
-                    step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                    issue_and_step_for_test(
+                        &mut state,
+                        Action::ChooseTarget(Target::Object(target)),
+                    )
+                    .unwrap();
                 }
                 other => panic!("expected ChooseTargets for Run Away Together, got {other:?}"),
             }
@@ -49189,3 +49927,7 @@ mod ordinary_cleanup_discard_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/effective_keywords_parity_tests.rs"]
 mod effective_keywords_parity_tests;
+
+#[cfg(test)]
+#[path = "engine/issued_admission_v1_tests.rs"]
+mod issued_admission_v1_tests;

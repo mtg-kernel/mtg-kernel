@@ -1156,10 +1156,11 @@ pub struct EventHistoryV1 {
     /// deserialization.
     step_budget_v1: StepBudgetV1,
     /// The decision the driver last issued for this world and that no answer
-    /// has consumed yet (`step_bound_v1`). Transient exactly like the budget:
-    /// not serialized, hashed, compared or printed; empty after
-    /// deserialization and in a historical prefix.
-    issued_v1: Option<std::sync::Arc<crate::engine::Decision>>,
+    /// has consumed yet, with its issuer (`step_bound_v1`). Transient exactly
+    /// like the budget: not serialized, hashed, compared or printed; a clone
+    /// copies it, deserialization marks the world restored (a legacy
+    /// checkpoint without evidence) and a historical prefix has none.
+    issuance_v1: crate::step_bound_v1::IssuanceV1,
 }
 
 /// Transient work budget of one decision-driver call (`step_bound_v1`).
@@ -1363,7 +1364,7 @@ impl EventHistoryV1 {
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
-            issued_v1: None,
+            issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
         }
     }
 
@@ -1480,16 +1481,26 @@ impl EventHistoryV1 {
             .of_kinds(kinds.iter().map(|&kind| kind as usize))
     }
 
-    pub fn push(&mut self, event: CommittedEvent) {
+    /// Commits one event: a metered charge (`step_bound_v1`). The result is
+    /// the crossing signal of the interval after this charge, which the
+    /// caller propagates to its boundary or explicitly defers.
+    #[cfg_attr(test, track_caller)]
+    pub fn push(&mut self, event: CommittedEvent) -> crate::step_bound_v1::ChargeV1 {
         #[cfg(any(test, feature = "event-sample-harvest-v1"))]
         sample_harvest_v1::note(&event);
         self.settle();
         self.counts[event.kind_v1() as usize] += 1;
         self.events.push(event);
-        self.note_step_v1();
+        self.note_step_v1()
     }
 
-    pub fn insert(&mut self, index: usize, event: CommittedEvent) {
+    /// Inserts one committed event: a metered charge, like [`Self::push`].
+    #[cfg_attr(test, track_caller)]
+    pub fn insert(
+        &mut self,
+        index: usize,
+        event: CommittedEvent,
+    ) -> crate::step_bound_v1::ChargeV1 {
         #[cfg(any(test, feature = "event-sample-harvest-v1"))]
         sample_harvest_v1::note(&event);
         self.settle();
@@ -1499,15 +1510,36 @@ impl EventHistoryV1 {
         self.events.as_mut_vec().insert(index, event);
         self.events.repack();
         self.counts[kind as usize] += 1;
-        self.note_step_v1();
+        self.note_step_v1()
     }
 
-    /// Counts one internal engine step and returns the steps so far in the
-    /// current driver call (`step_bound_v1`).
+    /// Commits `events` in order, one charge each, and stops at the first
+    /// charge past the bound: the remaining events are not committed and the
+    /// crossing is returned. Metered paths use this; the history has no
+    /// infallible `Extend`.
+    #[cfg_attr(test, track_caller)]
+    pub(crate) fn try_extend(
+        &mut self,
+        events: impl IntoIterator<Item = CommittedEvent>,
+    ) -> crate::step_bound_v1::ChargeV1 {
+        for event in events {
+            self.push(event)?;
+        }
+        Ok(())
+    }
+
+    /// Counts one internal engine step (`step_bound_v1`) and returns the
+    /// interval's crossing signal after it.
     #[inline]
-    pub(crate) fn note_step_v1(&mut self) -> u64 {
+    #[cfg_attr(test, track_caller)]
+    pub(crate) fn note_step_v1(&mut self) -> crate::step_bound_v1::ChargeV1 {
         self.step_budget_v1.steps = self.step_budget_v1.steps.saturating_add(1);
-        self.step_budget_v1.steps
+        #[cfg(test)]
+        crate::step_bound_v1::late_charges_v1::note(
+            self.step_budget_v1.steps,
+            std::panic::Location::caller(),
+        );
+        crate::step_bound_v1::charge_signal_v1(self.step_budget_v1)
     }
 
     #[inline]
@@ -1532,15 +1564,15 @@ impl EventHistoryV1 {
         std::mem::take(&mut self.step_budget_v1)
     }
 
-    /// The decision the driver last issued and no answer has consumed.
+    /// The issuance evidence of this world (`step_bound_v1`).
     #[inline]
-    pub(crate) fn issued_v1(&self) -> Option<&crate::engine::Decision> {
-        self.issued_v1.as_deref()
+    pub(crate) fn issuance_v1(&self) -> &crate::step_bound_v1::IssuanceV1 {
+        &self.issuance_v1
     }
 
     #[inline]
-    pub(crate) fn set_issued_v1(&mut self, issued: Option<crate::engine::Decision>) {
-        self.issued_v1 = issued.map(std::sync::Arc::new);
+    pub(crate) fn set_issuance_v1(&mut self, issuance: crate::step_bound_v1::IssuanceV1) {
+        self.issuance_v1 = issuance;
     }
 
     pub fn remove(&mut self, index: usize) -> CommittedEvent {
@@ -1601,7 +1633,7 @@ impl EventHistoryV1 {
             chain: self.chain.clone(),
             prefix: self.prefix.clone(),
             step_budget_v1: StepBudgetV1::default(),
-            issued_v1: None,
+            issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
         };
         prefix.chain.keep(len);
         prefix.prefix.keep(len);
@@ -1791,15 +1823,7 @@ impl From<Vec<CommittedEvent>> for EventHistoryV1 {
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
-            issued_v1: None,
-        }
-    }
-}
-
-impl Extend<CommittedEvent> for EventHistoryV1 {
-    fn extend<I: IntoIterator<Item = CommittedEvent>>(&mut self, events: I) {
-        for event in events {
-            self.push(event);
+            issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
         }
     }
 }
@@ -1901,7 +1925,12 @@ impl Serialize for EventHistoryV1 {
 
 impl<'de> Deserialize<'de> for EventHistoryV1 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<CommittedEvent>::deserialize(deserializer).map(Self::from)
+        Vec::<CommittedEvent>::deserialize(deserializer).map(|events| {
+            let mut history = Self::from(events);
+            // Bytes carry no issuance evidence: a legacy checkpoint.
+            history.issuance_v1 = crate::step_bound_v1::IssuanceV1::Restored;
+            history
+        })
     }
 }
 

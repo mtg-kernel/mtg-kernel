@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{card_id_by_name, Subtype, KERNEL_CARDDB_HASH},
     current_mixed_policy_v1::KaitoDecision,
@@ -200,12 +202,13 @@ fn open_target_choice(
                 break;
             }
             engine::Decision::CastSpellOrPass { .. } => {
-                engine::step(&mut state, engine::Action::Pass).unwrap()
+                engine::issue_and_step_for_test(&mut state, engine::Action::Pass).unwrap()
             }
             other => panic!("expected Harvester priority: {other:?}"),
         }
     }
-    engine::step(&mut state, engine::Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, engine::Action::ActivateAbility(source, 0))
+        .unwrap();
     let engine::Decision::ChooseTargets {
         spell,
         player,
@@ -434,7 +437,8 @@ fn paid_activation_targets_other_graveyard_and_preserves_hidden_pairs_indices_an
         earlier_payment
             .engine
             .event_history
-            .insert(publication_at, publication);
+            .insert(publication_at, publication)
+            .defer_crossing_v1();
         assert!(public::validate_native(&earlier_payment).is_err());
 
         let mut altered = restored;

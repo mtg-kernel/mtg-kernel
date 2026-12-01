@@ -15,7 +15,7 @@ fn resolve(state: &mut GameState) {
         if state.stack.is_empty() {
             return;
         }
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("registered equipment resolution did not drain");
 }
@@ -56,9 +56,10 @@ fn actual_registered_longbow_grant_never_becomes_a_named_pole_cost_both_seats() 
         let host = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
         let equipment = put(&mut state, actor, "Viridian Longbow", Zone::Battlefield);
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::C.pool_index()] = 3;
-        engine::step(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
         assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(host))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(host)))
+            .unwrap();
         resolve(&mut state);
         assert_eq!(
             state.objects.get(equipment).v4.attached_to.unwrap().object,
@@ -77,9 +78,9 @@ fn actual_registered_longbow_grant_never_becomes_a_named_pole_cost_both_seats() 
             matches!(next(&mut state), Decision::CastSpellOrPass { ref activatable_abilities, .. }
             if activatable_abilities.contains(&(host,index)))
         );
-        engine::step(&mut state, Action::ActivateAbility(host, index)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(host, index)).unwrap();
         assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )

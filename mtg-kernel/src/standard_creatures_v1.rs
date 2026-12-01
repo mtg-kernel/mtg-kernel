@@ -1245,7 +1245,11 @@ mod doubling_season_transfer_tests_v48 {
             let mut zeroed = state.clone();
             zeroed.objects.get_mut(other).counters.bait = 0;
             let before = zeroed.clone();
-            assert!(crate::engine::step(&mut zeroed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut zeroed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(zeroed, before);
             crate::doubling_season_v48::validate_token_journals(&state).unwrap();
             crate::fishing_pole_v39::lifecycle::validate_state(&state).unwrap();
@@ -1263,12 +1267,20 @@ mod doubling_season_transfer_tests_v48 {
                 .unwrap();
             changed.engine.event_history[at] = event::CommittedEvent::Tap { object: recipient };
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
             let mut changed = state.clone();
             changed.objects.get_mut(recipient).counters.bait = 0;
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
             let mut changed = state.clone();
             for event in &mut changed.engine.event_history {
@@ -1278,7 +1290,11 @@ mod doubling_season_transfer_tests_v48 {
                 }
             }
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
         }
     }

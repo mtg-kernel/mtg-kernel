@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, StackItemId};
 use crate::state::{GameState, StackItem, StackItemKind, StackSourceContractV4, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -228,7 +230,8 @@ fn emit(state: &mut GameState, j: JournalV43) -> u64 {
         .event_history
         .push(CommittedEvent::FaebloomJournalV43 {
             journal: Box::new(j),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 pub(crate) fn capture_of(op: &EffectOp) -> Option<u64> {

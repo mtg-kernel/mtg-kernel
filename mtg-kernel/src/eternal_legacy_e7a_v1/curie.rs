@@ -8,6 +8,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::ObjectId;
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn base_power(state: &GameState, object: ObjectId) -> u32 {
     crate::engine::effective_base_power(state, object)
@@ -51,7 +53,7 @@ pub(crate) fn record_combat(state: &mut GameState, combat_at: usize) {
         journal: Box::new(journal),
     };
     state.engine.event_log.push(event.clone());
-    state.engine.event_history.push(event);
+    state.engine.event_history.push(event).defer_crossing_v1();
 }
 
 pub(super) fn collect(state: &mut GameState, events: &[CommittedEvent]) {

@@ -1,5 +1,7 @@
 //! Shared replacement inputs. No registry entry or consumer admission.
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{
         CardCapability, CardType, Keywords, TargetSpec, TokenCounterReplacementDefV48, CARD_DEFS,
@@ -601,7 +603,8 @@ pub(crate) fn record_bait_transfer_input(
                 actor,
                 original,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(Some(index))
 }
 pub(crate) fn record_bait_transfer_applied(
@@ -630,7 +633,8 @@ pub(crate) fn record_bait_transfer_applied(
                 before,
                 after,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn bait_transfer_balance(
@@ -826,7 +830,8 @@ pub(crate) fn record_token_input(state: &mut GameState, mut input: TokenInputV48
         .event_history
         .push(crate::event::CommittedEvent::TokenCreationInputV48 {
             input: Box::new(input),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 
@@ -1139,7 +1144,8 @@ pub(crate) fn record_token_creation(
                 original,
                 created,
             }),
-        });
+        })
+        .defer_crossing_v1();
     validate_token_journals(state)
 }
 

@@ -13,6 +13,8 @@ use crate::state::{
     AbilitySourceContractV4, GameState, InitiativeTriggerBindingV1, InitiativeTriggerKindV1,
     StackItem, StackItemKind, UndercityRoomV1, Zone, UNDERCITY_DUNGEON_ID_V1,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -167,7 +169,7 @@ pub(crate) fn enter_undercity(
             },
         };
         state.engine.event_log.push(event.clone());
-        state.engine.event_history.push(event);
+        state.engine.event_history.push(event).defer_crossing_v1();
     } else {
         crate::event::log_initiative_trigger(
             state,

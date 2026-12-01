@@ -16,6 +16,8 @@ use crate::event_history_v1::guard_tests_v1::{
 use crate::rl::{ActionSemanticV1, TerminalClassificationV1};
 use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessionV1};
 use crate::state::GameState;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use sha2::{Digest, Sha256};
 
 fn state_digest(state: &GameState) -> String {
@@ -340,7 +342,8 @@ fn one_event_of_each_kind_changes_no_guarded_result() {
                     .kernel_search_state_mut_for_test_v1()
                     .engine
                     .event_history
-                    .push(sample.clone());
+                    .push(sample.clone())
+                    .defer_crossing_v1();
                 let guarded = outcomes(&session, *action, &checks);
                 let forced = with_scans_forced(|| outcomes(&session, *action, &checks));
                 for (guarded, forced) in guarded.iter().zip(&forced) {
