@@ -511,6 +511,7 @@ fn coexisting_native_combat_menu_routes_before_linked_membership(
         use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
         use crate::twinflame_tyrant_v1::combat;
         let mut coexisting: GameState = serde_json::from_slice(checkpoint).unwrap();
+        let shield = combat_test_shield(hunter, actor);
         let packet = crate::effect::crystal_prevention_v1::ChoiceV1 {
             source: hunter,
             historical_source: None,
@@ -523,12 +524,18 @@ fn coexisting_native_combat_menu_routes_before_linked_membership(
             touched: Vec::new(),
             chooser: actor,
             path: Vec::new(),
-            options: vec![
+            // A shield and multipliers: the packet needs an order, so its
+            // replacement menu offers all `width` options.
+            options: std::iter::once(
+                crate::effect::crystal_prevention_v1::PreventionV1::Replacement(shield.clone()),
+            )
+            .chain(std::iter::repeat_n(
                 crate::effect::crystal_prevention_v1::PreventionV1::Multiplier(
                     AbilitySourceContractV4::capture(&coexisting, hunter),
-                );
-                width
-            ],
+                ),
+                width - 1,
+            ))
+            .collect(),
             remaining_frames: Vec::new(),
             applied_multipliers: Default::default(),
         };
@@ -539,7 +546,7 @@ fn coexisting_native_combat_menu_routes_before_linked_membership(
             selected: Some(0),
             packets: vec![packet],
             outcomes: vec![crate::effect::crystal_prevention_v1::BatchOutcomeV2::Waiting],
-            shields: Vec::new(),
+            shields: vec![shield],
         });
         let coexisting: GameState =
             serde_json::from_slice(&serde_json::to_vec(&coexisting).unwrap()).unwrap();
@@ -609,6 +616,182 @@ fn coexisting_native_combat_menu_routes_before_linked_membership(
                             source,
                         }
                     );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn combat_test_shield(source: ObjectId, actor: PlayerId) -> crate::event::ActiveReplacement {
+    crate::event::ActiveReplacement {
+        id: 90_001,
+        source,
+        kind: crate::event::ReplacementEffectKind::PreventNextDamage {
+            target: crate::state::Target::Player(actor.opponent()),
+            remaining: 1,
+        },
+    }
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn combat_test_packet(
+    source: ObjectId,
+    chooser: PlayerId,
+    options: Vec<crate::effect::crystal_prevention_v1::PreventionV1>,
+) -> crate::effect::crystal_prevention_v1::ChoiceV1 {
+    crate::effect::crystal_prevention_v1::ChoiceV1 {
+        source,
+        historical_source: None,
+        niv_damage_origin_v1: None,
+        batch: None,
+        creature_power: None,
+        target: crate::state::Target::Player(chooser),
+        original_amount: 1,
+        remaining_amount: 1,
+        touched: Vec::new(),
+        chooser,
+        path: Vec::new(),
+        options,
+        remaining_frames: Vec::new(),
+        applied_multipliers: Default::default(),
+    }
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+/// Combat admission equals the menu the saved owner offers, read without
+/// narrowing its width: an index the menu does not hold is refused before
+/// the linked checkpoint's metered authentication, with the world and the
+/// meter unchanged, including at the bound. Offered indices still reach
+/// the metered authentication, which crosses first at the bound.
+#[inline(never)]
+fn unoffered_combat_answers_are_refused_before_authentication(
+    checkpoint: &[u8],
+    actor: PlayerId,
+    hunter: ObjectId,
+) {
+    use crate::effect::crystal_prevention_v1::{BatchOutcomeV2, PreventionV1};
+    use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+    use crate::twinflame_tyrant_v1::combat;
+    let base: GameState = serde_json::from_slice(checkpoint).unwrap();
+    let shield = combat_test_shield(hunter, actor);
+    let shared = PreventionV1::Replacement(shield.clone());
+    let multiplier = PreventionV1::Multiplier(AbilitySourceContractV4::capture(&base, hunter));
+    let owner = |remaining: Vec<usize>,
+                 selected: Option<usize>,
+                 packets: Vec<crate::effect::crystal_prevention_v1::ChoiceV1>| {
+        combat::PendingV38 {
+            publication: 0,
+            latest: 0,
+            remaining,
+            selected,
+            outcomes: vec![BatchOutcomeV2::Waiting; packets.len()],
+            packets,
+            shields: vec![shield.clone()],
+        }
+    };
+    let leading = |options: Vec<PreventionV1>| combat_test_packet(hunter, actor, options);
+    let next = |options: Vec<PreventionV1>| combat_test_packet(hunter, actor.opponent(), options);
+    // (owner, offered indices, unoffered indices)
+    let cases: Vec<(combat::PendingV38, Vec<u16>, Vec<u16>)> = vec![
+        // Allocation: the leading chooser's two packets share the shield;
+        // the third packet belongs to the next chooser and is not offered.
+        (
+            owner(
+                vec![0, 1, 2],
+                None,
+                vec![
+                    leading(vec![shared.clone()]),
+                    leading(vec![shared.clone()]),
+                    next(vec![shared.clone()]),
+                ],
+            ),
+            vec![0, 1],
+            vec![2, 3, u16::MAX],
+        ),
+        // Allocation without a shared shield offers no menu at all.
+        (
+            owner(
+                vec![0, 1],
+                None,
+                vec![
+                    leading(vec![multiplier.clone()]),
+                    next(vec![shared.clone()]),
+                ],
+            ),
+            Vec::new(),
+            vec![0, 1],
+        ),
+        // A selected packet whose options need no order offers no menu.
+        (
+            owner(
+                vec![0],
+                Some(0),
+                vec![leading(vec![multiplier.clone(), multiplier.clone()])],
+            ),
+            Vec::new(),
+            vec![0, 1],
+        ),
+        // A selected packet that does not resolve offers no menu.
+        (
+            owner(vec![0], Some(3), vec![leading(vec![shared.clone()])]),
+            Vec::new(),
+            vec![0, 1],
+        ),
+        // A waiting index that does not resolve offers no menu (no panic).
+        (
+            owner(vec![0, 7], None, vec![leading(vec![shared.clone()])]),
+            Vec::new(),
+            vec![0, 1],
+        ),
+    ];
+    for (pending, offered, unoffered) in cases {
+        let mut coexisting = base.clone();
+        coexisting.engine.twinflame_combat_v38.0 = Some(pending);
+        let coexisting: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&coexisting).unwrap()).unwrap();
+        assert!(crate::linked_aura_operation_v1::has_pending(&coexisting));
+        assert!(combat::native_route(&coexisting));
+        for prior_steps in [0, STEP_BOUND_V1] {
+            let mut at_boundary = coexisting.clone();
+            let mut budget = at_boundary.engine.event_history.step_budget_v1();
+            budget.steps = prior_steps;
+            at_boundary.engine.event_history.set_step_budget_v1(budget);
+            let budget = at_boundary.engine.event_history.step_budget_v1();
+            for index in &unoffered {
+                let mut branch = at_boundary.clone();
+                assert_eq!(
+                    engine::step(&mut branch, Action::ChooseEffectOption(*index)).unwrap_err(),
+                    "answer is outside the current combat menu"
+                );
+                assert_eq!(branch.engine.event_history.step_budget_v1(), budget);
+                assert!(branch.engine.halted.is_none());
+                assert_eq!(branch, at_boundary);
+            }
+            for index in &offered {
+                let mut branch = at_boundary.clone();
+                if prior_steps == 0 {
+                    // The graft is outside the checkpoint's captured world,
+                    // so the metered authentication refuses it unchanged.
+                    assert!(engine::step(&mut branch, Action::ChooseEffectOption(*index)).is_err());
+                    assert_eq!(steps_since_decision_v1(&branch), 0);
+                    assert_eq!(branch, at_boundary);
+                } else {
+                    engine::step(&mut branch, Action::ChooseEffectOption(*index)).unwrap();
+                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                    assert!(matches!(
+                        branch.engine.halted,
+                        Some((engine::UnsupportedMechanic::StepBoundExceeded, _))
+                    ));
                 }
             }
         }
@@ -798,6 +981,18 @@ fn step_bound_coexisting_native_combat_menu_routes_before_linked_membership() {
             hunter,
             host,
         );
+    }
+}
+
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn step_bound_unoffered_combat_answers_are_refused_before_authentication() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (_, checkpoint, _, _, _, hunter) = typed_copied_banishing_checkpoint(actor);
+        unoffered_combat_answers_are_refused_before_authentication(&checkpoint, actor, hunter);
     }
 }
 

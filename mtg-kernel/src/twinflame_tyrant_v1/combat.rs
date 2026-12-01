@@ -351,25 +351,36 @@ pub(crate) fn has_pending(state: &GameState) -> bool {
 pub(crate) fn native_route(state: &GameState) -> bool {
     has_pending(state) && !crate::drake_hatcher_v1::custody::relevant(state)
 }
-/// Read the saved owner without building a decision or narrowing a menu
-/// length. Admission is bounded by the saved width (a replacement packet's
-/// options, else the packets still waiting); `answer` applies the exact menu
-/// after authentication. An index a malformed owner cannot resolve stays
-/// admitted, so the authentication that follows refuses the owner itself.
+/// The width of the menu `decision_for` offers for this saved owner, read
+/// without building a decision or narrowing the width to `u16`. `None` when
+/// the owner offers no menu, including when a saved packet index does not
+/// resolve (such an owner exposes nothing, so nothing can answer it).
+fn offered_width(p: &PendingV38) -> Option<usize> {
+    if p.remaining.iter().any(|at| *at >= p.packets.len()) {
+        return None;
+    }
+    let width = match p.selected {
+        Some(at) => {
+            let packet = p.packets.get(at)?;
+            needs_order(packet).then_some(packet.options.len())?
+        }
+        None => allocation_choices(p).len(),
+    };
+    (width > 0).then_some(width)
+}
+/// Admission equals the menu `decision_for` would offer from the saved
+/// owner: the selected packet's replacement options only when they need an
+/// order, else the leading chooser's group only when it shares a shield.
+/// Read-only and width-exact, so an unoffered index is refused before the
+/// checkpoint authentication that may charge the meter; `answer` still
+/// applies the exact menu after authentication.
 pub(crate) fn saved_menu_offers(state: &GameState, action: &Action) -> bool {
     let (Some(pending), Action::ChooseEffectOption(index)) =
         (state.engine.twinflame_combat_v38.0.as_ref(), action)
     else {
         return false;
     };
-    let index = usize::from(*index);
-    match pending.selected {
-        Some(at) => pending
-            .packets
-            .get(at)
-            .is_none_or(|packet| index < packet.options.len()),
-        None => index < pending.remaining.len(),
-    }
+    offered_width(pending).is_some_and(|width| usize::from(*index) < width)
 }
 pub(crate) fn shield_is_owned(state: &GameState, replacement: &ActiveReplacement) -> bool {
     state
@@ -615,8 +626,38 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
     }
     Ok(())
 }
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+thread_local! {
+    static DRIVE_MENUS_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Menus the combat driver began to size since the last call (tests only).
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+pub(crate) fn take_drive_menus_v1() -> u64 {
+    DRIVE_MENUS_V1.with(|count| count.replace(0))
+}
 fn drive(state: &mut GameState) -> Result<(), String> {
     while let Some(pending) = state.engine.twinflame_combat_v38.0.as_ref() {
+        // The publication or answer append (or the commit it completed) may
+        // already be past the bound. Settle that before sizing a menu.
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            crate::step_bound_v1::record_overrun_v1(state);
+            break; // The next driver boundary returns the recorded halt.
+        }
+        #[cfg(all(
+            test,
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        ))]
+        DRIVE_MENUS_V1.with(|count| count.set(count.get() + 1));
         if decision_for(pending)?.is_some() {
             break;
         }

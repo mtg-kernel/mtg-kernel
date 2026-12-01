@@ -548,6 +548,110 @@ mod future_printed {
         feature = "limited-fdn-fixtures",
         not(feature = "standard-magezero-fixtures")
     ))]
+    fn step_bound_combat_answer_settles_its_crossing_before_sizing_the_next_menu_both_seats() {
+        use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready(actor);
+            let tyrant = cast(&mut state, actor);
+            let dragon = put(&mut state, actor, "Shivan Dragon", Zone::Battlefield);
+            for source in [tyrant, dragon] {
+                state.objects.get_mut(source).summoning_sick = false;
+                state.objects.get_mut(source).v4.lifelink_keyword_counters = 1;
+            }
+            state
+                .engine
+                .active_replacements
+                .push(event::ActiveReplacement {
+                    id: 90_050,
+                    source: dragon,
+                    kind: event::ReplacementEffectKind::PreventNextDamage {
+                        target: Target::Player(actor.opponent()),
+                        remaining: 3,
+                    },
+                });
+            for _ in 0..24 {
+                let decision = engine::advance_until_decision(&mut state);
+                if matches!(decision, Decision::DeclareAttackers { .. }) {
+                    break;
+                }
+                engine::step(&mut state, Action::Pass).unwrap();
+            }
+            engine::step(&mut state, Action::DeclareAttackers(vec![tyrant, dragon])).unwrap();
+            for _ in 0..24 {
+                let decision = engine::advance_until_decision(&mut state);
+                if combat::has_pending(&state) {
+                    break;
+                }
+                if matches!(decision, Decision::DeclareBlockers { .. }) {
+                    engine::step(&mut state, Action::DeclareBlockers(Vec::new())).unwrap();
+                } else {
+                    engine::step(&mut state, Action::Pass).unwrap();
+                }
+            }
+            // The real allocation menu of the shared shield.
+            assert!(matches!(
+                combat::decision(&state).unwrap(),
+                Some(Decision::ChooseEffectOption {
+                    option_count: 2,
+                    ..
+                })
+            ));
+            let answer = Action::ChooseEffectOption(0);
+            let mut control = state.clone();
+            combat::take_drive_menus_v1();
+            engine::step(&mut control, answer.clone()).unwrap();
+            assert_eq!(combat::take_drive_menus_v1(), 1);
+            assert!(control.engine.halted.is_none());
+            let answer_steps = steps_since_decision_v1(&control);
+            assert!((1..STEP_BOUND_V1).contains(&answer_steps));
+            for prior_steps in [
+                STEP_BOUND_V1 - answer_steps,
+                STEP_BOUND_V1 + 1 - answer_steps,
+                STEP_BOUND_V1,
+            ] {
+                let mut branch = state.clone();
+                let mut budget = branch.engine.event_history.step_budget_v1();
+                budget.steps = prior_steps;
+                branch.engine.event_history.set_step_budget_v1(budget);
+                engine::step(&mut branch, answer.clone()).unwrap();
+                if prior_steps + answer_steps == STEP_BOUND_V1 {
+                    assert_eq!(combat::take_drive_menus_v1(), 1);
+                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1);
+                    assert!(branch.engine.halted.is_none());
+                    assert_eq!(branch, control);
+                    continue;
+                }
+                // The answer's append crossed: the driver settles before it
+                // sizes the selected packet's replacement menu.
+                assert_eq!(combat::take_drive_menus_v1(), 0);
+                if prior_steps + answer_steps == STEP_BOUND_V1 + 1 {
+                    assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                }
+                let source = branch
+                    .engine
+                    .event_history
+                    .step_budget_v1()
+                    .halt_source
+                    .expect("crossing records its halt");
+                assert_eq!(
+                    branch.engine.halted,
+                    Some((engine::UnsupportedMechanic::StepBoundExceeded, source))
+                );
+                assert_eq!(
+                    engine::advance_until_decision(&mut branch),
+                    Decision::Halted {
+                        mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                        source,
+                    }
+                );
+            }
+        }
+    }
+    #[test]
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
     fn actual_combat_shared_player_shield_orders_packets_before_simultaneous_damage_both_seats() {
         use crate::effect::crystal_prevention_v1::PreventionV1;
         for actor in [PlayerId::P0, PlayerId::P1] {
