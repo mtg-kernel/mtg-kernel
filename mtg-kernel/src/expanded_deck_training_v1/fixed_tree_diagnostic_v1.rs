@@ -40,6 +40,8 @@ use crate::native_training_phase_diagnostic_v1::NativeTrainingPhaseV1;
 #[cfg(feature = "gpu-exact-v1")]
 mod archived_pool_v1;
 #[cfg(feature = "gpu-exact-v1")]
+mod resident_chain_v1;
+#[cfg(feature = "gpu-exact-v1")]
 pub use archived_pool_v1::{diagnose_archive_pool_v1, ArchivePoolPlanV1};
 
 /// The relative difference's default floor. Adam's epsilon is 1e-8; a

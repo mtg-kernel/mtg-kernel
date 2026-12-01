@@ -661,6 +661,46 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
     /// the gradient's terms are added differs from
     /// `train_step_gae_feature_transfer_profiled_dims_v1` with the sequential
     /// backward; the loss, the gauge evidence, Adam and the commit are its.
+    /// The arithmetic-v2 step as the update executors run it: on the
+    /// resident batched GPU device when one is installed (E4 M1,
+    /// `batched_gpu_step_v1`), otherwise this CPU v2 step. The same bits
+    /// either way; the choice is execution only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn train_step_gae_feature_transfer_arithmetic_v2_v1(
+        &mut self,
+        generation: crate::sideboard_play_policy_v1::FreshLineageGenerationV1,
+        groups: &[NativePolicyPhysicalDecisionV1<'_>],
+        value_targets: &[f32],
+        advantages: &[f32],
+        value_coefficient: f32,
+        learning_rate: f32,
+        workers: usize,
+        recorder: &mut NativeTrainingPhaseRecorderV1<'_>,
+    ) -> Result<NativePolicyTrainStepResultV1, NativePolicyTrainErrorV1> {
+        #[cfg(feature = "gpu-exact-v1")]
+        return self.train_step_gae_feature_transfer_arithmetic_v2_routed_dims_v1(
+            generation,
+            groups,
+            value_targets,
+            advantages,
+            value_coefficient,
+            learning_rate,
+            workers,
+            recorder,
+        );
+        #[cfg(not(feature = "gpu-exact-v1"))]
+        return self.train_step_gae_feature_transfer_fixed_tree_dims_v1(
+            generation,
+            groups,
+            value_targets,
+            advantages,
+            value_coefficient,
+            learning_rate,
+            workers,
+            recorder,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn train_step_gae_feature_transfer_fixed_tree_dims_v1(
         &mut self,

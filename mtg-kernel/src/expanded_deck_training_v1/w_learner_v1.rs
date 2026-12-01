@@ -792,10 +792,14 @@ pub(super) fn execute_w_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         episodes.len(),
         groups.len()
     );
+    #[cfg(feature = "gpu-exact-v1")]
+    if backward_execution.is_fixed_tree_v1() {
+        super::begin_resident_update_v1(&source, state.adam_step_v1(), &before)?;
+    }
     let learner_started = std::time::Instant::now();
     let learner_workers = preparation_workers.unwrap_or(1);
     let step = if backward_execution.is_fixed_tree_v1() {
-        state.train_step_gae_feature_transfer_fixed_tree_dims_v1(
+        state.train_step_gae_feature_transfer_arithmetic_v2_v1(
             FreshLineageGenerationV1::V4,
             &groups,
             &gae.value_targets,
@@ -916,7 +920,15 @@ pub(super) fn execute_w_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     }
     result["checkpoint_io_seconds"] = json!(checkpoint_started.elapsed().as_secs_f64());
     result["update_elapsed_seconds"] = json!(started.elapsed().as_secs_f64());
+    #[cfg(feature = "gpu-exact-v1")]
+    super::resident_commit_point_v1("before-marker")?;
     publish_json(&output_directory, "update.json", &result)?;
+    #[cfg(feature = "gpu-exact-v1")]
+    if backward_execution.is_fixed_tree_v1() {
+        super::resident_commit_point_v1("before-promotion")?;
+        super::promote_resident_v1(&state.tensors_dims_v1().map_err(err)?, &after);
+        super::resident_commit_point_v1("after-marker")?;
+    }
     Ok(result)
 }
 

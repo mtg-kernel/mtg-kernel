@@ -6011,6 +6011,10 @@ fn execute_update_inner_v1(
             },
         );
     }
+    #[cfg(feature = "gpu-exact-v1")]
+    if backward_execution.is_fixed_tree_v1() {
+        begin_resident_update_v1(&source, state.adam_step_v1(), &before)?;
+    }
     let learner_started = std::time::Instant::now();
     // In-memory diagnostics are opt-in and never enter model/checkpoint bits.
     let profile_gae = std::env::var_os("MTG_KERNEL_PROFILE_GAE_V1").is_some();
@@ -6308,7 +6312,7 @@ fn execute_update_inner_v1(
                 // Opt-in: the plain update with the gradient reduced in fixed
                 // chunks and a fixed tree, on the preparation workers.
                 (ExpandedUpdateBackendV1::Cpu, _) if backward_execution.is_fixed_tree_v1() => state
-                    .train_step_gae_feature_transfer_fixed_tree_dims_v1(
+                    .train_step_gae_feature_transfer_arithmetic_v2_v1(
                         generation,
                         &groups,
                         &gae.value_targets,
@@ -6857,8 +6861,92 @@ fn execute_update_inner_v1(
     if take_crash_point_for_test_v1() {
         return Err("crash point: the checkpoint is published, update.json is not".into());
     }
+    #[cfg(feature = "gpu-exact-v1")]
+    resident_commit_point_v1("before-marker")?;
     publish_json(&output_directory, "update.json", &result)?;
+    #[cfg(feature = "gpu-exact-v1")]
+    if backward_execution.is_fixed_tree_v1() {
+        resident_commit_point_v1("before-promotion")?;
+        promote_resident_v1(&restored.tensors_v1().map_err(err)?, &after);
+        resident_commit_point_v1("after-marker")?;
+    }
     Ok(result)
+}
+
+// ------------------------------------------------ resident GPU update (E4 M1)
+
+/// Names the host's predecessor to the resident batched device before an
+/// arithmetic-v2 update (`--gpu-batched-v2-resident`). Execution only: no
+/// receipt, checkpoint or update record changes.
+#[cfg(feature = "gpu-exact-v1")]
+pub(crate) fn begin_resident_update_v1(
+    source: &ExpandedModelSourceV1,
+    adam_step: u64,
+    state_sha256: &str,
+) -> Result<(), String> {
+    use crate::gpu_exact_v1::batched_v2;
+    if !batched_v2::resident_installed() {
+        return Ok(());
+    }
+    let wide = source
+        .w_learner
+        .as_ref()
+        .map_or("", |w| w.initial.sha256.as_str());
+    let lineage = batched_v2::lineage_sha256_v1(&[
+        &source.play_import.sha256,
+        &source.feature_transfer.expected_feature_contract_digest,
+        &source.feature_transfer.expected_feature_encoding_digest,
+        wide,
+    ]);
+    batched_v2::begin_update_v1(batched_v2::ExpectedPredecessorV2 {
+        lineage_sha256: lineage,
+        adam_step,
+        state_sha256: state_sha256.to_owned(),
+    })
+}
+
+/// A commit point of a resident update, where the fault cases
+/// `fail-POINT` (the update returns an error) and `exit-POINT` (the process
+/// ends at once) apply. Points: `before-marker` (checkpoint durable and read
+/// back, `update.json` not yet published), `before-promotion` (`update.json`
+/// durable, the device not yet promoted) and `after-marker` (promoted).
+#[cfg(feature = "gpu-exact-v1")]
+pub(crate) fn resident_commit_point_v1(point: &str) -> Result<(), String> {
+    use crate::gpu_exact_v1::batched_v2;
+    if !batched_v2::resident_installed() {
+        return Ok(());
+    }
+    if batched_v2::fault_v1(&format!("exit-{point}")) {
+        batched_v2::resident_event_v1("process-exit", serde_json::json!({"point": point}));
+        std::process::exit(86);
+    }
+    if batched_v2::fault_v1(&format!("fail-{point}")) {
+        return Err(format!("fault case: the update stopped {point}"));
+    }
+    Ok(())
+}
+
+/// Promotes the resident device's candidate to the committed state, after
+/// the durable marker. A failed promotion invalidates the device (the next
+/// update reloads from this checkpoint); the committed update stands.
+#[cfg(feature = "gpu-exact-v1")]
+pub(crate) fn promote_resident_v1(
+    tensors: &crate::native_policy_train_step_v1::TrainTensorsV1<'_>,
+    state_sha256: &str,
+) {
+    use crate::gpu_exact_v1::batched_v2;
+    if !batched_v2::resident_installed() {
+        return;
+    }
+    fn section<'a>(tensors: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'a>]) -> Vec<&'a [f32]> {
+        tensors.iter().map(|t| t.values).collect()
+    }
+    let parameters = section(&tensors.parameters);
+    let first = section(&tensors.first_moments);
+    let second = section(&tensors.second_moments);
+    if let Err(error) = batched_v2::promote_v1(state_sha256, [&parameters, &first, &second]) {
+        batched_v2::resident_event_v1("promotion-failed", serde_json::json!({"error": error}));
+    }
 }
 
 #[cfg(test)]

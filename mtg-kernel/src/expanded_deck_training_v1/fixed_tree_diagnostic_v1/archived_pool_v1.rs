@@ -133,6 +133,13 @@ thread_local! {
     static ARCHIVE_CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
 }
 
+/// The native portable-only pool mode (E4 M1, lead decision 1): the two
+/// platform-math recomputes (each update's v1 successor and the pooled v1
+/// companion witnesses) are skipped. Never v1 evidence.
+pub(super) fn portable_only_v1() -> bool {
+    std::env::var_os("MTG_ARCHIVED_PORTABLE_ONLY").is_some()
+}
+
 pub(super) fn active_v1() -> bool {
     ARCHIVE_CAPTURE.with_borrow(|capture| capture.is_some())
 }
@@ -167,21 +174,26 @@ pub(super) fn capture_v1(
             groups.len() == value_targets.len() && groups.len() == advantages.len(),
             "archived target dimensions differ",
         )?;
-        let (_, successor, _, _) = step_v1(
-            ModeV1::Sequential,
-            threads,
-            state,
-            generation,
-            groups,
-            value_targets,
-            advantages,
-            value_coefficient,
-            learning_rate,
-        )?;
-        ensure(
-            hex(&successor.state_sha256_v1().map_err(err)?) == after,
-            "archived CPU v1 successor differs",
-        )?;
+        // E4 M1 native portable-only mode (MTG_ARCHIVED_PORTABLE_ONLY=1,
+        // lead decision 1): the platform-math v1 successor recompute is
+        // skipped, as the report records; every content pin still holds.
+        if !portable_only_v1() {
+            let (_, successor, _, _) = step_v1(
+                ModeV1::Sequential,
+                threads,
+                state,
+                generation,
+                groups,
+                value_targets,
+                advantages,
+                value_coefficient,
+                learning_rate,
+            )?;
+            ensure(
+                hex(&successor.state_sha256_v1().map_err(err)?) == after,
+                "archived CPU v1 successor differs",
+            )?;
+        }
         if let Some(anchor) = &capture.anchor {
             ensure(
                 anchor.value_coefficient.to_bits() == value_coefficient.to_bits()
@@ -351,6 +363,39 @@ pub fn diagnose_archive_pool_v1(
         // Set the CPU reference arithmetic on the copy only. The pinned
         // encoded container has already passed its original version check.
         wide.set_training_math_dims_v1(TrainingMathV1::PlatformLibm);
+        if let Some(updates) = super::resident_chain_v1::requested_v1()? {
+            use crate::expanded_deck_training_v1::w_learner_v1::{decode_w_state_v1, encode_w_state_v1};
+            let encode = |after: &crate::native_policy_train_step_v1::NativePolicyValueTrainStateWideV1| encode_w_state_v1(after);
+            let decode = |bytes: &[u8]| -> Result<(String, u64, [Vec<Vec<f32>>; 3]), String> {
+                let state = decode_w_state_v1(bytes)?;
+                let tensors = state.tensors_dims_v1().map_err(err)?;
+                let part = |p: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
+                    p.iter().map(|t| t.values.to_vec()).collect::<Vec<_>>()
+                };
+                Ok((
+                    hex(&state.state_sha256_dims_v1().map_err(err)?),
+                    state.adam_step_dims_v1(),
+                    [part(&tensors.parameters), part(&tensors.first_moments), part(&tensors.second_moments)],
+                ))
+            };
+            let mut report = super::resident_chain_v1::run_v1(
+                updates,
+                &wide,
+                anchor.generation,
+                &archived_groups,
+                &value_targets,
+                &advantages,
+                anchor.value_coefficient,
+                anchor.learning_rate,
+                options.threads.unwrap_or(1),
+                super::resident_chain_v1::ChainCodecV1 { name: "w128-container", encode: &encode, decode: &decode },
+            )?;
+            report["platform_math_recompute"] = serde_json::json!(if portable_only_v1() { "skipped" } else { "performed" });
+            report["source_tapes"] = serde_json::json!(tape_results);
+            report["episodes"] = serde_json::json!(plan.episodes);
+            report["hidden_width"] = serde_json::json!(128);
+            return Ok(report);
+        }
         let encode_wide = |after: &crate::native_policy_train_step_v1::NativePolicyValueTrainStateWideV1|
          -> Result<Value, String> {
             let bytes = crate::expanded_deck_training_v1::w_learner_v1::encode_w_state_v1(after)?;
@@ -395,6 +440,46 @@ pub fn diagnose_archive_pool_v1(
         });
         report
     } else {
+        if let Some(updates) = super::resident_chain_v1::requested_v1()? {
+            let pin = predecessor_checkpoint.clone().ok_or("the first archived update has no checkpoint")?;
+            let (record, predecessor) = predecessor_encodings_v1(&pin)?;
+            ensure(
+                record.state_sha256 == anchor.before_state_sha256,
+                "predecessor checkpoint is not the pooled predecessor",
+            )?;
+            let encode = |after: &NativePolicyValueTrainStateV1| -> Result<Vec<u8>, String> {
+                serde_json::to_vec(&successor_record_v1(&record, after)?).map_err(err)
+            };
+            let decode = |bytes: &[u8]| -> Result<(String, u64, [Vec<Vec<f32>>; 3]), String> {
+                let read: ExpandedCheckpointV1 = serde_json::from_slice(bytes).map_err(err)?;
+                let part = |p: &[ParameterBitsV1]| {
+                    p.iter().map(|t| t.values.iter().map(|&b| f32::from_bits(b)).collect()).collect::<Vec<Vec<f32>>>()
+                };
+                Ok((
+                    read.state_sha256.clone(),
+                    read.adam_step,
+                    [part(&read.parameters), part(&read.first_moments), part(&read.second_moments)],
+                ))
+            };
+            let mut report = super::resident_chain_v1::run_v1(
+                updates,
+                &anchor.state,
+                anchor.generation,
+                &archived_groups,
+                &value_targets,
+                &advantages,
+                anchor.value_coefficient,
+                anchor.learning_rate,
+                options.threads.unwrap_or(1),
+                super::resident_chain_v1::ChainCodecV1 { name: "v1-json-record", encode: &encode, decode: &decode },
+            )?;
+            report["predecessor_encodings"] = predecessor;
+            report["platform_math_recompute"] = serde_json::json!(if portable_only_v1() { "skipped" } else { "performed" });
+            report["source_tapes"] = serde_json::json!(tape_results);
+            report["episodes"] = serde_json::json!(plan.episodes);
+            report["hidden_width"] = serde_json::json!(64);
+            return Ok(report);
+        }
         let v1_expected =
             (plan.updates.len() == 1).then(|| plan.updates[0].after_state_sha256.clone());
         let (record, predecessor) = if encodings {
@@ -440,6 +525,7 @@ pub fn diagnose_archive_pool_v1(
     };
     result["source_tapes"] = serde_json::json!(tape_results);
     result["pooled_common_predecessor"] = serde_json::json!(plan.updates.len() > 1);
+    result["platform_math_recompute"] = serde_json::json!(if portable_only_v1() { "skipped" } else { "performed" });
     Ok(result)
 }
 
@@ -492,24 +578,7 @@ fn successor_encodings_v1(
     after: &NativePolicyValueTrainStateV1,
 ) -> Result<Value, String> {
     use crate::expanded_deck_training_v1::checkpoint_container_v1 as container;
-    let tensors = after.tensors_dims_v1().map_err(err)?;
-    let bits = |part: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
-        part.iter()
-            .map(|tensor| ParameterBitsV1 {
-                name: tensor.name.to_owned(),
-                shape: tensor.shape.clone(),
-                values: tensor.values.iter().map(|value| value.to_bits()).collect(),
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut successor = record.clone();
-    successor.parameters = bits(&tensors.parameters);
-    successor.first_moments = bits(&tensors.first_moments);
-    successor.second_moments = bits(&tensors.second_moments);
-    successor.adam_step = tensors.adam_step;
-    successor.scorer_bias_anchor_bits = tensors.scorer_bias_anchor_bits;
-    successor.state_sha256 = hex(&after.state_sha256_dims_v1().map_err(err)?);
-    successor.training_math = after.training_math_dims_v1();
+    let successor = successor_record_v1(record, after)?;
     let json = serde_json::to_vec(&successor).map_err(err)?;
     let packed = container::encode_v1(&successor)?;
     ensure(
@@ -529,6 +598,33 @@ fn successor_encodings_v1(
     }))
 }
 
+/// The predecessor's record with the successor's tensors, Adam step,
+/// anchor, state digest and math.
+fn successor_record_v1(
+    record: &ExpandedCheckpointV1,
+    after: &NativePolicyValueTrainStateV1,
+) -> Result<ExpandedCheckpointV1, String> {
+    let tensors = after.tensors_dims_v1().map_err(err)?;
+    let bits = |part: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
+        part.iter()
+            .map(|tensor| ParameterBitsV1 {
+                name: tensor.name.to_owned(),
+                shape: tensor.shape.clone(),
+                values: tensor.values.iter().map(|value| value.to_bits()).collect(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut successor = record.clone();
+    successor.parameters = bits(&tensors.parameters);
+    successor.first_moments = bits(&tensors.first_moments);
+    successor.second_moments = bits(&tensors.second_moments);
+    successor.adam_step = tensors.adam_step;
+    successor.scorer_bias_anchor_bits = tensors.scorer_bias_anchor_bits;
+    successor.state_sha256 = hex(&after.state_sha256_dims_v1().map_err(err)?);
+    successor.training_math = after.training_math_dims_v1();
+    Ok(successor)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn time_pooled_v1<D: NetDimsV1>(
     state: &NativePolicyValueTrainStateDimsV1<D>,
@@ -546,8 +642,7 @@ fn time_pooled_v1<D: NetDimsV1>(
 where
     D::Net: ArchiveScorerV1,
 {
-    let common_v1 = expected
-        .is_none()
+    let common_v1 = (expected.is_none() && !portable_only_v1())
         .then(|| {
             score_witnesses_v1(
                 state,

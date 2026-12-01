@@ -91,7 +91,7 @@ fn run() -> Result<(), String> {
     }
     let usage = concat!(
         "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] ",
-        "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL | --gpu-arithmetic-v2 ORDINAL] ",
+        "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL | --gpu-arithmetic-v2 ORDINAL | --gpu-batched-v2-resident ORDINAL] ",
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] ",
         "| CONFIG.json --follow SPOOL [--follow-driver-lock]"
     );
@@ -101,6 +101,7 @@ fn run() -> Result<(), String> {
     let mut gpu_inference: Option<usize> = None;
     let mut gpu_latency_us: Option<u64> = None;
     let mut arithmetic_device = None;
+    let mut resident_device: Option<usize> = None;
     let mut gpu_learner: Option<usize> = None;
     let mut gpu_kernels: Option<String> = None;
     let mut gpu_wait: Option<String> = None;
@@ -131,6 +132,9 @@ fn run() -> Result<(), String> {
             }
             Some("--gpu-arithmetic-v2") if arithmetic_device.is_none() => {
                 arithmetic_device = Some(number(args.next(), "GPU ordinal")? as usize);
+            }
+            Some("--gpu-batched-v2-resident") if resident_device.is_none() => {
+                resident_device = Some(number(args.next(), "GPU ordinal")? as usize);
             }
             Some("--gpu-exact-learner") if gpu_learner.is_none() => {
                 gpu_learner = Some(number(args.next(), "GPU ordinal")? as usize);
@@ -165,6 +169,7 @@ fn run() -> Result<(), String> {
             || gpu_inference.is_some()
             || gpu_learner.is_some()
             || arithmetic_device.is_some()
+            || resident_device.is_some()
             || gpu_latency_us.is_some()
             || gpu_kernels.is_some()
             || gpu_wait.is_some()
@@ -208,6 +213,25 @@ fn run() -> Result<(), String> {
     }
     if gpu_learner.is_some() && config.update_backward_execution.is_fixed_tree_v1() {
         return Err("--gpu-exact-learner requires sequential learner arithmetic".into());
+    }
+    // E4 M1: the resident batched learner gives the CPU v2 step's bits, so
+    // like the other backends it is an execution option outside the run
+    // identity. Its records go to stderr (and MTG_GPU_BATCHED_RESIDENT_LOG).
+    if let Some(ordinal) = resident_device {
+        if !config.update_backward_execution.is_fixed_tree_v1()
+            || gpu_learner.is_some()
+            || arithmetic_device.is_some()
+            || follow.is_some()
+        {
+            return Err("--gpu-batched-v2-resident requires update_backward_execution=arithmetic_v2 and exclusive learner selection".into());
+        }
+        config.validate_v1()?;
+        #[cfg(feature = "gpu-exact-v1")]
+        mtg_kernel::gpu_exact_v1::install_batched_v2_resident(ordinal)?;
+        #[cfg(not(feature = "gpu-exact-v1"))]
+        return Err(format!(
+            "--gpu-batched-v2-resident {ordinal} needs a build with gpu-exact-v1"
+        ));
     }
     if let Some(spool) = follow {
         return follow_mode(config, &spool, follow_driver_lock);
@@ -364,12 +388,13 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     };
     use mtg_kernel::expanded_deck_training_v1::ExpandedTrainingCommandV1;
     let usage = "usage: native_expanded_training_run_v1 --fixed-tree-diagnostic \
-                 ABS_UPDATE_COMMAND.json [--threads N] [--repeats N] [--relative-floor X] [--gpu-arithmetic-v2 ORDINAL] [--gpu-batched-v2 ORDINAL]";
+                 ABS_UPDATE_COMMAND.json [--threads N] [--repeats N] [--relative-floor X] [--gpu-arithmetic-v2 ORDINAL] [--gpu-batched-v2 ORDINAL] [--gpu-batched-v2-resident ORDINAL]";
     let mut args = std::env::args_os().skip(2);
     let path = PathBuf::from(args.next().ok_or(usage)?);
     let mut options = FixedTreeDiagnosticOptionsV1::default();
     let mut ordinal = None;
     let mut batched = None;
+    let mut resident: Option<usize> = None;
     let mut seen = [false; 5];
     while let Some(flag) = args.next() {
         let value = args
@@ -382,6 +407,7 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
             Some("--relative-floor") => (2, "--relative-floor"),
             Some("--gpu-arithmetic-v2") => (3, "--gpu-arithmetic-v2"),
             Some("--gpu-batched-v2") => (4, "--gpu-batched-v2"),
+            Some("--gpu-batched-v2-resident") => (5, "--gpu-batched-v2-resident"),
             _ => return Err(format!("unknown option; {usage}")),
         };
         if std::mem::replace(&mut seen[index], true) {
@@ -409,6 +435,13 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
             }
             4 => {
                 batched = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|error| format!("{name}: {error}"))?,
+                );
+            }
+            5 => {
+                resident = Some(
                     value
                         .parse::<usize>()
                         .map_err(|error| format!("{name}: {error}"))?,
@@ -442,14 +475,20 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
         {
             use mtg_kernel::expanded_deck_training_v1::fixed_tree_diagnostic_v1::diagnose_archive_pool_v1;
             let plan = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-            if ordinal.is_none() && batched.is_none() {
+            if ordinal.is_none() && batched.is_none() && resident.is_none() {
                 return Err("archived pool needs an explicit GPU ordinal".into());
+            }
+            if batched.is_some() && resident.is_some() {
+                return Err("--gpu-batched-v2 and --gpu-batched-v2-resident are exclusive".into());
             }
             if let Some(ordinal) = ordinal {
                 install_arithmetic_device(ordinal)?;
             }
             if let Some(ordinal) = batched {
                 mtg_kernel::gpu_exact_v1::install_batched_v2(ordinal)?;
+            }
+            if let Some(ordinal) = resident {
+                mtg_kernel::gpu_exact_v1::install_batched_v2_resident(ordinal)?;
             }
             let result = diagnose_archive_pool_v1(plan, options)?;
             println!(

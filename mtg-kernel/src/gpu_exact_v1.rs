@@ -76,6 +76,18 @@ pub fn install_batched_v2(ordinal: usize) -> Result<(), String> {
     batched_v2::install(ordinal)
 }
 
+/// Opens device `ordinal` for resident batched updates (E4 M1): the
+/// training run's arithmetic-v2 updates then run on it, with θ, m and v
+/// resident between updates. Execution only.
+pub fn install_batched_v2_resident(ordinal: usize) -> Result<(), String> {
+    batched_v2::install_resident(ordinal)
+}
+
+/// The resident learner's log and counters (stderr and sidecar only).
+pub fn batched_v2_resident_record() -> Option<serde_json::Value> {
+    batched_v2::resident_record_v1()
+}
+
 /// The batched learner's device identity, programs and counters.
 pub fn batched_v2_receipt() -> Option<serde_json::Value> {
     batched_v2::receipt()

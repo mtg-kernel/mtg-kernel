@@ -47,6 +47,16 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use timing::Phase;
 
+mod device_loss;
+mod resident;
+pub(crate) use device_loss::{loss_placement_v1, DeviceChunkV2, DeviceLossInputsV2, LossPlacementV2};
+#[cfg(test)]
+pub(crate) use resident::{alter_resident_for_test, log_for_test, set_fault_for_test, ResidentLogV2};
+pub(crate) use resident::{
+    begin_update_v1, event as resident_event_v1, fault_v1, install_resident, invalidate_v1,
+    lineage_sha256_v1, promote_v1, resident_installed, resident_record_v1, ExpectedPredecessorV2,
+};
+
 /// Rows per leaf: the arithmetic-v2 contract's constant.
 pub(crate) const LEAF: usize = 64;
 const SOURCE: &str = include_str!("batched_v2.cu");
@@ -232,6 +242,57 @@ struct ProgramV2 {
     program_sha256: String,
     ptx_sha256: String,
     compile_seconds: f64,
+    /// `ptx-jit` (M0: NVRTC PTX, the driver compiles it at load) or
+    /// `cubin` (E4 M1: NVRTC compiles to the device's SASS; no driver JIT).
+    code: &'static str,
+    /// The loaded SASS image's SHA-256 (cubin mode).
+    cubin_sha256: Option<String>,
+    load_seconds: f64,
+}
+
+/// The device-code path (`MTG_GPU_BATCHED_CODE`): `ptx` (default, M0) or
+/// `cubin`.
+pub(crate) fn code_mode_v1() -> Result<&'static str, String> {
+    match std::env::var("MTG_GPU_BATCHED_CODE").as_deref() {
+        Err(_) | Ok("ptx") => Ok("ptx-jit"),
+        Ok("cubin") => Ok("cubin"),
+        Ok(other) => Err(format!("MTG_GPU_BATCHED_CODE must be ptx or cubin, not {other}")),
+    }
+}
+
+/// NVRTC straight to the SASS of `cc` (a CUBIN), with `options` after the
+/// architecture. The image and its log on failure.
+pub(crate) fn nvrtc_cubin_v1(source: &str, name: &str, cc: (i32, i32), options: &[&str]) -> Result<Vec<u8>, String> {
+    use cudarc::nvrtc::{result as nv, sys as nvsys};
+    let src = std::ffi::CString::new(source).map_err(|_| "source has a NUL byte")?;
+    let cname = std::ffi::CString::new(name).map_err(|_| "name has a NUL byte")?;
+    let prog = nv::create_program(&src, Some(&cname)).map_err(|e| format!("nvrtc create: {e:?}"))?;
+    let mut all = vec![format!("--gpu-architecture=sm_{}{}", cc.0, cc.1)];
+    all.extend(options.iter().map(|o| (*o).to_owned()));
+    // SAFETY: a live program; options outlive the call.
+    let compiled = unsafe { nv::compile_program(prog, &all) };
+    let result = (|| -> Result<Vec<u8>, String> {
+        if let Err(error) = compiled {
+            // SAFETY: as above.
+            let log = unsafe { nv::get_program_log(prog) }.unwrap_or_default();
+            let log: Vec<u8> = log.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+            return Err(format!("nvrtc cubin {name}: {error:?} {}", String::from_utf8_lossy(&log)));
+        }
+        let mut size = 0usize;
+        // SAFETY: valid program and out pointer.
+        unsafe { nvsys::nvrtcGetCUBINSize(prog, &mut size) }
+            .result()
+            .map_err(|e| format!("nvrtc cubin size: {e:?}"))?;
+        let mut image = vec![0u8; size];
+        // SAFETY: `image` holds `size` bytes.
+        unsafe { nvsys::nvrtcGetCUBIN(prog, image.as_mut_ptr().cast()) }
+            .result()
+            .map_err(|e| format!("nvrtc cubin: {e:?}"))?;
+        Ok(image)
+    })();
+    // SAFETY: the program is not used again.
+    let _ = unsafe { nv::destroy_program(prog) };
+    result
 }
 
 const COMPILE_OPTIONS: [&str; 4] = [
@@ -269,7 +330,17 @@ fn compile_program(
     )
     .map_err(|e| format!("batched v2 NVRTC (hidden {hidden}): {e:?}"))?;
     let ptx_sha256 = hex(&Sha256::digest(ptx.to_src().as_bytes()));
-    let module = ctx.load_module(ptx).map_err(err("load module"))?;
+    let code = code_mode_v1()?;
+    let compiled_at = started.elapsed().as_secs_f64();
+    let (module, cubin_sha256, compile_seconds) = if code == "cubin" {
+        let image = nvrtc_cubin_v1(&source, "mtg_gpu_batched_v2.cu", cc, &COMPILE_OPTIONS)?;
+        let cubin_sha256 = hex(&Sha256::digest(&image));
+        let compile_seconds = started.elapsed().as_secs_f64();
+        (ctx.load_module(cudarc::nvrtc::Ptx::from_binary(image)).map_err(err("load cubin"))?, Some(cubin_sha256), compile_seconds)
+    } else {
+        (ctx.load_module(ptx).map_err(err("load module"))?, None, compiled_at)
+    };
+    let load_seconds = started.elapsed().as_secs_f64() - compile_seconds;
     let load = |name: &str| {
         module
             .load_function(name)
@@ -300,7 +371,10 @@ fn compile_program(
         k,
         program_sha256,
         ptx_sha256,
-        compile_seconds: started.elapsed().as_secs_f64(),
+        compile_seconds,
+        code,
+        cubin_sha256,
+        load_seconds,
     })
 }
 
@@ -1141,6 +1215,12 @@ struct ResidentV2 {
     /// The manifest bytes they were uploaded from (exact reuse check).
     host: Vec<u32>,
     state: CudaSlice<f32>,
+    /// Resident mode's verified predecessor token (`resident`); None in M0
+    /// mode, where reuse is by the bits alone.
+    token: Option<String>,
+    /// Resident mode: the section witnesses of `state` when it was written
+    /// (upload or promotion), checked on the device before each reuse.
+    witness: Option<[u64; 3]>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -1176,9 +1256,21 @@ pub(crate) struct BatchedDeviceV2 {
     witness: Option<Vec<String>>,
     /// Every device buffer of the last allocation, counted (W3 bound).
     allocation: Option<serde_json::Value>,
+    /// Resident updates (E4 M1); None for the M0 diagnostic arms.
+    resident_mode: Option<resident::ResidentModeV2>,
+    /// Set by a device error: the next use rebuilds the device.
+    lost: Option<String>,
 }
 
-static DEVICE: OnceLock<Mutex<BatchedDeviceV2>> = OnceLock::new();
+/// How the device was installed, for rebuilds.
+struct InstalledV2 {
+    ordinal: usize,
+    resident: bool,
+}
+
+static INSTALLED: OnceLock<InstalledV2> = OnceLock::new();
+/// The device; None between a rebuild's release and its reopening.
+static DEVICE: OnceLock<Mutex<Option<BatchedDeviceV2>>> = OnceLock::new();
 
 fn cuda_uuid(uuid: &[u8; 16]) -> String {
     let hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1196,6 +1288,24 @@ fn cuda_uuid(uuid: &[u8; 16]) -> String {
 /// a caller asks for it explicitly (the archived diagnostic's
 /// `gpu_v2_batched` arm); nothing else changes.
 pub fn install(ordinal: usize) -> Result<(), String> {
+    install_with(ordinal, false)
+}
+
+fn install_with(ordinal: usize, resident: bool) -> Result<(), String> {
+    if INSTALLED.get().is_some() {
+        return Err("a batched v2 device is already installed".into());
+    }
+    let device = open(ordinal, resident.then(resident::ResidentLogV2::default))?;
+    INSTALLED
+        .set(InstalledV2 { ordinal, resident })
+        .map_err(|_| "a batched v2 device is already installed".to_owned())?;
+    DEVICE
+        .set(Mutex::new(Some(device)))
+        .map_err(|_| "a batched v2 device is already installed".into())
+}
+
+/// Opens the device; resident mode when `resident_log` is given.
+fn open(ordinal: usize, resident_log: Option<resident::ResidentLogV2>) -> Result<BatchedDeviceV2, String> {
     check_fast_tanh_constants()?;
     let ctx = CudaContext::new(ordinal).map_err(err("context"))?;
     // SAFETY: before any allocation on this context object; every buffer
@@ -1243,26 +1353,63 @@ pub fn install(ordinal: usize) -> Result<(), String> {
         last_spans: serde_json::Value::Null,
         witness: None,
         allocation: None,
+        resident_mode: resident_log.map(resident::ResidentModeV2::new),
+        lost: None,
     };
-    DEVICE
-        .set(Mutex::new(device))
-        .map_err(|_| "a batched v2 device is already installed".into())
+    Ok(device)
 }
 
 pub(crate) fn installed() -> bool {
     DEVICE.get().is_some()
 }
 
-/// Runs `body` with the installed device.
+/// Runs `body` with the installed device, rebuilding it first when a device
+/// error marked it lost.
 pub(crate) fn with_device<R>(body: impl FnOnce(&mut BatchedDeviceV2) -> R) -> Result<R, String> {
     let device = DEVICE.get().ok_or("no batched v2 device installed")?;
     let mut guard = device.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(body(&mut guard))
+    if guard.as_ref().is_none_or(|d| d.lost.is_some()) {
+        rebuild(&mut guard)?;
+    }
+    Ok(body(guard.as_mut().expect("rebuilt above")))
+}
+
+/// Releases every buffer, stream, module and the context of a lost device,
+/// then opens it again. Counters, the resident log, the named predecessor
+/// and armed witnesses carry over; no device state does.
+fn rebuild(slot: &mut Option<BatchedDeviceV2>) -> Result<(), String> {
+    let installed = INSTALLED.get().ok_or("no batched v2 device installed")?;
+    let old = slot.take();
+    let reason = old.as_ref().and_then(|d| d.lost.clone());
+    let counters = old.as_ref().map(|d| d.counters).unwrap_or_default();
+    let witness = old.as_ref().and_then(|d| d.witness.clone());
+    let carried = old.as_ref().and_then(|d| d.resident_mode.as_ref().map(|m| m.carry()));
+    // The last reference to the primary context goes here, which resets it.
+    drop(old);
+    let started = Instant::now();
+    let log = carried
+        .as_ref()
+        .map(|(_, log)| log.clone())
+        .or_else(|| installed.resident.then(resident::ResidentLogV2::default));
+    let mut device = open(installed.ordinal, log)?;
+    device.counters = counters;
+    device.witness = witness;
+    if let (Some(mode), Some((expected, _))) = (device.resident_mode.as_mut(), carried) {
+        mode.restore(expected);
+        mode.log.rebuilds += 1;
+    }
+    resident::event(
+        "rebuild",
+        serde_json::json!({"reason": reason, "seconds": started.elapsed().as_secs_f64()}),
+    );
+    *slot = Some(device);
+    Ok(())
 }
 
 /// The installed device's identity, programs and counters.
 pub fn receipt() -> Option<serde_json::Value> {
-    let device = DEVICE.get()?.lock().unwrap_or_else(PoisonError::into_inner);
+    let guard = DEVICE.get()?.lock().unwrap_or_else(PoisonError::into_inner);
+    let device = guard.as_ref()?;
     let c = device.counters;
     Some(serde_json::json!({
         "schema": "mtg-kernel-gpu-batched-v2-receipt/m0",
@@ -1277,6 +1424,7 @@ pub fn receipt() -> Option<serde_json::Value> {
         "programs": device.programs.iter().map(|p| serde_json::json!({
             "hidden": p.hidden, "embedding": p.emb, "program_sha256": p.program_sha256,
             "ptx_sha256": p.ptx_sha256, "compile_seconds": p.compile_seconds,
+            "code": p.code, "cubin_sha256": p.cubin_sha256, "load_seconds": p.load_seconds,
         })).collect::<Vec<_>>(),
         "activation": if device.activation == 3 { "fast-exact-tanh" } else { "binary64-portable-tanh" },
         "tanh_proof": device.tanh_proof,
@@ -1302,6 +1450,7 @@ pub(crate) fn take_witness() -> Option<Vec<String>> {
         .get()?
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()?
         .witness
         .take()
 }
@@ -1344,8 +1493,8 @@ pub(crate) fn last_spans() -> serde_json::Value {
     DEVICE.get().map_or(serde_json::Value::Null, |d| {
         d.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .last_spans
-            .clone()
+            .as_ref()
+            .map_or(serde_json::Value::Null, |d| d.last_spans.clone())
     })
 }
 
@@ -1361,6 +1510,10 @@ pub(crate) struct ChunkLossV2<'a> {
     pub(crate) nonfinite: &'a [u32],
     pub(crate) d_logits: &'a mut [f32],
     pub(crate) d_values: &'a mut [f32],
+    /// Device loss placement (E4 M1): the device's statuses, selected
+    /// log-probabilities and (qualification) gradients. `d_logits` and
+    /// `d_values` above are then scratch.
+    pub(crate) device: Option<DeviceChunkV2<'a>>,
 }
 
 /// How a pass ended.
@@ -1468,6 +1621,9 @@ impl BatchedDeviceV2 {
         first: &[&[f32]],
         second: &[&[f32]],
     ) -> Result<bool, String> {
+        if self.resident_mode.is_some() {
+            return self.ensure_state_resident(net, parameters, first, second);
+        }
         let started = Instant::now();
         let same = self.resident.as_ref().is_some_and(|resident| {
             resident.hidden == net.hidden && {
@@ -1507,6 +1663,8 @@ impl BatchedDeviceV2 {
             hidden: net.hidden,
             host,
             state,
+            token: None,
+            witness: None,
         });
         let _ = started;
         Ok(true)
@@ -1604,9 +1762,13 @@ impl BatchedDeviceV2 {
         rows: &[&NativeEncodedDecisionViewV1<'_>],
         announcement: bool,
         loss: &mut dyn FnMut(ChunkLossV2<'_>) -> bool,
+        device_loss: Option<&DeviceLossInputsV2>,
     ) -> Result<PassEndV2, String> {
         let started = Instant::now();
         let mut spans = SpansV2::default();
+        if self.resident_mode.is_some() && !announcement {
+            self.fault_trap()?;
+        }
         let program = self.program(net.hidden, net.emb)?;
         let chunk_leaves = Self::chunk_leaves(net.hidden)?;
         let chunk_rows = chunk_leaves * LEAF;
@@ -1626,6 +1788,18 @@ impl BatchedDeviceV2 {
                 .map_err(err("zero root"))?;
             return Ok(PassEndV2::Complete);
         }
+        // Device loss placement: inputs uploaded, staging sized, and the
+        // device loss taken out of the mode for the pass (put back below).
+        let mut device_loss_state = match device_loss {
+            Some(inputs) => {
+                let cap = self.work.as_ref().expect("allocated").cap;
+                self.prepare_device_loss(inputs, cap.s, cap.na)?;
+                self.resident_mode.as_mut().and_then(|m| m.loss.take())
+            }
+            None => None,
+        };
+        let qualify = device_loss.is_some_and(|d| d.qualify);
+        let device_scalars = device_loss.map(|d| (d.value_coefficient, d.group_count));
         let ctx = &self.ctx;
         let compute = &self.compute;
         let copy = &self.copy;
@@ -1719,7 +1893,9 @@ impl BatchedDeviceV2 {
                 }
                 busy
             });
+            let mut dl = device_loss_state.as_mut();
             let driven = (|| -> Result<PassEndV2, String> {
+                let mut pending: Option<device_loss::PendingChunkV2> = None;
                 let mut logits_host = Vec::new();
                 let mut values_host = Vec::new();
                 let mut bad_host = Vec::new();
@@ -1731,7 +1907,7 @@ impl BatchedDeviceV2 {
                     let (pack, h2d) = done_rx
                         .recv()
                         .map_err(|_| "batched v2 packer stopped".to_string())?;
-                    let pack = pack?;
+                    let mut pack = pack?;
                     spans.pack_wait += waited.elapsed();
                     if !pack.valid {
                         return Ok(PassEndV2::Stopped);
@@ -1743,6 +1919,15 @@ impl BatchedDeviceV2 {
                     timing::on_stream(compute, Phase::Forward, || {
                         forward(compute, k, net, &geo, &bufs, params, act)
                     })?;
+                    if let Some(dl) = dl.as_deref_mut() {
+                        // Device placement: the loss, then the backward at
+                        // once; the host checks this chunk one chunk later.
+                        let (vc, gc) = device_scalars.expect("device loss inputs");
+                        timing::on_stream(compute, Phase::Loss, || {
+                            device_loss::launch_chunk_v2(compute, dl, &bufs, geo.act_off, pack.s, pack.na, pack.first_row, vc, gc, slot, qualify)
+                        })?;
+                        counters.d2h_bytes += 4 * (pack.na + 4 * pack.s + if qualify { pack.na + pack.s } else { 0 }) as u64;
+                    } else {
                     // Logits, values and failure flags to the host loss.
                     logits_host.resize(pack.na, 0.0f32);
                     values_host.resize(pack.s, 0.0f32);
@@ -1791,6 +1976,7 @@ impl BatchedDeviceV2 {
                             nonfinite: &bad_host,
                             d_logits: &mut dlogits_host,
                             d_values: &mut dvalues_host,
+                            device: None,
                         })
                     };
                     spans.loss_host += lossed.elapsed();
@@ -1816,6 +2002,7 @@ impl BatchedDeviceV2 {
                         Ok(())
                     })?;
                     counters.h2d_bytes += 4 * (pack.na + pack.s) as u64;
+                    }
                     timing::on_stream(compute, Phase::Backward, || {
                         backward(compute, k, net, &geo, &bufs, params)
                     })?;
@@ -1837,11 +2024,47 @@ impl BatchedDeviceV2 {
                         witness_chunk_root(compute, net, root, chunk, level_m, pass_name, lines, tokens)?;
                     }
                     used[slot].record(compute).map_err(err("record"))?;
+                    if let Some(dl) = dl.as_deref_mut() {
+                        // The previous chunk's host checks, while this
+                        // chunk's backward runs.
+                        let current = device_loss::PendingChunkV2 {
+                            slot,
+                            first_row: pack.first_row,
+                            s: pack.s,
+                            na: pack.na,
+                            action_offsets: std::mem::take(&mut pack.action_offsets),
+                        };
+                        if let Some(previous) = pending.replace(current) {
+                            let checked = Instant::now();
+                            let proceed = device_loss::check_chunk_v2(
+                                loss, dl, &previous, qualify, &mut dlogits_host, &mut dvalues_host,
+                            )?;
+                            spans.loss_host += checked.elapsed();
+                            if !proceed {
+                                return Ok(PassEndV2::Stopped);
+                            }
+                        }
+                        if let Some((start, end)) = &h2d {
+                            start.synchronize().map_err(err("h2d span"))?;
+                            end.synchronize().map_err(err("h2d span"))?;
+                            spans.h2d_ms += f64::from(start.elapsed_ms(end).map_err(err("h2d span"))?);
+                        }
+                    }
                     if chunk + 2 < chunks {
                         slot_tx.send(slot).map_err(|_| "batched v2 packer stopped".to_string())?;
                     }
                     spans.chunks += 1;
                     spans.rows += pack.s;
+                }
+                if let (Some(dl), Some(previous)) = (dl.as_deref_mut(), pending.take()) {
+                    let checked = Instant::now();
+                    let proceed = device_loss::check_chunk_v2(
+                        loss, dl, &previous, qualify, &mut dlogits_host, &mut dvalues_host,
+                    )?;
+                    spans.loss_host += checked.elapsed();
+                    if !proceed {
+                        return Ok(PassEndV2::Stopped);
+                    }
                 }
                 // The tree over the chunk roots; node 0 is the pass's root.
                 let roots = roots_ptr;
@@ -1887,6 +2110,9 @@ impl BatchedDeviceV2 {
             .synchronize()
             .and_then(|()| self.compute.synchronize())
             .map_err(err("pass"));
+        if let (Some(state), Some(mode)) = (device_loss_state, self.resident_mode.as_mut()) {
+            mode.loss = Some(state);
+        }
         timing::add_host(Phase::HostPack, spans.pack_thread);
         timing::add_host(Phase::PackWait, spans.pack_wait);
         spans.host_other = started
@@ -1923,6 +2149,12 @@ impl BatchedDeviceV2 {
         anchor_bits: u32,
     ) -> Result<DownloadV2, String> {
         let program = self.program(net.hidden, net.emb)?;
+        // Resident mode: the candidate has its own buffer, apart from the
+        // resident predecessor and from the work buffers.
+        let resident_candidate = match self.resident_mode {
+            Some(_) => Some(self.candidate_ptr(net.total)?),
+            None => None,
+        };
         let compute = &self.compute;
         let k = &self.programs[program].k;
         let counters = &mut self.counters;
@@ -1933,7 +2165,7 @@ impl BatchedDeviceV2 {
             .ok_or("predecessor state is not resident")?;
         let n = net.total;
         let state = ptr(&resident.state, compute);
-        let cand = ptr(&work.cand, compute);
+        let cand = resident_candidate.unwrap_or_else(|| ptr(&work.cand, compute));
         let rest = ptr(&work.roots, compute);
         let ann = ptr(&work.ann_root, compute);
         timing::on_stream(compute, Phase::Adam, || {
@@ -1983,6 +2215,11 @@ impl BatchedDeviceV2 {
         compute.synchronize().map_err(err("adam"))?;
         counters.d2h_bytes += 4 * (4 * n + ann_root.as_ref().map_or(0, Vec::len)) as u64;
         counters.updates += 1;
+        if resident_candidate.is_some() {
+            // Errors the driver wrapper recorded asynchronously surface here.
+            self.ctx.check_err().map_err(err("device"))?;
+            self.after_download(net, cand, &mut candidate)?;
+        }
         Ok(DownloadV2 {
             candidate,
             rest_root,

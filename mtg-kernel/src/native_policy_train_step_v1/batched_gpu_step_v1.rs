@@ -126,6 +126,7 @@ fn host_loss_v2(inputs: &LossInputsV2<'_>, state: &mut LossStateV2, chunk: Chunk
         nonfinite,
         d_logits,
         d_values,
+        device,
     } = chunk;
     for (i, &value) in values.iter().enumerate() {
         let row = inputs.rows[first_row + i];
@@ -137,6 +138,38 @@ fn host_loss_v2(inputs: &LossInputsV2<'_>, state: &mut LossStateV2, chunk: Chunk
             state.failure = Some(reason);
             false
         };
+        // Device loss placement: a row the device finished needs only the
+        // expected-bits check, the stored outputs and the gauge here.
+        if let Some(device) = device.as_ref() {
+            if device.status[i] == 0 && device.d_logits.is_none() {
+                if logits.len() != substep.expected_raw_action_logit_bits.len()
+                    || logits
+                        .iter()
+                        .zip(substep.expected_raw_action_logit_bits)
+                        .any(|(logit, &bits)| logit.to_bits() != bits)
+                    || value.to_bits() != substep.expected_value_bits
+                {
+                    return fail(format!(
+                        "device forward differs from the expected bits at group {g} substep {s}"
+                    ));
+                }
+                let selected = substep.selected_action_index;
+                if let Some(store) = state.store.as_mut() {
+                    let base = store.logit_base[q];
+                    store.logits[base..base + logits.len()].copy_from_slice(logits);
+                    store.values[q] = value;
+                    store.selected_log_probability[q] = device.selected_log_probability[i];
+                }
+                let d_joint_log_probability = match inputs.kind {
+                    PassKindV2::Rest if inputs.marks[g] => 0.0,
+                    _ => -inputs.advantages[g] / inputs.group_count,
+                };
+                if let Err(error) = state.gauge.observe(logits, selected, d_joint_log_probability) {
+                    return fail(format!("{error:?}"));
+                }
+                continue;
+            }
+        }
         if nonfinite[i] != 0 {
             return fail(format!("non-finite forward value at group {g} substep {s}"));
         }
@@ -217,11 +250,65 @@ fn host_loss_v2(inputs: &LossInputsV2<'_>, state: &mut LossStateV2, chunk: Chunk
             d_logits[a0 + a] = *gradient - inputs.math.exp_f32_v1(*log_probability) * grad_output_sum;
         }
         d_values[i] = d_value;
+        // Device loss qualification: the device's gradients and selected
+        // log-probability must be the host's, bit for bit.
+        if let Some(device) = device.as_ref() {
+            let same = device.status[i] == 0
+                && device.selected_log_probability[i].to_bits() == selected_log_probability.to_bits()
+                && device.d_values.is_some_and(|dv| dv[i].to_bits() == d_value.to_bits())
+                && device.d_logits.is_some_and(|dl| {
+                    dl[a0..a1].iter().zip(&d_logits[a0..a1]).all(|(x, y)| x.to_bits() == y.to_bits())
+                });
+            if !same {
+                return fail(format!("device loss differs from the host loss at group {g} substep {s}"));
+            }
+        }
     }
     true
 }
 
 impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
+    /// The arithmetic-v2 update step as the update executors run it: on the
+    /// resident batched device when one is installed
+    /// (`--gpu-batched-v2-resident`, E4 M1), otherwise the CPU v2 step. Both
+    /// give the same bits; the choice is execution only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn train_step_gae_feature_transfer_arithmetic_v2_routed_dims_v1(
+        &mut self,
+        generation: crate::sideboard_play_policy_v1::FreshLineageGenerationV1,
+        groups: &[NativePolicyPhysicalDecisionV1<'_>],
+        value_targets: &[f32],
+        advantages: &[f32],
+        value_coefficient: f32,
+        learning_rate: f32,
+        workers: usize,
+        recorder: &mut NativeTrainingPhaseRecorderV1<'_>,
+    ) -> Result<NativePolicyTrainStepResultV1, NativePolicyTrainErrorV1> {
+        if batched_v2::resident_installed() {
+            self.train_step_gae_feature_transfer_batched_gpu_dims_v1(
+                generation,
+                groups,
+                value_targets,
+                advantages,
+                value_coefficient,
+                learning_rate,
+                workers,
+                recorder,
+            )
+        } else {
+            self.train_step_gae_feature_transfer_fixed_tree_dims_v1(
+                generation,
+                groups,
+                value_targets,
+                advantages,
+                value_coefficient,
+                learning_rate,
+                workers,
+                recorder,
+            )
+        }
+    }
+
     /// The one-step settings this state carries into its next step: the
     /// London keep offset, the priority pass offset and its marked rows, and
     /// the pregame announcement step scale (scratch diagnostics).
@@ -334,9 +421,18 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         match outcome {
             Ok(result) => Ok(result),
             Err(FailureV2::Backend(message)) => {
+                // Resident mode (E4 M1): a device error drops the resident
+                // copy and the candidate and rebuilds the device before its
+                // next use; the update fails and is not retried here.
+                if batched_v2::resident_installed() {
+                    batched_v2::invalidate_v1(&format!("device error: {message}"), true);
+                }
                 Err(NativePolicyTrainErrorV1::GpuExactBackend { message })
             }
             Err(FailureV2::Resolve(reason)) => {
+                if batched_v2::resident_installed() {
+                    batched_v2::invalidate_v1(&format!("failed validation: {reason}"), false);
+                }
                 let _ = batched_v2::with_device(|device| device.note_cpu_resolution());
                 // The state is untouched: the device step commits last.
                 let mut probe = self.clone();
@@ -539,6 +635,35 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             .map(|row| views[row.flat as usize])
             .collect();
         let anchor_bits = self.scorer_bias_anchor_bits;
+        // Loss placement (E4 M1, resident mode only): the device loss, unless
+        // the step carries a logit offset, which stays on the host.
+        let placement = if batched_v2::resident_installed() {
+            batched_v2::loss_placement_v1().map_err(FailureV2::Backend)?
+        } else {
+            batched_v2::LossPlacementV2::Host
+        };
+        let device_inputs = match placement {
+            batched_v2::LossPlacementV2::Host => None,
+            _ if settings.london.is_some() || settings.priority.is_some() => None,
+            placement => Some(batched_v2::DeviceLossInputsV2 {
+                selected: main_rows
+                    .iter()
+                    .map(|row| groups[row.group as usize].substeps[row.substep as usize].selected_action_index as i32)
+                    .collect(),
+                d_joint: main_rows
+                    .iter()
+                    .map(|row| match main_kind {
+                        PassKindV2::Rest if marks[row.group as usize] => 0.0,
+                        _ => -advantages[row.group as usize] / group_count,
+                    })
+                    .collect(),
+                target: main_rows.iter().map(|row| value_targets[row.group as usize]).collect(),
+                value_row: main_rows.iter().map(|row| u32::from(row.substep == 0)).collect(),
+                value_coefficient,
+                group_count,
+                qualify: placement == batched_v2::LossPlacementV2::DeviceQualify,
+            }),
+        };
         let passes = batched_v2::with_device(|device| -> Result<(), FailureV2> {
             device
                 .ensure_state(&net, &parameter_slices, &first_slices, &second_slices)
@@ -574,7 +699,7 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                 let end = device
                     .run_pass(&net, &config, &announcement_views, true, &mut |chunk| {
                         host_loss_v2(&announcement_inputs, &mut announcement_state, chunk)
-                    })
+                    }, None)
                     .map_err(FailureV2::Backend)?;
                 if end == PassEndV2::Stopped {
                     return Err(resolve(
@@ -588,7 +713,7 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             let end = device
                 .run_pass(&net, &config, &main_views, false, &mut |chunk| {
                     host_loss_v2(&main_inputs, &mut main_state, chunk)
-                })
+                }, device_inputs.as_ref())
                 .map_err(FailureV2::Backend)?;
             if end == PassEndV2::Stopped {
                 return Err(resolve(
@@ -671,7 +796,7 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             .checked_add(1)
             .ok_or_else(|| resolve("adam step overflow"))?;
         let (step_size, correction2_sqrt) = adam_scalars_v1(next_step, learning_rate, math).map_err(failed)?;
-        let download = batched_v2::with_device(|device| {
+        let mut download = batched_v2::with_device(|device| {
             device.adam_and_download(
                 &net,
                 if split { settings.scale } else { None },
@@ -685,6 +810,10 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         })
         .map_err(FailureV2::Backend)?
         .map_err(FailureV2::Backend)?;
+        // Fault case (test builds): a candidate that fails host validation.
+        if batched_v2::fault_v1("validation") {
+            download.candidate[0] = f32::NAN;
+        }
         // The announcement buffer, then the rest (the CPU step's order).
         let scorer_bias_before = parameters[SCORER_SECOND_BIAS].values[0].to_bits();
         let announcement_step = match &download.announcement_root {

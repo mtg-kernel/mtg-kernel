@@ -1,0 +1,593 @@
+//! E4 M1: the resident batched GPU learner through the production run
+//! driver. Every test here needs a real GPU and runs only when asked
+//! (`--ignored`), one at a time (`--test-threads=1`): the device is
+//! process-wide.
+//!
+//! * `m1_resident_in_process_matrix`: the CPU v2 reference, then the
+//!   resident GPU run, every publication crash point with the device alive
+//!   across crash and resume, the device fault cases, stale and altered
+//!   resident states, the v2 checkpoint record and the width-128 learner.
+//!   Every row compares the whole run directory with the uninterrupted run
+//!   (`normalized_run_v1`).
+//! * `m1_resident_emit_config` and `m1_resident_child_run`: the roles an
+//!   outside runner uses for process-death cases (a fresh process resumes).
+//!
+//! Environment: `MTG_M1_GPU` (ordinal, default 0), `MTG_M1_OUT` (a
+//! directory for `matrix.jsonl`), `MTG_M1_CRASH_STRIDE` (every Nth publication
+//! index; default 1, all of them),
+//! `MTG_M1_ITERATIONS` (default 3).
+
+use super::*;
+use crate::durable_publication_v1::crash_points_for_test_v1::{with_crash_point_v1, CrashPointV1};
+use crate::expanded_deck_training_v1::PregameAdvantageV1;
+use crate::gpu_exact_v1::batched_v2;
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+/// Documents that carry timing telemetry (or pins of one).
+const TIMED_V1: [&str; 5] = [
+    "collection.json",
+    "update.json",
+    "update-input.json",
+    "complete.json",
+    "completion.json",
+];
+
+fn gae_loss_m1() -> ExpandedLossSelectionV1 {
+    ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+        gamma: 1.0,
+        lambda: 0.9,
+        entropy_coefficient: 0.0,
+        pregame_advantage: PregameAdvantageV1::Gae,
+        pregame_announcement_step_scale: None,
+    }
+}
+
+/// The net-8 portable arithmetic-v2 config the matrix runs: the parallel
+/// two-episode schedule, extended to `iterations` iterations.
+fn resident_config_v1(label: &str, iterations: usize) -> NativeExpandedTrainingRunV1 {
+    let mut config = parallel_two_iteration_config_v1(label);
+    config.training_math = TrainingMathV1::PortableV1;
+    config.update_backward_execution = UpdateBackwardExecutionV1::FixedTreeV1;
+    while config.iterations.len() < iterations {
+        let index = config.iterations.len() as u64;
+        let mut next = config.iterations[1].clone();
+        for (n, scheduled) in next.episodes.iter_mut().enumerate() {
+            scheduled.episode.id = format!("{label}-iter-{index}-{n}");
+            scheduled.episode.seed += 7_919 * index;
+        }
+        config.iterations.push(next);
+    }
+    config.validate_v1().unwrap();
+    config
+}
+
+/// The width-128 portable arithmetic-v2 config (`fixed_tree_tests`'s
+/// fixture), extended to `iterations` iterations.
+fn wide_config_v1(label: &str, iterations: usize) -> NativeExpandedTrainingRunV1 {
+    use crate::expanded_deck_training_v1::w_learner_v1::{
+        encode_w_state_v1, WLearnerSourceV1, W_LEARNER_SOURCE_SCHEMA_V1,
+    };
+    use crate::native_policy_train_step_v1::NativePolicyValueTrainStateWideV1;
+    use crate::native_policy_value_net_v1::{NativePolicyValueModelConfigV1, NativePolicyValueNetWideV1};
+    let mut config = real_two_iteration_config_v1(label, gae_loss_m1(), ExpandedUpdateBackendV1::Cpu);
+    let mut initial = NativePolicyValueTrainStateWideV1::new_wide_v1(
+        NativePolicyValueNetWideV1::runner_fixed_wide_v1(NativePolicyValueModelConfigV1::contract_wide_v1()).unwrap(),
+    )
+    .unwrap();
+    initial.set_training_math_dims_v1(TrainingMathV1::PortableV1);
+    let bytes = encode_w_state_v1(&initial).unwrap();
+    let path = config.initial_source.play_import.path.with_file_name("initial-wide.bin");
+    fs::write(&path, &bytes).unwrap();
+    config.initial_source.w_learner = Some(Box::new(WLearnerSourceV1 {
+        schema: W_LEARNER_SOURCE_SCHEMA_V1.into(),
+        initial: PinnedFileV1 { path, sha256: digest(&bytes) },
+    }));
+    config.record_format = crate::expanded_deck_training_v1::CheckpointRecordFormatV1::V1;
+    config.training_math = TrainingMathV1::PortableV1;
+    config.update_backward_execution = UpdateBackwardExecutionV1::FixedTreeV1;
+    config.preparation_workers = 2;
+    while config.iterations.len() < iterations {
+        let index = config.iterations.len() as u64;
+        let mut next = config.iterations[1].clone();
+        for (n, scheduled) in next.episodes.iter_mut().enumerate() {
+            scheduled.episode.id = format!("{label}-iter-{index}-{n}");
+            scheduled.episode.seed += 7_919 * index;
+        }
+        config.iterations.push(next);
+    }
+    config.validate_v1().unwrap();
+    config
+}
+
+// ------------------------------------------------------------ comparison
+
+fn replace_attempt_numbers(bytes: &[u8]) -> Vec<u8> {
+    const KEY: &[u8] = b"attempt-";
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(KEY)
+            && bytes.len() >= i + KEY.len() + 6
+            && bytes[i + KEY.len()..i + KEY.len() + 6].iter().all(u8::is_ascii_digit)
+        {
+            out.extend_from_slice(b"attempt-N");
+            i += KEY.len() + 6;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn timing_key(key: &str) -> bool {
+    ["seconds", "elapsed", "timing", "profile", "_ns"]
+        .iter()
+        .any(|part| key.contains(part))
+}
+
+/// Strips timing members, and replaces the digest of every pin to a file
+/// inside the run (each of those files is compared itself).
+fn normalize_json(value: &mut Value, run: &str) {
+    match value {
+        Value::Object(map) => {
+            let is_pin = map.len() == 2 && map.contains_key("path") && map.contains_key("sha256");
+            if is_pin && map["path"].as_str().is_some_and(|p| p.starts_with(run)) {
+                map.insert("sha256".into(), json!("*"));
+                return;
+            }
+            map.retain(|key, _| !timing_key(key));
+            for item in map.values_mut() {
+                normalize_json(item, run);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| normalize_json(item, run)),
+        _ => {}
+    }
+}
+
+/// The run directory as compared: completed attempts only (earlier,
+/// incomplete attempts are counted), attempt numbers replaced, staging
+/// files and the lock skipped, JSON documents normalized.
+fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
+    let run_plain = directory.to_string_lossy().to_string();
+    let mut incomplete = 0usize;
+    let mut skip_prefixes = Vec::new();
+    let iterations = directory.join("iterations");
+    if iterations.is_dir() {
+        for iteration in fs::read_dir(&iterations).unwrap() {
+            let iteration = iteration.unwrap().path();
+            let mut attempts: Vec<PathBuf> = fs::read_dir(&iteration)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("attempt-"))
+                .collect();
+            attempts.sort();
+            let complete = attempts
+                .iter()
+                .rposition(|a| a.join("update").join("update.json").is_file());
+            for (n, attempt) in attempts.iter().enumerate() {
+                if Some(n) != complete {
+                    incomplete += 1;
+                    skip_prefixes.push(attempt.strip_prefix(directory).unwrap().to_path_buf());
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (path, bytes) in files_under_v1(directory) {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name == "run.lock" || (name.starts_with('.') && name.contains(".stage")) {
+            continue;
+        }
+        if skip_prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+            continue;
+        }
+        let key = String::from_utf8(replace_attempt_numbers(path.to_string_lossy().as_bytes())).unwrap();
+        let bytes = replace_attempt_numbers(&bytes);
+        let bytes = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(mut value) if name.ends_with(".json") => {
+                normalize_json(&mut value, &run_plain);
+                serde_json::to_vec(&value).unwrap()
+            }
+            _ => bytes,
+        };
+        out.insert(key, bytes);
+    }
+    (out, incomplete)
+}
+
+/// Every difference between two normalized runs, by file.
+fn run_differences_v1(
+    reference: &BTreeMap<String, Vec<u8>>,
+    candidate: &BTreeMap<String, Vec<u8>>,
+) -> Vec<String> {
+    let mut differences = Vec::new();
+    for (key, bytes) in reference {
+        match candidate.get(key) {
+            None => differences.push(format!("missing {key}")),
+            Some(other) if other != bytes => differences.push(format!("differs {key}")),
+            Some(_) => {}
+        }
+    }
+    for key in candidate.keys() {
+        if !reference.contains_key(key) {
+            differences.push(format!("extra {key}"));
+        }
+    }
+    differences
+}
+
+/// The final identity's state digest and step: compared exactly.
+fn final_identity(result: &Value) -> (Value, Value) {
+    (
+        result["actual_identity"]["state_sha256"].clone(),
+        result["actual_identity"]["adam_step"].clone(),
+    )
+}
+
+// ------------------------------------------------------------ records
+
+struct MatrixV1 {
+    out: Option<PathBuf>,
+    rows: Vec<Value>,
+    failures: Vec<String>,
+}
+
+impl MatrixV1 {
+    fn row(&mut self, mut row: Value, ok: bool) {
+        row["ok"] = json!(ok);
+        let line = row.to_string();
+        eprintln!("M1_MATRIX {line}");
+        if let Some(out) = &self.out {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(out.join("matrix.jsonl"))
+                .unwrap();
+            writeln!(file, "{line}").unwrap();
+        }
+        if !ok {
+            self.failures.push(row["case"].to_string());
+        }
+        self.rows.push(row);
+    }
+}
+
+fn log_delta(before: &batched_v2_log::Log, after: &batched_v2_log::Log) -> Value {
+    json!({
+        "reuses": after.reuses - before.reuses,
+        "reloads": after.reloads.iter().map(|(k, v)| (k.clone(), v - before.reloads.get(k).copied().unwrap_or(0)))
+            .filter(|(_, v)| *v > 0).collect::<BTreeMap<_, _>>(),
+        "promotions": after.promotions - before.promotions,
+        "invalidations": after.invalidations - before.invalidations,
+        "rebuilds": after.rebuilds - before.rebuilds,
+        "candidates_discarded": after.candidates_discarded - before.candidates_discarded,
+        "faults_fired": after.faults_fired[before.faults_fired.len().min(after.faults_fired.len())..].to_vec(),
+    })
+}
+
+mod batched_v2_log {
+    pub(super) type Log = crate::gpu_exact_v1::batched_v2::ResidentLogV2;
+}
+
+fn take_log() -> batched_v2_log::Log {
+    batched_v2::log_for_test()
+}
+
+/// Runs `config` once, then (after an error) resumes it with no fault armed,
+/// and compares the result with the uninterrupted reference.
+#[allow(clippy::too_many_arguments)]
+fn faulted_row(
+    matrix: &mut MatrixV1,
+    case: &str,
+    config: &NativeExpandedTrainingRunV1,
+    fault: &str,
+    expect_error: bool,
+    reference: &BTreeMap<String, Vec<u8>>,
+    reference_identity: &(Value, Value),
+) {
+    let _ = fs::remove_dir_all(&config.output_directory);
+    let started = Instant::now();
+    let before = take_log();
+    batched_v2::set_fault_for_test(Some(fault));
+    let first = run_native_expanded_training_v1(config, None);
+    batched_v2::set_fault_for_test(None);
+    let fired = take_log().faults_fired.len() > before.faults_fired.len();
+    let first_error = first.as_ref().err().cloned();
+    let resumed = if first.is_err() {
+        run_native_expanded_training_v1(config, None)
+    } else {
+        first
+    };
+    let after = take_log();
+    let (row_ok, detail) = match &resumed {
+        Ok(result) => {
+            let (candidate, incomplete) = normalized_run_v1(&config.output_directory);
+            let differences = run_differences_v1(reference, &candidate);
+            let identity = final_identity(result);
+            (
+                differences.is_empty() && &identity == reference_identity && fired && (first_error.is_some() == expect_error),
+                json!({"differences": differences, "incomplete_attempts": incomplete,
+                    "identity_equal": &identity == reference_identity}),
+            )
+        }
+        Err(error) => (false, json!({"resume_error": error})),
+    };
+    matrix.row(
+        json!({"case": case, "fault": fault, "fired": fired, "first_error": first_error,
+            "detail": detail, "resident": log_delta(&before, &after),
+            "seconds": started.elapsed().as_secs_f64()}),
+        row_ok,
+    );
+    let _ = fs::remove_dir_all(&config.output_directory);
+}
+
+fn ordinal_v1() -> usize {
+    std::env::var("MTG_M1_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn iterations_v1() -> usize {
+    std::env::var("MTG_M1_ITERATIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+}
+
+#[test]
+#[ignore = "requires a real GPU; explicit E4 M1 execution only"]
+fn m1_resident_in_process_matrix() {
+    let out = std::env::var_os("MTG_M1_OUT").map(PathBuf::from);
+    if let Some(out) = &out {
+        fs::create_dir_all(out).unwrap();
+    }
+    let mut matrix = MatrixV1 { out, rows: Vec::new(), failures: Vec::new() };
+    let iterations = iterations_v1();
+    let config = resident_config_v1("m1-resident", iterations);
+    let directory = config.output_directory.clone();
+    let parent = directory.parent().unwrap().to_path_buf();
+    let wide = wide_config_v1("m1-wide", iterations);
+    let mut record_v2 = resident_config_v1("m1-record-v2", iterations);
+    record_v2.record_format = crate::expanded_deck_training_v1::CheckpointRecordFormatV1::V2;
+    record_v2.validate_v1().unwrap();
+
+    // ---- A: the CPU v2 references, before any device is installed.
+    let mut references = BTreeMap::new();
+    for (name, run) in [("net8", &config), ("wide", &wide), ("record-v2", &record_v2)] {
+        let _ = fs::remove_dir_all(&run.output_directory);
+        let started = Instant::now();
+        let result = run_native_expanded_training_v1(run, None).unwrap();
+        let identity = final_identity(&result);
+        let target = run.output_directory.with_file_name(format!("{name}-cpu"));
+        let _ = fs::remove_dir_all(&target);
+        fs::rename(&run.output_directory, &target).unwrap();
+        let (files, _) = normalized_run_v1(&target);
+        matrix.row(
+            json!({"case": format!("A cpu-reference {name}"), "identity": identity.0, "adam_step": identity.1,
+                "files": files.len(), "seconds": started.elapsed().as_secs_f64()}),
+            result["complete"] == true,
+        );
+        references.insert(name, (target, identity));
+    }
+    // The normalized trees are keyed by relative paths, so a run compares
+    // with its reference after the reference directory moved.
+    let normalized_reference = |name: &str| {
+        let (target, identity) = &references[name];
+        let tmp = target.with_file_name(format!("{name}-compare"));
+        let _ = fs::remove_dir_all(&tmp);
+        (target.clone(), identity.clone(), tmp)
+    };
+
+    // ---- B: the resident GPU runs, uninterrupted.
+    crate::gpu_exact_v1::install_batched_v2_resident(ordinal_v1()).unwrap();
+    let mut gpu_references = BTreeMap::new();
+    for (name, run) in [("net8", &config), ("wide", &wide), ("record-v2", &record_v2)] {
+        let (cpu_dir, cpu_identity, _) = normalized_reference(name);
+        let _ = fs::remove_dir_all(&run.output_directory);
+        let before = take_log();
+        let started = Instant::now();
+        let result = run_native_expanded_training_v1(run, None).unwrap();
+        let after = take_log();
+        let identity = final_identity(&result);
+        // Compare at the same path: move the CPU reference into place.
+        let gpu_dir = run.output_directory.with_file_name(format!("{name}-gpu"));
+        let _ = fs::remove_dir_all(&gpu_dir);
+        fs::rename(&run.output_directory, &gpu_dir).unwrap();
+        fs::rename(&cpu_dir, &run.output_directory).unwrap();
+        let (cpu_files, _) = normalized_run_v1(&run.output_directory);
+        fs::rename(&run.output_directory, &cpu_dir).unwrap();
+        fs::rename(&gpu_dir, &run.output_directory).unwrap();
+        let (gpu_files, _) = normalized_run_v1(&run.output_directory);
+        // Byte-exact comparison too, every file outside the timed documents.
+        let differences = run_differences_v1(&cpu_files, &gpu_files);
+        let delta = log_delta(&before, &after);
+        let resident_ok = after.promotions - before.promotions == iterations as u64
+            && after.reuses - before.reuses == iterations as u64 - 1;
+        matrix.row(
+            json!({"case": format!("B gpu-uninterrupted {name}"), "identity": identity.0,
+                "identity_equal_cpu": identity == cpu_identity, "differences": differences,
+                "resident": delta, "seconds": started.elapsed().as_secs_f64()}),
+            identity == cpu_identity && differences.is_empty() && resident_ok,
+        );
+        fs::rename(&run.output_directory, &gpu_dir).unwrap();
+        gpu_references.insert(name, (gpu_dir, identity, gpu_files));
+    }
+    let (_, gpu_identity, gpu_files) = gpu_references["net8"].clone();
+
+    // ---- C: every publication crash point, the device alive throughout.
+    let _ = fs::remove_dir_all(&directory);
+    let (_, publications, _) = with_crash_point_v1(&directory, None, || run_native_expanded_training_v1(&config, None));
+    let _ = fs::remove_dir_all(&directory);
+    // Labels only: the uninterrupted run's files in modification order
+    // (parallel trajectory publications may share a slot).
+    let names: Vec<String> = {
+        let (gpu_dir, _, _) = &gpu_references["net8"];
+        let mut files: Vec<(std::time::SystemTime, String)> = files_under_v1(gpu_dir)
+            .into_keys()
+            .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
+            .map(|p| {
+                let modified = fs::metadata(gpu_dir.join(&p)).and_then(|m| m.modified()).unwrap();
+                (modified, p.to_string_lossy().to_string())
+            })
+            .collect();
+        files.sort();
+        files.into_iter().map(|(_, name)| name).collect()
+    };
+    let stride = std::env::var("MTG_M1_CRASH_STRIDE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1usize)
+        .max(1);
+    for index in (0..publications).step_by(stride) {
+        let name = names.get(index).cloned().unwrap_or_default();
+        for point in [CrashPointV1::BeforeFinal, CrashPointV1::AfterFinal] {
+            let started = Instant::now();
+            let before = take_log();
+            let (crashed_run, _, crashed) =
+                with_crash_point_v1(&directory, Some((index, point)), || run_native_expanded_training_v1(&config, None));
+            let resumed = run_native_expanded_training_v1(&config, None);
+            let after = take_log();
+            let (ok, detail) = match &resumed {
+                Ok(result) => {
+                    let (files, incomplete) = normalized_run_v1(&directory);
+                    let differences = run_differences_v1(&gpu_files, &files);
+                    let identity = final_identity(result);
+                    (
+                        crashed && crashed_run.is_err() && differences.is_empty() && identity == gpu_identity,
+                        json!({"differences": differences, "incomplete_attempts": incomplete}),
+                    )
+                }
+                Err(error) => (false, json!({"resume_error": error})),
+            };
+            matrix.row(
+                json!({"case": format!("C crash publication {index} {point:?}"), "publication": name,
+                    "crashed": crashed, "detail": detail, "resident": log_delta(&before, &after),
+                    "seconds": started.elapsed().as_secs_f64()}),
+                ok,
+            );
+            let _ = fs::remove_dir_all(&directory);
+        }
+    }
+
+    // ---- E: device fault cases at the second update (predecessor step 1).
+    for (site, expect_error) in [
+        ("trap-compute", true),
+        ("trap-copy", true),
+        ("oom", true),
+        ("witness", true),
+        ("validation", true),
+        ("reset", false),
+        ("fail-before-marker", true),
+        ("fail-before-promotion", true),
+        ("fail-after-marker", true),
+    ] {
+        faulted_row(
+            &mut matrix,
+            &format!("E fault {site}@1"),
+            &config,
+            &format!("{site}@1"),
+            expect_error,
+            &gpu_files,
+            &gpu_identity,
+        );
+    }
+    // The first update too, for the commit points.
+    for site in ["fail-before-marker", "fail-before-promotion", "trap-compute"] {
+        faulted_row(&mut matrix, &format!("E fault {site}@0"), &config, &format!("{site}@0"), true, &gpu_files, &gpu_identity);
+    }
+
+    // ---- F: stale and altered resident states.
+    // F1: two iterations, an altered device buffer, then the third.
+    for (case, alteration, reason) in [("F altered device buffer", "device", "device-witness"), ("F altered token", "token", "token")] {
+        let _ = fs::remove_dir_all(&directory);
+        let started = Instant::now();
+        run_native_expanded_training_v1(&config, Some(iterations - 1)).unwrap();
+        batched_v2::alter_resident_for_test(alteration).unwrap();
+        let before = take_log();
+        let result = run_native_expanded_training_v1(&config, None).unwrap();
+        let after = take_log();
+        let (files, _) = normalized_run_v1(&directory);
+        let differences = run_differences_v1(&gpu_files, &files);
+        let reloaded = after.reloads.get(reason).copied().unwrap_or(0) > before.reloads.get(reason).copied().unwrap_or(0);
+        matrix.row(
+            json!({"case": case, "expected_reload": reason, "reloaded": reloaded, "differences": differences,
+                "resident": log_delta(&before, &after), "seconds": started.elapsed().as_secs_f64()}),
+            reloaded && differences.is_empty() && final_identity(&result) == gpu_identity,
+        );
+    }
+    // F2: a run from the start while the device holds the last state (a
+    // later step of the same lineage), and a run of another lineage.
+    {
+        let _ = fs::remove_dir_all(&directory);
+        let before = take_log();
+        let started = Instant::now();
+        let result = run_native_expanded_training_v1(&config, None).unwrap();
+        let after = take_log();
+        let (files, _) = normalized_run_v1(&directory);
+        let differences = run_differences_v1(&gpu_files, &files);
+        let reloaded = after.reloads.get("token").copied().unwrap_or(0) > before.reloads.get("token").copied().unwrap_or(0);
+        matrix.row(
+            json!({"case": "F stale resident from a later step", "reloaded_on_token": reloaded,
+                "differences": differences, "resident": log_delta(&before, &after),
+                "seconds": started.elapsed().as_secs_f64()}),
+            reloaded && differences.is_empty() && final_identity(&result) == gpu_identity,
+        );
+        let other = resident_config_v1("m1-other-lineage", 2);
+        let _ = fs::remove_dir_all(&other.output_directory);
+        let before = take_log();
+        run_native_expanded_training_v1(&other, None).unwrap();
+        let after = take_log();
+        let reloaded = after.reloads.get("token").copied().unwrap_or(0) > before.reloads.get("token").copied().unwrap_or(0);
+        matrix.row(
+            json!({"case": "F resident of another lineage", "reloaded_on_token": reloaded,
+                "resident": log_delta(&before, &after)}),
+            reloaded,
+        );
+        let _ = fs::remove_dir_all(&other.output_directory);
+    }
+
+    // ---- W: the width-128 learner and the v2 record under a fault case.
+    for name in ["wide", "record-v2"] {
+        let run = if name == "wide" { &wide } else { &record_v2 };
+        let (_, identity, files) = gpu_references[name].clone();
+        faulted_row(&mut matrix, &format!("W {name} fail-before-promotion@1"), run, "fail-before-promotion@1", true, &files, &identity);
+        faulted_row(&mut matrix, &format!("W {name} trap-compute@1"), run, "trap-compute@1", true, &files, &identity);
+    }
+
+    let _ = parent;
+    let summary = json!({"case": "summary", "rows": matrix.rows.len(), "failures": matrix.failures,
+        "resident_log": take_log(), "receipt": crate::gpu_exact_v1::batched_v2_receipt()});
+    let ok = matrix.failures.is_empty();
+    matrix.row(summary, ok);
+    assert!(ok, "M1 matrix failures: {:?}", matrix.failures);
+}
+
+/// Writes a matrix config (`MTG_M1_VARIANT`: `net8`, default, or `wide`)
+/// to `MTG_M1_CONFIG` for the outside runner's process-death cases.
+#[test]
+#[ignore = "explicit E4 M1 execution only"]
+fn m1_resident_emit_config() {
+    let path = PathBuf::from(std::env::var_os("MTG_M1_CONFIG").expect("MTG_M1_CONFIG"));
+    let variant = std::env::var("MTG_M1_VARIANT").unwrap_or_else(|_| "net8".into());
+    let config = match variant.as_str() {
+        "wide" => wide_config_v1("m1-child-wide", iterations_v1()),
+        _ => resident_config_v1("m1-child", iterations_v1()),
+    };
+    fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    eprintln!("M1_CONFIG {}", path.display());
+}
+
+/// Runs the config at `MTG_M1_CONFIG` to completion (or to a fault case's
+/// process exit), on the resident GPU when `MTG_M1_GPU` is set, and prints
+/// the result.
+#[test]
+#[ignore = "explicit E4 M1 execution only"]
+fn m1_resident_child_run() {
+    let path = PathBuf::from(std::env::var_os("MTG_M1_CONFIG").expect("MTG_M1_CONFIG"));
+    let config: NativeExpandedTrainingRunV1 = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    if let Some(ordinal) = std::env::var("MTG_M1_GPU").ok().and_then(|v| v.parse().ok()) {
+        crate::gpu_exact_v1::install_batched_v2_resident(ordinal).unwrap();
+    }
+    let result = run_native_expanded_training_v1(&config, None).unwrap();
+    println!("M1_CHILD_RESULT {}", json!({"identity": final_identity(&result).0,
+        "adam_step": final_identity(&result).1, "resident": crate::gpu_exact_v1::batched_v2_resident_record()}));
+}

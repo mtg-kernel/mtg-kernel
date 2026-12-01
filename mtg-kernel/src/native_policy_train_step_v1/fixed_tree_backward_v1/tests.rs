@@ -812,7 +812,7 @@ fn the_tree_gives_one_result_for_every_arrival_order() {
             for index in (1..order.len()).rev() {
                 order.swap(index, bits.below(index + 1));
             }
-            let tree = TreeV1::new_v1(&shape, chunks);
+            let tree = TreeV1::new_v1(&shape, chunks, "main");
             for chunk in order {
                 let mut node = tree.take_v1();
                 assert!(node.card_slots.is_empty() && node.card_rows.is_empty());
@@ -881,7 +881,7 @@ fn five_chunks_combine_as_the_documented_tree() {
     let serial = chunks.iter().fold(0.0f32, |sum, chunk| sum + chunk);
     assert_ne!(documented.to_bits(), serial.to_bits());
     for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [2, 4, 0, 3, 1]] {
-        let tree = TreeV1::new_v1(&shape, chunks.len());
+        let tree = TreeV1::new_v1(&shape, chunks.len(), "main");
         for chunk in order {
             let mut node = tree.take_v1();
             node.tensors.gradients[1][0] = chunks[chunk];
