@@ -7209,7 +7209,12 @@ mod tests {
         let reference_directory = directory.with_file_name("uninterrupted");
         let _ = fs::remove_dir_all(&directory);
         let _ = fs::remove_dir_all(&reference_directory);
-        let (reference, publications, crashed) = with_crash_point_v1(&directory, None, || {
+        // Publications name their canonical parent (`\\?\C:\...` on Windows), so the
+        // crash plan's root is the canonical output directory; the run accepts it
+        // existing and empty, and recreates it after each case.
+        fs::create_dir_all(&directory).unwrap();
+        let crash_root = fs::canonicalize(&directory).unwrap();
+        let (reference, publications, crashed) = with_crash_point_v1(&crash_root, None, || {
             run_native_expanded_training_v1(&config, None)
         });
         let reference = reference.unwrap();
@@ -7234,7 +7239,7 @@ mod tests {
             for point in [CrashPointV1::BeforeFinal, CrashPointV1::AfterFinal] {
                 let case = format!("publication {index} {point:?}");
                 let (crashed_run, _, crashed) =
-                    with_crash_point_v1(&directory, Some((index, point)), || {
+                    with_crash_point_v1(&crash_root, Some((index, point)), || {
                         run_native_expanded_training_v1(&config, None)
                     });
                 assert!(crashed, "{case}: never reached");
