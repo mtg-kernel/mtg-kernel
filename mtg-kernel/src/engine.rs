@@ -17006,7 +17006,18 @@ fn advance_until_decision_historical(state: &mut GameState) -> Decision {
     }
     let decision = crate::linked_aura_operation_v1::advance(state);
     if matches!(decision, Decision::Halted { .. }) {
-        return decision;
+        // A bound halt is settled and stored by the metered authentication.
+        if matches!(
+            state.engine.halted,
+            Some((UnsupportedMechanic::StepBoundExceeded, _))
+        ) {
+            return decision;
+        }
+        // Any other refusal leaves the world unchanged (only the meter
+        // moved). The general preflight then stores and returns its own halt
+        // first, else returns this refusal, in the same order as before the
+        // checkpoint was authenticated ahead of it.
+        return advance_historical_preflight(state, Some(decision));
     }
     crate::linked_aura_operation_v1::preflight_with_validated_checkpoint(state, |state| {
         advance_historical_preflight(state, Some(decision))
