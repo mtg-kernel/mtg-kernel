@@ -26,6 +26,9 @@ use crate::flat_policy_v6::FlatScoringDecisionViewV9;
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::native_flat_tensorizer_v2::{NativeFlatDecisionTensorV2, NativeFlatTensorErrorV2};
+use crate::native_flat_tensorizer_v4::{NativeFlatDecisionTensorV4, NativeFlatTensorizerV4};
+use crate::native_flat_tensorizer_v7::NativeFlatTensorizerV7;
+use crate::native_flat_tensorizer_v8::NativeFlatTensorizerV8;
 use crate::native_flat_tensorizer_v9::NativeFlatTensorizerV9;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
 use crate::rl::{ActionSemanticV1, PlayerSeatV1, TargetRefV1};
@@ -180,6 +183,11 @@ struct VisitV1 {
     /// The label, outcome, observation (when it builds), menu and, when
     /// FlatV9 encodes, every tensor, for the Python reference.
     export: Option<serde_json::Value>,
+    /// Design v8 B3: FlatV9, FlatV4, FlatV7 and FlatV8 on a session rebuilt
+    /// fresh from the visited state, as the base matrix records them.
+    rebuilt: Option<(ScorersV1, Option<String>)>,
+    /// The visited state, kept only while the B3 corpus is being recorded.
+    corpus_state: Option<GameState>,
 }
 
 /// A scenario's session and the decisions it visited.
@@ -196,10 +204,7 @@ struct RunV1 {
 }
 
 impl RunV1 {
-    fn new(label: String, actor: PlayerId, mut state: GameState) -> Self {
-        // B21: a consistent renumbering of every stack-item id the scenario
-        // creates (test-only offset, zero unless a test sets it).
-        state.engine.next_stack_item_id += STACK_ITEM_ID_OFFSET_V1.with(std::cell::Cell::get);
+    fn new(label: String, actor: PlayerId, state: GameState) -> Self {
         Self::with_session(
             label,
             actor,
@@ -254,11 +259,25 @@ impl RunV1 {
         };
         let label = menu_label_v1(&menu);
         let predecessor = predecessor_v1(&self.session);
+        let stack_targets = self.state().stack.iter().any(|item| {
+            item.targets
+                .iter()
+                .any(|target| matches!(target, crate::state::Target::StackItem(_)))
+        }) || menu.iter().any(|row| {
+            matches!(
+                row,
+                ActionSemanticV1::ChooseTarget {
+                    target: TargetRefV1::StackItem { .. },
+                    ..
+                }
+            )
+        });
         if outcome == OutcomeV1::Encodes && predecessor != OutcomeV1::Encodes {
             // Design v8 B21: a decision only FlatV9 admits.
-            if let Some((seed, detail)) = renumbering_breaks_v1(self.state()) {
-                self.invariance
-                    .push((d.step, format!("seed {seed}: {detail}")));
+            if let Some(detail) =
+                invariance_breaks_v1(&self.session, digest.as_deref(), stack_targets)
+            {
+                self.invariance.push((d.step, detail));
             }
         }
         let (detail, export) = if encoded.is_ok() {
@@ -275,10 +294,9 @@ impl RunV1 {
                 value
             });
             if outcome == OutcomeV1::Encodes && predecessor != OutcomeV1::Encodes {
-                // B21's renumbered state, for the Python reference too.
-                let renumbered = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(
-                    renumbered_v1(self.state(), RENUMBERING_SEEDS_V1[0]),
-                );
+                // B21's renumbered decision, for the Python reference too.
+                let (objects, stack_items) = renumbering_v1(self.state(), RENUMBERING_SEEDS_V1[0]);
+                let renumbered = relabeled_session_v1(&self.session, &objects, &stack_items);
                 self.extra_exports.extend(
                     case_export_v1(
                         &renumbered,
@@ -300,14 +318,7 @@ impl RunV1 {
             } else {
                 self.session.diagnose_current_decision_input_v4(d)
             };
-            let observation = self.session.flat_v9_observation_json_v1(d).ok();
-            let legal_actions: Vec<_> = menu
-                .iter()
-                .enumerate()
-                .filter_map(|(index, semantic)| {
-                    crate::rl::make_legal_action_v5(index as u32, semantic.clone(), None).ok()
-                })
-                .collect();
+            let (observation, legal_actions) = python_input_v1(&self.session);
             let export = serde_json::json!({
                 "label": format!("{}/{}/step-{}", self.label, seat, d.step),
                 "rust": format!("{outcome:?}"),
@@ -317,19 +328,8 @@ impl RunV1 {
             });
             (detail, Some(export))
         };
-        let stack_targets = self.state().stack.iter().any(|item| {
-            item.targets
-                .iter()
-                .any(|target| matches!(target, crate::state::Target::StackItem(_)))
-        }) || menu.iter().any(|row| {
-            matches!(
-                row,
-                ActionSemanticV1::ChooseTarget {
-                    target: TargetRefV1::StackItem { .. },
-                    ..
-                }
-            )
-        });
+        let rebuilt = rebuilt_scorers_v1(self.state());
+        let corpus_state = b3_corpus_dir_v1().map(|_| self.state().clone());
         self.visits.push(VisitV1 {
             step: d.step,
             seat,
@@ -340,6 +340,8 @@ impl RunV1 {
             detail,
             digest,
             export,
+            rebuilt,
+            corpus_state,
         });
         outcome
     }
@@ -505,23 +507,50 @@ fn assert_admitted_v1(runs: &[RunV1], base: &[(&str, &str, OutcomeV1)]) {
     for run in runs {
         eprintln!("{}", run.text());
     }
+    // First, so a corpus recording covers every run whatever else fails.
+    assert_base_matrix_v1(runs, Some(base));
     assert_renumbering_invariant_v1(runs);
     for run in runs {
         assert_eq!(run.refusals(), Vec::new(), "{}", run.text());
-        let actual = run.predecessor_refusals();
-        let mut remaining = actual.iter();
-        for (seat, menu, outcome) in base {
-            assert!(
-                remaining.any(|(own_seat, own_menu, own_outcome)| own_seat == seat
-                    && own_menu == menu
-                    && own_outcome == outcome),
-                "{}: the predecessor no longer refuses {seat} {menu} with {outcome:?}
-{}",
-                run.label,
-                run.text()
-            );
+    }
+}
+
+/// The observation (null when it does not build) and the menu as the Python
+/// reference receives them: the menu in the actor-visible frozen-source
+/// form, which names a hidden or ceased pending trigger source by its frozen
+/// identity as the scorer does (`actor_visible_semantics_v9`), and a staged
+/// trigger order through its own exporter, which binds each occurrence's
+/// wire source (`flat_v9_staged_trigger_order_json_v1`).
+fn python_input_v1(session: &FastActorSessionV1) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let d = decision_v1(session);
+    let menu = session.actor_visible_semantics_v9().unwrap_or_default();
+    if matches!(
+        menu.first(),
+        Some(ActionSemanticV1::ChooseTriggerOrderNext { .. })
+    ) {
+        if let Ok(text) = session.flat_v9_staged_trigger_order_json_v1(d) {
+            let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let legal_actions = value["legal_actions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            return (value["observation"].take(), legal_actions);
         }
     }
+    let legal_actions = menu
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, semantic)| {
+            crate::rl::make_legal_action_v5(index as u32, semantic, None).ok()
+        })
+        .map(|action| serde_json::to_value(action).unwrap())
+        .collect();
+    (
+        session
+            .flat_v9_observation_json_v1(d)
+            .unwrap_or(serde_json::Value::Null),
+        legal_actions,
+    )
 }
 
 /// The parity export of `session`'s live decision when FlatV9 encodes it:
@@ -530,21 +559,19 @@ fn case_export_v1(session: &FastActorSessionV1, label: String) -> Option<serde_j
     let crate::rl_session::FastActorResponseV1::Decision(_) = session.current_response() else {
         return None;
     };
-    let d = decision_v1(session);
     let (t, pairs) = encode_v1(session).ok()?;
     let menu = session.diagnostic_current_action_semantics()?;
-    let legal_actions: Vec<_> = menu
-        .iter()
-        .enumerate()
-        .map(|(index, semantic)| {
-            crate::rl::make_legal_action_v5(index as u32, semantic.clone(), None).unwrap()
-        })
-        .collect();
+    let (observation, legal_actions) = python_input_v1(session);
+    assert_eq!(
+        legal_actions.len(),
+        menu.len(),
+        "{label}: every row exports"
+    );
     Some(serde_json::json!({
         "label": label,
         "rust": "Encodes",
         "menu": menu_label_v1(&menu),
-        "observation": session.flat_v9_observation_json_v1(d).ok(),
+        "observation": observation,
         "legal_actions": legal_actions,
         "tensor": {"state": t.state, "object_features": t.object_features,
             "object_card_ids": t.object_card_ids, "object_groups": t.object_groups,
@@ -558,6 +585,225 @@ fn case_export_v1(session: &FastActorSessionV1, label: String) -> Option<serde_j
             "action_ref_node_indices": t.action_ref_node_indices,
             "pairing_node_indices": pairs},
     }))
+}
+
+// ---- B3: predecessor scorers and the base matrix --------------------------------
+
+/// Design v8 B3's outcomes of one decision: FlatV9, then the predecessor
+/// scorers FlatV4, FlatV7 and FlatV8, each with its own encoder and
+/// tensorizer, then FlatV3's encode, which reads the V3 cache B5 keeps at
+/// base's result.
+type ScorersV1 = [OutcomeV1; 5];
+
+/// The B3 outcomes of `session`'s live decision.
+fn scorers_v1(session: &FastActorSessionV1) -> ScorersV1 {
+    let v9 = match encode_v1(session) {
+        Ok(_) => OutcomeV1::Encodes,
+        Err(outcome) => outcome,
+    };
+    let predecessor = |scorer: usize| {
+        let mut owned = OwnedV1::default();
+        let decision = match session.encode_current_flat_scoring_decision_owned_v4(
+            decision_v1(session),
+            &mut FlatDecisionEncoderV4::default(),
+            &mut owned.buffers(),
+        ) {
+            Ok(decision) => decision,
+            Err(error) => return OutcomeV1::Refuses(error),
+        };
+        let view = owned.view(&decision);
+        let filled = match scorer {
+            4 => NativeFlatTensorizerV4::default()
+                .fill(view, &mut NativeFlatDecisionTensorV4::default()),
+            7 => NativeFlatTensorizerV7::default()
+                .fill(view, &mut NativeFlatDecisionTensorV2::default()),
+            _ => NativeFlatTensorizerV8::default().fill(
+                view,
+                &mut NativeFlatDecisionTensorV2::default(),
+                &mut Vec::new(),
+            ),
+        };
+        filled.map_or_else(OutcomeV1::TensorRefuses, |()| OutcomeV1::Encodes)
+    };
+    let v3 = {
+        let mut owned = OwnedV1::default();
+        match session.encode_current_flat_scoring_decision_owned_v3(
+            decision_v1(session),
+            &mut crate::flat_policy_v3::FlatDecisionEncoderV3::default(),
+            &mut owned.buffers(),
+        ) {
+            Ok(_) => OutcomeV1::Encodes,
+            Err(error) => OutcomeV1::Refuses(error),
+        }
+    };
+    [v9, predecessor(4), predecessor(7), predecessor(8), v3]
+}
+
+/// The B3 outcomes on a Cube session rebuilt fresh from `state`, with the
+/// FlatV9 tensor digest when it encodes, as the base matrix records them
+/// (`None` when the rebuilt session has no decision).
+fn rebuilt_scorers_v1(state: &GameState) -> Option<(ScorersV1, Option<String>)> {
+    let session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state.clone());
+    if !matches!(
+        session.current_response(),
+        crate::rl_session::FastActorResponseV1::Decision(_)
+    ) {
+        return None;
+    }
+    let digest = encode_v1(&session)
+        .ok()
+        .map(|(tensor, pairs)| tensor_digest_v1(&tensor, &pairs));
+    Some((scorers_v1(&session), digest))
+}
+
+/// `MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR`: while set, every run checked against
+/// the base matrix writes its visited states there, one file per run, for the
+/// base recorder (`data/flat_policy_v9/b3_base_matrix_v1.md`).
+fn b3_corpus_dir_v1() -> Option<std::path::PathBuf> {
+    std::env::var_os("MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR").map(std::path::PathBuf::from)
+}
+
+/// The base matrix: for each run label, the B3 outcomes the base of this
+/// change gave at each visited step, on the same rebuilt sessions.
+fn b3_base_matrix_v1() -> &'static serde_json::Value {
+    static MATRIX: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    MATRIX.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../data/flat_policy_v9/b3_base_matrix_v1.json"
+        ))
+        .unwrap()
+    })
+}
+
+/// Design v8 B3 and the refusal-only claim, exactly, against the base
+/// matrix: at every visited step the FlatV4, FlatV7 and FlatV8 scorers return
+/// the base's outcome, and the base FlatV9 refused exactly the decisions in
+/// `base` (seat, menu and error, in order). While the corpus is recorded the
+/// runs are written instead.
+fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]>) {
+    if let Some(dir) = b3_corpus_dir_v1() {
+        std::fs::create_dir_all(&dir).unwrap();
+        for run in runs {
+            let visits: Vec<_> = run
+                .visits
+                .iter()
+                .map(|visit| {
+                    serde_json::json!({
+                        "step": visit.step,
+                        "seat": visit.seat,
+                        "menu": visit.menu,
+                        "state": visit.corpus_state,
+                    })
+                })
+                .collect();
+            std::fs::write(
+                dir.join(format!("{}.json", run.label)),
+                serde_json::to_vec(&serde_json::json!({"label": run.label, "visits": visits}))
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+        return;
+    }
+    for run in runs {
+        let expected = b3_base_matrix_v1()["runs"]
+            .get(&run.label)
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("{}: not in the B3 base matrix", run.label));
+        assert_eq!(
+            expected.len(),
+            run.visits.len(),
+            "{}: visits\n{}",
+            run.label,
+            run.text()
+        );
+        let mut base_refusals = Vec::new();
+        for (visit, entry) in run.visits.iter().zip(expected) {
+            let outcomes: Vec<String> = visit
+                .rebuilt
+                .as_ref()
+                .map(|(scorers, _)| {
+                    scorers
+                        .iter()
+                        .map(|outcome| format!("{outcome:?}"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let wanted: Vec<String> = entry["outcomes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|outcome| outcome.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(entry["step"].as_u64(), Some(visit.step), "{}", run.label);
+            assert_eq!(
+                outcomes.get(1..),
+                wanted.get(1..),
+                "{} step {}: B3 and B5, FlatV4, FlatV7, FlatV8 and FlatV3 must return the base's \
+                 outcome\n{}",
+                run.label,
+                visit.step,
+                run.text()
+            );
+            if wanted.first().is_some_and(|outcome| outcome == "Encodes") {
+                // A base success keeps its FlatV9 tensors and pairing byte
+                // for byte.
+                assert_eq!(
+                    visit
+                        .rebuilt
+                        .as_ref()
+                        .and_then(|(_, digest)| digest.as_deref()),
+                    entry["v9_digest"].as_str(),
+                    "{} step {}: a base success's FlatV9 tensors changed\n{}",
+                    run.label,
+                    visit.step,
+                    run.text()
+                );
+                // Design v8 A4 and B24: the new transport fields appear only
+                // where the base refuses.
+                let extensions = visit
+                    .export
+                    .as_ref()
+                    .and_then(|export| export["observation"].get("extensions"))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} step {}: a base success exports no observation\n{}",
+                            run.label,
+                            visit.step,
+                            run.text()
+                        )
+                    });
+                for field in ["interposed_effect_choice", "ward_life_payments"] {
+                    assert!(
+                        extensions
+                            .get("flat_v9")
+                            .and_then(|v9| v9.get(field))
+                            .is_none(),
+                        "{} step {}: a base success carries {field}\n{}",
+                        run.label,
+                        visit.step,
+                        run.text()
+                    );
+                }
+            }
+            if let Some(v9) = wanted.first().filter(|outcome| *outcome != "Encodes") {
+                base_refusals.push((visit.seat, visit.menu.clone(), v9.clone()));
+            }
+        }
+        if let Some(base) = base {
+            let listed: Vec<_> = base
+                .iter()
+                .map(|(seat, menu, outcome)| (*seat, (*menu).to_owned(), format!("{outcome:?}")))
+                .collect();
+            assert_eq!(
+                base_refusals,
+                listed,
+                "{}: the base FlatV9 refusals\n{}",
+                run.label,
+                run.text()
+            );
+        }
+    }
 }
 
 /// The predecessor outcome of the live decision: the shared
@@ -955,6 +1201,45 @@ fn mox_diamond_land_v1(actor: PlayerId) -> RunV1 {
     });
     run.settle(|_, _| None);
     run
+}
+
+/// Round-1 A4 control: Tinker puts Mox Diamond onto the battlefield while the
+/// actor holds no land card. Tinker's effect has finished when Mox Diamond's
+/// single-option entry is issued (no effect is suspended), so the menu is Mox
+/// Diamond's own: a base success that carries no interposed marker. The base
+/// matrix check requires both.
+fn tinker_mox_diamond_without_lands_v1(actor: PlayerId) -> RunV1 {
+    let mut state = ready_v1(actor);
+    let tinker = put(&mut state, actor, "Tinker", Zone::Hand);
+    put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+    let mox = put(&mut state, actor, "Mox Diamond", Zone::Library);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+    let mut run = RunV1::new(
+        label_v1("tinker-mox-diamond-without-lands", actor),
+        actor,
+        state,
+    );
+    run.take("cast Tinker", cast_v1(tinker));
+    run.pass_until("Tinker's search", |menu| {
+        menu.iter().any(object_target_v1(mox))
+    });
+    run.take("find Mox Diamond", object_target_v1(mox));
+    run.finish_if_offered();
+    run.expect("Mox Diamond's single-option entry", |menu| {
+        options_of_v1(menu, mox, 1)
+    });
+    run.answer(0);
+    run.settle(|_, _| None);
+    run
+}
+
+#[test]
+fn flat_v9_coverage_i_tinker_mox_diamond_without_lands_is_not_interposed() {
+    let runs: Vec<_> = SEATS
+        .into_iter()
+        .map(tinker_mox_diamond_without_lands_v1)
+        .collect();
+    assert_admitted_v1(&runs, &[]);
 }
 
 #[test]
@@ -1421,6 +1706,93 @@ fn flat_v9_coverage_s_two_monolith_activations_admit() {
                 "choose_target+finish_target_selection x3",
                 action_v1(A::InvalidDecisionRelation),
             ),
+            ("opponent", "pass x1", OBSERVATION_V1),
+            ("actor", "pass x1", OBSERVATION_V1),
+        ],
+    );
+}
+
+/// Design v8 B20's fixture setting: a state from the production Cube reset
+/// (`reset_cube_flat_action_v1`, which `expanded_deck_training_v1.rs`
+/// `episode_session_v1` uses for Cube episodes), with two 40-card Forest
+/// decks and their opening hands, moved to `active`'s first main phase with
+/// the FlatV9 history on. Its hand knowledge is by object, never by name.
+fn production_state_v1(active: PlayerId) -> GameState {
+    let forest = crate::card_def::card_id_by_name("Forest").unwrap();
+    let session = FastActorSessionV1::reset_cube_flat_action_v1(
+        7,
+        123,
+        8192,
+        8192,
+        ["production-p0".to_string(), "production-p1".to_string()],
+        [vec![forest; 40], vec![forest; 40]],
+        active,
+        [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
+        Some(crate::sideboard::DeckFormatV1::Limited40V1),
+    )
+    .unwrap();
+    let mut state = session.game_state().clone();
+    assert!(!state.hand_knowledge_by_name_v2);
+    state.step = Step::Main1;
+    state.active_player = active;
+    state.priority_player = active;
+    if state.flat_v9_history_v1.is_none() {
+        crate::flat_v9_history_v1::enable_v1(&mut state);
+    }
+    state
+}
+
+/// B20 on the production reset: the departed-target scenario
+/// (`tidebinder_departed_v1`) on `production_state_v1`.
+fn production_tidebinder_departed_v1(actor: PlayerId) -> RunV1 {
+    let opponent = actor.opponent();
+    let mut state = production_state_v1(opponent);
+    let key = put(&mut state, opponent, "Manifold Key", Zone::Battlefield);
+    let ring = put(&mut state, opponent, "Sol Ring", Zone::Battlefield);
+    state.objects.get_mut(ring).tapped = true;
+    add_mana_v1(&mut state, opponent, &[(ManaColor::C, 1)]);
+    let held: Vec<_> = (0..2)
+        .map(|_| put(&mut state, actor, "Tishana's Tidebinder", Zone::Hand))
+        .collect();
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 2), (ManaColor::C, 4)]);
+    let mut run = RunV1::new(
+        label_v1("production-tidebinder-departed", actor),
+        actor,
+        state,
+    );
+    activate_key_v1(&mut run, key, ring);
+    tidebinder_targets_v1(&mut run, held[0], key);
+    tidebinder_targets_v1(&mut run, held[1], key);
+    run.settle(|_, _| None);
+    assert!(!run.state().hand_knowledge_by_name_v2);
+    run
+}
+
+#[test]
+fn flat_v9_coverage_s_departed_target_on_the_production_reset_admits() {
+    let runs: Vec<_> = SEATS
+        .into_iter()
+        .map(production_tidebinder_departed_v1)
+        .collect();
+    assert_admitted_v1(
+        &runs,
+        &[
+            (
+                "actor",
+                "choose_target+finish_target_selection x2",
+                action_v1(A::InvalidDecisionRelation),
+            ),
+            ("opponent", "pass x1", OBSERVATION_V1),
+            ("actor", "cast_spell+pass x2", OBSERVATION_V1),
+            ("actor", "pass x1", OBSERVATION_V1),
+            ("opponent", "pass x1", OBSERVATION_V1),
+            (
+                "actor",
+                "choose_target+finish_target_selection x3",
+                action_v1(A::InvalidDecisionRelation),
+            ),
+            ("opponent", "pass x1", OBSERVATION_V1),
+            ("actor", "pass x1", OBSERVATION_V1),
             ("opponent", "pass x1", OBSERVATION_V1),
             ("actor", "pass x1", OBSERVATION_V1),
         ],
@@ -1937,6 +2309,124 @@ fn staged_trigger_order_v1(actor: PlayerId) -> FastActorSessionV1 {
     session
 }
 
+/// Round-1 A1: a staged trigger order above an S stack. The opponent cracks
+/// Polluted Delta and the actor's Tidebinder trigger targets the ability,
+/// whose sacrificed source has a captured-identity row (B20). Nine Elvish
+/// Mystics then enter under the actor's Guide of Souls, and Guide leaves for
+/// its owner's library before the nine triggers are ordered, so each names
+/// its frozen source through a `PendingTrigger{p}` record (B6). The staged
+/// rows, the records' rows and edges and the B20 row must all keep Rust's
+/// canonical places.
+fn staged_hidden_sources_above_a_stack_target_v1(actor: PlayerId) -> FastActorSessionV1 {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(opponent);
+    let delta = put(&mut state, opponent, "Polluted Delta", Zone::Battlefield);
+    put(&mut state, opponent, "Island", Zone::Library);
+    let tidebinder = put(&mut state, actor, "Tishana's Tidebinder", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+    let mut run = RunV1::new(
+        label_v1("p-staged-hidden-stack-target-setup", actor),
+        actor,
+        state,
+    );
+    run.take("crack Polluted Delta", activate_v1(delta, None));
+    tidebinder_targets_entry_v1(&mut run, tidebinder, delta);
+    let mut state = run.state().clone();
+    assert!(
+        state.stack.iter().any(|item| item
+            .targets
+            .iter()
+            .any(|target| matches!(target, crate::state::Target::StackItem(_)))),
+        "{}",
+        run.text()
+    );
+    let guide = put(&mut state, actor, "Guide of Souls", Zone::Battlefield);
+    let mystics: Vec<_> = (0..9)
+        .map(|_| put(&mut state, actor, "Elvish Mystic", Zone::Hand))
+        .collect();
+    state.engine.event_log.clear();
+    propose_and_commit_batch(
+        &mut state,
+        mystics
+            .iter()
+            .map(|&mystic| ProposedEvent::zone_change(mystic, Zone::Battlefield))
+            .collect(),
+    );
+    let triggers = crate::trigger::collect_and_process(&mut state);
+    assert_eq!(triggers.len(), 9);
+    state.engine.pending_triggers.extend(triggers);
+    propose_and_commit(&mut state, ProposedEvent::zone_change(guide, Zone::Library));
+    state.engine.event_log.clear();
+    let session = FastActorSessionV1::from_cube_v1_limited40_fixture_state(state);
+    let menu = session.diagnostic_current_action_semantics().unwrap();
+    assert!(
+        menu.len() == 9
+            && menu
+                .iter()
+                .all(|row| matches!(row, ActionSemanticV1::ChooseTriggerOrderNext { .. })),
+        "{menu:#?}"
+    );
+    session
+}
+
+/// Ruling B-A1: a selection's `selected_targets` keep the actual pick order
+/// (Doomsday's library pick, then its graveyard pick), while the projected
+/// `legal_targets` follow the decision-local library's order, library part
+/// first.
+#[test]
+fn flat_v9_b_a1_selected_targets_keep_pick_order() {
+    for actor in SEATS {
+        let [_, mixed] = doomsday_v1(actor);
+        let observation = mixed
+            .flat_v9_observation_json_v1(decision_v1(&mixed))
+            .unwrap();
+        let choice = &observation["projection"]["engine_context"]["pending_effect"]["choice"];
+        let zones = |key: &str| -> Vec<String> {
+            choice[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|target| target["object"]["zone"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(zones("selected_targets"), ["Library", "Graveyard"]);
+        let legal = zones("legal_targets");
+        let first_graveyard = legal.iter().position(|zone| zone == "Graveyard");
+        assert!(
+            first_graveyard.is_none_or(|at| legal[at..].iter().all(|zone| zone == "Graveyard")),
+            "{legal:?}"
+        );
+        let library: Vec<u64> = observation["extensions"]["decision_local_library"]["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|card| card["stable"]["arena_id"].as_u64().unwrap())
+            .collect();
+        let legal_library: Vec<u64> = choice["legal_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|target| target["object"]["zone"] == "Library")
+            .map(|target| target["object"]["arena_id"].as_u64().unwrap())
+            .collect();
+        let unselected: Vec<u64> = library
+            .into_iter()
+            .filter(|id| legal_library.contains(id))
+            .collect();
+        assert_eq!(legal_library, unselected);
+    }
+}
+
+#[test]
+fn flat_v9_coverage_p_staged_hidden_sources_above_a_stack_target_encode() {
+    for actor in SEATS {
+        assert_encodes_v1(
+            &label_v1("p-staged-hidden-stack-target", actor),
+            &staged_hidden_sources_above_a_stack_target_v1(actor),
+        );
+    }
+}
+
 /// Every family P case by label.
 fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
     let [pile, mixed] = doomsday_v1(actor);
@@ -1957,13 +2447,35 @@ fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
             label_v1("p-staged-trigger-order", actor),
             staged_trigger_order_v1(actor),
         ),
+        (
+            label_v1("p-staged-hidden-stack-target", actor),
+            staged_hidden_sources_above_a_stack_target_v1(actor),
+        ),
     ]
 }
 
 fn assert_encodes_v1(label: &str, session: &FastActorSessionV1) {
     let menu = session.diagnostic_current_action_semantics().unwrap();
     match encode_v1(session) {
-        Ok(_) => eprintln!("{label}: {} encodes", menu_label_v1(&menu)),
+        Ok((tensor, pairs)) if predecessor_v1(session) == OutcomeV1::Encodes => {
+            // A row Rust already encodes at base (family P parity): not a
+            // decision A4 admits, so outside B21.
+            let _ = (tensor, pairs);
+            eprintln!("{label}: {} encodes", menu_label_v1(&menu));
+        }
+        Ok((tensor, pairs)) => {
+            eprintln!("{label}: {} encodes", menu_label_v1(&menu));
+            // B21 holds at every admitted state, the family P cases included.
+            let stack_targets = session.game_state().stack.iter().any(|item| {
+                item.targets
+                    .iter()
+                    .any(|target| matches!(target, crate::state::Target::StackItem(_)))
+            });
+            let digest = tensor_digest_v1(&tensor, &pairs);
+            if let Some(failure) = invariance_breaks_v1(session, Some(&digest), stack_targets) {
+                panic!("{label}: B21: {failure}");
+            }
+        }
         Err(outcome) => panic!(
             "{label}: {} {outcome:?}\n{}",
             menu_label_v1(&menu),
@@ -2035,10 +2547,15 @@ fn flat_v9_coverage_p_staged_trigger_order_encodes() {
 fn flat_v9_coverage_cases_for_python() {
     let mut encoded = Vec::new();
     let mut refused = Vec::new();
+    let mut checked = Vec::new();
     for actor in SEATS {
         for (label, session) in parity_sessions_v1(actor) {
             assert_encodes_v1(&label, &session);
-            encoded.push(super::cube_parity_case_v1(&session, &label).1);
+            let mut case = super::cube_parity_case_v1(&session, &label).1;
+            let (observation, legal_actions) = python_input_v1(&session);
+            case["observation"] = observation;
+            case["legal_actions"] = serde_json::Value::Array(legal_actions);
+            encoded.push(case);
         }
         let runs = [
             flash_painter_v1(actor, true),
@@ -2070,10 +2587,15 @@ fn flat_v9_coverage_cases_for_python() {
             rule_h_known_basic_v1(actor),
             rule_h_frog_v1(actor, true),
             rule_h_frog_v1(actor, false),
-            tidebinder_with_hidden_trigger_v1(actor),
+            tidebinder_with_hidden_trigger_v1(actor, true),
+            tidebinder_with_hidden_trigger_v1(actor, false),
             menace_blocks_v1(actor, true),
             menace_blocks_v1(actor, false),
             tidebinder_fetchland_v1(actor),
+            tinker_mox_diamond_without_lands_v1(actor),
+            tidebinder_hidden_source_menu_v1(actor),
+            echo_miracle_v1(actor, true),
+            echo_miracle_v1(actor, false),
         ];
         let runs: Vec<_> = runs
             .into_iter()
@@ -2088,7 +2610,10 @@ fn flat_v9_coverage_cases_for_python() {
                 }
             }
         }
+        checked.extend(runs);
     }
+    // The export is written first, so a failure below still leaves the
+    // Python reference its cases.
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT") {
         std::fs::write(
             path,
@@ -2102,62 +2627,146 @@ fn flat_v9_coverage_cases_for_python() {
         )
         .unwrap();
     }
+    assert_renumbering_invariant_v1(&checked);
 }
 
 // ---- B21: no identifiers, the invariance property test ------------------------
 
-/// A consistent random renumbering of every arena id of `state` (design v8
-/// B21): object ids are permuted by a seeded shuffle everywhere they occur,
-/// map keys included, and the arena is reordered to match, as the infoset
-/// relabel does (`infoset_v1/recovery.rs`). Binding fingerprints that hash
-/// ids are recomputed. The result is encoded, never played on.
-fn renumbered_v1(state: &GameState, seed: u64) -> GameState {
-    use serde_json::Value;
-    let count = state.objects.len();
-    let mut permutation: Vec<u32> = (0..u32::try_from(count).unwrap()).collect();
+/// A seeded Fisher-Yates shuffle of `0..count` (xorshift64).
+fn shuffled_v1(count: usize, seed: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..count).collect();
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     for i in (1..count).rev() {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        let j = usize::try_from(x % (i as u64 + 1)).unwrap();
-        permutation.swap(i, j);
+        order.swap(i, usize::try_from(x % (i as u64 + 1)).unwrap());
     }
-    fn relabel(value: &mut Value, permutation: &[u32]) {
-        if let Some(id) = crate::infoset_v1::rewrite::parse_tag(value) {
-            *value = permutation[id.0 as usize].into();
-            return;
+    order
+}
+
+/// `state` serialized with every arena id and every stack-item id tagged,
+/// so a relabel finds each reference by value, map keys included.
+fn tagged_state_v1(state: &GameState) -> serde_json::Value {
+    let _stack_items = crate::ids::StackItemIdTaggingV1::begin();
+    crate::infoset_v1::rewrite::tagged_value(state)
+}
+
+fn stack_tag_v1(text: &str) -> Option<u64> {
+    text.strip_prefix(crate::ids::STACK_ITEM_ID_TAG_PREFIX_V1)?
+        .parse()
+        .ok()
+}
+
+/// Every nonzero stack-item id a tagged state names.
+fn stack_item_ids_v1(value: &serde_json::Value, out: &mut std::collections::BTreeSet<u64>) {
+    match value {
+        serde_json::Value::String(text) => out.extend(stack_tag_v1(text).filter(|id| *id != 0)),
+        serde_json::Value::Array(items) => {
+            items.iter().for_each(|item| stack_item_ids_v1(item, out))
         }
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                out.extend(stack_tag_v1(key).filter(|id| *id != 0));
+                stack_item_ids_v1(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Design v8 B21's renumbering of seed `seed`: a shuffle of the arena ids
+/// and an order-changing shuffle of the stack-item ids in use (a reversal
+/// when the shuffle keeps their order). Seed 0 is the identity.
+fn renumbering_v1(
+    state: &GameState,
+    seed: u64,
+) -> (Vec<u32>, std::collections::BTreeMap<u64, u64>) {
+    let count = state.objects.len();
+    if seed == 0 {
+        return (
+            (0..u32::try_from(count).unwrap()).collect(),
+            std::collections::BTreeMap::new(),
+        );
+    }
+    let objects = shuffled_v1(count, seed)
+        .into_iter()
+        .map(|new| u32::try_from(new).unwrap())
+        .collect();
+    let mut ids = std::collections::BTreeSet::new();
+    stack_item_ids_v1(&tagged_state_v1(state), &mut ids);
+    let ids: Vec<u64> = ids.into_iter().collect();
+    let mut order = shuffled_v1(ids.len(), seed ^ 0x5A17_C0DE);
+    if order.windows(2).all(|pair| pair[0] < pair[1]) {
+        order.reverse();
+    }
+    let stack_items = ids
+        .iter()
+        .zip(order)
+        .map(|(&old, new)| (old, ids[new]))
+        .collect();
+    (objects, stack_items)
+}
+
+/// `state` with arena ids renumbered through `objects` (old to new) and
+/// stack-item ids through `stack_items`, everywhere they occur, map keys
+/// included, and the arena reordered to match, as the infoset relabel does
+/// (`infoset_v1/recovery.rs`). Lists the engine builds in arena-id order are
+/// rebuilt as it would have built them, and binding fingerprints that hash
+/// ids are recomputed. The result is encoded, never played on.
+fn relabeled_state_v1(
+    state: &GameState,
+    objects: &[u32],
+    stack_items: &std::collections::BTreeMap<u64, u64>,
+) -> GameState {
+    relabeled_tagged_state_v1(tagged_state_v1(state), objects, stack_items)
+}
+
+/// `relabeled_state_v1` on a state already serialized by `tagged_state_v1`
+/// (and possibly edited): every tag becomes its renumbered id.
+fn relabeled_tagged_state_v1(
+    mut value: serde_json::Value,
+    objects: &[u32],
+    stack_items: &std::collections::BTreeMap<u64, u64>,
+) -> GameState {
+    use serde_json::Value;
+    let relabel_text = |text: &str| -> Option<Value> {
+        if let Some(id) = crate::infoset_v1::rewrite::parse_tag(&Value::String(text.to_owned())) {
+            return Some(objects[id.0 as usize].into());
+        }
+        stack_tag_v1(text).map(|id| stack_items.get(&id).copied().unwrap_or(id).into())
+    };
+    fn walk(value: &mut Value, relabel: &dyn Fn(&str) -> Option<Value>) {
         match value {
-            Value::Array(items) => items.iter_mut().for_each(|item| relabel(item, permutation)),
+            Value::String(text) => {
+                if let Some(new) = relabel(text) {
+                    *value = new;
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| walk(item, relabel)),
             Value::Object(map) => {
                 let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
                 for (key, mut child) in entries {
-                    relabel(&mut child, permutation);
-                    let key =
-                        match crate::infoset_v1::rewrite::parse_tag(&Value::String(key.clone())) {
-                            Some(id) => permutation[id.0 as usize].to_string(),
-                            None => key,
-                        };
+                    walk(&mut child, relabel);
+                    let key = match relabel(&key) {
+                        Some(Value::Number(new)) => new.to_string(),
+                        _ => key,
+                    };
                     map.insert(key, child);
                 }
             }
             _ => {}
         }
     }
-    let mut value = crate::infoset_v1::rewrite::tagged_value(state);
-    relabel(&mut value, &permutation);
+    walk(&mut value, &relabel_text);
+    let count = objects.len();
     let items = value["objects"]["items"].as_array_mut().unwrap();
     let old = std::mem::take(items);
     let mut new = vec![Value::Null; count];
     for (index, item) in old.into_iter().enumerate() {
-        new[permutation[index] as usize] = item;
+        new[objects[index] as usize] = item;
     }
     *items = new;
-    // Lists the engine builds in arena-id order are rebuilt as it would have
-    // built them under the new ids: the legend checkpoint's prepared pass
-    // (`legend_rule_v1::prepare`, which `validate` recomputes) and the hand
-    // knowledge rows (sorted by object, as the infoset export sorts them).
     fn by_object(items: &mut Value) {
         if let Some(items) = items.as_array_mut() {
             items.sort_by_key(|item| item["object"].as_u64());
@@ -2190,14 +2799,42 @@ fn renumbered_v1(state: &GameState, seed: u64) -> GameState {
     out
 }
 
-/// The FlatV9 tensor digest of a fresh Cube session on `state`, or its
-/// refusal.
-fn fresh_digest_v1(state: &GameState) -> Result<String, String> {
-    let session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state.clone());
+/// `session`'s live decision rebuilt from `state` with the session's own
+/// configuration and surface settings, carrying a surface reshape in
+/// progress renamed by `objects` (`rebuilt_with_state_v1`).
+fn imported_session_v1(
+    session: &FastActorSessionV1,
+    state: GameState,
+    objects: &[u32],
+) -> FastActorSessionV1 {
+    let ids: std::collections::BTreeMap<u64, u64> = objects
+        .iter()
+        .enumerate()
+        .map(|(old, &new)| (old as u64, u64::from(new)))
+        .collect();
+    session.rebuilt_with_state_v1(state, &ids)
+}
+
+/// `session`'s live decision under a renumbering (see `renumbering_v1`).
+fn relabeled_session_v1(
+    session: &FastActorSessionV1,
+    objects: &[u32],
+    stack_items: &std::collections::BTreeMap<u64, u64>,
+) -> FastActorSessionV1 {
+    imported_session_v1(
+        session,
+        relabeled_state_v1(session.game_state(), objects, stack_items),
+        objects,
+    )
+}
+
+/// The FlatV9 tensor digest of a rebuilt session's live decision; B21 needs
+/// it on both sides, so a refusal or a missing decision is an error.
+fn imported_digest_v1(session: &FastActorSessionV1) -> Result<String, String> {
     match session.current_response() {
-        crate::rl_session::FastActorResponseV1::Decision(_) => encode_v1(&session)
+        crate::rl_session::FastActorResponseV1::Decision(_) => encode_v1(session)
             .map(|(tensor, pairs)| tensor_digest_v1(&tensor, &pairs))
-            .map_err(|outcome| format!("{outcome:?}")),
+            .map_err(|outcome| format!("FlatV9 refuses it: {outcome:?}")),
         other => Err(format!("no live decision: {other:?}")),
     }
 }
@@ -2205,23 +2842,176 @@ fn fresh_digest_v1(state: &GameState) -> Result<String, String> {
 /// Seeds of the renumberings each admitted decision is checked under.
 const RENUMBERING_SEEDS_V1: [u64; 3] = [1, 2, 3];
 
-/// B21 at one admitted decision: the actor's FlatV9 tensors and pairing are
-/// byte-identical under every renumbering. Returns the first seed whose
-/// renumbering changes them, with both outcomes.
-fn renumbering_breaks_v1(state: &GameState) -> Option<(u64, String)> {
-    let base = fresh_digest_v1(state);
-    RENUMBERING_SEEDS_V1.into_iter().find_map(|seed| {
-        let renumbered = fresh_digest_v1(&renumbered_v1(state, seed));
-        (renumbered != base).then(|| (seed, format!("{base:?} vs {renumbered:?}")))
-    })
+/// Design v8 B21's hidden-source substitutions of `session`'s live state:
+/// for each stack entry whose captured source is a hidden occurrence (rule
+/// H's: captured in a library, or in a hand the actor does not own) and is
+/// still that same live incarnation, every other object of the same owner in
+/// the same hidden zone that the actor does not know becomes the same card
+/// and the entry's source. The actor cannot tell the two states apart. Each
+/// is a test-only copy, encoded and never played on.
+fn substitutions_v1(session: &FastActorSessionV1) -> Vec<(String, GameState)> {
+    use serde_json::Value;
+    let state = session.game_state();
+    let actor = player_of_v1(decision_v1(session).acting_player);
+    let hidden = |id: ObjectId| {
+        let object = state.objects.get(id);
+        object.zone == Zone::Library || (object.zone == Zone::Hand && object.owner != actor)
+    };
+    let known = |id: ObjectId| {
+        let object = state.objects.get(id);
+        state.players[object.owner.index()].library.contains(&id)
+            && state.library_knowledge[actor.index()][object.owner.index()]
+                .iter()
+                .any(|entry| entry.object == id)
+            || state
+                .known_hand_cards(actor, object.owner)
+                .iter()
+                .any(|entry| entry.object == id)
+    };
+    let mut out = Vec::new();
+    for (index, item) in state.stack.iter().enumerate() {
+        let source = item.source;
+        let live = state.objects.get(source);
+        // An ability's captured source is its ability contract, a spell's its
+        // stack contract.
+        let captured = item
+            .v4
+            .ability_source_contract
+            .map(|contract| (contract.source, contract.zone, contract.zone_change_count))
+            .or_else(|| {
+                item.v4
+                    .source_contract
+                    .map(|contract| (contract.source, contract.zone, contract.zone_change_count))
+            });
+        let captured_here = captured.is_none_or(|(object, zone, generation)| {
+            object == source && zone == live.zone && generation == live.zone_change_count
+        });
+        if !hidden(source) || !captured_here {
+            continue;
+        }
+        let owner = state.objects.get(source).owner;
+        let zone = state.objects.get(source).zone;
+        let substitutes: Vec<ObjectId> = state
+            .objects
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|&id| {
+                id != source
+                    && state.objects.get(id).owner == owner
+                    && state.objects.get(id).zone == zone
+                    && !known(id)
+            })
+            .collect();
+        for substitute in substitutes {
+            let mut value = tagged_state_v1(state);
+            let tag = |id: ObjectId| {
+                Value::String(format!("{}{}", crate::ids::OBJECT_ID_TAG_PREFIX_V1, id.0))
+            };
+            let generation = state.objects.get(substitute).zone_change_count;
+            fn repoint(value: &mut Value, from: &Value, to: &Value, generation: u32) {
+                match value {
+                    Value::Array(items) => items
+                        .iter_mut()
+                        .for_each(|item| repoint(item, from, to, generation)),
+                    Value::Object(map) => {
+                        let keys: Vec<String> = map.keys().cloned().collect();
+                        for key in keys {
+                            if map[&key] == *from {
+                                map.insert(key.clone(), to.clone());
+                                if let Some(partner) =
+                                    crate::infoset_v1::rewrite::generation_partner(&key, map)
+                                {
+                                    map.insert(partner, generation.into());
+                                } else if map.contains_key("zone_change_count") {
+                                    map.insert("zone_change_count".into(), generation.into());
+                                }
+                            } else if let Some(child) = map.get_mut(&key) {
+                                repoint(child, from, to, generation);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            repoint(
+                &mut value["stack"][index],
+                &tag(source),
+                &tag(substitute),
+                generation,
+            );
+            let card = state.objects.get(source);
+            let item = &mut value["objects"]["items"][substitute.0 as usize];
+            item["card_def"] = card.card_def.into();
+            item["name"] = card.name.clone().into();
+            let (identity, _) = renumbering_v1(state, 0);
+            let substituted =
+                relabeled_tagged_state_v1(value, &identity, &std::collections::BTreeMap::new());
+            out.push((
+                format!(
+                    "stack entry {index}: source {} for {}",
+                    substitute.0, source.0
+                ),
+                substituted,
+            ));
+        }
+    }
+    out
 }
 
-/// Checks B21 at every decision `runs` visited that only FlatV9 admits.
+/// B21 at one admitted decision of `session` (`live`: its FlatV9 digest):
+/// the decision rebuilt unchanged gives the live tensors, and every
+/// renumbering (arena ids and, out of order, stack-item ids) and, on a
+/// decision with a stack-item target, every hidden-source substitution gives
+/// byte-identical tensors and pairing. Every rebuilt side must encode.
+/// Returns the first failure.
+fn invariance_breaks_v1(
+    session: &FastActorSessionV1,
+    live: Option<&str>,
+    stack_targets: bool,
+) -> Option<String> {
+    let (identity, _) = renumbering_v1(session.game_state(), 0);
+    let base = match imported_digest_v1(&relabeled_session_v1(
+        session,
+        &identity,
+        &std::collections::BTreeMap::new(),
+    )) {
+        Ok(digest) => digest,
+        Err(error) => return Some(format!("the unchanged rebuild: {error}")),
+    };
+    if live.is_some_and(|live| live != base) {
+        return Some(format!(
+            "the unchanged rebuild differs from the live decision: {base}"
+        ));
+    }
+    for seed in RENUMBERING_SEEDS_V1 {
+        let (objects, stack_items) = renumbering_v1(session.game_state(), seed);
+        match imported_digest_v1(&relabeled_session_v1(session, &objects, &stack_items)) {
+            Ok(digest) if digest == base => {}
+            Ok(digest) => return Some(format!("seed {seed}: {base} vs {digest}")),
+            Err(error) => return Some(format!("seed {seed}: {error}")),
+        }
+    }
+    if stack_targets {
+        for (what, state) in substitutions_v1(session) {
+            match imported_digest_v1(&imported_session_v1(session, state, &identity)) {
+                Ok(digest) if digest == base => {}
+                Ok(digest) => return Some(format!("{what}: {base} vs {digest}")),
+                Err(error) => return Some(format!("{what}: {error}")),
+            }
+        }
+    }
+    None
+}
+
+/// Checks B21 at every decision `runs` visited that only FlatV9 admits, and
+/// B3 and B5 against the base matrix at every visited decision (with no
+/// listed base refusals; `assert_admitted_v1` lists them).
 fn assert_renumbering_invariant_v1(runs: &[RunV1]) {
+    assert_base_matrix_v1(runs, None);
     for run in runs {
         if let Some((step, failure)) = run.invariance.first() {
             panic!(
-                "{}: renumbering changes the admitted decision at step {step}: {failure}\n{}",
+                "{}: B21 fails at the admitted decision at step {step}: {failure}\n{}",
                 run.label,
                 run.text()
             );
@@ -2230,6 +3020,68 @@ fn assert_renumbering_invariant_v1(runs: &[RunV1]) {
 }
 
 // ---- Phase 2: family I (design v8 B28) ----------------------------------------
+
+/// B28: Echo of Eons, a draw for both players. Each player shuffles hand and
+/// graveyard into library and draws seven. Every card the actor shuffles is a
+/// Metamorphosis Fanatic, so the actor's first draw this turn is a Fanatic
+/// and its miracle reveal is issued while Echo is suspended; the opponent
+/// draws Forests. The reveal is made, then the miracle trigger casts the
+/// Fanatic or declines.
+fn echo_miracle_v1(actor: PlayerId, cast: bool) -> RunV1 {
+    let opponent = actor.opponent();
+    let mut state = ready_state_for(actor);
+    let fanatics: Vec<_> = (0..8)
+        .map(|_| put(&mut state, actor, "Metamorphosis Fanatic", Zone::Library))
+        .collect();
+    for _ in 0..8 {
+        put(&mut state, opponent, "Forest", Zone::Library);
+    }
+    crate::flat_v9_history_v1::enable_v1(&mut state);
+    let echo = put(&mut state, actor, "Echo of Eons", Zone::Hand);
+    add_mana_v1(
+        &mut state,
+        actor,
+        &[(ManaColor::U, 2), (ManaColor::B, 1), (ManaColor::C, 5)],
+    );
+    assert_eq!(state.players[actor.index()].draws_this_turn, 0);
+    let name = if cast {
+        "echo-miracle-cast"
+    } else {
+        "echo-miracle-decline"
+    };
+    let mut run = RunV1::new(label_v1(name, actor), actor, state);
+    run.take("cast Echo of Eons", cast_v1(echo));
+    let is_reveal = |menu: &[ActionSemanticV1]| {
+        effect_source_v1(menu).is_some_and(|source| {
+            fanatics.contains(&source)
+                && menu.len() == 2
+                && menu
+                    .iter()
+                    .all(|row| matches!(row, ActionSemanticV1::ChooseEffectOption { .. }))
+        })
+    };
+    run.pass_until("the miracle reveal", is_reveal);
+    let fanatic = effect_source_v1(&run.menu()).unwrap();
+    run.answer(1);
+    run.settle(|_, menu| options_of_v1(menu, fanatic, 2).then(|| usize::from(!cast)));
+    run
+}
+
+#[test]
+fn flat_v9_coverage_i_miracle_reveal_under_echo_of_eons_admits() {
+    let runs: Vec<_> = SEATS
+        .into_iter()
+        .flat_map(|actor| [echo_miracle_v1(actor, true), echo_miracle_v1(actor, false)])
+        .collect();
+    assert_admitted_v1(
+        &runs,
+        &[(
+            "actor",
+            "choose_effect_option x2",
+            action_v1(A::InvalidActionReference),
+        )],
+    );
+}
 
 /// Brainstorm draws Metamorphosis Fanatic, the reveal is made, and the
 /// Miracle trigger's own choice casts it (option 0) or declines (option 1).
@@ -2746,6 +3598,84 @@ fn flat_v9_coverage_l_inconsistent_legend_menus_refuse() {
     }
 }
 
+/// B11 and ruling B-A2: Ragavan and its Phantasmal Image copy form a group
+/// with Sol Ring, a nonmember, between them on the battlefield. Under every
+/// renumbering the legend pass is rebuilt (`relabeled_state_v1`), each row
+/// still names the member of its public rank, and executing each row keeps
+/// exactly that member and the nonmember.
+#[test]
+fn flat_v9_b11_renumbered_legend_rows_execute_their_keep() {
+    for actor in SEATS {
+        let mut state = ready_v1(actor);
+        let ragavan = put(
+            &mut state,
+            actor,
+            "Ragavan, Nimble Pilferer",
+            Zone::Battlefield,
+        );
+        let ring = put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+        let image = put(&mut state, actor, "Phantasmal Image", Zone::Hand);
+        propose_and_commit_batch(
+            &mut state,
+            vec![ProposedEvent::zone_change(image, Zone::Battlefield)],
+        );
+        let mut run = RunV1::new(label_v1("b11-interleaved-legend", actor), actor, state);
+        copy_donor_v1(&mut run, ragavan);
+        run.expect("the legend rule", |menu| legend_menu_v1(menu, 2));
+        let battlefield = &run.state().players[actor.index()].battlefield;
+        let ranks: Vec<_> = [ragavan, ring, image]
+            .iter()
+            .map(|id| battlefield.iter().position(|object| object == id))
+            .collect();
+        assert!(
+            ranks[0] < ranks[1] && ranks[1] < ranks[2],
+            "interleaved: {ranks:?}"
+        );
+        let keeps = |session: &FastActorSessionV1| -> Vec<u32> {
+            session
+                .diagnostic_current_action_semantics()
+                .unwrap()
+                .iter()
+                .map(|row| match row {
+                    ActionSemanticV1::ChooseLegendPermanent { keep, .. } => keep.arena_id,
+                    other => panic!("not a legend row: {other:?}"),
+                })
+                .collect()
+        };
+        let original = keeps(&run.session);
+        for seed in (0..=7).chain(RENUMBERING_SEEDS_V1) {
+            let (objects, stack_items) = renumbering_v1(run.state(), seed);
+            let renumbered = relabeled_session_v1(&run.session, &objects, &stack_items);
+            let rows = keeps(&renumbered);
+            let expected: Vec<u32> = original
+                .iter()
+                .map(|&keep| objects[keep as usize])
+                .collect();
+            assert_eq!(rows, expected, "seed {seed}: rows follow public rank");
+            for (index, &keep) in rows.iter().enumerate() {
+                let mut fork = renumbered.clone();
+                let d = decision_v1(&fork);
+                fork.step(d.episode_id, d.step, u32::try_from(index).unwrap())
+                    .unwrap_or_else(|error| panic!("seed {seed} row {index}: {error:?}"));
+                let zone = |id: u32| fork.game_state().objects.get(ObjectId(id)).zone;
+                assert_eq!(
+                    zone(keep),
+                    Zone::Battlefield,
+                    "seed {seed} row {index} keeps"
+                );
+                for &other in rows.iter().filter(|&&other| other != keep) {
+                    assert_eq!(zone(other), Zone::Graveyard, "seed {seed} row {index}");
+                }
+                assert_eq!(
+                    zone(objects[ring.0 as usize]),
+                    Zone::Battlefield,
+                    "seed {seed} row {index}: the nonmember stays"
+                );
+            }
+        }
+    }
+}
+
 /// B21 must detect a disabled legend public order: some renumbering flips
 /// the engine's arena-id member order, which then reaches the rows.
 #[test]
@@ -2754,20 +3684,19 @@ fn flat_v9_b21_detects_a_disabled_legend_public_order() {
     for actor in SEATS {
         let (mut run, _) = ragavan_copies_v1(actor, 1, "b21-legend");
         run.expect("the legend rule", |menu| legend_menu_v1(menu, 2));
-        let state = run.state().clone();
-        let base = fresh_digest_v1(&state);
-        assert!(base.is_ok());
+        let digest = |seed: u64| {
+            let (objects, stack_items) = renumbering_v1(run.state(), seed);
+            imported_digest_v1(&relabeled_session_v1(&run.session, &objects, &stack_items))
+        };
+        let base = digest(0);
+        assert!(base.is_ok(), "{base:?}");
         for seed in 1..=32 {
-            assert_eq!(
-                fresh_digest_v1(&renumbered_v1(&state, seed)),
-                base,
-                "seed {seed}"
-            );
+            assert_eq!(digest(seed), base, "seed {seed}");
         }
         NO_LEGEND_ORDER.with(|switch| switch.set(true));
-        let disabled_base = fresh_digest_v1(&state);
-        let detected =
-            (1..=32).any(|seed| fresh_digest_v1(&renumbered_v1(&state, seed)) != disabled_base);
+        let disabled_base = digest(0);
+        assert!(disabled_base.is_ok(), "{disabled_base:?}");
+        let detected = (1..=32).any(|seed| digest(seed) != disabled_base);
         NO_LEGEND_ORDER.with(|switch| switch.set(false));
         assert!(detected, "B21 detects the disabled legend public order");
     }
@@ -3221,6 +4150,20 @@ fn flat_v9_coverage_w_search_and_effect_targets_above_a_queued_ward() {
         eprintln!("{}", run.text());
         assert_eq!(run.refusals(), Vec::new(), "{}", run.text());
         assert!(!run.predecessor_refusals().is_empty(), "{}", run.text());
+        // B5: the V3 cache, built with the frozen extension and normalizer,
+        // keeps base's refusal wherever a life Ward is queued or pending.
+        for visit in &run.visits {
+            if visit.predecessor != OutcomeV1::Encodes {
+                assert_eq!(
+                    visit.rebuilt.as_ref().map(|(scorers, _)| scorers[4]),
+                    Some(action_v1(A::InvalidDecisionRelation)),
+                    "{} step {}: the V3 cache error\n{}",
+                    run.label,
+                    visit.step,
+                    run.text()
+                );
+            }
+        }
     }
     assert_renumbering_invariant_v1(&runs);
 }
@@ -3355,19 +4298,54 @@ fn flat_v9_rule_h_search_tie_rule() {
     for actor in SEATS {
         let mut run = rule_h_search_tie_state_v1(actor);
         assert_eq!(run.visit(), OutcomeV1::Encodes, "{}", run.text());
-        let state = run.state().clone();
-        let base = fresh_digest_v1(&state);
+        // Round-1 A5: outside the V9 scope every predecessor scorer returns
+        // the base's own error, the stack-item target's ObservationContract,
+        // not the frozen candidate comparison's InvalidDecisionRelation.
+        assert_eq!(
+            scorers_v1(&run.session)[1..4],
+            [OBSERVATION_V1; 3],
+            "{}",
+            run.text()
+        );
+        let digest = |seed: u64| {
+            let (objects, stack_items) = renumbering_v1(run.state(), seed);
+            imported_digest_v1(&relabeled_session_v1(&run.session, &objects, &stack_items))
+        };
+        let base = digest(0);
+        assert!(base.is_ok(), "{base:?}");
         for seed in 1..=32 {
-            assert_eq!(
-                fresh_digest_v1(&renumbered_v1(&state, seed)),
-                base,
-                "seed {seed}"
-            );
+            assert_eq!(digest(seed), base, "seed {seed}");
         }
+        // Ruling B-A1: the projected legal targets, whose ordinals feed the
+        // pending-effect edges, follow the decision-local library's tie-ruled
+        // search order (the known Island first).
+        let observation = run
+            .session
+            .flat_v9_observation_json_v1(decision_v1(&run.session))
+            .unwrap();
+        let library: Vec<u64> = observation["extensions"]["decision_local_library"]["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|card| card["stable"]["arena_id"].as_u64().unwrap())
+            .collect();
+        let choice = &observation["projection"]["engine_context"]["pending_effect"]["choice"];
+        let legal: Vec<u64> = choice["legal_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|target| target["object"]["arena_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(legal, library, "{}", run.text());
+        let known: Vec<u64> = run.state().library_knowledge[actor.index()][actor.index()]
+            .iter()
+            .map(|entry| u64::from(entry.object.0))
+            .collect();
+        assert!(known.contains(&legal[0]), "the known Island comes first");
         NO_SEARCH_TIE.with(|switch| switch.set(true));
-        let disabled = fresh_digest_v1(&state);
-        let detected =
-            (1..=32).any(|seed| fresh_digest_v1(&renumbered_v1(&state, seed)) != disabled);
+        let disabled = digest(0);
+        assert!(disabled.is_ok(), "{disabled:?}");
+        let detected = (1..=32).any(|seed| digest(seed) != disabled);
         NO_SEARCH_TIE.with(|switch| switch.set(false));
         assert!(detected, "B21 detects the disabled search tie rule");
         run.settle(|_, _| None);
@@ -3546,8 +4524,11 @@ fn flat_v9_rule_h_frog_substitution_is_invisible_and_needs_the_reorder() {
 /// whose source is unrevealed in the actor's library (test-built, as
 /// `flat_action_v3.rs`'s hidden-source trigger test builds one). The native
 /// decision reads the waiting trigger's `PendingTrigger` record, so the
-/// ordinary export must carry V7 history.
-fn tidebinder_with_hidden_trigger_v1(actor: PlayerId) -> RunV1 {
+/// ordinary export must carry V7 history. Without `with_key`, B6's matched
+/// control: the same state without a StackItem target, where no ability is on
+/// the stack and the Tidebinder's trigger offers only Finish (a base success
+/// whose native decision reads the record as well).
+fn tidebinder_with_hidden_trigger_v1(actor: PlayerId, with_key: bool) -> RunV1 {
     let opponent = actor.opponent();
     let (mut state, key, ring, held) = key_state_v1(actor, 1);
     let tidebinder = held[0];
@@ -3569,11 +4550,15 @@ fn tidebinder_with_hidden_trigger_v1(actor: PlayerId) -> RunV1 {
                 )
                 .unwrap();
             }
-            Decision::CastSpellOrPass { player, .. } if player == opponent && !activated => {
+            Decision::CastSpellOrPass { player, .. }
+                if player == opponent && with_key && !activated =>
+            {
                 activated = true;
                 engine::step(&mut state, Action::ActivateAbility(key, 0)).unwrap();
             }
-            Decision::CastSpellOrPass { player, .. } if player == actor && activated && !cast => {
+            Decision::CastSpellOrPass { player, .. }
+                if player == actor && (activated || !with_key) && !cast =>
+            {
                 cast = true;
                 engine::step(&mut state, Action::CastSpell(tidebinder)).unwrap();
             }
@@ -3612,11 +4597,22 @@ fn tidebinder_with_hidden_trigger_v1(actor: PlayerId) -> RunV1 {
             optional_additional_cost_paid: None,
             paid_cost_refs: Vec::new(),
         });
-    let mut run = RunV1::new(label_v1("tidebinder-hidden-trigger", actor), actor, state);
-    run.expect("Tidebinder's target menu", |menu| {
-        menu.iter().any(stack_target_v1(key))
-    });
-    run.take("target the Key ability", stack_target_v1(key));
+    let label = if with_key {
+        "tidebinder-hidden-trigger"
+    } else {
+        "tidebinder-hidden-trigger-control"
+    };
+    let mut run = RunV1::new(label_v1(label, actor), actor, state);
+    if with_key {
+        run.expect("Tidebinder's target menu", |menu| {
+            menu.iter().any(stack_target_v1(key))
+        });
+        run.take("target the Key ability", stack_target_v1(key));
+    } else {
+        run.expect("Tidebinder's Finish-only target menu", |menu| {
+            !menu.is_empty() && menu.iter().all(is_finish_v1)
+        });
+    }
     run.finish_if_offered();
     run.settle(|_, _| None);
     run
@@ -3626,25 +4622,38 @@ fn tidebinder_with_hidden_trigger_v1(actor: PlayerId) -> RunV1 {
 fn flat_v9_coverage_s_target_selection_with_a_hidden_waiting_trigger() {
     let runs: Vec<_> = SEATS
         .into_iter()
-        .map(tidebinder_with_hidden_trigger_v1)
+        .map(|actor| tidebinder_with_hidden_trigger_v1(actor, true))
         .collect();
     for run in &runs {
         eprintln!("{}", run.text());
         assert_eq!(run.refusals(), Vec::new(), "{}", run.text());
     }
     assert_renumbering_invariant_v1(&runs);
+    // B6's matched control: a base success throughout, whose waiting
+    // trigger's record the export carries too.
+    let controls: Vec<_> = SEATS
+        .into_iter()
+        .map(|actor| tidebinder_with_hidden_trigger_v1(actor, false))
+        .collect();
+    for run in &controls {
+        eprintln!("{}", run.text());
+        assert!(
+            run.visits.iter().any(|visit| visit
+                .export
+                .as_ref()
+                .is_some_and(|export| export.to_string().contains("\"pending_trigger\""))),
+            "{}: the control carries the waiting trigger's record\n{}",
+            run.label,
+            run.text()
+        );
+    }
+    assert_admitted_v1(&controls, &[]);
 }
 
-thread_local! {
-    /// B21: the offset `RunV1::new` adds to the engine's stack-item id
-    /// counter, so every stack item a scenario creates is consistently
-    /// renumbered.
-    static STACK_ITEM_ID_OFFSET_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// B21: stack-item ids never reach a tensor. Every S scenario, replayed with
-/// every stack-item id renumbered, gives byte-identical tensors and pairing
-/// at every visited decision.
+/// B21: stack-item ids never reach a tensor, under an order-changing
+/// renumbering. On every S scenario's admitted decisions with two or more
+/// stack items, each renumbering reorders the ids in use, and the property
+/// test (run at every admitted decision) holds.
 #[test]
 fn flat_v9_b21_stack_item_ids_never_reach_a_tensor() {
     let scenarios: [fn(PlayerId) -> RunV1; 4] = [
@@ -3653,28 +4662,26 @@ fn flat_v9_b21_stack_item_ids_never_reach_a_tensor() {
         tidebinder_departed_v1,
         tidebinder_reverted_copy_v1,
     ];
+    let mut reordered = 0;
     for actor in SEATS {
         for scenario in scenarios {
-            let base = scenario(actor);
-            STACK_ITEM_ID_OFFSET_V1.with(|offset| offset.set(977));
-            let shifted = scenario(actor);
-            STACK_ITEM_ID_OFFSET_V1.with(|offset| offset.set(0));
-            let digests = |run: &RunV1| {
-                run.visits
-                    .iter()
-                    .map(|visit| (visit.seat, visit.menu.clone(), visit.digest.clone()))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(
-                digests(&base),
-                digests(&shifted),
-                "{}
-{}",
-                base.text(),
-                shifted.text()
-            );
+            let run = scenario(actor);
+            for seed in RENUMBERING_SEEDS_V1 {
+                let (_, stack_items) = renumbering_v1(run.state(), seed);
+                let old: Vec<_> = stack_items.keys().copied().collect();
+                let new: Vec<_> = stack_items.values().copied().collect();
+                if old.len() >= 2 {
+                    assert_ne!(old, new, "{}: seed {seed} keeps the order", run.label);
+                    reordered += 1;
+                }
+            }
+            assert_renumbering_invariant_v1(std::slice::from_ref(&run));
         }
     }
+    assert!(
+        reordered > 0,
+        "some scenario renumbers two or more stack items"
+    );
 }
 
 // ---- Phase 2: B32 forced menace blockers and B20's sacrificed fetchland --------
@@ -3770,6 +4777,126 @@ fn tidebinder_fetchland_v1(actor: PlayerId) -> RunV1 {
     tidebinder_targets_entry_v1(&mut run, tidebinder, delta);
     run.settle(|_, _| None);
     run
+}
+
+/// B14: an entry choice waits before trigger placement. Tidebinder's trigger
+/// waits to target the opponent's Manifold Key ability, and Painter's
+/// Servant enters for the actor without a chosen color: its color choice
+/// comes first, the read-only recompute returns None there, and no
+/// StackItem row is admitted until it is answered.
+#[test]
+fn flat_v9_b14_recompute_waits_for_an_entry_choice() {
+    for actor in SEATS {
+        let (state, key, ring, held) = key_state_v1(actor, 1);
+        let mut run = RunV1::new(label_v1("b14-entry-choice-waits", actor), actor, state);
+        activate_key_v1(&mut run, key, ring);
+        run.pass_until("the Tidebinder's cast", |menu| {
+            menu.iter().any(cast_v1(held[0]))
+        });
+        run.take("cast Tishana's Tidebinder", cast_v1(held[0]));
+        run.pass_until("Tidebinder's target menu", |menu| {
+            menu.iter().any(stack_target_v1(key))
+        });
+        let mut state = run.state().clone();
+        let painter = put(&mut state, actor, "Painter's Servant", Zone::Hand);
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(painter, Zone::Battlefield),
+        );
+        state.engine.event_log.clear();
+        assert!(!state.engine.pending_triggers.is_empty());
+        let mut waiting = RunV1::with_session(
+            label_v1("b14-entry-choice-waits", actor),
+            actor,
+            FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state),
+        );
+        let menu = waiting.menu();
+        assert!(
+            options_of_v1(&menu, painter, 5),
+            "the color choice comes first: {menu:#?}"
+        );
+        assert_eq!(
+            engine::current_trigger_target_decision_v1(waiting.state()),
+            None
+        );
+        assert!(!menu.iter().any(|row| matches!(
+            row,
+            ActionSemanticV1::ChooseTarget {
+                target: TargetRefV1::StackItem { .. },
+                ..
+            }
+        )));
+        waiting.answer(0);
+        waiting.expect(
+            "Tidebinder's target menu, once the color is chosen",
+            |menu| menu.iter().any(stack_target_v1(key)),
+        );
+        assert!(engine::current_trigger_target_decision_v1(waiting.state()).is_some());
+    }
+}
+
+/// Round-1 A2: Tidebinder's trigger asks for its target after Tidebinder has
+/// left for its owner's library, so the leading trigger's source is hidden
+/// and its target rows name the `PendingTrigger{0}` record
+/// (`policy_observation_v7.rs`, `flat_action_v4.rs`).
+fn tidebinder_hidden_source_menu_v1(actor: PlayerId) -> RunV1 {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(opponent);
+    let delta = put(&mut state, opponent, "Polluted Delta", Zone::Battlefield);
+    put(&mut state, opponent, "Island", Zone::Library);
+    let tidebinder = put(&mut state, actor, "Tishana's Tidebinder", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+    let mut setup = RunV1::new(
+        label_v1("tidebinder-hidden-source-menu-setup", actor),
+        actor,
+        state,
+    );
+    setup.take("crack Polluted Delta", activate_v1(delta, None));
+    setup.pass_until("the Tidebinder's cast", |menu| {
+        menu.iter().any(cast_v1(tidebinder))
+    });
+    setup.take("cast Tishana's Tidebinder", cast_v1(tidebinder));
+    setup.pass_until("Tidebinder's target menu", |menu| {
+        menu.iter().any(stack_target_v1(delta))
+    });
+    let mut state = setup.state().clone();
+    propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(tidebinder, Zone::Library),
+    );
+    state.engine.event_log.clear();
+    let mut run = RunV1::with_session(
+        label_v1("tidebinder-hidden-source-menu", actor),
+        actor,
+        FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state),
+    );
+    run.expect("the target menu of a hidden source", |menu| {
+        menu.iter().any(stack_target_v1(delta))
+    });
+    run.take("target the entry", stack_target_v1(delta));
+    run.finish_if_offered();
+    run.settle(|_, _| None);
+    run
+}
+
+#[test]
+fn flat_v9_coverage_s_hidden_trigger_source_target_menu_admits() {
+    let runs: Vec<_> = SEATS
+        .into_iter()
+        .map(tidebinder_hidden_source_menu_v1)
+        .collect();
+    assert_admitted_v1(
+        &runs,
+        &[
+            (
+                "actor",
+                "choose_target+finish_target_selection x2",
+                action_v1(A::InvalidDecisionRelation),
+            ),
+            ("opponent", "pass x1", OBSERVATION_V1),
+            ("actor", "pass x1", OBSERVATION_V1),
+        ],
+    );
 }
 
 #[test]
