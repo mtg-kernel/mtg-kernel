@@ -5635,3 +5635,8 @@ fn flat_v9_coverage_s_sacrificed_fetchland_source() {
     }
     assert_renumbering_invariant_v1(&runs);
 }
+
+// ---- C/R addendum v3 (design `FLAT-V9-ACTION-COVERAGE-ADDENDUM-CR-v3.md`) ---------
+
+#[path = "flat_v9_action_coverage_cr_tests.rs"]
+mod cr;
