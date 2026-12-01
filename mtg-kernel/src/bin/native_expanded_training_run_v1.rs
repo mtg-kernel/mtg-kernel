@@ -348,8 +348,11 @@ fn inspect_portable_chain() -> Result<(), String> {
 }
 
 /// Archive-light audit (`trajectory_archive_v1`): verifies a run's stored
-/// archive (every receipt pin, the trajectory chain and every retained
-/// trajectory file) and prints its record. It reads only.
+/// archive under its shared run lock (the contiguous receipt prefix and its
+/// completion, the trajectory chain, every kept trajectory file, every retry
+/// ledger, the collecting checkpoint of each update that resolves only by
+/// regeneration, the final checkpoint and a continuation's parent receipt)
+/// and prints its record. It reads only.
 fn verify_trajectory_archive() -> Result<(), String> {
     let usage =
         "usage: native_expanded_training_run_v1 --verify-trajectory-archive ABS_RUN_DIRECTORY";
@@ -368,9 +371,10 @@ fn verify_trajectory_archive() -> Result<(), String> {
 
 /// Archive-light resolution (`trajectory_archive_v1`): regenerates committed
 /// updates FIRST..=LAST from their retained collecting checkpoints into a
-/// fresh scratch directory with this build, which must be the run's pinned
-/// build, and prints the record. Any digest mismatch fails. The regenerated
-/// trajectory files stay only with `--keep-trajectories`.
+/// fresh scratch directory that resolves outside the run, with this build,
+/// which must be the run's pinned build and exact executable, and prints the
+/// record. Any digest mismatch fails. The regenerated trajectory files stay
+/// only with `--keep-trajectories`.
 fn regenerate_trajectories() -> Result<(), String> {
     let usage = concat!(
         "usage: native_expanded_training_run_v1 --regenerate-trajectories ",

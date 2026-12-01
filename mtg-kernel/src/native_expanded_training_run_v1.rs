@@ -1991,13 +1991,22 @@ fn record_loss_selection_execution(config: &NativeExpandedTrainingRunV1, documen
     }
 }
 
-/// Writes the trajectory archive options into `document` exactly when they
-/// are not the default full archive, so a legacy config's manifest and
-/// completion gain no new key.
-fn record_trajectory_archive_v1(config: &NativeExpandedTrainingRunV1, document: &mut Value) {
+/// Writes the trajectory archive options and the running executable's
+/// SHA-256 into the run plan `manifest` exactly when the archive is not the
+/// default full archive, so a legacy config's plan gains no new key. The
+/// executable pin makes one executable run every iteration of such a run (a
+/// resume under another is refused), and regeneration requires it
+/// (`trajectory_archive_v1`).
+fn record_trajectory_archive_v1(
+    config: &NativeExpandedTrainingRunV1,
+    manifest: &mut Value,
+) -> Result<(), String> {
     if !config.trajectory_archive.is_default_full() {
-        document["trajectory_archive"] = json!(config.trajectory_archive);
+        manifest["trajectory_archive"] = json!(config.trajectory_archive);
+        manifest["executable_sha256"] =
+            json!(trajectory_archive_v1::running_executable_sha256_v1()?);
     }
+    Ok(())
 }
 
 fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &mut Value) {
@@ -2288,8 +2297,12 @@ fn run_native_expanded_training_observed_v1(
         .truncate(false)
         .open(root.join("run.lock"))
         .map_err(err)?;
-    lock.try_lock()
-        .map_err(|e| format!("run already has an active writer or cannot lock: {e}"))?;
+    lock.try_lock().map_err(|e| {
+        format!("run already has an active writer or archive reader, or cannot lock: {e}")
+    })?;
+    // A light archive prunes only where its receipts' directory entries can
+    // be made durable first (`trajectory_archive_v1`).
+    config.trajectory_archive.admit_v1(root)?;
     // Every completion record names the engine that wrote it, outside every
     // digest (`engine_identity_v1`). A start checkpoint written by another
     // engine, or by one that recorded none, is reported on stderr (stdout
@@ -2330,7 +2343,7 @@ fn run_native_expanded_training_observed_v1(
     config.update_backend.record_run_execution_v1(&mut manifest);
     record_loss_selection_execution(config, &mut manifest);
     record_collection_execution(config, &mut manifest);
-    record_trajectory_archive_v1(config, &mut manifest);
+    record_trajectory_archive_v1(config, &mut manifest)?;
     let manifest_path = root.join("run.json");
     let fresh_output = !manifest_path.exists();
     if !fresh_output {
@@ -2341,6 +2354,11 @@ fn run_native_expanded_training_observed_v1(
                 == manifest["config"].get("trajectory_archive"),
             "trajectory archive options differ from the run's pinned options; the archive \
              mode never switches in place: continue from a checkpoint in a new output directory",
+        )?;
+        check(
+            saved.get("executable_sha256") == manifest.get("executable_sha256"),
+            "a non-default trajectory archive runs one pinned executable; resume with the \
+             executable whose SHA-256 run.json records",
         )?;
         check(saved == manifest, "resume plan or implementation differs")?;
     } else {
@@ -2376,7 +2394,7 @@ fn run_native_expanded_training_observed_v1(
     // A non-default archive chains its updates' trajectory digests from here,
     // after a continued receipt is checked against the start identity.
     let archive = &config.trajectory_archive;
-    let mut chain = archive.start_chain_v1(&current_identity)?;
+    let mut chain = archive.start_chain_v1(root, &current_identity)?;
     let mut retained_iterations = Vec::new();
     // Validate the complete fixed roster before spending episode compute.
     for opponent in &config.opponents {
@@ -2454,9 +2472,11 @@ fn run_native_expanded_training_observed_v1(
             )?;
             archive.check_receipt_options_v1(&receipt)?;
             let collection = parse_pin(&receipt, "collection")?;
-            // The update's lineage position decides its sample (`trajectory_archive_v1`).
+            // The update's lineage position decides its sample, and the
+            // protection list its kept files (`trajectory_archive_v1`).
             let lineage_update = current_identity.adam_step;
-            let trajectories = if archive.pruned_v1(lineage_update, &collection)? {
+            let kept = archive.kept_slots_v1(config, index, lineage_update);
+            let trajectories = if archive.pruned_v1(&collection, &kept)? {
                 trajectory_archive_v1::validate_pruned_collection_v1(
                     &collection,
                     &current,
@@ -2465,6 +2485,7 @@ fn run_native_expanded_training_observed_v1(
                     config.collection_sampler,
                     config.training_math,
                     input_contract.as_ref(),
+                    &kept,
                 )?
             } else {
                 validate_collection(
@@ -2516,14 +2537,9 @@ fn run_native_expanded_training_observed_v1(
                     &current_identity.state_sha256,
                     &trajectories,
                 )?;
-                // Finishes a prune a crash interrupted; nothing otherwise.
-                archive.prune_committed_v1(
-                    root,
-                    index,
-                    lineage_update,
-                    &collection,
-                    &trajectories,
-                )?;
+                // Finishes a prune a crash interrupted, after the receipt's
+                // directory entries are made durable; nothing otherwise.
+                archive.prune_committed_v1(root, index, &collection, &trajectories, &kept)?;
                 if archive.retains_update_v1(lineage_update) {
                     retained_iterations.push(index);
                 }
@@ -2902,14 +2918,16 @@ fn run_native_expanded_training_observed_v1(
             clock.published_v1(index);
         }
         // Committed: a light archive drops an unretained update's trajectory
-        // files. A crash before or during the prune leaves files that the
-        // resume verifies and deletes.
+        // files, except protected ones, once the receipt's directory entries
+        // are durable. A crash before or during the prune leaves files that
+        // the resume verifies and deletes.
         if let Some(record) = archive_record {
             #[cfg(test)]
             if trajectory_archive_v1::take_fail_before_prune_for_test_v1(index) {
                 return Err("failpoint: before prune".into());
             }
-            archive.prune_committed_v1(root, index, lineage_update, &collection, &trajectories)?;
+            let kept = archive.kept_slots_v1(config, index, lineage_update);
+            archive.prune_committed_v1(root, index, &collection, &trajectories, &kept)?;
             if record["retained"] == true {
                 retained_iterations.push(index);
             }

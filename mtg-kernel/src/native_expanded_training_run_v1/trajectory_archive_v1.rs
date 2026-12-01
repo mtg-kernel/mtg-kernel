@@ -7,37 +7,58 @@
 //! seed-derived sample of updates, one in every aligned block of
 //! `sample_interval` lineage updates (`retains_update_v1`), and deletes the
 //! other updates' trajectory files once their iteration has committed
-//! (`prune_committed_v1`). Nothing else changes. The collection and update
-//! commands are the full run's, so every trajectory, checkpoint and state
-//! digest is the full run's too. Every checkpoint is kept, at today's cadence
-//! of one per update, and so are the collection and update receipts, the
-//! commands and any retry ledger.
+//! (`prune_committed_v1`), except the files of the episodes its protection
+//! list names (`protected_episodes`), which stay in every update. Nothing else
+//! changes. The collection and update commands are the full run's, so every
+//! trajectory, checkpoint and state digest is the full run's too. Every
+//! checkpoint is kept, at today's cadence of one per update, and so are the
+//! collection and update receipts, the commands and any retry ledger.
 //!
-//! A non-default archive records its options in run.json, in every iteration
-//! receipt and in the completion, with a chain over the ordered trajectory
-//! digests of each update (`chain_link_v1`). The chain of a default full run
-//! is the same function of its receipts (`verify_trajectory_archive_v1`), so a
-//! matched full and light pair have the same chain. An unretained update's
-//! digests resolve by regeneration (`regenerate_trajectories_v1`): its
-//! collection runs again from the retained collecting checkpoint with the
-//! run's pinned build into private scratch, and every regenerated digest must
-//! equal the committed one and reproduce the chain link. Hash-resolving audits
-//! stay absolute: a retained file must be present and match its pin, and an
-//! unretained one resolves only by regeneration.
+//! A non-default archive records its options and the SHA-256 of the one
+//! executable that runs it in run.json (a resume under another executable is
+//! refused), its options in every iteration receipt and in the completion,
+//! with a chain over the ordered trajectory digests and total trajectory
+//! bytes of each update (`chain_link_v1`). The chain of a default full run is
+//! the same function of its receipts and files
+//! (`verify_trajectory_archive_v1`), so a matched full and light pair have
+//! the same chain. An unretained update's digests resolve by regeneration
+//! (`regenerate_trajectories_v1`): its collection runs again from the
+//! retained collecting checkpoint with the run's pinned build and executable
+//! into private scratch, and every regenerated digest must equal the
+//! committed one and reproduce the chain link. Hash-resolving audits stay
+//! absolute: a kept file (a retained update's, or a protected episode's) must
+//! be present and match its pin, and an unretained one resolves only by
+//! regeneration. Both audits read a run only under its shared run lock, so no
+//! writer (and so no prune) runs while they read.
+//!
+//! Prune durability: before any file of an iteration is deleted, its receipt
+//! directory and each ancestor up to the run root are made durable
+//! (`durable_publication_v1::sync_directory_namespace_v1`), on a fresh commit
+//! and on a resume alike. On Unix that is a directory fsync. On Windows it is a
+//! directory-handle flush, and a light run is admitted only on NTFS or ReFS
+//! (checked when the run starts and at every prune). The process-kill crash
+//! tests exercise this ordering in code; they do not establish ordering
+//! across power loss, which rests on these filesystem guarantees.
 //!
 //! The mode never switches in place: resuming a run directory under other
 //! archive options is refused. A switch is a separate checkpoint continuation
 //! (a new output directory from the last checkpoint), whose
 //! `previous_iteration` pins the prior segment's last iteration receipt and
-//! starts the new chain from it.
+//! starts the new chain from it. A non-default archive that starts from a
+//! trained checkpoint must name that receipt, and the receipt must be its
+//! run's last committed iteration and output this run's start.
 
 use super::*;
+use crate::durable_publication_v1::sync_directory_namespace_v1;
+use std::path::Component;
 
 /// The schema, and the domain of every chain digest.
 pub const TRAJECTORY_CHAIN_SCHEMA_V1: &str = "mtg-kernel-trajectory-chain/v1";
 const SAMPLE_DOMAIN_V1: &[u8] = b"mtg-kernel-trajectory-archive-sample/v1";
 const MAX_SAMPLE_INTERVAL_V1: u32 = 4096;
 const ITERATION_SCHEMA_V1: &str = "mtg-kernel-native-expanded-iteration/v1";
+const SCRATCH_REFUSAL_V1: &str =
+    "regeneration needs a fresh absolute scratch directory outside the run";
 
 /// A run's trajectory archive (`trajectory_archive` in the run config).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +76,13 @@ pub enum TrajectoryArchiveV1 {
     Light {
         sample_interval: u32,
         sample_seed: u64,
+        /// The run's protection list: scheduled episode ids (`episode.id` in
+        /// the plan) whose trajectory files are never pruned, in any update.
+        /// A file another record will cite is named here before the run
+        /// starts; the prune deletes nothing else. Empty, the default, is
+        /// never serialized.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        protected_episodes: BTreeSet<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous_iteration: Option<PinnedFileV1>,
     },
@@ -93,6 +121,11 @@ impl TrajectoryArchiveV1 {
         }
     }
 
+    /// Whether this archive deletes any trajectory file.
+    fn prunes_v1(&self) -> bool {
+        matches!(self, Self::Light { .. })
+    }
+
     /// Whether the update at lineage position `update` (the learner's Adam
     /// step before the update, the same in every segment of a lineage) keeps
     /// its trajectory files. Light keeps exactly one update per aligned block
@@ -112,6 +145,34 @@ impl TrajectoryArchiveV1 {
         }
     }
 
+    /// Whether the protection list names scheduled episode `id` (a full
+    /// archive keeps every file).
+    fn protects_episode_v1(&self, id: &str) -> bool {
+        match self {
+            Self::Full { .. } => true,
+            Self::Light {
+                protected_episodes, ..
+            } => protected_episodes.contains(id),
+        }
+    }
+
+    /// Per scheduled slot of iteration `index`, whether its trajectory file
+    /// stays once the iteration commits: every slot of a retained update, and
+    /// a protected episode's slot in any update.
+    pub(super) fn kept_slots_v1(
+        &self,
+        config: &NativeExpandedTrainingRunV1,
+        index: usize,
+        update: u64,
+    ) -> Vec<bool> {
+        let retained = self.retains_update_v1(update);
+        config.iterations[index]
+            .episodes
+            .iter()
+            .map(|scheduled| retained || self.protects_episode_v1(&scheduled.episode.id))
+            .collect()
+    }
+
     /// The config-level checks (`NativeExpandedTrainingRunV1::validate_v1`).
     /// A non-default archive covers the ordinary update, whose collection a
     /// regeneration replays from its run plan alone.
@@ -120,12 +181,26 @@ impl TrajectoryArchiveV1 {
             return Ok(());
         }
         if let Self::Light {
-            sample_interval, ..
+            sample_interval,
+            protected_episodes,
+            ..
         } = self
         {
             check(
                 (2..=MAX_SAMPLE_INTERVAL_V1).contains(sample_interval),
                 "trajectory_archive sample_interval must be in 2..=4096",
+            )?;
+            let scheduled: BTreeSet<&str> = config
+                .iterations
+                .iter()
+                .flat_map(|iteration| iteration.episodes.iter())
+                .map(|scheduled| scheduled.episode.id.as_str())
+                .collect();
+            check(
+                protected_episodes
+                    .iter()
+                    .all(|id| scheduled.contains(id.as_str())),
+                "trajectory_archive protected_episodes must name scheduled episodes",
             )?;
         }
         if let Some(pin) = self.previous_iteration_v1() {
@@ -149,23 +224,45 @@ impl TrajectoryArchiveV1 {
         )
     }
 
-    /// The chain a run starts from, after its start identity is loaded: none
-    /// for the default archive; otherwise the genesis, once a continued
-    /// receipt is verified as the one whose output is this run's start.
+    /// Admits a light archive on the volume of the run at `root` before any
+    /// work: its prune needs a durable directory namespace
+    /// (`sync_directory_namespace_v1`, NTFS or ReFS on Windows). Nothing for
+    /// an archive that never prunes.
+    pub(super) fn admit_v1(&self, root: &Path) -> Result<(), String> {
+        if !self.prunes_v1() {
+            return Ok(());
+        }
+        sync_directory_namespace_v1(root).map_err(|error| {
+            format!("a light trajectory archive needs a durable directory namespace: {error}")
+        })
+    }
+
+    /// The chain a run at `root` starts from, after its start identity is
+    /// loaded: none for the default archive; otherwise the genesis. A run
+    /// that starts from a trained checkpoint (a nonzero Adam step) must name
+    /// the receipt it continues, which must be opened, verified as its run's
+    /// last committed iteration and found to output exactly this start.
     pub(super) fn start_chain_v1(
         &self,
+        root: &Path,
         identity_at_start: &ExpandedInferenceIdentityV1,
     ) -> Result<Option<String>, String> {
         if self.is_default_full() {
             return Ok(None);
         }
-        if let Some(pin) = self.previous_iteration_v1() {
-            let record = read_pin(pin)?;
-            check(
-                record["schema"] == ITERATION_SCHEMA_V1
-                    && record["output_identity"] == value(identity_at_start)?,
-                "trajectory_archive previous_iteration does not match the start checkpoint",
-            )?;
+        match self.previous_iteration_v1() {
+            None => check(
+                identity_at_start.adam_step == 0,
+                &format!(
+                    "a non-default trajectory_archive run that starts from a trained checkpoint \
+                     (Adam step {}) must pin the receipt of the iteration it continues in \
+                     previous_iteration",
+                    identity_at_start.adam_step
+                ),
+            )?,
+            Some(pin) => {
+                verify_parent_receipt_v1(pin, root, ParentStartV1::Loaded(identity_at_start))?
+            }
         }
         Ok(Some(chain_genesis_v1(self.previous_iteration_v1())))
     }
@@ -228,14 +325,18 @@ impl TrajectoryArchiveV1 {
                 update,
                 behavior_state_sha256,
                 trajectories,
+                trajectory_bytes,
             )?,
         }))
     }
 
     /// A completed iteration's record against what this run derives for it:
-    /// the options, the sample decision, the chain link over the committed
-    /// pins and, while every file is present, their total length. Returns the
-    /// link the next iteration chains from.
+    /// the options, the sample decision and the chain link over the committed
+    /// pins and the recorded byte count, which the link binds. While every
+    /// file is present the count must equal their total length; after a
+    /// partial prune it must cover the files still present, and a count
+    /// changed after the receipt committed no longer reproduces the recorded
+    /// link. Returns the link the next iteration chains from.
     pub(super) fn check_iteration_record_v1(
         &self,
         receipt: &Value,
@@ -251,10 +352,16 @@ impl TrajectoryArchiveV1 {
         let bytes = recorded["trajectory_bytes"]
             .as_u64()
             .ok_or("iteration receipt lacks its trajectory byte count")?;
-        if trajectories.iter().all(|pin| pin.path.exists()) {
+        let (present_bytes, all_present) = present_trajectory_bytes_v1(trajectories)?;
+        if all_present {
             check(
-                trajectory_bytes_v1(trajectories)? == bytes,
+                present_bytes == bytes,
                 "iteration receipt trajectory byte count differs from its files",
+            )?;
+        } else {
+            check(
+                present_bytes <= bytes,
+                "iteration receipt trajectory byte count is less than its present files",
             )?;
         }
         let expected = self.record_v1(
@@ -273,34 +380,54 @@ impl TrajectoryArchiveV1 {
     }
 
     /// Whether a committed iteration's trajectories were pruned (in whole or
-    /// in part, after a crash during the prune): its update is unretained
-    /// and a committed trajectory file is absent.
-    pub(super) fn pruned_v1(&self, update: u64, collection: &PinnedFileV1) -> Result<bool, String> {
-        if self.retains_update_v1(update) {
+    /// in part, after a crash during the prune): a slot this archive does not
+    /// keep (`kept_slots_v1`) has no file.
+    pub(super) fn pruned_v1(
+        &self,
+        collection: &PinnedFileV1,
+        kept: &[bool],
+    ) -> Result<bool, String> {
+        if kept.iter().all(|&keep| keep) {
             return Ok(false);
         }
-        Ok(committed_trajectories_v1(collection)?
+        let trajectories = committed_trajectories_v1(collection)?;
+        if trajectories.len() != kept.len() {
+            // The collection check reports the count.
+            return Ok(false);
+        }
+        Ok(trajectories
             .iter()
-            .any(|pin| !pin.path.exists()))
+            .zip(kept)
+            .any(|(pin, &keep)| !keep && !pin.path.exists()))
     }
 
     /// Deletes the committed trajectory files of iteration `index` of the run
-    /// at `root` when this archive does not retain its update; nothing
-    /// otherwise. Idempotent: a resume finishes an interrupted prune. Only
+    /// at `root` that this archive does not keep (`kept`, per slot); nothing
+    /// for an archive that never prunes or an iteration whose every slot is
+    /// kept. Idempotent: a resume finishes an interrupted prune. Only
     /// `episode-NNNN.json` files directly in the iteration's own collect
-    /// directory are touched; commands, receipts, ledgers and checkpoints
-    /// stay. Returns the number of files deleted.
+    /// directory are touched; commands, receipts, ledgers, checkpoints and
+    /// protected files stay. Before the first deletion the iteration's
+    /// receipt directory and each ancestor up to `root` are made durable
+    /// (`sync_directory_namespace_v1`), so a deletion never outlives the
+    /// receipt that commits it; afterwards the collect directory is. Returns
+    /// the number of files deleted.
     pub(super) fn prune_committed_v1(
         &self,
         root: &Path,
         index: usize,
-        update: u64,
         collection: &PinnedFileV1,
         trajectories: &[PinnedFileV1],
+        kept: &[bool],
     ) -> Result<usize, String> {
-        if self.retains_update_v1(update) {
+        check(
+            kept.len() == trajectories.len(),
+            "the kept slots do not match the committed trajectories",
+        )?;
+        if !self.prunes_v1() || kept.iter().all(|&keep| keep) {
             return Ok(0);
         }
+        let receipt_directory = root.join("iterations").join(format!("{index:06}"));
         let directory = collection
             .path
             .parent()
@@ -312,12 +439,7 @@ impl TrajectoryArchiveV1 {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with("attempt-"))
-                && attempt.parent()
-                    == Some(
-                        root.join("iterations")
-                            .join(format!("{index:06}"))
-                            .as_path(),
-                    ),
+                && attempt.parent() == Some(receipt_directory.as_path()),
             "a pruned collection lies outside its iteration's attempt",
         )?;
         for (slot, pin) in trajectories.iter().enumerate() {
@@ -328,11 +450,31 @@ impl TrajectoryArchiveV1 {
                 "a pruned trajectory lies outside its collect directory",
             )?;
         }
+        check(
+            receipt_directory.join("complete.json").is_file(),
+            "a prune requires its iteration's committed receipt",
+        )?;
+        // The receipt is durable before any file it commits is deleted, on a
+        // fresh commit and on a resume (which may follow a crash between the
+        // receipt's link and its directory sync).
+        let iterations_directory = root.join("iterations");
+        for synced in [
+            receipt_directory.as_path(),
+            iterations_directory.as_path(),
+            root,
+        ] {
+            sync_directory_namespace_v1(synced).map_err(err)?;
+            #[cfg(test)]
+            note_prune_event_for_test_v1(format!("sync {}", synced.display()));
+        }
         // The path chain holds no link or reparse point, so a deletion
         // cannot reach into another tree.
-        let parent = capture_existing_publication_parent_v1(directory).map_err(err)?;
+        capture_existing_publication_parent_v1(directory).map_err(err)?;
         let mut removed = 0;
-        for pin in trajectories {
+        for (pin, &keep) in trajectories.iter().zip(kept) {
+            if keep {
+                continue;
+            }
             match fs::symlink_metadata(&pin.path) {
                 Ok(metadata) => {
                     check(
@@ -342,6 +484,8 @@ impl TrajectoryArchiveV1 {
                     fs::remove_file(&pin.path).map_err(err)?;
                     removed += 1;
                     #[cfg(test)]
+                    note_prune_event_for_test_v1(format!("delete {}", pin.path.display()));
+                    #[cfg(test)]
                     if take_fail_during_prune_for_test_v1(index) {
                         return Err("failpoint: during prune".into());
                     }
@@ -350,7 +494,7 @@ impl TrajectoryArchiveV1 {
                 Err(error) => return Err(error.to_string()),
             }
         }
-        crate::durable_publication_v1::sync_parent_namespace_v1(&parent).map_err(err)?;
+        sync_directory_namespace_v1(directory).map_err(err)?;
         Ok(removed)
     }
 }
@@ -372,7 +516,9 @@ pub fn sample_offset_v1(seed: u64, block: u64, interval: u64) -> u64 {
 
 /// Where a run's chain starts: 64 zeros, or for a continuation the digest of
 /// the chain domain, `\0continues\0` and the continued receipt's SHA-256,
-/// which binds that receipt and through it every earlier pin.
+/// which binds that receipt and through it every earlier pin. Every reader
+/// opens and verifies that receipt (`verify_parent_receipt_v1`) before it
+/// relies on this value.
 pub fn chain_genesis_v1(previous_iteration: Option<&PinnedFileV1>) -> String {
     match previous_iteration {
         None => "0".repeat(64),
@@ -388,15 +534,17 @@ pub fn chain_genesis_v1(previous_iteration: Option<&PinnedFileV1>) -> String {
 
 /// One update's chain link: SHA-256 over the chain domain, a zero byte, the
 /// previous link, the run iteration and lineage update (little-endian u64s),
-/// the collecting state's digest, the trajectory count (a little-endian u64)
-/// and every trajectory SHA-256 in schedule order, digests as lowercase hex.
-/// It reads no path, so it is the same for every archive mode.
+/// the collecting state's digest, the trajectory count (a little-endian u64),
+/// every trajectory SHA-256 in schedule order, digests as lowercase hex, and
+/// the trajectories' total length in bytes (a little-endian u64). It reads no
+/// path, so it is the same for every archive mode.
 pub fn chain_link_v1(
     previous: &str,
     iteration: usize,
     update: u64,
     behavior_state_sha256: &str,
     trajectories: &[PinnedFileV1],
+    trajectory_bytes: u64,
 ) -> Result<String, String> {
     check(
         is_sha256_hex_v1(previous)
@@ -415,6 +563,7 @@ pub fn chain_link_v1(
     for pin in trajectories {
         hasher.update(pin.sha256.as_bytes());
     }
+    hasher.update(trajectory_bytes.to_le_bytes());
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -427,19 +576,39 @@ fn trajectory_bytes_v1(trajectories: &[PinnedFileV1]) -> Result<u64, String> {
     })
 }
 
+/// The total length of the trajectory files still present, and whether all
+/// of them are.
+fn present_trajectory_bytes_v1(trajectories: &[PinnedFileV1]) -> Result<(u64, bool), String> {
+    let mut total = 0u64;
+    let mut all_present = true;
+    for pin in trajectories {
+        match fs::metadata(&pin.path) {
+            Ok(metadata) => {
+                total = total
+                    .checked_add(metadata.len())
+                    .ok_or("trajectory byte count overflow")?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => all_present = false,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok((total, all_present))
+}
+
 /// The committed trajectory pins of `collection`, through its pin.
 fn committed_trajectories_v1(collection: &PinnedFileV1) -> Result<Vec<PinnedFileV1>, String> {
     let document = read_pin(collection)?;
     serde_json::from_value(document["trajectories"].clone()).map_err(err)
 }
 
-/// `validate_collection` for a committed iteration whose unretained
-/// trajectories were pruned. The receipt-level checks are the same; the
-/// collection must hold one pin per scheduled episode, a retry ledger must
-/// still verify against the schedule, a trajectory file still present must
-/// match its pin, and an absent one resolves only by regeneration. The
-/// per-trajectory schedule checks ran before the iteration committed, and the
-/// iteration receipt's chain link binds these same pins.
+/// `validate_collection` for a committed iteration whose unkept trajectories
+/// were pruned. The receipt-level checks are the same; the collection must
+/// hold one pin per scheduled episode, a retry ledger must still verify
+/// against the schedule, a trajectory file still present must match its pin,
+/// a kept one (`kept`, a protected episode's) must be present, and an absent
+/// one resolves only by regeneration. The per-trajectory schedule checks ran
+/// before the iteration committed, and the iteration receipt's chain link
+/// binds these same pins.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_pruned_collection_v1(
     collection: &PinnedFileV1,
@@ -449,6 +618,7 @@ pub(super) fn validate_pruned_collection_v1(
     collection_sampler: CollectionSamplerV1,
     training_math: TrainingMathV1,
     input_contract: Option<&Value>,
+    kept: &[bool],
 ) -> Result<Vec<PinnedFileV1>, String> {
     let document = read_pin(collection)?;
     check(
@@ -484,7 +654,7 @@ pub(super) fn validate_pruned_collection_v1(
     let trajectories: Vec<PinnedFileV1> =
         serde_json::from_value(document["trajectories"].clone()).map_err(err)?;
     check(
-        trajectories.len() == episodes.len(),
+        trajectories.len() == episodes.len() && trajectories.len() == kept.len(),
         "collection episode count differs",
     )?;
     if let Some(ledger) = document
@@ -494,23 +664,179 @@ pub(super) fn validate_pruned_collection_v1(
         let ledger: PinnedFileV1 = serde_json::from_value(ledger.clone()).map_err(err)?;
         crate::expanded_deck_training_v1::ledgered_retry_seed_overrides_v1(&ledger, episodes)?;
     }
-    for trajectory in &trajectories {
+    let mut pruned = 0usize;
+    for (trajectory, &keep) in trajectories.iter().zip(kept) {
         check(
             is_sha256_hex_v1(&trajectory.sha256),
             "collection trajectory pin is not a SHA-256",
         )?;
         if trajectory.path.exists() {
             verify_pin(trajectory)?;
+        } else {
+            check(
+                !keep,
+                "a protected trajectory file is missing; hash-resolving audits require it",
+            )?;
+            pruned += 1;
         }
     }
-    eprintln!(
-        "collection validation: {} trajectories pruned by the light archive",
-        trajectories
-            .iter()
-            .filter(|trajectory| !trajectory.path.exists())
-            .count()
-    );
+    eprintln!("collection validation: {pruned} trajectories pruned by the light archive");
     Ok(trajectories)
+}
+
+/// The SHA-256 of the running executable's bytes, hashed once per process:
+/// on Linux the running image itself (`/proc/self/exe`), elsewhere the file
+/// `current_exe` names, which Windows keeps from being rewritten while it
+/// runs. A non-default archive records it in run.json, and regeneration
+/// requires it.
+pub fn running_executable_sha256_v1() -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(forced) = EXECUTABLE_SHA256_FOR_TEST_V1.with(|slot| slot.borrow().clone()) {
+        return Ok(forced);
+    }
+    static SHA256: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    SHA256
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            let path = PathBuf::from("/proc/self/exe");
+            #[cfg(not(target_os = "linux"))]
+            let path = std::env::current_exe()
+                .map_err(|error| format!("cannot locate the running executable: {error}"))?;
+            let mut file = File::open(&path)
+                .map_err(|error| format!("cannot open the running executable: {error}"))?;
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0u8; 1 << 20];
+            loop {
+                let count = file.read(&mut buffer).map_err(err)?;
+                if count == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..count]);
+            }
+            Ok(format!("{:x}", hasher.finalize()))
+        })
+        .clone()
+}
+
+/// Takes the shared lock on the run lock of the run at `root`, which its
+/// writer holds exclusively for as long as it runs. An audit holds it while
+/// it reads, so no writer (and no prune) runs meanwhile; a run with an active
+/// writer is refused rather than waited for.
+fn lock_run_shared_v1(root: &Path) -> Result<File, String> {
+    let lock = File::open(root.join("run.lock"))
+        .map_err(|error| format!("cannot open the run lock of {}: {error}", root.display()))?;
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "the run at {} has an active writer; its archive is read only while no writer holds \
+             the run lock",
+            root.display()
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(format!(
+            "cannot take the shared run lock of {}: {error}",
+            root.display()
+        )),
+    }
+}
+
+/// What a run knows of its start when it checks the receipt it continues.
+enum ParentStartV1<'a> {
+    /// The writer: the loaded start identity, which the receipt's output
+    /// must equal exactly.
+    Loaded(&'a ExpandedInferenceIdentityV1),
+    /// An audit: the start checkpoint's digest (its file verified against
+    /// it) and, once the run committed its first iteration, that iteration's
+    /// collecting state and Adam step.
+    Recorded {
+        checkpoint_sha256: &'a str,
+        first: Option<(&'a str, u64)>,
+    },
+}
+
+/// Opens the continued receipt `pin` against its digest and checks that its
+/// output is this run's start, that it lies at its run's receipt path, in a
+/// run other than the one at `own_root`, and that it is that run's last
+/// committed iteration (no later receipt, and the last pin of its completion
+/// when there is one), read under that run's shared lock. An older receipt
+/// whose checkpoint the run starts from is refused: a switch continues the
+/// last checkpoint.
+fn verify_parent_receipt_v1(
+    pin: &PinnedFileV1,
+    own_root: &Path,
+    start: ParentStartV1<'_>,
+) -> Result<(), String> {
+    let record = read_pin(pin).map_err(|error| {
+        format!("trajectory_archive previous_iteration does not open against its pin: {error}")
+    })?;
+    check(
+        record["schema"] == ITERATION_SCHEMA_V1,
+        "trajectory_archive previous_iteration is not an iteration receipt",
+    )?;
+    let output = &record["output_identity"];
+    let matches = match start {
+        ParentStartV1::Loaded(identity) => *output == value(identity)?,
+        ParentStartV1::Recorded {
+            checkpoint_sha256,
+            first,
+        } => {
+            output["checkpoint_sha256"] == checkpoint_sha256
+                && first.is_none_or(|(state, step)| {
+                    output["state_sha256"] == state && output["adam_step"] == step
+                })
+        }
+    };
+    check(
+        matches,
+        "trajectory_archive previous_iteration does not match the start checkpoint",
+    )?;
+    let index = record["iteration"]
+        .as_u64()
+        .ok_or("trajectory_archive previous_iteration lacks its iteration")?;
+    let directory = pin.path.parent();
+    let iterations = directory.and_then(Path::parent);
+    let name = |path: Option<&Path>| {
+        path.and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+    };
+    check(
+        name(Some(pin.path.as_path())).as_deref() == Some("complete.json")
+            && name(directory) == Some(format!("{index:06}"))
+            && name(iterations).as_deref() == Some("iterations"),
+        "trajectory_archive previous_iteration is not at its run's iteration receipt path",
+    )?;
+    let iterations = iterations.ok_or("previous_iteration has no run")?;
+    let parent_root = iterations.parent().ok_or("previous_iteration has no run")?;
+    check(
+        fs::canonicalize(parent_root).map_err(err)? != fs::canonicalize(own_root).map_err(err)?,
+        "trajectory_archive previous_iteration is a receipt of this run",
+    )?;
+    let _shared = lock_run_shared_v1(parent_root)?;
+    check(
+        !iterations
+            .join(format!("{:06}", index + 1))
+            .join("complete.json")
+            .exists(),
+        "trajectory_archive previous_iteration is not its run's last committed iteration; a \
+         switch continues the last checkpoint",
+    )?;
+    let completion = parent_root.join("completion.json");
+    if completion.exists() {
+        let receipts: Vec<PinnedFileV1> =
+            serde_json::from_value(read_json(&completion, SMALL_CAP)?["iterations"].clone())
+                .map_err(err)?;
+        let last = receipts
+            .last()
+            .ok_or("the continued run's completion pins no receipt")?;
+        check(
+            last.sha256 == pin.sha256
+                && fs::canonicalize(&last.path).map_err(err)?
+                    == fs::canonicalize(&pin.path).map_err(err)?,
+            "trajectory_archive previous_iteration is not the last receipt its run's completion \
+             pins",
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -519,6 +845,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static FAIL_DURING_PRUNE_FOR_TEST_V1: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    static PRUNE_EVENTS_FOR_TEST_V1: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+    static EXECUTABLE_SHA256_FOR_TEST_V1: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Fails the run once, after iteration `iteration`'s receipt is published
@@ -547,19 +877,47 @@ fn take_fail_during_prune_for_test_v1(iteration: usize) -> bool {
         .with(|slot| slot.get() == Some(iteration) && slot.take().is_some())
 }
 
+/// Starts recording this thread's prune steps ("sync DIR", "delete FILE").
+#[cfg(test)]
+pub(super) fn record_prune_events_for_test_v1() {
+    PRUNE_EVENTS_FOR_TEST_V1.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+}
+
+/// Stops recording and returns the prune steps recorded since the start.
+#[cfg(test)]
+pub(super) fn take_prune_events_for_test_v1() -> Vec<String> {
+    PRUNE_EVENTS_FOR_TEST_V1.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn note_prune_event_for_test_v1(event: String) {
+    PRUNE_EVENTS_FOR_TEST_V1.with(|slot| {
+        if let Some(events) = slot.borrow_mut().as_mut() {
+            events.push(event);
+        }
+    });
+}
+
+/// Makes `running_executable_sha256_v1` report `sha256` on this thread (a
+/// different build), or the running executable again with None.
+#[cfg(test)]
+pub(super) fn set_executable_sha256_for_test_v1(sha256: Option<String>) {
+    EXECUTABLE_SHA256_FOR_TEST_V1.with(|slot| *slot.borrow_mut() = sha256);
+}
+
 // ---------------------------------------------------------------- audit tools
 
 /// A run directory as its plan names it, for the audit tools.
 struct ArchivedRunV1 {
     root: PathBuf,
     config: NativeExpandedTrainingRunV1,
+    manifest: Value,
 }
 
 /// Opens the run at `root`: its plan must name `root` as its output directory
 /// (trajectories embed their sources' absolute paths, so an update resolves
-/// only at its original logical paths). With `pinned_build`, the plan must
-/// also name this build's commit, tracked tree and driver source.
-fn open_archived_run_v1(root: &Path, pinned_build: bool) -> Result<ArchivedRunV1, String> {
+/// only at its original logical paths).
+fn open_archived_run_v1(root: &Path) -> Result<ArchivedRunV1, String> {
     check(root.is_absolute(), "absolute run directory required")?;
     let manifest = read_json(&root.join("run.json"), SMALL_CAP)?;
     check(
@@ -582,26 +940,56 @@ fn open_archived_run_v1(root: &Path, pinned_build: bool) -> Result<ArchivedRunV1
                 .as_ref(),
         "run plan archive record differs from its config",
     )?;
-    if pinned_build {
-        check(
-            manifest["git_commit"] == env!("MTG_KERNEL_BUILD_GIT_HEAD")
-                && manifest["tracked_tree_sha256"] == env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256")
-                && manifest["implementation_sha256"]
-                    == digest(include_bytes!("../native_expanded_training_run_v1.rs")),
-            "regeneration requires the run's pinned build (commit, tracked tree and driver)",
-        )?;
-    }
     Ok(ArchivedRunV1 {
         root: root.to_path_buf(),
         config,
+        manifest,
     })
+}
+
+/// Regeneration runs only under the run's pinned build: its commit, tracked
+/// tree and driver source, and its exact executable, whose SHA-256 run.json
+/// records for every non-default archive. A default full run records none
+/// (it keeps every trajectory) and is refused. Returns the executable digest.
+fn check_pinned_build_v1(run: &ArchivedRunV1) -> Result<String, String> {
+    check(
+        run.manifest["git_commit"] == env!("MTG_KERNEL_BUILD_GIT_HEAD")
+            && run.manifest["tracked_tree_sha256"] == env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256")
+            && run.manifest["implementation_sha256"]
+                == digest(include_bytes!("../native_expanded_training_run_v1.rs")),
+        "regeneration requires the run's pinned build (commit, tracked tree and driver)",
+    )?;
+    let pinned = run
+        .manifest
+        .get("executable_sha256")
+        .and_then(Value::as_str)
+        .ok_or(
+            "regeneration requires the run's pinned executable, and this run records none (a \
+             default full run keeps every trajectory)",
+        )?;
+    let running = running_executable_sha256_v1()?;
+    check(
+        pinned == running,
+        &format!(
+            "regeneration requires the run's pinned executable: the run pins {pinned}, this \
+             executable is {running}"
+        ),
+    )?;
+    Ok(running)
 }
 
 /// One committed iteration as its receipts name it.
 struct CommittedIterationV1 {
     receipt: Value,
+    receipt_pin: PinnedFileV1,
     collection: PinnedFileV1,
     trajectories: Vec<PinnedFileV1>,
+    /// Per slot, whether the archive keeps its file (`kept_slots_v1`).
+    kept: Vec<bool>,
+    /// The retry ledgers the collection pins.
+    ledgers: Vec<PinnedFileV1>,
+    /// The checkpoint the update wrote.
+    output_checkpoint: PinnedFileV1,
     /// The source and state that collected it.
     source: ExpandedModelSourceV1,
     behavior_state_sha256: String,
@@ -611,37 +999,84 @@ struct CommittedIterationV1 {
     chain: String,
 }
 
-/// The committed prefix of `run`, up to and including iteration `through`
-/// when given, with every receipt pin verified, every iteration bound to its
-/// predecessor's output checkpoint and state, and, for a non-default archive,
-/// every recorded options, sample decision and chain link checked. Also
-/// returns the sources after each iteration (completed-iteration opponents).
-fn committed_iterations_v1(
-    run: &ArchivedRunV1,
-    through: Option<usize>,
-) -> Result<(Vec<CommittedIterationV1>, Vec<ExpandedModelSourceV1>), String> {
+/// A run's committed prefix as the audits walk it.
+struct CommittedRunV1 {
+    iterations: Vec<CommittedIterationV1>,
+    /// The sources after each iteration (completed-iteration opponents).
+    history: Vec<ExpandedModelSourceV1>,
+    genesis: String,
+    /// The iterations whose update the sample retains.
+    retained: Vec<usize>,
+    /// Whether the run's completion exists (and was verified).
+    completed: bool,
+}
+
+/// The committed prefix of `run`, with every receipt pin verified. The
+/// iteration receipts must form a contiguous prefix of the plan (a gap, or a
+/// missing iteration 0 with later receipts present, is refused), every
+/// iteration is bound to its predecessor's output checkpoint and state, and
+/// for a non-default archive every recorded option, sample decision and chain
+/// link is checked. A continuation's parent receipt is opened and verified
+/// (`verify_parent_receipt_v1`) with its start checkpoint. When the run's
+/// completion exists, the whole plan must have committed and the completion
+/// must pin exactly the stored receipts in order, the final source and
+/// identity, and (non-default) the options, chain genesis, chain head and
+/// retained inventory these receipts derive.
+fn committed_iterations_v1(run: &ArchivedRunV1) -> Result<CommittedRunV1, String> {
     let archive = &run.config.trajectory_archive;
-    let mut chain = chain_genesis_v1(archive.previous_iteration_v1());
+    let planned = run.config.iterations.len();
+    let iterations_root = run.root.join("iterations");
+    let receipt_path = |index: usize| {
+        iterations_root
+            .join(format!("{index:06}"))
+            .join("complete.json")
+    };
+    let mut prefix = 0usize;
+    for index in 0..planned {
+        if receipt_path(index).exists() {
+            check(
+                prefix == index,
+                &format!(
+                    "committed iterations are not a contiguous prefix: iteration {index} has a \
+                     receipt after a missing one"
+                ),
+            )?;
+            prefix += 1;
+        }
+    }
+    if iterations_root.exists() {
+        for entry in fs::read_dir(&iterations_root).map_err(err)? {
+            let entry = entry.map_err(err)?;
+            let beyond = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<usize>().ok())
+                .is_some_and(|index| index >= planned);
+            check(
+                !(beyond && entry.path().join("complete.json").exists()),
+                "an iteration receipt lies outside the run plan",
+            )?;
+        }
+    }
+    let completion_path = run.root.join("completion.json");
+    let completion = completion_path
+        .exists()
+        .then(|| read_json(&completion_path, SMALL_CAP))
+        .transpose()?;
+    check(
+        completion.is_none() || prefix == planned,
+        "the run completion exists but iteration receipts are missing",
+    )?;
+    let genesis = chain_genesis_v1(archive.previous_iteration_v1());
+    let mut chain = genesis.clone();
     let mut current = run.config.initial_source.clone();
     let mut previous_after: Option<(String, u64)> = None;
-    let mut committed = Vec::new();
-    let mut history = Vec::new();
-    let last = through.map_or(run.config.iterations.len(), |index| index + 1);
-    check(
-        last <= run.config.iterations.len(),
-        "iteration outside the run plan",
-    )?;
-    for index in 0..last {
-        let path = run
-            .root
-            .join("iterations")
-            .join(format!("{index:06}"))
-            .join("complete.json");
-        if !path.exists() {
-            check(through.is_none(), "the iteration has not committed")?;
-            break;
-        }
-        let receipt = read_pin(&pin(&path)?)?;
+    let mut committed: Vec<CommittedIterationV1> = Vec::with_capacity(prefix);
+    let mut history = Vec::with_capacity(prefix);
+    let mut retained = Vec::new();
+    for index in 0..prefix {
+        let receipt_pin = pin(&receipt_path(index))?;
+        let receipt = read_pin(&receipt_pin)?;
         check(
             receipt["schema"] == ITERATION_SCHEMA_V1
                 && receipt["iteration"] == index
@@ -686,8 +1121,26 @@ fn committed_iterations_v1(
                 "iteration does not start from its predecessor's output state",
             )?;
         }
+        let mut ledgers = Vec::new();
+        for member in ["non_natural_ledger", "encoder_refusal_void_ledger"] {
+            if let Some(ledger) = document.get(member).filter(|ledger| !ledger.is_null()) {
+                ledgers.push(serde_json::from_value::<PinnedFileV1>(ledger.clone()).map_err(err)?);
+            }
+        }
+        let kept = archive.kept_slots_v1(&run.config, index, update);
         let link = if archive.is_default_full() {
-            chain_link_v1(&chain, index, update, &behavior_state_sha256, &trajectories)?
+            check(
+                trajectories.iter().all(|pin| pin.path.exists()),
+                "a trajectory file of a full archive is missing; hash-resolving audits require it",
+            )?;
+            chain_link_v1(
+                &chain,
+                index,
+                update,
+                &behavior_state_sha256,
+                &trajectories,
+                trajectory_bytes_v1(&trajectories)?,
+            )?
         } else {
             archive.check_iteration_record_v1(
                 &receipt,
@@ -698,8 +1151,11 @@ fn committed_iterations_v1(
                 &trajectories,
             )?
         };
+        if archive.retains_update_v1(update) {
+            retained.push(index);
+        }
         let next = ExpandedModelSourceV1 {
-            checkpoint: Some(checkpoint),
+            checkpoint: Some(checkpoint.clone()),
             ..current.clone()
         };
         previous_after = Some((
@@ -711,8 +1167,12 @@ fn committed_iterations_v1(
         ));
         committed.push(CommittedIterationV1 {
             receipt,
+            receipt_pin,
             collection,
             trajectories,
+            kept,
+            ledgers,
+            output_checkpoint: checkpoint,
             source: current,
             behavior_state_sha256,
             update,
@@ -722,43 +1182,133 @@ fn committed_iterations_v1(
         history.push(next.clone());
         current = next;
     }
-    Ok((committed, history))
+    if let Some(previous) = archive.previous_iteration_v1() {
+        let checkpoint = run
+            .config
+            .initial_source
+            .checkpoint
+            .as_ref()
+            .ok_or("a continuation starts from a checkpoint")?;
+        verify_pin(checkpoint)
+            .map_err(|error| format!("the start checkpoint differs from its pin: {error}"))?;
+        verify_parent_receipt_v1(
+            previous,
+            &run.root,
+            ParentStartV1::Recorded {
+                checkpoint_sha256: &checkpoint.sha256,
+                first: committed
+                    .first()
+                    .map(|first| (first.behavior_state_sha256.as_str(), first.update)),
+            },
+        )?;
+    }
+    if let Some(document) = &completion {
+        let receipts: Vec<&PinnedFileV1> = committed.iter().map(|it| &it.receipt_pin).collect();
+        let last = committed
+            .last()
+            .ok_or("the run completion pins an empty plan")?;
+        check(
+            document["schema"] == SCHEMA
+                && document["complete"] == true
+                && document["completed_iterations"] == planned
+                && document["planned_iterations"] == planned,
+            "the run completion does not record this run's complete plan",
+        )?;
+        check(
+            document["iterations"] == value(&receipts)?,
+            "the run completion's receipt pins differ from the stored iteration receipts",
+        )?;
+        check(
+            document["source"] == value(&current)?
+                && document["actual_identity"] == last.receipt["output_identity"],
+            "the run completion's final source or identity differs from its last receipt",
+        )?;
+        let expected = (!archive.is_default_full()).then(|| {
+            json!({"options":archive, "chain_genesis":genesis, "chain":last.chain,
+                "retained_iterations":retained})
+        });
+        check(
+            document.get("trajectory_archive") == expected.as_ref(),
+            "the run completion's trajectory archive record (options, chain genesis, chain head \
+             or retained iterations) differs from its receipts",
+        )?;
+    }
+    Ok(CommittedRunV1 {
+        iterations: committed,
+        history,
+        genesis,
+        retained,
+        completed: completion.is_some(),
+    })
 }
 
 /// Verifies the stored archive of the run at `root` without regenerating
-/// anything: every receipt pin and chain link of the committed prefix, and
-/// every retained trajectory file against its pin. A retained file that is
-/// missing or differs fails the audit; an unretained update's trajectories
-/// are listed as resolvable only by regeneration. For a default full run it
-/// derives the same chain from the receipts, and every file must be present.
+/// anything, under the run's shared lock: the committed prefix and its
+/// completion (`committed_iterations_v1`), every kept trajectory file (a
+/// retained update's or a protected episode's) present and every present
+/// file against its pin, every retry ledger against its pin, the collecting
+/// checkpoint of every update that resolves only by regeneration, and the
+/// final checkpoint. A kept file that is missing or differs fails the audit;
+/// an unretained update's absent trajectories are listed as resolvable only
+/// by regeneration. For a default full run it derives the same chain from
+/// the receipts and files, and every file must be present.
 pub fn verify_trajectory_archive_v1(root: &Path) -> Result<Value, String> {
-    let run = open_archived_run_v1(root, false)?;
+    let _shared = lock_run_shared_v1(root)?;
+    let run = open_archived_run_v1(root)?;
     let archive = &run.config.trajectory_archive;
-    let (committed, _) = committed_iterations_v1(&run, None)?;
-    let mut iterations = Vec::with_capacity(committed.len());
+    let walked = committed_iterations_v1(&run)?;
+    let mut iterations = Vec::with_capacity(walked.iterations.len());
     let mut by_regeneration = Vec::new();
     let mut verified_files = 0usize;
+    let mut protected_files = 0usize;
+    let mut verified_ledgers = 0usize;
+    let mut verified_collecting_checkpoints = 0usize;
     let mut stored_bytes = 0u64;
-    for (index, iteration) in committed.iter().enumerate() {
+    for (index, iteration) in walked.iterations.iter().enumerate() {
         let retained = archive.retains_update_v1(iteration.update);
         let mut present = 0usize;
-        for trajectory in &iteration.trajectories {
-            if trajectory.path.exists() {
-                verify_pin(trajectory)?;
-                stored_bytes = stored_bytes
-                    .checked_add(fs::metadata(&trajectory.path).map_err(err)?.len())
-                    .ok_or("stored byte count overflow")?;
-                present += 1;
-            } else {
-                check(
-                    !retained,
-                    "a retained trajectory file is missing; hash-resolving audits require it",
-                )?;
+        for (trajectory, &keep) in iteration.trajectories.iter().zip(&iteration.kept) {
+            match fs::metadata(&trajectory.path) {
+                Ok(metadata) => {
+                    verify_pin(trajectory)?;
+                    stored_bytes = stored_bytes
+                        .checked_add(metadata.len())
+                        .ok_or("stored byte count overflow")?;
+                    present += 1;
+                    if keep && !retained {
+                        protected_files += 1;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => check(
+                    !keep,
+                    if retained {
+                        "a retained trajectory file is missing; hash-resolving audits require it"
+                    } else {
+                        "a protected trajectory file is missing; hash-resolving audits require it"
+                    },
+                )?,
+                Err(error) => return Err(error.to_string()),
             }
+        }
+        for ledger in &iteration.ledgers {
+            verify_pin(ledger).map_err(|error| {
+                format!("iteration {index}: the retry ledger differs from its pin: {error}")
+            })?;
+            verified_ledgers += 1;
         }
         verified_files += present;
         if present < iteration.trajectories.len() {
             by_regeneration.push(index);
+            // A regeneration replays the update from this checkpoint.
+            if let Some(checkpoint) = &iteration.source.checkpoint {
+                verify_pin(checkpoint).map_err(|error| {
+                    format!(
+                        "iteration {index}: the collecting checkpoint differs from its pin, so \
+                         the update is unresolvable: {error}"
+                    )
+                })?;
+                verified_collecting_checkpoints += 1;
+            }
         }
         iterations.push(json!({
             "iteration": index,
@@ -769,36 +1319,96 @@ pub fn verify_trajectory_archive_v1(root: &Path) -> Result<Value, String> {
             "chain": iteration.chain,
         }));
     }
+    let final_checkpoint = walked
+        .iterations
+        .last()
+        .map(|iteration| iteration.output_checkpoint.clone());
+    if let Some(checkpoint) = &final_checkpoint {
+        verify_pin(checkpoint)
+            .map_err(|error| format!("the final checkpoint differs from its pin: {error}"))?;
+    }
     Ok(json!({
         "schema": "mtg-kernel-trajectory-archive-verification/v1",
         "run": run.root,
         "options": archive,
-        "committed_iterations": committed.len(),
-        "chain_genesis": chain_genesis_v1(archive.previous_iteration_v1()),
-        "chain": committed.last().map(|iteration| iteration.chain.clone()),
+        "executable_sha256": run.manifest.get("executable_sha256"),
+        "committed_iterations": walked.iterations.len(),
+        "completion_verified": walked.completed,
+        "previous_iteration": archive.previous_iteration_v1(),
+        "chain_genesis": walked.genesis,
+        "chain": walked.iterations.last().map(|iteration| iteration.chain.clone()),
+        "retained_iterations": walked.retained,
         "iterations": iterations,
         "verified_trajectory_files": verified_files,
+        "protected_trajectory_files": protected_files,
         "stored_trajectory_bytes": stored_bytes,
+        "verified_retry_ledgers": verified_ledgers,
+        "verified_collecting_checkpoints": verified_collecting_checkpoints,
+        "final_checkpoint": final_checkpoint,
         "resolve_by_regeneration": by_regeneration,
         "engine": crate::engine_identity_v1::engine_identity_v1(),
     }))
 }
 
+/// `path` as the filesystem resolves it, though it need not exist: its
+/// longest existing prefix canonicalized (parent components, symbolic links,
+/// junctions and `\\?\` prefixes resolved), then its remaining components,
+/// which must be plain names.
+fn resolved_path_v1(path: &Path) -> Result<PathBuf, String> {
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut split = components.len();
+    while split > 0
+        && fs::symlink_metadata(components[..split].iter().collect::<PathBuf>()).is_err()
+    {
+        split -= 1;
+    }
+    check(split > 0, "a path has no existing prefix")?;
+    let mut resolved =
+        fs::canonicalize(components[..split].iter().collect::<PathBuf>()).map_err(err)?;
+    for component in &components[split..] {
+        match component {
+            Component::Normal(name) => resolved.push(name),
+            _ => return Err("a path's missing part is not plain names".into()),
+        }
+    }
+    Ok(resolved)
+}
+
+/// The run's canonical directory, once `scratch` is absolute, absent, and
+/// resolves (`resolved_path_v1`) neither inside the run nor around it.
+fn check_scratch_outside_run_v1(root: &Path, scratch: &Path) -> Result<PathBuf, String> {
+    check(
+        scratch.is_absolute()
+            && matches!(fs::symlink_metadata(scratch), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+        SCRATCH_REFUSAL_V1,
+    )?;
+    let run = fs::canonicalize(root).map_err(err)?;
+    let resolved = resolved_path_v1(scratch).map_err(|_| SCRATCH_REFUSAL_V1.to_owned())?;
+    check(
+        !resolved.starts_with(&run) && !run.starts_with(&resolved),
+        SCRATCH_REFUSAL_V1,
+    )?;
+    Ok(run)
+}
+
 /// Resolves committed iterations `first..=last` of the run at `root` by
-/// deterministic regeneration, walking the run's receipts once. Each
-/// iteration's collection command, rebuilt from the run plan and the
+/// deterministic regeneration, under the run's shared lock, walking the
+/// run's receipts once (`committed_iterations_v1`). The running build must be
+/// the run's pinned build and executable (`check_pinned_build_v1`). Each
+/// iteration's stored kept trajectories, retry ledgers and collecting
+/// checkpoint must match their pins, and so must the run's final checkpoint.
+/// Each iteration's collection command, rebuilt from the run plan and the
 /// committed receipts (and equal to the saved one apart from its output
-/// directory), runs again from the retained collecting checkpoint with this
-/// build, which must be the run's pinned build, into
-/// `scratch/<iteration>/collect` under the fresh scratch directory `scratch`.
-/// Every regenerated trajectory digest must equal the committed one, any
-/// retry ledger must be reproduced, and the regenerated digests must
-/// reproduce the iteration's chain link and recorded byte count. An
-/// unavailable or mismatched pin makes the update unresolvable and fails the
-/// whole call at that iteration. With `keep_trajectories` the regenerated
-/// files stay for a reader that needs the bytes; otherwise each verified
-/// iteration's trajectory files are deleted from scratch and its regenerated
-/// collection receipt stays.
+/// directory), runs again from the collecting checkpoint into
+/// `scratch/<iteration>/collect` under the fresh scratch directory `scratch`,
+/// which must resolve outside the run. Every regenerated trajectory digest
+/// must equal the committed one, any retry ledger must be reproduced, and the
+/// regenerated digests and byte count must reproduce the iteration's chain
+/// link. An unavailable or mismatched pin makes the update unresolvable and
+/// fails the whole call at that iteration. With `keep_trajectories` the
+/// regenerated files stay for a reader that needs the bytes; otherwise each
+/// verified iteration's trajectory files are deleted from scratch and its
+/// regenerated collection receipt stays.
 pub fn regenerate_trajectories_v1(
     root: &Path,
     first: usize,
@@ -807,24 +1417,37 @@ pub fn regenerate_trajectories_v1(
     keep_trajectories: bool,
 ) -> Result<Value, String> {
     let started = Instant::now();
-    let run = open_archived_run_v1(root, true)?;
+    let _shared = lock_run_shared_v1(root)?;
+    let run = open_archived_run_v1(root)?;
+    let executable = check_pinned_build_v1(&run)?;
     check(first <= last, "the first iteration follows the last")?;
+    let canonical_run = check_scratch_outside_run_v1(root, scratch)?;
+    let walked = committed_iterations_v1(&run)?;
     check(
-        scratch.is_absolute() && !scratch.starts_with(root) && !scratch.exists(),
-        "regeneration needs a fresh absolute scratch directory outside the run",
-    )?;
-    let (committed, history) = committed_iterations_v1(&run, Some(last))?;
-    check(
-        committed.len() == last + 1,
+        last < walked.iterations.len(),
         "the iteration has not committed",
     )?;
+    if let Some(checkpoint) = walked
+        .iterations
+        .last()
+        .map(|iteration| &iteration.output_checkpoint)
+    {
+        verify_pin(checkpoint)
+            .map_err(|error| format!("the final checkpoint differs from its pin: {error}"))?;
+    }
     fs::create_dir_all(scratch).map_err(err)?;
+    check(
+        !fs::canonicalize(scratch)
+            .map_err(err)?
+            .starts_with(&canonical_run),
+        SCRATCH_REFUSAL_V1,
+    )?;
     let mut records = Vec::with_capacity(last - first + 1);
     for iteration in first..=last {
         let record = regenerate_iteration_v1(
             &run,
-            &committed[iteration],
-            &history[..iteration],
+            &walked.iterations[iteration],
+            &walked.history[..iteration],
             iteration,
             &scratch.join(format!("{iteration:06}")),
             keep_trajectories,
@@ -836,6 +1459,7 @@ pub fn regenerate_trajectories_v1(
         "schema": "mtg-kernel-trajectory-regeneration/v1",
         "run": run.root,
         "options": run.config.trajectory_archive,
+        "executable_sha256": executable,
         "first": first,
         "last": last,
         "iterations": records,
@@ -864,6 +1488,26 @@ fn regenerate_iteration_v1(
                  update is unresolvable: {error}"
             )
         })?;
+    }
+    // The stored originals: every present trajectory and every retry ledger
+    // must match its pin, and every kept trajectory must be present.
+    let mut stored = 0usize;
+    for (slot, (trajectory, &keep)) in target.trajectories.iter().zip(&target.kept).enumerate() {
+        if trajectory.path.exists() {
+            verify_pin(trajectory).map_err(|error| {
+                format!("the stored trajectory {slot} differs from its pin: {error}")
+            })?;
+            stored += 1;
+        } else {
+            check(
+                !keep,
+                &format!("the kept trajectory {slot} is missing from the stored archive"),
+            )?;
+        }
+    }
+    for ledger in &target.ledgers {
+        verify_pin(ledger)
+            .map_err(|error| format!("the stored retry ledger differs from its pin: {error}"))?;
     }
     let episodes = resolve_episodes(&run.config, iteration, &target.source, history)?;
     check(
@@ -937,17 +1581,6 @@ fn regenerate_iteration_v1(
         ledger(&document)? == ledger(&original)?,
         "regenerated retry ledger differs from the committed one",
     )?;
-    let link = chain_link_v1(
-        &target.chain_previous,
-        iteration,
-        target.update,
-        &target.behavior_state_sha256,
-        &trajectories,
-    )?;
-    check(
-        link == target.chain,
-        "regenerated digests do not reproduce the chain link",
-    )?;
     let regenerated_bytes = trajectory_bytes_v1(&trajectories)?;
     if let Some(record) = target.receipt.get("trajectory_archive") {
         check(
@@ -955,6 +1588,18 @@ fn regenerate_iteration_v1(
             "regenerated trajectory bytes differ from the recorded count",
         )?;
     }
+    let link = chain_link_v1(
+        &target.chain_previous,
+        iteration,
+        target.update,
+        &target.behavior_state_sha256,
+        &trajectories,
+        regenerated_bytes,
+    )?;
+    check(
+        link == target.chain,
+        "regenerated digests do not reproduce the chain link",
+    )?;
     if !keep_trajectories {
         for trajectory in &trajectories {
             fs::remove_file(&trajectory.path).map_err(err)?;
@@ -968,6 +1613,7 @@ fn regenerate_iteration_v1(
         "behavior_state_sha256": target.behavior_state_sha256,
         "committed_collection": target.collection,
         "regenerated_collection": regenerated,
+        "stored_trajectories_verified": stored,
         "trajectories": trajectories.len(),
         "trajectory_bytes": regenerated_bytes,
         "chain_previous": target.chain_previous,
