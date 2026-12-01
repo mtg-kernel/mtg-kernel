@@ -12,14 +12,20 @@
 //! lock keeps audits and a live writer apart; a byte count edited after a
 //! partial prune is refused; a switch into light needs its parent's last
 //! receipt; and regeneration scratch must resolve outside the run.
+//!
+//! Rounds 2 and 3 add one test per finding as well; round 3's audits load
+//! every source the run reads, read every byte on disk in a process with
+//! resident reads, check the evidence writer recovery checks and a default
+//! full run's build pins, delete only regenerated files at their own scratch
+//! slots, and take an unreadable receipt for an error, never an absence.
 
 use super::*;
 use crate::native_expanded_training_run_v1::trajectory_archive_v1::{
     arm_fail_before_prune_for_test_v1, arm_fail_during_prune_for_test_v1, chain_genesis_v1,
     chain_link_v1, record_prune_events_for_test_v1, regenerate_trajectories_v1,
     running_executable_sha256_v1, sample_offset_v1, set_after_regenerated_collection_for_test_v1,
-    set_executable_sha256_for_test_v1, take_prune_events_for_test_v1, verify_trajectory_archive_v1,
-    TrajectoryArchiveV1,
+    set_executable_sha256_for_test_v1, set_unreadable_for_test_v1, take_prune_events_for_test_v1,
+    verify_trajectory_archive_v1, TrajectoryArchiveV1,
 };
 
 fn light_v1(sample_interval: u32, sample_seed: u64) -> TrajectoryArchiveV1 {
@@ -590,7 +596,9 @@ fn matched_full_and_light_runs_train_the_same_bytes_and_every_update_regenerates
     // A committed digest that the regeneration does not reproduce fails it.
     // Unretained update 2's receipts are rewritten consistently (collection,
     // update, the iteration receipts' pins and chain links from 2 on, and the
-    // completion's pins and chain head), so only regeneration can tell.
+    // completion's pins and chain head). Since round 3 verification runs
+    // writer recovery's checks, and update 2's checkpoint binds the
+    // trajectory pins it trained on, so verification refuses it as well.
     let complete_path = receipt_path_v1(&directory, 2);
     let mut receipt = read_json(&complete_path, SMALL_CAP).unwrap();
     let collection_pin = parse_pin(&receipt, "collection").unwrap();
@@ -606,7 +614,11 @@ fn matched_full_and_light_runs_train_the_same_bytes_and_every_update_regenerates
     receipt["update"] = json!(pin(&update_pin.path).unwrap());
     write_json_v1(&complete_path, &receipt);
     relink_from_v1(&directory, 2, 4);
-    verify_trajectory_archive_v1(&directory).unwrap();
+    let error = verify_trajectory_archive_v1(&directory).unwrap_err();
+    assert!(
+        error.contains("iteration 2") && error.contains("checkpoint inputs"),
+        "{error}"
+    );
     let error = regenerate_trajectories_v1(&directory, 2, 2, &root.join("altered-digest"), true)
         .unwrap_err();
     assert!(
@@ -1820,4 +1832,441 @@ fn a_light_run_crashed_at_any_publication_resumes_to_the_uninterrupted_result() 
         }
     }
     assert!(exact_resumes > 0);
+}
+
+/// Review round 3, H2 (transitive pins): both audits load every source the
+/// run reads, as writer recovery does, so a file that only a pinned file
+/// names is read and checked: the fresh import's parameter file, and for a
+/// converted run its conversion record and its base import's parameter file.
+/// 3a11a154 hashed only the import descriptor and passed all three. The
+/// run writes v1 JSON checkpoints, the form the converter reads.
+#[test]
+fn verification_follows_every_file_its_sources_load() {
+    let (root, mut config) = archive_config_v1("transitive");
+    config.trajectory_archive = light_v1(2, 11);
+    config.record_format = crate::expanded_deck_training_v1::CheckpointRecordFormatV1::V1;
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, None).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+    let descriptor = read_json(&config.initial_source.play_import.path, SMALL_CAP).unwrap();
+    let parameters = PathBuf::from(descriptor["parameters"]["path"].as_str().unwrap());
+    let original = flip_middle_byte_v1(&parameters);
+    let error = verify_trajectory_archive_v1(&directory).unwrap_err();
+    assert!(error.contains("initial source does not load"), "{error}");
+    assert!(
+        regenerate_trajectories_v1(&directory, 1, 1, &root.join("scratch-parameters"), true)
+            .is_err()
+    );
+    fs::write(&parameters, &original).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+
+    // A converted run (default full) of update 0's checkpoint: its import
+    // names the conversion record and the base import, which names the same
+    // parameter file.
+    let base = ExpandedModelSourceV1 {
+        checkpoint: Some(member_pin_v1(
+            &parse_pin(&iteration_receipt_v1(&result, 0), "update").unwrap(),
+            "checkpoint",
+        )),
+        ..config.initial_source.clone()
+    };
+    let base_path = root.join("base-source.json");
+    fs::write(&base_path, serde_json::to_vec(&base).unwrap()).unwrap();
+    let outputs = crate::expanded_deck_training_v1::no_state_digest_v1::convert_no_state_digest_v1(
+        &base_path,
+        &root.join("conversion"),
+    )
+    .unwrap();
+    let mut converted = config.clone();
+    converted.initial_source = serde_json::from_value(read_pin(&outputs.source).unwrap()).unwrap();
+    converted.trajectory_archive = TrajectoryArchiveV1::default();
+    converted.max_non_natural_episode_fraction = 0.0;
+    converted.iterations.truncate(2);
+    converted.output_directory = root.join("converted");
+    converted.validate_v1().unwrap();
+    run_native_expanded_training_v1(&converted, None).unwrap();
+    verify_trajectory_archive_v1(&converted.output_directory).unwrap();
+    for changed in [&outputs.conversion.path, &parameters] {
+        let original = flip_middle_byte_v1(changed);
+        let error = verify_trajectory_archive_v1(&converted.output_directory).unwrap_err();
+        assert!(
+            error.contains("initial source does not load"),
+            "{}: {error}",
+            changed.display()
+        );
+        fs::write(changed, &original).unwrap();
+    }
+    verify_trajectory_archive_v1(&converted.output_directory).unwrap();
+}
+
+/// Review round 3: an audit in a process that holds verified bytes with
+/// resident reads on still reads and checks every file on disk. The mode is
+/// a process switch that only turns on, so the check runs in a child
+/// process (`resident_audit_child_v1`).
+#[test]
+fn a_same_process_audit_reads_the_bytes_on_disk() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "native_expanded_training_run_v1::tests::trajectory_archive_tests::resident_audit_child_v1",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(RESIDENT_READS_CHILD_ENV_V1, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The child of `a_same_process_audit_reads_the_bytes_on_disk`: a light run
+/// with resident reads, after which this process holds verified bytes for an
+/// output checkpoint and an update receipt, then a one-bit change (same
+/// length) to each in turn. Both audits in this process refuse each change,
+/// where 3a11a154 took the held bytes for the file and passed. Skipped
+/// unless the parent set its environment variable.
+#[test]
+#[ignore = "run by a_same_process_audit_reads_the_bytes_on_disk in a child process"]
+fn resident_audit_child_v1() {
+    if std::env::var(RESIDENT_READS_CHILD_ENV_V1).as_deref() != Ok("1") {
+        return;
+    }
+    let (root, mut config) = archive_config_v1("resident-audit");
+    config.trajectory_archive = light_v1(2, 11);
+    config.verified_reads = VerifiedReadsV1::Resident;
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, None).unwrap();
+    let cache = verified_bytes_cache_v1::global_v1();
+    assert!(cache.resident_v1());
+    verify_trajectory_archive_v1(&directory).unwrap();
+    let held = |path: &Path, sha256: &str| cache.held_v1(path, sha256).is_some();
+    let updates: Vec<PinnedFileV1> = (0..4)
+        .map(|index| parse_pin(&iteration_receipt_v1(&result, index), "update").unwrap())
+        .collect();
+    let checkpoint = updates
+        .iter()
+        .map(|update| member_pin_v1(update, "checkpoint"))
+        .rev()
+        .find(|checkpoint| held(&checkpoint.path, &checkpoint.sha256))
+        .expect("this process holds an output checkpoint's bytes");
+    let update = updates
+        .iter()
+        .rev()
+        .find(|update| held(&update.path, &update.sha256))
+        .expect("this process holds an update receipt's bytes")
+        .clone();
+    for (label, pin, message) in [
+        ("checkpoint", &checkpoint, "checkpoint differs from its pin"),
+        ("update", &update, "hash differs"),
+    ] {
+        assert!(held(&pin.path, &pin.sha256), "{label}");
+        let original = flip_middle_byte_v1(&pin.path);
+        let error = verify_trajectory_archive_v1(&directory).unwrap_err();
+        assert!(error.contains(message), "{label}: {error}");
+        let scratch = root.join(format!("scratch-{label}"));
+        let error = regenerate_trajectories_v1(&directory, 0, 3, &scratch, true).unwrap_err();
+        assert!(error.contains(message), "{label} regenerate: {error}");
+        fs::write(&pin.path, &original).unwrap();
+    }
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 3: verification checks the evidence writer recovery checks.
+/// An iteration receipt's own retry ledger pin must be its collection's (a
+/// partial run, so no completion pins the receipt); the plan's learning rate
+/// must be the one every checkpoint binds; and a default full E or SQ1 run's
+/// every update packet must open, with the receipt's copy of its record
+/// equal to the update's. 3a11a154 passed each of these.
+#[test]
+fn verification_checks_the_evidence_writer_recovery_checks() {
+    let (_root, mut config) = archive_config_v1("recorded-evidence");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    run_native_expanded_training_v1(&config, Some(2)).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+
+    let receipt_path = receipt_path_v1(&directory, 1);
+    let receipt_bytes = fs::read(&receipt_path).unwrap();
+    let mut receipt: Value = serde_json::from_slice(&receipt_bytes).unwrap();
+    let ledger = parse_pin(&receipt, "non_natural_ledger").unwrap();
+    receipt["non_natural_ledger"]["sha256"] = json!("1".repeat(64));
+    write_json_v1(&receipt_path, &receipt);
+    let error = verify_trajectory_archive_v1(&directory).unwrap_err();
+    assert!(
+        error.contains("retry ledger differs from its collection's"),
+        "{error}"
+    );
+    assert!(ledger.path.exists());
+    fs::write(&receipt_path, &receipt_bytes).unwrap();
+
+    let plan_path = directory.join("run.json");
+    let plan_bytes = fs::read(&plan_path).unwrap();
+    let mut plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+    plan["config"]["learning_rate"] = json!(config.learning_rate * 2.0);
+    write_json_v1(&plan_path, &plan);
+    let error = verify_trajectory_archive_v1(&directory).unwrap_err();
+    assert!(
+        error.contains("iteration 0") && error.contains("optimizer settings differ"),
+        "{error}"
+    );
+    fs::write(&plan_path, &plan_bytes).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+
+    let (_e_root, e_config) = e_supported_run_config_v1("audit-e");
+    let (_sq_root, sq_config) = soft_q_run_config_v1("audit-sq1", SoftQArmV1::Treatment, 1);
+    for (label, config, member) in [
+        ("E", &e_config, "e_supported"),
+        ("SQ1", &sq_config, "soft_q"),
+    ] {
+        let directory = config.output_directory.clone();
+        let result = run_native_expanded_training_v1(config, None).unwrap();
+        verify_trajectory_archive_v1(&directory).unwrap();
+        let receipt = iteration_receipt_v1(&result, 0);
+        let packet = parse_pin(&receipt[member], "packet").unwrap();
+        let aside = packet.path.with_extension("aside");
+        fs::rename(&packet.path, &aside).unwrap();
+        let error = verify_trajectory_archive_v1(&directory).unwrap_err();
+        assert!(error.starts_with("iteration 0: "), "{label}: {error}");
+        fs::rename(&aside, &packet.path).unwrap();
+        // The receipt's copy of the update's packet record, with the
+        // completion re-pinned to the changed receipt.
+        let path = receipt_path_v1(&directory, 1);
+        let bytes = fs::read(&path).unwrap();
+        let mut altered: Value = serde_json::from_slice(&bytes).unwrap();
+        altered[member]["scheduled"] = json!(7);
+        write_json_v1(&path, &altered);
+        let completion_path = directory.join("completion.json");
+        let completion_bytes = fs::read(&completion_path).unwrap();
+        let mut completion: Value = serde_json::from_slice(&completion_bytes).unwrap();
+        completion["iterations"][1] = json!(pin(&path).unwrap());
+        write_json_v1(&completion_path, &completion);
+        let error = verify_trajectory_archive_v1(&directory).unwrap_err();
+        assert!(
+            error.contains("teacher packet record differs"),
+            "{label}: {error}"
+        );
+        fs::write(&path, &bytes).unwrap();
+        fs::write(&completion_path, &completion_bytes).unwrap();
+        verify_trajectory_archive_v1(&directory).unwrap();
+    }
+}
+
+/// Review round 3: verification of a default full run requires the build
+/// pins its plan records (commit, tracked tree and driver); the executable
+/// stays optional, since a default full run records none, and a default full
+/// plan that names one is refused. 3a11a154 checked no build pin for a
+/// default full run.
+#[test]
+fn default_full_verification_requires_the_runs_pinned_build() {
+    let (_root, config) = archive_config_v1("full-build");
+    assert!(config.trajectory_archive.is_default_full());
+    let directory = config.output_directory.clone();
+    run_native_expanded_training_v1(&config, Some(1)).unwrap();
+    let audit = verify_trajectory_archive_v1(&directory).unwrap();
+    assert_eq!(audit["executable_sha256"], Value::Null);
+    let plan_path = directory.join("run.json");
+    let plan_bytes = fs::read(&plan_path).unwrap();
+    let plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+    for (member, changed, message) in [
+        ("git_commit", json!("0".repeat(40)), "pinned build"),
+        ("tracked_tree_sha256", json!("1".repeat(64)), "pinned build"),
+        (
+            "implementation_sha256",
+            json!("2".repeat(64)),
+            "pinned build",
+        ),
+        (
+            "executable_sha256",
+            json!("3".repeat(64)),
+            "pins no executable",
+        ),
+    ] {
+        let mut altered = plan.clone();
+        altered[member] = changed;
+        write_json_v1(&plan_path, &altered);
+        let error = verify_trajectory_archive_v1(&directory).unwrap_err();
+        assert!(error.contains(message), "{member}: {error}");
+    }
+    fs::write(&plan_path, &plan_bytes).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 3: regeneration accepts, and so deletes, only fresh files at
+/// their own slots in its scratch collect directory. A regenerated
+/// collection receipt that names the retained original of a slot (whose
+/// digest is the committed one), or the committed retry ledger, is refused,
+/// and the original survives; 3a11a154 accepted it and deleted the
+/// original.
+#[test]
+fn regeneration_deletes_only_its_own_scratch_files() {
+    let (root, mut config) = archive_config_v1("scratch-slots");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, None).unwrap();
+    let receipt = iteration_receipt_v1(&result, 0);
+    let original = committed_trajectories_v1(&receipt)[0].clone();
+    let ledger = member_pin_v1(
+        &parse_pin(&receipt, "collection").unwrap(),
+        "non_natural_ledger",
+    );
+    for (label, member, named, message) in [
+        (
+            "trajectory",
+            "/trajectories/0/path",
+            original.path.clone(),
+            "regenerated trajectory 0 does not name its slot",
+        ),
+        (
+            "ledger",
+            "/non_natural_ledger/path",
+            ledger.path.clone(),
+            "retry ledger does not name its slot",
+        ),
+    ] {
+        set_after_regenerated_collection_for_test_v1(Some(Box::new(move |collect: &Path| {
+            let path = collect.join("collection.json");
+            let mut collection = read_json(&path, SMALL_CAP).unwrap();
+            *collection.pointer_mut(member).unwrap() = json!(named);
+            write_json_v1(&path, &collection);
+        })));
+        let scratch = root.join(format!("scratch-{label}"));
+        let regenerated = regenerate_trajectories_v1(&directory, 0, 0, &scratch, false);
+        set_after_regenerated_collection_for_test_v1(None);
+        let error = regenerated.unwrap_err();
+        assert!(error.contains(message), "{label}: {error}");
+        assert!(original.path.exists(), "{label}");
+        assert!(ledger.path.exists(), "{label}");
+    }
+    verify_trajectory_archive_v1(&directory).unwrap();
+    let matched =
+        regenerate_trajectories_v1(&directory, 0, 0, &root.join("scratch-clean"), false).unwrap();
+    assert_eq!(matched["matched"], true);
+}
+
+/// A deny ACE for the current user on a directory (Windows), so reading the
+/// metadata of anything under it fails (access denied), removed again when
+/// the guard drops.
+#[cfg(windows)]
+struct DeniedDirectoryV1 {
+    directory: PathBuf,
+    user: String,
+}
+
+#[cfg(windows)]
+impl DeniedDirectoryV1 {
+    fn new_v1(directory: &Path) -> Self {
+        let name = std::env::var("USERNAME").unwrap();
+        let user = match std::env::var("USERDOMAIN") {
+            Ok(domain) => format!("{domain}\\{name}"),
+            Err(_) => name,
+        };
+        let output = std::process::Command::new("icacls")
+            .arg(directory)
+            .args(["/deny", &format!("{user}:(OI)(CI)(F)")])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(fs::metadata(directory.join("complete.json")).is_err());
+        Self {
+            directory: directory.to_path_buf(),
+            user,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DeniedDirectoryV1 {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("icacls")
+            .arg(&self.directory)
+            .args(["/remove:d", &self.user])
+            .output();
+    }
+}
+
+/// Review round 3, M7's tail: a metadata error other than NotFound is an
+/// error, never an absent file. With a later receipt directory of an
+/// incomplete parent unreadable, an earlier receipt does not count as the
+/// parent's last (a continuation from it is refused before its plan is
+/// published) and verification of the parent is refused rather than reading
+/// a shorter prefix; an unreadable completion is refused too. Induced faults
+/// on every platform, and on Windows a real deny ACE as well. 3a11a154 took
+/// each unreadable file for a missing one.
+#[test]
+fn an_unreadable_receipt_is_an_error_not_an_absence() {
+    let (root, mut parent) = archive_config_v1("unreadable");
+    parent.trajectory_archive = light_v1(2, 11);
+    let directory = parent.output_directory.clone();
+    run_native_expanded_training_v1(&parent, Some(3)).unwrap();
+    let from_middle = continuation_from_v1(&parent, 1, root.join("from-middle"));
+    let later = directory.join("iterations").join("000002");
+    set_unreadable_for_test_v1(vec![later.clone()]);
+    let continued = run_native_expanded_training_v1(&from_middle, None);
+    let verified = verify_trajectory_archive_v1(&directory);
+    set_unreadable_for_test_v1(Vec::new());
+    for (label, outcome) in [("continuation", continued), ("verification", verified)] {
+        let error = outcome.unwrap_err();
+        assert!(
+            error.contains("cannot read the metadata") && error.contains("000002"),
+            "{label}: {error}"
+        );
+    }
+    assert!(!from_middle.output_directory.join("run.json").exists());
+    #[cfg(windows)]
+    {
+        let denied = DeniedDirectoryV1::new_v1(&later);
+        let continued = run_native_expanded_training_v1(&from_middle, None);
+        let verified = verify_trajectory_archive_v1(&directory);
+        drop(denied);
+        for (label, outcome) in [("continuation", continued), ("verification", verified)] {
+            let error = outcome.unwrap_err();
+            assert!(
+                error.contains("cannot read the metadata"),
+                "{label}: {error}"
+            );
+        }
+        assert!(!from_middle.output_directory.join("run.json").exists());
+    }
+    verify_trajectory_archive_v1(&directory).unwrap();
+
+    run_native_expanded_training_v1(&parent, None).unwrap();
+    set_unreadable_for_test_v1(vec![directory.join("completion.json")]);
+    let verified = verify_trajectory_archive_v1(&directory);
+    set_unreadable_for_test_v1(Vec::new());
+    let error = verified.unwrap_err();
+    assert!(error.contains("cannot read the metadata"), "{error}");
+    assert_eq!(
+        verify_trajectory_archive_v1(&directory).unwrap()["completion_verified"],
+        true
+    );
+}
+
+/// Review round 3 (the NIT): a new light run from a trained checkpoint that
+/// names no receipt is refused before its plan is published, so adding the
+/// receipt at the same destination starts the run instead of meeting the
+/// in-place-switch check. 3a11a154 published run.json first.
+#[test]
+fn a_refused_trained_start_publishes_no_plan_and_a_corrected_retry_starts() {
+    let (root, mut parent) = archive_config_v1("unpinned-start");
+    parent.trajectory_archive = light_v1(2, 11);
+    run_native_expanded_training_v1(&parent, Some(2)).unwrap();
+    let mut continuation = continuation_from_v1(&parent, 1, root.join("continuation"));
+    let corrected = continuation.trajectory_archive.clone();
+    continuation.trajectory_archive = light_v1(2, 11);
+    let error = run_native_expanded_training_v1(&continuation, None).unwrap_err();
+    assert!(error.contains("must pin the receipt"), "{error}");
+    assert!(!continuation.output_directory.join("run.json").exists());
+    continuation.trajectory_archive = corrected;
+    let result = run_native_expanded_training_v1(&continuation, None).unwrap();
+    assert_eq!(result["complete"], true);
+    verify_trajectory_archive_v1(&continuation.output_directory).unwrap();
 }

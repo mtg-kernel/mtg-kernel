@@ -2400,14 +2400,15 @@ fn run_native_expanded_training_observed_v1(
     }
     // A non-default archive chains its updates' trajectory digests from the
     // start, after a continued receipt is checked against the start identity.
-    // A new continuation loads its start and checks that receipt before its
-    // plan is published, so a refused continuation leaves no immutable
-    // run.json behind and a corrected retry at the same destination can start
-    // (`trajectory_archive_v1`). Every other run keeps its order.
+    // A new non-default run loads its start and checks the receipt it
+    // continues (or that a trained start names one) before its plan is
+    // published, so a refused start leaves no immutable run.json behind and a
+    // corrected retry at the same destination can start
+    // (`trajectory_archive_v1`). A default full run keeps its order.
     let archive = &config.trajectory_archive;
     let mut converted_initial = converted_initial;
     let mut started = None;
-    if fresh_output && archive.previous_iteration_v1().is_some() {
+    if fresh_output && !archive.is_default_full() {
         let start = load_run_start_v1(
             config,
             converted_initial.take(),

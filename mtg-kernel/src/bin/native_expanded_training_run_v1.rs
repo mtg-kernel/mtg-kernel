@@ -348,11 +348,14 @@ fn inspect_portable_chain() -> Result<(), String> {
 }
 
 /// Archive-light audit (`trajectory_archive_v1`): verifies a run's stored
-/// archive under its shared run lock (the contiguous receipt prefix and its
-/// completion, the trajectory chain, every kept trajectory file, every retry
-/// ledger, the collecting checkpoint of each update that resolves only by
-/// regeneration, the final checkpoint and a continuation's parent receipt)
-/// and prints its record. It reads only.
+/// archive under its shared run lock, with the run's pinned build (and a
+/// non-default archive's pinned executable): the contiguous receipt prefix
+/// and its completion, the trajectory chain, every pinned input, every
+/// output checkpoint, every kept trajectory file, every retry ledger, a
+/// continuation's parent receipt, and writer recovery's checks of every
+/// committed iteration (every source the run reads loads; every update's
+/// checkpoint binds its trajectories, the plan's optimizer settings and any
+/// teacher packet). It prints its record and reads only.
 fn verify_trajectory_archive() -> Result<(), String> {
     let usage =
         "usage: native_expanded_training_run_v1 --verify-trajectory-archive ABS_RUN_DIRECTORY";
@@ -373,8 +376,10 @@ fn verify_trajectory_archive() -> Result<(), String> {
 /// updates FIRST..=LAST from their retained collecting checkpoints into a
 /// fresh scratch directory that resolves outside the run, with this build,
 /// which must be the run's pinned build and exact executable, and prints the
-/// record. Any digest mismatch fails. The regenerated trajectory files stay
-/// only with `--keep-trajectories`.
+/// record. It also requires the receipt walk and writer recovery's checks
+/// that verification runs. Any digest mismatch fails. The regenerated trajectory files stay only with
+/// `--keep-trajectories`; otherwise only regenerated files at their own
+/// scratch slots are deleted.
 fn regenerate_trajectories() -> Result<(), String> {
     let usage = concat!(
         "usage: native_expanded_training_run_v1 --regenerate-trajectories ",

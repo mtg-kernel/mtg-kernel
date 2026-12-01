@@ -9029,10 +9029,10 @@ fn check_pinned_len_in_v1(
 
 /// Whether `file.pin.path` is a regular file of exact byte length `file.len`
 /// whose contents match `file.pin.sha256` (`holds_pinned_in_v1` under the
-/// process verified-bytes memo).
+/// process verified-bytes memo, whose strict reads read the file).
 pub(super) fn holds_pinned_v1(file: &PinnedOpponentFileV1) -> bool {
     let cache = verified_bytes_cache_v1::global_v1();
-    holds_pinned_in_v1(cache, file, cache.resident_v1())
+    holds_pinned_in_v1(cache, file, cache.serves_resident_v1())
 }
 
 pub(super) fn holds_pinned_in_v1(
