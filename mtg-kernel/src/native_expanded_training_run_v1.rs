@@ -7244,6 +7244,7 @@ mod tests {
         // Each iteration publishes its two commands, two trajectories, the
         // collection, the update input, the checkpoint, the update and its
         // receipt; the run adds its plan and completion.
+        eprintln!("{publications} publications");
         assert!(publications >= 20, "{publications} publications");
         // Documents that carry timing telemetry, or the digest of one.
         let timed = [
