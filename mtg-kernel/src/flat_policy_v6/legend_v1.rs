@@ -19,6 +19,9 @@ pub(crate) struct LegendGroupV9 {
     pub(crate) engine_members: Vec<ObjectId>,
     /// The same members in public order.
     pub(crate) members: Vec<ObjectId>,
+    /// Each member's public rank, in `members` order: its position in its
+    /// controller's battlefield list (design v8 B10).
+    pub(crate) ranks: Vec<usize>,
     /// The kept member of an already decided group.
     pub(crate) kept: Option<ObjectId>,
 }
@@ -49,7 +52,8 @@ pub(crate) fn legend_groups_v1(
         groups.push(LegendGroupV9 {
             controller,
             engine_members,
-            members: ranked.into_iter().map(|(_, member)| member).collect(),
+            members: ranked.iter().map(|&(_, member)| member).collect(),
+            ranks: ranked.iter().map(|&(rank, _)| rank).collect(),
             kept,
         });
     }
@@ -72,18 +76,20 @@ pub(crate) fn current_legend_group_v1(state: &GameState) -> Result<(usize, Legen
 }
 
 /// `(group index, public rank, group size)` of `keep` in the group being
-/// decided (design v8 B11: `number`, `option_index`, `option_count`).
+/// decided (design v8 B11: `number`, `option_index`, `option_count`). The
+/// public rank is the member's position in its controller's battlefield
+/// list (B10), not its place among the group's members.
 pub(crate) fn legend_keep_position_v1(
     state: &GameState,
     keep: ObjectId,
 ) -> Result<(usize, usize, usize), ()> {
     let (index, group) = current_legend_group_v1(state)?;
-    let rank = group
+    let member = group
         .members
         .iter()
         .position(|&member| member == keep)
         .ok_or(())?;
-    Ok((index, rank, group.members.len()))
+    Ok((index, group.ranks[member], group.members.len()))
 }
 
 /// Reorders a legend menu's rows into its members' public order (B10). Errs

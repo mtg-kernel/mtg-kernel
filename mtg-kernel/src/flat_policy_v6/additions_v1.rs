@@ -330,7 +330,7 @@ pub(super) fn legend_edges_v1(
     let mut edges = Vec::new();
     for (index, group) in groups.iter().enumerate() {
         let mine = PlayerSeatV1::from(group.controller) == actor;
-        for (rank, &member) in group.members.iter().enumerate() {
+        for (&member, &rank) in group.members.iter().zip(&group.ranks) {
             let row = battlefield_row_v1(observation, objects, member, group.controller)?;
             edges.push(FlatV9EdgeV1 {
                 source_object: row,

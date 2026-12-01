@@ -856,8 +856,12 @@ def _legend_groups(observation: dict[str, Any], legend: Any) -> tuple[list[dict[
             _validate_card_ref(kept, path + ("kept",))
             if kept not in group["candidates"]:
                 raise FeatureSchemaError("a legend group keeps one of its own members")
+        ranked.sort(key=lambda item: item[0])
+        # Each member's public rank: its position in its controller's
+        # battlefield list (B10), in public order.
         groups.append({"controller": controller, "candidates": group["candidates"],
-                       "members": [ref for _, ref in sorted(ranked, key=lambda item: item[0])], "kept": kept})
+                       "members": [ref for _, ref in ranked], "ranks": [rank for rank, _ in ranked],
+                       "kept": kept})
     current = 0
     while current < len(groups) and groups[current]["kept"] is not None:
         current += 1
@@ -1030,7 +1034,7 @@ def _legend_edges(base: dict[str, Any], admission: _AdmissionV12,
     edges = []
     for index, group in enumerate(admission.legend):
         mine = group["controller"] == actor
-        for rank, member in enumerate(group["members"]):
+        for member, rank in zip(group["members"], group["ranks"]):
             node = registry.resolve(member)
             extra = [float(mine), float(not mine), float(group["kept"] == member),
                      float(index < admission.legend_current), float(index == admission.legend_current)]
@@ -1160,11 +1164,12 @@ def _legend_row(action: dict[str, Any], actor: str, registry: Any, admission: _A
     keep = action["semantic"]["keep"]
     group = admission.legend[admission.legend_current]
     size = len(group["members"])
+    rank = group["ranks"][index]
     pseudo = {"action_kind": "choose_target", "actor": action["semantic"]["actor"],
-              "target": {"target_kind": "object"}, "remaining": 1, "option_index": index,
+              "target": {"target_kind": "object"}, "remaining": 1, "option_index": rank,
               "option_count": size, "number": admission.legend_current}
     canonical = {"action_kind": LEGEND_ACTION_KIND, "actor": "self", "keep": _canonical_card(keep, actor),
-                 "keep_ordinal": index, "group_index": admission.legend_current, "group_size": size}
+                 "keep_ordinal": rank, "group_index": admission.legend_current, "group_size": size}
     row, token = frozen_v4._action_ref_row("target_object", 0, keep, actor, 0)
     return _hashed_row(_action_columns(pseudo, actor), canonical), [row], [token], [registry.resolve(keep)]
 

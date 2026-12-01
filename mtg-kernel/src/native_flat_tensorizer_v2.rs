@@ -7975,7 +7975,9 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
         // reference is TargetObject (every spell or ability target row starts
         // with Source, and an attack target with Attacker). Its explicit
         // columns carry the keep's public rank, the group size and the group
-        // index, and the rank keeps identical copies distinct.
+        // index, and the rank keeps identical copies distinct. The public
+        // rank is the keep's position in its controller's battlefield list
+        // (B10), so it is not bounded by the group size.
         FlatScorerActionKindV1::ChooseTarget
             if rows.cube_v9
                 && resolved.len() == 1
@@ -7985,7 +7987,6 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
                 || action.target_kind != 2
                 || action.target_player != 0
                 || action.option_count < 2
-                || action.option_index >= action.option_count
                 || action.number < 0
             {
                 return Err(NativeFlatTensorErrorV1::InvalidActionRange);
