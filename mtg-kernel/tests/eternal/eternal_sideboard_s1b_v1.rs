@@ -9462,10 +9462,11 @@ fn animate_dead_receipt_then_graveyard() -> (GameState, ObjectId, ObjectId, u32)
 
 /// Eldrazi Confluence flickers the Aura from `animate_dead_receipt`. It
 /// returns from exile without being cast and unattached, so its entry
-/// trigger publishes a receipt that no cast identity binds, and the Aura
-/// then goes to the graveyard. Its leave trigger sacrifices the creature.
-fn animate_dead_flickered() -> (GameState, ObjectId, ObjectId) {
-    let (mut state, animate, angler, _) = animate_dead_receipt();
+/// trigger publishes a receipt that no cast identity binds, and state-based
+/// actions then put the Aura into the graveyard (704.5m).
+fn animate_dead_flickered() -> (GameState, ObjectId) {
+    let (mut state, animate, _, _) = animate_dead_receipt();
+    let before = state.engine.event_history.len();
     let confluence = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
     pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
@@ -9476,14 +9477,33 @@ fn animate_dead_flickered() -> (GameState, ObjectId, ObjectId) {
         Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(animate)),
         other => first_answer(other),
     });
-    assert_eq!(zone(&state, animate), Zone::Graveyard);
-    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    let moves = state
+        .engine
+        .event_history
+        .iter()
+        .skip(before)
+        .filter_map(|event| match event {
+            mtg_kernel::event::CommittedEvent::ZoneChange {
+                object, from, to, ..
+            } if *object == animate => Some((*from, *to)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        moves,
+        [
+            (Zone::Battlefield, Zone::Exile),
+            (Zone::Exile, Zone::Battlefield),
+            (Zone::Battlefield, Zone::Graveyard),
+        ],
+        "exiled, returned without a cast, then put into the graveyard"
+    );
     assert_eq!(
         copy_receipts(&state),
         2,
         "the uncast entry publishes its own"
     );
-    (state, animate, angler)
+    (state, animate)
 }
 
 /// `state` as a snapshot whose first copy-producer receipt claims `by`
@@ -9845,7 +9865,7 @@ fn animate_dead_receipts_refuse_a_cast_identity_shifted_with_its_receipt() {
 /// is drawn. Both receipts count the draw.
 #[test]
 fn animate_dead_receipt_survives_an_uncast_entry_and_a_later_draw() {
-    let (mut state, animate, _) = animate_dead_flickered();
+    let (mut state, animate) = animate_dead_flickered();
     mtg_kernel::event::propose_and_commit(
         &mut state,
         mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
@@ -9859,22 +9879,24 @@ fn animate_dead_receipt_survives_an_uncast_entry_and_a_later_draw() {
 }
 
 /// An entry that no cast binds: the flickered Aura is recast from the
-/// graveyard with Lurrus. At the target decision the cast is announced and
-/// not finalized, and a restored snapshot continues from there.
+/// graveyard with Lurrus, targeting a creature card in a graveyard. At the
+/// target decision the cast is announced and not finalized, and a restored
+/// snapshot continues from there.
 #[test]
 fn animate_dead_receipt_survives_an_uncast_entry_recast_from_the_graveyard() {
-    let (mut state, animate, angler) = animate_dead_flickered();
+    let (mut state, animate) = animate_dead_flickered();
+    let corpse = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
     pool(&mut state, P0, &[ManaColor::B], 1);
     assert!(castable(&mut state, animate), "Lurrus allows it");
     act(&mut state, Action::CastSpell(animate));
     assert_eq!(zone(&state, animate), Zone::Stack);
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
     let mut restored = roundtrip_snapshot(&state);
-    act(&mut restored, Action::ChooseTarget(Target::Object(angler)));
-    choose_target(&mut state, Target::Object(angler));
+    act(&mut restored, Action::ChooseTarget(Target::Object(corpse)));
+    choose_target(&mut state, Target::Object(corpse));
     settled(&mut state);
     assert_eq!(zone(&state, animate), Zone::Battlefield);
-    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(zone(&state, corpse), Zone::Battlefield);
     assert_eq!(copy_receipts(&state), 3);
     every_priority_action_applies(&mut state);
 }
