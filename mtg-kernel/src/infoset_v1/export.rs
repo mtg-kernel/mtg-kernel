@@ -1904,6 +1904,22 @@ fn export_versioned(
     };
     let mut timestamps: BTreeSet<u64> = BTreeSet::new();
     let pinned_set: BTreeSet<ObjectId> = pinned_untracked.iter().copied().collect();
+    // A spell's cast-origin epochs that live state exports (its stack row,
+    // its arena object's own record). A history snapshot of that row (a
+    // Storm cast, a kept optional-cost row) stores the same origin record:
+    // it maps on the same path as the row, so the snapshot stays the row it
+    // copied after the row leaves the stack. Live state already discloses
+    // the epoch, and its counted live reference already sets the base.
+    let live_cast_origins: BTreeSet<(ObjectId, Vec<u32>)> = refs
+        .iter()
+        .filter(|(r, region)| *region == "live" && r.cast_receipt)
+        .map(|(r, _)| (r.object, r.generations.clone()))
+        .collect();
+    let live_cast_origin = |r: &RefV1| {
+        r.cast_receipt
+            && r.class != ClassV1::Live
+            && live_cast_origins.contains(&(r.object, r.generations.clone()))
+    };
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
@@ -1935,7 +1951,11 @@ fn export_versioned(
             let raw_history = is(MutantV1::L4) && r.class != ClassV1::Live;
             if let Some(&id) = new_id.get(&o) {
                 let pin = pinned_set.contains(&o);
-                if r.class == ClassV1::Live || linkable(&r) || (raw_history && !pin) {
+                if r.class == ClassV1::Live
+                    || linkable(&r)
+                    || live_cast_origin(&r)
+                    || (raw_history && !pin)
+                {
                     let g = r
                         .generations
                         .iter()
@@ -2270,12 +2290,15 @@ fn export_versioned(
     }
     crate::effect::refresh_binding_fingerprints_v1(&mut out);
     static_assertions(&out, &handles, v)?;
-    stack_continuation_assertions(&out)?;
     // Lead ruling 19: every other test passed, so the reveal-triggered rule
     // is the sole refusing test: ineligible by definition, not C5.
     if !hand.reveal.is_empty() || reveal_used.get() {
         return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL));
     }
+    // Only bytes this export delivers need the import's continuation check.
+    // A reveal refusal's state carries placeholder references, which that
+    // check would misread as a broken continuation.
+    stack_continuation_assertions(&out)?;
     let schema = if has_reveal_knowledge {
         super::INFOSET_SCHEMA_REVEAL_V4
     } else if recovery_v3 {

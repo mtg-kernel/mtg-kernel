@@ -2,13 +2,6 @@
 use super::*;
 
 pub(crate) fn validate_copy_snapshot(state: &GameState, spell: &StackItem) -> Result<(), String> {
-    // A history snapshot an infoset export rewrote stands for its live row.
-    if let Some(current) = state.stack.iter().find(|current| {
-        current.v4.stack_item_id == spell.v4.stack_item_id
-            && infoset_cast_snapshot_matches(state, current, spell)
-    }) {
-        return validate_copy_snapshot(state, current);
-    }
     let source = spell
         .v4
         .source_contract
@@ -580,6 +573,7 @@ fn materialize_validated_copy_snapshot(
     copy.v4.optional_additional_cost_paid = None;
     // Additional costs are not paid again; their choices and X are copied.
     let id = copy.v4.stack_item_id;
+    record_spell_copy_creation_v1(state, source, id);
     // The object and source contract exist now; stack membership does not
     // exist until the insertion below. The targeting logger then checks the
     // complete stack contract, including that unique membership.

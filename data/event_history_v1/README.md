@@ -311,5 +311,6 @@ cast Prepare copy ceases without a zone change.
 and the retained row recorded when a physical spell enters its standalone
 resolution cost prompt, reusing the `ExtraTurnOwnerPublishedV1` sample's row.
 
-`SpellControlChangedV1` is a hand-built sample of the spell incarnation and
-the controllers recorded when Commandeer gains control of a spell.
+`SpellCopyCreatedV1` and `SpellCopyCeasedV1` are hand-built samples of the
+arena object, stack ID and recorded parent controller of a virtual spell copy
+when it is put on the stack, and of the same copy when it ceases to exist.

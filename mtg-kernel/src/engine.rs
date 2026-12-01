@@ -2425,7 +2425,7 @@ fn spell_copy_origin_chain(
                 || (parent.zone_change_count == origin.parent_stack_zone_change_count
                     && parent.zone != Zone::Stack)
         }
-        || !spell_copy_parent_controller_is_recorded_v1(state, origin, parent)?
+        || !spell_copy_parent_controller_matches_v1(state, child, origin, parent)?
     {
         return Err("spell copy origin no longer identifies its exact parent ancestry".to_string());
     }
@@ -2457,76 +2457,144 @@ fn spell_copy_origin_chain(
     Ok(())
 }
 
-/// Whether `origin` names a controller its exact parent incarnation had.
-/// Commandeer changes a spell's controller within one incarnation, and copy
-/// producers record the parent's controller either at its cast (Storm) or
-/// when they copy it. So the recorded controllers are the incarnation's cast
-/// receipt, each recorded control change, and, only while that incarnation
-/// is still on the stack, its live controller. A departed parent keeps only
-/// its record.
-fn spell_copy_parent_controller_is_recorded_v1(
+/// The creation record of the virtual spell copy `copy`: its index, its
+/// stack incarnation and the controller it recorded for its parent. Copies
+/// from builds before the record have none.
+fn spell_copy_creation_v1(
     state: &GameState,
+    copy: ObjectId,
+) -> Result<Option<(usize, StackItemId, PlayerId)>, String> {
+    let mut records = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCreatedV1])
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy: created,
+                stack_item_id,
+                parent_controller,
+            } if *created == copy => Some((at, *stack_item_id, *parent_controller)),
+            _ => None,
+        });
+    let record = records.next();
+    if records.next().is_some() {
+        return Err("spell copy has duplicate creation records".into());
+    }
+    Ok(record)
+}
+
+/// The departure records of the virtual spell copy `copy`.
+fn spell_copy_departures_v1(
+    state: &GameState,
+    copy: ObjectId,
+) -> impl Iterator<Item = (usize, StackItemId)> + '_ {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::SpellCopyCeasedV1])
+        .filter_map(move |(at, event)| match event {
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy: ceased,
+                stack_item_id,
+            } if *ceased == copy => Some((at, *stack_item_id)),
+            _ => None,
+        })
+}
+
+/// Records the creation of the virtual spell copy `copy` at `stack_item_id`
+/// with the parent controller its origin names.
+fn record_spell_copy_creation_v1(
+    state: &mut GameState,
+    copy: ObjectId,
+    stack_item_id: StackItemId,
+) {
+    let parent_controller = state
+        .objects
+        .get(copy)
+        .spell_copy_origin
+        .expect("a virtual spell copy has an origin")
+        .parent_controller;
+    state
+        .engine
+        .event_history
+        .push(CommittedEvent::SpellCopyCreatedV1 {
+            copy,
+            stack_item_id,
+            parent_controller,
+        });
+}
+
+/// Whether `origin` names the controller its copy `child` recorded for its
+/// parent. A copy restores against its own creation record, whatever its
+/// parent's controller is now: Commandeer changes a stacked spell's
+/// controller within one incarnation, before or after it is copied.
+///
+/// Copies made before the creation record keep the merge base's rule: while
+/// the parent incarnation is still on the stack, the copy names its live
+/// controller. Commandeer (Eternal only) is the one exception that build
+/// could produce, and it recorded only the original caster, while the
+/// spell's row stays on the stack (`e7b.casters`): a parent with that record,
+/// or a ceased copy parent whose row and record are gone, names no controller
+/// a copy could be checked against. A departed parent kept no record either.
+fn spell_copy_parent_controller_matches_v1(
+    state: &GameState,
+    child: ObjectId,
     origin: SpellCopyOriginV4,
     parent: &crate::state::GameObject,
 ) -> Result<bool, String> {
-    let controller = origin.parent_controller;
-    if parent.zone == Zone::Stack
-        && parent.zone_change_count == origin.parent_stack_zone_change_count
-        && parent.controller == controller
+    if let Some((_, _, recorded)) = spell_copy_creation_v1(state, child)? {
+        return Ok(recorded == origin.parent_controller);
+    }
+    if parent.zone != Zone::Stack
+        || parent.zone_change_count != origin.parent_stack_zone_change_count
+        || parent.controller == origin.parent_controller
     {
         return Ok(true);
     }
-    let history = &state.engine.event_history;
-    let receipts = || {
-        history
-            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-            .filter_map(|(_, event)| match event {
-                CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt),
-                _ => None,
-            })
-    };
-    let mut casts = receipts().filter(|receipt| {
-        receipt.spell == origin.parent
-            && receipt.stack_zone_change_count == origin.parent_stack_zone_change_count
-    });
-    let caster = casts.next().map(|receipt| receipt.controller);
-    if casts.next().is_some() {
-        return Err("spell copy parent has duplicate cast receipts".into());
+    Ok(cfg!(feature = "eternal-fixtures")
+        && state
+            .stack
+            .iter()
+            .find(|row| row.kind == StackItemKind::Spell && row.source == origin.parent)
+            .is_none_or(|row| crate::eternal_vintage_e7b_v1::spell_caster(state, row).is_some()))
+}
+
+/// Binds a virtual spell copy with no stack row to its creation and its
+/// departure: a copy this build created left the stack exactly once, after
+/// its creation, from the stack incarnation it was created with. A row that
+/// disappeared from a live copy leaves no departure record. Copies from
+/// builds before the records carry neither.
+fn validate_ceased_spell_copy_v1(state: &GameState, copy: ObjectId) -> Result<(), String> {
+    let creation = spell_copy_creation_v1(state, copy)?;
+    let mut departures = spell_copy_departures_v1(state, copy);
+    let departure = departures.next();
+    if departures.next().is_some() {
+        return Err("spell copy has duplicate departure records".into());
     }
-    if origin.parent_was_copy && caster.is_some() {
-        return Err("spell copy parent copy has a cast receipt".into());
+    match (creation, departure) {
+        (Some((created_at, created, _)), Some((ceased_at, ceased)))
+            if ceased == created && ceased_at > created_at =>
+        {
+            Ok(())
+        }
+        (Some(_), None) => Err("a live spell copy lost its stack row".into()),
+        (Some(_), Some(_)) => Err("spell copy departure does not follow its creation".into()),
+        (None, _) => Ok(()),
     }
-    // An infoset export replaces a hidden-origin receipt's spell with a
-    // placeholder; its cast event still names the parent.
-    let exported_caster = || {
-        !origin.parent_was_copy
-            && receipts().any(|receipt| {
-                receipt.controller == controller
-                    && is_infoset_cast_tombstone(state, receipt, origin.parent, origin.parent_owner)
-                    && usize::try_from(receipt.spell_cast_history_index)
-                        .ok()
-                        .and_then(|at| history.get(at))
-                        == Some(&CommittedEvent::SpellCast {
-                            spell: origin.parent,
-                            controller,
-                        })
-            })
-    };
-    Ok(caster == Some(controller)
-        || exported_caster()
-        || history
-            .of_kinds_v2(&[EventKindV1::SpellControlChangedV1])
-            .any(|(_, event)| {
-                matches!(event,
-                    CommittedEvent::SpellControlChangedV1 {
-                        spell,
-                        zone_change_count,
-                        previous,
-                        controller: next,
-                    } if *spell == origin.parent
-                        && *zone_change_count == origin.parent_stack_zone_change_count
-                        && (*previous == controller || *next == controller))
-            }))
+}
+
+/// Binds a virtual spell copy's stack row to its creation: a copy this build
+/// created keeps the stack incarnation it was created with and has not left.
+fn validate_live_spell_copy_v1(state: &GameState, item: &StackItem) -> Result<(), String> {
+    let creation = spell_copy_creation_v1(state, item.source)?;
+    if creation.is_some_and(|(_, created, _)| created != item.v4.stack_item_id)
+        || spell_copy_departures_v1(state, item.source)
+            .next()
+            .is_some()
+    {
+        return Err("spell copy row differs from its creation or departure".into());
+    }
+    Ok(())
 }
 
 /// Computes the exact expected life loss for `nominal` under `bloodletter_count`
@@ -3340,51 +3408,6 @@ fn is_infoset_cast_tombstone(
                     )
                 && !object_in_any_zone_list(state, receipt.spell)
         })
-}
-
-/// An infoset export rewrites a history snapshot's hidden cast-origin epoch
-/// to its tombstone's, as it does the spell's cast receipt, while the live
-/// row keeps the exported epoch. Accept exactly that difference, and only for
-/// a live spell whose authenticated receipt is such a tombstone.
-fn infoset_cast_snapshot_matches(
-    state: &GameState,
-    current: &StackItem,
-    saved: &StackItem,
-) -> bool {
-    let Some(live_origin) = current
-        .v4
-        .source_contract
-        .and_then(|contract| contract.spell_cast_origin)
-    else {
-        return false;
-    };
-    let mut normalized = saved.clone();
-    let Some(saved_origin) = normalized
-        .v4
-        .source_contract
-        .as_mut()
-        .and_then(|contract| contract.spell_cast_origin.as_mut())
-    else {
-        return false;
-    };
-    if saved_origin.origin_zone_change_count != 0 || live_origin.origin_zone_change_count == 0 {
-        return false;
-    }
-    saved_origin.origin_zone_change_count = live_origin.origin_zone_change_count;
-    if normalized != *current {
-        return false;
-    }
-    let Ok(Some((at, _))) = authenticated_spell_cast_receipt(state, current) else {
-        return false;
-    };
-    let Some(source) = state.objects.try_get(current.source) else {
-        return false;
-    };
-    matches!(
-        state.engine.event_history.get(at),
-        Some(CommittedEvent::PublishedCastIdentityV1 { receipt })
-            if is_infoset_cast_tombstone(state, receipt, current.source, source.owner)
-    )
 }
 
 /// Authenticates a physical stack spell's unique `PublishedCastIdentityV1`
@@ -4427,9 +4450,11 @@ pub(crate) fn authenticate_resolved_permanent_copy(
             _ => None,
         });
     let (cast_at, receipt) = casts.next().ok_or_else(invalid)?;
-    // The ancestry chain below authenticates the recorded parent controller
-    // against this receipt and the incarnation's recorded control changes.
+    // A copy with a creation record restores against it in the ancestry
+    // chain below. One without names its parent's caster, as before.
     if casts.next().is_some()
+        || (spell_copy_creation_v1(state, object)?.is_none()
+            && receipt.controller != origin.parent_controller)
         || crate::cast_identity_v1::checked_printing(state, cast_at, &receipt, origin.parent_owner)
             != Ok(Some(origin.parent_card_def))
     {
@@ -5453,7 +5478,9 @@ type OptionalCostContinuationV1<'a> = (
 
 /// The resolution-time optional cost waiting on its controller, if any.
 /// Each answer takes one continuation and stages at most its successor, so
-/// two at once have no native producer.
+/// two at once have no native producer. The cost is its resolution's final
+/// instruction, so nothing else is staged beside it either: any other
+/// continuation could finish or move the spell the cost belongs to first.
 fn optional_cost_continuation_v1(
     state: &GameState,
 ) -> Result<Option<OptionalCostContinuationV1<'_>>, (ObjectId, String)> {
@@ -5500,7 +5527,45 @@ fn optional_cost_continuation_v1(
             "optional-cost resolution has competing owners".into(),
         ));
     }
+    if let Some(other) = context_staged_beside_optional_cost_v1(state) {
+        return Err((
+            continuation.0,
+            format!("optional-cost resolution coexists with {other}"),
+        ));
+    }
     Ok(Some(continuation))
+}
+
+/// Another staged engine context beside a pending optional cost. A
+/// resolution discard (`FinishSpellResolution` or `FinishEffectContinuation`)
+/// or effect frame finishes its own resolving item, a spell copy finishes its
+/// parent, an aborted cast pops the top row, and a replay-owned operation
+/// replaces the stack, so each one could finish or move the offered spell
+/// while its own cost still waits. Only the cost's discard successor
+/// (`FinishOptionalCost`) is counted with the cost itself.
+fn context_staged_beside_optional_cost_v1(state: &GameState) -> Option<&'static str> {
+    let engine = &state.engine;
+    if engine
+        .pending_discard
+        .as_ref()
+        .is_some_and(|pending| !matches!(pending.resume, DiscardResume::FinishOptionalCost { .. }))
+    {
+        Some("another pending discard")
+    } else if engine.pending_effect.is_some() {
+        Some("an effect continuation")
+    } else if engine.pending_spell_copy.is_some() {
+        Some("a spell copy continuation")
+    } else if engine.pending_cast.is_some() {
+        Some("a pending cast")
+    } else if engine.pending_activation.is_some() {
+        Some("a pending activation")
+    } else if crate::graveyard_order_v1::pending_original(state).is_some()
+        || crate::linked_aura_operation_v1::has_pending(state)
+    {
+        Some("a replay-owned operation")
+    } else {
+        None
+    }
 }
 
 /// Whether an instant or sorcery printing offers a resolution-time optional
@@ -5524,7 +5589,9 @@ fn printed_spell_offers_optional_cost_v1(def: &card_def::CardDef) -> bool {
 /// A continuation that does not claim a spell departure is an ability's.
 /// Authenticate that from the source itself: a source on the stack, with a
 /// spell row, or whose printed spell program is this cost belongs to a spell
-/// resolution, so its continuation must name and finish that spell.
+/// resolution, so its continuation must name and finish that spell. Any
+/// other source must positively own the cost: one of its printed abilities
+/// ends in exactly this cost, for a player who could control that ability.
 fn validate_optional_cost_owner_v1(
     state: &GameState,
     source: ObjectId,
@@ -5551,7 +5618,61 @@ fn validate_optional_cost_owner_v1(
             "optional-cost resolution does not finish its resolving spell".into(),
         ));
     }
+    if !ability_owns_optional_cost_v1(state, source, resume) {
+        return Err((
+            source,
+            "optional-cost resolution has no ability of its source that offers it".into(),
+        ));
+    }
     Ok(())
+}
+
+/// Whether a printed triggered or activated ability of `source` ends in the
+/// cost `resume` continues, paid by one of the players that could control
+/// that ability: the source's controller, its owner, or its controller when
+/// it last left the battlefield (a trigger keeps the controller its source
+/// had when it triggered, and a source that has left reverts to its owner).
+fn ability_owns_optional_cost_v1(
+    state: &GameState,
+    source: ObjectId,
+    resume: OptionalCostSpellResumeV1<'_>,
+) -> bool {
+    let Some(object) = state.objects.try_get(source) else {
+        return false;
+    };
+    let triggered = crate::trigger::triggers_for(object.card_def)
+        .iter()
+        .map(|ability| (ability.effect)());
+    let activated = card_def::CARD_DEFS
+        .get(usize::from(object.card_def))
+        .into_iter()
+        .flat_map(|def| def.activated_abilities.iter())
+        .map(|ability| (ability.effect)());
+    let departed_controller = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from: Zone::Battlefield,
+                controller_before,
+                ..
+            } if *moved == source => Some(*controller_before),
+            _ => None,
+        })
+        .last();
+    let payers = [
+        Some(object.controller),
+        Some(object.owner),
+        departed_controller,
+    ];
+    triggered.chain(activated).any(|program| {
+        let instruction = final_printed_instruction_v1(&program);
+        payers.iter().flatten().any(|&payer| {
+            optional_cost_resume_matches_v1(state, source, payer, resume, instruction)
+        })
+    })
 }
 
 fn final_printed_instruction_v1(mut op: &EffectOp) -> Option<&EffectOp> {
@@ -5716,7 +5837,7 @@ fn validate_optional_cost_spell_resume_v1(
     if state.stack.last() != Some(item) {
         return Err("resolving spell row is no longer the top of the stack".into());
     }
-    if item != offered && !infoset_cast_snapshot_matches(state, item, offered) {
+    if item != offered {
         return Err("resolving spell row differs from the row its offer kept".into());
     }
 
@@ -5740,19 +5861,36 @@ fn validate_optional_cost_spell_resume_v1(
         return Err("resolving spell continuation changed its departure".into());
     }
 
-    let valid = match (resume, instruction) {
-        (
-            OptionalCostSpellResumeV1::Optional(pending),
-            Some(EffectOp::MayPayCostThen {
-                discard,
-                sacrifice_lands,
-                return_permanent,
-                then,
-                otherwise,
-            }),
-        ) => {
-            pending.source == object
-                && pending.player == caster
+    if !optional_cost_resume_matches_v1(state, object, caster, resume, instruction) {
+        return Err("resolving spell continuation changed its printed payment or effect".into());
+    }
+    Ok(())
+}
+
+/// Whether `resume` is exactly the continuation the printed cost
+/// `instruction` of `source` stages for `payer`: the same costs, effect and
+/// declined consequence, with the payability this state shows.
+fn optional_cost_resume_matches_v1(
+    state: &GameState,
+    source: ObjectId,
+    payer: PlayerId,
+    resume: OptionalCostSpellResumeV1<'_>,
+    instruction: Option<&EffectOp>,
+) -> bool {
+    let Some(EffectOp::MayPayCostThen {
+        discard,
+        sacrifice_lands,
+        return_permanent,
+        then,
+        otherwise,
+    }) = instruction
+    else {
+        return false;
+    };
+    match resume {
+        OptionalCostSpellResumeV1::Optional(pending) => {
+            pending.source == source
+                && pending.player == payer
                 && pending.discard == *discard
                 && pending.sacrifice_lands == *sacrifice_lands
                 && pending.return_permanent_filter == *return_permanent
@@ -5760,70 +5898,49 @@ fn validate_optional_cost_spell_resume_v1(
                 && pending.otherwise.as_ref() == otherwise.as_deref()
                 && pending.discard_payable
                     == (*discard != 0
-                        && state.players[caster.index()].hand.len() >= usize::from(*discard))
+                        && state.players[payer.index()].hand.len() >= usize::from(*discard))
                 && pending.sacrifice_payable
                     == (*sacrifice_lands != 0
-                        && count_controlled_lands(caster, state) >= u32::from(*sacrifice_lands))
+                        && count_controlled_lands(payer, state) >= u32::from(*sacrifice_lands))
                 && pending.return_permanent_payable
                     == return_permanent.is_some_and(|filter| {
-                        !return_permanent_cost_candidates(caster, state, filter, &[]).is_empty()
+                        !return_permanent_cost_candidates(payer, state, filter, &[]).is_empty()
                     })
                 && (pending.discard_payable
                     || pending.sacrifice_payable
                     || pending.return_permanent_payable)
         }
-        (
-            OptionalCostSpellResumeV1::Sacrifice(pending),
-            Some(EffectOp::MayPayCostThen {
-                sacrifice_lands,
-                then,
-                ..
-            }),
-        ) => {
-            pending.source == object
-                && pending.player == caster
+        OptionalCostSpellResumeV1::Sacrifice(pending) => {
+            pending.source == source
+                && pending.player == payer
                 && *sacrifice_lands != 0
                 && pending.remaining == *sacrifice_lands
                 && pending.then == **then
                 && pending.chosen.len() <= usize::from(*sacrifice_lands)
-                && count_controlled_lands(caster, state) >= u32::from(*sacrifice_lands)
+                && count_controlled_lands(payer, state) >= u32::from(*sacrifice_lands)
                 && pending.chosen.iter().enumerate().all(|(i, pick)| {
                     !pending.chosen[..i].contains(pick)
-                        && sacrificeable_lands(caster, state, &[]).contains(pick)
+                        && sacrificeable_lands(payer, state, &[]).contains(pick)
                 })
         }
-        (OptionalCostSpellResumeV1::Discard(pending), printed) => {
-            match (&pending.resume, printed) {
-                (
-                    DiscardResume::FinishOptionalCost {
-                        source,
-                        controller,
-                        then,
-                        ..
-                    },
-                    Some(EffectOp::MayPayCostThen {
-                        discard,
-                        then: expected,
-                        ..
-                    }),
-                ) => {
-                    *source == object
-                        && *controller == caster
-                        && pending.player == caster
-                        && *discard != 0
-                        && pending.count == u32::from(*discard)
-                        && state.players[caster.index()].hand.len() >= usize::from(*discard)
-                        && then == expected
-                }
-                _ => false,
+        OptionalCostSpellResumeV1::Discard(pending) => match &pending.resume {
+            DiscardResume::FinishOptionalCost {
+                source: paid_from,
+                controller,
+                then: resumed,
+                ..
+            } => {
+                *paid_from == source
+                    && *controller == payer
+                    && pending.player == payer
+                    && *discard != 0
+                    && pending.count == u32::from(*discard)
+                    && state.players[payer.index()].hand.len() >= usize::from(*discard)
+                    && resumed == then
             }
-        }
-        _ => false,
-    };
-    if !valid {
-        return Err("resolving spell continuation changed its printed payment or effect".into());
+            _ => false,
+        },
     }
-    Ok(())
 }
 
 /// Check deserialized spells before the first decision or state mutation.
@@ -5851,6 +5968,9 @@ pub(crate) fn validate_restored_cast_receipts_v1(
                 item.source,
                 "a ceased Prepare copy still has a spell row".into(),
             ));
+        }
+        if item.is_copy {
+            validate_live_spell_copy_v1(state, item).map_err(|error| (item.source, error))?;
         }
     }
 
@@ -5893,6 +6013,7 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         if let Some(origin) = source.spell_copy_origin {
             if !has_current_physical_cast_evidence(state, object, source) {
                 validate_spell_copy_origin_chain(state, object, source.card_def, origin)
+                    .and_then(|()| validate_ceased_spell_copy_v1(state, object))
                     .map_err(|error| (object, error))?;
                 continue;
             }
@@ -25743,6 +25864,8 @@ enum SpellDeparture {
     Cease {
         source: ObjectId,
         prepare_cast: Option<StackItemId>,
+        /// A virtual spell copy's stack incarnation: its departure record.
+        spell_copy: Option<StackItemId>,
     },
 }
 
@@ -25769,6 +25892,7 @@ fn plan_spell_departure(
         SpellDeparture::Cease {
             source: item.source,
             prepare_cast: prepare_copy.then_some(item.v4.stack_item_id),
+            spell_copy: item.is_copy.then_some(item.v4.stack_item_id),
         }
     } else {
         SpellDeparture::Move {
@@ -25832,6 +25956,7 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
         SpellDeparture::Cease {
             source,
             prepare_cast,
+            spell_copy,
         } => {
             // Resolution pops its item before applying the final
             // disposition; countering/copy-continuation paths apply while it
@@ -25857,6 +25982,15 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
                     .engine
                     .event_history
                     .push(CommittedEvent::PrepareCopyCeasedV1 { stack_item_id });
+            }
+            if let Some(stack_item_id) = spell_copy {
+                state
+                    .engine
+                    .event_history
+                    .push(CommittedEvent::SpellCopyCeasedV1 {
+                        copy: source,
+                        stack_item_id,
+                    });
             }
         }
     }
@@ -33782,6 +33916,7 @@ pub(crate) fn copy_spell_for(
     copy.v4.source_contract = Some(source_contract);
     copy.v4.paid_cost_refs = Vec::new();
     copy.v4.optional_additional_cost_paid = None;
+    record_spell_copy_creation_v1(state, copy_source, copy_stack_item);
     state.stack.push(copy);
     crate::extra_turn_v1::record_publication(state, copy_stack_item);
     if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
@@ -33938,16 +34073,6 @@ pub(crate) fn gain_control_of_spell_v1(
             contract.controller = player;
         }
         state.objects.get_mut(spell).controller = player;
-        let zone_change_count = state.objects.get(spell).zone_change_count;
-        state
-            .engine
-            .event_history
-            .push(CommittedEvent::SpellControlChangedV1 {
-                spell,
-                zone_change_count,
-                previous,
-                controller: player,
-            });
         if crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &before).is_err()
             || crate::eternal_cards_v1::owned_draws_v1::knowledge::record_rebind(state, &before)
                 .is_err()
@@ -34143,6 +34268,7 @@ pub(crate) fn copy_resolving_spell_for_v1(
             ..StackStateV4::default()
         },
     };
+    record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id);
     staged.stack.push(copy.clone());
     validate_spell_stack_source(&staged, &copy)?;
     validated_stack_item_target_spec(&copy, &staged)?;
@@ -34233,6 +34359,7 @@ fn create_spell_copy(state: &mut GameState, pending: &PendingSpellCopy) -> (Obje
         copy_stack_item,
         source_contract,
     );
+    record_spell_copy_creation_v1(state, copy_source, copy_stack_item);
     state.stack.push(copy);
     crate::extra_turn_v1::record_publication(state, copy_stack_item);
     if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
@@ -34326,6 +34453,7 @@ pub(crate) fn create_storm_spell_copies(
                 ..StackStateV4::default()
             },
         };
+        record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id);
         staged.stack.push(copy.clone());
         validate_spell_stack_source(&staged, &copy)?;
         validated_stack_item_target_spec(&copy, &staged)?;
@@ -34404,6 +34532,7 @@ pub(crate) fn create_targeted_storm_copies_v1(
                 ..StackStateV4::default()
             },
         };
+        record_spell_copy_creation_v1(&mut staged, copy_source, stack_item_id);
         staged.stack.push(copy.clone());
         validate_spell_stack_source(&staged, &copy)?;
         validated_stack_item_target_spec(&copy, &staged)?;
@@ -42141,6 +42270,216 @@ mod tests {
         }
     }
 
+    /// A claimless optional cost is an ability's, so its source must
+    /// positively own it: one of that source's printed abilities ends in
+    /// exactly this cost, for a player who could control the ability. Glint
+    /// Hawk's own trigger restores and answers; its cost cannot be
+    /// rewritten, given another payer, or moved to another source.
+    #[test]
+    fn cast_receipt_restore_requires_an_ability_for_a_claimless_cost() {
+        let mut hawk_state = ready_game_in_main1(0);
+        let hawk = put_in_hand(&mut hawk_state, PlayerId::P0, "Glint Hawk");
+        let wellspring = put_on_battlefield(&mut hawk_state, PlayerId::P0, "Ichor Wellspring");
+        hawk_state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+        step(&mut hawk_state, Action::CastSpell(hawk)).unwrap();
+        let offer = pass_until_stack_resolves(&mut hawk_state);
+        assert!(matches!(
+            offer,
+            Decision::ChooseOptionalCost {
+                player: PlayerId::P0,
+                return_permanent_payable: true,
+                ..
+            }
+        ));
+        let pending = hawk_state.engine.pending_optional_cost.clone().unwrap();
+        assert_eq!((pending.source, pending.spell_resume), (hawk, None));
+        let mut restored = serde_round_trip(&hawk_state);
+        assert_eq!(advance_until_decision(&mut restored), offer);
+        let mut declined = restored.clone();
+        step(
+            &mut declined,
+            Action::ChooseOptionalCost(OptionalCostChoice::Decline),
+        )
+        .unwrap();
+        assert_eq!(declined.objects.get(hawk).zone, Zone::Graveyard);
+        step(
+            &mut restored,
+            Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
+        )
+        .unwrap();
+        assert_eq!(restored.objects.get(wellspring).zone, Zone::Hand);
+        assert_eq!(restored.objects.get(hawk).zone, Zone::Battlefield);
+
+        type Rewrite = fn(&mut PendingOptionalCost, ObjectId);
+        let rewrites: [(&str, Rewrite); 3] = [
+            ("program", |pending, _| {
+                pending.then = EffectOp::DrawCards {
+                    player: PlayerRef::Controller,
+                    count: 2,
+                }
+            }),
+            ("payer", |pending, _| pending.player = PlayerId::P1),
+            ("source", |pending, other| pending.source = other),
+        ];
+        for (name, rewrite) in rewrites {
+            let mut altered = hawk_state.clone();
+            rewrite(
+                altered.engine.pending_optional_cost.as_mut().unwrap(),
+                wellspring,
+            );
+            let source = altered
+                .engine
+                .pending_optional_cost
+                .as_ref()
+                .unwrap()
+                .source;
+            let mut altered = serde_round_trip(&altered);
+            let refused = step(
+                &mut altered.clone(),
+                Action::ChooseOptionalCost(OptionalCostChoice::Decline),
+            )
+            .unwrap_err();
+            assert!(
+                refused.contains("no ability of its source"),
+                "{name}: {refused}"
+            );
+            assert_restore_halts(&mut altered, source);
+        }
+    }
+
+    /// Before Highway Robbery resolves no offer exists to contradict a
+    /// claim, so a claimless continuation could name any off-stack card. An
+    /// unrelated card (Lava Dart in hand) has no ability that offers the
+    /// cost, so it cannot carry Robbery's draw in any slot.
+    #[test]
+    fn cast_receipt_restore_refuses_an_early_claimless_cost_from_an_unrelated_card() {
+        let mut state = ready_game_in_main1(2);
+        let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
+        let lava_dart = put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
+        put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let early = state.clone();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseOptionalCost { .. }
+        ));
+        let pending = state.engine.pending_optional_cost.clone().unwrap();
+        for slot in 0..3 {
+            let mut altered = early.clone();
+            let engine = &mut altered.engine;
+            match slot {
+                0 => {
+                    engine.pending_optional_cost = Some(PendingOptionalCost {
+                        source: lava_dart,
+                        spell_resume: None,
+                        ..pending.clone()
+                    });
+                }
+                1 => {
+                    engine.pending_discard = Some(PendingDiscard {
+                        player: PlayerId::P0,
+                        count: 1,
+                        resume: DiscardResume::FinishOptionalCost {
+                            source: lava_dart,
+                            controller: PlayerId::P0,
+                            then: Box::new(pending.then.clone()),
+                            spell_resume: None,
+                        },
+                    });
+                }
+                _ => {
+                    engine.pending_optional_cost_sacrifice = Some(PendingOptionalCostSacrifice {
+                        player: PlayerId::P0,
+                        source: lava_dart,
+                        remaining: 1,
+                        chosen: Vec::new(),
+                        then: pending.then.clone(),
+                        spell_resume: None,
+                    });
+                }
+            }
+            let mut altered = serde_round_trip(&altered);
+            let hand = altered.players[0].hand.len();
+            assert_restore_halts(&mut altered, lava_dart);
+            assert_eq!(
+                altered.players[0].hand.len(),
+                hand,
+                "slot {slot}: nothing drawn"
+            );
+            assert_eq!(altered.stack.last().unwrap().source, robbery);
+        }
+    }
+
+    /// An offered spell has one continuation, its own optional cost. Any
+    /// other staged context could finish or move it first: a resolution
+    /// discard naming the spell or its row would move it while the genuine
+    /// offer still waits. A restore refuses one beside the cost, at the offer
+    /// and at the land choice.
+    #[test]
+    fn cast_receipt_restore_refuses_another_continuation_beside_an_offer() {
+        let mut state = ready_game_in_main1(2);
+        let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
+        put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
+        put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseOptionalCost { .. }
+        ));
+        let row = state.stack.last().unwrap().v4.stack_item_id;
+        let mut sacrifice = state.clone();
+        step(
+            &mut sacrifice,
+            Action::ChooseOptionalCost(OptionalCostChoice::SacrificeLand),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut sacrifice),
+            Decision::ChooseCostTargets { .. }
+        ));
+        for base in [&state, &sacrifice] {
+            assert_restores(base);
+            for resume in [
+                DiscardResume::FinishSpellResolution {
+                    source: robbery,
+                    to_zone: Zone::Graveyard,
+                },
+                DiscardResume::FinishSpellResolution {
+                    source: robbery,
+                    to_zone: Zone::Exile,
+                },
+                DiscardResume::FinishEffectContinuation {
+                    stack_item_id: row,
+                    path: Vec::new(),
+                    original_hand: Vec::new(),
+                },
+            ] {
+                let mut altered = base.clone();
+                altered.engine.pending_discard = Some(PendingDiscard {
+                    player: PlayerId::P0,
+                    count: 1,
+                    resume,
+                });
+                let mut altered = serde_round_trip(&altered);
+                let hand = altered.players[0].hand.clone();
+                let refused =
+                    step(&mut altered.clone(), Action::Discard(vec![hand[0]])).unwrap_err();
+                assert!(
+                    refused.contains("coexists with another pending discard"),
+                    "{refused}"
+                );
+                assert_restore_halts(&mut altered, robbery);
+                assert_eq!(altered.objects.get(robbery).zone, Zone::Stack);
+                assert_eq!(altered.stack.last().unwrap().source, robbery);
+                assert_eq!(altered.players[0].hand, hand);
+            }
+        }
+    }
+
     #[cfg(all(
         feature = "limited-fdn-fixtures",
         not(feature = "standard-magezero-fixtures")
@@ -45186,9 +45525,9 @@ mod tests {
         assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");
     }
 
-    /// A ceased copy's parent controller is a controller its parent
-    /// incarnation had, by its cast receipt, not by the parent's live state.
-    /// After the parent resolves, a falsified controller is still refused.
+    /// A ceased copy's parent controller is the one its creation recorded,
+    /// not the parent's live state. After the parent resolves, a falsified
+    /// controller is still refused.
     #[test]
     fn cast_receipt_restore_binds_a_ceased_copy_parent_controller_to_its_record() {
         let (state, bolt, copy) = bolt_with_a_ceased_copy(PlayerId::P1, |_, _| {});
@@ -45218,44 +45557,165 @@ mod tests {
         }
     }
 
-    /// Commandeer changes a spell's controller within one incarnation. A copy
-    /// that already resolved keeps the controller it copied from, and a copy
-    /// made after the change authenticates against the recorded change.
-    #[cfg(feature = "eternal-fixtures")]
-    #[test]
-    fn cast_receipt_restore_accepts_ceased_copies_across_a_parent_control_change() {
-        let (mut state, bolt, copy) = bolt_with_a_ceased_copy(PlayerId::P0, |_, _| {});
-        assert!(gain_control_of_spell_v1(&mut state, bolt, PlayerId::P1).is_some());
-        assert_eq!(state.objects.get(bolt).controller, PlayerId::P1);
-        let origin = state.objects.get(copy).spell_copy_origin.unwrap();
-        assert_eq!(origin.parent_controller, PlayerId::P0);
-        assert_eq!(
-            origin.parent_stack_zone_change_count,
-            state.objects.get(bolt).zone_change_count
-        );
-        assert_restores(&state);
+    /// The serialized variant name of `event`. Copy-ancestry tests select
+    /// history records by name, so the same test source also builds against
+    /// a build without those kinds.
+    fn event_variant_name(event: &CommittedEvent) -> String {
+        serde_json::to_value(event)
+            .unwrap()
+            .as_object()
+            .and_then(|fields| fields.keys().next().cloned())
+            .unwrap_or_default()
+    }
 
-        let (mut later, bolt, copy) = bolt_with_a_ceased_copy(PlayerId::P1, |state, bolt| {
+    /// Removes every history event of the named kinds; returns how many.
+    fn strip_history_events(state: &mut GameState, names: &[&str]) -> usize {
+        let history = &mut state.engine.event_history;
+        let before = history.len();
+        history.retain(|event| !names.contains(&event_variant_name(event).as_str()));
+        before - history.len()
+    }
+
+    /// The history of a build that recorded no copy creations, departures
+    /// or spell control changes (the merge base's layout).
+    const NEW_COPY_RECORDS: [&str; 3] = [
+        "SpellCopyCreatedV1",
+        "SpellCopyCeasedV1",
+        "SpellControlChangedV1",
+    ];
+
+    /// A virtual copy is bound to its own creation and departure. A live copy
+    /// whose row disappears left no departure, so it is not a ceased copy;
+    /// nor is a ceased copy without its departure, or with a departure from
+    /// another stack incarnation. A copy from a build that recorded neither
+    /// restores as before.
+    #[test]
+    fn cast_receipt_restore_binds_spell_copies_to_their_creation_and_departure() {
+        let mut live = ready_game_in_main1(1);
+        let bolt = put_in_hand(&mut live, PlayerId::P0, "Lightning Bolt");
+        step(&mut live, Action::CastSpell(bolt)).unwrap();
+        step(
+            &mut live,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut live),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let (live_copy, _) = copy_spell_for(&mut live, bolt, PlayerId::P0).unwrap();
+        assert_restores(&live);
+        let mut lost_row = live.clone();
+        assert_eq!(lost_row.stack.pop().unwrap().source, live_copy);
+        let mut lost_row = serde_round_trip(&lost_row);
+        assert!(step(&mut lost_row.clone(), Action::Pass)
+            .unwrap_err()
+            .contains("lost its stack row"));
+        assert_restore_halts(&mut lost_row, live_copy);
+
+        let (ceased, _, copy) = bolt_with_a_ceased_copy(PlayerId::P1, |_, _| {});
+        assert_restores(&ceased);
+        let mut no_departure = ceased.clone();
+        assert_eq!(
+            strip_history_events(&mut no_departure, &["SpellCopyCeasedV1"]),
+            1
+        );
+        let mut no_departure = serde_round_trip(&no_departure);
+        assert!(step(&mut no_departure.clone(), Action::Pass)
+            .unwrap_err()
+            .contains("lost its stack row"));
+        assert_restore_halts(&mut no_departure, copy);
+
+        let mut moved_departure = ceased.clone();
+        let history = &mut moved_departure.engine.event_history;
+        let at = (0..history.len())
+            .rev()
+            .find(|&at| event_variant_name(history.get(at).unwrap()) == "SpellCopyCeasedV1")
+            .unwrap();
+        let mut departure = serde_json::to_value(history.remove(at)).unwrap();
+        let id = &mut departure["SpellCopyCeasedV1"]["stack_item_id"];
+        *id = serde_json::json!(id.as_u64().unwrap() + 100);
+        history.insert(at, serde_json::from_value(departure).unwrap());
+        let mut moved_departure = serde_round_trip(&moved_departure);
+        assert!(step(&mut moved_departure.clone(), Action::Pass)
+            .unwrap_err()
+            .contains("does not follow its creation"));
+        assert_restore_halts(&mut moved_departure, copy);
+
+        for (base, records) in [(&live, 1), (&ceased, 2)] {
+            let mut legacy = base.clone();
+            assert_eq!(
+                strip_history_events(&mut legacy, &NEW_COPY_RECORDS),
+                records
+            );
+            assert_restores(&legacy);
+        }
+    }
+
+    /// Ceased copies of a Lightning Bolt whose control Commandeer changed to
+    /// P1: one copied for P0 before the change, one for P1 after it, each
+    /// with the Bolt still on the stack and after it resolved. Each comes
+    /// with the copy and the parent controller its creation recorded.
+    #[cfg(feature = "eternal-fixtures")]
+    fn commandeered_bolt_copies() -> Vec<(GameState, ObjectId, PlayerId)> {
+        let (mut before, bolt, early_copy) = bolt_with_a_ceased_copy(PlayerId::P0, |_, _| {});
+        assert!(gain_control_of_spell_v1(&mut before, bolt, PlayerId::P1).is_some());
+        assert_eq!(before.objects.get(bolt).controller, PlayerId::P1);
+        let (after, _, late_copy) = bolt_with_a_ceased_copy(PlayerId::P1, |state, bolt| {
             assert!(gain_control_of_spell_v1(state, bolt, PlayerId::P1).is_some());
         });
-        assert_eq!(
-            later
+        let mut before_departed = before.clone();
+        resolve_the_stack(&mut before_departed);
+        let mut after_departed = after.clone();
+        resolve_the_stack(&mut after_departed);
+        let states = vec![
+            (before, early_copy, PlayerId::P0),
+            (before_departed, early_copy, PlayerId::P0),
+            (after, late_copy, PlayerId::P1),
+            (after_departed, late_copy, PlayerId::P1),
+        ];
+        for (state, copy, recorded) in &states {
+            let origin = state.objects.get(*copy).spell_copy_origin.unwrap();
+            assert_eq!(origin.parent_controller, *recorded);
+        }
+        states
+    }
+
+    /// Commandeer changes a spell's controller within one incarnation. A copy
+    /// restores against the controller its own creation recorded, whether it
+    /// was made before or after the change, so either one swapped for the
+    /// other is refused, with the parent on the stack or departed.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn cast_receipt_restore_binds_ceased_copies_across_a_parent_control_change() {
+        for (state, copy, recorded) in commandeered_bolt_copies() {
+            assert_restores(&state);
+            let mut swapped = state.clone();
+            swapped
                 .objects
-                .get(copy)
+                .get_mut(copy)
                 .spell_copy_origin
+                .as_mut()
                 .unwrap()
-                .parent_controller,
-            PlayerId::P1
-        );
-        resolve_the_stack(&mut later);
-        assert_eq!(later.objects.get(bolt).zone, Zone::Graveyard);
-        assert_restores(&later);
-        let history = &mut later.engine.event_history;
-        let before = history.len();
-        history.retain(|event| !matches!(event, CommittedEvent::SpellControlChangedV1 { .. }));
-        assert_eq!(history.len() + 1, before);
-        let mut stripped = serde_round_trip(&later);
-        assert_restore_halts(&mut stripped, copy);
+                .parent_controller = recorded.opponent();
+            let mut swapped = serde_round_trip(&swapped);
+            assert!(step(&mut swapped.clone(), Action::Pass)
+                .unwrap_err()
+                .contains("exact parent ancestry"));
+            assert_restore_halts(&mut swapped, copy);
+        }
+    }
+
+    /// Main records neither copy creations and departures nor spell control
+    /// changes. The same four saves in that layout still restore, including
+    /// a copy made after Commandeer whose parent then resolved.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn cast_receipt_restore_accepts_main_copy_layouts_across_a_parent_control_change() {
+        for (mut state, _, _) in commandeered_bolt_copies() {
+            assert!(strip_history_events(&mut state, &NEW_COPY_RECORDS) >= 1);
+            assert_restores(&state);
+        }
     }
 
     #[test]
@@ -45515,9 +45975,47 @@ mod tests {
             receipt.spell, spell.source,
             "export must exercise a tombstone"
         );
+        let row = spell.clone();
         step(&mut restored, Action::ChooseSpellCopyPayment(false)).unwrap();
         assert!(restored.engine.pending_spell_copy.is_none());
         assert_eq!(restored.engine.halted, None);
+        assert_eq!(restored.objects.get(row.source).zone, Zone::Graveyard);
+        // Play on past the departure: every later action revalidates the
+        // history, now without the row.
+        for player in [PlayerId::P0, PlayerId::P1] {
+            assert!(matches!(
+                advance_until_decision(&mut restored),
+                Decision::CastSpellOrPass { player: actor, .. } if actor == player
+            ));
+            step(&mut restored, Action::Pass).unwrap();
+        }
+        assert!(!matches!(
+            advance_until_decision(&mut restored),
+            Decision::Halted { .. }
+        ));
+        assert_eq!(restored.engine.halted, None);
+        // That holds because a history snapshot of the row (Foundations
+        // records one for every instant or sorcery cast) exported exactly as
+        // the row did, so it is the row it copied, not an export variant.
+        let snapshots = restored
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                CommittedEvent::ThousandYearStormV1 {
+                    journal: effect::thousand_year_storm_v1::JournalV1::Cast { spell, .. },
+                } => Some((**spell).clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            snapshots.is_empty(),
+            !cfg!(all(
+                feature = "limited-fdn-fixtures",
+                not(feature = "standard-magezero-fixtures")
+            ))
+        );
+        assert!(snapshots.iter().all(|snapshot| *snapshot == row));
     }
 
     /// The infoset exporter refuses a state its import would refuse on stack

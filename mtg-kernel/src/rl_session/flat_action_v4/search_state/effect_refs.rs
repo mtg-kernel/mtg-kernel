@@ -2242,7 +2242,7 @@ fn conflicts_in_scope(
             | InspirationResolutionBoundaryV1 { .. }
             | PrepareCopyCeasedV1 { .. }
             | SpellResolutionOptionalCostOfferedV1 { .. } => false,
-            SpellControlChangedV1 { spell, .. } => s.raw(*spell),
+            SpellCopyCreatedV1 { copy, .. } | SpellCopyCeasedV1 { copy, .. } => s.raw(*copy),
             ThousandYearStormV1 { journal } => match journal {
                 crate::effect::thousand_year_storm_v1::JournalV1::Cast { spell, observers, .. } => s.storm_snapshot(spell) || observers.iter().any(|source| s.a(source)),
                 crate::effect::thousand_year_storm_v1::JournalV1::Collected { .. }
