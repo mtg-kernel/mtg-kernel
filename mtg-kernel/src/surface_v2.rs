@@ -1991,6 +1991,20 @@ impl HarnessSurfaceV2 {
     }
 }
 
+/// A forced answer inside one driver call. When its work crossed the bound,
+/// the call returns the terminal at once: no suppression record, hash or
+/// further advance runs after the crossing (`step_bound_v1`).
+fn forced_step_terminal_v1(
+    state: &mut GameState,
+    action: Action,
+    legal: &str,
+) -> Option<SurfaceDecision> {
+    if let Err(refusal) = engine::step(state, action) {
+        panic!("{legal}: {refusal}");
+    }
+    crate::step_bound_v1::crossed_terminal_v1(state).map(SurfaceDecision::Decision)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3892,18 +3906,4 @@ mod tests {
             state.stack.iter().map(|si| si.source).collect::<Vec<_>>()
         );
     }
-}
-
-/// A forced answer inside one driver call. When its work crossed the bound,
-/// the call returns the terminal at once: no suppression record, hash or
-/// further advance runs after the crossing (`step_bound_v1`).
-fn forced_step_terminal_v1(
-    state: &mut GameState,
-    action: Action,
-    legal: &str,
-) -> Option<SurfaceDecision> {
-    if let Err(refusal) = engine::step(state, action) {
-        panic!("{legal}: {refusal}");
-    }
-    crate::step_bound_v1::crossed_terminal_v1(state).map(SurfaceDecision::Decision)
 }
