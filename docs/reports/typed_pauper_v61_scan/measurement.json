@@ -1,0 +1,112 @@
+{
+  "base": "8d2d3d9e0fa0bad3619abc44d767256664e37773",
+  "diagnostic_fixture": "c1037046db1594c9b3934a9b68a16464f77502dd",
+  "sha256": "2c75699f02262c11d673760d917517b32d6c820a4c9499133edcd6984f2f63ac",
+  "claim": "7ba408e55ab745f38574d78e5d3114c1",
+  "cpu_mask": "0xc000",
+  "build_claim": "20dcee6b3d494eb8ad8e08343d365dcc",
+  "toolchain": "rustc 1.94.1 (e408947bf 2026-03-25)\nbinary: rustc\ncommit-hash: e408947bfd200af42db322daf0fadfe7e26d3bd1\ncommit-date: 2026-03-25\nhost: x86_64-pc-windows-msvc\nrelease: 1.94.1\nLLVM version: 21.1.8\n",
+  "instrumented_source_sha256": "873050af7c7f259e60bd4a3de65a324062240a289925be22dbbbe03aa928375f",
+  "driver_sha256": "9257c8c9b51e046216dd50c9d0980698aa52bbed910476bcf486477170ca7d56",
+  "control_episodes_ns": [
+    215404100,
+    197506100,
+    239995700,
+    288953600,
+    248484200,
+    197316800
+  ],
+  "passes": [
+    {
+      "observations": 566,
+      "checks": 1698,
+      "empty_roster_hits": 1698,
+      "object_visits": 205623,
+      "recompute_ns": 390200,
+      "fast_ns": 75200,
+      "pairs_per_check": 2,
+      "actor_counts": [
+        217,
+        349
+      ]
+    },
+    {
+      "observations": 566,
+      "checks": 1698,
+      "empty_roster_hits": 1698,
+      "object_visits": 205623,
+      "recompute_ns": 382800,
+      "fast_ns": 76400,
+      "pairs_per_check": 2,
+      "actor_counts": [
+        217,
+        349
+      ]
+    },
+    {
+      "observations": 566,
+      "checks": 1698,
+      "empty_roster_hits": 1698,
+      "object_visits": 205623,
+      "recompute_ns": 365000,
+      "fast_ns": 78300,
+      "pairs_per_check": 2,
+      "actor_counts": [
+        217,
+        349
+      ]
+    },
+    {
+      "observations": 566,
+      "checks": 1698,
+      "empty_roster_hits": 1698,
+      "object_visits": 205623,
+      "recompute_ns": 399400,
+      "fast_ns": 74500,
+      "pairs_per_check": 2,
+      "actor_counts": [
+        217,
+        349
+      ]
+    },
+    {
+      "observations": 566,
+      "checks": 1698,
+      "empty_roster_hits": 1698,
+      "object_visits": 205623,
+      "recompute_ns": 379600,
+      "fast_ns": 79000,
+      "pairs_per_check": 2,
+      "actor_counts": [
+        217,
+        349
+      ]
+    },
+    {
+      "observations": 566,
+      "checks": 1698,
+      "empty_roster_hits": 1698,
+      "object_visits": 205623,
+      "recompute_ns": 441000,
+      "fast_ns": 82200,
+      "pairs_per_check": 2,
+      "actor_counts": [
+        217,
+        349
+      ]
+    }
+  ],
+  "trajectory_sha256": [
+    "1eaff09e7e19e662d4c10725bf8f5a7a35b8fbb7e9cc5cdfa981f5a77982a9d9",
+    "4c2768c90372e2c7b38188f09fbad091b2cb5f52a78029c35dcaa3f8f989c638",
+    "c9f98ee1fc2efc55cb86cc0783dbdccfedfaaaec27523d7918b42aebc6989751",
+    "13027f9fddd18d24d9b285caf84f2815c1b0dbdaa8c95cb262b76ee2c9e40166"
+  ],
+  "games": 4,
+  "seeds": [
+    2026091601,
+    2026091602,
+    2026091603,
+    2026091604
+  ]
+}
