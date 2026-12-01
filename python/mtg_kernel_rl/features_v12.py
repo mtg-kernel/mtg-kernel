@@ -668,12 +668,18 @@ def encode_decision(observation: dict[str, Any], legal_actions: list[dict[str, A
 
 
 def _encode_unstaged(observation: dict[str, Any], legal_actions: list[dict[str, Any]]) -> EncodedDecision:
+    return _encode_unstaged_nodes(observation, legal_actions)[0]
+
+
+def _encode_unstaged_nodes(observation: dict[str, Any], legal_actions: list[dict[str, Any]],
+                           ) -> tuple[EncodedDecision, Any, _NodesV12]:
+    """``_encode_unstaged`` with the node registry and the final nodes."""
     raw, extension = split_extension(observation)
     rows, state = columns(raw, extension)
     admission = _admission(raw, extension, legal_actions)
     relaxed = sanitize_observation(raw)
     menu, grants = _legacy_action_menu(legal_actions)
-    encoded, registry, base = _encode_flat_v8(relaxed, raw, extension, menu, admission)
+    encoded, registry, base, nodes = _encode_flat_v8(relaxed, raw, extension, menu, admission)
     objects = encoded.object_features
     extra = torch.zeros((objects.shape[0], OBJECT_EXTRA_DIM), dtype=torch.float32)
     if rows and base is None:
@@ -695,7 +701,7 @@ def _encode_unstaged(observation: dict[str, Any], legal_actions: list[dict[str, 
     fields["state"] = torch.cat([encoded.state, torch.tensor(state, dtype=torch.float32)])
     if base is None and "ward_life_payments" in extension:
         raise FeatureSchemaError("a pregame decision has no life Ward")
-    return EncodedDecision(schema=_schema_v12(encoded.schema), **fields)
+    return EncodedDecision(schema=_schema_v12(encoded.schema), **fields), registry, nodes
 
 
 # ---------------------------------------------------------------------------
@@ -745,6 +751,9 @@ class _AdmissionV12:
     """(e) A decision A4 admits for S."""
     trigger_targets: bool = False
     """Ruling B-F: the first pending trigger's own target menu."""
+    search_tie: bool = False
+    """B20's search tie rule: a life-payment Ward or a stack-item target on
+    the stack (``stack_targets_v1.rs`` ``search_tie_rule_active_v1``)."""
 
 
 def _relative(seat: str, actor: str) -> str:
@@ -796,8 +805,10 @@ def _validate_marker_shape(marker: Any) -> None:
     if "fee" in evidence and (type(evidence["fee"]) is not int or not 0 <= evidence["fee"] <= 255):
         raise FeatureSchemaError("interposed evidence fee must be a u8")
     if "cards" in evidence:
-        if not isinstance(evidence["cards"], list) or not evidence["cards"]:
-            raise FeatureSchemaError("interposed evidence cards must be a nonempty list")
+        # Rust omits an empty list (serde skip_serializing_if); an explicit
+        # one reads the same.
+        if not isinstance(evidence["cards"], list):
+            raise FeatureSchemaError("interposed evidence cards must be a list")
         for card in evidence["cards"]:
             _validate_card_ref(card, ("observation", "extensions", "flat_v9", "interposed_effect_choice", "cards"))
     if "colors" in evidence and (not isinstance(evidence["colors"], list) or len(evidence["colors"]) != 2
@@ -895,8 +906,13 @@ def _validate_interposed_menu(observation: dict[str, Any], actions: list[dict[st
             raise FeatureSchemaError("interposed rows must be the generic numbered options of the marker's source")
     expected_fields = {"entry_life_payment": {"fee"}, "mox_diamond": {"cards"}, "phantasmal_image_copy": {"cards"},
                        "superior_spider_man_copy": {"cards"}, "vivi_ornitier": {"colors", "combinations"}}
-    if set(evidence) != expected_fields.get(issuer, set()):
+    expected = expected_fields.get(issuer, set())
+    if set(evidence) != expected and not ("cards" in expected and set(evidence) == expected - {"cards"}):
         raise FeatureSchemaError("interposed evidence does not match its issuer")
+    if "cards" in expected:
+        # Rust omits an empty card list: Mox Diamond with no land in hand,
+        # or a copy menu with no candidate.
+        evidence = {**evidence, "cards": evidence.get("cards", [])}
     seat = frozen_v4.SEATS.index(actor)
     battlefields = projection["battlefield"]
     own_battlefield = {frozen_v4._stable_key(card["stable"]): card for card in battlefields[seat]}
@@ -1414,16 +1430,32 @@ def _validate_policy_surface_v12(observation: dict[str, Any], actions: list[dict
 # -- The admission of one decision -------------------------------------------------
 
 
+def _leading_trigger_source(observation: dict[str, Any]) -> dict[str, Any] | None:
+    """The first pending trigger's source: its projected source, or, when
+    that source ceased to exist or is hidden, the producer's
+    ``PendingTrigger{0}`` record (``policy_observation_v7.rs``), which Rust's
+    frozen-source resolution binds (``flat_action_v4.rs``)."""
+    triggers = observation["projection"]["engine_context"]["pending_triggers"]
+    if not triggers:
+        return None
+    if triggers[0]["source"] is not None:
+        return triggers[0]["source"]
+    for record in observation["extensions"]["historical_public_sources"]:
+        context = record["context"]
+        if context["kind"] == "pending_trigger" and context["position"] == 0:
+            return record["source"]
+    return None
+
+
 def _first_trigger_target_menu(observation: dict[str, Any], actions: list[dict[str, Any]]) -> bool:
     """Ruling B-F: whether the menu is the first pending trigger's own target
     selection (``engine.rs`` drains pending triggers one at a time and asks
     the first one's targets before it reaches the stack)."""
     engine = observation["projection"]["engine_context"]
-    triggers = engine["pending_triggers"]
-    if (engine["current_stage"] != "pending_triggers" or not triggers or triggers[0]["source"] is None
+    source = _leading_trigger_source(observation)
+    if (engine["current_stage"] != "pending_triggers" or source is None
             or not isinstance(actions, list) or not actions):
         return False
-    source = triggers[0]["source"]
     return all(isinstance(action, dict) and isinstance(action.get("semantic"), dict)
                and action["semantic"].get("action_kind") in _TRIGGER_TARGET_KINDS
                and action["semantic"].get("source") == source for action in actions)
@@ -1439,11 +1471,47 @@ def _admission(raw: dict[str, Any], extension: dict[str, Any], actions: list[dic
         _validate_marker_shape(marker)
     stack_targets = bool(_stack_targets(raw)) or (
         isinstance(actions, list) and any(_is_stack_target_row(action) for action in actions))
+    search_tie = bool(_stack_targets(raw)) or extension.get("ward_life_payments") is not None
     return _AdmissionV12(marker=marker, legend=legend, legend_current=current or 0, stack_targets=stack_targets,
-                         trigger_targets=legend is None and _first_trigger_target_menu(raw, actions))
+                         trigger_targets=legend is None and _first_trigger_target_menu(raw, actions),
+                         search_tie=search_tie)
 
 
 # -- The in-game encoder ---------------------------------------------------------
+
+
+class _FrozenSourceRegistry:
+    """Ruling B-F with a ceased or hidden leading trigger source: the menu's
+    references to that source bind its ``PendingTrigger{0}`` record's row, as
+    Rust's frozen-source resolution does (``flat_action_v4.rs``
+    ``pending_trigger_frozen_source_components_v4``). Every other reference
+    resolves through the frozen registry."""
+
+    def __init__(self, registry: Any, source: dict[str, Any], node: int) -> None:
+        self._registry = registry
+        self._source = source
+        self._node = node
+
+    def resolve(self, ref: dict[str, Any]) -> int:
+        self._registry.validate_ref(ref)
+        if ref == self._source:
+            return self._node
+        return self._registry.resolve(ref)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._registry, name)
+
+
+@dataclass(frozen=True)
+class _NodesV12:
+    """The final node of every ``PendingTrigger{p}`` record, and the map
+    from a frozen-registry node to its final node (identity outside rule
+    H's canonical order)."""
+    trigger: dict[int, int]
+    remap: dict[int, int]
+
+    def final(self, node: int) -> int:
+        return self.remap.get(node, node)
 
 
 def _historical_target_ordinals(observation: dict[str, Any], registry: Any, rows: list[list[float]],
@@ -1490,7 +1558,10 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
         frozen_v4._objects(stripped))
     tables = {"rows": object_rows, "tokens": object_tokens, "groups": object_groups, "node_ids": object_node_ids,
               "edge_rows": edge_rows, "edge_sources": edge_sources, "edge_targets": edge_targets}
-    _historical_target_ordinals(stripped, registry, object_rows, object_groups)
+    if admission.stack_targets:
+        # Only on a decision A4 admits for S: every other decision keeps the
+        # frozen chain's rows, byte for byte.
+        _historical_target_ordinals(stripped, registry, object_rows, object_groups)
     trigger_nodes: dict[int, int] = {}
     if hidden:
         records = base["extensions"]["historical_public_sources"]
@@ -1523,16 +1594,21 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
     pending_record = next((index for index, record in enumerate(records)
                            if record["context"]["kind"] == "pending_effect"), None)
     action_rows, ref_rows, ref_tokens, ref_actions, ref_nodes = [], [], [], [], []
+    rows_registry = registry
+    if admission.trigger_targets and base["projection"]["engine_context"]["pending_triggers"][0]["source"] is None:
+        if 0 not in trigger_nodes:
+            raise FeatureSchemaError("a frozen trigger source's target menu requires its PendingTrigger{0} record")
+        rows_registry = _FrozenSourceRegistry(registry, hidden[0], trigger_nodes[0])
     for index, (action, row_kind) in enumerate(zip(actions, kinds)):
         if row_kind == "v7":
-            row, refs, tokens, nodes = frozen_v4._action_features(action, actor, registry)
+            row, refs, tokens, nodes = frozen_v4._action_features(action, actor, rows_registry)
             # Slot 7: a pending-effect row's Source reference names the
             # record's node.
             if (pending_record in rule_h.moved and action["semantic"]["action_kind"] in _EFFECT_ACTION_KINDS
                     and nodes and nodes[0] == rule_h.moved[pending_record][0]):
                 nodes = [rule_h.moved[pending_record][1]] + nodes[1:]
         elif row_kind == "stack_target":
-            row, refs, tokens, nodes = _stack_target_row(action, actor, registry, base, rule_h)
+            row, refs, tokens, nodes = _stack_target_row(action, actor, rows_registry, base, rule_h)
         elif row_kind == "legend":
             row, refs, tokens, nodes = _legend_row(action, actor, registry, admission, index)
         elif row_kind == "attack_target":
@@ -1556,10 +1632,12 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
         edge_rows.append(row)
         edge_sources.append(source)
         edge_targets.append(target)
+    remap: dict[int, int] = {}
     if admission.stack_targets:
         order = rule_h.permutation(len(object_rows), v9_rows)
         if order is not None:
             new_index = {old: new for new, old in enumerate(order)}
+            remap = new_index
             object_rows[:] = [object_rows[old] for old in order]
             object_tokens[:] = [object_tokens[old] for old in order]
             object_groups[:] = [object_groups[old] for old in order]
@@ -1600,22 +1678,24 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
         action_ref_action_indices=longs(ref_actions),
         action_ref_node_indices=longs(ref_nodes),
     )
-    return encoded, registry
+    nodes = _NodesV12(trigger={position: remap.get(node, node) for position, node in trigger_nodes.items()},
+                      remap=remap)
+    return encoded, registry, nodes
 
 
 def _encode_flat_v8(relaxed: dict[str, Any], raw: dict[str, Any], extension: dict[str, Any],
                     actions: list[dict[str, Any]], admission: _AdmissionV12,
-                    ) -> tuple[Any, Any, dict[str, Any] | None]:
+                    ) -> tuple[Any, Any, dict[str, Any] | None, _NodesV12]:
     """features_v11.py's encoder (FlatV8) over V12's in-game path. Returns
-    the decision, the node registry and the V4 observation (None for a
-    pregame decision, which the frozen chain encodes)."""
+    the decision, the node registry, the V4 observation (None for a pregame
+    decision, which the frozen chain encodes) and the final nodes."""
     v10 = predecessor.predecessor
     base, london = v10._split_observation(relaxed)
     if london is not None:
         if admission != _AdmissionV12():
             raise FeatureSchemaError("a pregame decision carries no FlatV9 action coverage")
-        return predecessor.encode_decision(relaxed, actions), None, None
-    encoded, registry = _encode_in_game(base, raw, extension, actions, admission)
+        return predecessor.encode_decision(relaxed, actions), None, None, _NodesV12(trigger={}, remap={})
+    encoded, registry, nodes = _encode_in_game(base, raw, extension, actions, admission)
     bits = torch.tensor(predecessor.include_bits(actions), dtype=torch.float32).reshape(-1, 1)
     if bits.shape[0] != encoded.action_features.shape[0]:
         raise FeatureSchemaError("one include bit per action row")
@@ -1625,7 +1705,7 @@ def _encode_flat_v8(relaxed: dict[str, Any], raw: dict[str, Any], extension: dic
     fields = {name: getattr(encoded, name) for name in encoded.__dataclass_fields__ if name != "schema"}
     fields["action_features"] = torch.cat([encoded.action_features, bits], dim=1)
     return (predecessor.EncodedDecision(schema=predecessor._schema_v11(encoded.schema),
-                                        pairing_node_indices=pairing, **fields), registry, base)
+                                        pairing_node_indices=pairing, **fields), registry, base, nodes)
 
 
 # -- S: stack-item targets (B17-B22) ----------------------------------------------
@@ -2080,51 +2160,6 @@ def _known_trigger_sources_v13(
     return known
 
 
-def _encode_pending_trigger_nodes_v13(
-    encoded: EncodedDecision, base_obs: dict[str, Any], first_node: int,
-    hidden: dict[int, dict[str, Any]], records: list[dict[str, Any]],
-) -> EncodedDecision:
-    # Rust appends unlinked rows in historical record order, even when two
-    # positions name the same incarnation. The rows claim no live arena ID.
-    actor = base_obs["acting_player"]
-    ordinal_base = len(base_obs["projection"]["stack"]) + 1
-    rows, tokens = [], []
-    for position, source in hidden.items():
-        row, token = frozen_v4._card_public_features(
-            frozen_v4._blank_public_from_ref(source, "pending"), actor, ordinal_base + position, "pending",
-        )
-        rows.append(row + [0.0] * OBJECT_EXTRA_DIM)
-        tokens.append(token)
-    nodes = torch.arange(first_node, first_node + len(rows), dtype=torch.long)
-
-    ext = base_obs["extensions"]
-    historical_edges = torch.tensor([
-        frozen_v4._edge_row("pending_context", index, 35)
-        for index in range(len(records) - len(rows), len(records))
-    ], dtype=torch.float32)
-    # Historical context edges precede the Ward extension edges in FlatV9.
-    edge_at = (len(encoded.edge_features) - len(ext.get("queued_ward_payments", []))
-               - int(ext.get("pending_ward_payment") is not None))
-
-    full_obs = {**base_obs, "extensions": {**ext, "historical_public_sources": records}}
-    canonical = frozen_v4.canonical_observation_v7(full_obs)
-    state = encoded.state.clone()
-    digest_end = len(state) - STATE_EXTRA_DIM
-    state[digest_end - frozen_v4.STATE_HASH_DIM:digest_end] = torch.tensor(
-        frozen_v4._digest_features("observation-state", canonical, frozen_v4.STATE_HASH_DIM), dtype=torch.float32,
-    )
-    return replace(
-        encoded, state=state,
-        object_features=torch.cat((encoded.object_features[:first_node], torch.tensor(rows, dtype=torch.float32))),
-        object_card_ids=torch.cat((encoded.object_card_ids[:first_node], torch.tensor(tokens, dtype=torch.long))),
-        object_groups=torch.cat((encoded.object_groups[:first_node], torch.full_like(nodes, frozen_v4._group_id("pending_context")))),
-        object_node_ids=torch.cat((encoded.object_node_ids[:first_node], nodes)),
-        edge_features=torch.cat((encoded.edge_features[:edge_at], historical_edges, encoded.edge_features[edge_at:])),
-        edge_source_indices=torch.cat((encoded.edge_source_indices[:edge_at], nodes, encoded.edge_source_indices[edge_at:])),
-        edge_target_indices=torch.cat((encoded.edge_target_indices[:edge_at], nodes, encoded.edge_target_indices[edge_at:])),
-    )
-
-
 def _encode_staged_v13(observation: dict[str, Any], actions: list[dict[str, Any]]) -> EncodedDecision:
     hidden = _pending_trigger_sources_v13(observation)
     actor, count, prefix, sources = _staged_menu_v13(observation, actions, hidden)
@@ -2135,25 +2170,20 @@ def _encode_staged_v13(observation: dict[str, Any], actions: list[dict[str, Any]
     # Substeps are operational fields. Use its unchanged state/object encoder
     # and the nonselectable pass prototype for the inherited action defaults.
     state_input = {**observation, "substep_index": 0, "substep_count": 1}
-    extensions = {key: value for key, value in observation["extensions"].items() if key != STAGED_KNOWN_SOURCES}
-    records = extensions["historical_public_sources"]
-    if hidden:
-        # The frozen validator supports stack and resolving historical
-        # contexts. Only the successor admits detached pending triggers.
-        extensions["historical_public_sources"] = records[:-len(hidden)]
-    state_input["extensions"] = extensions
+    # The PendingTrigger{p} records stay: V12's in-game path encodes them
+    # (B6, B22) at their canonical place, before the V9 additions' rows and
+    # edges, exactly as Rust does.
+    state_input["extensions"] = {key: value for key, value in observation["extensions"].items()
+                                 if key != STAGED_KNOWN_SOURCES}
     proto = {"schema_version": 5, "selected_index": 0, "stable_id": "legal-action-v5:prototype",
              "display_text": None,
              "semantic": {"action_kind": "pass", "actor": actor}}
-    encoded = _encode_unstaged(state_input, [proto])
-    normalized = sanitize_observation(split_extension(state_input)[0])
-    base_obs = predecessor._base_observation(normalized)
-    if base_obs is None:
+    encoded, registry, nodes = _encode_unstaged_nodes(state_input, [proto])
+    if registry is None:
         raise FeatureSchemaError("staged trigger order must be an in-game decision")
-    registry = frozen_v4._objects(base_obs)[0]
-    hidden_nodes = {position: len(registry.rows) + index for index, position in enumerate(hidden)}
-    if hidden:
-        encoded = _encode_pending_trigger_nodes_v13(encoded, base_obs, len(registry.rows), hidden, records)
+    hidden_nodes = nodes.trigger
+    if set(hidden_nodes) != set(hidden):
+        raise FeatureSchemaError("staged trigger order lost a pending trigger source record")
     features = encoded.action_features.repeat(len(actions), 1)
     features[:, 0] = 0.0
     features[:, 26] = 1.0
@@ -2179,7 +2209,8 @@ def _encode_staged_v13(observation: dict[str, Any], actions: list[dict[str, Any]
         ref, token = frozen_v4._action_ref_row("pending_sources", occurrence, source, actor, length)
         ref_rows.append(ref)
         ref_tokens.append(token)
-        ref_nodes.append(hidden_nodes[occurrence] if occurrence in hidden_nodes else registry.resolve(source))
+        ref_nodes.append(hidden_nodes[occurrence] if occurrence in hidden_nodes
+                         else nodes.final(registry.resolve(source)))
     return replace(encoded, action_features=features,
                    action_ref_features=torch.tensor(ref_rows, dtype=torch.float32),
                    action_ref_card_ids=torch.tensor(ref_tokens, dtype=torch.long),
@@ -2382,6 +2413,26 @@ def _validate_extensions_v12(observation: dict[str, Any], admission: _AdmissionV
         class_roles = [(frozen_v4.visible_library_card_key_v7(ref), selected_rank.get(frozen_v4._stable_key(ref), frozen_v4.U64)) for ref in refs]
         if class_roles != sorted(class_roles):
             raise FeatureSchemaError("V7 search copies require selected prefix order before unselected copies within each class")
+        known = {frozen_v4._stable_key(entry["card"]["stable"]): entry["position"]
+                 for entry in observation["known_library_cards"][frozen_v4.SEATS.index(search["library_owner"])]}
+        if selection and all(frozen_v4._stable_key(ref) in known for ref in refs):
+            # B31: Rust builds a selection's decision-local library only when
+            # it names a library card the chooser does not know.
+            raise FeatureSchemaError("a selection's decision-local library names an unknown library card")
+        if selection or admission.search_tie:
+            # B20's search tie rule and B31 (B-A1): inside a visible class and
+            # selection rank, the chooser's known library cards come first, by
+            # known position, in the library list and the projected legal
+            # targets alike; the selected targets keep their pick order.
+            def tie(ref: dict[str, Any]) -> int:
+                return known.get(frozen_v4._stable_key(ref), frozen_v4.U32)
+
+            tied = [role + (tie(ref),) for role, ref in zip(class_roles, refs)]
+            legal_tied = [(frozen_v4.visible_library_card_key_v7(target["object"]), tie(target["object"]))
+                          for target in legal_library]
+            if tied != sorted(tied) or legal_tied != sorted(legal_tied):
+                raise FeatureSchemaError("a tied visible class lists the chooser's known library cards first, "
+                                         "by known position")
 
 
 def _validate_engine_context_v12(
@@ -2909,4 +2960,3 @@ def _validate_observation_semantics_v12(observation: dict[str, Any], admission: 
     for permission in p["exile_play_permissions"]:
         if permission["zone_change_generation"] != permission["object"]["zone_change_count"]:
             raise FeatureSchemaError("permission zone_change_generation does not match object incarnation")
-

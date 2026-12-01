@@ -26,10 +26,26 @@ from mtg_kernel_rl import features_v12 as v12
 
 SEATS = ("p0", "p1")
 FAMILY_P = ("p-attack-target", "p-damage-range", "p-force-of-will-pitch", "p-lone-mox-diamond",
+            "p-staged-hidden-stack-target",
             "p-doomsday-pile", "p-doomsday-mixed-picks", "p-staged-trigger-order")
 # Ruling B-F: no Cube session enables foundations combat, so the damage
 # range is unreachable in M3. Its rows stay refused by the reference.
 UNREACHABLE = ("p-damage-range",)
+# The base successes on which the reference keeps V7's refusal of a pending
+# effect beside waiting pending triggers (features_v7.py:2717). B26 requires
+# V12's validator copy to equal V7's apart from exceptions (a)-(f), so it
+# refuses them as V7 does, while Rust encodes them: Brainstorm's own
+# put-back while the drawn Fanatic's miracle trigger waits, and Flash's own
+# choice while the entering creature's triggers wait. A reviewed validator
+# extension is tracked in mtg-kernel/mtg-kernel#1111. Any other refusal fails.
+V7_COEXISTENCE_ERROR = "engine pending contexts do not match a permitted Rust coexistence shape"
+V7_COEXISTENCE_REFUSALS = frozenset(
+    f"{name}-{seat}/actor/step-{step}"
+    for seat in ("p0", "p1")
+    for name, steps in (("brainstorm-miracle-cast", (4, 5)), ("brainstorm-miracle-decline", (4, 5)),
+                        ("flash-image-both", (5,)), ("flash-spider-man-both", (5,)))
+    for step in steps
+)
 
 
 def outcome(case: dict) -> str:
@@ -86,16 +102,19 @@ class ActionCoverageParityTests(unittest.TestCase):
             name = case["label"].rsplit("-", 1)[0]
             if name in UNREACHABLE:
                 continue
-            # A base success outside v8's family P may keep the frozen
-            # chain's refusal (for example a pending effect while triggers
-            # wait); it must never encode differently.
-            if case.get("admitted") is False and result.startswith("refuses"):
-                kept_refusals += 1
-                continue
+            if case["label"] in V7_COEXISTENCE_REFUSALS:
+                # B26 keeps V7's coexistence refusal for exactly these base
+                # successes (see V7_COEXISTENCE_REFUSALS); they must still
+                # refuse, never encode differently.
+                self.assertEqual(case.get("admitted"), False, case["label"])
+                if result == "refuses: " + V7_COEXISTENCE_ERROR:
+                    kept_refusals += 1
+                    continue
             if result != "matches":
                 failures.append((case["label"], result))
-        print(f"{kept_refusals} base successes keep the frozen reference's refusal")
+        print(f"{kept_refusals} base successes keep V7's coexistence refusal")
         self.assertEqual(failures, [])
+        self.assertEqual(kept_refusals, len(V7_COEXISTENCE_REFUSALS))
 
     def marked_cases(self) -> list[dict]:
         return [case for case in self.fixture["encoded"]
@@ -128,11 +147,14 @@ class ActionCoverageParityTests(unittest.TestCase):
         marked = self.marked_cases()
         self.assertTrue(marked)
         base = marked[0]
+
+        def issuer_of(case: dict) -> str:
+            return case["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"]["issuer"]
+
         for issuer in v12.INTERPOSED_ISSUERS:
-            for case in marked + [base]:
-                marker = case["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"]
-                if marker["issuer"] == issuer or case is base:
-                    break
+            # The issuer's own fixture when the export has one, otherwise the
+            # first marked case relabeled to that issuer.
+            case = next((case for case in marked if issuer_of(case) == issuer), base)
             altered = copy.deepcopy(case)
             marker = altered["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"]
             marker["issuer"] = issuer
@@ -154,6 +176,36 @@ class ActionCoverageParityTests(unittest.TestCase):
         altered["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"] = copy.deepcopy(
             base["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"])
         self.assertTrue(outcome(altered).startswith("refuses"), outcome(altered))
+
+    def test_a_mox_diamond_marker_without_a_hand_land_binds(self):
+        """B25 with no land in hand: Rust offers Mox Diamond's single option
+        and omits the empty hand-land list. The binding accepts the list
+        omitted or empty, and refuses a count or a card the hand does not
+        support. The Cube fixtures reach Mox Diamond's entry only after the
+        effect that put it there has finished (Tinker's included), so a
+        Painter menu's suspended Flash stands in for that effect."""
+        case = next(case for case in self.marked_cases()
+                    if case["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"]["issuer"] == "painter")
+        observation = copy.deepcopy(case["observation"])
+        marker = observation["extensions"]["flat_v9"]["interposed_effect_choice"]
+        marker.update(issuer="mox_diamond", option_count=1, evidence={})
+
+        def rows(count: int) -> list[dict]:
+            built = []
+            for index in range(count):
+                row = copy.deepcopy(case["legal_actions"][0])
+                row["semantic"].update(option_index=index, option_count=count)
+                built.append(row)
+            return built
+
+        v12._validate_interposed_menu(observation, rows(1), marker)
+        v12._validate_interposed_menu(observation, rows(1), {**marker, "evidence": {"cards": []}})
+        with self.assertRaises(v12.FeatureSchemaError):
+            v12._validate_interposed_menu(observation, rows(2), {**marker, "option_count": 2})
+        not_in_hand = next(card["stable"] for cards in observation["projection"]["battlefield"] for card in cards)
+        with self.assertRaises(v12.FeatureSchemaError):
+            v12._validate_interposed_menu(observation, rows(2), {**marker, "option_count": 2,
+                                                                 "evidence": {"cards": [not_in_hand]}})
 
     def test_the_reference_refuses_every_rust_refusal_it_can_read(self):
         unreadable = []

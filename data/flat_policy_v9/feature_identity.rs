@@ -3,5 +3,5 @@ pub(crate) const FEATURE_SCHEMA_VERSION_V9: &str = "actor-relative-v12-python-3"
 pub(crate) const FEATURE_REGISTRY_VERSION_V9: &str = "rust-observation-v12-action-v8-registry-2";
 pub(crate) const FEATURE_CONTRACT_DIGEST_V9: &str = "a4118c9b9560d7b4faf96d1932d69ce82fa41a5329205659d486a3f04cc16926";
 pub(crate) const FEATURE_ENCODING_DIGEST_V9: &str = "942679e7c43cd1821c7a4be00d1f05fa9e580c7fc5039762319f74800ff47745";
-pub(crate) const FEATURES_SOURCE_SHA256_V9: &str = "5b7b172a52fad2ce18c8e72785abbee0a11a0dd164af9d1600d7a3116ffaf13e";
-pub(crate) const FEATURE_DESCRIPTOR_SHA256_V9: &str = "5a0418a1a9eeb9aeef1410f2b6e417cd8bd5fa3f500d52f20eb4d26e60aaa6ed";
+pub(crate) const FEATURES_SOURCE_SHA256_V9: &str = "d14e08694b7f41e18773bcdfc0bd7fd74908c3585baa45870c13a1f2c2f4c8d8";
+pub(crate) const FEATURE_DESCRIPTOR_SHA256_V9: &str = "bab42989e7f3f44d5006d4a44f1593d23f471d8d4ce4d0cbb0c713a21a9efbb3";
