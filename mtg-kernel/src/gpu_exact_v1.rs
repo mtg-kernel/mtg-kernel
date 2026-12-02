@@ -78,9 +78,13 @@ pub fn install_batched_v2(ordinal: usize) -> Result<(), String> {
 
 /// Opens device `ordinal` for resident batched updates (E4 M1): the
 /// training run's arithmetic-v2 updates then run on it, with θ, m and v
-/// resident between updates. Execution only.
-pub fn install_batched_v2_resident(ordinal: usize) -> Result<(), String> {
-    batched_v2::install_resident(ordinal)
+/// resident between updates. Execution only. `run_root` is the run's output
+/// tree: a `MTG_GPU_BATCHED_RESIDENT_LOG` under it refuses the install.
+pub fn install_batched_v2_resident(
+    ordinal: usize,
+    run_root: Option<&std::path::Path>,
+) -> Result<(), String> {
+    batched_v2::install_resident(ordinal, run_root)
 }
 
 /// The resident learner's log and counters (stderr and sidecar only).

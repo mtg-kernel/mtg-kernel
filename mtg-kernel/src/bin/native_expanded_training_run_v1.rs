@@ -226,8 +226,12 @@ fn run() -> Result<(), String> {
             return Err("--gpu-batched-v2-resident requires update_backward_execution=arithmetic_v2 and exclusive learner selection".into());
         }
         config.validate_v1()?;
+        // The resident log must lie outside the run's output tree.
         #[cfg(feature = "gpu-exact-v1")]
-        mtg_kernel::gpu_exact_v1::install_batched_v2_resident(ordinal)?;
+        mtg_kernel::gpu_exact_v1::install_batched_v2_resident(
+            ordinal,
+            Some(config.output_directory.as_path()),
+        )?;
         #[cfg(not(feature = "gpu-exact-v1"))]
         return Err(format!(
             "--gpu-batched-v2-resident {ordinal} needs a build with gpu-exact-v1"
@@ -488,7 +492,13 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
                 mtg_kernel::gpu_exact_v1::install_batched_v2(ordinal)?;
             }
             if let Some(ordinal) = resident {
-                mtg_kernel::gpu_exact_v1::install_batched_v2_resident(ordinal)?;
+                // The archived chain's commits live under its chain directory.
+                let chain_root =
+                    std::env::var_os("MTG_ARCHIVED_CHAIN_DIR").map(std::path::PathBuf::from);
+                mtg_kernel::gpu_exact_v1::install_batched_v2_resident(
+                    ordinal,
+                    chain_root.as_deref(),
+                )?;
             }
             let result = diagnose_archive_pool_v1(plan, options)?;
             println!(

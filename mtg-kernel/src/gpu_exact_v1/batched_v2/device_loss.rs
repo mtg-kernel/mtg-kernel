@@ -75,6 +75,10 @@ pub(super) struct LossDeviceV2 {
     witness: CudaFunction,
     pub(super) program_sha256: String,
     pub(super) ptx_sha256: String,
+    /// The NVRTC build that compiled it (`nvrtc_build_v1`).
+    pub(super) nvrtc_build: String,
+    /// The loaded CUBIN's SHA-256 (cubin mode; an approved tuple).
+    pub(super) cubin_sha256: Option<String>,
     pub(super) proof: Option<serde_json::Value>,
     rows_cap: usize,
     pub(super) selected: CudaSlice<i32>,
@@ -148,13 +152,29 @@ impl BatchedDeviceV2 {
                 },
             )
             .map_err(|e| format!("device loss NVRTC: {e:?}"))?;
-            let ptx_sha256 = hex(&Sha256::digest(ptx.to_src().as_bytes()));
-            let module = if code_mode_v1()? == "cubin" {
+            let ptx_src = ptx.to_src();
+            let ptx_sha256 = hex(&Sha256::digest(ptx_src.as_bytes()));
+            let nvrtc_build = nvrtc_build_v1(&ptx_src);
+            let (module, cubin_sha256) = if code_mode_v1()? == "cubin" {
                 let image = nvrtc_cubin_v1(LOSS_SOURCE, "mtg_gpu_batched_v2_loss.cu", self.compute_capability, &COMPILE_OPTIONS)?;
-                resident::event("device-loss-cubin", serde_json::json!({"cubin_sha256": hex(&Sha256::digest(&image))}));
-                self.ctx.load_module(cudarc::nvrtc::Ptx::from_binary(image)).map_err(err("load device loss cubin"))?
+                let cubin_sha256 = hex(&Sha256::digest(&image));
+                check_cubin_v1(
+                    "device loss",
+                    &program_sha256,
+                    self.compute_capability,
+                    &nvrtc_build,
+                    self.driver_version,
+                    &cubin_sha256,
+                )?;
+                resident::event("device-loss-cubin", serde_json::json!({"cubin_sha256": cubin_sha256,
+                    "program_sha256": program_sha256, "nvrtc_build": nvrtc_build}));
+                let module = self
+                    .ctx
+                    .load_module(cudarc::nvrtc::Ptx::from_binary(image))
+                    .map_err(err("load device loss cubin"))?;
+                (module, Some(cubin_sha256))
             } else {
-                self.ctx.load_module(ptx).map_err(err("load device loss"))?
+                (self.ctx.load_module(ptx).map_err(err("load device loss"))?, None)
             };
             let kernel = module.load_function("m1_loss").map_err(err("m1_loss"))?;
             let witness = module.load_function("m1_math_witness").map_err(err("m1_math_witness"))?;
@@ -164,6 +184,8 @@ impl BatchedDeviceV2 {
                 witness,
                 program_sha256,
                 ptx_sha256,
+                nvrtc_build,
+                cubin_sha256,
                 proof: None,
                 rows_cap: 0,
                 selected: s.alloc_zeros::<i32>(1).map_err(err("alloc"))?,

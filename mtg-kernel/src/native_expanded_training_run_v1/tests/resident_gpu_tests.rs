@@ -134,9 +134,9 @@ fn timing_key(key: &str) -> bool {
 // 1. merged attempt view: an iteration's attempts merge under `attempt-N`,
 //    the highest attempt's copy winning (a resumed iteration may reuse an
 //    earlier attempt's collection);
-// 2. the run directory, in its plain and canonical (`\\?\`) forms, and
-//    JSON-escaped inside binary records, becomes `<RUN>`; attempt numbers
-//    become `attempt-N` (in names and contents);
+// 2. the run directory, in its plain and canonical (`\\?\`) forms, becomes
+//    `<RUN>` inside JSON string fields; attempt numbers become `attempt-N`
+//    (in names, and in the contents of JSON and other text records);
 // 3. any 64-hex string that is the sha256 of a file in the run (a pin's
 //    digest, or a loose field such as `output_identity.checkpoint_sha256`)
 //    becomes `<FILE:normalized name>`: such digests differ only through
@@ -147,9 +147,34 @@ fn timing_key(key: &str) -> bool {
 //    files carrying the same specs are compared;
 // 5. timing members are dropped; `run.lock`, staging files and the driver's
 //    `restarts.log` (written only after a restart) are left out.
-// Tensor bytes inside checkpoint containers are never altered.
+// No byte of a binary record is rewritten (M1 exit review, finding 4). A v2
+// checkpoint container (`checkpoint_container_v1`) is split by its layout:
+// its JSON document is normalized as JSON (rules 2 to 5, on its fields
+// only), and its header constants, section table and tensor data are
+// compared exactly, as entries of their own (`KEY#head`, `KEY#table`,
+// `KEY#tensors`). Any other binary record is compared exactly.
 //
 // CPU-vs-GPU identity never uses this comparator: see `raw_identity_v1`.
+
+/// A v2 checkpoint container's parts by its layout: the constant header
+/// (magic, version, reserved), the JSON document, the section table, and the
+/// tensor data from the data start (the first multiple of 256 at or after
+/// the table's end; the padding before it must be zeros). None for any other
+/// bytes.
+fn container_parts_v1(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8])> {
+    if bytes.len() < 32 || &bytes[..8] != b"MTGCKPT\0" {
+        return None;
+    }
+    let document_length = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().ok()?)).ok()?;
+    let table_length = usize::try_from(u64::from_le_bytes(bytes[24..32].try_into().ok()?)).ok()?;
+    let document_end = 32usize.checked_add(document_length)?;
+    let table_end = document_end.checked_add(table_length)?;
+    let data_start = table_end.div_ceil(256).checked_mul(256)?;
+    if data_start > bytes.len() || bytes[table_end..data_start].iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some((&bytes[..16], &bytes[32..document_end], &bytes[document_end..table_end], &bytes[data_start..]))
+}
 
 fn normalize_json(value: &mut Value, runs: &[String], files: &BTreeMap<String, String>) {
     match value {
@@ -179,24 +204,6 @@ fn normalize_json(value: &mut Value, runs: &[String], files: &BTreeMap<String, S
         Value::Array(items) => items.iter_mut().for_each(|item| normalize_json(item, runs, files)),
         _ => {}
     }
-}
-
-fn replace_bytes(bytes: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
-    if from.is_empty() || bytes.len() < from.len() {
-        return bytes;
-    }
-    let mut next = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(from) {
-            next.extend_from_slice(to);
-            i += from.len();
-        } else {
-            next.push(bytes[i]);
-            i += 1;
-        }
-    }
-    next
 }
 
 /// The recovery comparator's view of a run directory (see above). Returns the
@@ -238,9 +245,21 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
     }
     let mut out = BTreeMap::new();
     for (key, (_, path)) in chosen {
-        let bytes = replace_attempt_numbers(&all[&path]);
-        let parsed = if key.ends_with(".json") {
-            serde_json::from_slice::<Value>(&bytes).ok()
+        let raw = &all[&path];
+        // The v2 checkpoint container (named .json): its document as JSON;
+        // its header constants, table and tensors exactly (see above).
+        if let Some((head, document, table, data)) = container_parts_v1(raw) {
+            let mut value: Value = serde_json::from_slice(&replace_attempt_numbers(document)).unwrap();
+            normalize_json(&mut value, &runs, &files);
+            out.insert(format!("{key}#head"), head.to_vec());
+            out.insert(format!("{key}#table"), table.to_vec());
+            out.insert(format!("{key}#tensors"), data.to_vec());
+            out.insert(key, serde_json::to_vec(&value).unwrap());
+            continue;
+        }
+        let text = std::str::from_utf8(raw).is_ok_and(|t| !t.contains('\0'));
+        let parsed = if key.ends_with(".json") && text {
+            serde_json::from_slice::<Value>(&replace_attempt_numbers(raw)).ok()
         } else {
             None
         };
@@ -249,20 +268,10 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
                 normalize_json(&mut value, &runs, &files);
                 serde_json::to_vec(&value).unwrap()
             }
-            None => {
-                // Binary records (the v2 checkpoint container, named .json):
-                // the same run-path (plain and JSON-escaped) and file-digest
-                // normalization on their bytes; tensor bytes are untouched.
-                let mut bytes = bytes;
-                for run in &runs {
-                    bytes = replace_bytes(bytes, run.as_bytes(), b"<RUN>");
-                    bytes = replace_bytes(bytes, run.replace('\\', "\\\\").as_bytes(), b"<RUN>");
-                }
-                for (sha, name) in &files {
-                    bytes = replace_bytes(bytes, sha.as_bytes(), format!("<FILE:{name}>").as_bytes());
-                }
-                bytes
-            }
+            // Other text records: attempt numbers only.
+            None if text => replace_attempt_numbers(raw),
+            // Other binary records: exactly as written.
+            None => raw.clone(),
         };
         out.insert(key, bytes);
     }
@@ -489,7 +498,7 @@ fn m1_resident_in_process_matrix() {
     };
 
     // ---- B: the resident GPU runs, uninterrupted.
-    crate::gpu_exact_v1::install_batched_v2_resident(ordinal_v1()).unwrap();
+    crate::gpu_exact_v1::install_batched_v2_resident(ordinal_v1(), None).unwrap();
     let mut gpu_references = BTreeMap::new();
     for (name, run) in [("net8", &config), ("wide", &wide), ("record-v2", &record_v2)] {
         let (cpu_dir, cpu_identity, _) = normalized_reference(name);
@@ -556,9 +565,13 @@ fn m1_resident_in_process_matrix() {
         files.into_iter().map(|(_, name)| name).collect()
     };
     // Negative checks: the recovery comparator still fails one altered byte
-    // (a checkpoint's tensor bytes; a trajectory), each on a copy of the
-    // uninterrupted GPU run at the run path.
-    for (what, pick, from_end) in [("checkpoint tensor byte", "checkpoint.json", 1000usize), ("trajectory byte", "episode-0000.json", 50)] {
+    // (a checkpoint's tensor bytes; a trajectory's content), each on a copy
+    // of the uninterrupted GPU run at the run path. The altered file itself
+    // must be reported, not only the files that pin its digest.
+    for (what, pick, from_end) in [
+        ("checkpoint tensor byte", "checkpoint.json", Some(1000usize)),
+        ("trajectory byte", "episode-0000.json", None),
+    ] {
         let _ = fs::remove_dir_all(&directory);
         let (gpu_dir, _, _) = &gpu_references["net8"];
         copy_tree_v1(gpu_dir, &directory);
@@ -568,14 +581,21 @@ fn m1_resident_in_process_matrix() {
             .max()
             .unwrap();
         let mut bytes = fs::read(directory.join(&target)).unwrap();
-        let at = bytes.len() - from_end;
+        // The checkpoint: a tensor byte near its end. The trajectory: its
+        // middle byte, inside the compared episode content.
+        let at = from_end.map_or(bytes.len() / 2, |back| bytes.len() - back);
         bytes[at] ^= 1;
         fs::write(directory.join(&target), &bytes).unwrap();
         let (files, _) = normalized_run_v1(&directory);
         let differences = run_differences_v1(&gpu_files, &files);
+        let key = String::from_utf8(replace_attempt_numbers(target.to_string_lossy().as_bytes())).unwrap();
+        let altered_reported = differences
+            .iter()
+            .any(|d| *d == format!("differs {key}") || d.starts_with(&format!("differs {key}#")));
         matrix.row(
-            json!({"case": format!("C negative {what}"), "altered": target.to_string_lossy(), "differences": differences}),
-            !differences.is_empty(),
+            json!({"case": format!("C negative {what}"), "altered": target.to_string_lossy(), "altered_key": key,
+                "byte": at, "altered_file_reported": altered_reported, "differences": differences}),
+            altered_reported,
         );
         let _ = fs::remove_dir_all(&directory);
     }
@@ -683,16 +703,32 @@ fn m1_resident_in_process_matrix() {
                 "seconds": started.elapsed().as_secs_f64()}),
             reloaded && differences.is_empty() && final_identity(&result) == gpu_identity,
         );
+        // Another lineage, alone: a run stopped before its first promotion
+        // leaves the resident copy as that run's step-0 predecessor (bits,
+        // state and Adam step); the same config, run again under a test
+        // lineage salt, then differs from it in the lineage only.
         let other = resident_config_v1("m1-other-lineage", 2);
         let _ = fs::remove_dir_all(&other.output_directory);
+        batched_v2::set_fault_for_test(Some("fail-before-promotion@0"));
+        let stopped = run_native_expanded_training_v1(&other, None);
+        let stopped_fired = batched_v2::fault_fired_for_test();
+        batched_v2::set_fault_for_test(None);
+        let _ = fs::remove_dir_all(&other.output_directory);
+        batched_v2::set_lineage_salt_for_test(Some("m1-other-lineage"));
         let before = take_log();
-        run_native_expanded_training_v1(&other, None).unwrap();
+        let rerun = run_native_expanded_training_v1(&other, None);
         let after = take_log();
-        let reloaded = after.reloads.get("token").copied().unwrap_or(0) > before.reloads.get("token").copied().unwrap_or(0);
+        batched_v2::set_lineage_salt_for_test(None);
+        let delta = log_delta(&before, &after);
+        // One reload in the whole run, by reason `token` (no `bits`, `width`
+        // or `device-witness` reload): the lineage alone forced it.
+        let token_only = delta["reloads"] == json!({"token": 1});
+        let stopped_ok = stopped.is_err() && stopped_fired;
         matrix.row(
-            json!({"case": "F resident of another lineage", "reloaded_on_token": reloaded,
-                "resident": log_delta(&before, &after)}),
-            reloaded,
+            json!({"case": "F resident of another lineage (lineage alone differs)",
+                "stopped_before_promotion": stopped_ok, "rerun_ok": rerun.is_ok(),
+                "reloaded_on_token_only": token_only, "resident": delta}),
+            stopped_ok && rerun.is_ok() && token_only,
         );
         let _ = fs::remove_dir_all(&other.output_directory);
     }
@@ -706,6 +742,10 @@ fn m1_resident_in_process_matrix() {
         ("K cubin code", "MTG_GPU_BATCHED_CODE", "cubin", true),
     ] {
         std::env::set_var(env_name, env_value);
+        // The CUBIN rows qualify: an unapproved tuple loads and is recorded
+        // (a `cubin-qualification` event) for the lead's approval; outside
+        // tests, cubin mode loads approved tuples only.
+        batched_v2::set_cubin_qualify_for_test(rebuild);
         if rebuild {
             batched_v2::mark_lost_for_test("code path change");
         }
@@ -735,6 +775,7 @@ fn m1_resident_in_process_matrix() {
             let _ = fs::remove_dir_all(&run.output_directory);
         }
         std::env::remove_var(env_name);
+        batched_v2::set_cubin_qualify_for_test(false);
         if rebuild {
             batched_v2::mark_lost_for_test("code path change back");
         }
@@ -760,8 +801,18 @@ fn m1_resident_in_process_matrix() {
         let again = run_native_expanded_training_v1(&config, None);
         let (files, incomplete) = normalized_run_v1(&directory);
         // Only completed attempts survive normalization: what is left must
-        // be the uninterrupted run's bytes, iteration 0 included.
-        let prefix_ok = !files.is_empty()
+        // be the uninterrupted run's bytes, and every file of the completed
+        // prefix (iteration 0, the update before the fault) must be there.
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefix = format!("iterations{sep}000000{sep}");
+        let prefix_keys: Vec<&String> = gpu_files.keys().filter(|key| key.starts_with(&prefix)).collect();
+        let prefix_missing: Vec<&String> = prefix_keys
+            .iter()
+            .copied()
+            .filter(|key| files.get(*key) != gpu_files.get(*key))
+            .collect();
+        let prefix_ok = !prefix_keys.is_empty()
+            && prefix_missing.is_empty()
             && files.keys().any(|key| key.contains("complete.json"))
             && files.iter().all(|(key, bytes)| gpu_files.get(key) == Some(bytes));
         let ok = fired
@@ -771,6 +822,7 @@ fn m1_resident_in_process_matrix() {
         matrix.row(
             json!({"case": "S sticky trap-compute@1 fails closed in process", "fired": fired,
                 "first_error": first.err(), "second_error": again.err(), "durable_prefix_equal": prefix_ok,
+                "prefix_files": prefix_keys.len(), "prefix_missing": prefix_missing,
                 "incomplete_attempts": incomplete}),
             ok,
         );
@@ -834,7 +886,7 @@ fn m1_resident_child_run() {
     let path = PathBuf::from(std::env::var_os("MTG_M1_CONFIG").expect("MTG_M1_CONFIG"));
     let config: NativeExpandedTrainingRunV1 = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     if let Some(ordinal) = std::env::var("MTG_M1_GPU").ok().and_then(|v| v.parse().ok()) {
-        crate::gpu_exact_v1::install_batched_v2_resident(ordinal).unwrap();
+        crate::gpu_exact_v1::install_batched_v2_resident(ordinal, None).unwrap();
     }
     let result = run_native_expanded_training_v1(&config, None).unwrap();
     println!("M1_CHILD_RESULT {}", json!({"identity": final_identity(&result).0,

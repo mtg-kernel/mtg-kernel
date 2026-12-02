@@ -792,10 +792,13 @@ pub(super) fn execute_w_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
         episodes.len(),
         groups.len()
     );
+    // E4 M1: the resident update's lease, held until this update returns.
     #[cfg(feature = "gpu-exact-v1")]
-    if backward_execution.is_fixed_tree_v1() {
-        super::begin_resident_update_v1(&source, state.adam_step_v1(), &before)?;
-    }
+    let _resident_lease = if backward_execution.is_fixed_tree_v1() {
+        super::begin_resident_update_v1(&source, state.adam_step_v1(), &before)?
+    } else {
+        None
+    };
     let learner_started = std::time::Instant::now();
     let learner_workers = preparation_workers.unwrap_or(1);
     let step = if backward_execution.is_fixed_tree_v1() {
@@ -926,7 +929,17 @@ pub(super) fn execute_w_update_v1(inputs: WUpdateInputsV1) -> Result<Value, Stri
     #[cfg(feature = "gpu-exact-v1")]
     if backward_execution.is_fixed_tree_v1() {
         super::resident_commit_point_v1("before-promotion")?;
-        super::promote_resident_v1(&state.tensors_dims_v1().map_err(err)?, &after);
+        if crate::gpu_exact_v1::batched_v2::resident_installed() {
+            // As the narrow executor: promotion checks the device candidate
+            // against the state decoded fresh from the committed container,
+            // read back from disk, whose digest must be this update's.
+            let (restored, restored_sha256) = decode_pinned_w_state_v1(&container, true)?;
+            ensure(
+                restored_sha256 == after,
+                "the committed wide container decodes to another state",
+            )?;
+            super::promote_resident_v1(&restored.tensors_dims_v1().map_err(err)?, &after);
+        }
         super::resident_commit_point_v1("after-marker")?;
     }
     Ok(result)

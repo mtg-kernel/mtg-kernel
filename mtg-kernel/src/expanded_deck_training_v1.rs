@@ -6011,10 +6011,13 @@ fn execute_update_inner_v1(
             },
         );
     }
+    // E4 M1: the resident update's lease, held until this update returns.
     #[cfg(feature = "gpu-exact-v1")]
-    if backward_execution.is_fixed_tree_v1() {
-        begin_resident_update_v1(&source, state.adam_step_v1(), &before)?;
-    }
+    let _resident_lease = if backward_execution.is_fixed_tree_v1() {
+        begin_resident_update_v1(&source, state.adam_step_v1(), &before)?
+    } else {
+        None
+    };
     let learner_started = std::time::Instant::now();
     // In-memory diagnostics are opt-in and never enter model/checkpoint bits.
     let profile_gae = std::env::var_os("MTG_KERNEL_PROFILE_GAE_V1").is_some();
@@ -6876,17 +6879,19 @@ fn execute_update_inner_v1(
 // ------------------------------------------------ resident GPU update (E4 M1)
 
 /// Names the host's predecessor to the resident batched device before an
-/// arithmetic-v2 update (`--gpu-batched-v2-resident`). Execution only: no
-/// receipt, checkpoint or update record changes.
+/// arithmetic-v2 update (`--gpu-batched-v2-resident`), and returns the
+/// update's lease (None without the resident device): the caller holds it
+/// until the update returns, and a second concurrent update is refused.
+/// Execution only: no checkpoint, committed record or run identity changes.
 #[cfg(feature = "gpu-exact-v1")]
 pub(crate) fn begin_resident_update_v1(
     source: &ExpandedModelSourceV1,
     adam_step: u64,
     state_sha256: &str,
-) -> Result<(), String> {
+) -> Result<Option<crate::gpu_exact_v1::batched_v2::ResidentLeaseV1>, String> {
     use crate::gpu_exact_v1::batched_v2;
     if !batched_v2::resident_installed() {
-        return Ok(());
+        return Ok(None);
     }
     let wide = source
         .w_learner
@@ -6903,6 +6908,7 @@ pub(crate) fn begin_resident_update_v1(
         adam_step,
         state_sha256: state_sha256.to_owned(),
     })
+    .map(Some)
 }
 
 /// A commit point of a resident update, where the fault cases

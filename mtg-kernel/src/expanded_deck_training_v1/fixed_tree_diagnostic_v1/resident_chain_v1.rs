@@ -266,13 +266,16 @@ where
                 None => process_cpus.clone(),
             };
             let counters_before = counters();
-            if gpu {
-                batched_v2::begin_update_v1(batched_v2::ExpectedPredecessorV2 {
+            // The GPU arm's lease, held until this arm's promotion returns.
+            let _lease = if gpu {
+                Some(batched_v2::begin_update_v1(batched_v2::ExpectedPredecessorV2 {
                     lineage_sha256: lineage.clone(),
                     adam_step: current.adam_step_dims_v1(),
                     state_sha256: before.clone(),
-                })?;
-            }
+                })?)
+            } else {
+                None
+            };
             let mode = if gpu { ModeV1::BatchedGpu } else { ModeV1::FixedTree };
             let (result, successor, seconds, capture) = step_v1(
                 mode,

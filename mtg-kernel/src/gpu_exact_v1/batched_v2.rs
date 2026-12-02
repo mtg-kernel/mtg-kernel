@@ -53,7 +53,7 @@ pub(crate) use device_loss::{loss_placement_v1, DeviceChunkV2, DeviceLossInputsV
 #[cfg(test)]
 pub(crate) use resident::{
     alter_resident_for_test, fault_fired_for_test, log_for_test, mark_lost_for_test, set_fault_for_test,
-    ResidentLogV2,
+    set_lineage_salt_for_test, ResidentLogV2,
 };
 
 /// The resident log a pending rebuild carries (tests).
@@ -68,6 +68,7 @@ fn carried_log_v1() -> Option<resident::ResidentLogV2> {
 pub(crate) use resident::{
     begin_update_v1, event as resident_event_v1, fault_v1, install_resident, invalidate_v1,
     lineage_sha256_v1, promote_v1, resident_installed, resident_record_v1, ExpectedPredecessorV2,
+    ResidentLeaseV1,
 };
 
 /// Rows per leaf: the arithmetic-v2 contract's constant.
@@ -261,6 +262,8 @@ struct ProgramV2 {
     /// The loaded SASS image's SHA-256 (cubin mode).
     cubin_sha256: Option<String>,
     load_seconds: f64,
+    /// The NVRTC build that compiled it (`nvrtc_build_v1`).
+    nvrtc_build: String,
 }
 
 /// The device-code path (`MTG_GPU_BATCHED_CODE`): `ptx` (default, M0) or
@@ -271,6 +274,82 @@ pub(crate) fn code_mode_v1() -> Result<&'static str, String> {
         Ok("cubin") => Ok("cubin"),
         Ok(other) => Err(format!("MTG_GPU_BATCHED_CODE must be ptx or cubin, not {other}")),
     }
+}
+
+/// The NVRTC build that wrote a PTX text, from its header (`Compiler Build
+/// ID: …` and `Cuda compilation tools, release …, V…`): the full version,
+/// which `nvrtcVersion`'s major and minor cannot tell apart.
+pub(crate) fn nvrtc_build_v1(ptx: &str) -> String {
+    let parts: Vec<&str> = ptx
+        .lines()
+        .take(24)
+        .map(|line| line.trim_start_matches('/').trim())
+        .filter(|line| line.starts_with("Compiler Build ID:") || line.starts_with("Cuda compilation tools"))
+        .collect();
+    if parts.is_empty() {
+        "unknown".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+/// One qualified CUBIN (lead ruling for the M1 exit): the program, on this
+/// device architecture, driver and NVRTC build, gives this CUBIN.
+#[allow(dead_code)] // built only by the approved table, once tuples are pinned
+pub(crate) struct ApprovedCubinV1 {
+    pub(crate) what: &'static str,
+    pub(crate) arch: &'static str,
+    pub(crate) driver_version: i32,
+    pub(crate) nvrtc_build: &'static str,
+    pub(crate) program_sha256: &'static str,
+    pub(crate) cubin_sha256: &'static str,
+}
+
+/// The approved CUBIN tuples. Empty until the lead approves the tuples of a
+/// qualification run (the matrix's K rows record them): until then cubin
+/// mode refuses every image. The default PTX mode does not use this table.
+pub(crate) const APPROVED_CUBINS_V1: &[ApprovedCubinV1] = &[];
+
+/// Tests: the qualification rows load unapproved tuples and record them.
+#[cfg(test)]
+static CUBIN_QUALIFY_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: lets unapproved CUBIN tuples load, each recorded (`on`), or not.
+#[cfg(test)]
+pub(crate) fn set_cubin_qualify_for_test(on: bool) {
+    CUBIN_QUALIFY_FOR_TEST.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Refuses a CUBIN whose (architecture, driver, NVRTC build, program,
+/// CUBIN) tuple is not approved: only qualified tuples load.
+pub(crate) fn check_cubin_v1(
+    what: &str,
+    program_sha256: &str,
+    cc: (i32, i32),
+    nvrtc_build: &str,
+    driver_version: i32,
+    cubin_sha256: &str,
+) -> Result<(), String> {
+    let arch = format!("sm_{}{}", cc.0, cc.1);
+    let approved = APPROVED_CUBINS_V1.iter().any(|a| {
+        a.what == what
+            && a.arch == arch
+            && a.driver_version == driver_version
+            && a.nvrtc_build == nvrtc_build
+            && a.program_sha256 == program_sha256
+            && a.cubin_sha256 == cubin_sha256
+    });
+    if approved {
+        return Ok(());
+    }
+    let tuple = serde_json::json!({"what": what, "arch": arch, "driver_version": driver_version,
+        "nvrtc_build": nvrtc_build, "program_sha256": program_sha256, "cubin_sha256": cubin_sha256});
+    #[cfg(test)]
+    if CUBIN_QUALIFY_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+        resident::event("cubin-qualification", serde_json::json!({"tuple": tuple}));
+        return Ok(());
+    }
+    Err(format!("MTG_GPU_BATCHED_CODE=cubin: this CUBIN tuple is not approved: {tuple}"))
 }
 
 /// NVRTC straight to the SASS of `cc` (a CUBIN), with `options` after the
@@ -320,6 +399,7 @@ fn compile_program(
     hidden: usize,
     emb: usize,
     cc: (i32, i32),
+    driver_version: i32,
 ) -> Result<ProgramV2, String> {
     let started = Instant::now();
     let source = format!("#define HD {hidden}\n#define EMB_DIM {emb}\n{SOURCE}");
@@ -342,12 +422,22 @@ fn compile_program(
         },
     )
     .map_err(|e| format!("batched v2 NVRTC (hidden {hidden}): {e:?}"))?;
-    let ptx_sha256 = hex(&Sha256::digest(ptx.to_src().as_bytes()));
+    let ptx_src = ptx.to_src();
+    let ptx_sha256 = hex(&Sha256::digest(ptx_src.as_bytes()));
+    let nvrtc_build = nvrtc_build_v1(&ptx_src);
     let code = code_mode_v1()?;
     let compiled_at = started.elapsed().as_secs_f64();
     let (module, cubin_sha256, compile_seconds) = if code == "cubin" {
         let image = nvrtc_cubin_v1(&source, "mtg_gpu_batched_v2.cu", cc, &COMPILE_OPTIONS)?;
         let cubin_sha256 = hex(&Sha256::digest(&image));
+        check_cubin_v1(
+            &format!("learner hidden {hidden}"),
+            &program_sha256,
+            cc,
+            &nvrtc_build,
+            driver_version,
+            &cubin_sha256,
+        )?;
         let compile_seconds = started.elapsed().as_secs_f64();
         (ctx.load_module(cudarc::nvrtc::Ptx::from_binary(image)).map_err(err("load cubin"))?, Some(cubin_sha256), compile_seconds)
     } else {
@@ -388,6 +478,7 @@ fn compile_program(
         code,
         cubin_sha256,
         load_seconds,
+        nvrtc_build,
     })
 }
 
@@ -1467,6 +1558,7 @@ pub fn receipt() -> Option<serde_json::Value> {
             "hidden": p.hidden, "embedding": p.emb, "program_sha256": p.program_sha256,
             "ptx_sha256": p.ptx_sha256, "compile_seconds": p.compile_seconds,
             "code": p.code, "cubin_sha256": p.cubin_sha256, "load_seconds": p.load_seconds,
+            "nvrtc_build": p.nvrtc_build,
         })).collect::<Vec<_>>(),
         "activation": if device.activation == 3 { "fast-exact-tanh" } else { "binary64-portable-tanh" },
         "tanh_proof": device.tanh_proof,
@@ -1587,7 +1679,7 @@ impl BatchedDeviceV2 {
         if let Some(index) = self.programs.iter().position(|p| p.hidden == hidden && p.emb == emb) {
             return Ok(index);
         }
-        let program = compile_program(&self.ctx, hidden, emb, self.compute_capability)?;
+        let program = compile_program(&self.ctx, hidden, emb, self.compute_capability, self.driver_version)?;
         if self.tanh_proof.is_none() {
             self.tanh_proof = Some(self.prove_tanh(&program)?);
         }

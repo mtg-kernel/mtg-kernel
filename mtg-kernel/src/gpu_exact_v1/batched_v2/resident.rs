@@ -9,31 +9,50 @@
 //! that token and its recorded host bits equal the host predecessor bit for
 //! bit; anything else reloads from the host (counted by reason).
 //!
+//! **One update in flight.** `begin_update_v1` gives the calling thread a
+//! lease and refuses a second caller while one is held. The resident state
+//! check, Adam's candidate, the download witness and promotion each refuse a
+//! thread that does not hold the lease, so no other update can replace the
+//! predecessor, the gradient roots or the candidate between the backward
+//! pass, Adam and promotion. The caller holds the lease until its update
+//! returns.
+//!
 //! **Candidate isolation.** Adam writes the candidate into a buffer of its
 //! own. The resident copy changes only at promotion (`promote_v1`), which the
-//! caller runs after the durable commit marker. Promotion checks that the
-//! device candidate is the committed state (64-bit witnesses of all three
-//! sections against the host's committed tensors), then swaps the buffers
-//! and sets the new token.
+//! caller runs after the durable commit marker, with the state it read back
+//! from the committed checkpoint. Promotion compares 64-bit witnesses of the
+//! device candidate's three sections with those of the committed tensors,
+//! then swaps the buffers and sets the new token.
+//!
+//! **The witnesses detect corruption; they are not a proof of equality.**
+//! Each is a 64-bit sum over one section, so a mismatch shows an altered or
+//! misplaced buffer, but equal witnesses do not prove equal bytes. Exactness
+//! rests on the committed-bytes comparisons (CPU v2 against the resident
+//! GPU: checkpoint, state and logits digests), never on a witness. Witnesses
+//! run after every upload (before first use), before every reuse, after the
+//! candidate download and at promotion.
 //!
 //! **Invalidation.** A device error, an allocation failure, a failed
 //! witness or a failed validation drops the resident copy and the candidate
 //! (`invalidate_v1`): the next update reloads from the host's durable
-//! checkpoint. A device error also marks the device lost, and the next use
-//! rebuilds it (every buffer, stream and the context released, then opened
-//! again). Nothing is retried in place.
+//! checkpoint. A device error, during promotion too, also marks the device
+//! lost, and the next use rebuilds it (every buffer, stream and the context
+//! released, then opened again). Nothing is retried in place.
 //!
 //! **Records.** Resident-execution events go to stderr
 //! (`BATCHED_V2_RESIDENT {json}`) and, when `MTG_GPU_BATCHED_RESIDENT_LOG`
-//! names a file, to that JSON-lines file. They never enter a receipt or a
-//! pinned file.
+//! names a file, to that JSON-lines file. The install checks the file
+//! against the run root and refuses a path under it. The records never enter
+//! a checkpoint, a committed record or the run identity.
 //!
-//! **Fault cases** (builds with `gpu-exact-fault-injection-v1` only):
+//! **Fault cases** (tests and builds with `gpu-exact-fault-injection-v1`
+//! only; other builds compile no trap kernel):
 //! `MTG_KERNEL_GPU_BATCHED_FAULT=SITE@STEP` makes SITE fail once in this
 //! process, at the update whose predecessor Adam step is STEP. Sites here:
 //! `trap-compute`, `trap-copy` (a device trap on that stream, reported at a
 //! later synchronization), `oom` (a real oversized allocation at the
-//! residency check), `witness` (one bit of the downloaded candidate altered),
+//! residency check), `upload` (one bit of the freshly uploaded state altered
+//! on the device), `witness` (one bit of the downloaded candidate altered),
 //! `reset` (the device rebuilt before the update). The step and the update
 //! executor add `validation`, `fail-before-marker`, `fail-before-promotion`,
 //! `exit-before-marker`, `exit-before-promotion` and `exit-after-marker`.
@@ -41,9 +60,28 @@
 use super::*;
 use cudarc::nvrtc::compile_ptx_with_opts as compile_aux_ptx;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const AUX_SOURCE: &str = include_str!("resident_v2.cu");
+/// The fault cases' trap kernel. Its text follows `AUX_SOURCE`, and only
+/// builds with the fault cases compile it into the helper program.
+#[cfg(any(test, feature = "gpu-exact-fault-injection-v1"))]
+const AUX_TRAP_SOURCE: &str = include_str!("resident_trap_v2.cu");
+
+/// The helper program's source: the witness kernel, and in builds with the
+/// fault cases the trap kernel (together, the M1 r1 helper text).
+#[cfg(any(test, feature = "gpu-exact-fault-injection-v1"))]
+fn aux_source() -> String {
+    format!("{AUX_SOURCE}{AUX_TRAP_SOURCE}")
+}
+
+/// The helper program's source: the witness kernel only (no trap kernel
+/// outside builds with the fault cases).
+#[cfg(not(any(test, feature = "gpu-exact-fault-injection-v1")))]
+fn aux_source() -> String {
+    AUX_SOURCE.to_owned()
+}
 const AUX_PROGRAM: &str = "mtg-kernel-gpu-batched-v2-resident/m1-r1";
 const TOKEN_DOMAIN: &str = "mtg-kernel-batched-v2-predecessor-token/v1";
 const CONTRACT_DOMAIN: &str = "mtg-kernel-batched-v2-arithmetic-contract/v1";
@@ -86,16 +124,25 @@ pub(crate) struct ResidentLogV2 {
     pub(crate) rebuilds: u64,
     pub(crate) download_witnesses: u64,
     pub(crate) promotion_witnesses: u64,
+    /// Upload witnesses: the device copy checked right after each reload.
+    pub(crate) upload_witnesses: u64,
+    /// Device-to-host bytes of the downloaded candidates (θ, m and v).
+    pub(crate) candidate_download_bytes: u64,
+    /// Device-to-host bytes of witness results (24 per check).
+    pub(crate) witness_download_bytes: u64,
     pub(crate) faults_fired: Vec<String>,
 }
 
 /// The device side of the resident helpers: one small program.
 pub(super) struct AuxV2 {
     witness: CudaFunction,
+    #[cfg(any(test, feature = "gpu-exact-fault-injection-v1"))]
     trap: CudaFunction,
     out: CudaSlice<u64>,
     program_sha256: String,
     ptx_sha256: String,
+    nvrtc_build: String,
+    cubin_sha256: Option<String>,
 }
 
 /// Resident mode's state on the device object.
@@ -128,6 +175,70 @@ impl ResidentModeV2 {
 
     pub(super) fn restore(&mut self, expected: Option<ExpectedPredecessorV2>) {
         self.expected = expected;
+    }
+}
+
+// ------------------------------------------------------------ one update in flight
+
+/// The resident update in flight, if any: the thread that began it and its
+/// lease's serial. The device mutex is released between the backward pass,
+/// Adam and promotion, so this, not that mutex, keeps a second update out.
+static IN_FLIGHT: Mutex<Option<InFlightV2>> = Mutex::new(None);
+static LEASE_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlightV2 {
+    thread: std::thread::ThreadId,
+    serial: u64,
+}
+
+/// A resident update's lease, from `begin_update_v1` until the update
+/// returns (after promotion, or on any failure). Dropping it ends the update
+/// in flight; the caller keeps it for the whole update.
+#[must_use = "dropping the lease ends the resident update in flight"]
+#[derive(Debug)]
+pub(crate) struct ResidentLeaseV1 {
+    serial: u64,
+}
+
+impl Drop for ResidentLeaseV1 {
+    fn drop(&mut self) {
+        let mut slot = IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|held| held.serial == self.serial) {
+            *slot = None;
+        }
+    }
+}
+
+/// Makes the calling thread's update the one in flight, or refuses: while a
+/// lease is held, a second caller (on any thread) is refused, not queued.
+fn acquire_lease_v1() -> Result<ResidentLeaseV1, String> {
+    let mut slot = IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(held) = slot.as_ref() {
+        return Err(format!(
+            "a resident update is already in flight (lease {}); a second concurrent update is refused",
+            held.serial
+        ));
+    }
+    let serial = LEASE_SERIAL.fetch_add(1, Ordering::SeqCst) + 1;
+    *slot = Some(InFlightV2 {
+        thread: std::thread::current().id(),
+        serial,
+    });
+    Ok(ResidentLeaseV1 { serial })
+}
+
+/// Refuses a resident step (`what`) on a thread that does not hold the
+/// update in flight.
+fn check_owner_v1(what: &str) -> Result<(), String> {
+    let slot = IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
+    match slot.as_ref() {
+        Some(held) if held.thread == std::thread::current().id() => Ok(()),
+        Some(held) => Err(format!(
+            "{what}: the resident update in flight (lease {}) belongs to another thread",
+            held.serial
+        )),
+        None => Err(format!("{what}: no resident update is in flight (begin_update_v1)")),
     }
 }
 
@@ -266,7 +377,11 @@ fn fault_held(device: &mut BatchedDeviceV2, site: &str) -> bool {
 
 // ------------------------------------------------------------ records
 
-/// One resident event: stderr, and the JSON-lines log when one is named.
+/// The resident log file the install accepted (`install_resident`): outside
+/// the run root it was given. Until then, events go to stderr only.
+static RESIDENT_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// One resident event: stderr, and the accepted JSON-lines log, if any.
 pub(crate) fn event(kind: &str, fields: serde_json::Value) {
     let mut record = serde_json::json!({"event": kind});
     if let (Some(target), serde_json::Value::Object(extra)) = (record.as_object_mut(), fields) {
@@ -274,12 +389,53 @@ pub(crate) fn event(kind: &str, fields: serde_json::Value) {
     }
     let line = record.to_string();
     eprintln!("BATCHED_V2_RESIDENT {line}");
-    if let Some(path) = std::env::var_os("MTG_GPU_BATCHED_RESIDENT_LOG") {
+    let path = RESIDENT_LOG.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(path) = path {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{line}");
         }
     }
+}
+
+/// `path` as an absolute path whose longest existing ancestor is
+/// canonicalized, so two paths compare by what they name even when the file
+/// or the run root does not exist yet.
+fn absolute_v1(path: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            let mut out = canonical;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Ok(out);
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return Ok(absolute.clone()),
+        }
+    }
+}
+
+/// The resident log `log`, refused when it lies under the run root `root`:
+/// the run tree holds only the run's own records.
+fn resident_log_outside_v1(log: &Path, root: &Path) -> Result<PathBuf, String> {
+    let log = absolute_v1(log)?;
+    let root = absolute_v1(root)?;
+    if log.starts_with(&root) {
+        return Err(format!(
+            "MTG_GPU_BATCHED_RESIDENT_LOG {} lies under the run root {}; the resident log must be outside the run tree",
+            log.display(),
+            root.display()
+        ));
+    }
+    Ok(log)
 }
 
 // ------------------------------------------------------------ witnesses
@@ -364,16 +520,17 @@ impl BatchedDeviceV2 {
             let arch: &'static str = Box::leak(
                 format!("compute_{}{}", self.compute_capability.0, self.compute_capability.1).into_boxed_str(),
             );
+            let source = aux_source();
             let options: Vec<String> = COMPILE_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
             let mut h = Sha256::new();
             h.update(AUX_PROGRAM.as_bytes());
-            h.update(AUX_SOURCE.as_bytes());
+            h.update(source.as_bytes());
             for option in &options {
                 h.update(option.as_bytes());
             }
             let program_sha256 = hex(&h.finalize());
             let ptx = compile_aux_ptx(
-                AUX_SOURCE,
+                &source,
                 CompileOptions {
                     arch: Some(arch),
                     options,
@@ -382,23 +539,43 @@ impl BatchedDeviceV2 {
                 },
             )
             .map_err(|e| format!("resident helper NVRTC: {e:?}"))?;
-            let ptx_sha256 = hex(&Sha256::digest(ptx.to_src().as_bytes()));
-            let module = if code_mode_v1()? == "cubin" {
-                let image = nvrtc_cubin_v1(AUX_SOURCE, "mtg_gpu_batched_v2_resident.cu", self.compute_capability, &COMPILE_OPTIONS)?;
-                event("helper-cubin", serde_json::json!({"cubin_sha256": hex(&Sha256::digest(&image))}));
-                self.ctx.load_module(cudarc::nvrtc::Ptx::from_binary(image)).map_err(err("load resident cubin"))?
+            let ptx_src = ptx.to_src();
+            let ptx_sha256 = hex(&Sha256::digest(ptx_src.as_bytes()));
+            let nvrtc_build = nvrtc_build_v1(&ptx_src);
+            let (module, cubin_sha256) = if code_mode_v1()? == "cubin" {
+                let image = nvrtc_cubin_v1(&source, "mtg_gpu_batched_v2_resident.cu", self.compute_capability, &COMPILE_OPTIONS)?;
+                let cubin_sha256 = hex(&Sha256::digest(&image));
+                check_cubin_v1(
+                    "resident helper",
+                    &program_sha256,
+                    self.compute_capability,
+                    &nvrtc_build,
+                    self.driver_version,
+                    &cubin_sha256,
+                )?;
+                event("helper-cubin", serde_json::json!({"cubin_sha256": cubin_sha256,
+                    "program_sha256": program_sha256, "nvrtc_build": nvrtc_build}));
+                let module = self
+                    .ctx
+                    .load_module(cudarc::nvrtc::Ptx::from_binary(image))
+                    .map_err(err("load resident cubin"))?;
+                (module, Some(cubin_sha256))
             } else {
-                self.ctx.load_module(ptx).map_err(err("load resident module"))?
+                (self.ctx.load_module(ptx).map_err(err("load resident module"))?, None)
             };
             let witness = module.load_function("m1_witness").map_err(err("m1_witness"))?;
+            #[cfg(any(test, feature = "gpu-exact-fault-injection-v1"))]
             let trap = module.load_function("m1_trap").map_err(err("m1_trap"))?;
             let out = self.compute.alloc_zeros::<u64>(3).map_err(err("witness alloc"))?;
             mode.aux = Some(AuxV2 {
                 witness,
+                #[cfg(any(test, feature = "gpu-exact-fault-injection-v1"))]
                 trap,
                 out,
                 program_sha256,
                 ptx_sha256,
+                nvrtc_build,
+                cubin_sha256,
             });
         }
         Ok(self
@@ -445,10 +622,20 @@ impl BatchedDeviceV2 {
             .map_err(err("witness download"))?;
         compute.synchronize().map_err(err("witness"))?;
         self.counters.d2h_bytes += 24;
+        if let Some(mode) = self.resident_mode.as_mut() {
+            mode.log.witness_download_bytes += 24;
+        }
         Ok(result)
     }
 
+    /// Builds without the fault cases have no trap kernel and no trap.
+    #[cfg(not(any(test, feature = "gpu-exact-fault-injection-v1")))]
+    pub(super) fn fault_trap(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// A device trap on the compute or copy stream, for the fault cases.
+    #[cfg(any(test, feature = "gpu-exact-fault-injection-v1"))]
     pub(super) fn fault_trap(&mut self) -> Result<(), String> {
         let stream = if fault_held(self, "trap-compute") {
             self.compute.clone()
@@ -481,6 +668,7 @@ impl BatchedDeviceV2 {
         first: &[&[f32]],
         second: &[&[f32]],
     ) -> Result<bool, String> {
+        check_owner_v1("resident state")?;
         let started = Instant::now();
         let expected = self
             .resident_mode
@@ -536,17 +724,40 @@ impl BatchedDeviceV2 {
             net.to_device(tensors, &mut layout);
             packed.extend_from_slice(&layout);
         }
-        let stream = &self.compute;
-        let state = stream.clone_htod(&packed).map_err(err("state upload"))?;
-        stream.synchronize().map_err(err("state upload"))?;
+        let compute = self.compute.clone();
+        let mut state = compute.clone_htod(&packed).map_err(err("state upload"))?;
+        compute.synchronize().map_err(err("state upload"))?;
         self.counters.state_uploads += 1;
         self.counters.h2d_bytes += 4 * packed.len() as u64;
+        if fault_held(self, "upload") {
+            // Fault case: one bit of the uploaded device copy altered.
+            let mut value = [0.0f32; 1];
+            compute
+                .memcpy_dtoh(&state.slice(7..8), &mut value)
+                .map_err(err("read"))?;
+            value[0] = f32::from_bits(value[0].to_bits() ^ 1);
+            compute
+                .memcpy_htod(&value, &mut state.slice_mut(7..8))
+                .map_err(err("write"))?;
+            compute.synchronize().map_err(err("sync"))?;
+        }
+        // The upload witness, before any use: the device copy against the
+        // host's packed state (corruption detection; see the module notes).
+        let written = host_witnesses(&packed);
+        let uploaded = self.device_witnesses(ptr(&state, &compute), net.total)?;
+        let mode = self.resident_mode.as_mut().expect("resident mode");
+        mode.log.upload_witnesses += 1;
+        if uploaded != written {
+            return Err(format!(
+                "state upload witness differs: device {uploaded:016x?}, host {written:016x?}"
+            ));
+        }
         self.resident = Some(ResidentV2 {
             hidden: net.hidden,
             host,
             state,
             token: Some(token.clone()),
-            witness: Some(host_witnesses(&packed)),
+            witness: Some(written),
         });
         let mode = self.resident_mode.as_mut().expect("resident mode");
         *mode.log.reloads.entry(reason.into()).or_default() += 1;
@@ -558,6 +769,7 @@ impl BatchedDeviceV2 {
 
     /// The candidate buffer's address, allocated for `3 * total` floats.
     pub(super) fn candidate_ptr(&mut self, total: usize) -> Result<u64, String> {
+        check_owner_v1("resident candidate")?;
         let compute = self.compute.clone();
         let mode = self.resident_mode.as_mut().ok_or("resident mode is off")?;
         // A candidate that was never promoted is discarded here.
@@ -574,6 +786,7 @@ impl BatchedDeviceV2 {
 
     /// The download witness: the host copy equals the device candidate.
     pub(super) fn after_download(&mut self, net: &NetShapeV2, base: u64, candidate: &mut [f32]) -> Result<(), String> {
+        check_owner_v1("candidate download witness")?;
         let started = Instant::now();
         let n = net.total;
         let device = self.device_witnesses(base, n)?;
@@ -583,6 +796,7 @@ impl BatchedDeviceV2 {
         let host = host_witnesses(candidate);
         let mode = self.resident_mode.as_mut().expect("resident mode");
         mode.log.download_witnesses += 1;
+        mode.log.candidate_download_bytes += 4 * candidate.len() as u64;
         if device != host {
             return Err(format!(
                 "candidate download witness differs: device {device:016x?}, host {host:016x?}"
@@ -602,13 +816,15 @@ impl BatchedDeviceV2 {
         Ok(())
     }
 
-    fn promote(&mut self, state_sha256: &str, sections: [&[&[f32]]; 3]) -> Result<(), String> {
+    /// Promotion; an error carries whether it was a device (CUDA) error,
+    /// which marks the device lost.
+    fn promote(&mut self, state_sha256: &str, sections: [&[&[f32]]; 3]) -> Result<(), (String, bool)> {
         let started = Instant::now();
         let info = self
             .resident_mode
             .as_mut()
             .and_then(|m| m.candidate_info.take())
-            .ok_or("no verified candidate to promote")?;
+            .ok_or_else(|| ("no verified candidate to promote".to_owned(), false))?;
         let net = NetShapeV2::new(info.hidden, info.emb);
         // The committed tensors in the device layout, and their witnesses.
         let mut committed = Vec::with_capacity(3 * net.total);
@@ -618,28 +834,39 @@ impl BatchedDeviceV2 {
             committed.extend_from_slice(&layout);
         }
         if committed.len() != 3 * net.total {
-            return Err("committed state has another size than the candidate".into());
+            return Err(("committed state has another size than the candidate".to_owned(), false));
         }
         let host = host_witnesses(&committed);
         let base = {
             let compute = self.compute.clone();
             let mode = self.resident_mode.as_ref().expect("resident mode");
-            ptr(mode.candidate.as_ref().ok_or("no candidate buffer")?, &compute)
+            let candidate = mode
+                .candidate
+                .as_ref()
+                .ok_or_else(|| ("no candidate buffer".to_owned(), false))?;
+            ptr(candidate, &compute)
         };
-        let device = self.device_witnesses(base, net.total)?;
+        // A CUDA failure here is a device error: the device is lost.
+        let device = self.device_witnesses(base, net.total).map_err(|error| (error, true))?;
         let mode = self.resident_mode.as_mut().expect("resident mode");
         mode.log.promotion_witnesses += 1;
         if device != host || device != info.witness {
-            return Err(format!(
-                "promotion witness differs: device {device:016x?}, committed {host:016x?}, downloaded {:016x?}",
-                info.witness
+            return Err((
+                format!(
+                    "promotion witness differs: device {device:016x?}, committed {host:016x?}, downloaded {:016x?}",
+                    info.witness
+                ),
+                false,
             ));
         }
         let contract = arithmetic_contract(self.activation, &net);
         let token = predecessor_token_v1(&info.lineage_sha256, &contract, info.next_step, state_sha256);
-        let resident = self.resident.as_mut().ok_or("no resident state to replace")?;
+        let resident = self
+            .resident
+            .as_mut()
+            .ok_or_else(|| ("no resident state to replace".to_owned(), false))?;
         if resident.hidden != net.hidden {
-            return Err("the resident state has another width than the candidate".into());
+            return Err(("the resident state has another width than the candidate".to_owned(), false));
         }
         let mode = self.resident_mode.as_mut().expect("resident mode");
         let candidate = mode.candidate.as_mut().expect("checked above");
@@ -671,7 +898,17 @@ impl BatchedDeviceV2 {
 // ------------------------------------------------------------ entry points
 
 /// Opens device `ordinal` for resident updates (`--gpu-batched-v2-resident`).
-pub fn install_resident(ordinal: usize) -> Result<(), String> {
+/// `MTG_GPU_BATCHED_RESIDENT_LOG`, when set, must name a file outside
+/// `run_root` (the run's output tree), or the install is refused.
+pub fn install_resident(ordinal: usize, run_root: Option<&Path>) -> Result<(), String> {
+    let log = match std::env::var_os("MTG_GPU_BATCHED_RESIDENT_LOG") {
+        Some(path) => Some(match run_root {
+            Some(root) => resident_log_outside_v1(Path::new(&path), root)?,
+            None => absolute_v1(Path::new(&path))?,
+        }),
+        None => None,
+    };
+    *RESIDENT_LOG.lock().unwrap_or_else(PoisonError::into_inner) = log;
     install_with(ordinal, true)
 }
 
@@ -680,32 +917,40 @@ pub(crate) fn resident_installed() -> bool {
     INSTALLED.get().is_some_and(|i| i.resident)
 }
 
-/// Names the host's predecessor before an update; rebuilds the device first
-/// for the `reset` fault case.
-pub(crate) fn begin_update_v1(expected: ExpectedPredecessorV2) -> Result<(), String> {
+/// Begins a resident update: takes the update in flight for this thread
+/// (a second concurrent caller is refused) and names the host's predecessor;
+/// rebuilds the device first for the `reset` fault case. The caller keeps the
+/// lease until its update returns.
+pub(crate) fn begin_update_v1(expected: ExpectedPredecessorV2) -> Result<ResidentLeaseV1, String> {
+    let lease = acquire_lease_v1()?;
     CURRENT_STEP.store(expected.adam_step, Ordering::SeqCst);
-    with_device(|device| {
+    with_device(|device| -> Result<(), String> {
         if fault_held(device, "reset") {
             device.lost = Some("fault case: device reset".into());
         }
         let mode = device.resident_mode.as_mut().ok_or("resident mode is off")?;
         mode.log.updates_begun += 1;
         event("begin", serde_json::json!({"predecessor_step": expected.adam_step,
-            "state_sha256": expected.state_sha256, "lineage_sha256": expected.lineage_sha256}));
+            "state_sha256": expected.state_sha256, "lineage_sha256": expected.lineage_sha256,
+            "lease": lease.serial}));
         mode.expected = Some(expected);
         Ok(())
-    })?
+    })??;
+    Ok(lease)
 }
 
-/// Promotes the verified candidate after the durable commit marker. On any
-/// failure the device is invalidated, so the next update reloads.
+/// Promotes the verified candidate after the durable commit marker, on the
+/// thread that holds the update in flight. On any failure the device is
+/// invalidated, so the next update reloads; a device (CUDA) error during
+/// promotion also marks the device lost.
 pub(crate) fn promote_v1(state_sha256: &str, sections: [&[&[f32]]; 3]) -> Result<(), String> {
+    check_owner_v1("promotion")?;
     with_device(|device| {
         let result = device.promote(state_sha256, sections);
-        if let Err(error) = &result {
-            device.invalidate(&format!("promotion: {error}"), false);
+        if let Err((error, lost)) = &result {
+            device.invalidate(&format!("promotion: {error}"), *lost);
         }
-        result
+        result.map_err(|(error, _)| error)
     })?
 }
 
@@ -725,12 +970,26 @@ pub(crate) fn resident_record_v1() -> Option<serde_json::Value> {
         "log": mode.log,
         "helper_program_sha256": mode.aux.as_ref().map(|a| a.program_sha256.clone()),
         "helper_ptx_sha256": mode.aux.as_ref().map(|a| a.ptx_sha256.clone()),
+        "helper_nvrtc_build": mode.aux.as_ref().map(|a| a.nvrtc_build.clone()),
+        "helper_cubin_sha256": mode.aux.as_ref().and_then(|a| a.cubin_sha256.clone()),
         "device_loss": mode.loss.as_ref().map(|l| serde_json::json!({"program_sha256": l.program_sha256,
-            "ptx_sha256": l.ptx_sha256, "proof": l.proof})),
+            "ptx_sha256": l.ptx_sha256, "nvrtc_build": l.nvrtc_build, "cubin_sha256": l.cubin_sha256,
+            "proof": l.proof})),
         "counters": {"state_uploads": device.counters.state_uploads,
             "host_to_device_bytes": device.counters.h2d_bytes,
             "device_to_host_bytes": device.counters.d2h_bytes, "updates": device.counters.updates},
     }))
+}
+
+/// Tests: a salt mixed into every lineage digest, so a run can present
+/// another lineage with its bits, state and Adam step unchanged.
+#[cfg(test)]
+static LINEAGE_SALT_FOR_TEST: Mutex<Option<String>> = Mutex::new(None);
+
+/// Tests: sets (or clears) the lineage salt.
+#[cfg(test)]
+pub(crate) fn set_lineage_salt_for_test(salt: Option<&str>) {
+    *LINEAGE_SALT_FOR_TEST.lock().unwrap_or_else(PoisonError::into_inner) = salt.map(str::to_owned);
 }
 
 /// The lineage digest a resident update binds: the source's import, its
@@ -741,6 +1000,11 @@ pub(crate) fn lineage_sha256_v1(parts: &[&str]) -> String {
     for part in parts {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
+    }
+    #[cfg(test)]
+    if let Some(salt) = LINEAGE_SALT_FOR_TEST.lock().unwrap_or_else(PoisonError::into_inner).as_deref() {
+        h.update((salt.len() as u64).to_le_bytes());
+        h.update(salt.as_bytes());
     }
     hex(&h.finalize())
 }
@@ -761,6 +1025,57 @@ mod tests {
         assert_ne!(host_witness(&altered, 7), expected);
         let swapped = [values[1], values[0], values[2]];
         assert_ne!(host_witness(&swapped, 7), expected);
+    }
+
+    /// M1 exit review, finding 1: two concurrent callers. Exactly one holds
+    /// the update in flight and passes the owner check that guards every
+    /// resident step; the other is refused at both until that lease ends.
+    #[test]
+    fn two_concurrent_callers_get_one_update_in_flight() {
+        use std::sync::{Arc, Barrier};
+        let start = Arc::new(Barrier::new(2));
+        let checked = Arc::new(Barrier::new(2));
+        let released = Arc::new(Barrier::new(2));
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let (start, checked, released) = (Arc::clone(&start), Arc::clone(&checked), Arc::clone(&released));
+                std::thread::spawn(move || {
+                    start.wait();
+                    let lease = acquire_lease_v1();
+                    let won = lease.is_ok();
+                    let owner = check_owner_v1("step").is_ok();
+                    checked.wait();
+                    drop(lease);
+                    released.wait();
+                    // Once the first lease has ended, the refused caller begins.
+                    let later = won || acquire_lease_v1().is_ok();
+                    (won, owner, later)
+                })
+            })
+            .collect();
+        let results: Vec<(bool, bool, bool)> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.0).count(), 1, "exactly one caller holds the update");
+        assert!(results.iter().all(|&(won, owner, _)| won == owner), "only the holder passes the owner check");
+        assert!(results.iter().all(|r| r.2), "the refused caller begins after the first lease ends");
+        assert!(IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).is_none());
+        assert!(check_owner_v1("after").is_err());
+    }
+
+    /// M1 exit review, finding 5: a resident log under the run root is
+    /// refused, also through `..` and before the root exists; outside it is
+    /// accepted.
+    #[test]
+    fn a_resident_log_under_the_run_root_is_refused() {
+        let base = std::env::temp_dir().join(format!("m1-resident-log-{}", std::process::id()));
+        let root = base.join("run");
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(resident_log_outside_v1(&root.join("resident.jsonl"), &root).is_err());
+        assert!(resident_log_outside_v1(&root.join("iterations").join("x.jsonl"), &root).is_err());
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(resident_log_outside_v1(&root.join("..").join("run").join("x.jsonl"), &root).is_err());
+        assert!(resident_log_outside_v1(&base.join("resident.jsonl"), &root).is_ok());
+        assert!(resident_log_outside_v1(&base.join("run-other").join("x.jsonl"), &root).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
