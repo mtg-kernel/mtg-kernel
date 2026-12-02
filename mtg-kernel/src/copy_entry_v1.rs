@@ -4258,6 +4258,9 @@ mod tests {
         use crate::step_bound_v1::receipt_tests_v1::around_receipt;
 
         let (state, entrant, donor) = offered_copy_state(PlayerId::P0, "Mind Stone");
+        let reanimate = state.stack.last().expect("Reanimate still resolving").source;
+        let life = state.players[0].life;
+        crate::step_bound_v1::late_writes_v1::take();
         let ((below, _), (crossed, _)) = around_receipt(
             &state,
             |state| crate::engine::step(state, Action::ChooseEffectTarget(Target::Object(donor))),
@@ -4273,6 +4276,9 @@ mod tests {
         };
         assert!(entered(&below));
         assert!(!entered(&crossed));
+        assert_eq!(crossed.players[0].life, life);
+        assert!(!crate::step_bound_v1::late_writes_v1::take().contains(&"Reanimate life-loss effect"));
+        assert_eq!(crossed.engine.halted, Some((crate::engine::UnsupportedMechanic::StepBoundExceeded, reanimate)));
     }
 
     #[test]
