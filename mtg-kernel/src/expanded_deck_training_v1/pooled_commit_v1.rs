@@ -135,7 +135,9 @@ impl BatchCommitterV1 {
         if let SubmissionKindV1::Record(identity) = &submission.kind {
             let bytes = sealed.ok_or("a record submission carries its sealed bytes")?;
             if hex(&Sha256::digest(bytes.as_slice())) != identity.payload_sha256 {
-                return Err(format!("slot {slot}: payload digest does not match the submitted bytes"));
+                return Err(format!(
+                    "slot {slot}: payload digest does not match the submitted bytes"
+                ));
             }
         }
         let decision = lock(&self.table).peek_v1(submission);
@@ -151,46 +153,84 @@ impl BatchCommitterV1 {
                     None => {
                         lock(&self.table).fail_v1();
                         let reason = format!("slot {slot}: {name} exists with different bytes");
-                        self.journal_evidence_v1(submission, "conflict_with_existing_file", &reason)?;
-                        return Ok(CommitOutcomeV1 { decision: IngestDecisionV1::FailBatch { reason }, pin: None });
+                        self.journal_evidence_v1(
+                            submission,
+                            "conflict_with_existing_file",
+                            &reason,
+                        )?;
+                        return Ok(CommitOutcomeV1 {
+                            decision: IngestDecisionV1::FailBatch { reason },
+                            pin: None,
+                        });
                     }
                 };
                 self.journal_identity_v1(submission, identity, &pin)?;
                 let recorded = lock(&self.table).judge_v1(submission);
-                debug_assert_eq!(recorded, IngestDecisionV1::Publish, "the slot lock held the decision");
+                debug_assert_eq!(
+                    recorded,
+                    IngestDecisionV1::Publish,
+                    "the slot lock held the decision"
+                );
                 lock(&self.ledger).extend(entries);
                 lock(&self.pins)[slot] = Some(pin.clone());
                 if let Some(trajectory) = trajectory {
-                    trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, Arc::clone(bytes), trajectory)?;
+                    trajectory_parse_ahead_v1::offer_serialized_v1(
+                        &pin.sha256,
+                        Arc::clone(bytes),
+                        trajectory,
+                    )?;
                 }
-                Ok(CommitOutcomeV1 { decision, pin: Some(pin) })
+                Ok(CommitOutcomeV1 {
+                    decision,
+                    pin: Some(pin),
+                })
             }
             IngestDecisionV1::AlreadyCommitted => {
                 lock(&self.table).judge_v1(submission);
-                Ok(CommitOutcomeV1 { decision, pin: None })
+                Ok(CommitOutcomeV1 {
+                    decision,
+                    pin: None,
+                })
             }
             IngestDecisionV1::FailBatch { reason } => {
                 lock(&self.table).judge_v1(submission);
                 lock(&self.ledger).extend(entries);
                 self.journal_evidence_v1(submission, "batch_failed", reason)?;
-                Ok(CommitOutcomeV1 { decision, pin: None })
+                Ok(CommitOutcomeV1 {
+                    decision,
+                    pin: None,
+                })
             }
-            IngestDecisionV1::StopBeforeComplete { reason } | IngestDecisionV1::HaltCommitted { reason } => {
+            IngestDecisionV1::StopBeforeComplete { reason }
+            | IngestDecisionV1::HaltCommitted { reason } => {
                 lock(&self.table).judge_v1(submission);
                 self.journal_evidence_v1(submission, "run_stopped", reason)?;
-                Ok(CommitOutcomeV1 { decision, pin: None })
+                Ok(CommitOutcomeV1 {
+                    decision,
+                    pin: None,
+                })
             }
             IngestDecisionV1::EvidenceOnly => {
                 self.journal_evidence_v1(submission, "late_after_stop", "")?;
-                Ok(CommitOutcomeV1 { decision, pin: None })
+                Ok(CommitOutcomeV1 {
+                    decision,
+                    pin: None,
+                })
             }
-            IngestDecisionV1::RefuseNotOpen => Ok(CommitOutcomeV1 { decision, pin: None }),
+            IngestDecisionV1::RefuseNotOpen => Ok(CommitOutcomeV1 {
+                decision,
+                pin: None,
+            }),
         }
     }
 
     /// Publishes `bytes` as `name`, or adopts an existing file with exactly these bytes. Returns
     /// `None` when a file of that name holds different bytes.
-    fn publish_or_compare_v1(&self, name: &str, bytes: &Arc<Vec<u8>>) -> Result<Option<PinnedFileV1>, String> {
+    fn publish_or_compare_v1(
+        &self,
+        name: &str,
+        bytes: &Arc<Vec<u8>>,
+    ) -> Result<Option<PinnedFileV1>, String> {
         let path = self.collect_dir.join(name);
         if !path.exists() {
             return publish_json_shared_v1(&self.collect_dir, name, bytes).map(Some);
@@ -199,14 +239,31 @@ impl BatchCommitterV1 {
         if existing != **bytes {
             return Ok(None);
         }
-        let parent = crate::durable_publication_v1::capture_existing_publication_parent_v1(&self.collect_dir).map_err(err)?;
-        let expectation = crate::durable_publication_v1::DurableFileExpectationV1::from_bytes(bytes).map_err(err)?;
-        let receipt =
-            crate::durable_publication_v1::verify_existing_publication_v1(&parent, name, expectation).map_err(err)?;
-        Ok(Some(PinnedFileV1 { path, sha256: hex(&receipt.sha256()) }))
+        let parent = crate::durable_publication_v1::capture_existing_publication_parent_v1(
+            &self.collect_dir,
+        )
+        .map_err(err)?;
+        let expectation =
+            crate::durable_publication_v1::DurableFileExpectationV1::from_bytes(bytes)
+                .map_err(err)?;
+        let receipt = crate::durable_publication_v1::verify_existing_publication_v1(
+            &parent,
+            name,
+            expectation,
+        )
+        .map_err(err)?;
+        Ok(Some(PinnedFileV1 {
+            path,
+            sha256: hex(&receipt.sha256()),
+        }))
     }
 
-    fn journal_identity_v1(&self, submission: &SubmissionV1, identity: &SlotIdentityV1, pin: &PinnedFileV1) -> Result<(), String> {
+    fn journal_identity_v1(
+        &self,
+        submission: &SubmissionV1,
+        identity: &SlotIdentityV1,
+        pin: &PinnedFileV1,
+    ) -> Result<(), String> {
         lock(&self.journal).append_v1(&json!({
             "kind": "identity", "batch": self.batch, "slot": submission.slot, "generation": submission.generation,
             "source": format!("{:?}", submission.source), "payload_sha256": identity.payload_sha256,
@@ -215,10 +272,20 @@ impl BatchCommitterV1 {
         }))
     }
 
-    fn journal_evidence_v1(&self, submission: &SubmissionV1, kind: &str, reason: &str) -> Result<(), String> {
+    fn journal_evidence_v1(
+        &self,
+        submission: &SubmissionV1,
+        kind: &str,
+        reason: &str,
+    ) -> Result<(), String> {
         let detail = match &submission.kind {
-            SubmissionKindV1::Record(identity) => json!({"record": identity.payload_sha256, "attempt": identity.attempt}),
-            SubmissionKindV1::Fail { ledger_sha256, reason } => json!({"fail": reason, "ledger_sha256": ledger_sha256}),
+            SubmissionKindV1::Record(identity) => {
+                json!({"record": identity.payload_sha256, "attempt": identity.attempt})
+            }
+            SubmissionKindV1::Fail {
+                ledger_sha256,
+                reason,
+            } => json!({"fail": reason, "ledger_sha256": ledger_sha256}),
         };
         lock(&self.journal).append_v1(&json!({
             "kind": kind, "batch": self.batch, "slot": submission.slot, "generation": submission.generation,
@@ -266,35 +333,60 @@ mod tests {
 
     fn committer(root: &Path, slots: usize) -> (BatchCommitterV1, PathBuf) {
         let journal_path = root.join("journal.jsonl");
-        let journal = Arc::new(Mutex::new(JournalV1::create_v1(&journal_path, json!({"test": true})).unwrap()));
+        let journal = Arc::new(Mutex::new(
+            JournalV1::create_v1(&journal_path, json!({"test": true})).unwrap(),
+        ));
         let collect = root.join("run/iterations/000003/attempt-000000/collect");
-        (BatchCommitterV1::open_v1(3, &collect, slots, slots - 1, journal).unwrap(), journal_path)
+        (
+            BatchCommitterV1::open_v1(3, &collect, slots, slots - 1, journal).unwrap(),
+            journal_path,
+        )
     }
 
-    fn record(slot: usize, bytes: &[u8], source: SubmissionSourceV1) -> (SubmissionV1, Arc<Vec<u8>>) {
+    fn record(
+        slot: usize,
+        bytes: &[u8],
+        source: SubmissionSourceV1,
+    ) -> (SubmissionV1, Arc<Vec<u8>>) {
         let identity = SlotIdentityV1 {
             behavior_sha256: "beta".into(),
             payload_sha256: hex(&Sha256::digest(bytes)),
             attempt: 0,
             ledger_sha256: "empty".into(),
         };
-        (SubmissionV1 { slot, generation: 0, source, kind: SubmissionKindV1::Record(identity) }, Arc::new(bytes.to_vec()))
+        (
+            SubmissionV1 {
+                slot,
+                generation: 0,
+                source,
+                kind: SubmissionKindV1::Record(identity),
+            },
+            Arc::new(bytes.to_vec()),
+        )
     }
 
     fn remote() -> SubmissionSourceV1 {
-        SubmissionSourceV1::Remote { host: "peer".into() }
+        SubmissionSourceV1::Remote {
+            host: "peer".into(),
+        }
     }
 
     #[test]
     fn batch_open_creates_every_level_durably_and_journals_it() {
         let root = temp("open");
         let (committer, journal) = committer(&root.0, 2);
-        assert!(root.0.join("run/iterations/000003/attempt-000000/collect").is_dir());
+        assert!(root
+            .0
+            .join("run/iterations/000003/attempt-000000/collect")
+            .is_dir());
         assert_eq!(committer.phase_v1(), BatchPhaseV1::Open);
         let (records, torn) = read_journal_v1(&journal).unwrap();
         assert!(!torn);
         assert_eq!(records[1]["kind"], "batch_open");
-        assert_eq!(records[1]["directories_created"], 5, "run, iterations, 000003, attempt-000000, collect");
+        assert_eq!(
+            records[1]["directories_created"], 5,
+            "run, iterations, 000003, attempt-000000, collect"
+        );
     }
 
     #[test]
@@ -302,18 +394,28 @@ mod tests {
         let root = temp("publish");
         let (committer, journal) = committer(&root.0, 2);
         let (submission, bytes) = record(0, b"{\"slot\":0}", remote());
-        let outcome = committer.submit_v1(&submission, Some(&bytes), None, Vec::new()).unwrap();
+        let outcome = committer
+            .submit_v1(&submission, Some(&bytes), None, Vec::new())
+            .unwrap();
         assert_eq!(outcome.decision, IngestDecisionV1::Publish);
-        let path = root.0.join("run/iterations/000003/attempt-000000/collect/episode-0000.json");
+        let path = root
+            .0
+            .join("run/iterations/000003/attempt-000000/collect/episode-0000.json");
         assert_eq!(fs::read(&path).unwrap(), b"{\"slot\":0}");
         assert_eq!(outcome.pin.unwrap().sha256, submission_payload(&submission));
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        let again = committer.submit_v1(&submission, Some(&bytes), None, Vec::new()).unwrap();
+        let again = committer
+            .submit_v1(&submission, Some(&bytes), None, Vec::new())
+            .unwrap();
         assert_eq!(again.decision, IngestDecisionV1::AlreadyCommitted);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         let (records, _) = read_journal_v1(&journal).unwrap();
         let identities: Vec<_> = records.iter().filter(|r| r["kind"] == "identity").collect();
-        assert_eq!(identities.len(), 1, "one identity record, written before completion");
+        assert_eq!(
+            identities.len(),
+            1,
+            "one identity record, written before completion"
+        );
         assert_eq!(identities[0]["slot"], 0);
     }
 
@@ -329,15 +431,26 @@ mod tests {
         let root = temp("conflict");
         let (committer, journal) = committer(&root.0, 2);
         let (first, first_bytes) = record(1, b"{\"a\":1}", SubmissionSourceV1::Local { worker: 0 });
-        committer.submit_v1(&first, Some(&first_bytes), None, Vec::new()).unwrap();
+        committer
+            .submit_v1(&first, Some(&first_bytes), None, Vec::new())
+            .unwrap();
         let (second, second_bytes) = record(1, b"{\"a\":2}", remote());
-        let outcome = committer.submit_v1(&second, Some(&second_bytes), None, Vec::new()).unwrap();
-        assert!(matches!(outcome.decision, IngestDecisionV1::FailBatch { .. }));
+        let outcome = committer
+            .submit_v1(&second, Some(&second_bytes), None, Vec::new())
+            .unwrap();
+        assert!(matches!(
+            outcome.decision,
+            IngestDecisionV1::FailBatch { .. }
+        ));
         assert_eq!(committer.phase_v1(), BatchPhaseV1::Failed);
-        let path = root.0.join("run/iterations/000003/attempt-000000/collect/episode-0001.json");
+        let path = root
+            .0
+            .join("run/iterations/000003/attempt-000000/collect/episode-0001.json");
         assert_eq!(fs::read(path).unwrap(), b"{\"a\":1}");
         let (records, _) = read_journal_v1(&journal).unwrap();
-        assert!(records.iter().any(|r| r["kind"] == "batch_failed" && r["slot"] == 1));
+        assert!(records
+            .iter()
+            .any(|r| r["kind"] == "batch_failed" && r["slot"] == 1));
     }
 
     #[test]
@@ -346,14 +459,36 @@ mod tests {
         let (committer, _) = committer(&root.0, 3);
         let collect = root.0.join("run/iterations/000003/attempt-000000/collect");
         fs::write(collect.join("episode-0000.json"), b"{\"same\":true}").unwrap();
-        let (equal, equal_bytes) = record(0, b"{\"same\":true}", SubmissionSourceV1::Local { worker: 1 });
-        let outcome = committer.submit_v1(&equal, Some(&equal_bytes), None, Vec::new()).unwrap();
-        assert_eq!(outcome.decision, IngestDecisionV1::Publish, "adopted with no relink");
+        let (equal, equal_bytes) = record(
+            0,
+            b"{\"same\":true}",
+            SubmissionSourceV1::Local { worker: 1 },
+        );
+        let outcome = committer
+            .submit_v1(&equal, Some(&equal_bytes), None, Vec::new())
+            .unwrap();
+        assert_eq!(
+            outcome.decision,
+            IngestDecisionV1::Publish,
+            "adopted with no relink"
+        );
         fs::write(collect.join("episode-0001.json"), b"{\"other\":true}").unwrap();
-        let (different, different_bytes) = record(1, b"{\"mine\":true}", SubmissionSourceV1::Local { worker: 1 });
-        let outcome = committer.submit_v1(&different, Some(&different_bytes), None, Vec::new()).unwrap();
-        assert!(matches!(outcome.decision, IngestDecisionV1::FailBatch { .. }));
-        assert_eq!(fs::read(collect.join("episode-0001.json")).unwrap(), b"{\"other\":true}");
+        let (different, different_bytes) = record(
+            1,
+            b"{\"mine\":true}",
+            SubmissionSourceV1::Local { worker: 1 },
+        );
+        let outcome = committer
+            .submit_v1(&different, Some(&different_bytes), None, Vec::new())
+            .unwrap();
+        assert!(matches!(
+            outcome.decision,
+            IngestDecisionV1::FailBatch { .. }
+        ));
+        assert_eq!(
+            fs::read(collect.join("episode-0001.json")).unwrap(),
+            b"{\"other\":true}"
+        );
     }
 
     #[test]
@@ -362,7 +497,9 @@ mod tests {
         let (committer, _) = committer(&root.0, 2);
         let (submission, _) = record(0, b"{\"x\":1}", remote());
         let wrong = Arc::new(b"{\"x\":2}".to_vec());
-        assert!(committer.submit_v1(&submission, Some(&wrong), None, Vec::new()).is_err());
+        assert!(committer
+            .submit_v1(&submission, Some(&wrong), None, Vec::new())
+            .is_err());
         assert_eq!(committer.phase_v1(), BatchPhaseV1::Open);
     }
 
@@ -371,11 +508,17 @@ mod tests {
         let root = temp("pins");
         let (committer, _) = committer(&root.0, 2);
         for slot in [1usize, 0] {
-            let (submission, bytes) = record(slot, format!("{{\"slot\":{slot}}}").as_bytes(), remote());
-            committer.submit_v1(&submission, Some(&bytes), None, Vec::new()).unwrap();
+            let (submission, bytes) =
+                record(slot, format!("{{\"slot\":{slot}}}").as_bytes(), remote());
+            committer
+                .submit_v1(&submission, Some(&bytes), None, Vec::new())
+                .unwrap();
         }
         let pins = committer.pins_in_slot_order_v1().unwrap();
-        assert!(pins[0].path.ends_with("episode-0000.json") && pins[1].path.ends_with("episode-0001.json"));
+        assert!(
+            pins[0].path.ends_with("episode-0000.json")
+                && pins[1].path.ends_with("episode-0001.json")
+        );
         assert!(committer.ledger_v1().is_empty());
     }
 }
