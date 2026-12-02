@@ -255,7 +255,10 @@ mod tests {
     }
 
     fn temp(name: &str) -> TempDirV1 {
-        let dir = std::env::temp_dir().join(format!("pooled-commit-{name}-{}", std::process::id()));
+        // The publication primitive refuses linked ancestors (macOS's /var is one), so the
+        // temporary root is resolved first.
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = base.join(format!("pooled-commit-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         TempDirV1(dir)
