@@ -71,6 +71,60 @@ fn oust_stops_at_elk_departure_before_life_gain() {
 }
 
 #[test]
+fn oko_exchange_stops_after_first_ordered_control_receipt() {
+    let mut state = GameState::new_from_libraries_with_graveyard_order_v1(
+        &[],
+        &[],
+        crate::rl::card_name,
+        17,
+        PlayerId::P0,
+    );
+    state.step = Step::Main1;
+    put(&mut state, PlayerId::P1, "Island", Zone::Library);
+    let oko = put(
+        &mut state,
+        PlayerId::P0,
+        "Oko, Thief of Crowns",
+        Zone::Battlefield,
+    );
+    let ruby = put(&mut state, PlayerId::P0, "Mox Ruby", Zone::Battlefield);
+    let elf = put(
+        &mut state,
+        PlayerId::P1,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    assert_ne!(oko, ObjectId(0));
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, oko, 6);
+    begin_activation(&mut state, PlayerId::P0, oko, 2);
+    apply_choose_target(&mut state, Target::Object(ruby)).unwrap();
+    apply_choose_target(&mut state, Target::Object(elf)).unwrap();
+    finalize_activation(&mut state);
+    assert_eq!(state.stack.last().unwrap().source, oko);
+
+    let mut control = state.clone();
+    assert_eq!(
+        resolve_top_of_stack(&mut control),
+        ResolutionProgress::Complete
+    );
+    assert_eq!(control.objects.get(elf).controller, PlayerId::P0);
+
+    let ((below, _), (crossed, stopped)) = around_receipt(&state, resolve_top_of_stack, |event| {
+        matches!(event, CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, .. }
+            if permanent.object == ruby)
+    });
+    assert_eq!(below.objects.get(elf).controller, PlayerId::P0);
+    assert_eq!(stopped, ResolutionProgress::Suspended);
+    assert_eq!(crossed.objects.get(ruby).controller, PlayerId::P1);
+    assert_eq!(crossed.objects.get(elf).controller, PlayerId::P1);
+    assert!(crossed.players[1].battlefield.contains(&elf));
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, oko))
+    );
+}
+
+#[test]
 fn enduring_innocence_marker_stops_before_descend_and_zone_move() {
     let mut state = world();
     let innocence = put(
@@ -194,6 +248,7 @@ fn assert_get_lost_boundary(
     receipt: impl Fn(&CommittedEvent) -> bool,
 ) -> (GameState, GameState) {
     let get_lost = put(&mut state, PlayerId::P0, "Get Lost", Zone::Hand);
+    assert_ne!(get_lost, ObjectId(0));
     state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
     begin_cast(&mut state, PlayerId::P0, get_lost);

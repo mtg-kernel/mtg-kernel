@@ -399,45 +399,6 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
     }
 }
 
-#[cfg(all(test, feature = "eternal-fixtures"))]
-#[test]
-fn oko_exchange_stops_after_first_ordered_control_receipt() {
-    use crate::event::CommittedEvent;
-    use crate::policy_observation_v6::tests::put;
-    use crate::state::StackTargetContractV4;
-    use crate::step_bound_v1::receipt_tests_v1::around_receipt;
-
-    let mut state = GameState::new_from_libraries_with_graveyard_order_v1(
-        &[],
-        &[],
-        crate::rl::card_name,
-        17,
-        PlayerId::P0,
-    );
-    state.step = crate::state::Step::Main1;
-    let oko = put(&mut state, PlayerId::P0, "Oko, Thief of Crowns", Zone::Battlefield);
-    let ruby = put(&mut state, PlayerId::P0, "Mox Ruby", Zone::Battlefield);
-    let elf = put(&mut state, PlayerId::P1, "Llanowar Elves", Zone::Battlefield);
-    let mut ctx = ExecCtx::no_targets(oko, PlayerId::P0);
-    ctx.targets = vec![Target::Object(ruby), Target::Object(elf)];
-    ctx.target_contracts = ctx
-        .targets
-        .iter()
-        .map(|&target| StackTargetContractV4::capture(&state, target))
-        .collect();
-
-    let ((below, ()), (crossed, ())) = around_receipt(
-        &state,
-        |state| execute(&E5aOpV1::OkoExchangeV1, &ctx, state),
-        |event| matches!(event, CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, .. }
-            if permanent.object == ruby),
-    );
-    assert_eq!(below.objects.get(elf).controller, PlayerId::P0);
-    assert_eq!(crossed.objects.get(ruby).controller, PlayerId::P1);
-    assert_eq!(crossed.objects.get(elf).controller, PlayerId::P1);
-    assert!(crossed.players[1].battlefield.contains(&elf));
-}
-
 /// Oath of Druids: "The first player may reveal cards from the top of their
 /// library until they reveal a creature card. If the first player does,
 /// that player puts that card onto the battlefield and all other cards
