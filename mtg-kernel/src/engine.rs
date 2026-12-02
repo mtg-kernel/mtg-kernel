@@ -32072,6 +32072,22 @@ enum AdmissionV1 {
     ReissueCrossed,
 }
 
+/// The checks the step's route makes first for a pending Miracle reveal
+/// (`step_without_linked_aura_v1`), in its order: read only.
+#[cfg(feature = "eternal-fixtures")]
+fn validate_pending_miracle_answer_v1(state: &GameState, action: &Action) -> Result<(), String> {
+    crate::eternal_vintage_e7b_v1::dredge::validate_miracle_draw_step_wait(state)?;
+    if state.engine.pending_land_play.is_none()
+        && crate::eternal_legacy_e5b_v1::pending_decision(state).is_some()
+    {
+        if !matches!(action, Action::ChooseEffectOption(_)) {
+            return Err("only the active miracle reveal may be answered".into());
+        }
+        crate::eternal_legacy_e5b_v1::validate_miracle_offers(state)?;
+    }
+    Ok(())
+}
+
 /// Validates an answer against the exact decision the driver issued for
 /// this world, before the answer's first charge, at every budget level.
 ///
@@ -32094,9 +32110,11 @@ enum AdmissionV1 {
 /// Apart from that metered reissue, an unissued answer returns `Err` with
 /// the world, its meter and its receipts untouched.
 ///
-/// A world with no current offer first meets the check every route of a
-/// pending cast makes first (read only, uncharged): an inconsistent pending
-/// cast keeps that exact refusal, before any reissue.
+/// A world with no current offer first meets the checks the routes of its
+/// pending cast and its pending Miracle reveal make first (read only,
+/// uncharged): an inconsistent pending cast or Miracle offer, or an answer
+/// the pending reveal does not take, keeps that exact refusal, before any
+/// reissue.
 fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<AdmissionV1, String> {
     use crate::step_bound_v1::{IssuanceV1, IssuedWorldV1, IssuerV1};
     if matches!(
@@ -32107,10 +32125,17 @@ fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<Admis
     }
     let stale = matches!(state.engine.event_history.issuance_v1(),
         IssuanceV1::Issued(offer) if offer.world != IssuedWorldV1::of(state));
-    if stale || !matches!(state.engine.event_history.issuance_v1(), IssuanceV1::Issued(_)) {
+    if stale
+        || !matches!(
+            state.engine.event_history.issuance_v1(),
+            IssuanceV1::Issued(_)
+        )
+    {
         if let Some(pending) = &state.engine.pending_cast {
             validate_pending_cast(state, pending)?;
         }
+        #[cfg(feature = "eternal-fixtures")]
+        validate_pending_miracle_answer_v1(state, action)?;
     }
     if stale
         || matches!(

@@ -13,13 +13,13 @@ pub mod custody;
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
 ))]
-mod prefix_memo_tests;
+mod metered_prefix_tests;
 #[cfg(all(
     test,
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
 ))]
-mod metered_prefix_tests;
+mod prefix_memo_tests;
 
 /// Exact source counter family, separate from net/charge and distributed costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

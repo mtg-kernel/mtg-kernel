@@ -14860,12 +14860,9 @@ mod tests {
         assert!(session.state.engine.pending_discard.is_none());
         assert_eq!(session.state.players[1].draws_this_turn, 1);
         let mut refused = snapshot.0.state.clone();
-        // Restored from bytes, the reveal is reissued (on a staged copy) and
-        // a Pass is outside it: refused before the native reveal check.
-        assert!(
-            crate::engine::step(&mut refused, crate::engine::Action::Pass)
-                .unwrap_err()
-                .starts_with("answer is outside the decision the driver issued"),
+        assert_eq!(
+            crate::engine::step(&mut refused, crate::engine::Action::Pass).unwrap_err(),
+            "only the active miracle reveal may be answered",
         );
         assert_eq!(serde_json::to_vec(&refused).unwrap(), state_bytes);
 
@@ -14895,12 +14892,14 @@ mod tests {
                 object: ordinary,
                 zone_change_count: forged_offer.objects.get(ordinary).zone_change_count,
             };
-        // Restored and altered, the offer's reissue already refuses it.
-        assert!(crate::engine::step(
-            &mut forged_offer.clone(),
-            crate::engine::Action::ChooseEffectOption(0)
-        )
-        .is_err());
+        assert_eq!(
+            crate::engine::step(
+                &mut forged_offer.clone(),
+                crate::engine::Action::ChooseEffectOption(0)
+            )
+            .unwrap_err(),
+            "miracle offer lost its first-draw receipt",
+        );
         assert!(matches!(
             crate::engine::advance_until_decision(&mut forged_offer),
             crate::engine::Decision::Halted { .. }
@@ -15035,12 +15034,14 @@ mod tests {
                 object: ordinary,
                 zone_change_count: second_offer.objects.get(ordinary).zone_change_count,
             });
-        // Restored and altered, the offer's reissue already refuses it.
-        assert!(crate::engine::step(
-            &mut second_offer.clone(),
-            crate::engine::Action::ChooseEffectOption(0)
-        )
-        .is_err());
+        assert_eq!(
+            crate::engine::step(
+                &mut second_offer.clone(),
+                crate::engine::Action::ChooseEffectOption(0)
+            )
+            .unwrap_err(),
+            "miracle offer lost its first-draw receipt",
+        );
         assert!(matches!(
             crate::engine::advance_until_decision(&mut second_offer),
             crate::engine::Decision::Halted { .. }

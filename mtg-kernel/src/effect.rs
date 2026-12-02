@@ -28868,11 +28868,17 @@ mod tests {
             .map(|count| {
                 let mut state = fresh();
                 execute(&op(count), &ctx, &mut state);
-                assert_eq!(state.engine.exile_play_permissions.len(), usize::from(count));
+                assert_eq!(
+                    state.engine.exile_play_permissions.len(),
+                    usize::from(count)
+                );
                 steps_since_decision_v1(&state)
             })
             .collect::<Vec<_>>();
-        assert!(through.windows(2).all(|pair| pair[0] < pair[1]), "{through:?}");
+        assert!(
+            through.windows(2).all(|pair| pair[0] < pair[1]),
+            "{through:?}"
+        );
         for (position, &charge) in through.iter().enumerate() {
             // This exile charges exactly 65,536: its permission follows.
             let mut at_bound = fresh();
@@ -28904,7 +28910,11 @@ mod tests {
                 .iter()
                 .map(|permission| permission.object)
                 .collect::<Vec<_>>();
-            assert_eq!(permitted, library[..position].to_vec(), "exile {position} crossing");
+            assert_eq!(
+                permitted,
+                library[..position].to_vec(),
+                "exile {position} crossing"
+            );
             for later in position + 1..usize::from(COUNT) {
                 assert_eq!(
                     past.objects.get(library[later]).zone,

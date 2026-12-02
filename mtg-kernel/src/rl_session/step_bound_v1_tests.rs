@@ -101,6 +101,14 @@ fn assert_bound_halt(terminal: &RlSessionTerminalV1) {
     );
 }
 
+/// The charge of a restored (legacy) world's metered reissue: the driver's
+/// own advance on a copy, which its first answer runs before admission.
+fn legacy_reissue_charge(state: &crate::state::GameState) -> u64 {
+    let mut probe = state.clone();
+    crate::engine::advance_until_decision_in_driver_v1(&mut probe);
+    steps_since_decision_v1(&probe)
+}
+
 fn fast_terminal(session: &FastActorSessionV1) -> RlSessionTerminalV1 {
     match session.current_response() {
         FastActorResponseV1::Terminal(terminal) => terminal,
@@ -143,17 +151,30 @@ fn flat_route_reports_a_bound_halt_as_an_ordinary_halt_and_restores_at_a_boundar
             // Restored with its game state through bytes: a legacy
             // checkpoint (neither the budget nor the issued offer is
             // serialized). Its first answer first reissues the decision
-            // through the metered driver, in that answer's interval: under
-            // this lowered bound that interval may be the one that halts,
+            // through the metered driver, in that answer's interval. That
+            // interval halts exactly when the reissue's charge and the
+            // answer's own interval together pass the lowered bound;
             // otherwise the game is the uninterrupted one.
             let mut through_bytes = snapshot.0.clone();
             through_bytes.state =
                 serde_json::from_slice(&serde_json::to_vec(&through_bytes.state).unwrap()).unwrap();
+            let reissue = legacy_reissue_charge(&through_bytes.state);
+            // Its first interval, unbounded: the uninterrupted interval plus
+            // exactly one reissue.
+            let first = with_bound_v1(u64::MAX, || {
+                let mut probe = through_bytes.clone();
+                take_driver_counts_v1();
+                run_fast(&mut probe, Some(snapshot_step + 1))[1]
+            });
+            assert_eq!(first, reissue + largest[snapshot_step as usize + 1]);
+            take_driver_counts_v1();
             run_fast(&mut through_bytes, None);
             let legacy = fast_terminal(&through_bytes);
-            assert_bound_halt(&legacy);
-            if legacy != expected {
+            if first > bound {
+                assert_bound_halt(&legacy);
                 assert_eq!(legacy.policy_step_count, snapshot_step + 1);
+            } else {
+                assert_eq!(legacy, expected);
             }
             snapshot
         });
@@ -199,15 +220,25 @@ fn jsonl_route_reports_a_bound_halt_and_restores_at_a_boundary() {
             run_jsonl(&mut restored, None);
             assert_eq!(restored.terminal.clone().unwrap(), expected);
 
-            // A legacy checkpoint, as on the flat route.
+            // A legacy checkpoint, exactly as on the flat route.
             let mut through_bytes = snapshot.0.clone();
             through_bytes.state =
                 serde_json::from_slice(&serde_json::to_vec(&through_bytes.state).unwrap()).unwrap();
+            let reissue = legacy_reissue_charge(&through_bytes.state);
+            let first = with_bound_v1(u64::MAX, || {
+                let mut probe = through_bytes.clone();
+                take_driver_counts_v1();
+                run_jsonl(&mut probe, Some(snapshot_step + 1))[1]
+            });
+            assert_eq!(first, reissue + largest[snapshot_step as usize + 1]);
+            take_driver_counts_v1();
             run_jsonl(&mut through_bytes, None);
             let legacy = through_bytes.terminal.clone().unwrap();
-            assert_bound_halt(&legacy);
-            if legacy != expected {
+            if first > bound {
+                assert_bound_halt(&legacy);
                 assert_eq!(legacy.policy_step_count, snapshot_step + 1);
+            } else {
+                assert_eq!(legacy, expected);
             }
             snapshot
         });
@@ -737,7 +768,11 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
     use crate::policy_observation_v6::tests::{put, ready_state_for};
     use crate::state::{ObjectLinkV4, Zone};
 
-    fn attach(state: &mut crate::state::GameState, aura: crate::ids::ObjectId, host: crate::ids::ObjectId) {
+    fn attach(
+        state: &mut crate::state::GameState,
+        aura: crate::ids::ObjectId,
+        host: crate::ids::ObjectId,
+    ) {
         let link = ObjectLinkV4 {
             object: host,
             zone_change_count: state.objects.get(host).zone_change_count,
@@ -756,7 +791,12 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
         ] {
             let mut state = ready_state_for(actor);
             if path == "granted" {
-                put(&mut state, actor, "Yavimaya, Cradle of Growth", Zone::Battlefield);
+                put(
+                    &mut state,
+                    actor,
+                    "Yavimaya, Cradle of Growth",
+                    Zone::Battlefield,
+                );
             }
             let source = put(&mut state, actor, land, Zone::Battlefield);
             let growth = put(&mut state, actor, "Wild Growth", Zone::Battlefield);
@@ -794,7 +834,13 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
                     swept += 1;
                     // A crossing inside the activation writes none of it.
                     if ended_at != k || (k <= activation && !unchanged(&branch)) {
-                        late.push((actor, path, k, ended_at, branch.engine.mana_ability_activations));
+                        late.push((
+                            actor,
+                            path,
+                            k,
+                            ended_at,
+                            branch.engine.mana_ability_activations,
+                        ));
                     }
                 });
             }

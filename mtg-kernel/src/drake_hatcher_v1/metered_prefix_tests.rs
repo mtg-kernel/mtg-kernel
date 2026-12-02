@@ -176,7 +176,10 @@ fn play_on(state: &mut GameState, framed: bool) {
             engine::step(state, action).unwrap();
             decision = engine::advance_until_decision(state);
             assert!(
-                !matches!(decision, Decision::GameOver { .. } | Decision::Halted { .. }),
+                !matches!(
+                    decision,
+                    Decision::GameOver { .. } | Decision::Halted { .. }
+                ),
                 "{decision:?}"
             );
         }
@@ -204,11 +207,19 @@ fn metered_prefix_recovery_warm_validation_and_unmetered_warm_up() {
     assert_eq!(prefix(&first), MeteredPrefixV1::default(), "restored cold");
     let recovered = metered(&mut first);
     assert_eq!(recovered.0, VerdictV1::Accepted);
-    assert_eq!(recovered.2.replayed, enclosing(sample), "the whole family once");
+    assert_eq!(
+        recovered.2.replayed,
+        enclosing(sample),
+        "the whole family once"
+    );
     assert!(recovered.1 > 0);
     assert_eq!(recovered.2.nested_scans, 1);
     assert_eq!(prefix(&first), published(&first));
-    assert_eq!(metered(&mut second), recovered, "two restores charge identically");
+    assert_eq!(
+        metered(&mut second),
+        recovered,
+        "two restores charge identically"
+    );
     // Warm: nothing to replay; every other check runs.
     let mut warm = copy(&first);
     let again = metered(&mut warm);
@@ -245,7 +256,10 @@ fn metered_prefix_fork_parity_sibling_advance_and_covered_edit() {
         .into_iter()
         .filter(|&index| index >= covered as u64)
         .collect::<Vec<_>>();
-    assert_eq!(moved_on.2.replayed, new_rows, "only rows past the fork's proof");
+    assert_eq!(
+        moved_on.2.replayed, new_rows,
+        "only rows past the fork's proof"
+    );
     assert_eq!(prefix(&original), published(&original));
     // The sibling charges exactly what a fresh copy of the fork charges.
     let mut reference = copy(&at_fork);
@@ -264,7 +278,10 @@ fn metered_prefix_fork_parity_sibling_advance_and_covered_edit() {
     drop(sibling);
     let before = prefix(&original);
     let repeated = metered(&mut copy(&original));
-    assert!(repeated.2.replayed.is_empty(), "repeated unchanged validation");
+    assert!(
+        repeated.2.replayed.is_empty(),
+        "repeated unchanged validation"
+    );
     assert_eq!(prefix(&original), before);
     // A covered edit: an event rewritten in place (to its own value) at an
     // enclosing row's position keeps proof only for rows strictly before it.
@@ -455,9 +472,16 @@ fn a_discarded_preview_charges_its_caller_and_leaves_the_caller_prefix() {
     let preview = metered(&mut staged);
     assert_eq!(preview.0, VerdictV1::Accepted);
     assert!(preview.1 > 0 && !preview.2.replayed.is_empty());
-    assert_eq!(prefix(&staged), published(&staged), "the preview's own prefix");
+    assert_eq!(
+        prefix(&staged),
+        published(&staged),
+        "the preview's own prefix"
+    );
     // Discarded: its work is carried, its world (and prefix) dropped.
-    assert!(!crate::step_bound_v1::carry_staged_work_v1(&mut live, &mut staged));
+    assert!(!crate::step_bound_v1::carry_staged_work_v1(
+        &mut live,
+        &mut staged
+    ));
     drop(staged);
     assert_eq!(steps_since_decision_v1(&live), preview.1);
     assert_eq!(prefix(&live), before);
@@ -488,7 +512,11 @@ fn metered_prefix_publication_and_collection_start() {
         .map(|(covered, _)| covered);
     assert_eq!(unmetered, Some(suffixed.engine.event_history.len()));
     assert!(before.collection_from < suffixed.engine.event_history.len());
-    assert_eq!(prefix(&suffixed), before, "an unmetered validation writes none");
+    assert_eq!(
+        prefix(&suffixed),
+        before,
+        "an unmetered validation writes none"
+    );
     metered_probes_v1::take();
     custody::captures_for_collection(&suffixed, &[]).unwrap();
     assert_eq!(
@@ -523,7 +551,11 @@ fn metered_prefix_publication_and_collection_start() {
         (run.0, run.1, (run.2, collection))
     });
     assert_eq!(verdict, VerdictV1::Accepted);
-    assert_eq!(probes.0.replayed, enclosing(&inapplicable), "cold positions");
+    assert_eq!(
+        probes.0.replayed,
+        enclosing(&inapplicable),
+        "cold positions"
+    );
     assert_eq!(probes.1.collection_starts, [0]);
     assert_eq!(prefix(&inapplicable), before, "nothing published");
     // Eligible uncrossed success publishes through `history.len()`.
@@ -607,7 +639,10 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
     let ((verdict, _, probes), budget, after) = run();
     assert_eq!(verdict, VerdictV1::Crossed);
     assert_eq!(after, MeteredPrefixV1::default(), "nothing published");
-    assert_eq!(probes.late_replay_work, 0, "no restore or comparison after it");
+    assert_eq!(
+        probes.late_replay_work, 0,
+        "no restore or comparison after it"
+    );
     assert!(budget.halt_source.is_some(), "the first source is latched");
     assert_eq!(budget.steps, bound + 1);
     // The warm copy completes under the same bound.
@@ -677,12 +712,19 @@ fn metered_replay_failures_and_version_retries_are_each_charged_once() {
             .count()
     };
     assert!(
-        enclosing(&recorded).iter().any(|&index| attempts(index) == 2),
+        enclosing(&recorded)
+            .iter()
+            .any(|&index| attempts(index) == 2),
         "{:?}",
         retried.2.replay_charges
     );
     assert_eq!(
-        retried.2.replay_charges.iter().map(|&(_, c)| c).sum::<u64>(),
+        retried
+            .2
+            .replay_charges
+            .iter()
+            .map(|&(_, c)| c)
+            .sum::<u64>(),
         retried.1,
         "both attempts of a retried replay are charged, once each"
     );
@@ -719,7 +761,10 @@ fn metered_charges_repeat_in_a_separate_process() {
                 "history": world.engine.event_history.len(),
                 "decision": format!("{decision:?}"),
             }));
-            if matches!(decision, Decision::GameOver { .. } | Decision::Halted { .. }) {
+            if matches!(
+                decision,
+                Decision::GameOver { .. } | Decision::Halted { .. }
+            ) {
                 break;
             }
         }
@@ -776,9 +821,8 @@ fn metered_pair_29_whole_game_timing() {
         let whole = started.elapsed();
         let mut sorted = times.clone();
         sorted.sort();
-        let quantile = |q: f64| {
-            sorted[((sorted.len() as f64 - 1.0) * q).round() as usize].as_secs_f64() * 1e3
-        };
+        let quantile =
+            |q: f64| sorted[((sorted.len() as f64 - 1.0) * q).round() as usize].as_secs_f64() * 1e3;
         let after_hatcher = times
             .iter()
             .zip(&row_at)

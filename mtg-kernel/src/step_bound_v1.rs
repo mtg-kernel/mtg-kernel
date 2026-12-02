@@ -2079,7 +2079,10 @@ mod tests {
                 engine::advance_until_decision(&mut branch)
             });
             assert!(
-                matches!(decision, Decision::Halted { .. } | Decision::GameOver { .. }),
+                matches!(
+                    decision,
+                    Decision::Halted { .. } | Decision::GameOver { .. }
+                ),
                 "charge {k}: {decision:?}"
             );
             assert_eq!(late_fingerprints_v1::take(), 0, "engine driver, charge {k}");
