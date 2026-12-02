@@ -40,6 +40,7 @@ FlatV8 observation bit for bit.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -123,24 +124,38 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-# FlatV9 action coverage (design FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md): the
-# forms, relaxations, addition order, public tie rules and issuer evidence
-# both fingerprints declare (A6).
+# FlatV9 action coverage (design FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md and its
+# C/R addendum v3): the forms, relaxations, addition order, public tie rules
+# and issuer evidence both fingerprints declare (A6).
 ACTION_COVERAGE_CONTRACT = {
     "design": "FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md sha256 "
               "42fc0b441ce9864e3568d6ff3dcd447bf5512918075320f139ed8a44806d7bd1",
+    "addendum": "FLAT-V9-ACTION-COVERAGE-ADDENDUM-CR-v3.md sha256 "
+                "ce114de52feca73003bcad09a474eac8b102b13ccf78c602976d46a5c211402b",
     "relaxed": ["engine_context.pending_legend_rule, after validation",
-                "stack[].targets stack_item entries, after validation"],
+                "stack[].targets stack_item entries, after validation",
+                "object_relations exiled_by entries equal to an exported departed hideaway link",
+                "pending_spell_copy.inherited_target controller, under the live-controller conditions",
+                "known_face_down_cards, as the native per-seat grant, extended across each incarnation"],
     "extension": {"ward_life_payments": ["pending", "queued"],
-                  "interposed_effect_choice": ["issuer", "source", "option_count", "evidence"]},
-    "validator": "features_v7.py validators with the enumerated exceptions (a)-(f) of B26 and ruling B-F",
+                  "interposed_effect_choice": ["issuer", "source", "option_count", "evidence"],
+                  "departed_hideaway_links": ["object", "exiled_by"],
+                  "copy_entry_choice": ["step", "producer_stack_index", "entrant", "actor", "candidates",
+                                        "option_count", "donor", "meaning", "colors", "cards"]},
+    "validator": "features_v7.py validators with the enumerated exceptions (a)-(j) of B26 and ruling B-F",
     "families": {
         "I": "interposed menus keep their generic rows, proven by the marker and its issuer evidence",
         "L": "choose_legend_permanent rows and member edges, members in public battlefield order",
         "S": "choose_target with target kind 3, StackTarget edges, captured-identity rows, rule H",
         "W": "life Ward subroles 38 and 39 with the typed successor's layout and order",
         "P": "attack target, exile-from-hand cost, single option, Doomsday selection, forced menace "
-             "inclusions, staged trigger order and pending-trigger history records",
+             "inclusions, staged trigger order, pending-trigger history records and face-down grants",
+        "C": "a physical Phyrexian Metamorph's noncast copy and option menus, bound to the checkpoint's "
+             "choice; option rows carry the copied donor",
+        "R1": "a departed hideaway link dropped on the exact exported pair",
+        "R2/R3": "an ordinary action object carries the card its actor may see",
+        "IR": "the inherited copy target's live controller when the raw targets agree and the chooser "
+              "controls it",
     },
     "issuer_evidence": {
         "miracle": "n = 2; source in own hand",
@@ -183,6 +198,9 @@ ACTION_COVERAGE_ENCODING = {
                       "trigger index, extra payer (3) and life / 32",
     "pending_trigger_rows": "one unlinked pending-context row per record at stack length + 1 + position, its "
                             "subrole-35 edge before the generic Ward edges",
+    "copy_option_row": "choose_effect_option; Source then one Card reference to the copied donor; canonical "
+                       "copy_of",
+    "copy_entry_library": "a Tinker entrant the chooser does not know is its one-card decision-local library",
 }
 
 
@@ -274,7 +292,8 @@ def split_extension(observation: dict[str, Any]) -> tuple[dict[str, Any], dict[s
     extensions = observation["extensions"]
     extension = extensions.get("flat_v9")
     required = {"cards", "creatures_attacked_this_turn", "history"}
-    optional = {"granted_abilities_v1", "ward_life_payments", "interposed_effect_choice"}
+    optional = {"granted_abilities_v1", "ward_life_payments", "interposed_effect_choice",
+                "departed_hideaway_links", "copy_entry_choice"}
     if (not isinstance(extension, dict) or not required <= set(extension)
             or set(extension) - required - optional):
         raise FeatureSchemaError("FlatV9 requires extensions.flat_v9 with cards, creatures_attacked_this_turn "
@@ -284,6 +303,10 @@ def split_extension(observation: dict[str, Any]) -> tuple[dict[str, Any], dict[s
         _validate_ward_life_payments(extension["ward_life_payments"])
     if "interposed_effect_choice" in extension:
         _validate_marker_shape(extension["interposed_effect_choice"])
+    if "departed_hideaway_links" in extension:
+        _validate_hideaway_links_shape(extension["departed_hideaway_links"])
+    if "copy_entry_choice" in extension:
+        _validate_copy_entry_shape(extension["copy_entry_choice"])
     count = extension["creatures_attacked_this_turn"]
     if type(count) is not int or count < 0:
         raise FeatureSchemaError("flat_v9.creatures_attacked_this_turn must be a nonnegative integer")
@@ -334,9 +357,14 @@ def _validate_history(history: Any) -> None:
         raise FeatureSchemaError("flat_v9.history has an invalid value")
 
 
-def sanitize_observation(observation: dict[str, Any]) -> dict[str, Any]:
-    """An owned copy with fields consumed or ignored by the native encoder cleared."""
+def sanitize_observation(observation: dict[str, Any],
+                         hideaway_links: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """An owned copy with fields consumed or ignored by the native encoder
+    cleared, and the departed hideaway links Rust exported dropped (C/R
+    addendum v3 B40)."""
     observation = copy.deepcopy(observation)
+    if hideaway_links:
+        _drop_departed_hideaway_links(observation, hideaway_links)
     projection = observation["projection"]
     surface = projection["surface_context"]
     if "engine_priority_version" in surface:
@@ -675,11 +703,28 @@ def _encode_unstaged_nodes(observation: dict[str, Any], legal_actions: list[dict
                            ) -> tuple[EncodedDecision, Any, _NodesV12]:
     """``_encode_unstaged`` with the node registry and the final nodes."""
     raw, extension = split_extension(observation)
+    # C/R addendum v3 B42-B43: the actor's face-down grants, then the
+    # inherited copy target's live controller, both decided on the raw
+    # observation; the grants then extend across each incarnation.
+    face_down = raw.pop("known_face_down_cards", [])
+    _validate_face_down_grants(raw, face_down)
+    controller = _inherited_live_controller(raw)
+    if controller is not None:
+        raw = copy.deepcopy(raw)
+        raw["projection"]["engine_context"]["pending_spell_copy"]["inherited_target"]["object"]["controller"] = (
+            controller)
+    face_down = _extended_face_down_grants(raw, face_down)
     rows, state = columns(raw, extension)
-    admission = _admission(raw, extension, legal_actions)
-    relaxed = sanitize_observation(raw)
+    admission = replace(_admission(raw, extension, legal_actions), inherited_rewrite=controller is not None)
+    relaxed = sanitize_observation(raw, extension.get("departed_hideaway_links"))
     menu, grants = _legacy_action_menu(legal_actions)
-    encoded, registry, base, nodes = _encode_flat_v8(relaxed, raw, extension, menu, admission)
+    # B42: every reference to a granted incarnation carries the real card, in
+    # the observation and the menu alike, as the native private key gives a
+    # looker's rows, tokens and canonical forms.
+    relaxed = _with_granted_cards(relaxed, face_down)
+    menu = _with_granted_cards(menu, face_down)
+    with _inherited_target_resolution():
+        encoded, registry, base, nodes = _encode_flat_v8(relaxed, raw, extension, menu, admission)
     objects = encoded.object_features
     extra = torch.zeros((objects.shape[0], OBJECT_EXTRA_DIM), dtype=torch.float32)
     if rows and base is None:
@@ -687,7 +732,7 @@ def _encode_unstaged_nodes(observation: dict[str, Any], legal_actions: list[dict
     if base is not None and rows:
         seen: set[int] = set()
         for card, row in rows:
-            node = registry.resolve(card["stable"])
+            node = registry.resolve(_with_granted_cards(card["stable"], face_down))
             if node in seen or not 0 <= node < objects.shape[0]:
                 raise FeatureSchemaError("each public card has its own object node")
             seen.add(node)
@@ -754,6 +799,12 @@ class _AdmissionV12:
     search_tie: bool = False
     """B20's search tie rule: a life-payment Ward or a stack-item target on
     the stack (``stack_targets_v1.rs`` ``search_tie_rule_active_v1``)."""
+    inherited_rewrite: bool = False
+    """(g) C/R addendum v3 B43 gave the inherited copy target its live
+    controller on the raw observation."""
+    copy_entry: dict[str, Any] | None = None
+    """(j) C/R addendum v3 B39: the copy-entry marker of a checkpoint Rust
+    admits (B38)."""
 
 
 def _relative(seat: str, actor: str) -> str:
@@ -884,6 +935,183 @@ def _validate_legend_menu(observation: dict[str, Any], actions: list[dict[str, A
             raise FeatureSchemaError("legend rows must keep each current member in public order")
 
 
+# -- P and IR: face-down grants and inherited targets (C/R addendum v3 B42-B44) ----
+
+FACE_DOWN_SENTINEL_IDS = frozenset({417, 418})
+CARD_REF_KEYS = frozenset({"arena_id", "card_db_id", "owner", "controller", "zone", "zone_change_count"})
+"""Face-down creature and Face-down card: the cards a face-down object's
+public reference shows (pinned by the Rust fixture)."""
+
+
+def _validate_face_down_grants(observation: dict[str, Any], grants: Any) -> None:
+    """B42: the native actor-specific grant is the authority (looker bits are
+    never cleared), so Python checks only its binding: each grant names the
+    exact live reference of one face-down public object, at most once, with
+    a real card id."""
+    if not isinstance(grants, list):
+        raise FeatureSchemaError("known_face_down_cards is a list")
+    projection = observation["projection"]
+    live = [card["stable"] for cards in projection["battlefield"] + projection["graveyards"] + [projection["exile"]]
+            for card in cards if card["stable"]["card_db_id"] in FACE_DOWN_SENTINEL_IDS]
+    seen: list[dict[str, Any]] = []
+    for grant in grants:
+        if (not isinstance(grant, dict) or set(grant) != {"object", "card_db_id", "card_name"}
+                or type(grant["card_db_id"]) is not int or not 0 <= grant["card_db_id"] <= frozen_v4.U16
+                or grant["card_db_id"] in FACE_DOWN_SENTINEL_IDS or not isinstance(grant["card_name"], str)):
+            raise FeatureSchemaError("a face-down grant names its object and a real card")
+        _validate_card_ref(grant["object"], ("known_face_down_cards", "object"))
+        if live.count(grant["object"]) != 1 or grant["object"] in seen:
+            raise FeatureSchemaError("a face-down grant names one live face-down object, once")
+        seen.append(grant["object"])
+
+
+def _inherited_live_controller(observation: dict[str, Any]) -> str | None:
+    """B43 on the raw observation: the live controller a pending spell copy's
+    inherited target takes, when the raw inherited target equals the parent's
+    stack target and, past the payment stage, the copy's; the chooser is the
+    incarnation's live controller; and nothing but those targets carries the
+    old-controller reference. None otherwise, or when nothing changes."""
+    projection = observation["projection"]
+    pending = projection["engine_context"]["pending_spell_copy"]
+    if pending is None or pending["inherited_target"]["target_kind"] != "object":
+        return None
+    inherited = pending["inherited_target"]["object"]
+
+    def spell_targets(source: dict[str, Any] | None) -> list[Any] | None:
+        if source is None:
+            return None
+        for item in projection["stack"]:
+            if (item["stack_item_kind"] == "spell"
+                    and frozen_v4._stable_key(item["source"]) == frozen_v4._stable_key(source)):
+                return item["targets"]
+        return None
+
+    if spell_targets(pending["parent"]) != [pending["inherited_target"]]:
+        return None
+    target_references = 2
+    if pending["stage"] != "payment":
+        if spell_targets(pending["copy"]) != [pending["inherited_target"]]:
+            return None
+        target_references += 1
+    live = next((card["stable"] for cards in projection["battlefield"] for card in cards
+                 if frozen_v4._stable_key(card["stable"]) == frozen_v4._stable_key(inherited)), None)
+    if live is None or live["controller"] == inherited["controller"] or pending["player"] != live["controller"]:
+        return None
+    exact = sum(1 for ref in frozen_v4._iter_card_refs(observation) if ref == inherited)
+    return live["controller"] if exact == target_references else None
+
+
+def _extended_face_down_grants(observation: dict[str, Any],
+                               grants: list[dict[str, Any]]) -> list[tuple[dict[str, Any], int]]:
+    """B43: each grant, then every other reference of its incarnation in the
+    observation (same arena id and zone change count), each with the grant's
+    card. Returns (reference, card) pairs."""
+    pairs = [(grant["object"], grant["card_db_id"]) for grant in grants]
+    references = list(frozen_v4._iter_card_refs(observation))
+    for grant in grants:
+        key = frozen_v4._stable_key(grant["object"])
+        for ref in references:
+            if (frozen_v4._stable_key(ref) == key and ref != grant["object"]
+                    and all(ref != known for known, _ in pairs)):
+                pairs.append((copy.deepcopy(ref), grant["card_db_id"]))
+    return pairs
+
+
+def _with_granted_cards(value: Any, pairs: list[tuple[dict[str, Any], int]]) -> Any:
+    """B42: a copy of ``value`` in which every card reference equal to a
+    granted (or extended) one carries the granted card, as the native private
+    key gives a looker's rows and canonical forms (``flat_policy_v2.rs``
+    ``private_key``, ``native_flat_tensorizer_v2.rs``
+    ``canonical_stable_ref_v2``)."""
+    if not pairs:
+        return value
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            if set(node) == CARD_REF_KEYS:
+                for ref, card in pairs:
+                    if node == ref:
+                        return {**node, "card_db_id": card}
+                return node
+            return {key: walk(child) for key, child in node.items()}
+        if isinstance(node, list):
+            return [walk(child) for child in node]
+        return node
+
+    return walk(value)
+
+
+@contextlib.contextmanager
+def _inherited_target_resolution():
+    """B44 (h): an inherited copy target whose exact reference, controller
+    included, is a historical record's source resolves through that record's
+    own row (``resolve_historical_source_v7``), as Rust's exact lookup does
+    (``flat_policy_v2.rs`` ``resolve_reference``). The record's row differs
+    from the live one only when the controller does."""
+    frozen = frozen_v4._NodeRegistry.resolve_context_ref_node
+
+    def resolve(self: Any, ref: dict[str, Any], group: str, order: int, source_kind: str,
+                path: tuple[str, ...]) -> int:
+        if path == ("pending_spell_copy", "inherited_target", "object"):
+            node = self._historical_source_nodes_v7.get(frozen_v4._historical_source_key_v7(ref))
+            if node is not None:
+                return node
+        return frozen(self, ref, group, order, source_kind, path)
+
+    frozen_v4._NodeRegistry.resolve_context_ref_node = resolve
+    try:
+        yield
+    finally:
+        frozen_v4._NodeRegistry.resolve_context_ref_node = frozen
+
+
+# -- R1: departed hideaway links (C/R addendum v3 B40) -----------------------------
+
+# The face-down sentinel a hidden exiled card shows, and the hideaway producers
+# a link may name: Shelldock Isle, and Collector's Cage (outside the Cube
+# pool). The Rust fixture pins these card ids against the card definitions.
+FACE_DOWN_CARD_ID = 418
+HIDEAWAY_SOURCE_IDS = frozenset({1452, 420})
+
+
+def _validate_hideaway_links_shape(links: Any) -> None:
+    if not isinstance(links, list) or not links:
+        raise FeatureSchemaError("flat_v9.departed_hideaway_links is a nonempty list when present")
+    for link in links:
+        if not isinstance(link, dict) or set(link) != {"object", "exiled_by"}:
+            raise FeatureSchemaError("a departed hideaway link names its object and its exiler")
+        _validate_card_ref(link["object"], ("departed_hideaway_links", "object"))
+        _validate_card_ref(link["exiled_by"], ("departed_hideaway_links", "exiled_by"))
+
+
+def _drop_departed_hideaway_links(observation: dict[str, Any], links: list[dict[str, Any]]) -> None:
+    """B40: Rust checked each pair against the exiled card's own source
+    record. Each must still have A2's shape (a face-down sentinel in exile,
+    exiled by a hideaway card's battlefield incarnation), its exiler must be
+    unresolved (no other reference in the observation names that
+    incarnation), and it must equal exactly one ExiledBy relation, which is
+    dropped."""
+    relations = observation["projection"]["object_relations"]
+    references: dict[tuple[int, int], int] = {}
+    for ref in frozen_v4._iter_card_refs(observation):
+        key = frozen_v4._stable_key(ref)
+        references[key] = references.get(key, 0) + 1
+    drop = []
+    for link in links:
+        card, exiler = link["object"], link["exiled_by"]
+        if (card["zone"] != "Exile" or card["card_db_id"] != FACE_DOWN_CARD_ID
+                or exiler["zone"] != "Battlefield" or exiler["card_db_id"] not in HIDEAWAY_SOURCE_IDS):
+            raise FeatureSchemaError("a departed hideaway link names a face-down card exiled by a hideaway land")
+        if references.get(frozen_v4._stable_key(exiler)) != 1:
+            raise FeatureSchemaError("a departed hideaway link's exiler must be named by nothing else")
+        relation = {"relation_kind": "exiled_by", "object": card, "exiled_by": exiler}
+        matches = [index for index, item in enumerate(relations) if item == relation]
+        if len(matches) != 1 or matches[0] in drop:
+            raise FeatureSchemaError("a departed hideaway link equals exactly one ExiledBy relation")
+        drop.append(matches[0])
+    relations[:] = [item for index, item in enumerate(relations) if index not in drop]
+
+
 # -- I: the interposed marker (B24, B25, B27) -------------------------------------
 
 
@@ -965,6 +1193,148 @@ def _validate_interposed_menu(observation: dict[str, Any], actions: list[dict[st
                 or any(item["first_count"] + item["second_count"] != total for item in combinations)
                 or seconds != list(range(seconds[0], seconds[0] + len(seconds)))):
             raise FeatureSchemaError("Vivi Ornitier's options are consecutive splits of one amount")
+
+
+# -- C: the copy-entry marker (C/R addendum v3 B38, B39) ---------------------------
+
+COPY_ENTRY_STEPS = ("copy", "option")
+COPY_ENTRY_MEANINGS = ("painter_color", "mox_diamond_discard")
+PAINTER_COLORS = ["W", "U", "B", "R", "G"]
+# The two donors whose copies ask an option in the Cube pool (pinned by the
+# Rust fixture against the card definitions).
+PAINTER_SERVANT_ID = 1010
+MOX_DIAMOND_ID = 773
+
+
+def _validate_copy_entry_shape(marker: Any) -> None:
+    """``flat_v9.copy_entry_choice`` (B39), structurally."""
+    path = ("observation", "extensions", "flat_v9", "copy_entry_choice")
+    required = {"step", "producer_stack_index", "entrant", "actor"}
+    copy_fields = {"candidates"}
+    option_fields = {"option_count", "donor", "meaning", "colors", "cards"}
+    if (not isinstance(marker, dict) or not required <= set(marker)
+            or marker["step"] not in COPY_ENTRY_STEPS or marker["actor"] not in frozen_v4.SEATS
+            or type(marker["producer_stack_index"]) is not int
+            or not 0 <= marker["producer_stack_index"] <= frozen_v4.U32):
+        raise FeatureSchemaError("flat_v9.copy_entry_choice requires its step, producer, entrant and actor")
+    extra = set(marker) - required
+    if marker["step"] == "copy":
+        if not extra <= copy_fields:
+            raise FeatureSchemaError("a copy step's marker carries only its candidates")
+        candidates = marker.get("candidates", [])
+        if not isinstance(candidates, list):
+            raise FeatureSchemaError("copy-entry candidates must be a list")
+        for ref in candidates:
+            _validate_card_ref(ref, path + ("candidates",))
+    else:
+        if not extra <= option_fields or not {"option_count", "donor", "meaning"} <= extra:
+            raise FeatureSchemaError("an option step's marker carries its option count, donor and meaning")
+        if (type(marker["option_count"]) is not int or not 1 <= marker["option_count"] <= frozen_v4.U16
+                or marker["meaning"] not in COPY_ENTRY_MEANINGS):
+            raise FeatureSchemaError("an option step's marker has a positive option count and a known meaning")
+        _validate_card_ref(marker["donor"], path + ("donor",))
+        if "colors" in marker and (not isinstance(marker["colors"], list)
+                                   or any(color not in MANA_COLORS for color in marker["colors"])):
+            raise FeatureSchemaError("copy-entry colors must be mana colors")
+        if "cards" in marker:
+            if not isinstance(marker["cards"], list):
+                raise FeatureSchemaError("copy-entry cards must be a list")
+            for ref in marker["cards"]:
+                _validate_card_ref(ref, path + ("cards",))
+    _validate_card_ref(marker["entrant"], path + ("entrant",))
+
+
+def _copy_entry_entrant_visible(observation: dict[str, Any], entrant: dict[str, Any]) -> bool:
+    """The entrant at its pre-entry zone, as the chooser sees it: a public
+    graveyard card, a card in its own hand, or a library card it knows or the
+    decision-local library shows it (B38's Tinker entrant)."""
+    projection = observation["projection"]
+    seat = frozen_v4.SEATS.index(observation["acting_player"])
+    zone = entrant["zone"]
+    if zone == "Graveyard":
+        return any(card["stable"] == entrant for cards in projection["graveyards"] for card in cards)
+    if zone == "Hand":
+        return any(card["stable"] == entrant for card in observation["own_hand"])
+    if zone == "Library":
+        search = observation["extensions"]["decision_local_library"]
+        local = [] if search is None else [card["stable"] for card in search["cards"]]
+        known = [entry["card"]["stable"] for entry in observation["known_library_cards"][seat]]
+        return entrant in local or entrant in known
+    return False
+
+
+def _validate_copy_entry_menu(observation: dict[str, Any], actions: list[dict[str, Any]],
+                              marker: dict[str, Any]) -> None:
+    """B39: Rust remains the authority (B38); Python checks that the marker,
+    the rows and the visible state agree. Copy step: one ChooseEffectTarget
+    per candidate, in order, then finish. Option step: the numbered options
+    of the entrant, the donor on the battlefield, and the meaning's evidence."""
+    actor = observation["acting_player"]
+    projection = observation["projection"]
+    entrant = marker["entrant"]
+    if marker["actor"] != actor:
+        raise FeatureSchemaError("a copy-entry menu belongs to its chooser")
+    if projection["engine_context"]["pending_effect"] is not None:
+        raise FeatureSchemaError("a copy-entry checkpoint has no pending effect")
+    if marker["producer_stack_index"] >= len(projection["stack"]):
+        raise FeatureSchemaError("a copy-entry producer is a public stack entry")
+    if entrant["owner"] != actor and entrant["zone"] != "Graveyard":
+        raise FeatureSchemaError("a hidden-zone copy entrant is the chooser's own card")
+    if not _copy_entry_entrant_visible(observation, entrant):
+        raise FeatureSchemaError("a copy-entry entrant is a card the chooser sees in its pre-entry zone")
+    battlefield = [card["stable"] for cards in projection["battlefield"] for card in cards]
+    semantics = [action["semantic"] for action in actions]
+    if marker["step"] == "copy":
+        candidates = marker.get("candidates", [])
+        keys = [frozen_v4._stable_key(ref) for ref in candidates]
+        if any(ref not in battlefield for ref in candidates) or len(keys) != len(set(keys)):
+            raise FeatureSchemaError("copy-entry candidates are distinct battlefield permanents")
+        expected = [{"action_kind": "choose_effect_target", "actor": actor, "source": entrant,
+                     "target": {"target_kind": "object", "object": ref}, "selected_count": 0,
+                     "min_targets": 0, "max_targets": 1} for ref in candidates]
+        expected.append({"action_kind": "finish_effect_selection", "actor": actor, "source": entrant,
+                         "selected_count": 0})
+        if semantics != expected:
+            raise FeatureSchemaError("copy-entry rows are one target per candidate, in order, then finish")
+        return
+    count = marker["option_count"]
+    if marker["donor"] not in battlefield:
+        raise FeatureSchemaError("a copy-entry donor is a battlefield permanent")
+    expected = [{"action_kind": "choose_effect_option", "actor": actor, "source": entrant,
+                 "option_index": index, "option_count": count} for index in range(count)]
+    if semantics != expected:
+        raise FeatureSchemaError("copy-entry option rows are the entrant's numbered options")
+    donor_card = marker["donor"]["card_db_id"]
+    if marker["meaning"] == "painter_color":
+        if (donor_card != PAINTER_SERVANT_ID or count != 5 or marker.get("colors") != PAINTER_COLORS
+                or "cards" in marker):
+            raise FeatureSchemaError("a copied Painter's Servant offers the five colors in order")
+    else:
+        cards = marker.get("cards", [])
+        own_hand = [card["stable"] for card in observation["own_hand"]]
+        if (donor_card != MOX_DIAMOND_ID or "colors" in marker or count != 1 + len(cards)
+                or any(card not in own_hand for card in cards)
+                or len({frozen_v4._stable_key(card) for card in cards}) != len(cards)):
+            raise FeatureSchemaError("a copied Mox Diamond offers decline, then the chooser's hand lands")
+
+
+def _copy_option_row(action: dict[str, Any], actor: str, registry: Any,
+                     donor: dict[str, Any]) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """B39: the generic option row with one Card reference to the copied
+    donor after its Source, and ``copy_of`` in its canonical form
+    (``native_flat_tensorizer_v2.rs``, the FlatV9 copy-entry option arm)."""
+    semantic = action["semantic"]
+    canonical = {"action_kind": "choose_effect_option", "actor": "self",
+                 "source": _canonical_card(semantic["source"], actor),
+                 "option_index": semantic["option_index"], "option_count": semantic["option_count"],
+                 "copy_of": _canonical_card(donor, actor)}
+    rows, tokens, nodes = [], [], []
+    for role, ref in (("source", semantic["source"]), ("card", donor)):
+        row, token = frozen_v4._action_ref_row(role, 0, ref, actor, 0)
+        rows.append(row)
+        tokens.append(token)
+        nodes.append(registry.resolve(ref))
+    return _hashed_row(_action_columns(semantic, actor), canonical), rows, tokens, nodes
 
 
 # -- W: life-payment Ward (B8, B9) ------------------------------------------------
@@ -1365,7 +1735,15 @@ def _validate_decision_contract_v12(observation: dict[str, Any], actions: list[d
                 if "stack_index" not in target:
                     raise FeatureSchemaError("a stack-item target row names a live entry")
     frozen_v4._validate_spell_copy_legal_actions(observation, actions)
-    if admission.marker is not None:
+    if admission.copy_entry is not None:
+        # (j) B39: the copy-entry binding replaces the pending-effect menu
+        # check (B27); an option step's rows carry the donor.
+        if admission.marker is not None:
+            raise FeatureSchemaError("a copy-entry decision carries no interposed marker")
+        _validate_copy_entry_menu(observation, actions, admission.copy_entry)
+        if admission.copy_entry["step"] == "option":
+            kinds = ["copy_option"] * len(kinds)
+    elif admission.marker is not None:
         _validate_interposed_menu(observation, actions, admission.marker)
     else:
         frozen_v4._validate_pending_effect_legal_actions(observation, actions)
@@ -1474,10 +1852,13 @@ def _admission(raw: dict[str, Any], extension: dict[str, Any], actions: list[dic
     marker = extension.get("interposed_effect_choice")
     if marker is not None:
         _validate_marker_shape(marker)
+    copy_entry = extension.get("copy_entry_choice")
+    if copy_entry is not None:
+        _validate_copy_entry_shape(copy_entry)
     stack_targets = bool(_stack_targets(raw)) or (
         isinstance(actions, list) and any(_is_stack_target_row(action) for action in actions))
     search_tie = bool(_stack_targets(raw)) or extension.get("ward_life_payments") is not None
-    return _AdmissionV12(marker=marker, legend=legend, legend_current=current or 0, stack_targets=stack_targets,
+    return _AdmissionV12(marker=marker, copy_entry=copy_entry, legend=legend, legend_current=current or 0, stack_targets=stack_targets,
                          trigger_targets=legend is None and _first_trigger_target_menu(raw, actions),
                          search_tie=search_tie)
 
@@ -1620,6 +2001,9 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
             row, refs, tokens, nodes = _attack_target_row(action, actor, registry)
         elif row_kind == "exile_from_hand":
             row, refs, tokens, nodes = _exile_from_hand_row(action, actor, registry)
+        elif row_kind == "copy_option":
+            row, refs, tokens, nodes = _copy_option_row(action, actor, registry,
+                                                        admission.copy_entry["donor"])
         else:
             row, refs, tokens, nodes = _unclassified_v7_row(action, actor, registry)
         action_rows.append(row)
@@ -2376,7 +2760,21 @@ def _validate_extensions_v12(observation: dict[str, Any], admission: _AdmissionV
     # of the target union, and its graveyard targets are public and follow it.
     selection = (search is not None and choice is not None and choice["choice_kind"] == "targets"
                  and choice["purpose"] == "card_selection")
-    if is_search != (search is not None) and not selection:
+    copy_entry = admission.copy_entry
+    if copy_entry is not None and search is not None and not is_search and not selection:
+        # (j) B38, B39: an admitted copy entry's Tinker entrant, a card of
+        # the chooser's own library it does not know, is its one-card
+        # decision-local library, with no active search.
+        known = [entry["card"]["stable"]
+                 for entry in observation["known_library_cards"][frozen_v4.SEATS.index(actor)]]
+        entrant = copy_entry["entrant"]
+        if (pending is not None or search["chooser"] != actor or search["library_owner"] != actor
+                or [card["stable"] for card in search["cards"]] != [entrant]
+                or entrant["zone"] != "Library" or entrant["owner"] != actor or entrant in known):
+            raise FeatureSchemaError("a copy entry's decision-local library is exactly its unknown "
+                                     "library entrant")
+        search = None
+    elif is_search != (search is not None) and not selection:
         raise FeatureSchemaError("decision-local library must exist exactly for an active search-result choice")
     if search is not None:
         if search["chooser"] != actor or choice["player"] != actor:
@@ -2691,6 +3089,18 @@ def _validate_engine_surface_tuple_v12(projection: dict[str, Any], engine: dict[
     raise FeatureSchemaError(f"unknown surface stage {surface_stage!r}")
 
 
+def _same_inherited_target(targets: list[Any], inherited: Any, admission: _AdmissionV12) -> bool:
+    """V7's equality, or (g): after B43 gave the inherited target its live
+    controller, equal apart from the controller."""
+    if targets == [inherited]:
+        return True
+    if not admission.inherited_rewrite or len(targets) != 1 or targets[0]["target_kind"] != "object":
+        return False
+    stack_ref, inherited_ref = targets[0]["object"], inherited["object"]
+    return ({key: value for key, value in stack_ref.items() if key != "controller"}
+            == {key: value for key, value in inherited_ref.items() if key != "controller"})
+
+
 def _validate_observation_semantics_v12(observation: dict[str, Any], admission: _AdmissionV12) -> None:
     """V7's ``_validate_observation_semantics``, calling the V12 copies."""
     p = observation["projection"]
@@ -2739,6 +3149,13 @@ def _validate_observation_semantics_v12(observation: dict[str, Any], admission: 
             # add here beyond record["source"], already appended above.
             if context["kind"] != "pending_trigger":
                 raise FeatureSchemaError(f"unknown historical source context kind: {context['kind']}")
+    pending_copy = p["engine_context"]["pending_spell_copy"]
+    if (pending_copy is not None and pending_copy["inherited_target"]["target_kind"] == "object"
+            and any(record["source"] == pending_copy["inherited_target"]["object"]
+                    for record in observation["extensions"]["historical_public_sources"])):
+        # (h) An unmodified inherited target equal to a historical record's
+        # source is that record's view of the incarnation (B44).
+        historical_source_refs_v7.append(pending_copy["inherited_target"]["object"])
     historical_source_ids_v7 = {id(ref) for ref in historical_source_refs_v7}
     identity_by_key: dict[tuple[int, int], tuple[int, str, str, str]] = {}
     for ref in frozen_v4._iter_card_refs_by_schema(observation, frozen_v4.OBSERVATION_SPEC):
@@ -2940,7 +3357,7 @@ def _validate_observation_semantics_v12(observation: dict[str, Any], admission: 
         if parent_entry is None or parent_entry[1]["stack_item_kind"] != "spell":
             raise FeatureSchemaError("pending_spell_copy parent must resolve to a live spell on the stack")
         parent_index, parent_item = parent_entry
-        if parent_item["targets"] != [pending_spell_copy["inherited_target"]]:
+        if not _same_inherited_target(parent_item["targets"], pending_spell_copy["inherited_target"], admission):
             raise FeatureSchemaError("pending_spell_copy inherited_target must match its parent spell target")
         if pending_spell_copy["stage"] == "payment":
             if parent_index != len(p["stack"]) - 1:
@@ -2955,7 +3372,7 @@ def _validate_observation_semantics_v12(observation: dict[str, Any], admission: 
                 raise FeatureSchemaError("pending_spell_copy copy must resolve to a copied spell")
             if copy_item["controller"] != pending_spell_copy["player"]:
                 raise FeatureSchemaError("pending_spell_copy stack-item controller must match the copying player")
-            if copy_item["targets"] != [pending_spell_copy["inherited_target"]]:
+            if not _same_inherited_target(copy_item["targets"], pending_spell_copy["inherited_target"], admission):
                 raise FeatureSchemaError("pending_spell_copy inherited_target must match the copied spell target")
             if copy_index != len(p["stack"]) - 1 or copy_index != parent_index + 1:
                 raise FeatureSchemaError("pending_spell_copy copy must be directly above its parent on the stack")
