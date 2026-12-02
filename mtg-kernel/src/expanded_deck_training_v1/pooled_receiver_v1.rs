@@ -2075,6 +2075,9 @@ impl ReceiverV1 {
                         slot: gap_slot,
                     },
                 );
+                // The gap moved: a waiting RTS for the new gap is granted from the GRANT
+                // reserve first (§4.10), whatever moved it.
+                self.grant_waiting_v1();
             }
             let room = {
                 let state = lock(&peer.state);
@@ -2124,7 +2127,8 @@ impl ReceiverV1 {
     /// The sweep (§4.9, §4.10), every 50 ms from the watchdog: a durable slot needs no memory,
     /// so waiting RTSs for one are granted at once and unused grants for one give their
     /// reservations back. An unused grant past its term, or a partial body holding the GRANT
-    /// reserve of a slot that has become durable, closes its session (S1).
+    /// reserve of a slot that has become durable, closes its session (S1). Then waiting RTSs
+    /// are granted, so one for a gap that moved without a release is granted within a sweep.
     fn sweep_v1(&self) {
         let durable_pending: Vec<PendingRtsV1> = {
             let mut state = lock(&self.state);
@@ -2194,6 +2198,7 @@ impl ReceiverV1 {
                 }
             }
         }
+        self.grant_waiting_v1();
     }
 }
 
