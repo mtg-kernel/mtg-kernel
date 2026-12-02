@@ -17450,6 +17450,15 @@ fn advance_loop_in_driver_v1(state: &mut GameState) -> Decision {
         return Decision::GameOver { winner: None };
     }
 
+    // An interval that already crossed (a surface's forced answer, carried
+    // into this advance) returns its terminal before the Storm receipt scan
+    // or any other work.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
+            return terminal;
+        }
+    }
+
     if let Some(decision) = halt_on_invalid_storm_cast_receipt_v1(state) {
         return decision;
     }
@@ -31919,6 +31928,11 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     // An interval an earlier append already carried past the bound admits
     // no answer: settle it here, before any validation or dispatch.
     crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
+    // The world's own checks come first, read only and uncharged, in the
+    // order every answer has met them: a world they refuse (an inconsistent
+    // restored or edited one) keeps their exact refusal, before any reissue
+    // or admission, with the world and its meter untouched.
+    validate_step_world_v1(state)?;
     let issued = match admit_issued_offer_v1(state, &action)? {
         AdmissionV1::Admitted(issued) => issued,
         // The metered reissue of a restored checkpoint crossed: its own
@@ -31926,7 +31940,8 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
         // halt on advance, as for an answer whose work crossed.
         AdmissionV1::ReissueCrossed => return Ok(()),
     };
-    let result = step_admitted_v1(state, action);
+    let result = step_routed_v1(state, action);
+    let result = settle_admitted_v1(state, result);
     if result.is_err() && state.engine.halted.is_none() {
         // A refused issued answer keeps its decision open (its charges
         // still count against this interval).
@@ -31984,11 +31999,18 @@ pub(crate) fn issue_standing_decision_v1(state: &mut GameState) -> Result<Decisi
     Ok(decision)
 }
 
-/// Applies an answer already admitted against its issued decision: a live
-/// answer after [`step`]'s admission, or a saved checkpoint's replay of an
-/// answer admitted when it was given. Shares the interval's budget.
+/// Applies an answer already admitted against its issued decision: a saved
+/// checkpoint's replay of an answer admitted when it was given ([`step`]
+/// runs the same world checks before its admission). Shares the interval's
+/// budget.
 pub(crate) fn step_admitted_v1(state: &mut GameState, action: Action) -> Result<(), String> {
-    let result = step_inner(state, action);
+    let result = validate_step_world_v1(state).and_then(|()| step_routed_v1(state, action));
+    settle_admitted_v1(state, result)
+}
+
+/// The end of an admitted answer: its decision is consumed when the answer
+/// is applied, or when its work reached a terminal.
+fn settle_admitted_v1(state: &mut GameState, result: Result<(), String>) -> Result<(), String> {
     // A valid answer whose automatic work crosses the driver budget still
     // consumes its decision. Surface and session callers see the typed halt
     // on advance, rather than treating the result as a rejected action.
@@ -32035,10 +32057,19 @@ enum AdmissionV1 {
 /// its decision) admits nothing: the answer is refused without a charge.
 /// Apart from that metered reissue, an unissued answer returns `Err` with
 /// the world, its meter and its receipts untouched.
+///
+/// A world with no current offer first meets the check every route of a
+/// pending cast makes first (read only, uncharged): an inconsistent pending
+/// cast keeps that exact refusal, before any reissue.
 fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<AdmissionV1, String> {
     use crate::step_bound_v1::{IssuanceV1, IssuedWorldV1, IssuerV1};
     let stale = matches!(state.engine.event_history.issuance_v1(),
         IssuanceV1::Issued(offer) if offer.world != IssuedWorldV1::of(state));
+    if stale || !matches!(state.engine.event_history.issuance_v1(), IssuanceV1::Issued(_)) {
+        if let Some(pending) = &state.engine.pending_cast {
+            validate_pending_cast(state, pending)?;
+        }
+    }
     if stale
         || matches!(
             state.engine.event_history.issuance_v1(),
@@ -32099,14 +32130,18 @@ fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<Admis
     Ok(AdmissionV1::Admitted(issuance))
 }
 
-fn step_inner(state: &mut GameState, action: Action) -> Result<(), String> {
+/// The checks every answer meets before its route: read only, uncharged.
+fn validate_step_world_v1(state: &GameState) -> Result<(), String> {
     if state.mandatory_loop_draw_v1.is_some() {
         return Err("the game is over: a mandatory loop made it a draw (rule 104.4b)".into());
     }
     validate_storm_cast_receipts_v1(state)?;
     // Restored trigger placement state, before any route can mutate.
     waiting_placement_v1::validate_for_step(state)?;
-    validate_trigger_placement_group(state)?;
+    validate_trigger_placement_group(state)
+}
+
+fn step_routed_v1(state: &mut GameState, action: Action) -> Result<(), String> {
     if crate::graveyard_order_v1::owns_operation(state) {
         return crate::graveyard_order_v1::step(state, action);
     }
@@ -43162,8 +43197,8 @@ mod tests {
         };
         let bolt = spell_in_hand(bolt_def);
         let weather = spell_in_hand(weather_def);
-        step(&mut state, Action::CastSpell(bolt)).unwrap();
-        step(
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -43196,7 +43231,7 @@ mod tests {
         let weather = put_in_hand(&mut state, PlayerId::P0, "Weather the Storm");
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-        step(&mut state, Action::CastSpell(weather)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(weather)).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::OrderTriggers {
@@ -43417,8 +43452,9 @@ mod tests {
             },
         );
 
-        step(&mut restored, Action::CastSpell(counter)).unwrap();
-        step(&mut restored, Action::ChooseTarget(Target::Object(weather))).unwrap();
+        issue_and_step_for_test(&mut restored, Action::CastSpell(counter)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ChooseTarget(Target::Object(weather)))
+            .unwrap();
         pass_until_one_stack_item_resolves(&mut restored);
         assert_eq!(restored.objects.get(weather).zone, Zone::Graveyard);
         assert_eq!(
