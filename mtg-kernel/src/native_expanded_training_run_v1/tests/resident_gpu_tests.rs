@@ -69,19 +69,32 @@ fn wide_config_v1(label: &str, iterations: usize) -> NativeExpandedTrainingRunV1
         encode_w_state_v1, WLearnerSourceV1, W_LEARNER_SOURCE_SCHEMA_V1,
     };
     use crate::native_policy_train_step_v1::NativePolicyValueTrainStateWideV1;
-    use crate::native_policy_value_net_v1::{NativePolicyValueModelConfigV1, NativePolicyValueNetWideV1};
-    let mut config = real_two_iteration_config_v1(label, gae_loss_m1(), ExpandedUpdateBackendV1::Cpu);
+    use crate::native_policy_value_net_v1::{
+        NativePolicyValueModelConfigV1, NativePolicyValueNetWideV1,
+    };
+    let mut config =
+        real_two_iteration_config_v1(label, gae_loss_m1(), ExpandedUpdateBackendV1::Cpu);
     let mut initial = NativePolicyValueTrainStateWideV1::new_wide_v1(
-        NativePolicyValueNetWideV1::runner_fixed_wide_v1(NativePolicyValueModelConfigV1::contract_wide_v1()).unwrap(),
+        NativePolicyValueNetWideV1::runner_fixed_wide_v1(
+            NativePolicyValueModelConfigV1::contract_wide_v1(),
+        )
+        .unwrap(),
     )
     .unwrap();
     initial.set_training_math_dims_v1(TrainingMathV1::PortableV1);
     let bytes = encode_w_state_v1(&initial).unwrap();
-    let path = config.initial_source.play_import.path.with_file_name("initial-wide.bin");
+    let path = config
+        .initial_source
+        .play_import
+        .path
+        .with_file_name("initial-wide.bin");
     fs::write(&path, &bytes).unwrap();
     config.initial_source.w_learner = Some(Box::new(WLearnerSourceV1 {
         schema: W_LEARNER_SOURCE_SCHEMA_V1.into(),
-        initial: PinnedFileV1 { path, sha256: digest(&bytes) },
+        initial: PinnedFileV1 {
+            path,
+            sha256: digest(&bytes),
+        },
     }));
     config.record_format = crate::expanded_deck_training_v1::CheckpointRecordFormatV1::V1;
     config.training_math = TrainingMathV1::PortableV1;
@@ -109,7 +122,9 @@ fn replace_attempt_numbers(bytes: &[u8]) -> Vec<u8> {
     while i < bytes.len() {
         if bytes[i..].starts_with(KEY)
             && bytes.len() >= i + KEY.len() + 6
-            && bytes[i + KEY.len()..i + KEY.len() + 6].iter().all(u8::is_ascii_digit)
+            && bytes[i + KEY.len()..i + KEY.len() + 6]
+                .iter()
+                .all(u8::is_ascii_digit)
         {
             out.extend_from_slice(b"attempt-N");
             i += KEY.len() + 6;
@@ -214,7 +229,8 @@ fn container_parts_v1(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8])> {
     if bytes.len() < 32 || &bytes[..8] != b"MTGCKPT\0" {
         return None;
     }
-    let document_length = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().ok()?)).ok()?;
+    let document_length =
+        usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().ok()?)).ok()?;
     let table_length = usize::try_from(u64::from_le_bytes(bytes[24..32].try_into().ok()?)).ok()?;
     let document_end = 32usize.checked_add(document_length)?;
     let table_end = document_end.checked_add(table_length)?;
@@ -222,7 +238,12 @@ fn container_parts_v1(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8])> {
     if data_start > bytes.len() || bytes[table_end..data_start].iter().any(|b| *b != 0) {
         return None;
     }
-    Some((&bytes[..16], &bytes[32..document_end], &bytes[document_end..table_end], &bytes[data_start..]))
+    Some((
+        &bytes[..16],
+        &bytes[32..document_end],
+        &bytes[document_end..table_end],
+        &bytes[data_start..],
+    ))
 }
 
 /// Normalizes one JSON value of the file `file` in place (rules 2 to 5).
@@ -260,7 +281,8 @@ fn normalize_json(
             if map.keys().any(|key| key.contains("attempt-")) {
                 let entries = std::mem::take(map);
                 for (key, item) in entries {
-                    let normalized = String::from_utf8(replace_attempt_numbers(key.as_bytes())).unwrap();
+                    let normalized =
+                        String::from_utf8(replace_attempt_numbers(key.as_bytes())).unwrap();
                     if map.contains_key(&normalized) {
                         collisions.push(format!("{file}: JSON key {key} normalizes to the key {normalized} already present"));
                     } else {
@@ -296,7 +318,9 @@ fn normalized_run_v1(directory: &Path) -> (RunViewV1, usize) {
     let files: BTreeMap<String, String> = all
         .iter()
         .map(|(path, bytes)| {
-            let name = String::from_utf8(replace_attempt_numbers(path.to_string_lossy().as_bytes())).unwrap();
+            let name =
+                String::from_utf8(replace_attempt_numbers(path.to_string_lossy().as_bytes()))
+                    .unwrap();
             (digest(bytes), name)
         })
         .collect();
@@ -305,11 +329,17 @@ fn normalized_run_v1(directory: &Path) -> (RunViewV1, usize) {
     let mut collisions = Vec::new();
     for path in all.keys() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        if name == "run.lock" || name == "restarts.log" || (name.starts_with('.') && name.contains(".stage")) {
+        if name == "run.lock"
+            || name == "restarts.log"
+            || (name.starts_with('.') && name.contains(".stage"))
+        {
             continue;
         }
         let text = path.to_string_lossy().to_string();
-        let attempt = text.find("attempt-").map(|i| text[i + 8..i + 14].to_owned()).unwrap_or_default();
+        let attempt = text
+            .find("attempt-")
+            .map(|i| text[i + 8..i + 14].to_owned())
+            .unwrap_or_default();
         if let Some(i) = text.find("attempt-") {
             if attempt != "000000" {
                 multi.insert(text[..i].to_owned());
@@ -371,7 +401,13 @@ fn normalized_run_v1(directory: &Path) -> (RunViewV1, usize) {
         };
         out.insert(EntryV1::File(key), bytes);
     }
-    (RunViewV1 { entries: out, collisions }, multi.len())
+    (
+        RunViewV1 {
+            entries: out,
+            collisions,
+        },
+        multi.len(),
+    )
 }
 
 /// CPU-vs-GPU identity: NO normalization of any kind and no options. The
@@ -398,8 +434,15 @@ fn raw_identity_v1(directory: &Path) -> BTreeMap<String, Vec<u8>> {
             out.insert(key, bytes);
         } else if name == "update.json" {
             let record: Value = serde_json::from_slice(&bytes).unwrap();
-            let subset: serde_json::Map<String, Value> =
-                FIELDS.iter().map(|f| ((*f).to_owned(), record.get(*f).cloned().unwrap_or(Value::Null))).collect();
+            let subset: serde_json::Map<String, Value> = FIELDS
+                .iter()
+                .map(|f| {
+                    (
+                        (*f).to_owned(),
+                        record.get(*f).cloned().unwrap_or(Value::Null),
+                    )
+                })
+                .collect();
             out.insert(key, serde_json::to_vec(&Value::Object(subset)).unwrap());
         }
     }
@@ -439,9 +482,17 @@ fn map_differences_v1<K: Ord + std::fmt::Display>(
 /// view (a collision is a difference, so a comparison involving one never
 /// passes), then by entry.
 fn run_differences_v1(reference: &RunViewV1, candidate: &RunViewV1) -> Vec<String> {
-    let mut differences: Vec<String> =
-        reference.collisions.iter().map(|c| format!("collision in the reference: {c}")).collect();
-    differences.extend(candidate.collisions.iter().map(|c| format!("collision: {c}")));
+    let mut differences: Vec<String> = reference
+        .collisions
+        .iter()
+        .map(|c| format!("collision in the reference: {c}"))
+        .collect();
+    differences.extend(
+        candidate
+            .collisions
+            .iter()
+            .map(|c| format!("collision: {c}")),
+    );
     differences.extend(map_differences_v1(&reference.entries, &candidate.entries));
     differences
 }
@@ -536,7 +587,10 @@ fn faulted_row(
             let differences = run_differences_v1(reference, &candidate);
             let identity = final_identity(result);
             (
-                differences.is_empty() && &identity == reference_identity && fired && (first_error.is_some() == expect_error),
+                differences.is_empty()
+                    && &identity == reference_identity
+                    && fired
+                    && (first_error.is_some() == expect_error),
                 json!({"differences": differences, "incomplete_attempts": incomplete,
                     "identity_equal": &identity == reference_identity}),
             )
@@ -553,11 +607,17 @@ fn faulted_row(
 }
 
 fn ordinal_v1() -> usize {
-    std::env::var("MTG_M1_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    std::env::var("MTG_M1_GPU")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 fn iterations_v1() -> usize {
-    std::env::var("MTG_M1_ITERATIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+    std::env::var("MTG_M1_ITERATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
 }
 
 #[test]
@@ -567,7 +627,11 @@ fn m1_resident_in_process_matrix() {
     if let Some(out) = &out {
         fs::create_dir_all(out).unwrap();
     }
-    let mut matrix = MatrixV1 { out, rows: Vec::new(), failures: Vec::new() };
+    let mut matrix = MatrixV1 {
+        out,
+        rows: Vec::new(),
+        failures: Vec::new(),
+    };
     let iterations = iterations_v1();
     let config = resident_config_v1("m1-resident", iterations);
     let directory = config.output_directory.clone();
@@ -579,7 +643,11 @@ fn m1_resident_in_process_matrix() {
 
     // ---- A: the CPU v2 references, before any device is installed.
     let mut references = BTreeMap::new();
-    for (name, run) in [("net8", &config), ("wide", &wide), ("record-v2", &record_v2)] {
+    for (name, run) in [
+        ("net8", &config),
+        ("wide", &wide),
+        ("record-v2", &record_v2),
+    ] {
         let _ = fs::remove_dir_all(&run.output_directory);
         let started = Instant::now();
         let result = run_native_expanded_training_v1(run, None).unwrap();
@@ -608,7 +676,11 @@ fn m1_resident_in_process_matrix() {
     // ---- B: the resident GPU runs, uninterrupted.
     crate::gpu_exact_v1::install_batched_v2_resident(ordinal_v1(), None).unwrap();
     let mut gpu_references = BTreeMap::new();
-    for (name, run) in [("net8", &config), ("wide", &wide), ("record-v2", &record_v2)] {
+    for (name, run) in [
+        ("net8", &config),
+        ("wide", &wide),
+        ("record-v2", &record_v2),
+    ] {
         let (cpu_dir, cpu_identity, _) = normalized_reference(name);
         let _ = fs::remove_dir_all(&run.output_directory);
         let before = take_log();
@@ -628,7 +700,10 @@ fn m1_resident_in_process_matrix() {
         // The recovery rows' reference (normalized view of the GPU run).
         let (gpu_files, _) = normalized_run_v1(&run.output_directory);
         // CPU v2 = GPU: raw identity, no normalization.
-        let checkpoints = gpu_raw.keys().filter(|k| k.ends_with("checkpoint.json") || k.ends_with(".bin")).count();
+        let checkpoints = gpu_raw
+            .keys()
+            .filter(|k| k.ends_with("checkpoint.json") || k.ends_with(".bin"))
+            .count();
         let differences = if checkpoints == 0 {
             vec!["no committed checkpoint".to_owned()]
         } else {
@@ -653,9 +728,13 @@ fn m1_resident_in_process_matrix() {
     // The durable publisher numbers publications under the canonical path
     // (on Windows the verbatim \\?\ form), so the plan's root is canonical too.
     std::fs::create_dir_all(&parent).unwrap();
-    let crash_root = parent.canonicalize().unwrap().join(directory.file_name().unwrap());
-    let (_, publications, _) =
-        with_crash_point_v1(&crash_root, None, || run_native_expanded_training_v1(&config, None));
+    let crash_root = parent
+        .canonicalize()
+        .unwrap()
+        .join(directory.file_name().unwrap());
+    let (_, publications, _) = with_crash_point_v1(&crash_root, None, || {
+        run_native_expanded_training_v1(&config, None)
+    });
     let _ = fs::remove_dir_all(&directory);
     // Labels only: the uninterrupted run's files in modification order
     // (parallel trajectory publications may share a slot).
@@ -665,7 +744,9 @@ fn m1_resident_in_process_matrix() {
             .into_keys()
             .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
             .map(|p| {
-                let modified = fs::metadata(gpu_dir.join(&p)).and_then(|m| m.modified()).unwrap();
+                let modified = fs::metadata(gpu_dir.join(&p))
+                    .and_then(|m| m.modified())
+                    .unwrap();
                 (modified, p.to_string_lossy().to_string())
             })
             .collect();
@@ -696,15 +777,14 @@ fn m1_resident_in_process_matrix() {
         fs::write(directory.join(&target), &bytes).unwrap();
         let (files, _) = normalized_run_v1(&directory);
         let differences = run_differences_v1(&gpu_files, &files);
-        let key = String::from_utf8(replace_attempt_numbers(target.to_string_lossy().as_bytes())).unwrap();
-        let altered_reported = differences
-            .iter()
-            .any(|d| {
-                *d == format!("differs {}", EntryV1::File(key.clone()))
-                    || ["head", "table", "tensors"]
-                        .into_iter()
-                        .any(|section| *d == format!("differs {}", EntryV1::Section(key.clone(), section)))
-            });
+        let key = String::from_utf8(replace_attempt_numbers(target.to_string_lossy().as_bytes()))
+            .unwrap();
+        let altered_reported = differences.iter().any(|d| {
+            *d == format!("differs {}", EntryV1::File(key.clone()))
+                || ["head", "table", "tensors"].into_iter().any(|section| {
+                    *d == format!("differs {}", EntryV1::Section(key.clone(), section))
+                })
+        });
         matrix.row(
             json!({"case": format!("C negative {what}"), "altered": target.to_string_lossy(), "altered_key": key,
                 "byte": at, "altered_file_reported": altered_reported, "differences": differences}),
@@ -723,7 +803,9 @@ fn m1_resident_in_process_matrix() {
             let started = Instant::now();
             let before = take_log();
             let (crashed_run, _, crashed) =
-                with_crash_point_v1(&crash_root, Some((index, point)), || run_native_expanded_training_v1(&config, None));
+                with_crash_point_v1(&crash_root, Some((index, point)), || {
+                    run_native_expanded_training_v1(&config, None)
+                });
             let resumed = run_native_expanded_training_v1(&config, None);
             let after = take_log();
             let (ok, detail) = match &resumed {
@@ -732,7 +814,10 @@ fn m1_resident_in_process_matrix() {
                     let differences = run_differences_v1(&gpu_files, &files);
                     let identity = final_identity(result);
                     (
-                        crashed && crashed_run.is_err() && differences.is_empty() && identity == gpu_identity,
+                        crashed
+                            && crashed_run.is_err()
+                            && differences.is_empty()
+                            && identity == gpu_identity,
                         json!({"differences": differences, "restarted_iterations": incomplete,
                             "identity_equal": identity == gpu_identity, "state_sha256": identity.0}),
                     )
@@ -749,7 +834,10 @@ fn m1_resident_in_process_matrix() {
         }
     }
 
-    matrix.row(json!({"case": "C publications", "publications": publications}), publications >= 20);
+    matrix.row(
+        json!({"case": "C publications", "publications": publications}),
+        publications >= 20,
+    );
 
     // ---- E: device fault cases at the second update (predecessor step 1).
     // Sticky device errors (the traps) run last: on this driver a sticky
@@ -779,12 +867,23 @@ fn m1_resident_in_process_matrix() {
     // of the freshly uploaded copy altered: the first update reloads, and
     // the upload witness must stop it before first use).
     for site in ["fail-before-marker", "fail-before-promotion", "upload"] {
-        faulted_row(&mut matrix, &format!("E fault {site}@0"), &config, &format!("{site}@0"), true, &gpu_files, &gpu_identity);
+        faulted_row(
+            &mut matrix,
+            &format!("E fault {site}@0"),
+            &config,
+            &format!("{site}@0"),
+            true,
+            &gpu_files,
+            &gpu_identity,
+        );
     }
 
     // ---- F: stale and altered resident states.
     // F1: two iterations, an altered device buffer, then the third.
-    for (case, alteration, reason) in [("F altered device buffer", "device", "device-witness"), ("F altered token", "token", "token")] {
+    for (case, alteration, reason) in [
+        ("F altered device buffer", "device", "device-witness"),
+        ("F altered token", "token", "token"),
+    ] {
         let _ = fs::remove_dir_all(&directory);
         let started = Instant::now();
         run_native_expanded_training_v1(&config, Some(iterations - 1)).unwrap();
@@ -794,7 +893,8 @@ fn m1_resident_in_process_matrix() {
         let after = take_log();
         let (files, _) = normalized_run_v1(&directory);
         let differences = run_differences_v1(&gpu_files, &files);
-        let reloaded = after.reloads.get(reason).copied().unwrap_or(0) > before.reloads.get(reason).copied().unwrap_or(0);
+        let reloaded = after.reloads.get(reason).copied().unwrap_or(0)
+            > before.reloads.get(reason).copied().unwrap_or(0);
         matrix.row(
             json!({"case": case, "expected_reload": reason, "reloaded": reloaded, "differences": differences,
                 "resident": log_delta(&before, &after), "seconds": started.elapsed().as_secs_f64()}),
@@ -811,7 +911,8 @@ fn m1_resident_in_process_matrix() {
         let after = take_log();
         let (files, _) = normalized_run_v1(&directory);
         let differences = run_differences_v1(&gpu_files, &files);
-        let reloaded = after.reloads.get("token").copied().unwrap_or(0) > before.reloads.get("token").copied().unwrap_or(0);
+        let reloaded = after.reloads.get("token").copied().unwrap_or(0)
+            > before.reloads.get("token").copied().unwrap_or(0);
         matrix.row(
             json!({"case": "F stale resident from a later step", "reloaded_on_token": reloaded,
                 "differences": differences, "resident": log_delta(&before, &after),
@@ -852,13 +953,23 @@ fn m1_resident_in_process_matrix() {
     // selected log-probability equal the host loss's), then plain; and K:
     // the CUBIN code path (the device rebuilt with MTG_GPU_BATCHED_CODE).
     for (case, env_name, env_value, rebuild) in [
-        ("D device-loss qualify", "MTG_GPU_BATCHED_LOSS", "device-qualify", false),
+        (
+            "D device-loss qualify",
+            "MTG_GPU_BATCHED_LOSS",
+            "device-qualify",
+            false,
+        ),
         ("D device-loss", "MTG_GPU_BATCHED_LOSS", "device", false),
         // K runs the qualification mode: each complete tuple is recorded. The
         // helper here is the test build's (with the trap kernel), so these
         // tuples are not production ones; those come from the production
         // build's own qualification run.
-        ("K cubin code", "MTG_GPU_BATCHED_CODE", "cubin-qualify", true),
+        (
+            "K cubin code",
+            "MTG_GPU_BATCHED_CODE",
+            "cubin-qualify",
+            true,
+        ),
     ] {
         std::env::set_var(env_name, env_value);
         if rebuild {
@@ -876,7 +987,10 @@ fn m1_resident_in_process_matrix() {
                 Ok(result) => {
                     let (candidate, _) = normalized_run_v1(&run.output_directory);
                     let differences = run_differences_v1(&files, &candidate);
-                    (differences.is_empty() && final_identity(result) == identity, json!({"differences": differences}))
+                    (
+                        differences.is_empty() && final_identity(result) == identity,
+                        json!({"differences": differences}),
+                    )
                 }
                 Err(error) => (false, json!({"error": error})),
             };
@@ -899,7 +1013,15 @@ fn m1_resident_in_process_matrix() {
     for name in ["wide", "record-v2"] {
         let run = if name == "wide" { &wide } else { &record_v2 };
         let (_, identity, files) = gpu_references[name].clone();
-        faulted_row(&mut matrix, &format!("W {name} fail-before-promotion@1"), run, "fail-before-promotion@1", true, &files, &identity);
+        faulted_row(
+            &mut matrix,
+            &format!("W {name} fail-before-promotion@1"),
+            run,
+            "fail-before-promotion@1",
+            true,
+            &files,
+            &identity,
+        );
     }
 
     // ---- S: a sticky device error, last: the update fails, every later use
@@ -919,7 +1041,11 @@ fn m1_resident_in_process_matrix() {
         // prefix (iteration 0, the update before the fault) must be there.
         let sep = std::path::MAIN_SEPARATOR;
         let prefix = format!("iterations{sep}000000{sep}");
-        let prefix_keys: Vec<&EntryV1> = gpu_files.entries.keys().filter(|key| key.path().starts_with(&prefix)).collect();
+        let prefix_keys: Vec<&EntryV1> = gpu_files
+            .entries
+            .keys()
+            .filter(|key| key.path().starts_with(&prefix))
+            .collect();
         let prefix_missing: Vec<String> = prefix_keys
             .iter()
             .copied()
@@ -927,12 +1053,22 @@ fn m1_resident_in_process_matrix() {
             .map(ToString::to_string)
             .collect();
         // A collision in either view fails the row, as in every comparison.
-        let collisions: Vec<&String> = gpu_files.collisions.iter().chain(&files.collisions).collect();
+        let collisions: Vec<&String> = gpu_files
+            .collisions
+            .iter()
+            .chain(&files.collisions)
+            .collect();
         let prefix_ok = !prefix_keys.is_empty()
             && prefix_missing.is_empty()
             && collisions.is_empty()
-            && files.entries.keys().any(|key| key.path().contains("complete.json"))
-            && files.entries.iter().all(|(key, bytes)| gpu_files.entries.get(key) == Some(bytes));
+            && files
+                .entries
+                .keys()
+                .any(|key| key.path().contains("complete.json"))
+            && files
+                .entries
+                .iter()
+                .all(|(key, bytes)| gpu_files.entries.get(key) == Some(bytes));
         let ok = fired
             && first.as_ref().is_err_and(|e| e.contains("CUDA"))
             && again.as_ref().is_err_and(|e| e.contains("CUDA"))
@@ -964,11 +1100,19 @@ fn m1_resident_in_process_matrix() {
     .collect();
     let mut actual: BTreeMap<String, usize> = BTreeMap::new();
     for row in &matrix.rows {
-        let section = row["case"].as_str().unwrap_or("").split(' ').next().unwrap_or("").to_owned();
+        let section = row["case"]
+            .as_str()
+            .unwrap_or("")
+            .split(' ')
+            .next()
+            .unwrap_or("")
+            .to_owned();
         *actual.entry(section).or_default() += 1;
     }
     let counts_ok = publications >= 20
-        && expected.iter().all(|(section, want)| *want > 0 && actual.get(*section) == Some(want));
+        && expected
+            .iter()
+            .all(|(section, want)| *want > 0 && actual.get(*section) == Some(want));
     if !counts_ok {
         matrix.failures.push("section row counts".into());
     }
@@ -1002,14 +1146,25 @@ fn m1_resident_emit_config() {
 #[ignore = "explicit E4 M1 execution only"]
 fn m1_resident_child_run() {
     let path = PathBuf::from(std::env::var_os("MTG_M1_CONFIG").expect("MTG_M1_CONFIG"));
-    let config: NativeExpandedTrainingRunV1 = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    if let Some(ordinal) = std::env::var("MTG_M1_GPU").ok().and_then(|v| v.parse().ok()) {
+    let config: NativeExpandedTrainingRunV1 =
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    if let Some(ordinal) = std::env::var("MTG_M1_GPU")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         // The child's run root: its resident log must lie outside it.
-        crate::gpu_exact_v1::install_batched_v2_resident(ordinal, Some(config.output_directory.as_path())).unwrap();
+        crate::gpu_exact_v1::install_batched_v2_resident(
+            ordinal,
+            Some(config.output_directory.as_path()),
+        )
+        .unwrap();
     }
     let result = run_native_expanded_training_v1(&config, None).unwrap();
-    println!("M1_CHILD_RESULT {}", json!({"identity": final_identity(&result).0,
-        "adam_step": final_identity(&result).1, "resident": crate::gpu_exact_v1::batched_v2_resident_record()}));
+    println!(
+        "M1_CHILD_RESULT {}",
+        json!({"identity": final_identity(&result).0,
+        "adam_step": final_identity(&result).1, "resident": crate::gpu_exact_v1::batched_v2_resident_record()})
+    );
 }
 
 /// Astra round 3, finding 4 (no GPU): the recovery comparator's keys. A
@@ -1046,19 +1201,37 @@ fn the_comparator_keeps_sections_apart_and_fails_on_collisions() {
     assert!(view.collisions.is_empty(), "{:?}", view.collisions);
     assert_eq!(incomplete, 1);
     let sep = std::path::MAIN_SEPARATOR;
-    assert_eq!(view.entries[&EntryV1::File(format!("it{sep}attempt-N{sep}x.json"))], br#"{"v":1}"#.to_vec());
-    assert_eq!(view.entries[&EntryV1::Section("c.json".into(), "head")], container[..16].to_vec());
-    assert_eq!(view.entries[&EntryV1::Section("c.json".into(), "tensors")], b"tensor bytes".to_vec());
-    assert_eq!(view.entries[&EntryV1::File("c.json#head".into())], b"a file, not a section".to_vec());
+    assert_eq!(
+        view.entries[&EntryV1::File(format!("it{sep}attempt-N{sep}x.json"))],
+        br#"{"v":1}"#.to_vec()
+    );
+    assert_eq!(
+        view.entries[&EntryV1::Section("c.json".into(), "head")],
+        container[..16].to_vec()
+    );
+    assert_eq!(
+        view.entries[&EntryV1::Section("c.json".into(), "tensors")],
+        b"tensor bytes".to_vec()
+    );
+    assert_eq!(
+        view.entries[&EntryV1::File("c.json#head".into())],
+        b"a file, not a section".to_vec()
+    );
     assert_eq!(view.entries.len(), 6);
     assert!(run_differences_v1(&view, &view).is_empty());
     // One changed byte of the file named like a section: reported as that
     // file, and nothing else differs.
     write("c.json#head", b"a file, not a sectioN");
     let (changed, _) = normalized_run_v1(&base);
-    assert_eq!(run_differences_v1(&view, &changed), vec!["differs c.json#head".to_owned()]);
+    assert_eq!(
+        run_differences_v1(&view, &changed),
+        vec!["differs c.json#head".to_owned()]
+    );
     // Two JSON keys of one object with one normalized key.
-    write("keys.json", br#"{"p/attempt-000000/f": 1, "p/attempt-000001/f": 2}"#);
+    write(
+        "keys.json",
+        br#"{"p/attempt-000000/f": 1, "p/attempt-000001/f": 2}"#,
+    );
     let (keys, _) = normalized_run_v1(&base);
     assert_eq!(keys.collisions.len(), 1, "{:?}", keys.collisions);
     assert!(!run_differences_v1(&keys, &keys).is_empty());

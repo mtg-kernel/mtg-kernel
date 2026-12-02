@@ -240,7 +240,9 @@ fn check_owner_v1(what: &str) -> Result<(), String> {
             "{what}: the resident update in flight (lease {}) belongs to another thread",
             held.serial
         )),
-        None => Err(format!("{what}: no resident update is in flight (begin_update_v1)")),
+        None => Err(format!(
+            "{what}: no resident update is in flight (begin_update_v1)"
+        )),
     }
 }
 
@@ -256,7 +258,11 @@ static FAULT_FOR_TEST: Mutex<Option<String>> = Mutex::new(None);
 /// The armed fault case: a test's, else the environment's.
 fn fault_spec() -> Option<String> {
     #[cfg(test)]
-    if let Some(spec) = FAULT_FOR_TEST.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+    if let Some(spec) = FAULT_FOR_TEST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
         return Some(spec);
     }
     std::env::var("MTG_KERNEL_GPU_BATCHED_FAULT").ok()
@@ -265,7 +271,9 @@ fn fault_spec() -> Option<String> {
 /// Tests: arms (or clears) one fault case, which may fire once again.
 #[cfg(test)]
 pub(crate) fn set_fault_for_test(spec: Option<&str>) {
-    *FAULT_FOR_TEST.lock().unwrap_or_else(PoisonError::into_inner) = spec.map(str::to_owned);
+    *FAULT_FOR_TEST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = spec.map(str::to_owned);
     FAULT_FIRED.store(false, Ordering::SeqCst);
 }
 
@@ -346,7 +354,10 @@ pub(crate) fn fault_v1(site: &str) -> bool {
     if FAULT_FIRED.swap(true, Ordering::SeqCst) {
         return false;
     }
-    event("fault", serde_json::json!({"site": site, "predecessor_step": step}));
+    event(
+        "fault",
+        serde_json::json!({"site": site, "predecessor_step": step}),
+    );
     let _ = with_device(|device| {
         if let Some(mode) = device.resident_mode.as_mut() {
             mode.log.faults_fired.push(format!("{site}@{step}"));
@@ -370,7 +381,10 @@ fn fault_held(device: &mut BatchedDeviceV2, site: &str) -> bool {
         return false;
     }
     let step = CURRENT_STEP.load(Ordering::SeqCst);
-    event("fault", serde_json::json!({"site": site, "predecessor_step": step}));
+    event(
+        "fault",
+        serde_json::json!({"site": site, "predecessor_step": step}),
+    );
     if let Some(mode) = device.resident_mode.as_mut() {
         mode.log.faults_fired.push(format!("{site}@{step}"));
     }
@@ -432,7 +446,10 @@ fn open_resident_log_v1(log: &Path, run_root: Option<&Path>) -> Result<std::fs::
         resident_log_outside_v1(log, root)?;
     }
     let file = create_log_v1(log).map_err(|e| {
-        format!("MTG_GPU_BATCHED_RESIDENT_LOG {}: {e} (the resident log must be a new file)", log.display())
+        format!(
+            "MTG_GPU_BATCHED_RESIDENT_LOG {}: {e} (the resident log must be a new file)",
+            log.display()
+        )
     })?;
     match run_root {
         Some(root) => accept_log_handle_v1(file, root),
@@ -494,14 +511,21 @@ fn handle_path_v1(file: &std::fs::File) -> Result<PathBuf, String> {
     use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetFinalPathNameByHandleW(file: *mut std::ffi::c_void, path: *mut u16, length: u32, flags: u32) -> u32;
+        fn GetFinalPathNameByHandleW(
+            file: *mut std::ffi::c_void,
+            path: *mut u16,
+            length: u32,
+            flags: u32,
+        ) -> u32;
     }
     let mut buffer = vec![0u16; 512];
     loop {
         let capacity = u32::try_from(buffer.len()).map_err(|e| e.to_string())?;
         // SAFETY: the handle is open for the call, and `buffer` holds
         // `capacity` UTF-16 units.
-        let written = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buffer.as_mut_ptr(), capacity, 0) };
+        let written = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buffer.as_mut_ptr(), capacity, 0)
+        };
         if written == 0 {
             return Err(format!(
                 "MTG_GPU_BATCHED_RESIDENT_LOG: the created file's path by handle: {}",
@@ -523,8 +547,9 @@ fn handle_path_v1(file: &std::fs::File) -> Result<PathBuf, String> {
 fn handle_path_v1(file: &std::fs::File) -> Result<PathBuf, String> {
     use std::os::unix::io::AsRawFd;
     let link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-    let path = std::fs::read_link(&link)
-        .map_err(|e| format!("MTG_GPU_BATCHED_RESIDENT_LOG: the created file's path by handle: {e}"))?;
+    let path = std::fs::read_link(&link).map_err(|e| {
+        format!("MTG_GPU_BATCHED_RESIDENT_LOG: the created file's path by handle: {e}")
+    })?;
     if !path.is_absolute() || path.to_string_lossy().ends_with(" (deleted)") {
         return Err(format!(
             "MTG_GPU_BATCHED_RESIDENT_LOG: the created file has no path by handle ({})",
@@ -541,7 +566,12 @@ fn delete_created_v1(file: &std::fs::File, _located: Option<&Path>) -> Result<()
     use std::os::windows::io::AsRawHandle;
     #[link(name = "kernel32")]
     extern "system" {
-        fn SetFileInformationByHandle(file: *mut std::ffi::c_void, class: i32, info: *const std::ffi::c_void, size: u32) -> i32;
+        fn SetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            class: i32,
+            info: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
     }
     const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
     // FILE_DISPOSITION_INFO { DeleteFile: TRUE }.
@@ -549,7 +579,12 @@ fn delete_created_v1(file: &std::fs::File, _located: Option<&Path>) -> Result<()
     // SAFETY: the handle is open with DELETE access, and `info` points to a
     // one-byte FILE_DISPOSITION_INFO for the call.
     let done = unsafe {
-        SetFileInformationByHandle(file.as_raw_handle(), FILE_DISPOSITION_INFO_CLASS, (&raw const delete).cast(), 1)
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FILE_DISPOSITION_INFO_CLASS,
+            (&raw const delete).cast(),
+            1,
+        )
     };
     if done == 0 {
         return Err(std::io::Error::last_os_error().to_string());
@@ -566,7 +601,10 @@ fn delete_created_v1(file: &std::fs::File, located: Option<&Path>) -> Result<(),
     let held = file.metadata().map_err(|e| e.to_string())?;
     let named = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-        return Err(format!("{} no longer names the created file", path.display()));
+        return Err(format!(
+            "{} no longer names the created file",
+            path.display()
+        ));
     }
     std::fs::remove_file(path).map_err(|e| e.to_string())
 }
@@ -658,7 +696,13 @@ fn arithmetic_contract(activation: i32, net: &NetShapeV2) -> String {
         h.update((option.len() as u64).to_le_bytes());
         h.update(option.as_bytes());
     }
-    for value in [activation as u64, net.hidden as u64, net.emb as u64, net.total as u64, LEAF as u64] {
+    for value in [
+        activation as u64,
+        net.hidden as u64,
+        net.emb as u64,
+        net.total as u64,
+        LEAF as u64,
+    ] {
         h.update(value.to_le_bytes());
     }
     hex(&h.finalize())
@@ -698,7 +742,11 @@ impl BatchedDeviceV2 {
         let mode = self.resident_mode.as_mut().ok_or("resident mode is off")?;
         if mode.aux.is_none() {
             let arch: &'static str = Box::leak(
-                format!("compute_{}{}", self.compute_capability.0, self.compute_capability.1).into_boxed_str(),
+                format!(
+                    "compute_{}{}",
+                    self.compute_capability.0, self.compute_capability.1
+                )
+                .into_boxed_str(),
             );
             let source = aux_source();
             let options: Vec<String> = COMPILE_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
@@ -723,7 +771,12 @@ impl BatchedDeviceV2 {
             let ptx_sha256 = hex(&Sha256::digest(ptx_src.as_bytes()));
             let nvrtc_build = nvrtc_build_v1(&ptx_src);
             let (module, cubin_sha256) = if code_mode_v1()? != "ptx-jit" {
-                let image = nvrtc_cubin_v1(&source, "mtg_gpu_batched_v2_resident.cu", self.compute_capability, &COMPILE_OPTIONS)?;
+                let image = nvrtc_cubin_v1(
+                    &source,
+                    "mtg_gpu_batched_v2_resident.cu",
+                    self.compute_capability,
+                    &COMPILE_OPTIONS,
+                )?;
                 let cubin_sha256 = hex(&Sha256::digest(&image));
                 check_cubin_v1(
                     "resident helper",
@@ -733,20 +786,33 @@ impl BatchedDeviceV2 {
                     self.driver_version,
                     &cubin_sha256,
                 )?;
-                event("helper-cubin", serde_json::json!({"cubin_sha256": cubin_sha256,
-                    "program_sha256": program_sha256, "nvrtc_build": nvrtc_build}));
+                event(
+                    "helper-cubin",
+                    serde_json::json!({"cubin_sha256": cubin_sha256,
+                    "program_sha256": program_sha256, "nvrtc_build": nvrtc_build}),
+                );
                 let module = self
                     .ctx
                     .load_module(cudarc::nvrtc::Ptx::from_binary(image))
                     .map_err(err("load resident cubin"))?;
                 (module, Some(cubin_sha256))
             } else {
-                (self.ctx.load_module(ptx).map_err(err("load resident module"))?, None)
+                (
+                    self.ctx
+                        .load_module(ptx)
+                        .map_err(err("load resident module"))?,
+                    None,
+                )
             };
-            let witness = module.load_function("m1_witness").map_err(err("m1_witness"))?;
+            let witness = module
+                .load_function("m1_witness")
+                .map_err(err("m1_witness"))?;
             #[cfg(any(test, feature = "gpu-exact-fault-injection-v1"))]
             let trap = module.load_function("m1_trap").map_err(err("m1_trap"))?;
-            let out = self.compute.alloc_zeros::<u64>(3).map_err(err("witness alloc"))?;
+            let out = self
+                .compute
+                .alloc_zeros::<u64>(3)
+                .map_err(err("witness alloc"))?;
             mode.aux = Some(AuxV2 {
                 witness,
                 #[cfg(any(test, feature = "gpu-exact-fault-injection-v1"))]
@@ -825,7 +891,11 @@ impl BatchedDeviceV2 {
             return Ok(());
         };
         self.aux()?;
-        let aux = self.resident_mode.as_ref().and_then(|m| m.aux.as_ref()).expect("compiled");
+        let aux = self
+            .resident_mode
+            .as_ref()
+            .and_then(|m| m.aux.as_ref())
+            .expect("compiled");
         launch(
             &stream,
             &aux.trap,
@@ -866,7 +936,12 @@ impl BatchedDeviceV2 {
             return Err("resident allocation: an oversized allocation succeeded".into());
         }
         let contract = arithmetic_contract(self.activation, net);
-        let token = predecessor_token_v1(&expected.lineage_sha256, &contract, expected.adam_step, &expected.state_sha256);
+        let token = predecessor_token_v1(
+            &expected.lineage_sha256,
+            &contract,
+            expected.adam_step,
+            &expected.state_sha256,
+        );
         let host = manifest_bits([parameters, first, second]);
         let reason = match &self.resident {
             None => Some("absent"),
@@ -892,8 +967,11 @@ impl BatchedDeviceV2 {
         let Some(reason) = reason else {
             let mode = self.resident_mode.as_mut().expect("resident mode");
             mode.log.reuses += 1;
-            event("reuse", serde_json::json!({"predecessor_step": expected.adam_step,
-                "token": token, "check_s": compare_s}));
+            event(
+                "reuse",
+                serde_json::json!({"predecessor_step": expected.adam_step,
+                "token": token, "check_s": compare_s}),
+            );
             return Ok(false);
         };
         // Reload: the old copy goes first, so a failure leaves none.
@@ -942,8 +1020,11 @@ impl BatchedDeviceV2 {
         let mode = self.resident_mode.as_mut().expect("resident mode");
         *mode.log.reloads.entry(reason.into()).or_default() += 1;
         mode.log.reload_bytes += 4 * packed.len() as u64;
-        event("reload", serde_json::json!({"reason": reason, "predecessor_step": expected.adam_step,
-            "token": token, "bytes": 4 * packed.len(), "seconds": started.elapsed().as_secs_f64()}));
+        event(
+            "reload",
+            serde_json::json!({"reason": reason, "predecessor_step": expected.adam_step,
+            "token": token, "bytes": 4 * packed.len(), "seconds": started.elapsed().as_secs_f64()}),
+        );
         Ok(true)
     }
 
@@ -955,17 +1036,29 @@ impl BatchedDeviceV2 {
         // A candidate that was never promoted is discarded here.
         if mode.candidate_info.take().is_some() {
             mode.log.candidates_discarded += 1;
-            event("discard", serde_json::json!({"why": "a new update began before promotion"}));
+            event(
+                "discard",
+                serde_json::json!({"why": "a new update began before promotion"}),
+            );
         }
         if mode.candidate.as_ref().is_none_or(|c| c.len() != 3 * total) {
             mode.candidate = None;
-            mode.candidate = Some(compute.alloc_zeros::<f32>(3 * total).map_err(err("candidate alloc"))?);
+            mode.candidate = Some(
+                compute
+                    .alloc_zeros::<f32>(3 * total)
+                    .map_err(err("candidate alloc"))?,
+            );
         }
         Ok(ptr(mode.candidate.as_ref().expect("allocated"), &compute))
     }
 
     /// The download witness: the host copy equals the device candidate.
-    pub(super) fn after_download(&mut self, net: &NetShapeV2, base: u64, candidate: &mut [f32]) -> Result<(), String> {
+    pub(super) fn after_download(
+        &mut self,
+        net: &NetShapeV2,
+        base: u64,
+        candidate: &mut [f32],
+    ) -> Result<(), String> {
         check_owner_v1("candidate download witness")?;
         let started = Instant::now();
         let n = net.total;
@@ -990,15 +1083,22 @@ impl BatchedDeviceV2 {
             next_step: expected.adam_step + 1,
             witness: device,
         });
-        event("candidate", serde_json::json!({"next_step": expected.adam_step + 1,
+        event(
+            "candidate",
+            serde_json::json!({"next_step": expected.adam_step + 1,
             "witness": format!("{:016x}{:016x}{:016x}", device[0], device[1], device[2]),
-            "seconds": started.elapsed().as_secs_f64()}));
+            "seconds": started.elapsed().as_secs_f64()}),
+        );
         Ok(())
     }
 
     /// Promotion; an error carries whether it was a device (CUDA) error,
     /// which marks the device lost.
-    fn promote(&mut self, state_sha256: &str, sections: [&[&[f32]]; 3]) -> Result<(), (String, bool)> {
+    fn promote(
+        &mut self,
+        state_sha256: &str,
+        sections: [&[&[f32]]; 3],
+    ) -> Result<(), (String, bool)> {
         let started = Instant::now();
         let info = self
             .resident_mode
@@ -1014,7 +1114,10 @@ impl BatchedDeviceV2 {
             committed.extend_from_slice(&layout);
         }
         if committed.len() != 3 * net.total {
-            return Err(("committed state has another size than the candidate".to_owned(), false));
+            return Err((
+                "committed state has another size than the candidate".to_owned(),
+                false,
+            ));
         }
         let host = host_witnesses(&committed);
         let base = {
@@ -1027,7 +1130,9 @@ impl BatchedDeviceV2 {
             ptr(candidate, &compute)
         };
         // A CUDA failure here is a device error: the device is lost.
-        let device = self.device_witnesses(base, net.total).map_err(|error| (error, true))?;
+        let device = self
+            .device_witnesses(base, net.total)
+            .map_err(|error| (error, true))?;
         let mode = self.resident_mode.as_mut().expect("resident mode");
         mode.log.promotion_witnesses += 1;
         if device != host || device != info.witness {
@@ -1040,13 +1145,21 @@ impl BatchedDeviceV2 {
             ));
         }
         let contract = arithmetic_contract(self.activation, &net);
-        let token = predecessor_token_v1(&info.lineage_sha256, &contract, info.next_step, state_sha256);
+        let token = predecessor_token_v1(
+            &info.lineage_sha256,
+            &contract,
+            info.next_step,
+            state_sha256,
+        );
         let resident = self
             .resident
             .as_mut()
             .ok_or_else(|| ("no resident state to replace".to_owned(), false))?;
         if resident.hidden != net.hidden {
-            return Err(("the resident state has another width than the candidate".to_owned(), false));
+            return Err((
+                "the resident state has another width than the candidate".to_owned(),
+                false,
+            ));
         }
         let mode = self.resident_mode.as_mut().expect("resident mode");
         let candidate = mode.candidate.as_mut().expect("checked above");
@@ -1056,8 +1169,11 @@ impl BatchedDeviceV2 {
         resident.witness = Some(host);
         mode.log.promotions += 1;
         mode.expected = None;
-        event("promote", serde_json::json!({"step": info.next_step, "token": token,
-            "state_sha256": state_sha256, "seconds": started.elapsed().as_secs_f64()}));
+        event(
+            "promote",
+            serde_json::json!({"step": info.next_step, "token": token,
+            "state_sha256": state_sha256, "seconds": started.elapsed().as_secs_f64()}),
+        );
         Ok(())
     }
 
@@ -1071,7 +1187,10 @@ impl BatchedDeviceV2 {
         if lost {
             self.lost = Some(reason.to_owned());
         }
-        event("invalidate", serde_json::json!({"reason": reason, "device_lost": lost}));
+        event(
+            "invalidate",
+            serde_json::json!({"reason": reason, "device_lost": lost}),
+        );
     }
 }
 
@@ -1106,11 +1225,17 @@ pub(crate) fn begin_update_v1(expected: ExpectedPredecessorV2) -> Result<Residen
         if fault_held(device, "reset") {
             device.lost = Some("fault case: device reset".into());
         }
-        let mode = device.resident_mode.as_mut().ok_or("resident mode is off")?;
+        let mode = device
+            .resident_mode
+            .as_mut()
+            .ok_or("resident mode is off")?;
         mode.log.updates_begun += 1;
-        event("begin", serde_json::json!({"predecessor_step": expected.adam_step,
+        event(
+            "begin",
+            serde_json::json!({"predecessor_step": expected.adam_step,
             "state_sha256": expected.state_sha256, "lineage_sha256": expected.lineage_sha256,
-            "lease": lease.serial}));
+            "lease": lease.serial}),
+        );
         mode.expected = Some(expected);
         Ok(())
     })??;
@@ -1167,7 +1292,9 @@ static LINEAGE_SALT_FOR_TEST: Mutex<Option<String>> = Mutex::new(None);
 /// Tests: sets (or clears) the lineage salt.
 #[cfg(test)]
 pub(crate) fn set_lineage_salt_for_test(salt: Option<&str>) {
-    *LINEAGE_SALT_FOR_TEST.lock().unwrap_or_else(PoisonError::into_inner) = salt.map(str::to_owned);
+    *LINEAGE_SALT_FOR_TEST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = salt.map(str::to_owned);
 }
 
 /// The lineage digest a resident update binds: the source's import, its
@@ -1180,7 +1307,11 @@ pub(crate) fn lineage_sha256_v1(parts: &[&str]) -> String {
         h.update(part.as_bytes());
     }
     #[cfg(test)]
-    if let Some(salt) = LINEAGE_SALT_FOR_TEST.lock().unwrap_or_else(PoisonError::into_inner).as_deref() {
+    if let Some(salt) = LINEAGE_SALT_FOR_TEST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_deref()
+    {
         h.update((salt.len() as u64).to_le_bytes());
         h.update(salt.as_bytes());
     }
@@ -1195,7 +1326,9 @@ mod tests {
     fn host_witness_matches_a_hand_computed_value_and_sees_one_bit() {
         let values = [1.0f32, -0.0, f32::from_bits(1)];
         let expected = (0..3u64).fold(0u64, |acc, i| {
-            acc.wrapping_add(mix(7 ^ ((i << 32) | u64::from(values[i as usize].to_bits()))))
+            acc.wrapping_add(mix(
+                7 ^ ((i << 32) | u64::from(values[i as usize].to_bits()))
+            ))
         });
         assert_eq!(host_witness(&values, 7), expected);
         let mut altered = values;
@@ -1216,7 +1349,11 @@ mod tests {
         let released = Arc::new(Barrier::new(2));
         let callers: Vec<_> = (0..2)
             .map(|_| {
-                let (start, checked, released) = (Arc::clone(&start), Arc::clone(&checked), Arc::clone(&released));
+                let (start, checked, released) = (
+                    Arc::clone(&start),
+                    Arc::clone(&checked),
+                    Arc::clone(&released),
+                );
                 std::thread::spawn(move || {
                     start.wait();
                     let lease = acquire_lease_v1();
@@ -1231,11 +1368,25 @@ mod tests {
                 })
             })
             .collect();
-        let results: Vec<(bool, bool, bool)> = callers.into_iter().map(|c| c.join().unwrap()).collect();
-        assert_eq!(results.iter().filter(|r| r.0).count(), 1, "exactly one caller holds the update");
-        assert!(results.iter().all(|&(won, owner, _)| won == owner), "only the holder passes the owner check");
-        assert!(results.iter().all(|r| r.2), "the refused caller begins after the first lease ends");
-        assert!(IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).is_none());
+        let results: Vec<(bool, bool, bool)> =
+            callers.into_iter().map(|c| c.join().unwrap()).collect();
+        assert_eq!(
+            results.iter().filter(|r| r.0).count(),
+            1,
+            "exactly one caller holds the update"
+        );
+        assert!(
+            results.iter().all(|&(won, owner, _)| won == owner),
+            "only the holder passes the owner check"
+        );
+        assert!(
+            results.iter().all(|r| r.2),
+            "the refused caller begins after the first lease ends"
+        );
+        assert!(IN_FLIGHT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none());
         assert!(check_owner_v1("after").is_err());
     }
 
@@ -1254,7 +1405,9 @@ mod tests {
         assert!(resident_log_outside_v1(&root.join("resident.jsonl"), &root).is_err());
         assert!(resident_log_outside_v1(&root.join("iterations").join("x.jsonl"), &root).is_err());
         std::fs::create_dir_all(&root).unwrap();
-        assert!(resident_log_outside_v1(&root.join("..").join("run").join("x.jsonl"), &root).is_err());
+        assert!(
+            resident_log_outside_v1(&root.join("..").join("run").join("x.jsonl"), &root).is_err()
+        );
         assert!(resident_log_outside_v1(&base.join("resident.jsonl"), &root).is_ok());
         assert!(resident_log_outside_v1(&base.join("run-other").join("x.jsonl"), &root).is_ok());
         // Windows names are case-insensitive: another spelling of the root

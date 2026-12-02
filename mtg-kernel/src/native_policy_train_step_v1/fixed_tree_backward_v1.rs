@@ -682,7 +682,11 @@ pub(crate) mod witness_v1 {
     }
 
     pub(super) fn emit(pass: &str, level: u32, index: usize, node: &NodeSumV1) {
-        if SINK.lock().unwrap_or_else(PoisonError::into_inner).is_none() {
+        if SINK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
             return;
         }
         let tensors = &node.tensors;

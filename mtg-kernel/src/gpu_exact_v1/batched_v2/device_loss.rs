@@ -33,7 +33,9 @@ pub(crate) fn loss_placement_v1() -> Result<LossPlacementV2, String> {
         Err(_) | Ok("host") => Ok(LossPlacementV2::Host),
         Ok("device") => Ok(LossPlacementV2::Device),
         Ok("device-qualify") => Ok(LossPlacementV2::DeviceQualify),
-        Ok(other) => Err(format!("MTG_GPU_BATCHED_LOSS must be host, device or device-qualify, not {other}")),
+        Ok(other) => Err(format!(
+            "MTG_GPU_BATCHED_LOSS must be host, device or device-qualify, not {other}"
+        )),
     }
 }
 
@@ -109,7 +111,11 @@ fn host_math_witness(func: u32, threads: usize) -> u64 {
                     let mut acc = 0u64;
                     for i in t * span..((t + 1) * span).min(1 << 32) {
                         let x = f32::from_bits(i as u32);
-                        let y = if func == 0 { libm::expf(x) } else { libm::logf(x) };
+                        let y = if func == 0 {
+                            libm::expf(x)
+                        } else {
+                            libm::logf(x)
+                        };
                         let mut bits = y.to_bits();
                         if bits & 0x7fff_ffff > 0x7f80_0000 {
                             bits = 0x7fc0_0000;
@@ -120,7 +126,9 @@ fn host_math_witness(func: u32, threads: usize) -> u64 {
                 })
             })
             .collect();
-        parts.into_iter().fold(0u64, |acc, part| acc.wrapping_add(part.join().expect("witness thread")))
+        parts.into_iter().fold(0u64, |acc, part| {
+            acc.wrapping_add(part.join().expect("witness thread"))
+        })
     })
 }
 
@@ -128,11 +136,18 @@ impl BatchedDeviceV2 {
     /// Compiles the device loss and proves its expf and logf against libm
     /// over every input (once per device).
     fn device_loss(&mut self) -> Result<&mut LossDeviceV2, String> {
-        let present = self.resident_mode.as_ref().is_some_and(|m| m.loss.is_some());
+        let present = self
+            .resident_mode
+            .as_ref()
+            .is_some_and(|m| m.loss.is_some());
         if !present {
             let started = Instant::now();
             let arch: &'static str = Box::leak(
-                format!("compute_{}{}", self.compute_capability.0, self.compute_capability.1).into_boxed_str(),
+                format!(
+                    "compute_{}{}",
+                    self.compute_capability.0, self.compute_capability.1
+                )
+                .into_boxed_str(),
             );
             let options: Vec<String> = COMPILE_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
             let mut h = Sha256::new();
@@ -156,7 +171,12 @@ impl BatchedDeviceV2 {
             let ptx_sha256 = hex(&Sha256::digest(ptx_src.as_bytes()));
             let nvrtc_build = nvrtc_build_v1(&ptx_src);
             let (module, cubin_sha256) = if code_mode_v1()? != "ptx-jit" {
-                let image = nvrtc_cubin_v1(LOSS_SOURCE, "mtg_gpu_batched_v2_loss.cu", self.compute_capability, &COMPILE_OPTIONS)?;
+                let image = nvrtc_cubin_v1(
+                    LOSS_SOURCE,
+                    "mtg_gpu_batched_v2_loss.cu",
+                    self.compute_capability,
+                    &COMPILE_OPTIONS,
+                )?;
                 let cubin_sha256 = hex(&Sha256::digest(&image));
                 check_cubin_v1(
                     "device loss",
@@ -166,18 +186,26 @@ impl BatchedDeviceV2 {
                     self.driver_version,
                     &cubin_sha256,
                 )?;
-                resident::event("device-loss-cubin", serde_json::json!({"cubin_sha256": cubin_sha256,
-                    "program_sha256": program_sha256, "nvrtc_build": nvrtc_build}));
+                resident::event(
+                    "device-loss-cubin",
+                    serde_json::json!({"cubin_sha256": cubin_sha256,
+                    "program_sha256": program_sha256, "nvrtc_build": nvrtc_build}),
+                );
                 let module = self
                     .ctx
                     .load_module(cudarc::nvrtc::Ptx::from_binary(image))
                     .map_err(err("load device loss cubin"))?;
                 (module, Some(cubin_sha256))
             } else {
-                (self.ctx.load_module(ptx).map_err(err("load device loss"))?, None)
+                (
+                    self.ctx.load_module(ptx).map_err(err("load device loss"))?,
+                    None,
+                )
             };
             let kernel = module.load_function("m1_loss").map_err(err("m1_loss"))?;
-            let witness = module.load_function("m1_math_witness").map_err(err("m1_math_witness"))?;
+            let witness = module
+                .load_function("m1_math_witness")
+                .map_err(err("m1_math_witness"))?;
             let s = &self.compute;
             let loss = LossDeviceV2 {
                 kernel,
@@ -197,20 +225,38 @@ impl BatchedDeviceV2 {
                 sel_logp: s.alloc_zeros::<f32>(1).map_err(err("alloc"))?,
                 stage: Vec::new(),
             };
-            self.resident_mode.as_mut().ok_or("device loss needs resident mode")?.loss = Some(loss);
+            self.resident_mode
+                .as_mut()
+                .ok_or("device loss needs resident mode")?
+                .loss = Some(loss);
             let proof = self.prove_loss_math()?;
-            let loss = self.resident_mode.as_mut().and_then(|m| m.loss.as_mut()).expect("set");
+            let loss = self
+                .resident_mode
+                .as_mut()
+                .and_then(|m| m.loss.as_mut())
+                .expect("set");
             loss.proof = Some(proof);
-            resident::event("device-loss-ready", serde_json::json!({"program_sha256": loss.program_sha256,
-                "ptx_sha256": loss.ptx_sha256, "seconds": started.elapsed().as_secs_f64(), "proof": loss.proof}));
+            resident::event(
+                "device-loss-ready",
+                serde_json::json!({"program_sha256": loss.program_sha256,
+                "ptx_sha256": loss.ptx_sha256, "seconds": started.elapsed().as_secs_f64(), "proof": loss.proof}),
+            );
         }
-        Ok(self.resident_mode.as_mut().and_then(|m| m.loss.as_mut()).expect("present"))
+        Ok(self
+            .resident_mode
+            .as_mut()
+            .and_then(|m| m.loss.as_mut())
+            .expect("present"))
     }
 
     fn prove_loss_math(&mut self) -> Result<serde_json::Value, String> {
         let started = Instant::now();
         let compute = self.compute.clone();
-        let loss = self.resident_mode.as_mut().and_then(|m| m.loss.as_mut()).expect("set");
+        let loss = self
+            .resident_mode
+            .as_mut()
+            .and_then(|m| m.loss.as_mut())
+            .expect("set");
         let mut out = compute.alloc_zeros::<u64>(2).map_err(err("proof alloc"))?;
         let base = ptr(&out, &compute);
         const SPAN: u64 = 1 << 28;
@@ -220,7 +266,11 @@ impl BatchedDeviceV2 {
                 launch(
                     &compute,
                     &loss.witness,
-                    LaunchConfig { grid_dim: (2048, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                    LaunchConfig {
+                        grid_dim: (2048, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
                     &[func, first, SPAN, p(base + 8 * func)],
                     "loss math witness",
                 )?;
@@ -228,7 +278,9 @@ impl BatchedDeviceV2 {
             }
         }
         let mut device = [0u64; 2];
-        compute.memcpy_dtoh(&out, &mut device).map_err(err("proof download"))?;
+        compute
+            .memcpy_dtoh(&out, &mut device)
+            .map_err(err("proof download"))?;
         compute.synchronize().map_err(err("proof"))?;
         let device_s = started.elapsed().as_secs_f64();
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -239,10 +291,12 @@ impl BatchedDeviceV2 {
                 "device expf/logf differ from libm over the full domain: device {device:016x?}, libm {host:016x?}"
             ));
         }
-        Ok(serde_json::json!({"inputs_per_function": 1u64 << 32, "functions": ["expf", "logf"],
+        Ok(
+            serde_json::json!({"inputs_per_function": 1u64 << 32, "functions": ["expf", "logf"],
             "witness": [format!("{:016x}", host[0]), format!("{:016x}", host[1])],
             "nan_payloads": "canonicalized on both sides", "device_s": device_s,
-            "seconds": started.elapsed().as_secs_f64()}))
+            "seconds": started.elapsed().as_secs_f64()}),
+        )
     }
 
     /// Uploads a pass's per-row inputs and sizes the chunk buffers and two
@@ -264,13 +318,25 @@ impl BatchedDeviceV2 {
             loss.value_row = compute.alloc_zeros::<u32>(rows).map_err(err("alloc"))?;
             loss.rows_cap = rows;
         }
-        compute.memcpy_htod(&inputs.selected, &mut loss.selected.slice_mut(..rows)).map_err(err("upload"))?;
-        compute.memcpy_htod(&inputs.d_joint, &mut loss.d_joint.slice_mut(..rows)).map_err(err("upload"))?;
-        compute.memcpy_htod(&inputs.target, &mut loss.target.slice_mut(..rows)).map_err(err("upload"))?;
-        compute.memcpy_htod(&inputs.value_row, &mut loss.value_row.slice_mut(..rows)).map_err(err("upload"))?;
+        compute
+            .memcpy_htod(&inputs.selected, &mut loss.selected.slice_mut(..rows))
+            .map_err(err("upload"))?;
+        compute
+            .memcpy_htod(&inputs.d_joint, &mut loss.d_joint.slice_mut(..rows))
+            .map_err(err("upload"))?;
+        compute
+            .memcpy_htod(&inputs.target, &mut loss.target.slice_mut(..rows))
+            .map_err(err("upload"))?;
+        compute
+            .memcpy_htod(&inputs.value_row, &mut loss.value_row.slice_mut(..rows))
+            .map_err(err("upload"))?;
         if loss.chunk_cap.0 < cap_rows || loss.chunk_cap.1 < cap_actions || loss.stage.is_empty() {
-            loss.status = compute.alloc_zeros::<u32>(cap_rows.max(1)).map_err(err("alloc"))?;
-            loss.sel_logp = compute.alloc_zeros::<f32>(cap_rows.max(1)).map_err(err("alloc"))?;
+            loss.status = compute
+                .alloc_zeros::<u32>(cap_rows.max(1))
+                .map_err(err("alloc"))?;
+            loss.sel_logp = compute
+                .alloc_zeros::<f32>(cap_rows.max(1))
+                .map_err(err("alloc"))?;
             loss.stage.clear();
             for _ in 0..2 {
                 loss.stage.push(LossStageV2 {
@@ -358,10 +424,18 @@ pub(super) fn launch_chunk_v2(
         cudarc::driver::result::memcpy_dtoh_async(stage.sel_logp.slice_mut(s), sel_logp, stream)
             .map_err(err("log-probability download"))?;
         if qualify {
-            cudarc::driver::result::memcpy_dtoh_async(stage.d_logits.slice_mut(na), bufs.dlogits, stream)
-                .map_err(err("d_logits download"))?;
-            cudarc::driver::result::memcpy_dtoh_async(stage.d_values.slice_mut(s), bufs.dvalues, stream)
-                .map_err(err("d_values download"))?;
+            cudarc::driver::result::memcpy_dtoh_async(
+                stage.d_logits.slice_mut(na),
+                bufs.dlogits,
+                stream,
+            )
+            .map_err(err("d_logits download"))?;
+            cudarc::driver::result::memcpy_dtoh_async(
+                stage.d_values.slice_mut(s),
+                bufs.dvalues,
+                stream,
+            )
+            .map_err(err("d_values download"))?;
         }
     }
     stage.ready.record(compute).map_err(err("record"))

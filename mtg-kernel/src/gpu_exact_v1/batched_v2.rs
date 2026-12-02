@@ -49,11 +49,13 @@ use timing::Phase;
 
 mod device_loss;
 mod resident;
-pub(crate) use device_loss::{loss_placement_v1, DeviceChunkV2, DeviceLossInputsV2, LossPlacementV2};
+pub(crate) use device_loss::{
+    loss_placement_v1, DeviceChunkV2, DeviceLossInputsV2, LossPlacementV2,
+};
 #[cfg(test)]
 pub(crate) use resident::{
-    alter_resident_for_test, fault_fired_for_test, log_for_test, mark_lost_for_test, set_fault_for_test,
-    set_lineage_salt_for_test, ResidentLogV2,
+    alter_resident_for_test, fault_fired_for_test, log_for_test, mark_lost_for_test,
+    set_fault_for_test, set_lineage_salt_for_test, ResidentLogV2,
 };
 
 /// The resident log a pending rebuild carries (tests).
@@ -275,7 +277,9 @@ pub(crate) fn code_mode_v1() -> Result<&'static str, String> {
         Err(_) | Ok("ptx") => Ok("ptx-jit"),
         Ok("cubin") => Ok("cubin"),
         Ok("cubin-qualify") => Ok("cubin-qualify"),
-        Ok(other) => Err(format!("MTG_GPU_BATCHED_CODE must be ptx, cubin or cubin-qualify, not {other}")),
+        Ok(other) => Err(format!(
+            "MTG_GPU_BATCHED_CODE must be ptx, cubin or cubin-qualify, not {other}"
+        )),
     }
 }
 
@@ -316,7 +320,10 @@ pub(crate) fn driver_release_v1() -> Result<String, String> {
 /// one or more ASCII digits (`610.88`, `12.8.61`); not `..`, `610.`, `610`.
 fn version_shaped_v1(text: &str) -> bool {
     let groups: Vec<&str> = text.split('.').collect();
-    groups.len() >= 2 && groups.iter().all(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()))
+    groups.len() >= 2
+        && groups
+            .iter()
+            .all(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The driver release if this process has read it (receipts).
@@ -356,7 +363,9 @@ pub(crate) fn nvrtc_build_v1(ptx: &str) -> String {
         .lines()
         .take(24)
         .map(|line| line.trim_start_matches('/').trim())
-        .filter(|line| line.starts_with("Compiler Build ID:") || line.starts_with("Cuda compilation tools"))
+        .filter(|line| {
+            line.starts_with("Compiler Build ID:") || line.starts_with("Cuda compilation tools")
+        })
         .collect();
     if parts.is_empty() {
         "unknown".to_owned()
@@ -416,22 +425,33 @@ pub(crate) fn check_cubin_v1(
         "cubin_sha256": cubin_sha256, "fault_cases_compiled": cfg!(any(test, feature = "gpu-exact-fault-injection-v1"))});
     // A qualification run records every image's tuple, approved or not.
     if code_mode_v1()? == "cubin-qualify" {
-        resident::event("cubin-qualification", serde_json::json!({"tuple": tuple, "approved": approved}));
+        resident::event(
+            "cubin-qualification",
+            serde_json::json!({"tuple": tuple, "approved": approved}),
+        );
         return Ok(());
     }
     if approved {
         return Ok(());
     }
-    Err(format!("MTG_GPU_BATCHED_CODE=cubin: this CUBIN tuple is not approved: {tuple}"))
+    Err(format!(
+        "MTG_GPU_BATCHED_CODE=cubin: this CUBIN tuple is not approved: {tuple}"
+    ))
 }
 
 /// NVRTC straight to the SASS of `cc` (a CUBIN), with `options` after the
 /// architecture. The image and its log on failure.
-pub(crate) fn nvrtc_cubin_v1(source: &str, name: &str, cc: (i32, i32), options: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn nvrtc_cubin_v1(
+    source: &str,
+    name: &str,
+    cc: (i32, i32),
+    options: &[&str],
+) -> Result<Vec<u8>, String> {
     use cudarc::nvrtc::{result as nv, sys as nvsys};
     let src = std::ffi::CString::new(source).map_err(|_| "source has a NUL byte")?;
     let cname = std::ffi::CString::new(name).map_err(|_| "name has a NUL byte")?;
-    let prog = nv::create_program(&src, Some(&cname)).map_err(|e| format!("nvrtc create: {e:?}"))?;
+    let prog =
+        nv::create_program(&src, Some(&cname)).map_err(|e| format!("nvrtc create: {e:?}"))?;
     let mut all = vec![format!("--gpu-architecture=sm_{}{}", cc.0, cc.1)];
     all.extend(options.iter().map(|o| (*o).to_owned()));
     // SAFETY: a live program; options outlive the call.
@@ -440,8 +460,15 @@ pub(crate) fn nvrtc_cubin_v1(source: &str, name: &str, cc: (i32, i32), options: 
         if let Err(error) = compiled {
             // SAFETY: as above.
             let log = unsafe { nv::get_program_log(prog) }.unwrap_or_default();
-            let log: Vec<u8> = log.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
-            return Err(format!("nvrtc cubin {name}: {error:?} {}", String::from_utf8_lossy(&log)));
+            let log: Vec<u8> = log
+                .iter()
+                .take_while(|c| **c != 0)
+                .map(|c| *c as u8)
+                .collect();
+            return Err(format!(
+                "nvrtc cubin {name}: {error:?} {}",
+                String::from_utf8_lossy(&log)
+            ));
         }
         let mut size = 0usize;
         // SAFETY: valid program and out pointer.
@@ -512,9 +539,18 @@ fn compile_program(
             &cubin_sha256,
         )?;
         let compile_seconds = started.elapsed().as_secs_f64();
-        (ctx.load_module(cudarc::nvrtc::Ptx::from_binary(image)).map_err(err("load cubin"))?, Some(cubin_sha256), compile_seconds)
+        (
+            ctx.load_module(cudarc::nvrtc::Ptx::from_binary(image))
+                .map_err(err("load cubin"))?,
+            Some(cubin_sha256),
+            compile_seconds,
+        )
     } else {
-        (ctx.load_module(ptx).map_err(err("load module"))?, None, compiled_at)
+        (
+            ctx.load_module(ptx).map_err(err("load module"))?,
+            None,
+            compiled_at,
+        )
     };
     let load_seconds = started.elapsed().as_secs_f64() - compile_seconds;
     let load = |name: &str| {
@@ -570,10 +606,14 @@ fn check_fast_tanh_constants() -> Result<(), String> {
         let value = f64::from_bits(source);
         let h = value as f32;
         if h.to_bits() != high {
-            return Err(format!("fast tanh constant {high:#010x} differs from its source"));
+            return Err(format!(
+                "fast tanh constant {high:#010x} differs from its source"
+            ));
         }
         if low != 0 && ((value - f64::from(h)) as f32).to_bits() != low {
-            return Err(format!("fast tanh constant {low:#010x} differs from its source"));
+            return Err(format!(
+                "fast tanh constant {low:#010x} differs from its source"
+            ));
         }
     }
     if ((2.0 * f64::from_bits(0x3ff71547652b82fe)) as f32).to_bits() != 0x4038aa3b {
@@ -869,7 +909,10 @@ fn in_range(values: &[i64], upper: usize) -> bool {
 /// but finiteness, which the packer checks while copying), and V8's absent
 /// pairing rows. A false result sends the step to the CPU v2 path for the
 /// canonical error, so this may refuse more than `validate` but never less.
-fn structurally_valid(view: &NativeEncodedDecisionViewV1<'_>, config: &NativePolicyValueModelConfigV1) -> bool {
+fn structurally_valid(
+    view: &NativeEncodedDecisionViewV1<'_>,
+    config: &NativePolicyValueModelConfigV1,
+) -> bool {
     let schema = view.schema;
     let objects = view.object_card_ids.len();
     let edges = view.edge_source_indices.len();
@@ -992,8 +1035,13 @@ fn pack_chunk(
     pack.f_edge = pack.f_obj + size.no * D_OBJ;
     pack.f_ref = pack.f_edge + size.ne * D_EDGE;
     pack.f_act = pack.f_ref + size.nr * D_REF;
-    let (mut a_state, mut a_obj, mut a_edge, mut a_ref, mut a_act) =
-        (pack.f_state, pack.f_obj, pack.f_edge, pack.f_ref, pack.f_act);
+    let (mut a_state, mut a_obj, mut a_edge, mut a_ref, mut a_act) = (
+        pack.f_state,
+        pack.f_obj,
+        pack.f_edge,
+        pack.f_ref,
+        pack.f_act,
+    );
     for view in views {
         let mut copy = |at: &mut usize, src: &[f32]| {
             valid &= copy_finite(&mut floats[*at..*at + src.len()], src);
@@ -1034,7 +1082,10 @@ fn pack_chunk(
     ref_off.push(r as i32);
     act_off.push(a as i32);
     let sub_off: Vec<i32> = (0..=size.s as i32).collect();
-    for (t, offs) in [&obj_off, &edge_off, &sub_off, &ref_off, &act_off].iter().enumerate() {
+    for (t, offs) in [&obj_off, &edge_off, &sub_off, &ref_off, &act_off]
+        .iter()
+        .enumerate()
+    {
         pack.i_leaf[t] = put(ints, (0..=leaves).map(|l| offs[(LEAF * l).min(size.s)]));
     }
     pack.i_act_off = put(ints, act_off.iter().copied());
@@ -1082,7 +1133,9 @@ fn pack_chunk(
         ints,
         views.iter().enumerate().flat_map(|(s, v)| {
             let base = obj_off[s];
-            v.action_ref_node_indices.iter().map(move |&x| base + x as i32)
+            v.action_ref_node_indices
+                .iter()
+                .map(move |&x| base + x as i32)
         }),
     );
     pack.i_ract = put(
@@ -1103,9 +1156,10 @@ fn pack_chunk(
     );
     pack.i_sub_act = put(
         ints,
-        views.iter().enumerate().flat_map(|(s, v)| {
-            std::iter::repeat_n(s as i32, v.action_features.len() / D_ACT)
-        }),
+        views
+            .iter()
+            .enumerate()
+            .flat_map(|(s, v)| std::iter::repeat_n(s as i32, v.action_features.len() / D_ACT)),
     );
     // Edge pooling (forward, P1): per object, every source-pass edge in edge
     // order, then every target-pass edge in edge order (entry = 2e + pass).
@@ -1159,8 +1213,13 @@ fn pack_chunk(
         }
     }
     occ.sort_by_key(|&(token, _)| token);
-    let (mut seg_start, mut seg_occ, mut seg_leaf, mut tok_seg, mut tok_id) =
-        (Vec::new(), Vec::with_capacity(occ.len()), Vec::new(), Vec::new(), Vec::new());
+    let (mut seg_start, mut seg_occ, mut seg_leaf, mut tok_seg, mut tok_id) = (
+        Vec::new(),
+        Vec::with_capacity(occ.len()),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
     let mut previous: Option<(u32, usize)> = None;
     for (q, &(token, object)) in occ.iter().enumerate() {
         let leaf = ints[pack.i_sub_obj + object as usize] as usize / LEAF;
@@ -1294,8 +1353,12 @@ impl WorkV2 {
             roots_cap,
             feat: [alloc(floats)?, alloc(floats)?],
             ints: [
-                stream.alloc_zeros::<i32>(max_ints.max(1)).map_err(err("alloc"))?,
-                stream.alloc_zeros::<i32>(max_ints.max(1)).map_err(err("alloc"))?,
+                stream
+                    .alloc_zeros::<i32>(max_ints.max(1))
+                    .map_err(err("alloc"))?,
+                stream
+                    .alloc_zeros::<i32>(max_ints.max(1))
+                    .map_err(err("alloc"))?,
             ],
             x0: alloc(no * (D_OBJ + e))?,
             obj_h1: alloc(no * h)?,
@@ -1373,7 +1436,14 @@ impl WorkV2 {
         Ok(Self { bytes, ..work })
     }
 
-    fn fits(&self, net: &NetShapeV2, cap: &ChunkSize, max_ints: usize, chunk_leaves: usize, chunks: usize) -> bool {
+    fn fits(
+        &self,
+        net: &NetShapeV2,
+        cap: &ChunkSize,
+        max_ints: usize,
+        chunk_leaves: usize,
+        chunks: usize,
+    ) -> bool {
         self.hidden == net.hidden
             && self.cap.s >= cap.s
             && self.cap.no >= cap.no
@@ -1482,18 +1552,24 @@ fn install_with(ordinal: usize, resident: bool) -> Result<(), String> {
 }
 
 /// Opens the device; resident mode when `resident_log` is given.
-fn open(ordinal: usize, resident_log: Option<resident::ResidentLogV2>) -> Result<BatchedDeviceV2, String> {
+fn open(
+    ordinal: usize,
+    resident_log: Option<resident::ResidentLogV2>,
+) -> Result<BatchedDeviceV2, String> {
     check_fast_tanh_constants()?;
     let ctx = CudaContext::new(ordinal).map_err(err("context"))?;
     // SAFETY: before any allocation on this context object; every buffer
     // below is synchronized by explicit events and stream synchronizations.
     unsafe { ctx.disable_event_tracking() };
-    ctx.set_blocking_synchronize().map_err(err("blocking wait"))?;
+    ctx.set_blocking_synchronize()
+        .map_err(err("blocking wait"))?;
     let uuid_bytes = ctx.uuid().map_err(err("uuid"))?.bytes.map(|b| b as u8);
     let uuid = cuda_uuid(&uuid_bytes);
     if let Some(expected) = std::env::var_os("MTG_ARCHIVED_LEARNER_DEVICE_UUID") {
         if expected.as_os_str() != std::ffi::OsStr::new(&uuid) {
-            return Err(format!("batched v2 CUDA context has unexpected UUID {uuid}"));
+            return Err(format!(
+                "batched v2 CUDA context has unexpected UUID {uuid}"
+            ));
         }
     }
     eprintln!("BATCHED_V2_CUDA_UUID {uuid}");
@@ -1508,7 +1584,11 @@ fn open(ordinal: usize, resident_log: Option<resident::ResidentLogV2>) -> Result
     let activation = match std::env::var("MTG_GPU_BATCHED_TANH").as_deref() {
         Err(_) | Ok("fast") => 3,
         Ok("binary64") => 1,
-        Ok(other) => return Err(format!("MTG_GPU_BATCHED_TANH must be fast or binary64, not {other}")),
+        Ok(other) => {
+            return Err(format!(
+                "MTG_GPU_BATCHED_TANH must be fast or binary64, not {other}"
+            ))
+        }
     };
     let device = BatchedDeviceV2 {
         name: ctx.name().map_err(err("name"))?,
@@ -1571,12 +1651,18 @@ fn rebuild(slot: &mut Option<BatchedDeviceV2>) -> Result<(), String> {
     // does not clear a sticky error), so the context opened next is new.
     drop(old);
     let started = Instant::now();
-    let dev = cudarc::driver::result::device::get(installed.ordinal as i32).map_err(err("device"))?;
+    let dev =
+        cudarc::driver::result::device::get(installed.ordinal as i32).map_err(err("device"))?;
     // SAFETY: this process's only user of the device's primary context is
     // this backend (resident mode), and it holds no object of the old one.
     let reset = unsafe { cudarc::driver::sys::cuDevicePrimaryCtxReset_v2(dev) }.result();
     reset.map_err(err("primary context reset"))?;
-    let CarriedV2 { reason, counters, witness, resident: carried } = CARRIED
+    let CarriedV2 {
+        reason,
+        counters,
+        witness,
+        resident: carried,
+    } = CARRIED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
@@ -1682,8 +1768,10 @@ pub fn portable_tanh_full_domain_sha256(threads: usize) -> String {
                 scope.spawn(move || {
                     let first = base + (t * span) as u32;
                     for (offset, out) in part.iter_mut().enumerate() {
-                        *out = crate::deterministic_math_v1::tanh_f32_v1(f32::from_bits(first + offset as u32))
-                            .to_bits();
+                        *out = crate::deterministic_math_v1::tanh_f32_v1(f32::from_bits(
+                            first + offset as u32,
+                        ))
+                        .to_bits();
                     }
                 });
             }
@@ -1750,10 +1838,20 @@ struct SpansV2 {
 
 impl BatchedDeviceV2 {
     fn program(&mut self, hidden: usize, emb: usize) -> Result<usize, String> {
-        if let Some(index) = self.programs.iter().position(|p| p.hidden == hidden && p.emb == emb) {
+        if let Some(index) = self
+            .programs
+            .iter()
+            .position(|p| p.hidden == hidden && p.emb == emb)
+        {
             return Ok(index);
         }
-        let program = compile_program(&self.ctx, hidden, emb, self.compute_capability, self.driver_version)?;
+        let program = compile_program(
+            &self.ctx,
+            hidden,
+            emb,
+            self.compute_capability,
+            self.driver_version,
+        )?;
         if self.tanh_proof.is_none() {
             self.tanh_proof = Some(self.prove_tanh(&program)?);
         }
@@ -1766,9 +1864,7 @@ impl BatchedDeviceV2 {
     fn prove_tanh(&self, program: &ProgramV2) -> Result<serde_json::Value, String> {
         let started = Instant::now();
         let stream = &self.compute;
-        let mut counters = stream
-            .alloc_zeros::<u32>(2)
-            .map_err(err("proof alloc"))?;
+        let mut counters = stream.alloc_zeros::<u32>(2).map_err(err("proof alloc"))?;
         stream
             .memcpy_htod(&[0u32, u32::MAX], &mut counters)
             .map_err(err("proof init"))?;
@@ -1815,7 +1911,9 @@ impl BatchedDeviceV2 {
             Err(_) => 128,
         };
         if !leaves.is_power_of_two() || leaves > MAX_CHUNK_LEAVES {
-            return Err(format!("chunk leaves must be a power of two up to {MAX_CHUNK_LEAVES}"));
+            return Err(format!(
+                "chunk leaves must be a power of two up to {MAX_CHUNK_LEAVES}"
+            ));
         }
         Ok(leaves)
     }
@@ -1932,8 +2030,8 @@ impl BatchedDeviceV2 {
             grow(chunks),
         )?);
         let work = self.work.as_ref().expect("allocated");
-        self.pinned_staging = work.stage_floats.iter().all(|b| b.pinned)
-            && work.stage_ints.iter().all(|b| b.pinned);
+        self.pinned_staging =
+            work.stage_floats.iter().all(|b| b.pinned) && work.stage_ints.iter().all(|b| b.pinned);
         // Every device allocation this device makes, by kind: the work
         // buffers' floats (`device_buffer_bytes`), their two integer staging
         // buffers, the nonfinite flags, the resident predecessor (counted
@@ -2038,7 +2136,8 @@ impl BatchedDeviceV2 {
             // The packer: packs chunk c into slot c % 2 once the driver hands
             // the slot back, uploads it on the copy stream, and reports.
             let (slot_tx, slot_rx): (SyncSender<usize>, Receiver<usize>) = sync_channel(2);
-            let (done_tx, done_rx) = sync_channel::<(Result<ChunkPack, String>, Option<(CudaEvent, CudaEvent)>)>(2);
+            let (done_tx, done_rx) =
+                sync_channel::<(Result<ChunkPack, String>, Option<(CudaEvent, CudaEvent)>)>(2);
             slot_tx.send(0).expect("packer channel");
             if chunks > 1 {
                 slot_tx.send(1).expect("packer channel");
@@ -2071,7 +2170,9 @@ impl BatchedDeviceV2 {
                         // The device slot's previous chunk has finished its compute.
                         copy_stream.wait(&used[slot]).map_err(err("slot wait"))?;
                         let timed = cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
-                        let h2d_start = copy_stream.record_event(Some(timed)).map_err(err("event"))?;
+                        let h2d_start = copy_stream
+                            .record_event(Some(timed))
+                            .map_err(err("event"))?;
                         // SAFETY: staging and device slots are sized for the
                         // largest chunk; the events above order every reuse.
                         unsafe {
@@ -2088,7 +2189,9 @@ impl BatchedDeviceV2 {
                             )
                             .map_err(err("index upload"))?;
                         }
-                        let h2d_end = copy_stream.record_event(Some(timed)).map_err(err("event"))?;
+                        let h2d_end = copy_stream
+                            .record_event(Some(timed))
+                            .map_err(err("event"))?;
                         h2d = Some((h2d_start, h2d_end));
                         copied[slot].record(&copy_stream).map_err(err("record"))?;
                         Ok(pack)
@@ -2132,84 +2235,99 @@ impl BatchedDeviceV2 {
                         // once; the host checks this chunk one chunk later.
                         let (vc, gc) = device_scalars.expect("device loss inputs");
                         timing::on_stream(compute, Phase::Loss, || {
-                            device_loss::launch_chunk_v2(compute, dl, &bufs, geo.act_off, pack.s, pack.na, pack.first_row, vc, gc, slot, qualify)
+                            device_loss::launch_chunk_v2(
+                                compute,
+                                dl,
+                                &bufs,
+                                geo.act_off,
+                                pack.s,
+                                pack.na,
+                                pack.first_row,
+                                vc,
+                                gc,
+                                slot,
+                                qualify,
+                            )
                         })?;
-                        counters.d2h_bytes += 4 * (pack.na + 4 * pack.s + if qualify { pack.na + pack.s } else { 0 }) as u64;
+                        counters.d2h_bytes += 4
+                            * (pack.na + 4 * pack.s + if qualify { pack.na + pack.s } else { 0 })
+                                as u64;
                     } else {
-                    // Logits, values and failure flags to the host loss.
-                    logits_host.resize(pack.na, 0.0f32);
-                    values_host.resize(pack.s, 0.0f32);
-                    bad_host.resize(pack.s, 0u32);
-                    timing::on_stream(compute, Phase::Download, || -> Result<(), String> {
-                        unsafe {
-                            cudarc::driver::result::memcpy_dtoh_async(
-                                &mut logits_host[..],
-                                bufs.logits,
-                                compute.cu_stream(),
-                            )
-                            .map_err(err("logits download"))?;
-                            cudarc::driver::result::memcpy_dtoh_async(
-                                &mut values_host[..],
-                                bufs.values,
-                                compute.cu_stream(),
-                            )
-                            .map_err(err("values download"))?;
-                            cudarc::driver::result::memcpy_dtoh_async(
-                                &mut bad_host[..],
-                                bufs.bad,
-                                compute.cu_stream(),
-                            )
-                            .map_err(err("flags download"))?;
+                        // Logits, values and failure flags to the host loss.
+                        logits_host.resize(pack.na, 0.0f32);
+                        values_host.resize(pack.s, 0.0f32);
+                        bad_host.resize(pack.s, 0u32);
+                        timing::on_stream(compute, Phase::Download, || -> Result<(), String> {
+                            unsafe {
+                                cudarc::driver::result::memcpy_dtoh_async(
+                                    &mut logits_host[..],
+                                    bufs.logits,
+                                    compute.cu_stream(),
+                                )
+                                .map_err(err("logits download"))?;
+                                cudarc::driver::result::memcpy_dtoh_async(
+                                    &mut values_host[..],
+                                    bufs.values,
+                                    compute.cu_stream(),
+                                )
+                                .map_err(err("values download"))?;
+                                cudarc::driver::result::memcpy_dtoh_async(
+                                    &mut bad_host[..],
+                                    bufs.bad,
+                                    compute.cu_stream(),
+                                )
+                                .map_err(err("flags download"))?;
+                            }
+                            Ok(())
+                        })?;
+                        compute.synchronize().map_err(err("forward"))?;
+                        // The chunk's upload finished before its forward began.
+                        if let Some((start, end)) = &h2d {
+                            spans.h2d_ms +=
+                                f64::from(start.elapsed_ms(end).map_err(err("h2d span"))?);
                         }
-                        Ok(())
-                    })?;
-                    compute.synchronize().map_err(err("forward"))?;
-                    // The chunk's upload finished before its forward began.
-                    if let Some((start, end)) = &h2d {
-                        spans.h2d_ms += f64::from(start.elapsed_ms(end).map_err(err("h2d span"))?);
-                    }
-                    counters.d2h_bytes += 4 * (pack.na + 2 * pack.s) as u64;
-                    let lossed = Instant::now();
-                    dlogits_host.clear();
-                    dlogits_host.resize(pack.na, 0.0f32);
-                    dvalues_host.clear();
-                    dvalues_host.resize(pack.s, 0.0f32);
-                    let proceed = {
-                        let _span = timing::host(Phase::Loss);
-                        loss(ChunkLossV2 {
-                            first_row: pack.first_row,
-                            action_offsets: &pack.action_offsets,
-                            logits: &logits_host,
-                            values: &values_host,
-                            nonfinite: &bad_host,
-                            d_logits: &mut dlogits_host,
-                            d_values: &mut dvalues_host,
-                            device: None,
-                        })
-                    };
-                    spans.loss_host += lossed.elapsed();
-                    if !proceed {
-                        return Ok(PassEndV2::Stopped);
-                    }
-                    timing::on_stream(compute, Phase::Upload, || -> Result<(), String> {
-                        // Pageable sources: the driver stages them before returning.
-                        unsafe {
-                            cudarc::driver::result::memcpy_htod_async(
-                                bufs.dlogits,
-                                &dlogits_host[..],
-                                compute.cu_stream(),
-                            )
-                            .map_err(err("d_logits upload"))?;
-                            cudarc::driver::result::memcpy_htod_async(
-                                bufs.dvalues,
-                                &dvalues_host[..],
-                                compute.cu_stream(),
-                            )
-                            .map_err(err("d_values upload"))?;
+                        counters.d2h_bytes += 4 * (pack.na + 2 * pack.s) as u64;
+                        let lossed = Instant::now();
+                        dlogits_host.clear();
+                        dlogits_host.resize(pack.na, 0.0f32);
+                        dvalues_host.clear();
+                        dvalues_host.resize(pack.s, 0.0f32);
+                        let proceed = {
+                            let _span = timing::host(Phase::Loss);
+                            loss(ChunkLossV2 {
+                                first_row: pack.first_row,
+                                action_offsets: &pack.action_offsets,
+                                logits: &logits_host,
+                                values: &values_host,
+                                nonfinite: &bad_host,
+                                d_logits: &mut dlogits_host,
+                                d_values: &mut dvalues_host,
+                                device: None,
+                            })
+                        };
+                        spans.loss_host += lossed.elapsed();
+                        if !proceed {
+                            return Ok(PassEndV2::Stopped);
                         }
-                        Ok(())
-                    })?;
-                    counters.h2d_bytes += 4 * (pack.na + pack.s) as u64;
+                        timing::on_stream(compute, Phase::Upload, || -> Result<(), String> {
+                            // Pageable sources: the driver stages them before returning.
+                            unsafe {
+                                cudarc::driver::result::memcpy_htod_async(
+                                    bufs.dlogits,
+                                    &dlogits_host[..],
+                                    compute.cu_stream(),
+                                )
+                                .map_err(err("d_logits upload"))?;
+                                cudarc::driver::result::memcpy_htod_async(
+                                    bufs.dvalues,
+                                    &dvalues_host[..],
+                                    compute.cu_stream(),
+                                )
+                                .map_err(err("d_values upload"))?;
+                            }
+                            Ok(())
+                        })?;
+                        counters.h2d_bytes += 4 * (pack.na + pack.s) as u64;
                     }
                     timing::on_stream(compute, Phase::Backward, || {
                         backward(compute, k, net, &geo, &bufs, params)
@@ -2218,7 +2336,15 @@ impl BatchedDeviceV2 {
                     let tree_done = match witness.as_mut() {
                         Some(lines) => {
                             chunk_tokens.push(witness_chunk(
-                                compute, k, net, &geo, &bufs, chunk, chunk_leaves, pass_name, lines,
+                                compute,
+                                k,
+                                net,
+                                &geo,
+                                &bufs,
+                                chunk,
+                                chunk_leaves,
+                                pass_name,
+                                lines,
                             )?);
                             true
                         }
@@ -2229,7 +2355,9 @@ impl BatchedDeviceV2 {
                     })?;
                     if let Some(lines) = witness.as_mut() {
                         let tokens = chunk_tokens.last().map_or(&[][..], Vec::as_slice);
-                        witness_chunk_root(compute, net, root, chunk, level_m, pass_name, lines, tokens)?;
+                        witness_chunk_root(
+                            compute, net, root, chunk, level_m, pass_name, lines, tokens,
+                        )?;
                     }
                     used[slot].record(compute).map_err(err("record"))?;
                     if let Some(dl) = dl.as_deref_mut() {
@@ -2245,7 +2373,12 @@ impl BatchedDeviceV2 {
                         if let Some(previous) = pending.replace(current) {
                             let checked = Instant::now();
                             let proceed = device_loss::check_chunk_v2(
-                                loss, dl, &previous, qualify, &mut dlogits_host, &mut dvalues_host,
+                                loss,
+                                dl,
+                                &previous,
+                                qualify,
+                                &mut dlogits_host,
+                                &mut dvalues_host,
                             )?;
                             spans.loss_host += checked.elapsed();
                             if !proceed {
@@ -2255,11 +2388,14 @@ impl BatchedDeviceV2 {
                         if let Some((start, end)) = &h2d {
                             start.synchronize().map_err(err("h2d span"))?;
                             end.synchronize().map_err(err("h2d span"))?;
-                            spans.h2d_ms += f64::from(start.elapsed_ms(end).map_err(err("h2d span"))?);
+                            spans.h2d_ms +=
+                                f64::from(start.elapsed_ms(end).map_err(err("h2d span"))?);
                         }
                     }
                     if chunk + 2 < chunks {
-                        slot_tx.send(slot).map_err(|_| "batched v2 packer stopped".to_string())?;
+                        slot_tx
+                            .send(slot)
+                            .map_err(|_| "batched v2 packer stopped".to_string())?;
                     }
                     spans.chunks += 1;
                     spans.rows += pack.s;
@@ -2267,7 +2403,12 @@ impl BatchedDeviceV2 {
                 if let (Some(dl), Some(previous)) = (dl.as_deref_mut(), pending.take()) {
                     let checked = Instant::now();
                     let proceed = device_loss::check_chunk_v2(
-                        loss, dl, &previous, qualify, &mut dlogits_host, &mut dvalues_host,
+                        loss,
+                        dl,
+                        &previous,
+                        qualify,
+                        &mut dlogits_host,
+                        &mut dvalues_host,
                     )?;
                     spans.loss_host += checked.elapsed();
                     if !proceed {
@@ -2278,7 +2419,15 @@ impl BatchedDeviceV2 {
                 let roots = roots_ptr;
                 match witness.as_mut() {
                     Some(lines) => witness_roots(
-                        compute, k, net, roots, chunks, level_m, pass_name, lines, &chunk_tokens,
+                        compute,
+                        k,
+                        net,
+                        roots,
+                        chunks,
+                        level_m,
+                        pass_name,
+                        lines,
+                        &chunk_tokens,
                     )?,
                     None => timing::on_stream(compute, Phase::Reduce, || {
                         launch(
@@ -2409,13 +2558,25 @@ impl BatchedDeviceV2 {
         let mut ann_root = announcement_scale.map(|_| vec![0.0f32; n]);
         timing::on_stream(compute, Phase::Download, || -> Result<(), String> {
             unsafe {
-                cudarc::driver::result::memcpy_dtoh_async(&mut candidate[..], cand, compute.cu_stream())
-                    .map_err(err("candidate download"))?;
-                cudarc::driver::result::memcpy_dtoh_async(&mut rest_root[..], rest, compute.cu_stream())
-                    .map_err(err("root download"))?;
+                cudarc::driver::result::memcpy_dtoh_async(
+                    &mut candidate[..],
+                    cand,
+                    compute.cu_stream(),
+                )
+                .map_err(err("candidate download"))?;
+                cudarc::driver::result::memcpy_dtoh_async(
+                    &mut rest_root[..],
+                    rest,
+                    compute.cu_stream(),
+                )
+                .map_err(err("root download"))?;
                 if let Some(ann_root) = ann_root.as_mut() {
-                    cudarc::driver::result::memcpy_dtoh_async(&mut ann_root[..], ann, compute.cu_stream())
-                        .map_err(err("announcement root download"))?;
+                    cudarc::driver::result::memcpy_dtoh_async(
+                        &mut ann_root[..],
+                        ann,
+                        compute.cu_stream(),
+                    )
+                    .map_err(err("announcement root download"))?;
                 }
             }
             Ok(())
@@ -2700,7 +2861,16 @@ fn gather(
         s,
         &k.gather,
         grid1(rows * len, 256),
-        &[p(x), i(ld_x), i(dcol), p(src), i(ld_s), p(map), i(len), i(rows)],
+        &[
+            p(x),
+            i(ld_x),
+            i(dcol),
+            p(src),
+            i(ld_s),
+            p(map),
+            i(len),
+            i(rows),
+        ],
         "gather",
     )
 }
@@ -2808,7 +2978,16 @@ fn layer_forward(
             s,
             &k.fwd_col,
             grid1(rows, 128),
-            &[p(x), i(rows), i(shape.k), p(w), p(b), p(y), p(row_sub), p(bufs.bad)],
+            &[
+                p(x),
+                i(rows),
+                i(shape.k),
+                p(w),
+                p(b),
+                p(y),
+                p(row_sub),
+                p(bufs.bad),
+            ],
             "forward column",
         );
     }
@@ -2821,7 +3000,17 @@ fn layer_forward(
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         },
-        &[p(x), i(rows), i(shape.k), p(w), p(b), p(y), i(a), p(row_sub), p(bufs.bad)],
+        &[
+            p(x),
+            i(rows),
+            i(shape.k),
+            p(w),
+            p(b),
+            p(y),
+            i(a),
+            p(row_sub),
+            p(bufs.bad),
+        ],
         "forward tile",
     )
 }
@@ -2857,7 +3046,18 @@ fn forward(
     // Edges: features, source object, target object.
     gather(s, k, b.x2, k2, 0, geo.edge_f, D_EDGE, 0, D_EDGE, geo.ne)?;
     gather(s, k, b.x2, k2, D_EDGE, b.obj_base, h, geo.esrc, h, geo.ne)?;
-    gather(s, k, b.x2, k2, D_EDGE + h, b.obj_base, h, geo.etgt, h, geo.ne)?;
+    gather(
+        s,
+        k,
+        b.x2,
+        k2,
+        D_EDGE + h,
+        b.obj_base,
+        h,
+        geo.etgt,
+        h,
+        geo.ne,
+    )?;
     fwd(2, b.x2, b.edge_h1)?;
     fwd(3, b.edge_h1, b.edge_h)?;
     // Node update input: object base, then the edge pool (P1, pass-major).
@@ -2928,7 +3128,18 @@ fn forward(
     fwd(10, b.x10, b.act_h1)?;
     fwd(11, b.act_h1, b.act_h)?;
     // Scorer input: the substep's state hidden row, then the action row.
-    gather(s, k, b.x12, 2 * h, 0, b.state_hidden, h, geo.sub_act, h, geo.na)?;
+    gather(
+        s,
+        k,
+        b.x12,
+        2 * h,
+        0,
+        b.state_hidden,
+        h,
+        geo.sub_act,
+        h,
+        geo.na,
+    )?;
     gather(s, k, b.x12, 2 * h, h, b.act_h, h, 0, h, geo.na)?;
     fwd(12, b.x12, b.scorer_h)?;
     fwd(13, b.scorer_h, b.logits)?;
@@ -2966,7 +3177,15 @@ fn layer_backward(
             s,
             &k.dz,
             grid1(rows * n, 256),
-            &[p(dy), i(ld_y), p(y), p(b.dz), i(rows), i(n), i(usize::from(shape.tanh))],
+            &[
+                p(dy),
+                i(ld_y),
+                p(y),
+                p(b.dz),
+                i(rows),
+                i(n),
+                i(usize::from(shape.tanh)),
+            ],
             "dz",
         )?;
         dz = b.dz;
@@ -3038,7 +3257,15 @@ fn layer_backward(
             s,
             &k.dw_bias_leaf,
             grid1(geo.leaves * net.hidden, 128),
-            &[p(dz), p(leaf_start), i(geo.leaves), i(kk), dense, off, p(b.partial)],
+            &[
+                p(dz),
+                p(leaf_start),
+                i(geo.leaves),
+                i(kk),
+                dense,
+                off,
+                p(b.partial),
+            ],
             "dw bias",
         )
     }
@@ -3054,7 +3281,8 @@ fn backward(
     params: u64,
 ) -> Result<(), String> {
     let h = net.hidden;
-    let back = |l, x, y, dy, ld_y, dx| layer_backward(s, k, net, geo, b, params, l, x, y, dy, ld_y, dx);
+    let back =
+        |l, x, y, dy, ld_y, dx| layer_backward(s, k, net, geo, b, params, l, x, y, dy, ld_y, dx);
     // Value head, then scorer.
     back(15, b.value_h, b.values, b.dvalues, 1, b.d_value_h)?;
     back(14, b.state_hidden, b.value_h, b.d_value_h, h, b.d_sh_value)?;
@@ -3077,13 +3305,27 @@ fn backward(
         },
     )?;
     // Actions (d_act_h is the scorer input's second half), then refs.
-    back(11, b.act_h1, b.act_h, b.dx12 + 4 * h as u64, 2 * h, b.d_act_h1)?;
+    back(
+        11,
+        b.act_h1,
+        b.act_h,
+        b.dx12 + 4 * h as u64,
+        2 * h,
+        b.d_act_h1,
+    )?;
     back(10, b.x10, b.act_h1, b.d_act_h1, h, b.dx10)?;
     gather(s, k, b.d_ref_h, h, 0, b.dx10, h, geo.ract, h, geo.nr)?;
     back(9, b.ref_h1, b.ref_h, b.d_ref_h, h, b.d_ref_h1)?;
     back(8, b.x8, b.ref_h1, b.d_ref_h1, h, b.dx8)?;
     // State.
-    back(7, b.state_h1, b.state_hidden, b.d_state_hidden, h, b.d_state_h1)?;
+    back(
+        7,
+        b.state_h1,
+        b.state_hidden,
+        b.d_state_hidden,
+        h,
+        b.d_state_h1,
+    )?;
     back(6, b.x6, b.state_h1, b.d_state_h1, h, b.dx6)?;
     // D1: d_obj_hidden = (+0, then the refs naming the object in ref order) + the group term.
     if geo.no > 0 {
@@ -3091,7 +3333,13 @@ fn backward(
             s,
             &k.group_grad,
             grid1(geo.no * h, 256),
-            &[p(b.group_term), p(b.dx6), p(geo.sub_obj), p(geo.group), i(geo.no)],
+            &[
+                p(b.group_term),
+                p(b.dx6),
+                p(geo.sub_obj),
+                p(geo.group),
+                i(geo.no),
+            ],
             "group grad",
         )?;
     }
@@ -3357,12 +3605,20 @@ fn witness_chunk(
     let mut rows: Vec<CardRowsV2> = vec![CardRowsV2::new(); geo.leaves];
     for t in 0..geo.ntok {
         for seg in tok_seg[t] as usize..tok_seg[t + 1] as usize {
-            rows[seg_leaf[seg] as usize].insert(tok_id[t] as u32, segval[seg * e..(seg + 1) * e].to_vec());
+            rows[seg_leaf[seg] as usize]
+                .insert(tok_id[t] as u32, segval[seg * e..(seg + 1) * e].to_vec());
         }
     }
     for (l, leaf_rows) in rows.iter().enumerate() {
         let node = download_f32(s, b.partial + 4 * (l * dense) as u64, dense)?;
-        lines.push(witness_line(net, pass, 0, chunk * chunk_leaves + l, &node, leaf_rows));
+        lines.push(witness_line(
+            net,
+            pass,
+            0,
+            chunk * chunk_leaves + l,
+            &node,
+            leaf_rows,
+        ));
     }
     let levels = chunk_leaves.trailing_zeros() as usize;
     let mut count = geo.leaves;
@@ -3373,7 +3629,13 @@ fn witness_chunk(
                 s,
                 &k.tree_level,
                 grid1(dense, 256),
-                &[p(b.partial), dense as u64, i(geo.leaves), dense as u64, i(stride)],
+                &[
+                    p(b.partial),
+                    dense as u64,
+                    i(geo.leaves),
+                    dense as u64,
+                    i(stride),
+                ],
                 "witness leaf level",
             )?;
         }
@@ -3436,10 +3698,22 @@ fn witness_chunk_root(
     let e = net.emb;
     let rows: CardRowsV2 = tokens
         .iter()
-        .map(|&t| (t, all[dense + t as usize * e..dense + (t as usize + 1) * e].to_vec()))
+        .map(|&t| {
+            (
+                t,
+                all[dense + t as usize * e..dense + (t as usize + 1) * e].to_vec(),
+            )
+        })
         .collect();
-    let mut line: serde_json::Value =
-        serde_json::from_str(&witness_line(net, pass, level_m, chunk, &all[..dense], &rows)).expect("json");
+    let mut line: serde_json::Value = serde_json::from_str(&witness_line(
+        net,
+        pass,
+        level_m,
+        chunk,
+        &all[..dense],
+        &rows,
+    ))
+    .expect("json");
     line["source"] = serde_json::json!("device-chunk-root");
     lines.push(line.to_string());
     Ok(())
@@ -3491,7 +3765,12 @@ fn witness_roots(
             let node = download_f32(s, roots + 4 * (position * total) as u64, total)?;
             let rows: CardRowsV2 = set
                 .iter()
-                .map(|&t| (t, node[dense + t as usize * e..dense + (t as usize + 1) * e].to_vec()))
+                .map(|&t| {
+                    (
+                        t,
+                        node[dense + t as usize * e..dense + (t as usize + 1) * e].to_vec(),
+                    )
+                })
                 .collect();
             lines.push(witness_line(net, pass, level, j, &node[..dense], &rows));
         }
@@ -3514,7 +3793,9 @@ mod identity_tests_v1 {
         for good in ["610.88", "535.104.05", "12.8.61"] {
             assert!(version_shaped_v1(good), "{good}");
         }
-        for bad in ["", ".", "..", "610", "610.", ".88", "610..88", "610.88a", "v610.88", " 610.88"] {
+        for bad in [
+            "", ".", "..", "610", "610.", ".88", "610..88", "610.88a", "v610.88", " 610.88",
+        ] {
             assert!(!version_shaped_v1(bad), "{bad:?}");
         }
         let full = "Compiler Build ID: CL-35404655; Cuda compilation tools, release 12.8, V12.8.61";
@@ -3533,7 +3814,10 @@ mod identity_tests_v1 {
             "Compiler Build ID: CL-35404655; Cuda compilation tools, release , V12.8.61",
         ] {
             assert!(complete_nvrtc_build_v1(bad).is_err(), "{bad}");
-            assert!(check_cubin_v1("x", "p", (8, 9), bad, 13030, "c").is_err(), "{bad}");
+            assert!(
+                check_cubin_v1("x", "p", (8, 9), bad, 13030, "c").is_err(),
+                "{bad}"
+            );
         }
     }
 }

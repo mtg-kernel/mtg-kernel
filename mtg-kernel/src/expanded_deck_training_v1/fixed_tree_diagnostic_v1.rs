@@ -954,16 +954,17 @@ fn describe_v2_difference_v1<D: NetDimsV1>(
 ) -> String {
     let (left, left_capture, left_state) = reference;
     let (right, right_capture, right_state) = this;
-    let differing = |a: &[crate::native_policy_value_net_v1::NativeNamedParameterV1],
-                     b: &[crate::native_policy_value_net_v1::NativeNamedParameterV1]| {
-        tensor_differences_v1(
-            a.iter().map(|t| (t.name, t.values.as_slice())),
-            b.iter().map(|t| (t.name, t.values.as_slice())),
-            floor,
-        )
-        .map(|value| value["differing_tensors"].clone())
-        .unwrap_or_else(|error| serde_json::json!(error))
-    };
+    let differing =
+        |a: &[crate::native_policy_value_net_v1::NativeNamedParameterV1],
+         b: &[crate::native_policy_value_net_v1::NativeNamedParameterV1]| {
+            tensor_differences_v1(
+                a.iter().map(|t| (t.name, t.values.as_slice())),
+                b.iter().map(|t| (t.name, t.values.as_slice())),
+                floor,
+            )
+            .map(|value| value["differing_tensors"].clone())
+            .unwrap_or_else(|error| serde_json::json!(error))
+        };
     let first_output = left
         .selected_outputs
         .iter()
@@ -973,9 +974,10 @@ fn describe_v2_difference_v1<D: NetDimsV1>(
                 || a.value.to_bits() != b.value.to_bits()
                 || a.selected_log_probability.to_bits() != b.selected_log_probability.to_bits()
         });
-    let states = match (left_state.tensors_dims_v1(), right_state.tensors_dims_v1()) {
-        (Ok(a), Ok(b)) => {
-            let section = |x: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>],
+    let states =
+        match (left_state.tensors_dims_v1(), right_state.tensors_dims_v1()) {
+            (Ok(a), Ok(b)) => {
+                let section = |x: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>],
                            y: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
                 tensor_differences_v1(
                     x.iter().map(|t| (t.name, t.values)),
@@ -985,14 +987,14 @@ fn describe_v2_difference_v1<D: NetDimsV1>(
                 .map(|value| value["differing_tensors"].clone())
                 .unwrap_or_else(|error| serde_json::json!(error))
             };
-            serde_json::json!({
-                "parameters": section(&a.parameters, &b.parameters),
-                "first_moments": section(&a.first_moments, &b.first_moments),
-                "second_moments": section(&a.second_moments, &b.second_moments),
-            })
-        }
-        _ => serde_json::json!("state tensors unavailable"),
-    };
+                serde_json::json!({
+                    "parameters": section(&a.parameters, &b.parameters),
+                    "first_moments": section(&a.first_moments, &b.first_moments),
+                    "second_moments": section(&a.second_moments, &b.second_moments),
+                })
+            }
+            _ => serde_json::json!("state tensors unavailable"),
+        };
     format!(
         "CPU and GPU v2 results differ in arm {arm}: {}",
         serde_json::json!({
@@ -1085,7 +1087,9 @@ fn subnormal_census_v1<D: NetDimsV1>(
     }
     let tensors = after.tensors_dims_v1().map_err(err)?;
     let sum = |part: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
-        part.iter().map(|tensor| subnormal_count_v1(tensor.values)).sum::<usize>()
+        part.iter()
+            .map(|tensor| subnormal_count_v1(tensor.values))
+            .sum::<usize>()
     };
     Ok(serde_json::json!({
         "raw_gradient_by_tensor": gradient,
@@ -1118,10 +1122,8 @@ fn arm_cpu_sets_v1() -> Result<std::collections::BTreeMap<String, Vec<usize>>, S
         let mut set = Vec::new();
         for token in cpus.split(',') {
             let (first, last) = token.split_once('-').unwrap_or((token, token));
-            let (first, last): (usize, usize) = (
-                first.parse().map_err(err)?,
-                last.parse().map_err(err)?,
-            );
+            let (first, last): (usize, usize) =
+                (first.parse().map_err(err)?, last.parse().map_err(err)?);
             ensure(first <= last && last < 1024, "CPU range out of order")?;
             set.extend(first..=last);
         }
@@ -1144,15 +1146,23 @@ fn thread_affinity_v1(set: Option<&[usize]>) -> Result<Vec<usize>, String> {
         }
         // SAFETY: a valid 1024-bit mask; pid 0 is the calling thread.
         if unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) } != 0 {
-            return Err(format!("sched_setaffinity: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "sched_setaffinity: {}",
+                std::io::Error::last_os_error()
+            ));
         }
     }
     let mut current = [0u64; 16];
     // SAFETY: as above.
     if unsafe { sched_getaffinity(0, std::mem::size_of_val(&current), current.as_mut_ptr()) } != 0 {
-        return Err(format!("sched_getaffinity: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "sched_getaffinity: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    Ok((0..1024).filter(|cpu| current[cpu / 64] >> (cpu % 64) & 1 == 1).collect())
+    Ok((0..1024)
+        .filter(|cpu| current[cpu / 64] >> (cpu % 64) & 1 == 1)
+        .collect())
 }
 
 #[cfg(all(feature = "gpu-exact-v1", not(target_os = "linux")))]
@@ -1247,7 +1257,12 @@ where
         .split(',')
         .map(str::to_owned)
         .collect();
-    let known = ["cpu_v1_sequential", "cpu_v2_portable", "gpu_v2_portable", "gpu_v2_batched"];
+    let known = [
+        "cpu_v1_sequential",
+        "cpu_v2_portable",
+        "gpu_v2_portable",
+        "gpu_v2_batched",
+    ];
     ensure(
         !arm_names.is_empty()
             && arm_names.iter().all(|arm| known.contains(&arm.as_str()))

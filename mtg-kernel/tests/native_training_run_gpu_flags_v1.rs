@@ -28,7 +28,10 @@ fn run(args: &[OsString]) -> (Option<i32>, String) {
         .env("CUDA_VISIBLE_DEVICES", "")
         .output()
         .expect("the training binary starts");
-    (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 
 fn args(parts: &[&str], input: &PathBuf, position: usize) -> Vec<OsString> {
@@ -54,7 +57,11 @@ fn fixed_tree_diagnostic_parses_every_option_once_and_refuses_it_twice() {
             stderr.contains("(os error 2)") && !stderr.contains("panicked"),
             "{flag} once must refuse at the absent input: {stderr}"
         );
-        let (code, stderr) = run(&args(&["--fixed-tree-diagnostic", flag, value, flag, value], &input, 1));
+        let (code, stderr) = run(&args(
+            &["--fixed-tree-diagnostic", flag, value, flag, value],
+            &input,
+            1,
+        ));
         assert_eq!(code, Some(1), "{flag} twice: {stderr}");
         assert!(
             stderr.contains(&format!("{flag} given twice")) && !stderr.contains("panicked"),

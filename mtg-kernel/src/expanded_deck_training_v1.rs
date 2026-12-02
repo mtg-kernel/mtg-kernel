@@ -5347,7 +5347,10 @@ fn execute_update_inner_v1(
         "output directory already exists",
     )?;
     if source.w_learner.is_some() {
-        ensure(diagnostic.is_none(), "the read-only archived diagnostic requires net-8")?;
+        ensure(
+            diagnostic.is_none(),
+            "the read-only archived diagnostic requires net-8",
+        )?;
         // The wide update writes its own record and container; an envelope
         // seals the container, as it seals net-8's checkpoint.
         return w_learner_v1::execute_w_update_v1(w_learner_v1::WUpdateInputsV1 {
@@ -6944,7 +6947,9 @@ pub(crate) fn promote_resident_v1(
     if !batched_v2::resident_installed() {
         return;
     }
-    fn section<'a>(tensors: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'a>]) -> Vec<&'a [f32]> {
+    fn section<'a>(
+        tensors: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'a>],
+    ) -> Vec<&'a [f32]> {
         tensors.iter().map(|t| t.values).collect()
     }
     let parameters = section(&tensors.parameters);

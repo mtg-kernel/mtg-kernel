@@ -364,18 +364,28 @@ pub fn diagnose_archive_pool_v1(
         // encoded container has already passed its original version check.
         wide.set_training_math_dims_v1(TrainingMathV1::PlatformLibm);
         if let Some(updates) = super::resident_chain_v1::requested_v1()? {
-            use crate::expanded_deck_training_v1::w_learner_v1::{decode_w_state_v1, encode_w_state_v1};
-            let encode = |after: &crate::native_policy_train_step_v1::NativePolicyValueTrainStateWideV1| encode_w_state_v1(after);
+            use crate::expanded_deck_training_v1::w_learner_v1::{
+                decode_w_state_v1, encode_w_state_v1,
+            };
+            let encode =
+                |after: &crate::native_policy_train_step_v1::NativePolicyValueTrainStateWideV1| {
+                    encode_w_state_v1(after)
+                };
             let decode = |bytes: &[u8]| -> Result<(String, u64, [Vec<Vec<f32>>; 3]), String> {
                 let state = decode_w_state_v1(bytes)?;
                 let tensors = state.tensors_dims_v1().map_err(err)?;
-                let part = |p: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
-                    p.iter().map(|t| t.values.to_vec()).collect::<Vec<_>>()
-                };
+                let part =
+                    |p: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
+                        p.iter().map(|t| t.values.to_vec()).collect::<Vec<_>>()
+                    };
                 Ok((
                     hex(&state.state_sha256_dims_v1().map_err(err)?),
                     state.adam_step_dims_v1(),
-                    [part(&tensors.parameters), part(&tensors.first_moments), part(&tensors.second_moments)],
+                    [
+                        part(&tensors.parameters),
+                        part(&tensors.first_moments),
+                        part(&tensors.second_moments),
+                    ],
                 ))
             };
             let mut report = super::resident_chain_v1::run_v1(
@@ -388,9 +398,17 @@ pub fn diagnose_archive_pool_v1(
                 anchor.value_coefficient,
                 anchor.learning_rate,
                 options.threads.unwrap_or(1),
-                super::resident_chain_v1::ChainCodecV1 { name: "w128-container", encode: &encode, decode: &decode },
+                super::resident_chain_v1::ChainCodecV1 {
+                    name: "w128-container",
+                    encode: &encode,
+                    decode: &decode,
+                },
             )?;
-            report["platform_math_recompute"] = serde_json::json!(if portable_only_v1() { "skipped" } else { "performed" });
+            report["platform_math_recompute"] = serde_json::json!(if portable_only_v1() {
+                "skipped"
+            } else {
+                "performed"
+            });
             report["source_tapes"] = serde_json::json!(tape_results);
             report["episodes"] = serde_json::json!(plan.episodes);
             report["hidden_width"] = serde_json::json!(128);
@@ -441,7 +459,9 @@ pub fn diagnose_archive_pool_v1(
         report
     } else {
         if let Some(updates) = super::resident_chain_v1::requested_v1()? {
-            let pin = predecessor_checkpoint.clone().ok_or("the first archived update has no checkpoint")?;
+            let pin = predecessor_checkpoint
+                .clone()
+                .ok_or("the first archived update has no checkpoint")?;
             let (record, predecessor) = predecessor_encodings_v1(&pin)?;
             ensure(
                 record.state_sha256 == anchor.before_state_sha256,
@@ -453,12 +473,18 @@ pub fn diagnose_archive_pool_v1(
             let decode = |bytes: &[u8]| -> Result<(String, u64, [Vec<Vec<f32>>; 3]), String> {
                 let read: ExpandedCheckpointV1 = serde_json::from_slice(bytes).map_err(err)?;
                 let part = |p: &[ParameterBitsV1]| {
-                    p.iter().map(|t| t.values.iter().map(|&b| f32::from_bits(b)).collect()).collect::<Vec<Vec<f32>>>()
+                    p.iter()
+                        .map(|t| t.values.iter().map(|&b| f32::from_bits(b)).collect())
+                        .collect::<Vec<Vec<f32>>>()
                 };
                 Ok((
                     read.state_sha256.clone(),
                     read.adam_step,
-                    [part(&read.parameters), part(&read.first_moments), part(&read.second_moments)],
+                    [
+                        part(&read.parameters),
+                        part(&read.first_moments),
+                        part(&read.second_moments),
+                    ],
                 ))
             };
             let mut report = super::resident_chain_v1::run_v1(
@@ -471,10 +497,18 @@ pub fn diagnose_archive_pool_v1(
                 anchor.value_coefficient,
                 anchor.learning_rate,
                 options.threads.unwrap_or(1),
-                super::resident_chain_v1::ChainCodecV1 { name: "v1-json-record", encode: &encode, decode: &decode },
+                super::resident_chain_v1::ChainCodecV1 {
+                    name: "v1-json-record",
+                    encode: &encode,
+                    decode: &decode,
+                },
             )?;
             report["predecessor_encodings"] = predecessor;
-            report["platform_math_recompute"] = serde_json::json!(if portable_only_v1() { "skipped" } else { "performed" });
+            report["platform_math_recompute"] = serde_json::json!(if portable_only_v1() {
+                "skipped"
+            } else {
+                "performed"
+            });
             report["source_tapes"] = serde_json::json!(tape_results);
             report["episodes"] = serde_json::json!(plan.episodes);
             report["hidden_width"] = serde_json::json!(64);
@@ -483,7 +517,8 @@ pub fn diagnose_archive_pool_v1(
         let v1_expected =
             (plan.updates.len() == 1).then(|| plan.updates[0].after_state_sha256.clone());
         let (record, predecessor) = if encodings {
-            let pin = predecessor_checkpoint.ok_or("the first archived update has no checkpoint")?;
+            let pin =
+                predecessor_checkpoint.ok_or("the first archived update has no checkpoint")?;
             let (record, report) = predecessor_encodings_v1(&pin)?;
             ensure(
                 record.state_sha256 == anchor.before_state_sha256,
@@ -513,7 +548,9 @@ pub fn diagnose_archive_pool_v1(
                 behavior_replay_seconds,
             },
             v1_expected,
-            record.is_some().then_some(&encode_net8 as SuccessorEncodingsV1<'_, _>),
+            record
+                .is_some()
+                .then_some(&encode_net8 as SuccessorEncodingsV1<'_, _>),
         )?;
         if encodings {
             report["checkpoint_encodings"] = serde_json::json!({
@@ -525,7 +562,11 @@ pub fn diagnose_archive_pool_v1(
     };
     result["source_tapes"] = serde_json::json!(tape_results);
     result["pooled_common_predecessor"] = serde_json::json!(plan.updates.len() > 1);
-    result["platform_math_recompute"] = serde_json::json!(if portable_only_v1() { "skipped" } else { "performed" });
+    result["platform_math_recompute"] = serde_json::json!(if portable_only_v1() {
+        "skipped"
+    } else {
+        "performed"
+    });
     Ok(result)
 }
 
@@ -540,7 +581,8 @@ fn predecessor_encodings_v1(pin: &PinnedFileV1) -> Result<(ExpandedCheckpointV1,
         format!("{:x}", Sha256::digest(&bytes)) == pin.sha256,
         "predecessor checkpoint pin differs",
     )?;
-    let opened = crate::expanded_deck_training_v1::record_envelope_v1::open_v1(&bytes, MAX_FILE_BYTES)?;
+    let opened =
+        crate::expanded_deck_training_v1::record_envelope_v1::open_v1(&bytes, MAX_FILE_BYTES)?;
     let archived_container = container::is_container_v1(&opened);
     let (json, packed) = if archived_container {
         (container::export_v1(&opened)?, opened.to_vec())
@@ -550,7 +592,8 @@ fn predecessor_encodings_v1(pin: &PinnedFileV1) -> Result<(ExpandedCheckpointV1,
     let from_json: ExpandedCheckpointV1 = serde_json::from_slice(&json).map_err(err)?;
     let from_container = container::decode_v1(&packed)?;
     ensure(
-        serde_json::to_vec(&from_json).map_err(err)? == serde_json::to_vec(&from_container).map_err(err)?,
+        serde_json::to_vec(&from_json).map_err(err)?
+            == serde_json::to_vec(&from_container).map_err(err)?,
         "the predecessor's two encodings decode differently",
     )?;
     let record = container::parse_checkpoint_v1(&bytes)?;

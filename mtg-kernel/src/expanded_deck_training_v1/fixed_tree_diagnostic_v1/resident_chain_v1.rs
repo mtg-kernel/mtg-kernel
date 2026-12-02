@@ -40,19 +40,30 @@ pub(super) fn requested_v1() -> Result<Option<usize>, String> {
     match std::env::var("MTG_ARCHIVED_RESIDENT_CHAIN") {
         Err(_) => Ok(None),
         Ok(text) => {
-            let updates: usize = text.parse().map_err(|e| format!("MTG_ARCHIVED_RESIDENT_CHAIN: {e}"))?;
-            ensure((1..=64).contains(&updates), "MTG_ARCHIVED_RESIDENT_CHAIN must be 1 to 64")?;
+            let updates: usize = text
+                .parse()
+                .map_err(|e| format!("MTG_ARCHIVED_RESIDENT_CHAIN: {e}"))?;
+            ensure(
+                (1..=64).contains(&updates),
+                "MTG_ARCHIVED_RESIDENT_CHAIN must be 1 to 64",
+            )?;
             Ok(Some(updates))
         }
     }
 }
 
-fn sections_of<D: NetDimsV1>(state: &NativePolicyValueTrainStateDimsV1<D>) -> Result<[Vec<Vec<f32>>; 3], String> {
+fn sections_of<D: NetDimsV1>(
+    state: &NativePolicyValueTrainStateDimsV1<D>,
+) -> Result<[Vec<Vec<f32>>; 3], String> {
     let tensors = state.tensors_dims_v1().map_err(err)?;
     let part = |p: &[crate::native_policy_value_net_v1::NativeNamedTensorRefV1<'_>]| {
         p.iter().map(|t| t.values.to_vec()).collect::<Vec<_>>()
     };
-    Ok([part(&tensors.parameters), part(&tensors.first_moments), part(&tensors.second_moments)])
+    Ok([
+        part(&tensors.parameters),
+        part(&tensors.first_moments),
+        part(&tensors.second_moments),
+    ])
 }
 
 fn same_bits(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
@@ -82,12 +93,17 @@ fn commit_v1<D: NetDimsV1>(
     std::fs::create_dir_all(directory).map_err(err)?;
     let parent = capture_existing_publication_parent_v1(directory).map_err(err)?;
     let published = Instant::now();
-    let receipt = publish_new_bytes_v1(&parent, ".checkpoint.json.stage", "checkpoint.json", &bytes).map_err(err)?;
+    let receipt =
+        publish_new_bytes_v1(&parent, ".checkpoint.json.stage", "checkpoint.json", &bytes)
+            .map_err(err)?;
     let publish_s = published.elapsed().as_secs_f64();
     let checkpoint_sha256 = hex(&receipt.sha256());
     let read = Instant::now();
     let back = std::fs::read(directory.join("checkpoint.json")).map_err(err)?;
-    ensure(hex(&Sha256::digest(&back)) == checkpoint_sha256, "checkpoint readback hash differs")?;
+    ensure(
+        hex(&Sha256::digest(&back)) == checkpoint_sha256,
+        "checkpoint readback hash differs",
+    )?;
     let (digest, step, sections) = (codec.decode)(&back)?;
     let state_sha256 = hex(&successor.state_sha256_dims_v1().map_err(err)?);
     let own = sections_of(successor)?;
@@ -141,14 +157,19 @@ where
                         let mut rows = Vec::with_capacity(group.substeps.len());
                         for row in group.substeps {
                             let NativePolicyForwardInputV1::Encoded(view) = &row.forward else {
-                                return Err("archived companion needs original encoded views".into());
+                                return Err(
+                                    "archived companion needs original encoded views".into()
+                                );
                             };
                             let scored = model.score_archived_v1(generation, **view, math)?;
                             ensure(
                                 scored.logits.len() == row.expected_raw_action_logit_bits.len(),
                                 "independent scorer changed the archived action shape",
                             )?;
-                            rows.push((scored.logits.iter().map(|l| l.to_bits()).collect(), scored.value.to_bits()));
+                            rows.push((
+                                scored.logits.iter().map(|l| l.to_bits()).collect(),
+                                scored.value.to_bits(),
+                            ));
                         }
                         out.push(rows);
                     }
@@ -156,7 +177,13 @@ where
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("witness worker panicked".into()))).collect()
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("witness worker panicked".into()))
+            })
+            .collect()
     });
     let mut rows = Vec::with_capacity(groups.len());
     for part in parts {
@@ -189,8 +216,10 @@ where
 /// The transfer counters of the batched device, for per-update deltas.
 fn counters() -> Value {
     crate::gpu_exact_v1::batched_v2_receipt()
-        .map(|r| serde_json::json!({"h2d": r["host_to_device_bytes"], "d2h": r["device_to_host_bytes"],
-            "state_uploads": r["state_uploads"], "chunks": r["chunks"], "passes": r["passes"]}))
+        .map(|r| {
+            serde_json::json!({"h2d": r["host_to_device_bytes"], "d2h": r["device_to_host_bytes"],
+            "state_uploads": r["state_uploads"], "chunks": r["chunks"], "passes": r["passes"]})
+        })
         .unwrap_or(Value::Null)
 }
 
@@ -212,11 +241,18 @@ where
     D::Net: ArchiveScorerV1 + Sync,
 {
     use crate::training_math_v1::TrainingMathV1;
-    ensure(batched_v2::resident_installed(), "the resident chain needs --gpu-batched-v2-resident")?;
+    ensure(
+        batched_v2::resident_installed(),
+        "the resident chain needs --gpu-batched-v2-resident",
+    )?;
     let root = std::path::PathBuf::from(
-        std::env::var_os("MTG_ARCHIVED_CHAIN_DIR").ok_or("MTG_ARCHIVED_CHAIN_DIR names the commit directory")?,
+        std::env::var_os("MTG_ARCHIVED_CHAIN_DIR")
+            .ok_or("MTG_ARCHIVED_CHAIN_DIR names the commit directory")?,
     );
-    ensure(root.is_absolute(), "MTG_ARCHIVED_CHAIN_DIR must be absolute")?;
+    ensure(
+        root.is_absolute(),
+        "MTG_ARCHIVED_CHAIN_DIR must be absolute",
+    )?;
     std::fs::create_dir_all(&root).map_err(err)?;
     ensure(
         std::fs::read_dir(&root).map_err(err)?.next().is_none(),
@@ -226,14 +262,17 @@ where
     // gpu_resident; Linux): each arm's step and commit run on its own set.
     let arm_cpus = arm_cpu_sets_v1()?;
     ensure(
-        arm_cpus.keys().all(|arm| arm == "cpu_v2" || arm == "gpu_resident"),
+        arm_cpus
+            .keys()
+            .all(|arm| arm == "cpu_v2" || arm == "gpu_resident"),
         "MTG_ARCHIVED_ARM_CPUS names an arm other than cpu_v2 or gpu_resident",
     )?;
     let process_cpus = thread_affinity_v1(None)?;
     let mut current = state.clone();
     current.set_training_math_dims_v1(TrainingMathV1::PortableV1);
     let start_sha256 = hex(&current.state_sha256_dims_v1().map_err(err)?);
-    let lineage = batched_v2::lineage_sha256_v1(&["archived-resident-chain", &start_sha256, codec.name]);
+    let lineage =
+        batched_v2::lineage_sha256_v1(&["archived-resident-chain", &start_sha256, codec.name]);
     let mut steps = Vec::new();
     for k in 0..updates {
         // The predecessor's own scorer witnesses (outside the timed spans).
@@ -241,7 +280,8 @@ where
         let witnesses = if k == 0 {
             // The first update's witnesses by the M0 scorer itself, and the
             // parallel scorer must give the same digest.
-            let serial = score_witnesses_v1(&current, generation, groups, TrainingMathV1::PortableV1)?;
+            let serial =
+                score_witnesses_v1(&current, generation, groups, TrainingMathV1::PortableV1)?;
             let parallel = score_witnesses_parallel_v1(&current, generation, groups, threads)?;
             ensure(
                 parallel.sha256 == serial.sha256 && parallel.rows == serial.rows,
@@ -255,7 +295,11 @@ where
         let bound = bind_witness_groups_v1(groups, &rows);
         let witness_s = witness_started.elapsed().as_secs_f64();
         let before = hex(&current.state_sha256_dims_v1().map_err(err)?);
-        let order = if k % 2 == 0 { ["cpu_v2", "gpu_resident"] } else { ["gpu_resident", "cpu_v2"] };
+        let order = if k % 2 == 0 {
+            ["cpu_v2", "gpu_resident"]
+        } else {
+            ["gpu_resident", "cpu_v2"]
+        };
         let mut arms = serde_json::Map::new();
         let mut outcomes = Vec::new();
         for arm in order {
@@ -268,15 +312,21 @@ where
             let counters_before = counters();
             // The GPU arm's lease, held until this arm's promotion returns.
             let _lease = if gpu {
-                Some(batched_v2::begin_update_v1(batched_v2::ExpectedPredecessorV2 {
-                    lineage_sha256: lineage.clone(),
-                    adam_step: current.adam_step_dims_v1(),
-                    state_sha256: before.clone(),
-                })?)
+                Some(batched_v2::begin_update_v1(
+                    batched_v2::ExpectedPredecessorV2 {
+                        lineage_sha256: lineage.clone(),
+                        adam_step: current.adam_step_dims_v1(),
+                        state_sha256: before.clone(),
+                    },
+                )?)
             } else {
                 None
             };
-            let mode = if gpu { ModeV1::BatchedGpu } else { ModeV1::FixedTree };
+            let mode = if gpu {
+                ModeV1::BatchedGpu
+            } else {
+                ModeV1::FixedTree
+            };
             let (result, successor, seconds, capture) = step_v1(
                 mode,
                 threads,
@@ -288,11 +338,16 @@ where
                 value_coefficient,
                 learning_rate,
             )?;
-            let spans = if gpu { batched_v2::last_spans() } else { Value::Null };
+            let spans = if gpu {
+                batched_v2::last_spans()
+            } else {
+                Value::Null
+            };
             let committed = commit_v1(&codec, &root.join(arm).join(format!("{k:03}")), &successor)?;
             let promote_s = if gpu {
                 let promoted = Instant::now();
-                let views: [Vec<&[f32]>; 3] = [0, 1, 2].map(|s| committed.sections[s].iter().map(Vec::as_slice).collect());
+                let views: [Vec<&[f32]>; 3] =
+                    [0, 1, 2].map(|s| committed.sections[s].iter().map(Vec::as_slice).collect());
                 batched_v2::promote_v1(&committed.state_sha256, [&views[0], &views[1], &views[2]])?;
                 Some(promoted.elapsed().as_secs_f64())
             } else {
@@ -325,7 +380,10 @@ where
             "witness_sha256": witnesses.sha256, "witness_s": witness_s, "cpu_equals_gpu": equal,
             "successor_sha256": cpu.3.state_sha256, "arms": arms});
         eprintln!("RESIDENT_CHAIN {record}");
-        ensure(equal, &format!("resident chain update {k}: CPU v2 and resident GPU differ"))?;
+        ensure(
+            equal,
+            &format!("resident chain update {k}: CPU v2 and resident GPU differ"),
+        )?;
         steps.push(record);
         current = cpu.2.clone();
     }

@@ -117,7 +117,11 @@ struct LossStateV2 {
 /// coefficients, the gauge observation and Torch's LogSoftmaxBackward,
 /// each exactly as the CPU v2 step computes it. Returns false (and records
 /// why) at the first failure.
-fn host_loss_v2(inputs: &LossInputsV2<'_>, state: &mut LossStateV2, chunk: ChunkLossV2<'_>) -> bool {
+fn host_loss_v2(
+    inputs: &LossInputsV2<'_>,
+    state: &mut LossStateV2,
+    chunk: ChunkLossV2<'_>,
+) -> bool {
     let ChunkLossV2 {
         first_row,
         action_offsets,
@@ -164,7 +168,10 @@ fn host_loss_v2(inputs: &LossInputsV2<'_>, state: &mut LossStateV2, chunk: Chunk
                     PassKindV2::Rest if inputs.marks[g] => 0.0,
                     _ => -inputs.advantages[g] / inputs.group_count,
                 };
-                if let Err(error) = state.gauge.observe(logits, selected, d_joint_log_probability) {
+                if let Err(error) = state
+                    .gauge
+                    .observe(logits, selected, d_joint_log_probability)
+                {
                     return fail(format!("{error:?}"));
                 }
                 continue;
@@ -186,21 +193,31 @@ fn host_loss_v2(inputs: &LossInputsV2<'_>, state: &mut LossStateV2, chunk: Chunk
         }
         let selected = substep.selected_action_index;
         if selected >= logits.len() {
-            return fail(format!("selected action out of range at group {g} substep {s}"));
+            return fail(format!(
+                "selected action out of range at group {g} substep {s}"
+            ));
         }
         // The London keep offset, then the priority pass offset (gae_v1.rs).
         let view = inputs.views[q];
         let offset = match inputs.london {
-            Some(offset) => match offset_logits_v1(logits, view.state, view.action_features, offset) {
-                Ok(offset) => offset,
-                Err(error) => return fail(error),
-            },
+            Some(offset) => {
+                match offset_logits_v1(logits, view.state, view.action_features, offset) {
+                    Ok(offset) => offset,
+                    Err(error) => return fail(error),
+                }
+            }
             None => None,
         };
-        let pass_row = inputs.priority.and_then(|marks| marks.rows.get(q).copied().flatten());
+        let pass_row = inputs
+            .priority
+            .and_then(|marks| marks.rows.get(q).copied().flatten());
         let offset = match (pass_row, inputs.priority) {
             (Some(pass_row), Some(marks)) => {
-                match pass_offset_logits_v1(offset.as_deref().unwrap_or(logits), pass_row, marks.offset) {
+                match pass_offset_logits_v1(
+                    offset.as_deref().unwrap_or(logits),
+                    pass_row,
+                    marks.offset,
+                ) {
                     Ok(offset) => Some(offset),
                     Err(error) => return fail(error),
                 }
@@ -237,7 +254,10 @@ fn host_loss_v2(inputs: &LossInputsV2<'_>, state: &mut LossStateV2, chunk: Chunk
         } else {
             0.0
         };
-        if let Err(error) = state.gauge.observe(logits, selected, d_joint_log_probability) {
+        if let Err(error) = state
+            .gauge
+            .observe(logits, selected, d_joint_log_probability)
+        {
             return fail(format!("{error:?}"));
         }
         // Torch LogSoftmaxBackward (`prepare_reverse_logits_v1`).
@@ -245,22 +265,36 @@ fn host_loss_v2(inputs: &LossInputsV2<'_>, state: &mut LossStateV2, chunk: Chunk
         grad_output.clear();
         grad_output.resize(log_probabilities.len(), 0.0);
         grad_output[selected] = d_joint_log_probability;
-        let grad_output_sum = grad_output.iter().copied().fold(0.0f32, |sum, value| sum + value);
-        for (a, (gradient, log_probability)) in grad_output.iter().zip(&log_probabilities).enumerate() {
-            d_logits[a0 + a] = *gradient - inputs.math.exp_f32_v1(*log_probability) * grad_output_sum;
+        let grad_output_sum = grad_output
+            .iter()
+            .copied()
+            .fold(0.0f32, |sum, value| sum + value);
+        for (a, (gradient, log_probability)) in
+            grad_output.iter().zip(&log_probabilities).enumerate()
+        {
+            d_logits[a0 + a] =
+                *gradient - inputs.math.exp_f32_v1(*log_probability) * grad_output_sum;
         }
         d_values[i] = d_value;
         // Device loss qualification: the device's gradients and selected
         // log-probability must be the host's, bit for bit.
         if let Some(device) = device.as_ref() {
             let same = device.status[i] == 0
-                && device.selected_log_probability[i].to_bits() == selected_log_probability.to_bits()
-                && device.d_values.is_some_and(|dv| dv[i].to_bits() == d_value.to_bits())
+                && device.selected_log_probability[i].to_bits()
+                    == selected_log_probability.to_bits()
+                && device
+                    .d_values
+                    .is_some_and(|dv| dv[i].to_bits() == d_value.to_bits())
                 && device.d_logits.is_some_and(|dl| {
-                    dl[a0..a1].iter().zip(&d_logits[a0..a1]).all(|(x, y)| x.to_bits() == y.to_bits())
+                    dl[a0..a1]
+                        .iter()
+                        .zip(&d_logits[a0..a1])
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
                 });
             if !same {
-                return fail(format!("device loss differs from the host loss at group {g} substep {s}"));
+                return fail(format!(
+                    "device loss differs from the host loss at group {g} substep {s}"
+                ));
             }
         }
     }
@@ -339,8 +373,14 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
     ) -> Result<serde_json::Value, String> {
         let counters = |receipt: Option<serde_json::Value>| {
             receipt.map(|r| {
-                ["updates", "passes", "chunks", "state_uploads", "host_to_device_bytes"]
-                    .map(|key| r[key].clone())
+                [
+                    "updates",
+                    "passes",
+                    "chunks",
+                    "state_uploads",
+                    "host_to_device_bytes",
+                ]
+                .map(|key| r[key].clone())
             })
         };
         let before_state = self.state_sha256_dims_v1().map_err(|e| format!("{e:?}"))?;
@@ -362,7 +402,11 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         match outcome {
             Err(NativePolicyTrainErrorV1::PregameAnnouncementStep { code })
                 if code == BATCHED_GPU_V2_REFUSES_SPLIT_V1 => {}
-            Err(other) => return Err(format!("batched v2 refused the split objective with {other:?}")),
+            Err(other) => {
+                return Err(format!(
+                    "batched v2 refused the split objective with {other:?}"
+                ))
+            }
             Ok(_) => return Err("batched v2 ran a split-objective step".into()),
         }
         if before != after || before_state != after_state {
@@ -490,7 +534,9 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             return Err(resolve("the batched learner runs portable math only"));
         }
         if self.no_state_digest_columns.is_some() {
-            return Err(resolve("the batched learner refuses the no-state-digest contract"));
+            return Err(resolve(
+                "the batched learner refuses the no-state-digest contract",
+            ));
         }
         if crate::gpu_exact_v1::learner_installed_v1() {
             return Err(resolve("an exact GPU learner is installed"));
@@ -511,7 +557,9 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             return Err(resolve("model configuration outside the batched kernels"));
         }
         if !batched_v2::installed() {
-            return Err(FailureV2::Backend("no batched arithmetic v2 device installed".into()));
+            return Err(FailureV2::Backend(
+                "no batched arithmetic v2 device installed".into(),
+            ));
         }
         // The CPU v2 step's setup validation, in its order.
         let mxcsr = ThreadMxcsrCheckV1::VerifyArithmeticV2;
@@ -528,8 +576,12 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         if parameters.len() != PARAMETER_TENSOR_COUNT {
             return Err(resolve("the batched learner runs the 33-tensor nets only"));
         }
-        validate_optimizer_state_dims_v1::<D>(&parameters, &self.first_moments, &self.second_moments)
-            .map_err(failed)?;
+        validate_optimizer_state_dims_v1::<D>(
+            &parameters,
+            &self.first_moments,
+            &self.second_moments,
+        )
+        .map_err(failed)?;
         validate_canonical_gauge_state(
             &parameters,
             &self.first_moments,
@@ -598,19 +650,32 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         let main_rows = rows_of(false);
         let announcement_rows = if split { rows_of(true) } else { Vec::new() };
         let net = NetShapeV2::new(D::HIDDEN, D::CARD_EMBEDDING);
-        if net.total != D::PARAMETER_COUNT || net.manifest_lens() != parameters.iter().map(|p| p.values.len()).collect::<Vec<_>>() {
-            return Err(FailureV2::Backend("batched layout differs from the parameter manifest".into()));
+        if net.total != D::PARAMETER_COUNT
+            || net.manifest_lens()
+                != parameters
+                    .iter()
+                    .map(|p| p.values.len())
+                    .collect::<Vec<_>>()
+        {
+            return Err(FailureV2::Backend(
+                "batched layout differs from the parameter manifest".into(),
+            ));
         }
         recorder.finish_v1(setup_timer);
 
         // ---- the passes: forward, host loss, backward, trees -------------
         let forward_timer = recorder.start_v1(NativeTrainingPhaseV1::ForwardLoss);
-        let parameter_slices: Vec<&[f32]> = parameters.iter().map(|p| p.values.as_slice()).collect();
+        let parameter_slices: Vec<&[f32]> =
+            parameters.iter().map(|p| p.values.as_slice()).collect();
         let first_slices: Vec<&[f32]> = self.first_moments.iter().map(Vec::as_slice).collect();
         let second_slices: Vec<&[f32]> = self.second_moments.iter().map(Vec::as_slice).collect();
         let mut logit_base_all = logit_base;
         logit_base_all.push(logit_count);
-        let main_kind = if split { PassKindV2::Rest } else { PassKindV2::All };
+        let main_kind = if split {
+            PassKindV2::Rest
+        } else {
+            PassKindV2::All
+        };
         let mut main_state = LossStateV2 {
             gauge: ScorerBiasGaugeAccumulatorV1::for_math_v1(math),
             store: Some(ForwardStoreV2 {
@@ -628,8 +693,10 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             failure: None,
             grad_output: Vec::new(),
         };
-        let main_views: Vec<&NativeEncodedDecisionViewV1<'_>> =
-            main_rows.iter().map(|row| views[row.flat as usize]).collect();
+        let main_views: Vec<&NativeEncodedDecisionViewV1<'_>> = main_rows
+            .iter()
+            .map(|row| views[row.flat as usize])
+            .collect();
         let announcement_views: Vec<&NativeEncodedDecisionViewV1<'_>> = announcement_rows
             .iter()
             .map(|row| views[row.flat as usize])
@@ -648,7 +715,10 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             placement => Some(batched_v2::DeviceLossInputsV2 {
                 selected: main_rows
                     .iter()
-                    .map(|row| groups[row.group as usize].substeps[row.substep as usize].selected_action_index as i32)
+                    .map(|row| {
+                        groups[row.group as usize].substeps[row.substep as usize]
+                            .selected_action_index as i32
+                    })
                     .collect(),
                 d_joint: main_rows
                     .iter()
@@ -657,8 +727,14 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                         _ => -advantages[row.group as usize] / group_count,
                     })
                     .collect(),
-                target: main_rows.iter().map(|row| value_targets[row.group as usize]).collect(),
-                value_row: main_rows.iter().map(|row| u32::from(row.substep == 0)).collect(),
+                target: main_rows
+                    .iter()
+                    .map(|row| value_targets[row.group as usize])
+                    .collect(),
+                value_row: main_rows
+                    .iter()
+                    .map(|row| u32::from(row.substep == 0))
+                    .collect(),
                 value_coefficient,
                 group_count,
                 qualify: placement == batched_v2::LossPlacementV2::DeviceQualify,
@@ -671,7 +747,10 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             // Every pass's buffers at once: no later pass may reallocate the
             // buffer an earlier pass's root lives in.
             device
-                .reserve(&net, &[main_views.as_slice(), announcement_views.as_slice()])
+                .reserve(
+                    &net,
+                    &[main_views.as_slice(), announcement_views.as_slice()],
+                )
                 .map_err(FailureV2::Backend)?;
             let main_inputs = LossInputsV2 {
                 kind: main_kind,
@@ -697,9 +776,16 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                     ..main_inputs
                 };
                 let end = device
-                    .run_pass(&net, &config, &announcement_views, true, &mut |chunk| {
-                        host_loss_v2(&announcement_inputs, &mut announcement_state, chunk)
-                    }, None)
+                    .run_pass(
+                        &net,
+                        &config,
+                        &announcement_views,
+                        true,
+                        &mut |chunk| {
+                            host_loss_v2(&announcement_inputs, &mut announcement_state, chunk)
+                        },
+                        None,
+                    )
                     .map_err(FailureV2::Backend)?;
                 if end == PassEndV2::Stopped {
                     return Err(resolve(
@@ -711,9 +797,14 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                 }
             }
             let end = device
-                .run_pass(&net, &config, &main_views, false, &mut |chunk| {
-                    host_loss_v2(&main_inputs, &mut main_state, chunk)
-                }, device_inputs.as_ref())
+                .run_pass(
+                    &net,
+                    &config,
+                    &main_views,
+                    false,
+                    &mut |chunk| host_loss_v2(&main_inputs, &mut main_state, chunk),
+                    device_inputs.as_ref(),
+                )
                 .map_err(FailureV2::Backend)?;
             if end == PassEndV2::Stopped {
                 return Err(resolve(
@@ -731,13 +822,17 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
 
         // ---- loss scalars, selected outputs and the logits digest ---------
         let backward_timer = recorder.start_v1(NativeTrainingPhaseV1::BackwardGauge);
-        let store = main_state.store.take().expect("the main pass keeps the forward store");
+        let store = main_state
+            .store
+            .take()
+            .expect("the main pass keeps the forward store");
         let mut selected_outputs = Vec::with_capacity(views.len());
         let mut physical_terms = Vec::with_capacity(groups.len());
         let mut policy_sum = 0.0f32;
         let mut value_sum = 0.0f32;
         for (g, group) in groups.iter().enumerate() {
-            let substep_count = physical_substep_count_u32_v1(g, group.substeps.len()).map_err(failed)?;
+            let substep_count =
+                physical_substep_count_u32_v1(g, group.substeps.len()).map_err(failed)?;
             let mut joint_log_probability: Option<f32> = None;
             for (s, substep) in group.substeps.iter().enumerate() {
                 let q = group_base[g] + s;
@@ -750,7 +845,8 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                     group_index: g,
                     substep_index: s,
                     selected_action_index: substep.selected_action_index,
-                    selected_logit: store.logits[store.logit_base[q] + substep.selected_action_index],
+                    selected_logit: store.logits
+                        [store.logit_base[q] + substep.selected_action_index],
                     value: store.values[q],
                     selected_log_probability: log_probability,
                 });
@@ -795,7 +891,8 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             .adam_step
             .checked_add(1)
             .ok_or_else(|| resolve("adam step overflow"))?;
-        let (step_size, correction2_sqrt) = adam_scalars_v1(next_step, learning_rate, math).map_err(failed)?;
+        let (step_size, correction2_sqrt) =
+            adam_scalars_v1(next_step, learning_rate, math).map_err(failed)?;
         let mut download = batched_v2::with_device(|device| {
             device.adam_and_download(
                 &net,
@@ -819,7 +916,8 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         let announcement_step = match &download.announcement_root {
             Some(root) => {
                 let mut announcement = net.to_manifest(root);
-                validate_finite_nested("gae_announcement_gradient", &announcement).map_err(failed)?;
+                validate_finite_nested("gae_announcement_gradient", &announcement)
+                    .map_err(failed)?;
                 let gauge = std::mem::take(&mut announcement_state.gauge);
                 gauge
                     .finish(announcement[SCORER_SECOND_BIAS][0], scorer_bias_before)
@@ -847,7 +945,9 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         // Adam's own checks: every updated element finite, v not negative
         // (an element Adam skipped keeps the validated predecessor bits).
         if candidate[..2 * n].iter().any(|value| !value.is_finite())
-            || candidate[2 * n..].iter().any(|value| !value.is_finite() || *value < 0.0)
+            || candidate[2 * n..]
+                .iter()
+                .any(|value| !value.is_finite() || *value < 0.0)
         {
             return Err(resolve("non-finite or negative Adam state"));
         }
@@ -855,10 +955,12 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         let mut next_first_moments = net.to_manifest(&candidate[n..2 * n]);
         let mut next_second_moments = net.to_manifest(&candidate[2 * n..]);
         let mut next_parameters = named_state_snapshot(&parameters, &next_values);
-        next_parameters[SCORER_SECOND_BIAS].values[0] = f32::from_bits(self.scorer_bias_anchor_bits);
+        next_parameters[SCORER_SECOND_BIAS].values[0] =
+            f32::from_bits(self.scorer_bias_anchor_bits);
         next_first_moments[SCORER_SECOND_BIAS][0] = 0.0;
         next_second_moments[SCORER_SECOND_BIAS][0] = 0.0;
-        scorer_bias_gauge.parameter_after_bits = next_parameters[SCORER_SECOND_BIAS].values[0].to_bits();
+        scorer_bias_gauge.parameter_after_bits =
+            next_parameters[SCORER_SECOND_BIAS].values[0].to_bits();
         recorder.finish_v1(adam_timer);
 
         let finalization_timer = recorder.start_v1(NativeTrainingPhaseV1::FinalizationCloning);
@@ -866,8 +968,12 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         candidate_model
             .replace_parameter_snapshot_v1(&next_parameters)
             .map_err(failed)?;
-        validate_optimizer_state_dims_v1::<D>(&next_parameters, &next_first_moments, &next_second_moments)
-            .map_err(failed)?;
+        validate_optimizer_state_dims_v1::<D>(
+            &next_parameters,
+            &next_first_moments,
+            &next_second_moments,
+        )
+        .map_err(failed)?;
         validate_canonical_gauge_state(
             &next_parameters,
             &next_first_moments,
@@ -894,7 +1000,12 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                     .map_or(0.0, |(_, announcement)| gradient_l2_v1(announcement)),
                 rest_gradient_l2: gradient_l2_v1(&gradients),
             });
-        self.commit_step_dims_v1(candidate_model, next_step, next_first_moments, next_second_moments);
+        self.commit_step_dims_v1(
+            candidate_model,
+            next_step,
+            next_first_moments,
+            next_second_moments,
+        );
         recorder.finish_v1(finalization_timer);
         Ok(NativePolicyTrainStepResultV1 {
             policy_sum,
