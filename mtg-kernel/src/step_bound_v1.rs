@@ -495,6 +495,16 @@ pub(crate) fn try_staged_effect_v1(
     charge
 }
 
+/// A batch may run inside a quote or while its caller holds the resolving item.
+pub(crate) fn batch_effect_source_v1(state: &GameState) -> Option<ObjectId> {
+    state
+        .engine
+        .event_history
+        .step_budget_v1()
+        .staged_effect_source
+        .or_else(|| crate::eternal_premodern_p3d_v1::resolving_source(state))
+}
+
 /// The terminal of an interval that crossed, settled on `state`: the bound
 /// halt with its first source, or the earlier halt or natural result that
 /// keeps precedence. `None` only when nothing crossed.
@@ -685,7 +695,15 @@ impl BoundCrossedV1 {
 
     /// Settle on a live world and return what the driver will return.
     pub(crate) fn settle_decision(self, state: &mut GameState) -> Decision {
-        crossed_terminal_v1(state).unwrap_or(Decision::Halted {
+        self.settle_decision_at(state, None)
+    }
+
+    pub(crate) fn settle_decision_at(
+        self,
+        state: &mut GameState,
+        source: Option<ObjectId>,
+    ) -> Decision {
+        crossed_terminal_at_v1(state, source).unwrap_or(Decision::Halted {
             mechanic: UnsupportedMechanic::StepBoundExceeded,
             source: ObjectId(0),
         })

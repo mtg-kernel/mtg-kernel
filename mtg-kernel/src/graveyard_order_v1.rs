@@ -260,7 +260,7 @@ fn replay(
         invalid: false,
     }));
     let held_source = match operation {
-        OperationV1::EffectBatch(_) => crate::eternal_premodern_p3d_v1::resolving_source(original),
+        OperationV1::EffectBatch(_) => crate::step_bound_v1::batch_effect_source_v1(original),
         _ => None,
     };
     let result: Result<_, StopV1> = match operation {

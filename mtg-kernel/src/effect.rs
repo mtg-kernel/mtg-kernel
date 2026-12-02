@@ -10685,22 +10685,19 @@ pub(crate) fn record_draw_replacement_choice(
     }
     let stack_item_id = pending.resolving_item.v4.stack_item_id;
     let path = choice.path.clone();
-    state
-        .engine
-        .event_history
-        .push(if answered {
-            event::CommittedEvent::ResolutionDrawChoiceAnsweredV1 {
-                stack_item_id,
-                path,
-            }
-        } else {
-            event::CommittedEvent::ResolutionDrawChoiceOfferedV1 {
-                stack_item_id,
-                player: choice.player,
-                attempts: draw_choice_attempts(choice),
-                path,
-            }
-        })
+    state.engine.event_history.push(if answered {
+        event::CommittedEvent::ResolutionDrawChoiceAnsweredV1 {
+            stack_item_id,
+            path,
+        }
+    } else {
+        event::CommittedEvent::ResolutionDrawChoiceOfferedV1 {
+            stack_item_id,
+            player: choice.player,
+            attempts: draw_choice_attempts(choice),
+            path,
+        }
+    })
 }
 
 /// The attempts of its draw a replacement choice leaves, counting its own:
@@ -14293,10 +14290,8 @@ fn drive_resumable_inner_with_native_row_v1(
     state: &mut GameState,
     supplied_owner: Option<&NativeExecutionOwnerV1>,
 ) -> Result<ResumableProgress, String> {
-    #[cfg(feature = "eternal-fixtures")]
     let enclosing = crate::eternal_premodern_p3d_v1::enter_pending_resolution(state);
     let result = drive_resumable_in_departure_scope_v1(state, supplied_owner);
-    #[cfg(feature = "eternal-fixtures")]
     if !crate::step_bound_v1::work_exceeded_v1(state) {
         crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
     }
@@ -22276,10 +22271,8 @@ fn execute_with_native_row_v1(
     if crate::step_bound_v1::crossed_v1(state).is_err() {
         return;
     }
-    #[cfg(feature = "eternal-fixtures")]
     let enclosing = crate::eternal_premodern_p3d_v1::enter_resolution(state, ctx);
     execute_in_departure_scope_v1(op, ctx, state, native_proof);
-    #[cfg(feature = "eternal-fixtures")]
     if !crate::step_bound_v1::work_exceeded_v1(state) {
         crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
     }

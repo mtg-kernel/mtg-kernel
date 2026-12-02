@@ -8173,7 +8173,7 @@ fn run_batch_quote<T>(
         .event_history
         .step_budget_v1()
         .staged_effect_source;
-    let source = enclosing.or_else(|| crate::eternal_premodern_p3d_v1::resolving_source(state));
+    let source = crate::step_bound_v1::batch_effect_source_v1(state);
     quote
         .engine
         .event_history

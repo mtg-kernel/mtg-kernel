@@ -237,11 +237,13 @@ fn enclosing(state: &GameState) -> EnclosingResolutionV1 {
 /// ability, a cost, a state-based action) sets nothing.
 pub(crate) fn enter_resolution(state: &mut GameState, ctx: &ExecCtx) -> EnclosingResolutionV1 {
     let enclosing = enclosing(state);
-    if enclosing.cause.is_none() && ctx.stack_item_id.is_some() {
+    if enclosing.resolving_source.is_none() && ctx.stack_item_id.is_some() {
         let scope = scope(state);
-        scope.cause = Some(ctx.controller);
         scope.resolving_source = Some(ctx.source);
-        scope.ability_source = ctx.ability_source_contract;
+        if cfg!(feature = "eternal-fixtures") {
+            scope.cause = Some(ctx.controller);
+            scope.ability_source = ctx.ability_source_contract;
+        }
     }
     enclosing
 }
@@ -262,11 +264,15 @@ pub(crate) fn enter_pending_resolution(state: &mut GameState) -> EnclosingResolu
                 pending.ctx.ability_source_contract,
             )
         });
-    if let (None, Some((controller, source, ability_source))) = (enclosing.cause, resolving) {
+    if let (None, Some((controller, source, ability_source))) =
+        (enclosing.resolving_source, resolving)
+    {
         let scope = scope(state);
-        scope.cause = Some(controller);
         scope.resolving_source = Some(source);
-        scope.ability_source = ability_source;
+        if cfg!(feature = "eternal-fixtures") {
+            scope.cause = Some(controller);
+            scope.ability_source = ability_source;
+        }
     }
     enclosing
 }

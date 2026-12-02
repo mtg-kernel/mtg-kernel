@@ -1676,19 +1676,15 @@ enum ReplayInputV1<'a> {
 fn settle_replayed_overrun(
     state: &mut GameState,
     validation_budget: Option<&mut crate::event_history_v1::StepBudgetV1>,
-    dry_run_graveyard: bool,
+    held_source: Option<crate::ids::ObjectId>,
 ) -> Option<Decision> {
     // Every terminal kind ends the replay: the bound halt, or an earlier
     // halt or natural result that keeps precedence over the crossing.
-    let terminal = crate::step_bound_v1::crossed_terminal_v1(state);
+    let terminal = crate::step_bound_v1::crossed_terminal_at_v1(state, held_source);
     if let Some(budget) = validation_budget {
         *budget = state.engine.event_history.step_budget_v1();
     }
-    let terminal = terminal?;
-    if dry_run_graveyard {
-        crate::graveyard_order_v1::clear_runner_for_entry_checkpoint(state);
-    }
-    Some(terminal)
+    terminal
 }
 
 /// A crossing inside this replay always ends it, with the bound halt or with
@@ -1698,14 +1694,11 @@ fn settle_replayed_crossing(
     crossed: crate::step_bound_v1::BoundCrossedV1,
     state: &mut GameState,
     validation_budget: Option<&mut crate::event_history_v1::StepBudgetV1>,
-    dry_run_graveyard: bool,
+    held_source: Option<crate::ids::ObjectId>,
 ) -> Decision {
-    let decision = crossed.settle_decision(state);
+    let decision = crossed.settle_decision_at(state, held_source);
     if let Some(budget) = validation_budget {
         *budget = state.engine.event_history.step_budget_v1();
-    }
-    if dry_run_graveyard {
-        crate::graveyard_order_v1::clear_runner_for_entry_checkpoint(state);
     }
     decision
 }
@@ -1781,6 +1774,10 @@ fn replay_general_input_v1(
     // Before staging, so the staged world inherits the history's chain.
     let origin = original_sha256(original);
     let returns_aura = potentially_returns_aura(original);
+    let held_source = match operation {
+        OperationV1::Batch(_) => crate::step_bound_v1::batch_effect_source_v1(original),
+        _ => None,
+    };
     let runner = RunnerV1 {
         hallow_batch: None,
 
@@ -1892,27 +1889,23 @@ fn replay_general_input_v1(
                 original_sha256: origin,
             },
         ) {
-            staged.engine.linked_aura_operation_v1.runtime = None;
             let halt = settle_replayed_crossing(
                 crossed,
                 &mut staged,
                 validation_budget.as_deref_mut(),
-                false,
+                held_source,
             );
             return Ok((staged, Some(halt)));
         }
     }
     let dry_run_graveyard = crate::graveyard_order_v1::begin_dry_run_runner(&mut staged);
     let result = invoke(&mut staged, operation);
-    let runner = staged.engine.linked_aura_operation_v1.runtime.take();
-    if let Some(halt) = settle_replayed_overrun(
-        &mut staged,
-        validation_budget.as_deref_mut(),
-        dry_run_graveyard,
-    ) {
+    if let Some(halt) =
+        settle_replayed_overrun(&mut staged, validation_budget.as_deref_mut(), held_source)
+    {
         return Ok((staged, Some(halt)));
     }
-    let Some(runner) = runner else {
+    let Some(runner) = staged.engine.linked_aura_operation_v1.runtime.take() else {
         refuse_after!(staged, "entry operation lost synchronous owner");
     };
     if runner.cursor != answers.len() {
@@ -2093,7 +2086,7 @@ fn replay_general_input_v1(
         if let Some(halt) = settle_replayed_overrun(
             &mut checkpoint,
             validation_budget.as_deref_mut(),
-            dry_run_graveyard,
+            held_source,
         ) {
             return Ok((*checkpoint, Some(halt)));
         }
@@ -2121,7 +2114,7 @@ fn replay_general_input_v1(
                     crossed,
                     &mut staged,
                     validation_budget.as_deref_mut(),
-                    dry_run_graveyard,
+                    held_source,
                 );
                 return Ok((staged, Some(halt)));
             }
@@ -2139,11 +2132,9 @@ fn replay_general_input_v1(
     } else {
         Ok(())
     };
-    if let Some(halt) = settle_replayed_overrun(
-        &mut staged,
-        validation_budget.as_deref_mut(),
-        dry_run_graveyard,
-    ) {
+    if let Some(halt) =
+        settle_replayed_overrun(&mut staged, validation_budget.as_deref_mut(), held_source)
+    {
         return Ok((staged, Some(halt)));
     }
     if let Err(refusal) = enclosed {
