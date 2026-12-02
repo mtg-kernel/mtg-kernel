@@ -555,7 +555,6 @@ pub(crate) fn read_frame_v1(
     Ok(Some(FrameV1 { header, body }))
 }
 
-
 /// Returns whether the body matches the identity's lowercase SHA-256 digest.
 pub(crate) fn payload_digest_matches_v1(identity: &RecordIdentityV1, body: &[u8]) -> bool {
     sha256_hex_v1(body) == identity.payload_sha256
@@ -773,9 +772,9 @@ impl DecodedBudgetV1 {
 mod tests {
     use super::{
         encode_frame_v1, payload_digest_matches_v1, read_frame_body_v1, read_frame_head_v1,
-        read_frame_v1, sha256_hex_v1, write_frame_v1, DecodedBudgetV1, FrameErrorV1,
-        FrameHeaderV1, FrameV1, PayloadKindV1, RecordIdentityV1, SendClassV1, SendQueueV1,
-        WireCreditV1, FRAME_MAGIC_V1, FRAME_SCHEMA_V1, MAX_HEADER_BYTES_V1, PREFIX_BYTES_V1,
+        read_frame_v1, sha256_hex_v1, write_frame_v1, DecodedBudgetV1, FrameErrorV1, FrameHeaderV1,
+        FrameV1, PayloadKindV1, RecordIdentityV1, SendClassV1, SendQueueV1, WireCreditV1,
+        FRAME_MAGIC_V1, FRAME_SCHEMA_V1, MAX_HEADER_BYTES_V1, PREFIX_BYTES_V1,
     };
     use serde_json::{json, Value};
     use std::io::{Cursor, Read};
@@ -1082,7 +1081,11 @@ mod tests {
             let length = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
             assert_eq!(length, expected.len(), "{expected}");
             let end = PREFIX_BYTES_V1 + length;
-            assert_eq!(&bytes[PREFIX_BYTES_V1..end], expected.as_bytes(), "{expected}");
+            assert_eq!(
+                &bytes[PREFIX_BYTES_V1..end],
+                expected.as_bytes(),
+                "{expected}"
+            );
             assert_eq!(&bytes[end..], body, "{expected}");
         }
     }
@@ -1125,7 +1128,9 @@ mod tests {
             assert_eq!(head.body_length_v1(), 2);
             assert_eq!(read_frame_body_v1(&mut reader, head).unwrap(), body);
             assert_eq!(reader.inner.position(), header_end + 2, "chunk {chunk}");
-            let next = read_frame_v1(&mut reader, 0).unwrap().map(|frame| frame.header);
+            let next = read_frame_v1(&mut reader, 0)
+                .unwrap()
+                .map(|frame| frame.header);
             assert_eq!(next, Some(FrameHeaderV1::Bye {}));
         }
     }
