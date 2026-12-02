@@ -9,7 +9,8 @@
 //!    build's receipt when one is given;
 //! 4. the five timing documents (`collection.json`, `update.json`, `update-input.json`,
 //!    `complete.json`, `completion.json`) equal in their deterministic members: every member except
-//!    timings (`*_seconds`, `*_ns`), worker telemetry (`collection_worker_timings`) and the
+//!    timings (`*_seconds`, `*_ns`), worker telemetry (`collection_worker_timings`, and the update
+//!    preparation's `worker_timings`) and the
 //!    `sha256` of pins to timing documents or `run.json`, whose bytes legitimately differ;
 //! 5. every `{path, sha256}` pin in either store resolving within that store to a file with
 //!    exactly that hash, pins of timing documents and `run.json` included;
@@ -112,7 +113,10 @@ fn is_timing_or_run_pin_path(path: &str) -> bool {
 }
 
 /// The deterministic members of a timing document: timings and worker telemetry removed, and the
-/// hashes of pins to timing documents or `run.json` neutralized (their paths are kept).
+/// hashes of pins to timing documents or `run.json` neutralized (their paths are kept). Worker
+/// telemetry is every per-worker record (v5 §5.2 item 4): the collection's
+/// `collection_worker_timings`, and the update preparation's `worker_timings`, whose groups per
+/// worker depend on scheduling.
 pub fn deterministic_members_v1(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -122,6 +126,7 @@ pub fn deterministic_members_v1(value: &Value) -> Value {
                 if key.ends_with("_seconds")
                     || key.ends_with("_ns")
                     || key == "collection_worker_timings"
+                    || key == "worker_timings"
                 {
                     continue;
                 }
@@ -384,6 +389,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// v5 §5.2 item 4: the update preparation's per-worker telemetry is excluded like the
+    /// collection's, while its deterministic counts still compare.
+    #[test]
+    fn update_preparation_worker_telemetry_is_not_a_deterministic_member() {
+        let update = |groups: [usize; 2], jobs: usize| {
+            json!({"update_preparation": {"physical_group_jobs": jobs,
+                "worker_timings": [
+                    {"worker": 0, "completed_groups": groups[0], "busy_wall_seconds": 0.5},
+                    {"worker": 1, "completed_groups": groups[1], "busy_wall_seconds": 0.7}]}})
+        };
+        assert_eq!(
+            deterministic_members_v1(&update([3, 1], 4)),
+            deterministic_members_v1(&update([2, 2], 4))
+        );
+        assert_ne!(
+            deterministic_members_v1(&update([3, 1], 4)),
+            deterministic_members_v1(&update([3, 1], 5))
+        );
     }
 
     fn temp_root(name: &str) -> TempStoreV1 {
