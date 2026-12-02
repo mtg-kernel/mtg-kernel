@@ -1224,6 +1224,9 @@ pub(crate) struct StepBudgetV1 {
     /// stands for the rest of the call even if a later error path records
     /// another halt reason.
     pub(crate) halt_source: Option<crate::ids::ObjectId>,
+    /// Resolving source while a staged effect holds its continuation.
+    /// Nested previews inherit it. Published choices take the caller's meter.
+    pub(crate) staged_effect_source: Option<crate::ids::ObjectId>,
     /// An already established engine halt observed before a metered pass
     /// crossed the limit. History appends cannot establish an engine halt.
     pub(crate) halt_before_overrun:
@@ -1623,6 +1626,10 @@ impl EventHistoryV1 {
     #[inline]
     pub(crate) fn step_budget_v1(&self) -> StepBudgetV1 {
         self.step_budget_v1
+    }
+
+    pub(crate) fn set_staged_effect_source_v1(&mut self, source: Option<crate::ids::ObjectId>) {
+        self.step_budget_v1.staged_effect_source = source;
     }
 
     #[inline]

@@ -977,10 +977,11 @@ pub(crate) fn finish_selection(
                 return Ok(false);
             }
             let player = choice.player;
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change_to_battlefield_under_controller(chosen.object, player),
-            );
+            )
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {

@@ -443,7 +443,15 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
     } else {
         record_overrun_v1(staged)
     };
-    let budget = staged.engine.event_history.step_budget_v1();
+    // Carry the work and terminal while keeping the receiving effect's source.
+    let budget = crate::event_history_v1::StepBudgetV1 {
+        staged_effect_source: state
+            .engine
+            .event_history
+            .step_budget_v1()
+            .staged_effect_source,
+        ..staged.engine.event_history.step_budget_v1()
+    };
     if overrun.is_some() {
         carry_replay_budget_v1(state, budget);
         return true;
@@ -452,11 +460,41 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
         // Crossed, but an earlier halt or a natural terminal established in
         // the staged world keeps precedence: that world, as it stood at the
         // crossing, is the terminal one. No further work runs on either.
+        staged.engine.event_history.set_step_budget_v1(budget);
         std::mem::swap(state, staged);
         return true;
     }
     state.engine.event_history.set_step_budget_v1(budget);
     false
+}
+
+/// Runs a proposed effect on its staged world. A nested preview may settle
+/// the first crossing there while the caller holds the resolving item.
+pub(crate) fn try_staged_effect_v1(
+    live: &mut GameState,
+    staged: &mut GameState,
+    source: ObjectId,
+    run: impl FnOnce(&mut GameState) -> ChargeV1,
+) -> ChargeV1 {
+    staged
+        .engine
+        .event_history
+        .set_staged_effect_source_v1(Some(source));
+    let charge = run(staged);
+    if charge.is_err() {
+        carry_staged_work_v1(live, staged);
+    } else {
+        let enclosing = live
+            .engine
+            .event_history
+            .step_budget_v1()
+            .staged_effect_source;
+        staged
+            .engine
+            .event_history
+            .set_staged_effect_source_v1(enclosing);
+    }
+    charge
 }
 
 /// The terminal of an interval that crossed, settled on `state`: the bound
@@ -1344,14 +1382,21 @@ pub(crate) fn effect_frame(state: &mut GameState, source: ObjectId) -> ChargeV1 
     }
 }
 
-/// The item being processed: a suspended effect's source, else the top of
-/// the stack, else the first trigger waiting to be placed.
+/// The held resolution owns its work even while a different item is on top
+/// of the public stack. Outside resolution, use the stack or waiting trigger.
 fn halt_source(state: &GameState) -> Option<ObjectId> {
     state
         .engine
-        .pending_effect
-        .as_ref()
-        .map(|pending| pending.ctx.source)
+        .event_history
+        .step_budget_v1()
+        .staged_effect_source
+        .or_else(|| {
+            state
+                .engine
+                .pending_effect
+                .as_ref()
+                .map(|pending| pending.ctx.source)
+        })
         .or_else(|| state.stack.last().map(|item| item.source))
         .or_else(|| {
             state
