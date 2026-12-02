@@ -5705,29 +5705,33 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     // targets must be legal for the trigger's own source (protection,
     // "other than this"), the same set its target decision will offer.
     let triggered = !new_triggers.is_empty();
-    new_triggers.retain(|pending| {
-        // A drop receipt may be the crossing: no later target check or drop
-        // runs after it, and the queue is discarded below.
+    let mut kept = Vec::with_capacity(new_triggers.len());
+    for pending in new_triggers {
+        // A drop receipt may be the crossing: no later trigger is visited,
+        // checked or dropped, and placement keeps nothing.
         if crate::step_bound_v1::work_exceeded_v1(state) {
-            return true;
+            break;
         }
-        let keep = crate::engine::pending_trigger_targets_can_complete(pending, state);
-        if !keep {
-            crate::banishing_light_v1::discard_without_targets(state, pending);
-            if crate::faebloom_trick_v43::drop_unavailable(state, pending).is_err()
-                || crate::stromkirk_dispatch_v1::unavailable(state, pending).is_err()
-                || crate::ashroot_dispatch_v2::unavailable(state, pending).is_err()
-                || crate::raid_entry_custody_v1::record_drop(state, pending).is_err()
-                || crate::fiendish_panda_v1::custody::unavailable(state, pending).is_err()
-            {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    pending.source,
-                ));
-            }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "trigger placement visit");
+        if crate::engine::pending_trigger_targets_can_complete(&pending, state) {
+            kept.push(pending);
+            continue;
         }
-        keep
-    });
+        crate::banishing_light_v1::discard_without_targets(state, &pending);
+        if crate::faebloom_trick_v43::drop_unavailable(state, &pending).is_err()
+            || crate::stromkirk_dispatch_v1::unavailable(state, &pending).is_err()
+            || crate::ashroot_dispatch_v2::unavailable(state, &pending).is_err()
+            || crate::raid_entry_custody_v1::record_drop(state, &pending).is_err()
+            || crate::fiendish_panda_v1::custody::unavailable(state, &pending).is_err()
+        {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                pending.source,
+            ));
+        }
+    }
+    let new_triggers = kept;
     if state.engine.halted.is_some() || crate::step_bound_v1::work_exceeded_v1(state) {
         return (Vec::new(), false, false);
     }

@@ -1450,6 +1450,26 @@ impl EventHistoryV1 {
     pub fn get_mut<I: EventHistoryIndexV2>(&mut self, index: I) -> Option<&mut I::Output> {
         index.get_mut(self)
     }
+    /// The first event for editing: no metered proof precedes it.
+    pub fn first_mut(&mut self) -> Option<&mut CommittedEvent> {
+        self.get_mut(0)
+    }
+    /// The last event for editing, exactly as `get_mut(len - 1)`: the
+    /// metered proof is kept for every earlier row.
+    pub fn last_mut(&mut self) -> Option<&mut CommittedEvent> {
+        let last = self.len().checked_sub(1)?;
+        self.get_mut(last)
+    }
+    /// Swaps two events: the metered proof is kept before the earlier one.
+    pub fn swap(&mut self, a: usize, b: usize) {
+        self.edit_from_v1(a.min(b)).swap(a, b);
+    }
+    /// Every event for editing. The rows an iteration will change are not
+    /// known in advance, so no metered proof is kept (the first edited row
+    /// may be the first row).
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, CommittedEvent> {
+        self.edit_from_v1(0).iter_mut()
+    }
     pub fn first(&self) -> Option<&CommittedEvent> {
         self.events.get(0)
     }

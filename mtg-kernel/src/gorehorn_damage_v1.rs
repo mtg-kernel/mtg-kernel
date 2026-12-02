@@ -678,6 +678,9 @@ pub(crate) fn execute_owned(
     let mut damage_operation = None;
     if met {
         let index = record_preparation(state, owner, ctx)?;
+        // A crossing preparation receipt proposes no damage (the caller
+        // settles it).
+        crate::step_bound_v1::crossed_native_v1(state)?;
         let d = crate::event::DamageProposed {
             source: ctx.source,
             target: ctx.targets[0],
@@ -692,6 +695,8 @@ pub(crate) fn execute_owned(
             state, d, index, owner,
         )?);
     }
+    // A crossing damage commit scans and records no operation.
+    crate::step_bound_v1::crossed_native_v1(state)?;
     record_operation(
         state,
         owner,

@@ -22,6 +22,15 @@ pub(crate) fn enabled() -> bool {
     })
 }
 fn begin_turn(state: &mut GameState) {
+    // The ledger first and its receipt last, as one commit: a receipt that
+    // is the crossing charge has nothing written after it.
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "life loss turn ledger");
+    state.life_loss_turn_v1 = Some(LifeLossTurnV1 {
+        turn: state.turn_key_v1(),
+        active_player: state.active_player,
+        players: [false; 2],
+    });
     state
         .engine
         .event_history
@@ -30,11 +39,6 @@ fn begin_turn(state: &mut GameState) {
             active_player: state.active_player,
         })
         .defer_crossing_v1();
-    state.life_loss_turn_v1 = Some(LifeLossTurnV1 {
-        turn: state.turn_key_v1(),
-        active_player: state.active_player,
-        players: [false; 2],
-    });
 }
 pub(crate) fn initialize_for_catalog(state: &mut GameState) {
     if enabled() {

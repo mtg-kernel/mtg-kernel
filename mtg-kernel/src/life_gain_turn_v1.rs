@@ -38,7 +38,18 @@ pub(crate) fn initialize_full_pool(state: &mut GameState) {
 }
 
 fn begin_turn(state: &mut GameState) {
+    // The ledger and the receipt that records it are one commit, the receipt
+    // last: a receipt that is the crossing charge has nothing written after
+    // it (the step entry stops at the same latch).
     let history_index = state.engine.event_history.len();
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "life gain turn ledger");
+    state.life_gain_turn_v1 = Some(LifeGainTurnV1 {
+        turn: state.turn_key_v1(),
+        active_player: state.active_player,
+        history_index,
+        captures: Vec::new(),
+    });
     state
         .engine
         .event_history
@@ -47,12 +58,6 @@ fn begin_turn(state: &mut GameState) {
             active_player: state.active_player,
         })
         .defer_crossing_v1();
-    state.life_gain_turn_v1 = Some(LifeGainTurnV1 {
-        turn: state.turn_key_v1(),
-        active_player: state.active_player,
-        history_index,
-        captures: Vec::new(),
-    });
 }
 
 /// Reset for every actual turn entry, even when an extra turn retains the seat.

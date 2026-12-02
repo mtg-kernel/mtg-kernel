@@ -86,11 +86,13 @@ pub(crate) fn record_attack(state: &mut GameState, id: ObjectId) {
         turn: state.turn_key_v1(),
     };
     let event = event::CommittedEvent::SphinxLoreV1 { journal };
-    state
-        .engine
-        .event_history
-        .push(event.clone())
-        .defer_crossing_v1();
+    // A crossing receipt is not logged (the declaration stops at the same
+    // latch).
+    if state.engine.event_history.push(event.clone()).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "capture log");
     state.engine.event_log.push(event);
 }
 pub(crate) fn source_at(state: &GameState, index: u64) -> Result<AbilitySourceContractV4, String> {

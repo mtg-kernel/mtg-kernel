@@ -934,10 +934,13 @@ fn a_crossing_in_a_resolving_program_runs_no_resolution_tail_after_it() {
 }
 
 /// An activated ability's payment may be the crossing (Mogg Fanatic's
-/// sacrifice, with its departure capture): the activation ends there, with
-/// no stack object, paid receipt or halt written after it. Every charge of
-/// the announcement's interval and of the target answer's (which pays and
-/// publishes the ability) is made the crossing in turn, in both seats.
+/// sacrifice, with its departure capture), and so may its targeting marker:
+/// the activation ends there, with no sacrifice planning, stack object,
+/// paid receipt, ability use, priority or halt written after it. Every
+/// charge of the announcement's interval and of the target answer's (which
+/// pays and publishes the ability) is made the crossing in turn, for a
+/// player target and for a creature target (which logs a targeting marker),
+/// in both seats.
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn a_crossing_in_an_activation_payment_publishes_nothing_after_it() {
@@ -947,12 +950,27 @@ fn a_crossing_in_an_activation_payment_publishes_nothing_after_it() {
 
     let mut swept = 0u64;
     let mut late = Vec::new();
-    for actor in [PlayerId::P0, PlayerId::P1] {
+    for (actor, creature) in [
+        (PlayerId::P0, false),
+        (PlayerId::P1, false),
+        (PlayerId::P0, true),
+        (PlayerId::P1, true),
+    ] {
         let mut state = ready_state_for(actor);
         let fanatic = put(&mut state, actor, "Mogg Fanatic", Zone::Battlefield);
+        let target = if creature {
+            Target::Object(put(
+                &mut state,
+                actor.opponent(),
+                "Wild Mongrel",
+                Zone::Battlefield,
+            ))
+        } else {
+            Target::Player(actor.opponent())
+        };
         let script = [
             Action::ActivateAbility(fanatic, 0),
-            Action::ChooseTarget(Target::Player(actor.opponent())),
+            Action::ChooseTarget(target),
         ];
         let mut paid = state.clone();
         for action in script.clone() {
@@ -970,15 +988,16 @@ fn a_crossing_in_an_activation_payment_publishes_nothing_after_it() {
         swept += count;
         late.extend(found);
     }
-    assert!(swept >= 6, "{swept}");
+    assert!(swept >= 12, "{swept}");
     assert_no_work_after_the_crossing(swept, late);
 }
 
 /// A combat declaration's capture receipt may be the crossing (the capture
-/// Vampire Gourmand records when it is declared): no later capture or
-/// trigger record runs after it (`late_writes_v1` notes a capture site
-/// entered after a crossing). Every charge of the declaration's interval is
-/// made the crossing in turn, in both seats.
+/// Vampire Gourmand records when it is declared, and the two receipts of
+/// Ashroot Animist's): no later receipt, capture log, capture, trigger
+/// record or priority reset runs after it (`late_writes_v1` notes each such
+/// write). Every charge of the declaration's interval is made the crossing
+/// in turn, for each card, in both seats.
 #[cfg(all(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
@@ -991,16 +1010,21 @@ fn a_crossing_declaration_capture_runs_no_later_capture() {
 
     let mut swept = 0u64;
     let mut late = Vec::new();
-    for actor in [PlayerId::P0, PlayerId::P1] {
+    for (actor, name) in [
+        (PlayerId::P0, "Vampire Gourmand"),
+        (PlayerId::P1, "Vampire Gourmand"),
+        (PlayerId::P0, "Ashroot Animist"),
+        (PlayerId::P1, "Ashroot Animist"),
+    ] {
         let mut state = ready_state_for(actor);
         state.step = Step::DeclareAttackers;
-        let gourmand = put(&mut state, actor, "Vampire Gourmand", Zone::Battlefield);
+        let attacker = put(&mut state, actor, name, Zone::Battlefield);
         let decision = engine::advance_until_decision(&mut state);
         assert!(
-            matches!(&decision, Decision::DeclareAttackers { eligible, .. } if eligible.contains(&gourmand)),
-            "{decision:?}"
+            matches!(&decision, Decision::DeclareAttackers { eligible, .. } if eligible.contains(&attacker)),
+            "{name}: {decision:?}"
         );
-        let declare = Action::DeclareAttackers(vec![gourmand]);
+        let declare = Action::DeclareAttackers(vec![attacker]);
         let mut declared = state.clone();
         engine::step(&mut declared, declare.clone()).unwrap();
         engine::advance_until_decision(&mut declared);
@@ -1008,23 +1032,25 @@ fn a_crossing_declaration_capture_runs_no_later_capture() {
             declared.engine.event_history.iter().any(|event| matches!(
                 event,
                 crate::event::CommittedEvent::VampireGourmandAttackCaptureV2 { .. }
+                    | crate::event::CommittedEvent::AshrootDispatchV2 { .. }
             )),
-            "the declaration records the Gourmand's capture"
+            "the declaration records the {name}'s capture"
         );
         let (count, found) =
             crate::step_bound_v1::sweep_v1::sweep_scripted(state, &[declare], 1, 0);
         swept += count;
         late.extend(found);
     }
-    assert!(swept >= 4, "{swept}");
+    assert!(swept >= 8, "{swept}");
     assert_no_work_after_the_crossing(swept, late);
 }
 
 /// Trigger placement drops a trigger whose targets cannot be chosen
 /// (603.3d), with its receipt. Two Banishing Lights enter together with no
 /// nonland permanent to exile, so both triggers are dropped: when the first
-/// drop receipt is the crossing, the second trigger is neither checked nor
-/// dropped, and placement keeps nothing. Both seats.
+/// drop receipt is the crossing, the second trigger is not visited at all
+/// (`late_writes_v1` notes a visit after a crossing), checked or dropped,
+/// and placement keeps nothing. Both seats.
 #[cfg(all(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
@@ -1074,12 +1100,112 @@ fn a_crossing_drop_receipt_ends_trigger_placement() {
             .all(|event| matches!(event, CommittedEvent::BanishingNoTargetsV1 { .. })));
         // The first receipt is made the crossing.
         let mut branch = state.clone();
+        crate::step_bound_v1::late_writes_v1::take();
         with_bound_v1(after - 2, || {
             assert!(crate::trigger::collect_and_process(&mut branch).is_empty());
         });
+        let visits = crate::step_bound_v1::late_writes_v1::take();
+        assert!(visits.is_empty(), "work after the crossing: {visits:?}");
         assert_eq!(dropped(&branch), 1, "nothing is dropped after the crossing");
         assert_eq!(steps_since_decision_v1(&branch), after - 1);
     }
+}
+
+/// Gemstone Mine's last mining counter: the mana ability's observer removes
+/// it and sacrifices the land. The sacrifice marker may be the crossing:
+/// then the land does not move, and nothing else runs after it. Every
+/// charge of the activation's interval is made the crossing in turn, in
+/// both seats.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_crossing_gemstone_mine_sacrifice_marker_moves_nothing_after_it() {
+    use crate::engine::{self, Action};
+    use crate::mana::ManaColor;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::Zone;
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        let mine = put(&mut state, actor, "Gemstone Mine", Zone::Battlefield);
+        crate::eternal_premodern_p1a_v1::statics::apply_entry_counters(&mut state, mine);
+        for entry in crate::eternal_premodern_p1a_v1::p1a_state(&mut state)
+            .mining
+            .iter_mut()
+        {
+            entry.1 = 1;
+        }
+        let decision = engine::advance_until_decision(&mut state);
+        let action = [
+            Action::ActivateManaAbilityChoice(mine, ManaColor::R),
+            Action::ActivateManaAbility(mine),
+        ]
+        .into_iter()
+        .find(|action| engine::decision_offers_v1(&state, &decision, action))
+        .unwrap_or_else(|| panic!("no mana answer offered: {decision:?}"));
+        let mut tapped = state.clone();
+        engine::step(&mut tapped, action.clone()).unwrap();
+        engine::advance_until_decision(&mut tapped);
+        assert_eq!(
+            tapped.objects.get(mine).zone,
+            Zone::Graveyard,
+            "the last counter sacrifices the mine"
+        );
+        let (count, found) = crate::step_bound_v1::sweep_v1::sweep_scripted(state, &[action], 1, 0);
+        swept += count;
+        late.extend(found);
+    }
+    assert!(swept >= 6, "{swept}");
+    assert_no_work_after_the_crossing(swept, late);
+}
+
+/// Drakuseth, Maw of Flames' attack trigger deals its damage as one batch:
+/// a crossing in the batch ends the resolution there, with no
+/// removal-history scan (`late_writes_v1` notes one after a crossing),
+/// receipt, restore or push-back after it. The declaration, the trigger's
+/// targets and its resolution are swept, every charge made the crossing in
+/// turn, in both seats.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_crossing_drakuseth_damage_batch_scans_no_removal_history() {
+    use crate::engine::{self, Action, Decision};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::{Step, Zone};
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        state.step = Step::DeclareAttackers;
+        let drakuseth = put(
+            &mut state,
+            actor,
+            "Drakuseth, Maw of Flames",
+            Zone::Battlefield,
+        );
+        put(
+            &mut state,
+            actor.opponent(),
+            "Wild Mongrel",
+            Zone::Battlefield,
+        );
+        let decision = engine::advance_until_decision(&mut state);
+        assert!(
+            matches!(&decision, Decision::DeclareAttackers { eligible, .. } if eligible.contains(&drakuseth)),
+            "{decision:?}"
+        );
+        let (count, found) = crate::step_bound_v1::sweep_v1::sweep_scripted(
+            state,
+            &[Action::DeclareAttackers(vec![drakuseth])],
+            8,
+            u64::from(actor.0),
+        );
+        swept += count;
+        late.extend(found);
+    }
+    assert!(swept >= 10, "{swept}");
+    assert_no_work_after_the_crossing(swept, late);
 }
 
 /// The same sweep through dredge: a draw instruction whose draws a

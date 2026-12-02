@@ -415,6 +415,30 @@ fn step_bound_sweep_of_recorded_drake_pair_29_after_the_hatcher() {
     );
 }
 
+/// Train pair `pair` of the sample played 40 decisions in with random
+/// policies: the world the limited deal sweeps start from.
+fn limited_deal_opening_v1(decks: &[(String, Vec<u16>)], pair: u64) -> GameState {
+    let limits = GameLimitsV1 {
+        max_turns: 100,
+        max_decisions: 40,
+        full_validation: false,
+        session: RULES_ONLY_ALL,
+    };
+    let random = PolicySpecV1::Random;
+    let (indices, env_seed, starting) = deal_pair_v1(1, pair, decks.len()).unwrap();
+    let mut last = None;
+    let _ = play_game_observed_v1(
+        indices.map(|i| decks[i].1.as_slice()),
+        [&random, &random],
+        [None, None],
+        env_seed,
+        starting,
+        limits,
+        &mut |session| last = Some(session.game_state().clone()),
+    );
+    last.expect("an observed state")
+}
+
 /// T17 crossing sweep at the openings of limited deals, reaching the
 /// deferral sites of more cards: train pairs 0 to 7 of the sample, each
 /// played 40 decisions in with random policies, then 8 intervals swept with
@@ -428,48 +452,31 @@ fn step_bound_sweep_of_recorded_drake_pair_29_after_the_hatcher() {
 fn step_bound_sweep_of_limited_deal_openings() {
     use crate::step_bound_v1::{sweep_v1, unmetered_reconstructions_v1};
     let decks = split_decks("train");
-    let limits = GameLimitsV1 {
-        max_turns: 100,
-        max_decisions: 40,
-        full_validation: false,
-        session: RULES_ONLY_ALL,
-    };
-    let random = PolicySpecV1::Random;
     let mut swept = 0;
     let mut late = Vec::new();
     unmetered_reconstructions_v1::take();
     for pair in 0..8 {
-        let (indices, env_seed, starting) = deal_pair_v1(1, pair, decks.len()).unwrap();
-        let mut last = None;
-        let _ = play_game_observed_v1(
-            indices.map(|i| decks[i].1.as_slice()),
-            [&random, &random],
-            [None, None],
-            env_seed,
-            starting,
-            limits,
-            &mut |session| last = Some(session.game_state().clone()),
-        );
-        let (count, found) = sweep_v1::sweep(last.expect("an observed state"), 8, pair);
+        let (count, found) = sweep_v1::sweep(limited_deal_opening_v1(&decks, pair), 8, pair);
         swept += count;
-        late.extend(found);
+        // Each finding keeps its deal: (pair, late work).
+        late.extend(found.into_iter().map(|work| (pair, work)));
     }
     let unmetered = unmetered_reconstructions_v1::take();
     let (early, late): (Vec<_>, Vec<_>) = late
         .into_iter()
-        .partition(|work| work.ended_at < work.crossing_charge);
+        .partition(|(_, work)| work.ended_at < work.crossing_charge);
     println!(
         "limited_deal_openings_sweep_v1 swept={swept} early={} late={}",
         early.len(),
         late.len()
     );
-    for work in &late {
-        println!("limited_deal_openings_late_v1 {work:?}");
+    for (pair, work) in &late {
+        println!("limited_deal_openings_late_v1 pair={pair} {work:?}");
     }
     assert!(swept > 100, "{swept}");
     assert!(early
         .iter()
-        .all(|work| work.appended_after.is_empty() && work.sites.is_empty()));
+        .all(|(_, work)| work.appended_after.is_empty() && work.sites.is_empty()));
     assert!(
         late.is_empty(),
         "{} intervals ran on after their crossing: {:?}",
@@ -479,6 +486,91 @@ fn step_bound_sweep_of_limited_deal_openings() {
     assert!(
         unmetered.is_empty(),
         "unmetered reconstructions: {unmetered:?}"
+    );
+}
+
+/// The limited deal sweep's two late intervals at 331e4a25, each run on its
+/// own: at a turn's Untap entry the first-life-gain turn receipt was the
+/// crossing charge, and the first-life-loss receipt, both turn ledgers and
+/// the priority reset still followed it. Over the same deals and intervals,
+/// every charge whose crossing is a turn receipt (found by the crossing's
+/// call site) is replayed alone: the interval ends at that charge, with no
+/// later charge, ledger write or priority reset. Each is printed with its
+/// deal, interval and charge. Heavy: `cargo test --features
+/// limited-fdn-fixtures --lib untap_turn_receipt_crossings -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "heavy: replays the limited deal sweep's intervals"]
+fn step_bound_untap_turn_receipt_crossings_end_their_intervals() {
+    use crate::engine::{self, Decision};
+    use crate::step_bound_v1::{
+        late_charges_v1, late_fingerprints_v1, late_writes_v1, sweep_v1, take_driver_counts_v1,
+        with_bound_v1,
+    };
+    let decks = split_decks("train");
+    let mut found = Vec::new();
+    let mut late = Vec::new();
+    for pair in 0..8u64 {
+        let mut world = limited_deal_opening_v1(&decks, pair);
+        let mut decision = engine::advance_until_decision(&mut world);
+        for interval in 0..8usize {
+            let Some(action) = sweep_v1::answer(&world, &decision, pair, interval) else {
+                break;
+            };
+            let before = world.clone();
+            take_driver_counts_v1();
+            if engine::step(&mut world, action.clone()).is_err() {
+                break;
+            }
+            decision = engine::advance_until_decision(&mut world);
+            let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            for k in 1..=cost {
+                let mut branch = before.clone();
+                with_bound_v1(k - 1, || {
+                    take_driver_counts_v1();
+                    late_charges_v1::take();
+                    late_fingerprints_v1::take();
+                    late_writes_v1::take();
+                    let _ = engine::step(&mut branch, action.clone());
+                    engine::advance_until_decision(&mut branch);
+                    let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    let crossing = late_charges_v1::crossing_site().unwrap_or_default();
+                    let sites = late_charges_v1::take();
+                    let fingerprints = late_fingerprints_v1::take();
+                    let writes = late_writes_v1::take();
+                    if !(crossing.contains("life_gain_turn_v1.rs")
+                        || crossing.contains("life_loss_turn_v1.rs"))
+                    {
+                        return;
+                    }
+                    println!(
+                        "untap_turn_receipt_crossing_v1 pair={pair} interval={interval} \
+                         charge={k} site={crossing} ended_at={ended_at} \
+                         late_charges={sites:?} late_writes={writes:?} \
+                         late_fingerprints={fingerprints}"
+                    );
+                    found.push((pair, interval, k));
+                    if ended_at != k || !sites.is_empty() || !writes.is_empty() || fingerprints != 0
+                    {
+                        late.push((pair, interval, k, ended_at, sites, writes, fingerprints));
+                    }
+                });
+            }
+            if matches!(
+                decision,
+                Decision::GameOver { .. } | Decision::Halted { .. }
+            ) {
+                break;
+            }
+        }
+    }
+    assert!(
+        found.len() >= 2,
+        "turn receipt crossings reproduced: {found:?}"
+    );
+    assert!(
+        late.is_empty(),
+        "(pair, interval, charge, ended at, late charges, late writes, late fingerprints): {late:?}"
     );
 }
 

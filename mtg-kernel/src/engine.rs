@@ -10037,6 +10037,8 @@ fn pay_cost_components_spending_mana(
     object_cost_chosen: &[ObjectId],
     x_value: u8,
 ) -> Option<u16> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "cost planning");
     let printed_components = components;
     let concrete: Vec<_> = components
         .iter()
@@ -18366,6 +18368,13 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
 }
 
 fn reset_priority(state: &mut GameState) {
+    // A crossed interval grants no priority: the boundary returns its
+    // terminal (`step_bound_v1`).
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "priority reset");
     state.engine.priority_passes = [false, false];
     state.priority_player = state.active_player;
     state.engine.priority_round += 1;
@@ -19603,8 +19612,17 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
             effect::resume_resumable_resolution,
         )
     };
+    // A crossing in the resumed program ends the resolution there, whatever
+    // the driver returned: no receipt, finish hook, departure, push-back or
+    // priority follows it, and it settles with the resolving item's source.
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle_at(state, item.source);
+        return crate::step_bound_v1::crossed_terminal_v1(state);
+    }
     match progress {
         Ok(effect::ResumableProgress::Complete(completed)) => {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resumed resolution tail");
             if *completed != item {
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
@@ -19660,9 +19678,13 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
             reset_priority(state);
         }
         Ok(effect::ResumableProgress::Suspended) => {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resolution push-back");
             resolution_cast_v1::restore_parent(state, item);
         }
         Err(_) => {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resolution push-back");
             state.stack.push(item.clone());
             #[cfg(test)]
             eprintln!("native_continuation::resume::driver_rejected");
@@ -26307,6 +26329,13 @@ fn execute_resolving_program_in_scope(
     if let Err(error) = &progress {
         eprintln!("Owned resolving program rejected: {error}");
     }
+    // A crossing in the program ends the resolution there, whatever the
+    // driver returned (a completion, a suspension or the refusal a crossing
+    // frame returns): no stack row is restored or pushed back and no halt is
+    // written after it.
+    if stop_crossed_resolution_v1(state, item) {
+        return ResolutionProgress::Suspended;
+    }
     match progress {
         Ok(effect::ResumableProgress::Complete(completed))
             if if let Some(owner) = hunter_owner {
@@ -26325,10 +26354,6 @@ fn execute_resolving_program_in_scope(
                 *completed == *item
             } =>
         {
-            // A program that completed past a crossing ends there as well.
-            if stop_crossed_resolution_v1(state, item) {
-                return ResolutionProgress::Suspended;
-            }
             ResolutionProgress::Complete
         }
         Ok(effect::ResumableProgress::Suspended) => {
@@ -26352,16 +26377,22 @@ fn execute_resolving_program_in_scope(
             } else {
                 item.clone()
             };
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resolution push-back");
             resolution_cast_v1::restore_parent(state, published);
             ResolutionProgress::Suspended
         }
         Ok(effect::ResumableProgress::Complete(_)) => {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resolution push-back");
             state.stack.push(item.clone());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             ResolutionProgress::Suspended
         }
         Err(_) => {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resolution push-back");
             state.stack.push(item.clone());
             if state.engine.halted.is_none() {
                 state.engine.halted =
@@ -27468,12 +27499,15 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         }
         let progress = if let Some(owner) = drakuseth_owner.filter(|_| crystal_owner.is_none()) {
             let before = state.clone();
-            if crate::drakuseth_damage_source_v76::execute_owned(state, &effect, &ctx, owner)
-                .is_ok()
-            {
-                if stop_crossed_resolution_v1(state, &item) {
-                    return ResolutionProgress::Suspended;
-                }
+            let executed =
+                crate::drakuseth_damage_source_v76::execute_owned(state, &effect, &ctx, owner);
+            // A crossing in the owned execution ends the resolution with the
+            // world as it stood at the crossing: the pre-execution world is
+            // not restored over it, and nothing is pushed back.
+            if stop_crossed_resolution_v1(state, &item) {
+                return ResolutionProgress::Suspended;
+            }
+            if executed.is_ok() {
                 ResolutionProgress::Complete
             } else {
                 *state = before;
@@ -27484,10 +27518,14 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             }
         } else if let Some(owner) = gorehorn_owner.as_ref().filter(|_| crystal_owner.is_none()) {
             let before = state.clone();
-            if crate::gorehorn_damage_v1::execute_owned(state, &effect, &ctx, owner).is_ok() {
-                if stop_crossed_resolution_v1(state, &item) {
-                    return ResolutionProgress::Suspended;
-                }
+            let executed = crate::gorehorn_damage_v1::execute_owned(state, &effect, &ctx, owner);
+            // A crossing in the owned execution ends the resolution with the
+            // world as it stood at the crossing: the pre-execution world is
+            // not restored over it, and nothing is pushed back.
+            if stop_crossed_resolution_v1(state, &item) {
+                return ResolutionProgress::Suspended;
+            }
+            if executed.is_ok() {
                 ResolutionProgress::Complete
             } else {
                 *state = before;
@@ -32065,24 +32103,33 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
 
 /// Tests: answers `action` as every driver caller does. When this world has
 /// no decision on record (a world a test built or edited by hand, restored
-/// from bytes, or whose decision an answer already consumed), the driver
-/// first issues its decision (`advance_until_decision`); then [`step`]
-/// admits the answer only if that decision offers it. A world whose advance
-/// the driver refuses with a halt (a altered or inconsistent one) is left as it
-/// is, and `step` refuses the answer untouched. `step` itself refuses a bare
-/// answer.
+/// from bytes, or whose decision an answer already consumed), it first meets
+/// the checks [`step`] makes before any reissue: the world's own checks, then
+/// an inconsistent pending cast or Miracle offer. A world they refuse keeps
+/// that exact refusal, untouched. Otherwise the driver issues its decision
+/// (`advance_until_decision`) and the world keeps exactly what the driver
+/// left, whatever it returns: a terminal (a halt or the end of the game)
+/// stays on the world and the answer is refused, as no driver caller answers
+/// one. Then [`step`] admits the answer only if the issued decision offers
+/// it. `step` itself refuses a bare answer.
 #[cfg(test)]
 pub(crate) fn issue_and_step_for_test(state: &mut GameState, action: Action) -> Result<(), String> {
     use crate::step_bound_v1::{IssuanceV1, IssuedWorldV1};
     let current = matches!(state.engine.event_history.issuance_v1(),
         IssuanceV1::Issued(offer) if offer.world == IssuedWorldV1::of(state));
     if !current {
-        let mut advanced = state.clone();
-        if !matches!(
-            advance_until_decision(&mut advanced),
-            Decision::Halted { .. }
-        ) {
-            *state = advanced;
+        validate_step_world_v1(state)?;
+        if let Some(pending) = &state.engine.pending_cast {
+            validate_pending_cast(state, pending)?;
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        validate_pending_miracle_answer_v1(state, &action)?;
+        if let terminal @ (Decision::Halted { .. } | Decision::GameOver { .. }) =
+            advance_until_decision(state)
+        {
+            return Err(format!(
+                "the driver returned a terminal, which admits no answer: {terminal:?}"
+            ));
         }
     }
     step(state, action)
@@ -35499,6 +35546,10 @@ fn apply_declare_attackers(state: &mut GameState, attackers: Vec<ObjectId>) -> R
 /// Completes a validated declaration once every attacker's target is known.
 pub(crate) fn finish_declare_attackers(state: &mut GameState, attackers: Vec<ObjectId>) {
     commit_attack_declaration(state, attackers);
+    // A crossed declaration collects nothing and grants no priority.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     collect_and_queue_triggers(state);
     reset_priority(state);
 }
@@ -37916,21 +37967,28 @@ fn finalize_activation(state: &mut GameState) {
         .flatten();
     let paid = if crate::eternal_sideboard_s1d_v1::martyr::ability(ability) {
         // Martyr enters here only through its transaction-owned Finish.
-        match crate::eternal_sideboard_s1d_v1::martyr::reveal(state, &pending) {
-            Ok(revealed)
-                if pay_cost_components_with_x(
-                    state,
-                    pending.controller,
-                    pending.source,
-                    ability.cost,
-                    &[],
-                    x_value,
-                ) && state.engine.halted.is_none() =>
-            {
-                frozen.martyr_revealed = Some(revealed);
-                true
+        let revealed = crate::eternal_sideboard_s1d_v1::martyr::reveal(state, &pending);
+        // A crossing reveal plans no payment (the latch check below ends the
+        // activation).
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            true
+        } else {
+            match revealed {
+                Ok(revealed)
+                    if pay_cost_components_with_x(
+                        state,
+                        pending.controller,
+                        pending.source,
+                        ability.cost,
+                        &[],
+                        x_value,
+                    ) && state.engine.halted.is_none() =>
+                {
+                    frozen.martyr_revealed = Some(revealed);
+                    true
+                }
+                _ => false,
             }
-            _ => false,
         }
     } else if effect::fiend_artisan_v1::ability(ability) {
         // The new graveyard-count dependency can reject a final sacrifice
@@ -37939,36 +37997,13 @@ fn finalize_activation(state: &mut GameState) {
         let mut transaction = state.clone();
         let input =
             effect::fiend_artisan_v1::record_input(&mut transaction, &pending, frozen.source);
-        match input {
-            Ok(index)
-                if pay_cost_components_with_x(
-                    &mut transaction,
-                    pending.controller,
-                    pending.source,
-                    ability.cost,
-                    &object_cost_ids,
-                    x_value,
-                ) && transaction.engine.halted.is_none() =>
-            {
-                frozen.fiend_input = index;
-                *state = transaction;
-                true
-            }
-            _ => {
-                // The staged payment's crossing is this interval's: keep the
-                // transaction as it stood at the crossing.
-                if crate::step_bound_v1::work_exceeded_v1(&transaction) {
-                    *state = transaction;
-                }
-                false
-            }
-        }
-    } else if let Some(owner) = fixed_payment_owner.as_ref() {
-        if owner.donated() {
-            // The donated cost is a single sacrifice. Publish its departure
-            // only with the successful native cost transaction.
-            let mut transaction = state.clone();
-            match crate::fixed_source_damage_v3::capture_departure(&mut transaction, owner) {
+        // A crossing input receipt plans no payment: the transaction is kept
+        // as it stood at the crossing.
+        if crate::step_bound_v1::work_exceeded_v1(&transaction) {
+            *state = transaction;
+            true
+        } else {
+            match input {
                 Ok(index)
                     if pay_cost_components_with_x(
                         &mut transaction,
@@ -37979,16 +38014,56 @@ fn finalize_activation(state: &mut GameState) {
                         x_value,
                     ) && transaction.engine.halted.is_none() =>
                 {
-                    frozen.fixed_departure = Some(index);
+                    frozen.fiend_input = index;
                     *state = transaction;
                     true
                 }
                 _ => {
-                    // As above: a crossing in the staged payment is kept.
+                    // The staged payment's crossing is this interval's: keep the
+                    // transaction as it stood at the crossing.
                     if crate::step_bound_v1::work_exceeded_v1(&transaction) {
                         *state = transaction;
                     }
                     false
+                }
+            }
+        }
+    } else if let Some(owner) = fixed_payment_owner.as_ref() {
+        if owner.donated() {
+            // The donated cost is a single sacrifice. Publish its departure
+            // only with the successful native cost transaction.
+            let mut transaction = state.clone();
+            let departure =
+                crate::fixed_source_damage_v3::capture_departure(&mut transaction, owner);
+            // A crossing departure receipt plans no sacrifice payment: the
+            // transaction is kept as it stood at the crossing, and the latch
+            // check below ends the activation.
+            if crate::step_bound_v1::work_exceeded_v1(&transaction) {
+                *state = transaction;
+                true
+            } else {
+                match departure {
+                    Ok(index)
+                        if pay_cost_components_with_x(
+                            &mut transaction,
+                            pending.controller,
+                            pending.source,
+                            ability.cost,
+                            &object_cost_ids,
+                            x_value,
+                        ) && transaction.engine.halted.is_none() =>
+                    {
+                        frozen.fixed_departure = Some(index);
+                        *state = transaction;
+                        true
+                    }
+                    _ => {
+                        // As above: a crossing in the staged payment is kept.
+                        if crate::step_bound_v1::work_exceeded_v1(&transaction) {
+                            *state = transaction;
+                        }
+                        false
+                    }
                 }
             }
         } else if owner.requires_tap()
@@ -38002,8 +38077,14 @@ fn finalize_activation(state: &mut GameState) {
             )
         {
             false
+        } else if crate::step_bound_v1::work_exceeded_v1(state) {
+            // The tap was the crossing: no departure receipt or sacrifice
+            // planning follows (the latch check below ends the activation).
+            true
         } else {
             match crate::fixed_source_damage_v3::capture_departure(state, owner) {
+                // A crossing departure receipt plans no sacrifice payment.
+                Ok(_) if crate::step_bound_v1::work_exceeded_v1(state) => true,
                 Ok(index) => {
                     frozen.fixed_departure = Some(index);
                     pay_cost_components_with_x(
@@ -38547,12 +38628,20 @@ fn push_paid_activation(
         ));
         return;
     }
+    // A crossing targeting marker (or an earlier receipt) ends the
+    // publication: no receipt, ability use or priority follows it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     if crate::harvester_receipts_v1::record_published(state, frozen.payment_history_start).is_err()
     {
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
         ));
+        return;
+    }
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
         return;
     }
     // A zone change creates a new object under CR 400.7 and resets its v4
@@ -38564,6 +38653,8 @@ fn push_paid_activation(
     let unlimited_ninjutsu = ability.activation_zone == Zone::Hand
         && ability.max_activations_per_turn.is_none()
         && has_unblocked_attacker_return_cost(ability.cost);
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "ability use");
     if !pending.full_text_activation_v1.is_empty() {
         pending
             .full_text_activation_v1
@@ -38583,6 +38674,8 @@ fn push_paid_activation(
     // being activated, but see `finalize_cast`'s identical call for why
     // this has to happen before priority is handed back regardless.
     collect_and_queue_triggers(state);
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "activation priority");
     state.engine.priority_passes = [false, false];
     state.priority_player = pending.controller;
 }
@@ -43461,6 +43554,41 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// The test helper answers as a driver caller does: a world whose driver
+    /// halts (here a restored checkpoint whose budget is already at the
+    /// work bound, so its advance crosses) keeps exactly the driver's halted
+    /// world, and the answer is refused. The helper does not discard the
+    /// halt and report the answer as applied.
+    #[test]
+    fn the_test_helper_keeps_a_driver_halt_and_admits_no_answer() {
+        let mut state = ready_game_in_main1(1);
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut budget = restored.engine.event_history.step_budget_v1();
+        budget.steps = crate::step_bound_v1::STEP_BOUND_V1;
+        restored.engine.event_history.set_step_budget_v1(budget);
+        let mut driven = restored.clone();
+        let terminal = advance_until_decision(&mut driven);
+        assert!(
+            matches!(
+                terminal,
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                }
+            ),
+            "{terminal:?}"
+        );
+        let refusal = issue_and_step_for_test(&mut restored, Action::Pass).unwrap_err();
+        assert!(refusal.contains("terminal"), "{refusal}");
+        assert_eq!(restored.engine.halted, driven.engine.halted);
+        assert_eq!(restored, driven);
     }
 
     #[test]

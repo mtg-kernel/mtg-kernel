@@ -1084,6 +1084,13 @@ fn emit(state: &mut GameState, value: JournalV1) -> Result<u64, String> {
 /// after it: the operation stops (no later row, capture or replay work), and
 /// the boundary settles the bound halt (over any refusal a caller records
 /// after the crossing), live or in a replay (`step_bound_v1`).
+/// The journal's issued count, written as part of a commit before its row.
+/// Tests note the write if it follows a crossing, wherever it is made.
+fn set_issued_v1(state: &mut GameState, next: u64) {
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "drake journal count");
+    state.engine.drake_ledger_v1.issued = next;
+}
 fn emit_with(
     state: &mut GameState,
     value: JournalV1,
@@ -1103,10 +1110,8 @@ fn emit_with(
         .ok_or("Drake journal count overflow")?;
     let index =
         u64::try_from(state.engine.event_history.len()).map_err(|_| "Drake history overflow")?;
-    #[cfg(test)]
-    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "drake journal commit");
     record(state);
-    state.engine.drake_ledger_v1.issued = next;
+    set_issued_v1(state, next);
     state
         .engine
         .event_history
@@ -1895,9 +1900,13 @@ pub(crate) fn debit(
             before,
             after,
         },
-        |state| match kind {
-            SourceCounterKindV1::Incubation => {
-                state.objects.get_mut(object).counters.incubation = after;
+        |state| {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "drake debit counter");
+            match kind {
+                SourceCounterKindV1::Incubation => {
+                    state.objects.get_mut(object).counters.incubation = after;
+                }
             }
         },
     )?;

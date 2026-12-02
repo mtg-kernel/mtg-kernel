@@ -76,11 +76,13 @@ pub(crate) fn capture_attack(state: &mut GameState, declaration: usize) {
         turn_key: state.turn_key_v1(),
         active_player: state.active_player,
     };
-    state
-        .engine
-        .event_history
-        .push(event.clone())
-        .defer_crossing_v1();
+    // A crossing receipt is not logged (the declaration stops at the same
+    // latch).
+    if state.engine.event_history.push(event.clone()).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "capture log");
     state.engine.event_log.push(event);
 }
 fn capture_at(state: &GameState, index: usize) -> Result<AbilitySourceContractV4, String> {

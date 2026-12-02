@@ -142,14 +142,21 @@ pub(crate) fn record_attack(state: &mut GameState, source: ObjectId) {
             active: state.active_player,
         },
     );
+    // Each receipt may be the crossing: no later receipt or log entry
+    // follows it (the declaration stops at the same latch).
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     let capture = CommittedEvent::AshrootDispatchV2 {
         journal: JournalV2::Capture { attack },
     };
-    state
-        .engine
-        .event_history
-        .push(capture.clone())
-        .defer_crossing_v1();
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "ashroot capture receipt");
+    if state.engine.event_history.push(capture.clone()).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "capture log");
     state.engine.event_log.push(capture);
 }
 fn indices(state: &GameState) -> Vec<u64> {

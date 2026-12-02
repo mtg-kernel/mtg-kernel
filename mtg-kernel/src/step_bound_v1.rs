@@ -1435,6 +1435,13 @@ pub(crate) mod late_charges_v1 {
         site.map_or_else(|| "-".to_string(), |s| format!("{}:{}", s.file(), s.line()))
     }
 
+    /// The call site of this thread's latest crossing charge (`file:line`),
+    /// without clearing it; `take` clears it.
+    #[allow(dead_code)] // Its users are feature-gated sweeps.
+    pub(crate) fn crossing_site() -> Option<String> {
+        LATE_V1.with(|late| late.borrow().0.map(|crossing| show(Some(crossing.at))))
+    }
+
     /// The charges past a crossing since the last take, as `crossing site
     /// [commit caller] -> late site [outermost | innermost commit caller]`,
     /// and clears them.

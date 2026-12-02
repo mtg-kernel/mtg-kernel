@@ -420,6 +420,8 @@ pub(crate) fn record_removed(
     outcome: OutcomeV76,
 ) -> Result<(), String> {
     let Some(owner) = owner else { return Ok(()) };
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "drakuseth removal scan");
     let (at, saved) = publication(state, owner.item.v4.stack_item_id)?;
     if at != owner.publication
         || saved != owner.item.as_ref()
@@ -471,6 +473,9 @@ pub(crate) fn execute_owned(
         .collect();
     // Original positions and all legal recipients are committed together.
     event::propose_and_commit_batch(state, proposals);
+    // A crossing in the batch ends the execution: no removal-history scan or
+    // receipt follows it (the caller settles it).
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("Drakuseth damage batch did not complete".into());
     }
