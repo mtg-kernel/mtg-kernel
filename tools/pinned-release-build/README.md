@@ -1,5 +1,7 @@
 # Pinned Linux release build
 
+For profile-guided ordinary-trainer releases on the qualified Linux host, see [the PGO build and archive gate](ordinary-pgo/README.md).
+
 The workflow builds the combined trainer at `a30c3769f1ef3a7b569ab52814688141969d877f` on a standard public-repository GitHub runner. It exports `native_expanded_training_run_v1` and `checkpoint_container_v1` with SHA-256s and a source/toolchain manifest. It does not execute training or qualify throughput.
 
 The source is the w128 backport (branch `claude/w128-backport-c5719e1cf-20261114`, PR #694 into `release/w128-c5719e1cf`): the production trainer source `c5719e1cf` plus the V4 engine-fault fix (#673), the net-8w128 learner, movement reader and widening rows (#678, #681, #682), the wide-state I/O fix and the checkpoint-write change (#696). The w128 forks must play the same game as their control chains, which run `c5719e1cf`; main's later rules changes are not in it. The guard also accepts `f933c8b8d` (the backport before the checkpoint-write change, the a266eb4d pin) for that change's equality check.
