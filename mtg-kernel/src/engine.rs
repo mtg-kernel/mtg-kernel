@@ -28061,6 +28061,12 @@ fn attachment_prevents_untap(state: &GameState, host: ObjectId) -> bool {
 }
 
 fn run_step_entry_action(state: &mut GameState, step: Step) {
+    // A crossed interval enters no step: no turn bookkeeping, marker,
+    // trigger, draw or sweep runs; the advance loop's next pass returns the
+    // terminal (`step_bound_v1`).
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     match step {
         Step::Untap => {
             crate::standard_cards_v1::begin_turn(state);
@@ -28135,11 +28141,30 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 .map_or(p.opponent(), |turn| turn.previous_player);
             #[cfg(feature = "standard-magezero-fixtures")]
             crate::standard_keywords_v1::advance_day_night(state, previous_active);
+            // Each turn receipt may be the crossing: the step entry stops
+            // there, with no later receipt, counter reset or object sweep.
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return;
+            }
             crate::life_gain_turn_v1::reset_at_untap(state);
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return;
+            }
             crate::life_loss_turn_v1::reset_at_untap(state);
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return;
+            }
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_cards_v1::begin_turn(state, p);
+            {
+                crate::eternal_cards_v1::begin_turn(state, p);
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return;
+                }
+            }
             crate::ajani_full_v42::lifecycle::begin_turn(state);
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return;
+            }
             crate::standard_creatures_v1::begin_turn(state);
             state.players[0].spells_cast_this_turn = 0;
             state.players[1].spells_cast_this_turn = 0;
@@ -28162,6 +28187,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             if crate::effect::strongbox_permission_v1::untap(state).is_err() {
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+                return;
+            }
+            if crate::step_bound_v1::work_exceeded_v1(state) {
                 return;
             }
             for perm in state.engine.exile_play_permissions.iter_mut() {
