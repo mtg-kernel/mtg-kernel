@@ -120,7 +120,7 @@ fn overlapping_control_effects_unwind_to_nonowner_baseline_and_survive_source_de
         let source = put(&mut state, controller, "Lightning Bolt", Zone::Hand);
         let target = put(&mut state, controller, "Llanowar Elves", Zone::Battlefield);
         // A real borrowed-creature baseline: changing control does not change ownership.
-        transfer(&mut state, target, controller.opponent());
+        transfer(&mut state, target, controller.opponent()).unwrap();
         for actor in [controller, controller, controller.opponent(), controller] {
             let context = ctx(&state, source, actor, target);
             gain_control(&context, 0, &mut state);

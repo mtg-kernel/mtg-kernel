@@ -80,10 +80,15 @@ fn involuntary_employment_program() -> EffectOp {
     printed_program().expect("Treasure Token in CARD_DEFS")
 }
 
-fn transfer(state: &mut GameState, object: ObjectId, controller: PlayerId) {
+fn transfer(
+    state: &mut GameState,
+    object: ObjectId,
+    controller: PlayerId,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let previous = state.objects.get(object).controller;
     if previous == controller {
-        return;
+        return Ok(());
     }
     // 506.4: changing control removes the permanent from combat.
     state.engine.combat.remove_from_combat(object);
@@ -95,7 +100,7 @@ fn transfer(state: &mut GameState, object: ObjectId, controller: PlayerId) {
     live.controller = controller;
     // 302.6: the new controller has not controlled it since their turn began.
     live.summoning_sick = true;
-    crate::full_text_v1::record_control_gained(state, object);
+    crate::full_text_v1::record_control_gained(state, object)
 }
 
 pub(super) fn gain_control(ctx: &ExecCtx, index: usize, state: &mut GameState) {
@@ -132,7 +137,9 @@ pub(super) fn gain_control(ctx: &ExecCtx, index: usize, state: &mut GameState) {
             controller: ctx.controller,
             timestamp,
         });
-    transfer(state, object, ctx.controller);
+    // No work follows this transfer within the leaf. The effect loop stops
+    // at its latch.
+    let _ = transfer(state, object, ctx.controller);
 }
 
 /// Every supported control producer has the same expiry. Reversing application
@@ -172,7 +179,9 @@ pub(crate) fn expire_at_cleanup(state: &mut GameState) {
                 && live.zone_change_count == incarnation
                 && live.controller == controller
         }) {
-            transfer(state, object, previous);
+            if transfer(state, object, previous).is_err() {
+                return;
+            }
         }
     }
 }

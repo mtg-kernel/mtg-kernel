@@ -2908,6 +2908,9 @@ fn mana_value(state: &GameState, object: ObjectId) -> u16 {
 /// battlefield). It is summoning sick for its new controller, and leaves
 /// combat (506.4).
 pub(crate) fn gain_control(state: &mut GameState, object: ObjectId, player: PlayerId) {
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     let live = state.objects.get(object);
     if live.zone != Zone::Battlefield || live.controller == player {
         return;
@@ -2921,7 +2924,9 @@ pub(crate) fn gain_control(state: &mut GameState, object: ObjectId, player: Play
     live.controller = player;
     live.summoning_sick = true;
     state.engine.combat.remove_from_combat(object);
-    crate::full_text_v1::record_control_gained(state, object);
+    if crate::full_text_v1::record_control_gained(state, object).is_err() {
+        return;
+    }
     // Echo is owed by whoever controls the creature since their last upkeep.
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_premodern_p2d_v1::control_changed(state, object, player);

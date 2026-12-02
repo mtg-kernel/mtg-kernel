@@ -832,7 +832,11 @@ fn entry_trigger_suppressed(state: &GameState, index: usize, source: ObjectId) -
 /// A real control transfer matters even if the permanent currently has no
 /// echo. This record describes only the public transfer, independent of its
 /// printing, face and current donor.
-pub(crate) fn record_control_gained(state: &mut GameState, object: ObjectId) {
+pub(crate) fn record_control_gained(
+    state: &mut GameState,
+    object: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     if crate::graveyard_order_v1::enabled(state) {
         let live = state.objects.get(object);
         state
@@ -844,11 +848,11 @@ pub(crate) fn record_control_gained(state: &mut GameState, object: ObjectId) {
                     zone_change_count: live.zone_change_count,
                 },
                 controller: live.controller,
-            })
-            .defer_crossing_v1();
+            })?;
     }
     // A new controller makes a Shapeshifter read that player's graveyard.
     let _ = donor_refusal_at(state, DonorCheckSiteV1::ControlChange);
+    Ok(())
 }
 
 fn echo_custody(state: &GameState, host: AbilitySourceContractV4, upkeep: u64) -> Option<u64> {
