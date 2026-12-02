@@ -129,8 +129,10 @@ pub(crate) enum FrameHeaderV1 {
         /// The id answered.
         transmission: u64,
     },
-    /// The learner freed this transmission's memory without committing it; every received
-    /// transmission gets exactly one ACK or RELEASE.
+    /// The learner freed this transmission's memory without committing it. A transmission's
+    /// outcome, ACK or RELEASE, is decided once and returns its credit once. Only an identical
+    /// second body on a durable slot is answered again, with the cached outcome and no credit
+    /// (M1b design §2).
     Release {
         /// Batch containing the released slot.
         batch: u64,
@@ -281,11 +283,14 @@ pub(crate) struct FrameV1 {
 /// Failure while encoding, reading or writing a frame.
 #[derive(Debug)]
 pub(crate) enum FrameErrorV1 {
-    /// End of stream after reading part of a frame.
+    /// End of stream after reading part of a frame. From [`read_frame_v1`] and
+    /// [`read_frame_head_v1`] the counts are whole-frame counts, from the frame's first byte.
+    /// From a direct [`read_frame_body_v1`] they are body-relative, from the body's first byte.
     Partial {
-        /// Total number of frame bytes read.
+        /// Bytes read: of the whole frame, or of the body for a direct body read.
         received: u64,
-        /// Expected frame length, or prefix length while the lengths are unknown.
+        /// Expected length: of the whole frame (of the prefix while the lengths are unknown),
+        /// or of the body for a direct body read.
         expected: u64,
     },
     /// The four bytes at the start of the frame did not match the magic.
@@ -421,13 +426,26 @@ fn read_part_v1(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize, Fram
 
 /// A frame's prefix and header, read with its body still on the stream (M1b design revision 2
 /// §2): the caller binds the body to a reservation before [`read_frame_body_v1`] allocates it.
+/// That read consumes the head, so each head is used once.
 pub(crate) struct FrameHeadV1 {
     /// Parsed JSON header.
-    pub(crate) header: FrameHeaderV1,
+    header: FrameHeaderV1,
     /// The body's declared length, already checked against the header's kind and the limit.
-    pub(crate) body_length: u64,
+    body_length: u64,
     /// The prefix's and header's bytes on the wire.
     head_length: u64,
+}
+
+impl FrameHeadV1 {
+    /// The parsed JSON header.
+    pub(crate) fn header_v1(&self) -> &FrameHeaderV1 {
+        &self.header
+    }
+
+    /// The body's declared length, already checked against the header's kind and the limit.
+    pub(crate) fn body_length_v1(&self) -> u64 {
+        self.body_length
+    }
 }
 
 /// Reads one frame's prefix and header, returning `None` only for EOF before any prefix bytes.
@@ -487,24 +505,30 @@ pub(crate) fn read_frame_head_v1(
     }))
 }
 
-/// Reads the body that [`read_frame_head_v1`] announced. A short read is a partial frame, with
-/// `received` counting the body bytes read.
-pub(crate) fn read_frame_body_v1(
-    reader: &mut impl Read,
-    head: &FrameHeadV1,
-) -> Result<Vec<u8>, FrameErrorV1> {
+/// Reads `length` body bytes. A short read is a partial frame with body-relative counts.
+fn read_body_v1(reader: &mut impl Read, length: u64) -> Result<Vec<u8>, FrameErrorV1> {
     let mut body = Vec::new();
-    body.try_reserve_exact(head.body_length as usize)
+    body.try_reserve_exact(length as usize)
         .map_err(|err| FrameErrorV1::Io(io::Error::other(err)))?;
-    body.resize(head.body_length as usize, 0);
+    body.resize(length as usize, 0);
     let received = read_part_v1(reader, &mut body)?;
     if received < body.len() {
         return Err(FrameErrorV1::Partial {
             received: received as u64,
-            expected: head.body_length,
+            expected: length,
         });
     }
     Ok(body)
+}
+
+/// Reads the body that [`read_frame_head_v1`] announced, consuming its head. A short read is a
+/// partial frame with body-relative counts: `received` counts the body bytes read, and
+/// `expected` is the body's length.
+pub(crate) fn read_frame_body_v1(
+    reader: &mut impl Read,
+    head: FrameHeadV1,
+) -> Result<Vec<u8>, FrameErrorV1> {
+    read_body_v1(reader, head.body_length)
 }
 
 /// Reads one frame, returning `None` only for EOF before any prefix bytes.
@@ -515,18 +539,20 @@ pub(crate) fn read_frame_v1(
     let Some(head) = read_frame_head_v1(reader, body_limit)? else {
         return Ok(None);
     };
-    let body = read_frame_body_v1(reader, &head).map_err(|error| match error {
+    let FrameHeadV1 {
+        header,
+        body_length,
+        head_length,
+    } = head;
+    let body = read_body_v1(reader, body_length).map_err(|error| match error {
         // A short body is reported against the whole frame, as before the split.
         FrameErrorV1::Partial { received, .. } => FrameErrorV1::Partial {
-            received: head.head_length + received,
-            expected: head.head_length + head.body_length,
+            received: head_length + received,
+            expected: head_length + body_length,
         },
         other => other,
     })?;
-    Ok(Some(FrameV1 {
-        header: head.header,
-        body,
-    }))
+    Ok(Some(FrameV1 { header, body }))
 }
 
 
@@ -746,13 +772,13 @@ impl DecodedBudgetV1 {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_frame_v1, payload_digest_matches_v1, read_frame_v1, sha256_hex_v1, write_frame_v1,
-        DecodedBudgetV1, FrameErrorV1, FrameHeaderV1, FrameV1, PayloadKindV1, RecordIdentityV1,
-        SendClassV1, SendQueueV1, WireCreditV1, FRAME_MAGIC_V1, FRAME_SCHEMA_V1,
-        MAX_HEADER_BYTES_V1, PREFIX_BYTES_V1,
+        encode_frame_v1, payload_digest_matches_v1, read_frame_body_v1, read_frame_head_v1,
+        read_frame_v1, sha256_hex_v1, write_frame_v1, DecodedBudgetV1, FrameErrorV1,
+        FrameHeaderV1, FrameV1, PayloadKindV1, RecordIdentityV1, SendClassV1, SendQueueV1,
+        WireCreditV1, FRAME_MAGIC_V1, FRAME_SCHEMA_V1, MAX_HEADER_BYTES_V1, PREFIX_BYTES_V1,
     };
     use serde_json::{json, Value};
-    use std::io::Cursor;
+    use std::io::{Cursor, Read};
 
     /// Builds an identity for the supplied sample body.
     fn identity_v1(body: &[u8]) -> RecordIdentityV1 {
@@ -945,6 +971,186 @@ mod tests {
                 }),
             );
         }
+    }
+
+    /// Pins the wire header of each variant the transmission id and the actor's limit changed:
+    /// the tag first, then every field in declaration order, spelled as declared.
+    #[test]
+    fn header_bytes_v1() {
+        let identity = RecordIdentityV1 {
+            lineage: "l".into(),
+            epoch: "e".into(),
+            batch: 1,
+            slot: 2,
+            generation: 3,
+            attempt: 0,
+            behavior_sha256: "h".into(),
+            schema: "s".into(),
+            payload_sha256: "p".into(),
+            ledger_sha256: "g".into(),
+            actor_build: "b".into(),
+            payload_kind: PayloadKindV1::SealedJson,
+            wire_length: 2,
+            decoded_length: 9,
+        };
+        let identity_json = concat!(
+            r#"{"lineage":"l","epoch":"e","batch":1,"slot":2,"generation":3,"attempt":0,"#,
+            r#""behavior_sha256":"h","schema":"s","payload_sha256":"p","ledger_sha256":"g","#,
+            r#""actor_build":"b","payload_kind":"sealed-json","wire_length":2,"#,
+            r#""decoded_length":9}"#
+        );
+        let answered = r#""batch":1,"slot":2,"generation":3,"transmission":4}"#;
+        let cases = [
+            (
+                FrameHeaderV1::HelloL {
+                    lineage: "l".into(),
+                    epoch: "e".into(),
+                    schema: "s".into(),
+                    accepted_build: "b".into(),
+                    credit_bytes: 1,
+                    decoded_credit_bytes: 2,
+                    actor_limit_bytes: 3,
+                },
+                &b""[..],
+                concat!(
+                    r#"{"kind":"HELLO_L","lineage":"l","epoch":"e","schema":"s","#,
+                    r#""accepted_build":"b","credit_bytes":1,"decoded_credit_bytes":2,"#,
+                    r#""actor_limit_bytes":3}"#
+                )
+                .to_string(),
+            ),
+            (
+                FrameHeaderV1::Rts {
+                    identity: identity.clone(),
+                    transmission: 7,
+                },
+                &b""[..],
+                [
+                    r#"{"kind":"RTS","identity":"#,
+                    identity_json,
+                    r#","transmission":7}"#,
+                ]
+                .concat(),
+            ),
+            (
+                FrameHeaderV1::Record {
+                    identity,
+                    ledger: vec![json!(1)],
+                    transmission: 8,
+                },
+                &b"{}"[..],
+                [
+                    r#"{"kind":"RECORD","identity":"#,
+                    identity_json,
+                    r#","ledger":[1],"transmission":8}"#,
+                ]
+                .concat(),
+            ),
+            (
+                FrameHeaderV1::Grant {
+                    batch: 1,
+                    slot: 2,
+                    generation: 3,
+                    transmission: 4,
+                },
+                &b""[..],
+                [r#"{"kind":"GRANT","#, answered].concat(),
+            ),
+            (
+                FrameHeaderV1::Ack {
+                    batch: 1,
+                    slot: 2,
+                    generation: 3,
+                    transmission: 4,
+                },
+                &b""[..],
+                [r#"{"kind":"ACK","#, answered].concat(),
+            ),
+            (
+                FrameHeaderV1::Release {
+                    batch: 1,
+                    slot: 2,
+                    generation: 3,
+                    transmission: 4,
+                },
+                &b""[..],
+                [r#"{"kind":"RELEASE","#, answered].concat(),
+            ),
+        ];
+        for (header, body, expected) in cases {
+            let bytes = encode_frame_v1(&header, body).unwrap();
+            let length = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            assert_eq!(length, expected.len(), "{expected}");
+            let end = PREFIX_BYTES_V1 + length;
+            assert_eq!(&bytes[PREFIX_BYTES_V1..end], expected.as_bytes(), "{expected}");
+            assert_eq!(&bytes[end..], body, "{expected}");
+        }
+    }
+
+    /// A reader that returns at most `chunk` bytes per call, over a cursor whose position the
+    /// tests inspect.
+    struct SplitReaderV1 {
+        /// The bytes, and the position read so far.
+        inner: Cursor<Vec<u8>>,
+        /// The most bytes one call returns.
+        chunk: usize,
+    }
+
+    impl Read for SplitReaderV1 {
+        /// Reads at most `chunk` bytes from the cursor.
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let limit = buffer.len().min(self.chunk);
+            self.inner.read(&mut buffer[..limit])
+        }
+    }
+
+    /// Reading a head leaves the stream exactly at the header's end, whatever the reader's
+    /// split points: the body read then starts at the body's first byte, and the next frame
+    /// follows it.
+    #[test]
+    fn head_read_stops_at_the_header_end_v1() {
+        let body = b"{}";
+        let header = record_v1(body);
+        let mut bytes = encode_frame_v1(&header, body).unwrap();
+        let header_end = (bytes.len() - body.len()) as u64;
+        write_frame_v1(&mut bytes, &FrameHeaderV1::Bye {}, b"").unwrap();
+        for chunk in [1, 3, PREFIX_BYTES_V1, 4096] {
+            let mut reader = SplitReaderV1 {
+                inner: Cursor::new(bytes.clone()),
+                chunk,
+            };
+            let head = read_frame_head_v1(&mut reader, 2).unwrap().unwrap();
+            assert_eq!(reader.inner.position(), header_end, "chunk {chunk}");
+            assert_eq!(head.header_v1(), &header);
+            assert_eq!(head.body_length_v1(), 2);
+            assert_eq!(read_frame_body_v1(&mut reader, head).unwrap(), body);
+            assert_eq!(reader.inner.position(), header_end + 2, "chunk {chunk}");
+            let next = read_frame_v1(&mut reader, 0).unwrap().map(|frame| frame.header);
+            assert_eq!(next, Some(FrameHeaderV1::Bye {}));
+        }
+    }
+
+    /// For the same cut body, a direct body read reports body-relative counts, and
+    /// `read_frame_v1` reports whole-frame counts.
+    #[test]
+    fn body_partial_counts_v1() {
+        let body = b"{}";
+        let bytes = encode_frame_v1(&record_v1(body), body).unwrap();
+        let cut = &bytes[..bytes.len() - 1];
+        let mut reader = Cursor::new(cut);
+        let head = read_frame_head_v1(&mut reader, 2).unwrap().unwrap();
+        assert!(matches!(
+            read_frame_body_v1(&mut reader, head),
+            Err(FrameErrorV1::Partial {
+                received: 1,
+                expected: 2,
+            })
+        ));
+        assert!(matches!(
+            read_frame_v1(&mut Cursor::new(cut), 2),
+            Err(FrameErrorV1::Partial { received, expected })
+                if received == cut.len() as u64 && expected == bytes.len() as u64
+        ));
     }
 
     /// Accepts EOF on an empty stream.
