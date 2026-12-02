@@ -1804,16 +1804,28 @@ mod tests {
     /// member, with every pin resolving, and journals one identity per slot outside the store.
     #[test]
     fn pooled_collection_matches_the_in_process_collection_at_zero_remote_share() {
+        pooled_zero_remote_exit_v1("pooled-zero-remote", 5, 2_026_120_100, 2);
+    }
+
+    /// The M1a exit once at B120 (build plan §4), on x86: the desktop, or a CI-built binary on a
+    /// node under its rules.
+    #[test]
+    #[ignore = "root-owned qualification: 240 native games, the M1a exit at B120 on x86"]
+    fn pooled_collection_matches_the_in_process_collection_at_zero_remote_share_b120() {
+        pooled_zero_remote_exit_v1("pooled-zero-remote-b120", 120, 2_026_120_300, 4);
+    }
+
+    fn pooled_zero_remote_exit_v1(label: &str, count: u64, seed_base: u64, workers: usize) {
         use super::super::pooled_journal_v1::read_journal_v1;
         use super::super::pooled_stream_v1::PooledConfigV1;
         use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
-        let (root, source, episodes) = pooled_fixture_v1("pooled-zero-remote", 5, 2_026_120_100);
+        let (root, source, episodes) = pooled_fixture_v1(label, count, seed_base);
         let collect = root.join("collect");
         let run = |pooled: Option<&PooledConfigV1>| {
             collect_parallel_v1(
                 source.clone(),
                 episodes.clone(),
-                2,
+                workers,
                 0.0,
                 CollectionSamplerV1::Legacy,
                 TrainingMathV1::PlatformLibm,
@@ -1830,8 +1842,7 @@ mod tests {
         run(None);
         let reference = root.join("collect-in-process");
         fs::rename(&collect, &reference).unwrap();
-        let (config, journal_path) =
-            pooled_test_config_v1(&root.join("journal"), "pooled-zero-remote");
+        let (config, journal_path) = pooled_test_config_v1(&root.join("journal"), label);
         run(Some(&config));
         let comparison = compare_stores_v1(
             &StoreV1 {
@@ -1846,12 +1857,13 @@ mod tests {
         )
         .unwrap();
         assert!(comparison.passed(), "{:?}", comparison.differences);
+        let count = count as usize;
         assert!(
-            comparison.files_compared >= 6,
-            "five episodes and the collection receipt"
+            comparison.files_compared > count,
+            "every episode and the collection receipt"
         );
         assert!(
-            comparison.pins_resolved >= 10,
+            comparison.pins_resolved >= 2 * count,
             "every trajectory pin, in both stores"
         );
         // Sealed as its receipt was published; the commit gate commits it once (§7.3).
@@ -1871,7 +1883,7 @@ mod tests {
         assert!(!torn);
         let identities = records.iter().filter(|r| r["kind"] == "identity").count();
         assert_eq!(
-            identities, 5,
+            identities, count,
             "one identity per slot; the audit replay matched and wrote none"
         );
         let phases: Vec<&str> = records
