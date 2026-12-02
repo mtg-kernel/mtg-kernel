@@ -1491,7 +1491,10 @@ impl ReceiverV1 {
         let submission = submission_v1(peer, identity);
         match routable {
             RoutableV1::Live(live) => {
-                match live.committer.submit_v1(&submission, canonical, None, entries) {
+                match live
+                    .committer
+                    .submit_v1(&submission, canonical, None, entries)
+                {
                     Ok(outcome) => outcome.decision,
                     Err(error) => {
                         self.journal_v1(&json!({"kind": "local_error", "batch": identity.batch,

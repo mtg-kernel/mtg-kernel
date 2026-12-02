@@ -560,7 +560,11 @@ impl RigV1 {
         let sessions: Vec<Arc<PeerSessionV1>> =
             peers.iter().map(|live| Arc::clone(&live.peer)).collect();
         let admitted = self.receiver.open_batch_v1(&self.batch, &sessions).unwrap();
-        assert_eq!(admitted.len(), sessions.len(), "every live peer confirms its VERSION");
+        assert_eq!(
+            admitted.len(),
+            sessions.len(),
+            "every live peer confirms its VERSION"
+        );
         self.batch.start_workers_v1();
         let workers = self.receiver.settings.workers;
         for gap_worker in std::iter::repeat_n(false, workers).chain([true, true]) {
@@ -574,8 +578,9 @@ impl RigV1 {
             let receiver = Arc::clone(&self.receiver);
             let batch = Arc::clone(&self.batch);
             let term = self.lease_term;
-            self.threads
-                .push(std::thread::spawn(move || receiver.pump_v1(&peer, &batch, term)));
+            self.threads.push(std::thread::spawn(move || {
+                receiver.pump_v1(&peer, &batch, term)
+            }));
         }
     }
 

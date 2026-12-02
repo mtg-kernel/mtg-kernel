@@ -95,10 +95,18 @@ fn after_durability_a_wrong_lease_body_is_refused_and_a_same_lease_divergent_one
     );
     first.send_v1(&wrong);
     // Its RELEASE may be lost with the closed stream (§4.9), so the close is what is asserted.
-    eventually_v1("the wrong-lease session closes", || first.peer.end_v1().is_some());
+    eventually_v1("the wrong-lease session closes", || {
+        first.peer.end_v1().is_some()
+    });
     assert!(
         reply_within_v1(&first, Duration::from_millis(500), |header| {
-            matches!(header, FrameHeaderV1::Ack { transmission: 1, .. })
+            matches!(
+                header,
+                FrameHeaderV1::Ack {
+                    transmission: 1,
+                    ..
+                }
+            )
         })
         .is_none(),
         "a wrong-lease body is never acknowledged"
@@ -148,11 +156,20 @@ fn a_malformed_trajectory_is_refused_on_both_sides_of_durability() {
     rig.open_v1(&[&before, &after]);
     let open_key = before.next_lease_v1(WAIT_V1);
     let durable_key = after.next_lease_v1(WAIT_V1);
-    assert_eq!(rig.commit_locally_v1(durable_key.1), IngestDecisionV1::Publish);
+    assert_eq!(
+        rig.commit_locally_v1(durable_key.1),
+        IngestDecisionV1::Publish
+    );
     for (live, key) in [(&before, open_key), (&after, durable_key)] {
         let durable = rig.durable_v1(key.1);
-        let frame =
-            record_frame_v1(&rig.receiver, &rig.lineage, &rig.behavior, key, &malformed_v1(), 1);
+        let frame = record_frame_v1(
+            &rig.receiver,
+            &rig.lineage,
+            &rig.behavior,
+            key,
+            &malformed_v1(),
+            1,
+        );
         live.send_v1(&frame);
         eventually_v1("the malformed body's session closes", || {
             live.peer.end_v1().is_some()
@@ -163,7 +180,10 @@ fn a_malformed_trajectory_is_refused_on_both_sides_of_durability() {
                 .any(|r| r["slot"].as_u64() == Some(key.1)),
             "refused, durable {durable}"
         );
-        assert!(!rig.receiver.run_stop_v1().stopped_v1(), "no conflict, durable {durable}");
+        assert!(
+            !rig.receiver.run_stop_v1().stopped_v1(),
+            "no conflict, durable {durable}"
+        );
         assert_eq!(rig.durable_v1(key.1), durable, "nothing commits");
     }
     assert_eq!(rig.committer.phase_v1(), BatchPhaseV1::Open);
@@ -189,7 +209,13 @@ fn a_wrong_lease_second_body_on_an_answered_id_is_refused_with_no_second_credit(
     live.send_v1(&rig.record_v1(a, 1));
     assert!(
         reply_within_v1(&live, WAIT_V1, |header| {
-            matches!(header, FrameHeaderV1::Ack { transmission: 1, .. })
+            matches!(
+                header,
+                FrameHeaderV1::Ack {
+                    transmission: 1,
+                    ..
+                }
+            )
         })
         .is_some(),
         "the first body is acknowledged"
@@ -212,8 +238,13 @@ fn a_wrong_lease_second_body_on_an_answered_id_is_refused_with_no_second_credit(
         reply_within_v1(&live, Duration::from_millis(500), |header| {
             matches!(
                 header,
-                FrameHeaderV1::Ack { transmission: 1, .. }
-                    | FrameHeaderV1::Release { transmission: 1, .. }
+                FrameHeaderV1::Ack {
+                    transmission: 1,
+                    ..
+                } | FrameHeaderV1::Release {
+                    transmission: 1,
+                    ..
+                }
             )
         })
         .is_none(),
