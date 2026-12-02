@@ -1026,7 +1026,7 @@ impl FastActorSessionV1 {
     /// [`Self::actor_visible_decision_v4`], without validating a V4 slice:
     /// the FlatV9 Python reference reads this form, on decisions only FlatV9
     /// encodes too.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "eternal-fixtures"))]
     pub(crate) fn actor_visible_semantics_v9(&self) -> Option<Vec<ActionSemanticV1>> {
         Some(
             self.diagnostic_current_action_semantics()?

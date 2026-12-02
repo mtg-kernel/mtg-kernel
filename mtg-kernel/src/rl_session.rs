@@ -6326,7 +6326,7 @@ impl FastActorSessionV1 {
     /// (old arena id to new), as `import_infoset_with_surface_v1` carries a
     /// payload's. With this session's own state it presents this session's
     /// decision; the infoset import instead starts from the default surface.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "eternal-fixtures"))]
     pub(crate) fn rebuilt_with_state_v1(
         &self,
         state: crate::state::GameState,
