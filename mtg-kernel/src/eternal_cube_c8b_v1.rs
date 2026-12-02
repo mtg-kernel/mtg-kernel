@@ -760,7 +760,7 @@ pub(crate) fn entry_choice_decision(state: &GameState) -> Option<Decision> {
 /// Answers Phantasmal Image's or Superior Spider-Man's pending as-enters copy
 /// choice. Returns `Ok(false)` when no C8b entry choice is pending.
 pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<bool, String> {
-    use crate::step_bound_v1::StopV1;
+    use crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1;
 
     crate::step_bound_v1::crossed_native_v1(state)?;
     let Some((entering, kind, candidates)) = copy_entry_needing_choice(state) else {
@@ -823,7 +823,10 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
                     chosen_link,
                     applied,
                 )
-                .map_err(|crossed| StopV1::Crossed(crossed).into_native_v1())?;
+                .map_err(|crossed| {
+                    crossed.settle_at(state, entering);
+                    RECONSTRUCTION_CROSSED_V1.to_string()
+                })?;
             }
             apply_copied_entry_effects(state, entering, values.card_def, values.face_index);
         }
@@ -851,7 +854,10 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
                     chosen_link,
                     applied,
                 )
-                .map_err(|crossed| StopV1::Crossed(crossed).into_native_v1())?;
+                .map_err(|crossed| {
+                    crossed.settle_at(state, entering);
+                    RECONSTRUCTION_CROSSED_V1.to_string()
+                })?;
             }
             apply_copied_entry_effects(state, entering, copied_def, 0);
             // Reflexive trigger: "When you do, exile that card."

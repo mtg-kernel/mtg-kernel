@@ -77,28 +77,36 @@ fn oath_publication_stops_before_placing_waiting_triggers() {
 #[test]
 fn spider_man_copy_receipt_stops_before_the_reflexive_trigger() {
     let mut state = world();
-    let spider = put(&mut state, PlayerId::P0, "Superior Spider-Man", Zone::Hand);
     put(&mut state, PlayerId::P1, "Llanowar Elves", Zone::Graveyard);
+    let spider = put(&mut state, PlayerId::P0, "Superior Spider-Man", Zone::Hand);
+    assert_ne!(spider, ObjectId(0));
     event::try_propose_and_commit(
         &mut state,
         ProposedEvent::zone_change(spider, Zone::Battlefield),
     )
     .unwrap();
-    assert!(crate::eternal_cards_v1::e3::entry_choice_pending(&state));
+    assert!(
+        matches!(advance_until_decision(&mut state), Decision::ChooseEffectOption { source, .. } if source == spider)
+    );
 
     let ((below, continued), (crossed, stopped)) = around_receipt(
         &state,
-        |state| crate::eternal_cards_v1::e3::answer_entry_choice(state, 1),
+        |state| step(state, Action::ChooseEffectOption(1)),
         |event| matches!(event, CommittedEvent::CopyEntryProvenanceV1 { .. }),
     );
     continued.unwrap();
-    assert!(stopped.is_err());
-    assert_eq!(
-        below.engine.pending_triggers.len(),
-        state.engine.pending_triggers.len() + 1
-    );
+    stopped.unwrap();
+    assert!(below
+        .engine
+        .pending_triggers
+        .iter()
+        .any(|trigger| trigger.source == spider));
     assert_eq!(
         crossed.engine.pending_triggers,
         state.engine.pending_triggers
+    );
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, spider))
     );
 }
