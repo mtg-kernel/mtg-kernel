@@ -180,6 +180,7 @@ TRAINING_REFERENCE_EXCLUSIONS = {
     "native_ladder_opponent_v1": "opponent policy for collection",
     "native_population_opponent_v1": "opponent policy for collection",
     "policy_observation_v6": "observation contract (shared: a change there runs the whole set)",
+    "pooled_store_exactness_v1": "the pooled collection exits' store comparator, used by tests only",
     "regret_census_v1": "diagnostic census, not part of an update",
     "rl": "engine types; engine changes run the whole set",
     "rl_session": "game session (shared: a change there runs the whole set)",
