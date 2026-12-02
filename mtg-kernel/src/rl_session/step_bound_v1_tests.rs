@@ -843,10 +843,17 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
                     take_driver_counts_v1();
                     crate::step_bound_v1::late_writes_v1::take();
                     let _ = engine::step(&mut branch, action.clone());
-                    engine::advance_until_decision(&mut branch);
+                    let terminal = engine::advance_until_decision(&mut branch);
                     let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
                     let writes = crate::step_bound_v1::late_writes_v1::take();
                     swept += 1;
+                    let named = match &terminal {
+                        engine::Decision::Halted {
+                            mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                            source,
+                        } => Some(*source),
+                        _ => None,
+                    };
                     let observed = branch.players[actor.index()].mana_pool
                         [ManaColor::G.pool_index()]
                         - state.players[actor.index()].mana_pool[ManaColor::G.pool_index()]
@@ -858,6 +865,7 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
                         unchanged(&branch),
                         writes,
                         branch.engine.mana_ability_activations,
+                        named,
                     ));
                 });
             }
@@ -869,11 +877,16 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
                 .map(|run| run.0)
                 .unwrap_or_else(|| panic!("{path}: no crossing kept the observer's mana"));
             assert!(observer <= activation, "{path}: {observer} > {activation}");
-            for (k, ended_at, _, unchanged, writes, activations) in runs {
-                // No crossing runs on or writes after it, and one up to the
-                // observer's writes none of the activation.
-                if ended_at != k || !writes.is_empty() || (k <= observer && !unchanged) {
-                    late.push((actor, path, k, ended_at, activations, writes));
+            for (k, ended_at, _, unchanged, writes, activations, named) in runs {
+                // No crossing runs on or writes after it, one up to the
+                // observer's writes none of the activation, and one in the
+                // activation names the land.
+                if ended_at != k
+                    || !writes.is_empty()
+                    || (k <= observer && !unchanged)
+                    || (k <= activation && named != Some(source))
+                {
+                    late.push((actor, path, k, ended_at, activations, writes, named));
                 }
             }
         }
@@ -881,7 +894,7 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
     assert!(swept >= 18, "{swept}");
     assert!(
         late.is_empty(),
-        "(seat, path, crossing charge, ended at, activations, late writes): {late:?}"
+        "(seat, path, crossing charge, ended at, activations, late writes, source): {late:?}"
     );
 }
 
@@ -1017,6 +1030,111 @@ fn a_crossing_in_an_activation_payment_publishes_nothing_after_it() {
     assert_no_work_after_the_crossing(swept, late);
 }
 
+/// Martyr of Sands' reveal receipt may be the crossing: its activation is
+/// published in the interval that finishes the reveal selection, and that
+/// publication records a `MartyrRevealPaidV1` receipt before the publication
+/// hooks run. Nothing of the publication follows a crossing there: no later
+/// receipt, publication hook, priority or halt (`late_writes_v1` notes a
+/// hook run after a crossing). Every charge of the announcement's interval,
+/// of each reveal answer's and of the finishing answer's (which pays and
+/// publishes the ability) is made the crossing in turn, in both seats.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_crossing_martyr_reveal_receipt_publishes_nothing_after_it() {
+    use crate::engine::{self, Action, Decision};
+    use crate::event::CommittedEvent;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::{StackItemKind, Target, Zone};
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        let martyr = put(&mut state, actor, "Martyr of Sands", Zone::Battlefield);
+        // The ability's generic mana, paid when the selection finishes.
+        let plains = put(&mut state, actor, "Plains", Zone::Battlefield);
+        let white = [
+            put(&mut state, actor, "Thraben Inspector", Zone::Hand),
+            put(&mut state, actor, "Thraben Inspector", Zone::Hand),
+        ];
+        // A card that may not be revealed, so the selection is a real choice.
+        put(&mut state, actor, "Llanowar Elves", Zone::Hand);
+        let script = [
+            Action::ActivateAbility(martyr, 0),
+            Action::ChooseEffectTarget(Target::Object(white[0])),
+            Action::ChooseEffectTarget(Target::Object(white[1])),
+            Action::FinishEffectSelection,
+        ];
+
+        // The uncrossed play answers each interval exactly as the sweep does
+        // (each scripted answer is offered), so the swept intervals are these.
+        let mut paid = state.clone();
+        let mut decision = engine::advance_until_decision(&mut paid);
+        let mut finish_cost = 0u64;
+        let mut finish_start = 0usize;
+        for action in script.clone() {
+            assert!(
+                engine::decision_offers_v1(&paid, &decision, &action),
+                "{action:?} is not offered by {decision:?}"
+            );
+            if matches!(action, Action::FinishEffectSelection) {
+                assert!(
+                    paid.stack.is_empty(),
+                    "nothing is published before the finish"
+                );
+                finish_start = paid.engine.event_history.len();
+                take_driver_counts_v1();
+            }
+            engine::step(&mut paid, action.clone()).unwrap();
+            decision = engine::advance_until_decision(&mut paid);
+            if matches!(action, Action::FinishEffectSelection) {
+                finish_cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            }
+        }
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if player == actor),
+            "{decision:?}"
+        );
+        assert_eq!(paid.stack.len(), 1, "the paid ability is on the stack");
+        let ability = paid.stack.last().unwrap();
+        assert_eq!(ability.kind, StackItemKind::ActivatedAbility);
+        assert_eq!(ability.source, martyr);
+        assert_eq!(ability.v4.x_value, 2, "two white cards were revealed");
+        assert!(paid.objects.get(plains).tapped, "its mana is paid");
+        assert_eq!(
+            paid.objects.get(martyr).zone,
+            Zone::Graveyard,
+            "its sacrifice is paid"
+        );
+        // The receipt is recorded in the finishing interval, whose every
+        // charge is swept: each event push is a charge, so the receipt's
+        // push is one of the `finish_cost` charges made the crossing.
+        let receipt = paid
+            .engine
+            .event_history
+            .iter()
+            .position(|event| {
+                matches!(event, CommittedEvent::MartyrRevealPaidV1 { item, revealed, .. }
+                    if *item == ability.v4.stack_item_id && revealed.len() == 2)
+            })
+            .expect("the publication records the Martyr reveal receipt");
+        assert!(
+            receipt >= finish_start,
+            "the receipt belongs to the finishing interval"
+        );
+        let appended = u64::try_from(paid.engine.event_history.len() - finish_start).unwrap();
+        assert!(finish_cost >= appended, "{finish_cost} < {appended}");
+
+        let (count, found) =
+            crate::step_bound_v1::sweep_v1::sweep_scripted(state, &script, script.len(), 0);
+        assert!(count >= finish_cost, "{count} < {finish_cost}");
+        swept += count;
+        late.extend(found);
+    }
+    assert!(swept >= 8, "{swept}");
+    assert_no_work_after_the_crossing(swept, late);
+}
+
 /// A combat declaration's capture receipt may be the crossing (the capture
 /// Vampire Gourmand records when it is declared, and the two receipts of
 /// Ashroot Animist's): no later receipt, capture log, capture, trigger
@@ -1035,6 +1153,8 @@ fn a_crossing_declaration_capture_runs_no_later_capture() {
 
     let mut swept = 0u64;
     let mut late = Vec::new();
+    let mut captured = 0u64;
+    let mut unnamed = Vec::new();
     for (actor, name) in [
         (PlayerId::P0, "Vampire Gourmand"),
         (PlayerId::P1, "Vampire Gourmand"),
@@ -1064,12 +1184,106 @@ fn a_crossing_declaration_capture_runs_no_later_capture() {
             )),
             "the declaration records the {name}'s capture"
         );
-        let (count, found) =
-            crate::step_bound_v1::sweep_v1::sweep_scripted(state, &[declare], 1, 0);
+        let (count, found, crossings) =
+            crate::step_bound_v1::sweep_v1::sweep_scripted_crossings(state, &[declare], 1, 0);
         swept += count;
         late.extend(found);
+        // A crossing in a capture's rows names the attacker.
+        for crossing in crossings {
+            let site = crossing.site.clone().unwrap_or_default();
+            if site.contains("ashroot_dispatch_v2.rs")
+                || site.contains("vampire_gourmand_dispatch_v2.rs")
+            {
+                captured += 1;
+                if crossing.source != Some(attacker) {
+                    unnamed.push((name, crossing));
+                }
+            }
+        }
     }
     assert!(swept >= 8, "{swept}");
+    assert!(captured >= 4, "{captured}");
+    assert!(
+        unnamed.is_empty(),
+        "capture crossings that do not name the attacker: {unnamed:?}"
+    );
+    assert_no_work_after_the_crossing(swept, late);
+}
+
+/// An attack trigger whose targets cannot be completed is dropped with its
+/// journal rows (Ashroot Animist with no other creature to target: its
+/// removal, operation and completion rows). Each row may be the crossing:
+/// no later row follows, the trigger is not taken from the queue after it,
+/// and the crossing names Ashroot Animist. Every charge of the declaration's
+/// interval is made the crossing in turn, in both seats.
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn a_crossing_drop_journal_row_ends_the_drop() {
+    use crate::engine::{self, Action, Decision};
+    use crate::event::CommittedEvent;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::{Step, Zone};
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    let mut journal = 0u64;
+    let mut unnamed = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        state.step = Step::DeclareAttackers;
+        let animist = put(&mut state, actor, "Ashroot Animist", Zone::Battlefield);
+        let decision = engine::advance_until_decision(&mut state);
+        assert!(
+            matches!(&decision, Decision::DeclareAttackers { eligible, .. } if eligible.contains(&animist)),
+            "{decision:?}"
+        );
+        let declare = Action::DeclareAttackers(vec![animist]);
+        // Uncrossed, the declaration's interval captures the attack, drops
+        // the trigger (nothing to target) and reaches priority with an
+        // empty stack.
+        let mut dropped = state.clone();
+        let before_len = dropped.engine.event_history.len();
+        engine::step(&mut dropped, declare.clone()).unwrap();
+        let after = engine::advance_until_decision(&mut dropped);
+        assert!(
+            matches!(after, Decision::CastSpellOrPass { .. }),
+            "{after:?}"
+        );
+        assert!(dropped.stack.is_empty() && dropped.engine.pending_triggers.is_empty());
+        let rows = dropped
+            .engine
+            .event_history
+            .iter()
+            .skip(before_len)
+            .filter(|event| matches!(event, CommittedEvent::AshrootDispatchV2 { .. }))
+            .count();
+        assert!(rows >= 6, "capture, collection and three drop rows: {rows}");
+        let (count, found, crossings) =
+            crate::step_bound_v1::sweep_v1::sweep_scripted_crossings(state, &[declare], 1, 0);
+        swept += count;
+        late.extend(found);
+        for crossing in crossings {
+            if crossing
+                .site
+                .as_deref()
+                .is_some_and(|site| site.contains("ashroot_dispatch_v2.rs"))
+            {
+                journal += 1;
+                if crossing.source != Some(animist) {
+                    unnamed.push(crossing);
+                }
+            }
+        }
+    }
+    assert!(swept >= 12, "{swept}");
+    assert!(journal >= 10, "{journal}");
+    assert!(
+        unnamed.is_empty(),
+        "journal crossings that do not name Ashroot Animist: {unnamed:?}"
+    );
     assert_no_work_after_the_crossing(swept, late);
 }
 
@@ -1143,11 +1357,14 @@ fn a_crossing_drop_receipt_ends_trigger_placement() {
 /// it and sacrifices the land. The sacrifice marker may be the crossing:
 /// then the land does not move, and nothing else runs after it. Every
 /// charge of the activation's interval is made the crossing in turn, in
-/// both seats.
+/// both seats: none runs on, each one in the activation names the Mine as
+/// its source, and each one up to the marker leaves the Mine on the
+/// battlefield.
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn a_crossing_gemstone_mine_sacrifice_marker_moves_nothing_after_it() {
-    use crate::engine::{self, Action};
+    use crate::engine::{self, Action, Decision, UnsupportedMechanic};
+    use crate::event::CommittedEvent;
     use crate::mana::ManaColor;
     use crate::policy_observation_v6::tests::{put, ready_state_for};
     use crate::state::Zone;
@@ -1173,19 +1390,66 @@ fn a_crossing_gemstone_mine_sacrifice_marker_moves_nothing_after_it() {
         .find(|action| engine::decision_offers_v1(&state, &decision, action))
         .unwrap_or_else(|| panic!("no mana answer offered: {decision:?}"));
         let mut tapped = state.clone();
+        take_driver_counts_v1();
         engine::step(&mut tapped, action.clone()).unwrap();
+        let activation = crate::step_bound_v1::steps_since_decision_v1(&tapped);
         engine::advance_until_decision(&mut tapped);
+        let cost = take_driver_counts_v1().into_iter().sum::<u64>();
         assert_eq!(
             tapped.objects.get(mine).zone,
             Zone::Graveyard,
             "the last counter sacrifices the mine"
         );
-        let (count, found) = crate::step_bound_v1::sweep_v1::sweep_scripted(state, &[action], 1, 0);
-        swept += count;
-        late.extend(found);
+        // The first crossing that keeps the sacrifice marker is the
+        // marker's own charge.
+        let mut marker = None;
+        for k in 1..=cost {
+            let mut branch = state.clone();
+            with_bound_v1(k - 1, || {
+                take_driver_counts_v1();
+                crate::step_bound_v1::late_writes_v1::take();
+                let _ = engine::step(&mut branch, action.clone());
+                let terminal = engine::advance_until_decision(&mut branch);
+                let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                let writes = crate::step_bound_v1::late_writes_v1::take();
+                swept += 1;
+                if marker.is_none()
+                    && branch.engine.event_history.iter().any(|event| {
+                        matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == mine)
+                    })
+                {
+                    marker = Some(k);
+                }
+                let named = match &terminal {
+                    Decision::Halted {
+                        mechanic: UnsupportedMechanic::StepBoundExceeded,
+                        source,
+                    } => Some(*source),
+                    _ => None,
+                };
+                let zone = branch.objects.get(mine).zone;
+                // No crossing runs on or writes after it; one in the
+                // activation names the Mine; one up to the sacrifice marker
+                // leaves the Mine on the battlefield.
+                if ended_at != k
+                    || !writes.is_empty()
+                    || (k <= activation && named != Some(mine))
+                    || (marker.is_none_or(|at| k <= at) && zone != Zone::Battlefield)
+                {
+                    late.push((actor, k, ended_at, named, zone, writes));
+                }
+            });
+        }
+        assert!(
+            marker.is_some_and(|at| at <= activation),
+            "{marker:?} {activation}"
+        );
     }
     assert!(swept >= 6, "{swept}");
-    assert_no_work_after_the_crossing(swept, late);
+    assert!(
+        late.is_empty(),
+        "(seat, crossing charge, ended at, source, zone, late writes): {late:?}"
+    );
 }
 
 /// Drakuseth, Maw of Flames' attack trigger deals its damage as one batch:
@@ -1193,8 +1457,11 @@ fn a_crossing_gemstone_mine_sacrifice_marker_moves_nothing_after_it() {
 /// removal-history scan (`late_writes_v1` notes one after a crossing),
 /// receipt, restore or push-back after it. The declaration, the trigger's
 /// targets and its resolution are swept, every charge made the crossing in
-/// turn, in both seats. Drakuseth is an FDN card, so this runs in the
-/// limited build.
+/// turn, in both seats, for each way the trigger reaches the stack: one
+/// target and then finishing (optional-target completion), and all three
+/// targets (ordinary placement). Uncrossed, its damage resolves: 4 to the
+/// opponent, and 3 to each other target. Drakuseth is an FDN card, so this
+/// runs in the limited build.
 #[cfg(all(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
@@ -1203,7 +1470,7 @@ fn a_crossing_gemstone_mine_sacrifice_marker_moves_nothing_after_it() {
 fn a_crossing_drakuseth_damage_batch_scans_no_removal_history() {
     use crate::engine::{self, Action, Decision};
     use crate::policy_observation_v6::tests::{put, ready_state_for};
-    use crate::state::{Step, Zone};
+    use crate::state::{Step, Target, Zone};
 
     let mut swept = 0u64;
     let mut late = Vec::new();
@@ -1216,7 +1483,7 @@ fn a_crossing_drakuseth_damage_batch_scans_no_removal_history() {
             "Drakuseth, Maw of Flames",
             Zone::Battlefield,
         );
-        put(
+        let elves = put(
             &mut state,
             actor.opponent(),
             "Llanowar Elves",
@@ -1227,16 +1494,206 @@ fn a_crossing_drakuseth_damage_batch_scans_no_removal_history() {
             matches!(&decision, Decision::DeclareAttackers { eligible, .. } if eligible.contains(&drakuseth)),
             "{decision:?}"
         );
-        let (count, found) = crate::step_bound_v1::sweep_v1::sweep_scripted(
-            state,
-            &[Action::DeclareAttackers(vec![drakuseth])],
-            8,
-            u64::from(actor.0),
-        );
-        swept += count;
-        late.extend(found);
+        let opponent = actor.opponent();
+        let declare = Action::DeclareAttackers(vec![drakuseth]);
+        let first = Action::ChooseTarget(Target::Player(opponent));
+        // Optional-target completion (one target, then finish) and ordinary
+        // placement (all three targets).
+        for script in [
+            vec![
+                declare.clone(),
+                first.clone(),
+                Action::FinishEffectSelection,
+            ],
+            vec![
+                declare.clone(),
+                first.clone(),
+                Action::ChooseTarget(Target::Object(elves)),
+                Action::ChooseTarget(Target::Player(actor)),
+            ],
+        ] {
+            // Uncrossed, the script is offered as written and the damage
+            // resolves once both players pass.
+            let mut played = state.clone();
+            for action in &script {
+                let decision = engine::advance_until_decision(&mut played);
+                assert!(
+                    engine::decision_offers_v1(&played, &decision, action),
+                    "{action:?} is not offered by {decision:?}"
+                );
+                engine::step(&mut played, action.clone()).unwrap();
+            }
+            for _ in 0..4 {
+                let decision = engine::advance_until_decision(&mut played);
+                if played.stack.is_empty() {
+                    break;
+                }
+                assert!(
+                    matches!(decision, Decision::CastSpellOrPass { .. }),
+                    "{decision:?}"
+                );
+                engine::step(&mut played, Action::Pass).unwrap();
+            }
+            assert!(played.stack.is_empty(), "the trigger resolved");
+            assert_eq!(
+                played.players[opponent.index()].life,
+                state.players[opponent.index()].life - 4
+            );
+            if script.len() == 4 {
+                assert_eq!(
+                    played.players[actor.index()].life,
+                    state.players[actor.index()].life - 3
+                );
+                assert_eq!(played.objects.get(elves).zone, Zone::Graveyard);
+            }
+            let (count, found) = crate::step_bound_v1::sweep_v1::sweep_scripted(
+                state.clone(),
+                &script,
+                8,
+                u64::from(actor.0),
+            );
+            swept += count;
+            late.extend(found);
+        }
     }
-    assert!(swept >= 10, "{swept}");
+    assert!(swept >= 20, "{swept}");
+    assert_no_work_after_the_crossing(swept, late);
+}
+
+/// A resolution that waits for its controller's choice and is then resumed
+/// may cross at its spell's departure (Genesis Wave, which records its
+/// terminal receipt after the move to the graveyard): the resumed resolution
+/// ends there, with no remaining-stack comparison, departure-history check
+/// or terminal receipt after it. Two answers complete the choice and resume
+/// the resolution through the departure in their own interval: the ordering
+/// answer for two remaining revealed cards (its first pick fills the order),
+/// and a subset answer that leaves one remaining card (put into the
+/// graveyard without an ordering choice). Every charge of that interval is
+/// made the crossing in turn, in both seats. Genesis Wave is an FDN card, so
+/// this runs in the limited build.
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn a_crossing_in_a_resumed_resolution_runs_nothing_after_its_departure() {
+    use crate::effect::genesis_wave_v1::tests::{choose, next, paid, ready, subset};
+    use crate::engine::{self, Action, Decision};
+    use crate::event::CommittedEvent;
+    use crate::state::{Target, Zone};
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for ordered in [true, false] {
+            // The ordering scene reveals Forest, Llanowar Elves and Giant
+            // Growth (X = 3) and puts Llanowar Elves onto the battlefield,
+            // so Forest and Giant Growth wait for their graveyard order. The
+            // subset scene reveals Llanowar Elves and Giant Growth (X = 2):
+            // choosing Llanowar Elves fills the subset, and Giant Growth,
+            // alone, goes to the graveyard with no ordering choice.
+            let (library, x, lands): (&[&str], u16, usize) = if ordered {
+                (
+                    &["Forest", "Llanowar Elves", "Giant Growth", "Island"],
+                    3,
+                    12,
+                )
+            } else {
+                (&["Llanowar Elves", "Giant Growth", "Forest"], 2, 10)
+            };
+            let mut state = ready(actor, library, lands, "Swamp");
+            let original = state.players[actor.index()].library.clone();
+            let wave = paid(
+                &mut state,
+                actor,
+                "Genesis Wave",
+                Some(x),
+                usize::from(x) + 3,
+            );
+            let candidates = subset(&mut state, actor);
+            let (decision, answer) = if ordered {
+                assert_eq!(candidates, original[..2]);
+                choose(&mut state, &[original[1]]);
+                let decision = next(&mut state);
+                assert!(
+                    matches!(
+                        &decision,
+                        Decision::ChooseEffectTargets {
+                            min_targets: 2,
+                            max_targets: 2,
+                            ..
+                        }
+                    ),
+                    "{decision:?}"
+                );
+                (
+                    decision,
+                    Action::ChooseEffectTarget(Target::Object(original[2])),
+                )
+            } else {
+                assert_eq!(candidates, original[..1]);
+                let decision = next(&mut state);
+                (
+                    decision,
+                    Action::ChooseEffectTarget(Target::Object(original[0])),
+                )
+            };
+            // The resolution is suspended on the stack for its controller.
+            assert!(engine::decision_offers_v1(&state, &decision, &answer));
+            let pending = state.engine.pending_effect.as_ref().unwrap();
+            assert_eq!(pending.resolving_item.source, wave);
+            let row = pending.resolving_item.v4.stack_item_id;
+            assert!(state.stack.iter().any(|r| r.source == wave));
+            assert_eq!(state.objects.get(wave).zone, Zone::Stack);
+
+            // Uncrossed, this one answer resumes the resolution through the
+            // spell's departure to its owner's graveyard and the terminal
+            // receipt, all inside the interval the sweep covers.
+            let mut resolved = state.clone();
+            let before_len = resolved.engine.event_history.len();
+            engine::step(&mut resolved, answer.clone()).unwrap();
+            let after = engine::advance_until_decision(&mut resolved);
+            assert!(
+                matches!(after, Decision::CastSpellOrPass { .. }),
+                "{after:?}"
+            );
+            assert!(resolved.engine.halted.is_none());
+            assert!(resolved.engine.pending_effect.is_none());
+            assert!(!resolved.stack.iter().any(|r| r.source == wave));
+            assert_eq!(resolved.objects.get(wave).zone, Zone::Graveyard);
+            assert!(resolved.players[actor.index()].graveyard.contains(&wave));
+            let interval = resolved
+                .engine
+                .event_history
+                .iter()
+                .skip(before_len)
+                .collect::<Vec<_>>();
+            assert!(interval.iter().any(|e| matches!(e,
+                CommittedEvent::ZoneChange { object, from: Zone::Stack, to: Zone::Graveyard, .. }
+                    if *object == wave)));
+            assert!(interval.iter().any(|e| matches!(e,
+                CommittedEvent::GenesisWaveFinishedV1 {
+                    stack_item_id,
+                    departure: Some(Zone::Graveyard),
+                    ..
+                } if *stack_item_id == row)));
+            // The chosen Llanowar Elves entered in an earlier interval (the
+            // ordering scene) or in this one (the subset scene).
+            let elves = if ordered { original[1] } else { original[0] };
+            assert_eq!(resolved.objects.get(elves).zone, Zone::Battlefield);
+
+            let (count, found) = crate::step_bound_v1::sweep_v1::sweep_scripted(
+                state,
+                &[answer],
+                1,
+                u64::from(actor.0),
+            );
+            assert!(count >= 3, "{count}");
+            swept += count;
+            late.extend(found);
+        }
+    }
+    assert!(swept >= 12, "{swept}");
     assert_no_work_after_the_crossing(swept, late);
 }
 

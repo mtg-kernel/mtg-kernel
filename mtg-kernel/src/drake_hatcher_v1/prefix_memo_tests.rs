@@ -496,7 +496,9 @@ fn step_bound_sweep_of_limited_deal_openings() {
 /// every charge whose crossing is a turn receipt (found by the crossing's
 /// call site) is replayed alone: the interval ends at that charge, with no
 /// later charge, ledger write or priority reset. Each is printed with its
-/// deal, interval and charge. Heavy: `cargo test --features
+/// deal, interval and charge, and both historical intervals (pair 1's
+/// interval 2 and pair 3's interval 0, a life-gain receipt crossing in
+/// each) must be among them. Heavy: `cargo test --features
 /// limited-fdn-fixtures --lib untap_turn_receipt_crossings -- --ignored
 /// --nocapture`.
 #[test]
@@ -549,7 +551,7 @@ fn step_bound_untap_turn_receipt_crossings_end_their_intervals() {
                          late_charges={sites:?} late_writes={writes:?} \
                          late_fingerprints={fingerprints}"
                     );
-                    found.push((pair, interval, k));
+                    found.push((pair, interval, k, crossing.contains("life_gain_turn_v1.rs")));
                     if ended_at != k || !sites.is_empty() || !writes.is_empty() || fingerprints != 0
                     {
                         late.push((pair, interval, k, ended_at, sites, writes, fingerprints));
@@ -564,10 +566,18 @@ fn step_bound_untap_turn_receipt_crossings_end_their_intervals() {
             }
         }
     }
-    assert!(
-        found.len() >= 2,
-        "turn receipt crossings reproduced: {found:?}"
-    );
+    // The two historical late intervals are among them, each its own
+    // interval: pair 1's interval 2 and pair 3's interval 0, where the
+    // life-gain turn receipt was the crossing and the life-loss receipt
+    // still followed it at 331e4a25.
+    for (pair, interval) in [(1u64, 2usize), (3, 0)] {
+        assert!(
+            found
+                .iter()
+                .any(|&(p, i, _, gain)| p == pair && i == interval && gain),
+            "pair {pair} interval {interval}: {found:?}"
+        );
+    }
     assert!(
         late.is_empty(),
         "(pair, interval, charge, ended at, late charges, late writes, late fingerprints): {late:?}"

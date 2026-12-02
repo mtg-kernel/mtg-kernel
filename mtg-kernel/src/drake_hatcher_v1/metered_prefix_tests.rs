@@ -846,6 +846,41 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
         attempts.iter().map(|&(index, _)| index).collect::<Vec<_>>()
     );
     let source = budget.halt_source.expect("the first source is latched");
+    // Independently of the source-selection code: the latched source is an
+    // item of the crossing row's own operation (its suspended effect, a
+    // stack item or a waiting trigger, in the operation's recorded input or
+    // output world), not an object foreign to it.
+    let CommittedEvent::DrakeJournalV1 { record } = &warm.engine.event_history[crossing as usize]
+    else {
+        panic!("the crossing row is a Drake journal row");
+    };
+    let JournalV1::Enclosing {
+        original, output, ..
+    } = &record.value
+    else {
+        panic!("the crossing row is an enclosing operation");
+    };
+    let items = |world: &GameState| -> Vec<crate::ids::ObjectId> {
+        world
+            .engine
+            .pending_effect
+            .iter()
+            .map(|pending| pending.ctx.source)
+            .chain(world.stack.iter().map(|item| item.source))
+            .chain(
+                world
+                    .engine
+                    .pending_triggers
+                    .iter()
+                    .map(|trigger| trigger.source),
+            )
+            .collect()
+    };
+    let operation = [items(&**original), items(&**output)].concat();
+    assert!(
+        operation.contains(&source),
+        "{source:?} is no item of the crossing row's operation: {operation:?}"
+    );
     assert_eq!(
         settled,
         Some(Decision::Halted {

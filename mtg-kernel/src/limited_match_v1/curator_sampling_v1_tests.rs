@@ -135,6 +135,49 @@ fn order_names(d: &KaitoDecision) -> Vec<u16> {
 }
 
 #[test]
+fn a_sampled_curator_fork_keeps_its_metered_proof_before_the_edited_rows_both_seats() {
+    // The full-pool sampler edits its fork's two Curator rows by index
+    // (round 11, R10 decision 1): the fork keeps its metered proof for every
+    // row before the first Curator row, so its next metered validation does
+    // not replay or charge them again. Unrestricted mutable access would keep
+    // no proof at all.
+    for controller in [PlayerId::P0, PlayerId::P1] {
+        let belief = corpus();
+        let (live, _) = look(controller, false);
+        let session = owner(&live);
+        let current = decision(&session);
+        // The live world proved through its end, as a complete metered
+        // validation publishes it.
+        let history = &session.fixture_state().engine.event_history;
+        history.publish_metered_prefix_v1();
+        assert_eq!(history.metered_prefix_v1().covered, history.len());
+        let first = history
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    CommittedEvent::CuratorProgressV1 { .. }
+                        | CommittedEvent::CuratorReceiptV1 { .. }
+                )
+            })
+            .expect("the paid Curator recorded its rows");
+        assert!(first > 0, "{first}");
+        let sampled = session
+            .sampled_full_pool_closed_list_v1(&current, 552_001, &belief)
+            .unwrap();
+        let prefix = sampled
+            .fixture_state()
+            .engine
+            .event_history
+            .metered_prefix_v1();
+        assert!(
+            prefix.covered > 0 && prefix.covered <= first,
+            "{prefix:?}, first Curator row {first}"
+        );
+    }
+}
+
+#[test]
 fn paid_curator_sampled_layout_is_invariant_to_private_piles_and_aliases_both_seats() {
     for controller in [PlayerId::P0, PlayerId::P1] {
         let viewer = controller.opponent();

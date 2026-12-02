@@ -1506,6 +1506,20 @@ pub(crate) mod sweep_v1 {
         pub(crate) late_fingerprints: u64,
         /// State writes made after the crossing, by site (none may be).
         pub(crate) late_writes: Vec<&'static str>,
+        /// The terminal, when it is not the bound halt (empty otherwise).
+        pub(crate) terminal: String,
+    }
+
+    /// One crossing of a sweep: where it was and the source its bound halt
+    /// names (`None` when the terminal is not the bound halt).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub(crate) struct CrossingV1 {
+        pub(crate) interval: usize,
+        pub(crate) charge: u64,
+        pub(crate) source: Option<crate::ids::ObjectId>,
+        /// The crossing charge's call site (`file:line`).
+        pub(crate) site: Option<String>,
     }
 
     fn pick(seed: u64, interval: usize, count: usize) -> usize {
@@ -1675,8 +1689,21 @@ pub(crate) mod sweep_v1 {
         decisions: usize,
         seed: u64,
     ) -> (u64, Vec<LateWorkV1>) {
+        let (swept, late, _) = sweep_scripted_crossings(world, script, decisions, seed);
+        (swept, late)
+    }
+
+    /// [`sweep_scripted`], also returning every crossing with the source of
+    /// its bound halt.
+    pub(crate) fn sweep_scripted_crossings(
+        world: GameState,
+        script: &[Action],
+        decisions: usize,
+        seed: u64,
+    ) -> (u64, Vec<LateWorkV1>, Vec<CrossingV1>) {
         let mut world = world;
         let mut late = Vec::new();
+        let mut crossings = Vec::new();
         let mut swept = 0;
         let mut decision = engine::advance_until_decision(&mut world);
         for interval in 0..decisions {
@@ -1704,13 +1731,33 @@ pub(crate) mod sweep_v1 {
                     late_fingerprints_v1::take();
                     late_writes_v1::take();
                     let _ = engine::step(&mut branch, action.clone());
-                    engine::advance_until_decision(&mut branch);
+                    let terminal = engine::advance_until_decision(&mut branch);
                     let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    let site = late_charges_v1::crossing_site();
                     let sites = late_charges_v1::take();
                     let late_fingerprints = late_fingerprints_v1::take();
                     let late_writes = late_writes_v1::take();
                     swept += 1;
-                    if ended_at != k || late_fingerprints != 0 || !late_writes.is_empty() {
+                    // The crossing's terminal is the bound halt, naming its
+                    // source.
+                    let source = match &terminal {
+                        engine::Decision::Halted {
+                            mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                            source,
+                        } => Some(*source),
+                        _ => None,
+                    };
+                    crossings.push(CrossingV1 {
+                        interval,
+                        charge: k,
+                        source,
+                        site,
+                    });
+                    if ended_at != k
+                        || late_fingerprints != 0
+                        || !late_writes.is_empty()
+                        || source.is_none()
+                    {
                         let history = &branch.engine.event_history;
                         let extra = usize::try_from(ended_at.saturating_sub(k)).unwrap();
                         let from = history.len().saturating_sub(extra).max(before_len);
@@ -1726,6 +1773,11 @@ pub(crate) mod sweep_v1 {
                             sites,
                             late_fingerprints,
                             late_writes,
+                            terminal: if source.is_none() {
+                                format!("{terminal:?}")
+                            } else {
+                                String::new()
+                            },
                         });
                     }
                 });
@@ -1743,7 +1795,7 @@ pub(crate) mod sweep_v1 {
             "deferred_sites_v1 {}",
             super::deferred_sites_v1::take().join(" ")
         );
-        (swept, late)
+        (swept, late, crossings)
     }
 }
 
