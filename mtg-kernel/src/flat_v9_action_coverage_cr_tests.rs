@@ -1780,7 +1780,7 @@ fn dack_emblem_v1(state: &mut GameState, actor: PlayerId) {
                 .iter()
                 .copied()
                 .filter(|(source, _)| *source == dack)
-                .last()
+                .next_back()
                 .expect("Dack's -6");
             Some(Action::ActivateAbility(source, index))
         }
