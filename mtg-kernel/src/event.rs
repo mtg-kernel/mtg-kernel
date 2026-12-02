@@ -6988,22 +6988,29 @@ fn materialize_event_v1(
                     crate::gorehorn_damage_v1::before_departure(state, z.object);
                     crate::drakuseth_damage_source_v76::before_departure(state, z.object);
                     crate::equipment_damage_source_v4::before_departure(state, z.object);
-                    if z.to_zone != Zone::Battlefield {
-                        crate::source_power_activation_v1::bombardment::before_departure(
+                    if z.to_zone != Zone::Battlefield
+                        && crate::source_power_activation_v1::bombardment::before_departure(
                             state, z.object,
-                        );
+                        )
+                        .is_err()
+                    {
+                        return None;
                     }
                 }
                 #[cfg(feature = "standard-magezero-fixtures")]
-                if departure_power.is_some() {
+                let departure = if departure_power.is_some() {
                     crate::standard_keywords_v1::before_zone_change_with_power(
                         state,
                         z.object,
                         z.to_zone,
                         departure_power,
-                    );
+                    )
                 } else {
-                    crate::standard_keywords_v1::before_zone_change(state, z.object, z.to_zone);
+                    crate::standard_keywords_v1::before_zone_change(state, z.object, z.to_zone)
+                };
+                #[cfg(feature = "standard-magezero-fixtures")]
+                if departure.is_err() {
+                    return None;
                 }
                 if from == Zone::Battlefield
                     && abilities_removed_before.unwrap_or_else(|| {
@@ -7017,7 +7024,9 @@ fn materialize_event_v1(
                         zone_change_count: state.objects.get(z.object).zone_change_count,
                     };
                     state.engine.event_log.push(marker.clone());
-                    state.engine.event_history.push(marker).defer_crossing_v1();
+                    if state.engine.event_history.push(marker).is_err() {
+                        return None;
+                    }
                 }
                 #[cfg(feature = "eternal-fixtures")]
                 if from == Zone::Battlefield {
@@ -8406,7 +8415,11 @@ fn commit_batch_survivors_native(
     crate::gorehorn_damage_v1::before_batch_departures(state, &survivors);
     crate::drakuseth_damage_source_v76::before_batch_departures(state, &survivors);
     crate::equipment_damage_source_v4::before_batch_departures(state, &survivors);
-    crate::source_power_activation_v1::bombardment::before_batch_departures(state, &survivors);
+    if crate::source_power_activation_v1::bombardment::before_batch_departures(state, &survivors)
+        .is_err()
+    {
+        return;
+    }
     crate::ashroot_animist_v1::before_batch_departures(state, &survivors);
     #[cfg(feature = "eternal-fixtures")]
     {
@@ -8846,7 +8859,9 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
             .collect::<Vec<_>>(),
     );
     for &object in chosen {
-        crate::source_power_activation_v1::bombardment::before_departure(state, object);
+        if crate::source_power_activation_v1::bombardment::before_departure(state, object).is_err() {
+            return;
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_cube_c9a_v1::before_departure(state, object, Zone::Graveyard, false);
     }
@@ -9042,7 +9057,9 @@ pub(crate) fn commit_sba_death_batch_v1(
             .collect::<Vec<_>>(),
     );
     for &object in &dying {
-        crate::source_power_activation_v1::bombardment::before_departure(state, object);
+        if crate::source_power_activation_v1::bombardment::before_departure(state, object).is_err() {
+            return;
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_cube_c9a_v1::before_departure(state, object, Zone::Graveyard, false);
     }

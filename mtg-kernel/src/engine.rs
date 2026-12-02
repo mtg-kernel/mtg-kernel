@@ -50949,3 +50949,7 @@ mod t17_cast_receipts_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_extra_turn_tests.rs"]
 mod t17_extra_turn_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_zone_change_tests.rs"]
+mod t17_zone_change_tests;

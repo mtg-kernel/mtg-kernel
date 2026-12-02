@@ -29,8 +29,6 @@ use crate::state::{
     AbilitySourceContractV4, CreatureDeathTurnV1, DayNightV1, DescendedTurnV1, GameState, SpeedV1,
     StackItem, Target, Zone,
 };
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 
 /// Definitions with "Start your engines!". The eternal catalog's Momentum
 /// Breaker has it too (`eternal_e9b_v1`).
@@ -410,15 +408,20 @@ fn needs_power_lki(card_def: u16) -> bool {
 /// Bookkeeping just before `object` changes zones: last-known power for
 /// leave triggers, and descend (700.14) for a permanent card going to its
 /// owner's graveyard.
-pub(crate) fn before_zone_change(state: &mut GameState, object: ObjectId, to: Zone) {
-    before_zone_change_with_power(state, object, to, None);
+pub(crate) fn before_zone_change(
+    state: &mut GameState,
+    object: ObjectId,
+    to: Zone,
+) -> crate::step_bound_v1::ChargeV1 {
+    before_zone_change_with_power(state, object, to, None)
 }
 pub(crate) fn before_zone_change_with_power(
     state: &mut GameState,
     object: ObjectId,
     to: Zone,
     frozen: Option<i32>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let live = state.objects.get(object);
     if live.zone == Zone::Battlefield && needs_power_lki(live.card_def) {
         let marker = CommittedEvent::PowerBeforeLeavingBattlefield {
@@ -427,7 +430,7 @@ pub(crate) fn before_zone_change_with_power(
             power: frozen.unwrap_or_else(|| crate::engine::effective_power(state, object)),
         };
         state.engine.event_log.push(marker.clone());
-        state.engine.event_history.push(marker).defer_crossing_v1();
+        state.engine.event_history.push(marker)?;
     }
     let live = state.objects.get(object);
     if live.zone == Zone::Battlefield
@@ -439,9 +442,10 @@ pub(crate) fn before_zone_change_with_power(
             zone_change_count: live.zone_change_count,
         };
         state.engine.event_log.push(marker.clone());
-        state.engine.event_history.push(marker).defer_crossing_v1();
+        state.engine.event_history.push(marker)?;
     }
     record_descended_zone_change_v1(state, object, to);
+    Ok(())
 }
 /// Native characteristic bookkeeping without publishing a departure receipt.
 pub(crate) fn record_descended_zone_change_v1(state: &mut GameState, object: ObjectId, to: Zone) {
