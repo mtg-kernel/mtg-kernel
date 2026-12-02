@@ -29,7 +29,6 @@ use super::pooled_ingest_v1::{
 };
 use super::pooled_journal_v1::JournalV1;
 use super::*;
-use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 

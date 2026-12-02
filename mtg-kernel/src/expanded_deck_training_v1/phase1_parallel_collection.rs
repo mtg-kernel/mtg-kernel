@@ -399,6 +399,7 @@ pub(super) struct PooledRunnerRemoteV1<'a> {
 
 impl PooledRunnerRemoteV1<'static> {
     /// No remote play: local workers take any slot, nothing stops them from outside.
+    #[cfg(test)]
     pub(super) fn local_only_v1() -> Self {
         Self {
             claim: &|| super::pooled_ingest_v1::LeaseClaimV1::Local,

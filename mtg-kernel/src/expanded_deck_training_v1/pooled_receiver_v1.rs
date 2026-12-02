@@ -1,4 +1,4 @@
-//! Pooled collection (E3, design v5 §6-§8; M1b design revision 10 §4): the learner's side of
+//! Pooled collection (E3, design v5 §6-§8; M1b design revision 11 §4): the learner's side of
 //! remote play.
 //!
 //! - **S1 (§4.0).** Any ambiguous transport state closes the session. No frame of it is
@@ -19,9 +19,10 @@
 //!   HELLO; grants use the rest, beside two gap reserves. A body's reservation, and its
 //!   outcome, wait for the last worker holding it.
 //! - **Verification** runs on R ordinary workers and two gap workers. Each gap worker serves one
-//!   job at a time: the GRANT reserve's, else, while no gap worker serves the current gap slot,
-//!   that slot's. A worker holds no lock and no claim while it verifies, and claims only to
-//!   publish. A body that fails verification is refused (RELEASE), and its session closes.
+//!   job at a time: the GRANT reserve's, else the current gap slot's, under a receiver-wide
+//!   limit of one such service outside the GRANT reserve. A worker holds no lock and no claim
+//!   while it verifies, and claims only to publish. A body that fails verification is refused
+//!   (RELEASE), and its session closes.
 //! - **Writes** go through one writer thread per session, which decides each send under the run
 //!   stop lock and writes outside it. A watchdog enforces deadlines on every read and write and
 //!   runs the sweep: reservations a durable slot no longer needs return, and overdue grants and
@@ -412,8 +413,9 @@ pub(crate) struct ReceiverV1 {
 struct ReceiverStateV1 {
     wire: DecodedBudgetV1,
     decoded: DecodedBudgetV1,
-    /// The (batch, slot) each gap worker is serving (§4.10).
-    gap_serving: Vec<(u64, u64)>,
+    /// Whether a gap worker holds the one gap service outside the GRANT reserve (revision 11
+    /// §4.10): taken at dispatch, held until that service finishes, across gap changes.
+    extra_gap_service: bool,
     batches: BTreeMap<u64, RoutableV1>,
     ordinary: VecDeque<Arc<RecordJobV1>>,
     gap_jobs: VecDeque<Arc<RecordJobV1>>,
@@ -463,7 +465,7 @@ impl ReceiverV1 {
             state: Mutex::new(ReceiverStateV1 {
                 wire: DecodedBudgetV1::new_v1(settings.wire_budget_bytes, reserve),
                 decoded: DecodedBudgetV1::new_v1(settings.decoded_budget_bytes, reserve),
-                gap_serving: Vec::new(),
+                extra_gap_service: false,
                 batches: BTreeMap::new(),
                 ordinary: VecDeque::new(),
                 gap_jobs: VecDeque::new(),
@@ -1507,33 +1509,29 @@ impl ReceiverV1 {
         None
     }
 
-    /// One verify worker (§8.2; revision 10 §4.10). A worker taking a job from a queue inherits
+    /// One verify worker (§8.2; revision 11 §4.10). A worker taking a job from a queue inherits
     /// its hold. Each of the two gap workers serves one job at a time, in order: the GRANT
-    /// reserve's job; else, while no gap worker serves the current gap slot, a queued job for
-    /// it; else, under the same condition, a takeover of a started one, which adds a hold and
-    /// decodes again under this worker's takeover reserve, its own working set.
+    /// reserve's job; else, holding the receiver-wide extra gap service, a queued job for the
+    /// current gap slot; else, under the same limit, a takeover of a started one, which adds a
+    /// hold and decodes again under this worker's takeover reserve, its own working set.
     pub(crate) fn verify_loop_v1(&self, batch: &RemoteBatchV1, gap_worker: bool) {
         loop {
-            let (job, takeover) = {
+            let (job, takeover, extra) = {
                 let mut state = lock(&self.state);
                 loop {
                     let hooks = state.hooks;
                     if !hooks.hold_all_workers {
                         if gap_worker {
-                            let picked = self.pick_gap_job_v1(&mut state, hooks);
-                            if let Some((job, takeover)) = picked {
-                                state
-                                    .gap_serving
-                                    .push((job.identity.batch, job.identity.slot));
-                                break (Some(job), takeover);
+                            if let Some(picked) = self.pick_gap_job_v1(&mut state, hooks) {
+                                break picked;
                             }
                         } else if let Some(job) = state.ordinary.pop_front() {
                             state.in_progress.push(Arc::clone(&job));
-                            break (Some(job), false);
+                            break (Some(job), false, false);
                         }
                     }
                     if batch.done.load(Ordering::Acquire) && !hooks.hold_all_workers {
-                        break (None, false);
+                        break (None, false, false);
                     }
                     state = self
                         .changed
@@ -1561,38 +1559,35 @@ impl ReceiverV1 {
             if !takeover {
                 state.in_progress.retain(|other| !Arc::ptr_eq(other, &job));
             }
-            if gap_worker {
-                let served = (job.identity.batch, job.identity.slot);
-                if let Some(position) = state.gap_serving.iter().position(|s| *s == served) {
-                    state.gap_serving.remove(position);
-                }
+            if extra {
+                state.extra_gap_service = false;
             }
             drop(state);
             self.changed.notify_all();
         }
     }
 
-    /// A gap worker's next job (§4.10): the GRANT reserve's; else, while no gap worker serves
-    /// the current gap slot, a queued job for it; else, under the same condition, a takeover
-    /// of a started one. Returns the job and whether it is a takeover.
+    /// A gap worker's next job (revision 11 §4.10): the GRANT reserve's; else, only if it can
+    /// take the receiver-wide extra gap service, a queued job for the current gap slot; else,
+    /// under the same limit, a takeover of a started one. The service is taken here, under the
+    /// receiver's lock, and held until the job's service ends, whatever the gap does meanwhile.
+    /// Returns the job, whether it is a takeover, and whether it holds the extra service.
     fn pick_gap_job_v1(
         &self,
         state: &mut ReceiverStateV1,
         hooks: ReceiverHooksV1,
-    ) -> Option<(Arc<RecordJobV1>, bool)> {
+    ) -> Option<(Option<Arc<RecordJobV1>>, bool, bool)> {
         if let Some(job) = state.gap_jobs.pop_front() {
-            return Some((job, false));
+            return Some((Some(job), false, false));
         }
-        if hooks.gap_to_ordinary {
+        if hooks.gap_to_ordinary || state.extra_gap_service {
             return None;
         }
-        let serving = &state.gap_serving;
-        let current = |job: &RecordJobV1| {
-            is_gap_v1(&job.batch, job.identity.slot)
-                && !serving.contains(&(job.identity.batch, job.identity.slot))
-        };
+        let current = |job: &RecordJobV1| is_gap_v1(&job.batch, job.identity.slot);
         if let Some(position) = state.ordinary.iter().position(|job| current(job)) {
-            return state.ordinary.remove(position).map(|job| (job, false));
+            let job = state.ordinary.remove(position)?;
+            state.extra_gap_service = true;
+            return Some((Some(job), false, true));
         }
         if hooks.no_gap_reserve {
             return None;
@@ -1603,7 +1598,8 @@ impl ReceiverV1 {
             .find(|job| !job.claimed.load(Ordering::Acquire) && current(job))
             .cloned()?;
         started.holders.fetch_add(1, Ordering::AcqRel);
-        Some((started, true))
+        state.extra_gap_service = true;
+        Some((Some(started), true, true))
     }
 
     /// Verifies and judges a job, as one of its holders (§7.5 item 2; revision 9 §4.3, §4.9,
