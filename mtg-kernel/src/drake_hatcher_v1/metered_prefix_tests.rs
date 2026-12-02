@@ -160,6 +160,31 @@ fn published(state: &GameState) -> MeteredPrefixV1 {
     }
 }
 
+/// The (row, charge) list of a validation whose every replay passed on its
+/// first attempt: exactly one attempt per replayed row.
+fn single_attempts(probes: &metered_probes_v1::ProbesV1) -> Vec<(u64, u64)> {
+    assert_eq!(
+        probes
+            .replay_charges
+            .iter()
+            .map(|&(index, _)| index)
+            .collect::<Vec<_>>(),
+        probes.replayed,
+        "one attempt per replayed row"
+    );
+    probes.replay_charges.clone()
+}
+
+/// The total of `charges` (row, charge) over the rows at or after history
+/// position `from`.
+fn charged_from(charges: &[(u64, u64)], from: usize) -> u64 {
+    charges
+        .iter()
+        .filter(|&&(index, _)| index >= from as u64)
+        .map(|&(_, charge)| charge)
+        .sum()
+}
+
 /// Plays `state` on with seeded answers until its journal grows, then to
 /// the next decision. Without frames no metered prefix is published, so the
 /// rows it appends are an unchecked suffix.
@@ -239,11 +264,17 @@ fn metered_prefix_recovery_warm_validation_and_unmetered_warm_up() {
 /// position at the fork and charges the same whether or not the other copy
 /// validated further; a sibling's advance and drop leave the original's
 /// prefix alone; a covered edit keeps the proof only before the edited
-/// position.
+/// position, and a later validation replays the rows from there on, each at
+/// the charge the cold validation measured for it. The same edit of the last
+/// row through `last_mut` keeps exactly the proof the indexed edit keeps.
 #[test]
 fn metered_prefix_fork_parity_sibling_advance_and_covered_edit() {
     let mut original = copy(&samples()[0]);
-    assert_eq!(metered(&mut original).0, VerdictV1::Accepted);
+    // The cold validation replays every enclosing row once: each row's own
+    // charge, for the edits below.
+    let cold = metered(&mut original);
+    assert_eq!(cold.0, VerdictV1::Accepted);
+    let charges = single_attempts(&cold.2);
     let at_fork = copy(&original);
     let covered = prefix(&at_fork).covered;
     // The original moves on: its journal grows and it validates again.
@@ -306,7 +337,46 @@ fn metered_prefix_fork_parity_sibling_advance_and_covered_edit() {
             .filter(|&index| index >= edited_at as u64)
             .collect::<Vec<_>>()
     );
+    assert_eq!(
+        after_edit.1,
+        charged_from(&charges, edited_at),
+        "the replayed rows, each at its own charge"
+    );
     assert_eq!(prefix(&edited), published(&edited));
+    // The same covered edit of the last row on the fully proved fork,
+    // through `last_mut` and through the index: both keep exactly the proof
+    // of every earlier row, with collection restarting at zero, and a later
+    // validation replays and is charged the same after either.
+    assert_eq!(prefix(&at_fork), published(&at_fork), "fully proved");
+    let last = at_fork.engine.event_history.len() - 1;
+    let mut by_index = copy(&at_fork);
+    let same = by_index.engine.event_history[last].clone();
+    *by_index.engine.event_history.get_mut(last).unwrap() = same;
+    let mut by_last = copy(&at_fork);
+    let same = by_last.engine.event_history.last().unwrap().clone();
+    *by_last.engine.event_history.last_mut().unwrap() = same;
+    let kept = MeteredPrefixV1 {
+        covered: last,
+        collection_from: 0,
+    };
+    assert_eq!(prefix(&by_index), kept, "indexed edit of the last row");
+    assert_eq!(prefix(&by_last), kept, "last_mut edit of the last row");
+    let by_index_run = metered(&mut by_index);
+    assert_eq!(by_index_run.0, VerdictV1::Accepted);
+    assert_eq!(
+        by_index_run.2.replayed,
+        rows.iter()
+            .copied()
+            .filter(|&index| index >= last as u64)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(by_index_run.1, charged_from(&charges, last));
+    assert_eq!(
+        metered(&mut by_last),
+        by_index_run,
+        "the same replays and charge after either edit"
+    );
+    assert_eq!(prefix(&by_last), published(&by_last));
 }
 
 /// Item 1, frame identity: the nested-receipt scan, and every replay and
@@ -344,40 +414,66 @@ fn metered_validation_is_the_same_under_matching_foreign_and_absent_frames() {
 
 /// Item 1, verdicts: warm validation and full validation agree on altered
 /// live state and on altered backward relations, and a covered edit of the
-/// covering enclosure gets the full validation's relation verdict.
+/// covering enclosure gets the full validation's relation verdict. The warm
+/// side uses its own prefix: of the rows the full validation replays, it
+/// replays exactly those its prefix leaves uncovered, at the charges the full
+/// validation measured for them. The states are recorded pair 29 (many
+/// enclosing rows, no capture) and, for each seat, a short Drake game right
+/// after its combat damage (the capture's trigger held) and one advance later
+/// (the trigger on the stack). Each alteration runs where the state has what
+/// it alters, and each must apply, and be refused, at least once.
 #[test]
 fn warm_and_full_metered_validations_agree_on_altered_states() {
-    let mut warm = copy(&samples()[1]);
-    assert_eq!(metered(&mut warm).0, VerdictV1::Accepted);
-    let alterations: Vec<(&str, Box<dyn Fn(&mut GameState)>)> = vec![
+    use super::tests::{cast, damage_three};
+    let mut states = vec![("pair 29", samples()[1].clone())];
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, drake) = cast(actor);
+        damage_three(&mut state, drake, actor);
+        states.push(("held capture", state.clone()));
+        let _ = engine::advance_until_decision(&mut state);
+        states.push(("published capture", state));
+    }
+    // Each alteration reports whether the state had what it alters.
+    let alterations: Vec<(&str, Box<dyn Fn(&mut GameState) -> bool>)> = vec![
+        ("unaltered", Box::new(|_: &mut GameState| true)),
         (
             "ledger",
-            Box::new(|s: &mut GameState| s.engine.drake_ledger_v1.issued += 1),
+            Box::new(|s: &mut GameState| {
+                s.engine.drake_ledger_v1.issued += 1;
+                true
+            }),
         ),
         (
             "stack top doubled",
             Box::new(|s: &mut GameState| {
-                if let Some(top) = s.stack.last().cloned() {
-                    s.stack.push(top);
-                }
+                let Some(top) = s.stack.last().cloned() else {
+                    return false;
+                };
+                s.stack.push(top);
+                true
             }),
         ),
         (
             "held triggers cleared",
-            Box::new(|s: &mut GameState| s.engine.pending_triggers.clear()),
+            Box::new(|s: &mut GameState| {
+                let held = !s.engine.pending_triggers.is_empty();
+                s.engine.pending_triggers.clear();
+                held
+            }),
         ),
         (
             "collection appended again",
             Box::new(|s: &mut GameState| {
-                let collection = s
+                let Some(mut row) = s
                     .engine
                     .event_history
                     .iter()
                     .filter_map(custody::journal)
                     .find(|row| matches!(row.value, JournalV1::Collected { .. }))
                     .cloned()
-                    .expect("a collection");
-                let mut row = collection;
+                else {
+                    return false;
+                };
                 row.index = s.engine.event_history.len() as u64;
                 s.engine
                     .event_history
@@ -386,6 +482,7 @@ fn warm_and_full_metered_validations_agree_on_altered_states() {
                     })
                     .defer_crossing_v1();
                 s.engine.drake_ledger_v1.issued += 1;
+                true
             }),
         ),
         (
@@ -400,22 +497,21 @@ fn warm_and_full_metered_validations_agree_on_altered_states() {
                     .filter_map(custody::journal)
                     .cloned()
                     .collect::<Vec<_>>();
-                let (enclosure, publication) = journal
-                    .iter()
-                    .find_map(|row| {
-                        let JournalV1::Enclosing { start, .. } = row.value else {
-                            return None;
-                        };
-                        journal
-                            .iter()
-                            .find(|other| {
-                                matches!(other.value, JournalV1::Published { .. })
-                                    && start <= other.index
-                                    && other.index < row.index
-                            })
-                            .map(|published| (row.index, published.index))
-                    })
-                    .expect("a publication inside an enclosing operation");
+                let Some((enclosure, publication)) = journal.iter().find_map(|row| {
+                    let JournalV1::Enclosing { start, .. } = row.value else {
+                        return None;
+                    };
+                    journal
+                        .iter()
+                        .find(|other| {
+                            matches!(other.value, JournalV1::Published { .. })
+                                && start <= other.index
+                                && other.index < row.index
+                        })
+                        .map(|published| (row.index, published.index))
+                }) else {
+                    return false;
+                };
                 let CommittedEvent::DrakeJournalV1 { record } =
                     s.engine.event_history.get_mut(enclosure as usize).unwrap()
                 else {
@@ -426,36 +522,97 @@ fn warm_and_full_metered_validations_agree_on_altered_states() {
                 {
                     *start = publication + 1;
                 }
+                true
             }),
         ),
         (
             "covering enclosure removed",
             Box::new(|s: &mut GameState| {
-                let at = s
-                    .engine
-                    .event_history
-                    .iter()
-                    .position(|event| {
-                        custody::journal(event)
-                            .is_some_and(|row| matches!(row.value, JournalV1::Enclosing { .. }))
-                    })
-                    .expect("an enclosing row");
+                let Some(at) = s.engine.event_history.iter().position(|event| {
+                    custody::journal(event)
+                        .is_some_and(|row| matches!(row.value, JournalV1::Enclosing { .. }))
+                }) else {
+                    return false;
+                };
                 s.engine.event_history.remove(at);
+                true
             }),
         ),
     ];
-    let mut refused = 0;
-    for (name, alter) in &alterations {
-        let mut from_warm = copy(&warm);
-        alter(&mut from_warm);
-        let mut from_cold = copy(&samples()[1]);
-        alter(&mut from_cold);
-        let warm_verdict = metered(&mut from_warm).0;
-        let full_verdict = metered(&mut from_cold).0;
-        assert_eq!(warm_verdict, full_verdict, "{name}");
-        refused += usize::from(warm_verdict != VerdictV1::Accepted);
+    let mut applied = vec![0usize; alterations.len()];
+    let mut refused = vec![0usize; alterations.len()];
+    let mut skipped = 0;
+    for (label, state) in &states {
+        // The full side validates a cold copy restored from bytes; the warm
+        // side a copy whose own prefix proves the whole history.
+        let bytes = serde_json::to_vec(state).unwrap();
+        let mut warm = copy(state);
+        assert_eq!(metered(&mut warm).0, VerdictV1::Accepted, "{label}");
+        let proved = prefix(&warm);
+        assert_eq!(proved, published(&warm), "{label}");
+        for (at, (name, alter)) in alterations.iter().enumerate() {
+            let mut from_warm = copy(&warm);
+            let mut from_cold: GameState = serde_json::from_slice(&bytes).unwrap();
+            let applies = alter(&mut from_warm);
+            assert_eq!(alter(&mut from_cold), applies, "{label}: {name}");
+            if !applies {
+                continue;
+            }
+            applied[at] += 1;
+            // The warm copy keeps its whole proof unless the alteration edits
+            // proved history; then it keeps proof only before the edit, and
+            // collection restarts at zero.
+            let kept = prefix(&from_warm);
+            if name.starts_with("covering enclosure") {
+                assert!(
+                    kept.covered < proved.covered && kept.collection_from == 0,
+                    "{label}: {name}: {kept:?}"
+                );
+            } else {
+                assert_eq!(kept, proved, "{label}: {name}");
+            }
+            let warm_run = metered(&mut from_warm);
+            let full_run = metered(&mut from_cold);
+            assert_eq!(warm_run.0, full_run.0, "{label}: {name}");
+            assert_eq!(
+                warm_run.2.replayed,
+                full_run
+                    .2
+                    .replayed
+                    .iter()
+                    .copied()
+                    .filter(|&index| index >= kept.covered as u64)
+                    .collect::<Vec<_>>(),
+                "{label}: {name}: only the rows outside the warm prefix"
+            );
+            assert_eq!(
+                warm_run.1,
+                charged_from(&full_run.2.replay_charges, kept.covered),
+                "{label}: {name}: at the full validation's charges for them"
+            );
+            if *name == "unaltered" {
+                assert_eq!(full_run.0, VerdictV1::Accepted, "{label}");
+                assert_eq!(full_run.2.replayed, enclosing(state), "{label}");
+                assert!(warm_run.2.replayed.is_empty(), "{label}");
+            }
+            skipped += full_run.2.replayed.len() - warm_run.2.replayed.len();
+            refused[at] += usize::from(warm_run.0 != VerdictV1::Accepted);
+        }
     }
-    assert!(refused >= 3, "{refused} of {} refused", alterations.len());
+    let names = alterations
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>();
+    assert!(
+        applied.iter().all(|&count| count > 0),
+        "applied {applied:?} of {names:?}"
+    );
+    assert_eq!(refused[0], 0, "unaltered");
+    assert!(
+        refused[1..].iter().all(|&count| count > 0),
+        "refused {refused:?} of {names:?}"
+    );
+    assert!(skipped >= enclosing(&samples()[1]).len(), "{skipped}");
 }
 
 /// Item 1, discarded previews: a staged copy's metered validation charges
@@ -619,7 +776,15 @@ fn a_covered_collection_edit_restarts_collection_at_zero() {
 /// Item 3 and the recovery rule: a restored world whose recovery crosses
 /// where a warm copy's validation completes settles with the latched first
 /// source, publishes nothing, and runs no restore or comparison after the
-/// crossing; the same bound and bytes give the same result again.
+/// crossing; the same bound and bytes give the same result again. The
+/// recovery stops inside the replay whose charge first passes the bound, and
+/// the source it latches is the one that replay records at its crossing
+/// charge: the item the replayed operation was processing (its suspended
+/// effect's source, else the top of its stack, else its first waiting
+/// trigger), not the validated world's own item. A warm copy whose prefix
+/// proves every earlier row, entered at the same charge, crosses at the same
+/// step of the same replay and latches the same source, and the settlement
+/// the driver makes returns the bound halt with it.
 #[test]
 fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
     let sample = &samples()[1];
@@ -627,24 +792,93 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
     assert_eq!(metered(&mut warm).0, VerdictV1::Accepted);
     let warm_charge = metered(&mut copy(&warm)).1;
     let bytes = serde_json::to_vec(&warm).unwrap();
-    let cold_charge = metered(&mut serde_json::from_slice(&bytes).unwrap()).1;
+    let cold = metered(&mut serde_json::from_slice(&bytes).unwrap());
+    let cold_charge = cold.1;
     assert!(cold_charge > warm_charge + 1, "{cold_charge} {warm_charge}");
     let bound = warm_charge + (cold_charge - warm_charge) / 2;
+    // Unbounded, the recovery replays each enclosing row once, in history
+    // order, and only the replays charge. The crossing row is the first whose
+    // replay ends past the bound; the rows before it charge `before`.
+    let charges = single_attempts(&cold.2);
+    assert_eq!(
+        charges.iter().map(|&(_, charge)| charge).sum::<u64>(),
+        cold_charge
+    );
+    let mut before = 0;
+    let mut crossing = None;
+    for &(index, charge) in &charges {
+        if before + charge > bound {
+            crossing = Some(index);
+            break;
+        }
+        before += charge;
+    }
+    let crossing = crossing.expect("a replay passes the bound");
     let run = || {
         let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
-        let result = with_bound_v1(bound, || metered(&mut restored));
-        let budget = restored.engine.event_history.step_budget_v1();
-        (result, budget, prefix(&restored))
+        with_bound_v1(bound, || {
+            let result = metered(&mut restored);
+            let budget = restored.engine.event_history.step_budget_v1();
+            // The settlement the driver's preflight makes of the crossing.
+            let settled = crate::step_bound_v1::crossed_terminal_v1(&mut restored);
+            (result, budget, settled, prefix(&restored))
+        })
     };
-    let ((verdict, _, probes), budget, after) = run();
+    let ((verdict, charge, probes), budget, settled, after) = run();
     assert_eq!(verdict, VerdictV1::Crossed);
     assert_eq!(after, MeteredPrefixV1::default(), "nothing published");
     assert_eq!(
         probes.late_replay_work, 0,
         "no restore or comparison after it"
     );
-    assert!(budget.halt_source.is_some(), "the first source is latched");
-    assert_eq!(budget.steps, bound + 1);
+    assert_eq!((budget.steps, charge), (bound + 1, bound + 1));
+    // Every earlier row once, at its own charge, then the crossing row,
+    // charged up to the crossing; no later row.
+    let mut attempts = charges
+        .iter()
+        .copied()
+        .take_while(|&(index, _)| index < crossing)
+        .collect::<Vec<_>>();
+    attempts.push((crossing, bound + 1 - before));
+    assert_eq!(probes.replay_charges, attempts);
+    assert_eq!(
+        probes.replayed,
+        attempts.iter().map(|&(index, _)| index).collect::<Vec<_>>()
+    );
+    let source = budget.halt_source.expect("the first source is latched");
+    assert_eq!(
+        settled,
+        Some(Decision::Halted {
+            mechanic: crate::engine::UnsupportedMechanic::StepBoundExceeded,
+            source,
+        }),
+        "the settlement keeps the latched source"
+    );
+    // The crossing row's replay alone: a warm copy edited at that row (its
+    // own value) keeps proof only before it, and enters it at the charge the
+    // earlier rows carried in the recovery.
+    let mut alone = copy(&warm);
+    let same = alone.engine.event_history[crossing as usize].clone();
+    *alone
+        .engine
+        .event_history
+        .get_mut(crossing as usize)
+        .unwrap() = same;
+    assert_eq!(prefix(&alone).covered, crossing as usize);
+    alone.engine.event_history.set_step_budget_v1(StepBudgetV1 {
+        steps: before,
+        ..StepBudgetV1::default()
+    });
+    let alone_run = with_bound_v1(bound, || metered(&mut alone));
+    assert_eq!(alone_run.0, VerdictV1::Crossed);
+    assert_eq!(alone_run.1, bound + 1 - before);
+    assert_eq!(alone_run.2.replay_charges, [(crossing, bound + 1 - before)]);
+    let alone_budget = alone.engine.event_history.step_budget_v1();
+    assert_eq!(
+        (alone_budget.steps, alone_budget.halt_source),
+        (bound + 1, Some(source)),
+        "the source the crossing row's replay records at that step"
+    );
     // The warm copy completes under the same bound.
     let mut warm_copy = copy(&warm);
     assert_eq!(
@@ -652,24 +886,47 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
         VerdictV1::Accepted
     );
     // Deterministic: the same bytes and bound settle identically.
-    let ((again, _, _), budget_again, _) = run();
-    assert_eq!((again, budget_again), (VerdictV1::Crossed, budget));
+    let ((again, _, _), budget_again, settled_again, _) = run();
+    assert_eq!(
+        (again, budget_again, settled_again),
+        (VerdictV1::Crossed, budget, settled)
+    );
 }
 
 /// Item 3, failures and retries: every executed replay attempt is charged
-/// once. An ordinary failure (a saved output changed) charges every replay up
-/// to and including the failing one; an operation recorded under origin
-/// digest v1 is replayed twice (v2, then v1) and both attempts are charged.
+/// once, at the charge that replay has when it runs by itself, measured in
+/// separate validations rather than read back from the run under test. A
+/// replay refused as recorded (origin digest v2) runs once more with v1
+/// digests (`linked_aura_operation_v1::as_recorded`), and both attempts are
+/// charged. An ordinary failure (a saved output changed) charges every
+/// replay before it once and the failing replay twice: its v2 attempt and its
+/// v1 retry, both refused. A Heraldic Banner entry recorded under origin
+/// digest v1 records that digest in its start row, so its replays are refused
+/// under v2 and pass under v1: each of those runs twice, every other replay
+/// once.
 #[test]
 fn metered_replay_failures_and_version_retries_are_each_charged_once() {
     use super::tests::{cast, damage_three, finish};
-    // Ordinary failure.
-    let mut cold = copy(&samples()[0]);
-    let full = metered(&mut cold);
-    assert_eq!(full.0, VerdictV1::Accepted);
-    let charges = full.2.replay_charges.clone();
-    assert_eq!(charges.iter().map(|&(_, c)| c).sum::<u64>(), full.1);
-    let (failing_index, _) = charges[charges.len() / 2];
+    use crate::linked_aura_operation_v1::with_origin_v1_for_test;
+    use crate::mana::ManaColor;
+    use crate::policy_observation_v6::tests::put;
+    use crate::state::Zone;
+    // Each row's single attempt under each digest version: complete cold
+    // validations whose every replay passes at once.
+    let as_v2 = metered(&mut copy(&samples()[0]));
+    assert_eq!(as_v2.0, VerdictV1::Accepted);
+    let charges = single_attempts(&as_v2.2);
+    assert_eq!(charges.iter().map(|&(_, c)| c).sum::<u64>(), as_v2.1);
+    let as_v1 = with_origin_v1_for_test(|| metered(&mut copy(&samples()[0])));
+    assert_eq!(as_v1.0, VerdictV1::Accepted);
+    let v1_charges = single_attempts(&as_v1.2);
+    assert_eq!(as_v1.2.replayed, as_v2.2.replayed);
+    // Ordinary failure: the middle row's saved output changed.
+    let (failing_index, failing_charge) = charges[charges.len() / 2];
+    let (_, retry_charge) = *v1_charges
+        .iter()
+        .find(|&&(index, _)| index == failing_index)
+        .expect("the failing row's v1 attempt");
     let mut altered = copy(&samples()[0]);
     let at = failing_index as usize;
     let CommittedEvent::DrakeJournalV1 { record } = &mut altered.engine.event_history[at] else {
@@ -682,27 +939,72 @@ fn metered_replay_failures_and_version_retries_are_each_charged_once() {
     }
     let failed = metered(&mut altered);
     assert!(matches!(failed.0, VerdictV1::Refused(_)), "{:?}", failed.0);
-    let through = charges
+    // Every earlier row once at its v2 charge; the failing row's v2 attempt
+    // at its v2 charge, then its v1 retry at its v1 charge; nothing after.
+    let mut attempts = charges
         .iter()
-        .take_while(|&&(index, _)| index <= failing_index)
-        .map(|&(_, charge)| charge)
-        .sum::<u64>();
-    assert_eq!(failed.1, through, "each executed replay charged once");
+        .copied()
+        .take_while(|&(index, _)| index < failing_index)
+        .collect::<Vec<_>>();
+    attempts.push((failing_index, failing_charge));
+    attempts.push((failing_index, retry_charge));
     assert_eq!(
-        failed.2.replay_charges.iter().map(|&(_, c)| c).sum::<u64>(),
-        failed.1
+        failed.2.replay_charges, attempts,
+        "each executed attempt, charged once"
     );
-    // A version retry.
+    assert_eq!(
+        failed.1,
+        attempts.iter().map(|&(_, c)| c).sum::<u64>(),
+        "the interval carries exactly those charges"
+    );
+    assert_eq!(
+        failed.2.replayed,
+        charges
+            .iter()
+            .map(|&(index, _)| index)
+            .take_while(|&index| index <= failing_index)
+            .collect::<Vec<_>>()
+    );
+    // A version retry that passes: a Heraldic Banner entry, cast and answered
+    // after the Drake's capture resolved, all recorded under origin digest v1.
     let actor = PlayerId::P0;
-    let (mut recorded, drake) =
-        crate::linked_aura_operation_v1::with_origin_v1_for_test(|| cast(actor));
-    crate::linked_aura_operation_v1::with_origin_v1_for_test(|| {
-        damage_three(&mut recorded, drake, actor);
-        finish(&mut recorded);
+    let recorded = with_origin_v1_for_test(|| {
+        let (mut state, drake) = cast(actor);
+        damage_three(&mut state, drake, actor);
+        finish(&mut state);
+        state.priority_player = actor;
+        let banner = put(&mut state, actor, "Heraldic Banner", Zone::Hand);
+        state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+        engine::issue_and_step_for_test(&mut state, engine::Action::CastSpell(banner)).unwrap();
+        let mut reached = false;
+        for _ in 0..24 {
+            match engine::advance_until_decision(&mut state) {
+                Decision::ChooseEntryColorV36 { .. } => {
+                    reached = true;
+                    break;
+                }
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, engine::Action::Pass).unwrap()
+                }
+                other => panic!("Drake and Banner: {other:?}"),
+            }
+        }
+        assert!(reached, "the Banner's entry color choice");
+        engine::issue_and_step_for_test(&mut state, engine::Action::ChooseEffectOption(1)).unwrap();
+        finish(&mut state);
+        state.engine.event_history.take_step_budget_v1();
+        state
     });
-    recorded.engine.event_history.take_step_budget_v1();
+    // Each row's single attempt: validated in v1 mode, every replay runs
+    // once, as it was recorded.
+    let recorded_v1 = with_origin_v1_for_test(|| metered(&mut copy(&recorded)));
+    assert_eq!(recorded_v1.0, VerdictV1::Accepted);
+    let single = single_attempts(&recorded_v1.2);
+    assert_eq!(recorded_v1.2.replayed, enclosing(&recorded));
+    // Validated as recorded: v2 first, v1 only after a v2 refusal.
     let retried = metered(&mut copy(&recorded));
     assert_eq!(retried.0, VerdictV1::Accepted);
+    assert_eq!(retried.2.replayed, enclosing(&recorded));
     let attempts = |index: u64| {
         retried
             .2
@@ -712,35 +1014,84 @@ fn metered_replay_failures_and_version_retries_are_each_charged_once() {
             .count()
     };
     assert!(
-        enclosing(&recorded)
-            .iter()
-            .any(|&index| attempts(index) == 2),
+        single.iter().any(|&(index, _)| attempts(index) == 2)
+            && single
+                .iter()
+                .all(|&(index, _)| matches!(attempts(index), 1 | 2)),
         "{:?}",
         retried.2.replay_charges
     );
-    assert_eq!(
-        retried
-            .2
-            .replay_charges
+    // Each attempt is charged once, at its row's single-attempt charge (a
+    // refused v2 attempt runs the same operation on the same restored world;
+    // only the digest it records differs), and the interval carries their
+    // sum.
+    let charge_of = |index: u64| {
+        single
             .iter()
-            .map(|&(_, c)| c)
-            .sum::<u64>(),
+            .find(|&&(at, _)| at == index)
+            .map(|&(_, charge)| charge)
+            .expect("a replayed row")
+    };
+    let expected = retried
+        .2
+        .replay_charges
+        .iter()
+        .map(|&(index, _)| (index, charge_of(index)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retried.2.replay_charges, expected,
+        "each executed attempt, charged once"
+    );
+    assert_eq!(
         retried.1,
-        "both attempts of a retried replay are charged, once each"
+        expected.iter().map(|&(_, c)| c).sum::<u64>(),
+        "the interval carries exactly those charges"
     );
 }
 
 /// Item 1, separate processes: the same driver and restore sequence charges,
 /// records and ends identically in a separate process, which never saw this
-/// process's memos.
+/// process's memos. Both restores are in what the processes must agree on:
+/// the opening one and the one in the middle, whose first driver call is
+/// sampled after the restore. Each recovers the whole Drake family in that
+/// call, and the mid-sequence recovery is charged exactly its replays more
+/// than the same call on the warm world.
 #[test]
 fn metered_charges_repeat_in_a_separate_process() {
     const CHILD: &str = "MTG_KERNEL_METERED_PREFIX_CHILD_V1";
+    const MARKER: &str = "metered_prefix_child_v1 ";
+    // The interval after which the world is restored from bytes.
+    const RESTORE_AT: usize = 12;
+    let replay_charge = |probes: &metered_probes_v1::ProbesV1| -> u64 {
+        probes
+            .replay_charges
+            .iter()
+            .map(|&(_, charge)| charge)
+            .sum()
+    };
     let sequence = || {
         let mut world: GameState =
             serde_json::from_slice(&serde_json::to_vec(&samples()[0]).unwrap()).unwrap();
-        let mut trace = Vec::new();
+        // The restored world's first driver call recovers its whole Drake
+        // family, charged to that call.
+        take_driver_counts_v1();
+        metered_probes_v1::take();
         let mut decision = engine::advance_until_decision(&mut world);
+        let opening = take_driver_counts_v1();
+        let opening_probes = metered_probes_v1::take();
+        assert_eq!(
+            opening_probes.replayed,
+            enclosing(&world),
+            "the opening recovery"
+        );
+        let mut trace = vec![serde_json::json!({
+            "opening": opening,
+            "recovered": opening_probes.replay_charges,
+            "hash": format!("{:?}", world.state_hash()),
+            "history": world.engine.event_history.len(),
+            "decision": format!("{decision:?}"),
+        })];
+        let mut restored = false;
         for interval in 0..24 {
             let Some(action) = sweep_v1::answer(&world, &decision, 11, interval) else {
                 break;
@@ -748,15 +1099,46 @@ fn metered_charges_repeat_in_a_separate_process() {
             take_driver_counts_v1();
             engine::step(&mut world, action).unwrap();
             decision = engine::advance_until_decision(&mut world);
-            let charge = take_driver_counts_v1().into_iter().sum::<u64>();
-            if interval == 12 {
-                // A restore in the middle: the world continues cold.
+            let calls = take_driver_counts_v1();
+            let mut recovery = serde_json::Value::Null;
+            if interval == RESTORE_AT {
+                // The same decision advanced again, warm and after a restore
+                // from bytes (sampled after the restore): the world continues
+                // cold, and its first driver call replays the whole family.
+                let mut warm = world.clone();
+                metered_probes_v1::take();
+                let warm_decision = engine::advance_until_decision(&mut warm);
+                let warm_calls = take_driver_counts_v1();
+                let warm_probes = metered_probes_v1::take();
                 world = serde_json::from_slice(&serde_json::to_vec(&world).unwrap()).unwrap();
                 decision = engine::advance_until_decision(&mut world);
+                let cold_calls = take_driver_counts_v1();
+                let cold_probes = metered_probes_v1::take();
+                assert_eq!(decision, warm_decision);
+                assert_eq!(
+                    cold_probes.replayed,
+                    enclosing(&world),
+                    "the whole family, once"
+                );
+                let warm_total = warm_calls.iter().sum::<u64>();
+                let cold_total = cold_calls.iter().sum::<u64>();
+                assert!(cold_total > warm_total, "{cold_total} {warm_total}");
+                assert_eq!(
+                    cold_total - replay_charge(&cold_probes),
+                    warm_total - replay_charge(&warm_probes),
+                    "the recovery adds only its replays"
+                );
+                recovery = serde_json::json!({
+                    "warm": warm_calls,
+                    "cold": cold_calls,
+                    "recovered": cold_probes.replay_charges,
+                });
+                restored = true;
             }
             trace.push(serde_json::json!({
                 "interval": interval,
-                "charge": charge,
+                "calls": calls,
+                "recovery": recovery,
                 "hash": format!("{:?}", world.state_hash()),
                 "history": world.engine.event_history.len(),
                 "decision": format!("{decision:?}"),
@@ -768,10 +1150,11 @@ fn metered_charges_repeat_in_a_separate_process() {
                 break;
             }
         }
+        assert!(restored, "the sequence reaches its restore");
         serde_json::to_string(&trace).unwrap()
     };
     if std::env::var_os(CHILD).is_some() {
-        println!("metered_prefix_child_v1 {}", sequence());
+        println!("{}{}", MARKER, sequence());
         return;
     }
     // This process has validated other copies and filled its memos first.
@@ -790,9 +1173,10 @@ fn metered_charges_repeat_in_a_separate_process() {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
+    // libtest writes the test's name on the same line before its output.
     let child = stdout
         .lines()
-        .find_map(|line| line.strip_prefix("metered_prefix_child_v1 "))
+        .find_map(|line| line.find(MARKER).map(|at| &line[at + MARKER.len()..]))
         .unwrap_or_else(|| panic!("child output: {stdout}"));
     assert_eq!(child, here);
 }
