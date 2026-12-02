@@ -201,6 +201,10 @@ struct VisitV1 {
     menu: String,
     /// `menu_sha256_v1` of the visited menu.
     menu_sha256: String,
+    /// The decision's physical decision id, substep index and count.
+    physical_decision_id: u64,
+    substep_index: u32,
+    substep_count: u32,
     outcome: OutcomeV1,
     /// The predecessor outcome: the FlatV4-generation encode outside the V9
     /// scope (design v8 B3, B7).
@@ -296,10 +300,16 @@ impl RunV1 {
         let menu_sha256 = menu_sha256_v1(&menu);
         let predecessor = predecessor_v1(&self.session);
         let stack_targets = s_visit_v1(&self.session, &menu);
+        let substeps: Vec<u32> = self
+            .answers
+            .iter()
+            .filter(|(physical, _)| *physical == d.physical_decision_id)
+            .map(|(_, index)| *index)
+            .collect();
         if outcome == OutcomeV1::Encodes && predecessor != OutcomeV1::Encodes {
             // Design v8 B21: a decision only FlatV9 admits.
             if let Some(detail) =
-                invariance_breaks_v1(&self.session, digest.as_deref(), stack_targets)
+                invariance_breaks_v1(&self.session, digest.as_deref(), stack_targets, &substeps)
             {
                 self.invariance.push((d.step, detail));
             }
@@ -324,6 +334,7 @@ impl RunV1 {
                     &self.session,
                     &format!("{}/{}/step-{}", self.label, seat, d.step),
                     stack_targets,
+                    &substeps,
                 ));
             }
             (String::new(), export)
@@ -348,18 +359,15 @@ impl RunV1 {
         };
         let rebuilt = rebuilt_scorers_v1(self.state());
         let corpus_state = b3_corpus_dir_v1().map(|_| self.state().clone());
-        let substeps = self
-            .answers
-            .iter()
-            .filter(|(physical, _)| *physical == d.physical_decision_id)
-            .map(|(_, index)| *index)
-            .collect();
         self.visits.push(VisitV1 {
             step: d.step,
             substeps,
             seat,
             menu: label,
             menu_sha256,
+            physical_decision_id: d.physical_decision_id,
+            substep_index: d.substep_index,
+            substep_count: d.substep_count,
             outcome,
             predecessor,
             stack_targets,
@@ -720,6 +728,9 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
                 .map(|visit| {
                     serde_json::json!({
                         "step": visit.step,
+                        "physical_decision_id": visit.physical_decision_id,
+                        "substep_index": visit.substep_index,
+                        "substep_count": visit.substep_count,
                         "seat": visit.seat,
                         "menu": visit.menu,
                         "menu_sha256": visit.menu_sha256,
@@ -728,10 +739,16 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
                     })
                 })
                 .collect();
+            // Every run plays a Cube session with engine windows
+            // (`RunV1::new`, `recorded_template_v1`).
             std::fs::write(
                 dir.join(format!("{}.json", run.label)),
-                serde_json::to_vec(&serde_json::json!({"label": run.label, "visits": visits}))
-                    .unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "label": run.label,
+                    "session": "cube-engine-windows-fixture",
+                    "visits": visits,
+                }))
+                .unwrap(),
             )
             .unwrap();
         }
@@ -2600,7 +2617,7 @@ fn flat_v9_b21_substitutes_staged_triggers_and_departed_targets() {
             let (tensor, pairs) = encode_v1(&session).unwrap();
             let digest = tensor_digest_v1(&tensor, &pairs);
             assert_eq!(
-                invariance_breaks_v1(&session, Some(&digest), parity_s_v1(&session)),
+                invariance_breaks_v1(&session, Some(&digest), parity_s_v1(&session), &[]),
                 None,
                 "{kind}"
             );
@@ -2659,7 +2676,8 @@ fn assert_encodes_v1(label: &str, session: &FastActorSessionV1) {
             // B21 holds at every admitted state, the family P cases included.
             let stack_targets = parity_s_v1(session);
             let digest = tensor_digest_v1(&tensor, &pairs);
-            if let Some(failure) = invariance_breaks_v1(session, Some(&digest), stack_targets) {
+            if let Some(failure) = invariance_breaks_v1(session, Some(&digest), stack_targets, &[])
+            {
                 panic!("{label}: B21: {failure}");
             }
         }
@@ -2759,7 +2777,7 @@ fn flat_v9_coverage_cases_for_python() {
             // B21's renumbered and substituted decisions of an admitted case
             // (the staged triggers above a stack target among them).
             if predecessor_v1(&session) != OutcomeV1::Encodes {
-                encoded.extend(b21_exports_v1(&session, &label, parity_s_v1(&session)));
+                encoded.extend(b21_exports_v1(&session, &label, parity_s_v1(&session), &[]));
             }
         }
         let runs = [
@@ -3333,6 +3351,46 @@ fn imported_session_v1(
     session.rebuilt_with_state_v1(state, &ids)
 }
 
+/// Replays `substeps` on `session`'s live decision, each answer an earlier
+/// substep of the first decision's physical decision.
+fn replay_substeps_v1(session: &mut FastActorSessionV1, substeps: &[u32]) -> Result<(), String> {
+    let crate::rl_session::FastActorResponseV1::Decision(first) = session.current_response() else {
+        return Err("the rebuilt session has no decision".into());
+    };
+    let physical = first.physical_decision_id;
+    for &index in substeps {
+        let d = decision_v1(session);
+        session
+            .step(d.episode_id, d.step, index)
+            .map_err(|error| format!("replaying row {index}: {error:?}"))?;
+        let crate::rl_session::FastActorResponseV1::Decision(next) = session.current_response()
+        else {
+            return Err("the replay ended the decision".into());
+        };
+        if next.physical_decision_id != physical {
+            return Err("the replay left its physical decision".into());
+        }
+    }
+    Ok(())
+}
+
+/// `state` rebuilt as `session`'s decision (`imported_session_v1`, renamed
+/// by `objects`), then `substeps` replayed within its physical decision. A
+/// partially selected trigger order or combat inclusion prefix lives in the
+/// session surface, which a rebuild from a state does not carry, so every
+/// B21 rebuild replays the live decision's earlier substeps to reach the
+/// same decision (round-4 delta review, finding 1).
+fn rebuilt_at_v1(
+    session: &FastActorSessionV1,
+    state: GameState,
+    objects: &[u32],
+    substeps: &[u32],
+) -> Result<FastActorSessionV1, String> {
+    let mut rebuilt = imported_session_v1(session, state, objects);
+    replay_substeps_v1(&mut rebuilt, substeps)?;
+    Ok(rebuilt)
+}
+
 /// `session`'s live decision under a renumbering (see `renumbering_v1`).
 fn relabeled_session_v1(
     session: &FastActorSessionV1,
@@ -3681,6 +3739,7 @@ fn b21_exports_v1(
     session: &FastActorSessionV1,
     label: &str,
     stack_targets: bool,
+    substeps: &[u32],
 ) -> Vec<serde_json::Value> {
     let admitted = |mut value: serde_json::Value| {
         value["admitted"] = serde_json::Value::Bool(true);
@@ -3689,16 +3748,22 @@ fn b21_exports_v1(
     let mut out = Vec::new();
     for seed in RENUMBERING_SEEDS_V1 {
         let (objects, stack_items) = renumbering_v1(session.game_state(), seed);
-        let renumbered = relabeled_session_v1(session, &objects, &stack_items);
-        out.extend(case_export_v1(&renumbered, format!("{label}/renumbered-{seed}")).map(admitted));
+        let state = relabeled_state_v1(session.game_state(), &objects, &stack_items);
+        if let Ok(renumbered) = rebuilt_at_v1(session, state, &objects, substeps) {
+            out.extend(
+                case_export_v1(&renumbered, format!("{label}/renumbered-{seed}")).map(admitted),
+            );
+        }
     }
     if stack_targets {
         let (identity, _) = renumbering_v1(session.game_state(), 0);
         for (index, (_, state)) in substitutions_v1(session).into_iter().enumerate() {
-            let substituted = imported_session_v1(session, state, &identity);
-            out.extend(
-                case_export_v1(&substituted, format!("{label}/substitution-{index}")).map(admitted),
-            );
+            if let Ok(substituted) = rebuilt_at_v1(session, state, &identity, substeps) {
+                out.extend(
+                    case_export_v1(&substituted, format!("{label}/substitution-{index}"))
+                        .map(admitted),
+                );
+            }
         }
     }
     out
@@ -3708,19 +3773,23 @@ fn b21_exports_v1(
 /// the decision rebuilt unchanged gives the live tensors, and every
 /// renumbering (arena ids and, out of order, stack-item ids) and, on a
 /// decision with a stack-item target, every hidden-source substitution gives
-/// byte-identical tensors and pairing. Every rebuilt side must encode.
-/// Returns the first failure.
+/// byte-identical tensors and pairing. Every rebuilt side must encode. Each
+/// rebuild replays `substeps`, the answers given earlier within the
+/// decision's physical decision (`rebuilt_at_v1`). Returns the first
+/// failure.
 fn invariance_breaks_v1(
     session: &FastActorSessionV1,
     live: Option<&str>,
     stack_targets: bool,
+    substeps: &[u32],
 ) -> Option<String> {
     let (identity, _) = renumbering_v1(session.game_state(), 0);
-    let base = match imported_digest_v1(&relabeled_session_v1(
-        session,
-        &identity,
-        &std::collections::BTreeMap::new(),
-    )) {
+    let renumbered = |objects: &[u32], stack_items: &std::collections::BTreeMap<u64, u64>| {
+        let state = relabeled_state_v1(session.game_state(), objects, stack_items);
+        rebuilt_at_v1(session, state, objects, substeps)
+            .and_then(|rebuilt| imported_digest_v1(&rebuilt))
+    };
+    let base = match renumbered(&identity, &std::collections::BTreeMap::new()) {
         Ok(digest) => digest,
         Err(error) => return Some(format!("the unchanged rebuild: {error}")),
     };
@@ -3731,7 +3800,7 @@ fn invariance_breaks_v1(
     }
     for seed in RENUMBERING_SEEDS_V1 {
         let (objects, stack_items) = renumbering_v1(session.game_state(), seed);
-        match imported_digest_v1(&relabeled_session_v1(session, &objects, &stack_items)) {
+        match renumbered(&objects, &stack_items) {
             Ok(digest) if digest == base => {}
             Ok(digest) => return Some(format!("seed {seed}: {base} vs {digest}")),
             Err(error) => return Some(format!("seed {seed}: {error}")),
@@ -3739,7 +3808,9 @@ fn invariance_breaks_v1(
     }
     if stack_targets {
         for (what, state) in substitutions_v1(session) {
-            match imported_digest_v1(&imported_session_v1(session, state, &identity)) {
+            match rebuilt_at_v1(session, state, &identity, substeps)
+                .and_then(|rebuilt| imported_digest_v1(&rebuilt))
+            {
                 Ok(digest) if digest == base => {}
                 Ok(digest) => return Some(format!("{what}: {base} vs {digest}")),
                 Err(error) => return Some(format!("{what}: {error}")),
@@ -3749,54 +3820,82 @@ fn invariance_breaks_v1(
     None
 }
 
-/// `MTG_KERNEL_FLAT_V9_B21_STATES_DIR`: B21 on recorded decisions, such as
-/// the unscored rehearsal's (design v8 B21, B36). Each file holds visited
-/// decisions in the B3 corpus form (`{"label", "visits": [{"step", "state",
-/// "substeps", "menu_sha256", "menu"}]}`): the state at the decision;
-/// `substeps`, the answers given earlier within the decision's physical
-/// decision (a partially selected trigger order, a combat inclusion prefix;
-/// empty at its first substep); `menu_sha256`, `menu_sha256_v1` of the
-/// decision's menu; and `menu`, an optional label. Each decision is rebuilt
-/// as a Cube session from its state through B21's rebuild path and its
-/// substeps are replayed within one physical decision, which restores the
-/// session surface, so the reached menu must be exactly the recorded one.
-/// Every decision only FlatV9 admits is then checked like a fixture's. An
-/// unreadable record, a missing or undecodable field, a decision that does
-/// not rebuild, a replay that leaves its physical decision, a different menu
-/// and a FlatV9 refusal each fail the test, as do fewer checked decisions
-/// than `MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED` (default 1). With
-/// `MTG_KERNEL_FLAT_V9_B21_EXPORT_OUT` set, every checked decision and its
-/// transformations are written there for the Python reference, whose parity
-/// test reads that file standalone. Nothing runs without the directory.
-#[test]
-fn flat_v9_b21_on_recorded_states() {
+/// What `read_recorded_states_v1` found in a directory of records.
+struct RecordedReportV1 {
+    /// The records and visits read.
+    records: usize,
+    visits: usize,
+    /// The visits only FlatV9 admits, each checked like a fixture's
+    /// decision, and the base successes, rebuilt and replayed to their menu.
+    checked: usize,
+    base_successes: usize,
+    failures: Vec<String>,
+    /// Every checked decision and its transformations, for Python.
+    exports: Vec<serde_json::Value>,
+}
+
+/// The template a record's decisions rebuild from, by its session kind: the
+/// fixtures' Cube sessions with engine windows (`cube-engine-windows-fixture`,
+/// every `RunV1`) or with the staged trigger order of a large group
+/// (`cube-limited40-fixture`, as every real Cube session sets it).
+fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
+    match kind {
+        "cube-engine-windows-fixture" => Some(
+            FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(ready_v1(PlayerId::P0)),
+        ),
+        "cube-limited40-fixture" => Some(FastActorSessionV1::from_cube_v1_limited40_fixture_state(
+            ready_v1(PlayerId::P0),
+        )),
+        _ => None,
+    }
+}
+
+/// B21 on the recorded decisions in `dir`, such as the unscored rehearsal's
+/// (design v8 B21, B36). Each `*.json` file is one record in the B3 corpus
+/// form the action-coverage fixtures write
+/// (`MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR`): `{"label", "session", "visits":
+/// [...]}`. `session` names the session settings its game was played under
+/// (`recorded_template_v1`). Each visit holds `step`, the state at the
+/// decision, the answers given earlier within its physical decision
+/// (`substeps`: a partially selected trigger order or a combat inclusion
+/// prefix, empty at its first substep), `substep_index` and `menu_sha256_v1`
+/// of its menu.
+///
+/// Each visit is rebuilt from its state through B21's rebuild path with its
+/// record's session settings, and its substeps are replayed within one
+/// physical decision (`rebuilt_at_v1`), which restores the session surface.
+/// The reached decision must have the recorded substep index and exactly the
+/// recorded menu. Every decision only FlatV9 admits is then checked like a
+/// fixture's, its rebuilds carrying the same substeps. A failure is any
+/// unreadable record, an unknown session kind, a missing or undecodable
+/// field, a decision that does not rebuild, a replay that leaves its
+/// physical decision, another substep index or menu, and a FlatV9 refusal.
+fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
     use serde_json::Value;
-    let Some(dir) = std::env::var_os("MTG_KERNEL_FLAT_V9_B21_STATES_DIR") else {
-        return;
+    let mut report = RecordedReportV1 {
+        records: 0,
+        visits: 0,
+        checked: 0,
+        base_successes: 0,
+        failures: Vec::new(),
+        exports: Vec::new(),
     };
-    let minimum: usize = std::env::var("MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED")
-        .map(|text| {
-            text.parse()
-                .expect("MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED is a count")
-        })
-        .unwrap_or(1);
-    assert!(
-        minimum > 0,
-        "the minimum count of checked decisions is positive"
-    );
-    let mut paths: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
+    let mut paths: Vec<_> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect(),
+        Err(error) => {
+            report.failures.push(format!("{dir:?}: {error}"));
+            return report;
+        }
+    };
     paths.sort();
-    assert!(!paths.is_empty(), "no recorded decisions in {dir:?}");
-    // Every decision rebuilds through B21's own path (which also resumes a
-    // pending entry checkpoint), from a template with the Cube settings.
-    let template =
-        FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(ready_v1(PlayerId::P0));
-    let (mut checked, mut base_successes) = (0_usize, 0_usize);
-    let (mut failures, mut exports) = (Vec::new(), Vec::new());
+    if paths.is_empty() {
+        report
+            .failures
+            .push(format!("no recorded decisions in {dir:?}"));
+    }
     for path in paths {
         let record: Value = match std::fs::read(&path)
             .map_err(|error| error.to_string())
@@ -3804,36 +3903,46 @@ fn flat_v9_b21_on_recorded_states() {
         {
             Ok(record) => record,
             Err(error) => {
-                failures.push(format!("{path:?}: unreadable record: {error}"));
+                report
+                    .failures
+                    .push(format!("{path:?}: unreadable record: {error}"));
                 continue;
             }
         };
+        report.records += 1;
         let label = record["label"].as_str().unwrap_or("recorded").to_owned();
+        // Every decision rebuilds through B21's own path (which also resumes
+        // a pending entry checkpoint), from a template with its game's
+        // session settings.
+        let Some(template) = record["session"].as_str().and_then(recorded_template_v1) else {
+            report.failures.push(format!(
+                "{label}: unknown session kind {}",
+                record["session"]
+            ));
+            continue;
+        };
         let Some(visits) = record["visits"].as_array() else {
-            failures.push(format!("{label}: no visits"));
+            report.failures.push(format!("{label}: no visits"));
             continue;
         };
         for visit in visits {
+            report.visits += 1;
             let step = &visit["step"];
             let at = format!("{label} step {step}");
             let state = match serde_json::from_value::<GameState>(visit["state"].clone()) {
                 Ok(state) => state,
                 Err(error) => {
-                    failures.push(format!("{at}: undecodable state: {error}"));
+                    report
+                        .failures
+                        .push(format!("{at}: undecodable state: {error}"));
                     continue;
                 }
             };
             let Some(recorded_menu) = visit.get("menu_sha256").and_then(Value::as_str) else {
-                failures.push(format!("{at}: no menu digest"));
+                report.failures.push(format!("{at}: no menu digest"));
                 continue;
             };
-            let identity: Vec<u32> = (0..u32::try_from(state.objects.len()).unwrap()).collect();
-            let mut session = imported_session_v1(&template, state, &identity);
             let substeps: Vec<u32> = match visit.get("substeps") {
-                None | Some(Value::Null) => {
-                    failures.push(format!("{at}: no substeps"));
-                    continue;
-                }
                 Some(Value::Array(items)) => {
                     match items
                         .iter()
@@ -3842,55 +3951,51 @@ fn flat_v9_b21_on_recorded_states() {
                     {
                         Some(substeps) => substeps,
                         None => {
-                            failures.push(format!("{at}: undecodable substeps"));
+                            report.failures.push(format!("{at}: undecodable substeps"));
                             continue;
                         }
                     }
                 }
+                None | Some(Value::Null) => {
+                    report.failures.push(format!("{at}: no substeps"));
+                    continue;
+                }
                 Some(other) => {
-                    failures.push(format!("{at}: undecodable substeps {other}"));
+                    report
+                        .failures
+                        .push(format!("{at}: undecodable substeps {other}"));
                     continue;
                 }
             };
-            // The replay stays within the rebuilt decision's physical
-            // decision: each answer is an earlier substep of it.
-            let crate::rl_session::FastActorResponseV1::Decision(first) =
-                session.current_response()
-            else {
-                failures.push(format!("{at}: the rebuilt session has no decision"));
-                continue;
+            let identity: Vec<u32> = (0..u32::try_from(state.objects.len()).unwrap()).collect();
+            let session = match rebuilt_at_v1(&template, state, &identity, &substeps) {
+                Ok(session) => session,
+                Err(error) => {
+                    report.failures.push(format!("{at}: {error}"));
+                    continue;
+                }
             };
-            let physical = first.physical_decision_id;
-            let mut replayed = true;
-            for index in substeps {
-                let d = decision_v1(&session);
-                if let Err(error) = session.step(d.episode_id, d.step, index) {
-                    failures.push(format!("{at}: replaying row {index}: {error:?}"));
-                    replayed = false;
-                    break;
-                }
-                let crate::rl_session::FastActorResponseV1::Decision(next) =
-                    session.current_response()
-                else {
-                    failures.push(format!("{at}: the replay ended the decision"));
-                    replayed = false;
-                    break;
-                };
-                if next.physical_decision_id != physical {
-                    failures.push(format!("{at}: the replay left its physical decision"));
-                    replayed = false;
-                    break;
-                }
-            }
-            if !replayed {
+            let reached = decision_v1(&session).substep_index;
+            if usize::try_from(reached).ok() != Some(substeps.len())
+                || visit
+                    .get("substep_index")
+                    .is_some_and(|index| index.as_u64() != Some(u64::from(reached)))
+            {
+                report.failures.push(format!(
+                    "{at}: the replay reached substep {reached}, recorded {} after {} answers",
+                    visit["substep_index"],
+                    substeps.len()
+                ));
                 continue;
             }
             let Some(menu) = session.diagnostic_current_action_semantics() else {
-                failures.push(format!("{at}: the rebuilt decision has no menu"));
+                report
+                    .failures
+                    .push(format!("{at}: the rebuilt decision has no menu"));
                 continue;
             };
             if menu_sha256_v1(&menu) != recorded_menu {
-                failures.push(format!(
+                report.failures.push(format!(
                     "{at}: the rebuilt menu ({}) is not the recorded one ({})",
                     menu_label_v1(&menu),
                     visit["menu"]
@@ -3899,39 +4004,86 @@ fn flat_v9_b21_on_recorded_states() {
             }
             if predecessor_v1(&session) == OutcomeV1::Encodes {
                 // Not a decision A4 admits: outside B21.
-                base_successes += 1;
+                report.base_successes += 1;
                 continue;
             }
             let (tensor, pairs) = match encode_v1(&session) {
                 Ok(encoded) => encoded,
                 Err(outcome) => {
-                    failures.push(format!("{at}: FlatV9 refuses it: {outcome:?}"));
+                    report
+                        .failures
+                        .push(format!("{at}: FlatV9 refuses it: {outcome:?}"));
                     continue;
                 }
             };
             let stack_targets = s_visit_v1(&session, &menu);
             let digest = tensor_digest_v1(&tensor, &pairs);
-            checked += 1;
-            if let Some(failure) = invariance_breaks_v1(&session, Some(&digest), stack_targets) {
-                failures.push(format!("{at}: {failure}"));
+            report.checked += 1;
+            if let Some(failure) =
+                invariance_breaks_v1(&session, Some(&digest), stack_targets, &substeps)
+            {
+                report.failures.push(format!("{at}: {failure}"));
             }
             let case_label = format!("{label}/step-{step}");
-            exports.extend(
+            report.exports.extend(
                 case_export_v1(&session, case_label.clone()).map(|mut value| {
                     value["admitted"] = Value::Bool(true);
                     value
                 }),
             );
-            exports.extend(b21_exports_v1(&session, &case_label, stack_targets));
+            report.exports.extend(b21_exports_v1(
+                &session,
+                &case_label,
+                stack_targets,
+                &substeps,
+            ));
         }
     }
+    report
+}
+
+/// `MTG_KERNEL_FLAT_V9_B21_STATES_DIR`: B21 on the recorded decisions there
+/// (`read_recorded_states_v1`). The test fails on any failure the reader
+/// finds and on fewer checked decisions than
+/// `MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED` (default 1). With
+/// `MTG_KERNEL_FLAT_V9_B21_EXPORT_OUT` set, every checked decision and its
+/// transformations are written there for the Python reference, whose parity
+/// test reads that file standalone. It reports the counts on one line.
+/// Nothing runs without the directory.
+#[test]
+fn flat_v9_b21_on_recorded_states() {
+    let Some(dir) = std::env::var_os("MTG_KERNEL_FLAT_V9_B21_STATES_DIR") else {
+        return;
+    };
+    let count = |name: &str| {
+        std::env::var(name).ok().map(|text| {
+            text.parse::<usize>()
+                .unwrap_or_else(|_| panic!("{name} is a count"))
+        })
+    };
+    let minimum = count("MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED").unwrap_or(1);
+    assert!(
+        minimum > 0,
+        "the minimum count of checked decisions is positive"
+    );
+    let report = read_recorded_states_v1(std::path::Path::new(&dir));
+    eprintln!(
+        "B21 read {} recorded visits in {} records: {} checked, {} base successes",
+        report.visits, report.records, report.checked, report.base_successes
+    );
+    assert_eq!(report.failures, Vec::<String>::new());
+    assert!(
+        report.checked >= minimum,
+        "B21 checked {} recorded admitted decisions, fewer than the minimum {minimum}",
+        report.checked
+    );
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_B21_EXPORT_OUT") {
         std::fs::write(
             path,
             serde_json::to_vec(&serde_json::json!({
                 "schema": "flat-policy-v9-b21-recorded-cases-1",
                 "feature_contract_digest": crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
-                "encoded": exports,
+                "encoded": report.exports,
                 "refused": [],
                 "frozen_reference": [],
             }))
@@ -3939,14 +4091,99 @@ fn flat_v9_b21_on_recorded_states() {
         )
         .unwrap();
     }
-    eprintln!(
-        "B21 checked {checked} recorded admitted decisions ({base_successes} base successes)"
-    );
-    assert_eq!(failures, Vec::<String>::new());
-    assert!(
-        checked >= minimum,
-        "B21 checked {checked} recorded admitted decisions, fewer than the minimum {minimum}"
-    );
+}
+
+/// A record in the B3 corpus form of `visits`, played under `kind`.
+fn recorded_record_v1(label: &str, kind: &str, visits: &[serde_json::Value]) -> serde_json::Value {
+    serde_json::json!({
+        "label": label,
+        "session": kind,
+        "visits": visits,
+        "visit_count": visits.len(),
+        "end": {"status": "fixture", "refusal": null, "error": null},
+    })
+}
+
+/// The corpus form of `session`'s live decision as the `index`th visit,
+/// reached after `substeps` within its physical decision.
+fn recorded_visit_v1(
+    session: &FastActorSessionV1,
+    index: usize,
+    substeps: &[u32],
+) -> serde_json::Value {
+    let d = decision_v1(session);
+    let menu = session.diagnostic_current_action_semantics().unwrap();
+    serde_json::json!({
+        "index": index,
+        "step": d.step,
+        "physical_decision_id": d.physical_decision_id,
+        "substep_index": d.substep_index,
+        "substep_count": d.substep_count,
+        "menu": menu_label_v1(&menu),
+        "menu_sha256": menu_sha256_v1(&menu),
+        "substeps": substeps,
+        "state": session.game_state(),
+    })
+}
+
+/// Round-4 delta review, finding 1: a partially selected trigger order
+/// survives B21's rebuilds and the recorded-state reader. On the staged
+/// order of eighteen triggers above an S stack (a limited40 session), after
+/// one and after two selected triggers, B21 holds with every rebuild (the
+/// unchanged one, each renumbering, each substitution) replaying the
+/// selected prefix, while without the prefix the unchanged rebuild is
+/// another decision. A record of those decisions reads back with its exact
+/// menus under its own session kind; under the engine-windows template the
+/// order never opens, so every visit fails.
+#[test]
+fn flat_v9_b21_restores_a_partial_trigger_order() {
+    let root = std::env::temp_dir().join(format!(
+        "mtg-kernel-flat-v9-b21-order-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    for actor in SEATS {
+        let mut session = staged_hidden_sources_above_a_stack_target_v1(actor);
+        let mut substeps = Vec::new();
+        let mut visits = Vec::new();
+        for _ in 0..2 {
+            let d = decision_v1(&session);
+            session.step(d.episode_id, d.step, 0).unwrap();
+            substeps.push(0);
+            let now = decision_v1(&session);
+            assert_eq!(now.physical_decision_id, d.physical_decision_id);
+            assert_eq!(usize::try_from(now.substep_index).unwrap(), substeps.len());
+            assert_ne!(predecessor_v1(&session), OutcomeV1::Encodes);
+            let (tensor, pairs) = encode_v1(&session).unwrap();
+            let digest = tensor_digest_v1(&tensor, &pairs);
+            assert_eq!(
+                invariance_breaks_v1(&session, Some(&digest), true, &substeps),
+                None
+            );
+            assert!(invariance_breaks_v1(&session, Some(&digest), true, &[]).is_some());
+            visits.push(recorded_visit_v1(&session, visits.len(), &substeps));
+        }
+        for (dir, kind) in [
+            ("limited40", "cube-limited40-fixture"),
+            ("engine-windows", "cube-engine-windows-fixture"),
+        ] {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let label = label_v1("partial-order", actor);
+            std::fs::write(
+                dir.join(format!("{label}.json")),
+                serde_json::to_vec(&recorded_record_v1(&label, kind, &visits)).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    let report = read_recorded_states_v1(&root.join("limited40"));
+    assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!((report.visits, report.checked), (4, 4));
+    let report = read_recorded_states_v1(&root.join("engine-windows"));
+    assert_eq!(report.failures.len(), 4, "{:?}", report.failures);
+    assert_eq!(report.checked, 0);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Checks B21 at every decision `runs` visited that only FlatV9 admits, and
