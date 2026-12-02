@@ -1699,12 +1699,6 @@ pub(crate) mod test_support_v1 {
             let mut state = self.lock_v1();
             self.audit_v1(&mut state, "test");
         }
-
-        /// The expectation the current phase gives a role and batch.
-        pub(crate) fn mask_now_v1(&self, role: RoleV1, batch: Option<usize>) -> CpuSetV1 {
-            let phase = self.lock_v1().phase;
-            self.mask_for_v1(phase, role, batch)
-        }
     }
 
     /// A controller for tests: the kernel's calls on 64-bit Linux, with G the
@@ -1801,14 +1795,6 @@ pub(crate) mod test_support_v1 {
                     (actual != entry.expected).then_some((*tid, entry.expected, actual))
                 })
                 .collect()
-        }
-
-        /// The thread the attached run attached from.
-        pub(crate) fn run_thread_v1(&self, generation: u64) -> Option<i32> {
-            self.history_v1()
-                .into_iter()
-                .find(|event| event.kind == "attach" && event.generation == Some(generation))
-                .and_then(|event| event.tid)
         }
     }
 
