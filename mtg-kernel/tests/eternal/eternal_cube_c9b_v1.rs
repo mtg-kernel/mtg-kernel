@@ -1733,10 +1733,7 @@ fn later_oko_removes_screams_artifact_and_toy_from_a_crewed_manifest() {
     assert_elk_types(&restored);
 }
 
-#[test]
-fn bladewheel_chariot_animation_yields_to_oko_in_sacrifice_history() {
-    use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
-
+fn animated_bladewheel_chariot() -> (GameState, ObjectId) {
     let mut state = plains();
     let chariot = put(&mut state, P0, "Spring-Loaded Sawblades", Zone::Battlefield);
     let material = put(&mut state, P0, "Smuggler's Copter", Zone::Battlefield);
@@ -1763,7 +1760,28 @@ fn bladewheel_chariot_animation_yields_to_oko_in_sacrifice_history() {
     assert!(state.objects.get(second).tapped);
     assert!(engine::object_has_type(&state, chariot, CardType::Artifact));
     assert!(engine::object_has_type(&state, chariot, CardType::Creature));
+    (state, chariot)
+}
 
+#[test]
+fn dress_down_suppresses_crew_on_chariot_animated_by_artifacts() {
+    let (mut state, chariot) = animated_bladewheel_chariot();
+    put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    assert!(activatable(&mut state, chariot, 1));
+    let dress = put(&mut state, P1, "Dress Down", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::U], 1);
+    act(&mut state, Action::Pass);
+    cast(&mut state, dress, &[]);
+    settled(&mut state);
+    assert!(engine::object_has_type(&state, chariot, CardType::Creature));
+    assert!(!activatable(&mut state, chariot, 1));
+}
+
+#[test]
+fn bladewheel_chariot_animation_yields_to_oko_in_sacrifice_history() {
+    use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
+
+    let (mut state, chariot) = animated_bladewheel_chariot();
     enchant_with_scream(&mut state, chariot);
     assert!(engine::has_effective_subtype(&state, chariot, Subtype::Toy));
     oko_makes_elk(&mut state, chariot);
@@ -1870,7 +1888,7 @@ fn main_era_swift_crew_state() -> (GameState, ObjectId) {
 }
 
 #[test]
-fn restore_uses_main_era_swift_timestamp_and_keeps_scream_order_after_cleanup() {
+fn restore_uses_main_era_swift_timestamp_and_keeps_scream_order_through_phased_cleanup() {
     let (state, host) = main_era_swift_crew_state();
     let saved = serde_json::to_vec(&state).unwrap();
     let mut restored = serde_json::from_slice::<GameState>(&saved).unwrap();
@@ -1880,7 +1898,15 @@ fn restore_uses_main_era_swift_timestamp_and_keeps_scream_order_after_cleanup() 
 
     let scream = enchant_with_scream(&mut restored, host);
     oko_makes_elk(&mut restored, host);
+    let gates = put(&mut restored, P0, "Talon Gates of Madara", Zone::Hand);
+    pool(&mut restored, P0, &[], 4);
+    activate(&mut restored, gates, 0, &[]);
+    settle_choosing(&mut restored, host);
+    assert!(mtg_kernel::state::object_is_phased_out(&restored, host));
+    assert!(mtg_kernel::state::object_is_phased_out(&restored, scream));
     pass_to_player_main1(&mut restored, P1);
+    assert!(mtg_kernel::state::object_is_phased_out(&restored, host));
+    pass_to_player_main1(&mut restored, P0);
     assert!(restored
         .eternal_v1
         .as_ref()
@@ -1889,6 +1915,7 @@ fn restore_uses_main_era_swift_timestamp_and_keeps_scream_order_after_cleanup() 
         .crewed_after_reconfig
         .is_empty());
     assert_eq!(zone(&restored, scream), Zone::Battlefield);
+    assert_eq!(zone(&restored, host), Zone::Battlefield);
     assert!(!engine::object_has_type(
         &restored,
         host,
@@ -1899,6 +1926,34 @@ fn restore_uses_main_era_swift_timestamp_and_keeps_scream_order_after_cleanup() 
         host,
         Subtype::Toy
     ));
+}
+
+#[test]
+fn restore_accepts_current_and_legacy_crew_timestamps_while_phased_out() {
+    for (mut state, host) in [crewed_copter_state(), main_era_swift_crew_state()] {
+        let charm = put(&mut state, P0, "Vision Charm", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U], 0);
+        cast_mode(&mut state, charm, 2, &[Target::Object(host)]);
+        settled(&mut state);
+        assert!(mtg_kernel::state::object_is_phased_out(&state, host));
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let restored = serde_json::from_slice::<GameState>(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+        assert!(mtg_kernel::state::object_is_phased_out(&restored, host));
+
+        state
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .e5a
+            .phased_out
+            .retain(|record| record.object.object != host);
+        let error =
+            serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("requires a live crewed battlefield incarnation"));
+    }
 }
 
 #[test]

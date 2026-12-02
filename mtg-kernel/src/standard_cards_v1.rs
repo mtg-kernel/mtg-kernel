@@ -6527,6 +6527,15 @@ pub(crate) fn is_crewed_creature(state: &GameState, object: ObjectId) -> bool {
     })
 }
 
+/// A Crew entry can remain on a phased-out incarnation until cleanup.
+pub(crate) fn has_crew_entry(state: &GameState, link: crate::state::ObjectLinkV4) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard
+            .crewed_creatures
+            .contains(&(link.object, link.zone_change_count))
+    })
+}
+
 pub(crate) fn has_resolved_crew_animation(state: &GameState, object: ObjectId) -> bool {
     state
         .objects
@@ -6565,17 +6574,21 @@ pub fn crew_animation() -> EffectOp {
     EffectOp::StandardV1(StandardOpV1::SourceBecomesArtifactCreatureUntilEndOfTurn)
 }
 pub(crate) fn cleanup(state: &mut GameState) {
-    if let Some(standard) = state.standard_v1.as_mut() {
+    if let Some(standard) = state.standard_v1.as_ref() {
         // Main-era saves can carry a live animation without the durable flag.
         for &(id, generation) in &standard.crewed_creatures {
-            if state.objects.try_get(id).is_some_and(|object| {
-                object.zone == Zone::Battlefield
-                    && object.zone_change_count == generation
-                    && !object.v4.crew_animation_resolved
-            }) {
+            let link = crate::state::ObjectLinkV4 {
+                object: id,
+                zone_change_count: generation,
+            };
+            if crate::state::battlefield_incarnation_holds(state, link)
+                && !state.objects.get(id).v4.crew_animation_resolved
+            {
                 state.objects.get_mut(id).v4.crew_animation_resolved = true;
             }
         }
+    }
+    if let Some(standard) = state.standard_v1.as_mut() {
         standard.crewed_creatures.clear();
         standard.graveyard_casts.clear();
     }

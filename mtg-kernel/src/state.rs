@@ -2976,14 +2976,15 @@ impl<'de> Deserialize<'de> for GameState {
         let state = GameStateWire::deserialize(deserializer)?;
         let validate_crew_timestamp =
             |link: ObjectLinkV4, timestamp: u64| -> Result<(), D::Error> {
-                let live = state.objects.try_get(link.object).is_some_and(|object| {
-                    object.zone_change_count == link.zone_change_count
-                        && state
+                let live = battlefield_incarnation_holds(&state, link) && {
+                    let object = state.objects.get(link.object);
+                    object.zone == Zone::Command
+                        || state
                             .players
                             .get(object.controller.index())
                             .is_some_and(|player| player.battlefield.contains(&link.object))
-                });
-                if !live || !crate::standard_cards_v1::is_crewed_creature(&state, link.object) {
+                };
+                if !live || !crate::standard_cards_v1::has_crew_entry(&state, link) {
                     return Err(serde::de::Error::custom(
                         "Crew timestamp requires a live crewed battlefield incarnation",
                     ));

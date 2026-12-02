@@ -173,6 +173,22 @@ fn crewed_face_down_source_types_follow_the_effective_type_query() {
                 engine::object_has_type(&state, source, kind)
             );
         }
+
+        // A Scream attached after Oko supplies Artifact even once Crew expires.
+        let scream = put(&mut state, "Unable to Scream");
+        state.players[0].hand.retain(|&object| object != scream);
+        state.players[0].battlefield.push(scream);
+        state.objects.get_mut(scream).zone = Zone::Battlefield;
+        let scream_generation = state.objects.get(scream).zone_change_count;
+        state
+            .attach_object_exact(scream, scream_generation, source, generation)
+            .unwrap();
+        crate::standard_cards_v1::cleanup(&mut state);
+        state.objects.get_mut(source).v4.crew_timestamp = None;
+        assert!(engine::object_has_type(&state, source, CardType::Artifact));
+        assert!(current_types(&state, source)
+            .unwrap()
+            .contains(CardType::Artifact));
     }
 }
 
