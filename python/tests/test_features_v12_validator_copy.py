@@ -3,10 +3,12 @@
 V12 owns a copy of features_v7.py's ``_validate_extensions_v7``,
 ``_validate_engine_context``, ``_validate_engine_surface_tuple`` and
 ``_validate_observation_semantics`` that differs only by the enumerated
-exceptions (a)-(f) and ruling B-F, each active only on the decisions that
-name it. On every observation without one of them, both must accept, or both
-must refuse with the same error text: the existing parity cases (when their
-exports are set), the synthetic fixtures, and a mutation corpus of each.
+exceptions (a)-(f), ruling B-F and the C/R addendum v3's (g)-(j) (B44), each
+active only on the decisions that name it. On every observation without one
+of them, both must accept, or both must refuse with the same error text: the
+existing parity cases (when their exports are set, the C/R addendum's
+fixtures among the coverage cases), the synthetic fixtures, and a mutation
+corpus of each.
 """
 from __future__ import annotations
 
@@ -46,8 +48,11 @@ def copy_outcome(base: dict) -> str:
 
 
 def relaxed_base(observation: dict) -> dict | None:
-    """The V4 observation V12 validates, or None for a pregame decision."""
+    """The V4 observation V12 validates, or None for a pregame decision.
+    V12 consumes a face-down grant before it validates (exception (i), B42),
+    so the grant is left out here too."""
     raw, _ = v12.split_extension(observation)
+    raw = {key: value for key, value in raw.items() if key != "known_face_down_cards"}
     relaxed = v12.sanitize_observation(raw)
     base, london = v12.predecessor.predecessor._split_observation(relaxed)
     return None if london is not None else base
@@ -56,9 +61,17 @@ def relaxed_base(observation: dict) -> dict | None:
 def exception_free(base: dict) -> bool:
     """No enumerated exception can apply: no PendingTrigger record (f), no
     Hand- or Library-zone triggered or nonspell record (d, e), no
-    card-selection library (c). (a), (b) and B-F need a marker, a legend
-    rule or a trigger target menu, none of which the default admission has.
+    card-selection library (c), and no unmodified inherited copy target equal
+    to a historical record's source (h). (a), (b), B-F, (g) and (j) need a
+    marker, a legend rule, a trigger target menu, B43's rewrite or a
+    copy-entry marker, none of which the default admission has; (i) is left
+    out of the base (``relaxed_base``).
     """
+    copied = base["projection"]["engine_context"]["pending_spell_copy"]
+    if (copied is not None and copied["inherited_target"]["target_kind"] == "object"
+            and any(record["source"] == copied["inherited_target"]["object"]
+                    for record in base["extensions"]["historical_public_sources"])):
+        return False
     for record in base["extensions"]["historical_public_sources"]:
         if record["context"]["kind"] == "pending_trigger":
             return False

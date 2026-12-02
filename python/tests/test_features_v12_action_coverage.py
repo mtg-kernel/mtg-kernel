@@ -18,6 +18,7 @@ case must match, and the checks that need the fixtures' own cases skip.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -56,6 +57,81 @@ V7_COEXISTENCE_REFUSALS = frozenset(
                         ("flash-image-both", (5,)), ("flash-spider-man-both", (5,)))
     for step in steps
 )
+# Base successes of the C/R addendum's runs on which Rust's base tensors and
+# the frozen reference already differ. The addendum changes nothing at a
+# base success (the B3 matrix holds their bytes), so V12 keeps the frozen
+# rows or refusal there:
+# - "relation": V7's validator refuses an ExiledBy relation whose exiler is
+#   no observed node (features_v7.py), where Rust resolves the exiler
+#   (flat_policy_v2.rs, resolve_reference): the departed Shelldock Isle
+#   named by Boseiju's target while Boseiju resolves, and the departed
+#   Tidehollow Sculler named only by its linked-exile record.
+# - "known hand order": Rust orders a known hand canonically
+#   (flat_policy_v2.rs, canonical_known_hand_cards), the frozen reference in
+#   observation order, a FlatV4 difference
+#   (rl_session/pauper_london_v1/flat_v8_tests.rs): the opponent's hand the
+#   Sculler reveals, Lightning Bolts before Tishana's Tidebinder.
+# - "target ordinal": a departed object target above stack index 0 takes
+#   Rust's ordinal, 65536 times the stack index plus the slot, and the
+#   frozen reference's running count (features_v12.py,
+#   _historical_target_ordinals, applied only to S decisions): Boseiju's
+#   target above the Isle's own ability.
+# Each "differs" case must match once its difference is applied. Any other
+# difference fails.
+RELATION_ERROR = "object relation endpoints must resolve to observed object nodes"
+BASE_DIFFERENCES = {
+    f"{name}-{seat}/actor/step-{step}": kind
+    for seat in ("p0", "p1")
+    for name, step, kind in (("cr-r1-shelldock-departed", 5, "relation"),
+                             ("cr-r1-sculler-countered", 19, "relation"),
+                             ("cr-r1-sculler-countered", 6, "known hand order"),
+                             ("cr-r1-sculler-countered", 7, "known hand order"),
+                             ("cr-r1-shelldock-departed-with-ability", 6, "target ordinal"))
+}
+
+
+def with_canonical_known_hands(case: dict) -> dict:
+    """``case`` with each known hand in Rust's canonical order: the card id's
+    decimal string, then controller and owner (the actor's opponent first),
+    then zone, ties kept in place."""
+    ordered = copy.deepcopy(case)
+    observation = ordered["observation"]
+    actor = observation["acting_player"]
+    for cards in observation["known_hand_cards"]:
+        cards.sort(key=lambda card: (str(card["stable"]["card_db_id"]), card["stable"]["controller"] == actor,
+                                     card["stable"]["owner"] == actor, card["stable"]["zone"]))
+    return ordered
+
+
+@contextlib.contextmanager
+def rust_target_ordinals():
+    """The frozen object builder with Rust's historical stack-target
+    ordinals (V12's S rule) applied to every decision."""
+    frozen = v12.frozen_v4._objects
+
+    def objects(observation: dict) -> tuple:
+        built = frozen(observation)
+        v12._historical_target_ordinals(observation, built[0], built[1], built[3])
+        return built
+
+    v12.frozen_v4._objects = objects
+    try:
+        yield
+    finally:
+        v12.frozen_v4._objects = frozen
+
+
+def explained_base_difference(case: dict, result: str) -> bool:
+    """Whether ``result`` is exactly the pinned base difference of ``case``."""
+    kind = BASE_DIFFERENCES[case["label"]]
+    if kind == "relation":
+        return result == "refuses: " + RELATION_ERROR
+    if not result.startswith("differs: "):
+        return False
+    if kind == "known hand order":
+        return outcome(with_canonical_known_hands(case)) == "matches"
+    with rust_target_ordinals():
+        return outcome(case) == "matches"
 
 
 def outcome(case: dict) -> str:
@@ -114,6 +190,7 @@ class ActionCoverageParityTests(unittest.TestCase):
                     self.assertIn(f"{name}-{seat}", labels)
         failures = []
         kept_refusals = 0
+        base_differences = 0
         for case in self.fixture["encoded"]:
             result = outcome(case)
             if result != "matches":
@@ -121,6 +198,12 @@ class ActionCoverageParityTests(unittest.TestCase):
             name = case["label"].rsplit("-", 1)[0]
             if name in UNREACHABLE:
                 continue
+            if case["label"] in BASE_DIFFERENCES:
+                # Pinned with its explanation (see BASE_DIFFERENCES).
+                self.assertEqual(case.get("admitted"), False, case["label"])
+                if explained_base_difference(case, result):
+                    base_differences += 1
+                    continue
             if case["label"] in V7_COEXISTENCE_REFUSALS:
                 # B26 keeps V7's coexistence refusal for exactly these base
                 # successes (see V7_COEXISTENCE_REFUSALS); they must still
@@ -132,9 +215,11 @@ class ActionCoverageParityTests(unittest.TestCase):
             if result != "matches":
                 failures.append((case["label"], result))
         print(f"{kept_refusals} base successes keep V7's coexistence refusal")
+        print(f"{base_differences} base successes keep a pinned base difference")
         self.assertEqual(failures, [])
         if not self.recorded:
             self.assertEqual(kept_refusals, len(V7_COEXISTENCE_REFUSALS))
+            self.assertEqual(base_differences, len(BASE_DIFFERENCES))
 
     def marked_cases(self) -> list[dict]:
         return [case for case in self.fixture["encoded"]
@@ -264,6 +349,175 @@ class ActionCoverageParityTests(unittest.TestCase):
                                        not in live for target in stack[1]["targets"]):
                 departed += 1
         self.assertGreater(departed, 0, "the departed target at stack index 1 is among the cases")
+
+    def linked_cases(self) -> list[dict]:
+        return [case for case in self.fixture["encoded"]
+                if case["observation"]["extensions"]["flat_v9"].get("departed_hideaway_links")]
+
+    def test_departed_hideaway_links_bind_exactly(self):
+        """C/R addendum v3 B40: Python drops an ExiledBy relation only when it
+        equals one pair Rust exported. A dangling link whose object is not
+        the face-down sentinel or whose exiler is not a hideaway land, a
+        relation whose hidden card is replaced by another face-down sentinel
+        (Memory Jar's), and an export naming no relation all refuse, and
+        without the export V7's dangling-endpoint refusal stands."""
+        self.fixture_only()
+        cases = self.linked_cases()
+        self.assertTrue(cases)
+        for case in cases:
+            self.assertEqual(outcome(case), "matches", case["label"])
+            link = case["observation"]["extensions"]["flat_v9"]["departed_hideaway_links"][0]
+            relations = case["observation"]["projection"]["object_relations"]
+            index = relations.index({"relation_kind": "exiled_by", **link})
+            variants = {}
+            unexported = copy.deepcopy(case)
+            del unexported["observation"]["extensions"]["flat_v9"]["departed_hideaway_links"]
+            variants["no export"] = unexported
+            not_sentinel = copy.deepcopy(case)
+            for target in (not_sentinel["observation"]["extensions"]["flat_v9"]["departed_hideaway_links"][0],
+                           not_sentinel["observation"]["projection"]["object_relations"][index]):
+                target["object"]["card_db_id"] = 1
+            variants["object not the sentinel"] = not_sentinel
+            not_hideaway = copy.deepcopy(case)
+            for target in (not_hideaway["observation"]["extensions"]["flat_v9"]["departed_hideaway_links"][0],
+                           not_hideaway["observation"]["projection"]["object_relations"][index]):
+                target["exiled_by"]["card_db_id"] = 1
+            variants["exiler not a hideaway land"] = not_hideaway
+            jar = copy.deepcopy(case)
+            relation = jar["observation"]["projection"]["object_relations"][index]
+            relation["object"] = {**relation["object"], "arena_id": relation["object"]["arena_id"] + 1000}
+            variants["another face-down card in the relation"] = jar
+            unmatched = copy.deepcopy(case)
+            del unmatched["observation"]["projection"]["object_relations"][index]
+            variants["no relation"] = unmatched
+            for name, variant in variants.items():
+                with self.subTest(case=case["label"], variant=name):
+                    self.assertTrue(outcome(variant).startswith("refuses"), outcome(variant))
+
+    def granted_cases(self) -> list[dict]:
+        """The encoded cases that carry a face-down grant, apart from the
+        pinned base differences (checked with every encoded case)."""
+        return [case for case in self.fixture["encoded"]
+                if case["observation"].get("known_face_down_cards") and case["label"] not in BASE_DIFFERENCES]
+
+    def test_face_down_grants_bind_exactly(self):
+        """C/R addendum v3 B42: every exported grant binds and matches Rust
+        bit for bit; a grant naming no live face-down reference (another
+        arena id, or another incarnation), one object granted twice, or a
+        sentinel card instead of a real one refuses."""
+        self.fixture_only()
+        cases = self.granted_cases()
+        self.assertTrue(cases)
+        for case in cases:
+            self.assertEqual(outcome(case), "matches", case["label"])
+            grant = case["observation"]["known_face_down_cards"][0]
+            variants = {}
+            dangling = copy.deepcopy(case)
+            dangling["observation"]["known_face_down_cards"][0]["object"]["arena_id"] += 1000
+            variants["no live face-down object"] = dangling
+            elsewhere = copy.deepcopy(case)
+            elsewhere["observation"]["known_face_down_cards"][0]["object"]["zone_change_count"] += 7
+            variants["another incarnation"] = elsewhere
+            twice = copy.deepcopy(case)
+            twice["observation"]["known_face_down_cards"].append(copy.deepcopy(grant))
+            variants["granted twice"] = twice
+            for sentinel_id in sorted(v12.FACE_DOWN_SENTINEL_IDS):
+                sentinel = copy.deepcopy(case)
+                sentinel["observation"]["known_face_down_cards"][0]["card_db_id"] = sentinel_id
+                variants[f"the sentinel card {sentinel_id}"] = sentinel
+            for name, variant in variants.items():
+                with self.subTest(case=case["label"], variant=name):
+                    self.assertTrue(outcome(variant).startswith("refuses"), outcome(variant))
+
+    def copy_entry_cases(self, step: str) -> list[dict]:
+        return [case for case in self.fixture["encoded"]
+                if case["observation"]["extensions"]["flat_v9"].get("copy_entry_choice", {}).get("step") == step]
+
+    def test_copy_entry_markers_bind_their_menus(self):
+        """B38, B39: every marked copy and option step matches Rust bit for
+        bit, and both meanings are among the option steps."""
+        self.fixture_only()
+        copies, options = self.copy_entry_cases("copy"), self.copy_entry_cases("option")
+        self.assertTrue(copies)
+        self.assertTrue(options)
+        self.assertEqual({case["observation"]["extensions"]["flat_v9"]["copy_entry_choice"]["meaning"]
+                          for case in options}, {"painter_color", "mox_diamond_discard"})
+        for case in copies + options:
+            self.assertEqual(outcome(case), "matches", case["label"])
+
+    def test_inconsistent_copy_entry_markers_refuse(self):
+        """B39: a marker with a wrong donor, count, entrant, actor or bound
+        refuses."""
+        self.fixture_only()
+        def altered(case: dict, change) -> dict:
+            edited = copy.deepcopy(case)
+            change(edited["observation"]["extensions"]["flat_v9"]["copy_entry_choice"], edited)
+            return edited
+
+        def other_permanent(case: dict, ref: dict) -> dict:
+            battlefield = [card["stable"] for cards in case["observation"]["projection"]["battlefield"]
+                           for card in cards]
+            return next(card for card in battlefield if card != ref)
+
+        def flip(seat: str) -> str:
+            return "p1" if seat == "p0" else "p0"
+
+        copy_case = self.copy_entry_cases("copy")[0]
+        option_case = self.copy_entry_cases("option")[0]
+        variants = {
+            "copy step, a candidate dropped": altered(
+                copy_case, lambda marker, _: marker["candidates"].pop()),
+            "copy step, a candidate repeated": altered(
+                copy_case, lambda marker, _: marker["candidates"].append(marker["candidates"][0])),
+            "copy step, another entrant": altered(
+                copy_case, lambda marker, case: marker.update(
+                    entrant=other_permanent(case, marker["entrant"]))),
+            "copy step, the other actor": altered(
+                copy_case, lambda marker, _: marker.update(actor=flip(marker["actor"]))),
+            "copy step, a bound of two targets": altered(
+                copy_case, lambda _, case: [action["semantic"].update(max_targets=2)
+                                            for action in case["legal_actions"]
+                                            if action["semantic"]["action_kind"] == "choose_effect_target"]),
+            "option step, another donor": altered(
+                option_case, lambda marker, case: marker.update(donor=other_permanent(case, marker["donor"]))),
+            "option step, one more option": altered(
+                option_case, lambda marker, _: marker.update(option_count=marker["option_count"] + 1)),
+            "option step, another entrant": altered(
+                option_case, lambda marker, case: marker.update(
+                    entrant=other_permanent(case, marker["entrant"]))),
+            "option step, the other actor": altered(
+                option_case, lambda marker, _: marker.update(actor=flip(marker["actor"]))),
+            "option step, a producer off the stack": altered(
+                option_case, lambda marker, case: marker.update(
+                    producer_stack_index=len(case["observation"]["projection"]["stack"]))),
+        }
+        for name, variant in variants.items():
+            self.assertTrue(outcome(variant).startswith("refuses: "), name)
+
+    def test_a_grant_moved_to_the_other_seat_fails_parity(self):
+        """B42: the non-looker's view edited to carry the looker's grant
+        encodes the real card where Rust's native encoding of that view shows
+        the sentinel, so it fails parity; natively no observation carries
+        another seat's grant (Rust's fixtures check each seat's views)."""
+        self.fixture_only()
+        lookers: dict[str, dict] = {}
+        for case in self.granted_cases():
+            run = case["label"].split("/")[0]
+            if run.startswith("cr-r3-manifest-attacker"):
+                lookers.setdefault(run, case)
+        self.assertTrue(lookers)
+        moved = 0
+        for case in self.fixture["encoded"]:
+            run = case["label"].split("/")[0]
+            if run not in lookers or case["observation"].get("known_face_down_cards"):
+                continue
+            grant = lookers[run]["observation"]["known_face_down_cards"][0]
+            edited = copy.deepcopy(case)
+            edited["observation"]["known_face_down_cards"] = [copy.deepcopy(grant)]
+            result = outcome(edited)
+            self.assertNotEqual(result, "matches", case["label"])
+            moved += 1
+        self.assertGreater(moved, 0)
 
     def test_the_reference_refuses_every_rust_refusal_it_can_read(self):
         unreadable = []

@@ -826,7 +826,12 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
                             run.text()
                         )
                     });
-                for field in ["interposed_effect_choice", "ward_life_payments"] {
+                for field in [
+                    "interposed_effect_choice",
+                    "ward_life_payments",
+                    "departed_hideaway_links",
+                    "copy_entry_choice",
+                ] {
                     assert!(
                         extensions
                             .get("flat_v9")
@@ -2837,7 +2842,9 @@ fn flat_v9_coverage_cases_for_python() {
             .into_iter()
             .chain(draw_step_miracle_runs_v1(actor))
             .collect();
-        for run in &runs {
+        // The C/R addendum's runs.
+        let cr_runs = cr::cr_runs_v1(actor);
+        for run in runs.iter().chain(&cr_runs) {
             for export in run.exports() {
                 if export.get("tensor").is_some() {
                     encoded.push(export);
@@ -2847,6 +2854,7 @@ fn flat_v9_coverage_cases_for_python() {
             }
         }
         checked.extend(runs);
+        checked.extend(cr_runs);
     }
     // The export is written first, so a failure below still leaves the
     // Python reference its cases.
@@ -3280,6 +3288,7 @@ fn relabeled_tagged_state_v1(
     }
     walk(&mut value, &relabel_text);
     relabel_history_stamps_v1(&mut value, objects);
+    relabel_checkpoint_world_v1(&mut value, objects);
     let count = objects.len();
     let items = value["objects"]["items"].as_array_mut().unwrap();
     let old = std::mem::take(items);
@@ -3317,6 +3326,7 @@ fn relabeled_tagged_state_v1(
     }
     let mut out: GameState = serde_json::from_value(value).unwrap();
     crate::effect::refresh_binding_fingerprints_v1(&mut out);
+    redigest_checkpoint_v1(&mut out);
     out
 }
 
@@ -3337,6 +3347,92 @@ fn relabel_history_stamps_v1(state: &mut serde_json::Value, objects: &[u32]) {
             }
         }
     }
+}
+
+/// A renumbering of an entry checkpoint's saved world
+/// (`pending_meddling_mage_v1.original`, a whole state): its arena is
+/// reordered as the live one is and its hand knowledge re-sorted, when it
+/// holds as many objects as the live arena.
+fn relabel_checkpoint_world_v1(value: &mut serde_json::Value, objects: &[u32]) {
+    use serde_json::Value;
+    let Some(original) =
+        value.pointer_mut("/engine/linked_aura_operation_v1/pending_meddling_mage_v1/original")
+    else {
+        return;
+    };
+    relabel_history_stamps_v1(original, objects);
+    if let Some(items) = original
+        .pointer_mut("/objects/items")
+        .and_then(Value::as_array_mut)
+    {
+        if items.len() == objects.len() {
+            let old = std::mem::take(items);
+            let mut new = vec![Value::Null; objects.len()];
+            for (index, item) in old.into_iter().enumerate() {
+                new[objects[index] as usize] = item;
+            }
+            *items = new;
+        }
+    }
+    if let Some(knowledge) = original
+        .get_mut("hand_knowledge")
+        .and_then(Value::as_array_mut)
+    {
+        for observer in knowledge {
+            for owner in observer.as_array_mut().into_iter().flatten() {
+                if let Some(entries) = owner.as_array_mut() {
+                    entries.sort_by_key(|entry| entry["object"].as_u64());
+                }
+            }
+        }
+    }
+}
+
+/// The recorded origin digest of an entry checkpoint, recomputed from its
+/// renumbered saved world in the recorded digest's version, as the engine
+/// checks it (`linked_aura_operation_v1::origin_digest_matches`: v1 hashes
+/// the state's JSON; v2 a domain tag, the history length, the history's v2
+/// chain and the state's JSON with its history written as `[]`).
+fn redigest_checkpoint_v1(state: &mut GameState) {
+    use crate::linked_aura_operation_v1::GeneralChoiceV36 as C;
+    let Some(pending) = state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .as_mut()
+    else {
+        return;
+    };
+    let crate::eternal_sideboard_s1b_v1::meddling_mage_entry::CheckpointV1 {
+        original, choice, ..
+    } = &mut **pending;
+    let (C::ReanimateMetamorphV1 {
+        original_sha256, ..
+    }
+    | C::CopyEntryOptionV1 {
+        original_sha256, ..
+    }
+    | C::VialMetamorphV1 {
+        original_sha256, ..
+    }
+    | C::ShowAndTellV1 {
+        original_sha256, ..
+    }) = choice
+    else {
+        return;
+    };
+    let world: &GameState = original;
+    *original_sha256 = if original_sha256.starts_with("v2:") {
+        let history = &world.engine.event_history;
+        let mut digest = Sha256::new();
+        digest.update(b"mtg-kernel/linked-aura-origin/v2");
+        digest.update(u64::try_from(history.len()).unwrap().to_le_bytes());
+        digest.update(history.chain_digest_v2());
+        history.omitted_v2(|| digest.update(serde_json::to_vec(world).unwrap()));
+        format!("v2:{:x}", digest.finalize())
+    } else {
+        format!("{:x}", Sha256::digest(serde_json::to_vec(world).unwrap()))
+    };
 }
 
 /// `session`'s live decision rebuilt from `state` with the session's own
