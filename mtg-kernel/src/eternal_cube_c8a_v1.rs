@@ -1356,7 +1356,7 @@ fn exile_eight_and_prepare(state: &mut GameState, ctx: &ExecCtx, cards: &[Object
             crate::eternal_vintage_e7b_v1::prepare(state, source);
         }
     }
-    Ok(())
+    crossed_v1(state)
 }
 
 /// Applies an answered C8a resolution choice.

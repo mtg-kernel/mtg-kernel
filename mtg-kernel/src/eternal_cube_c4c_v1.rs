@@ -1058,7 +1058,7 @@ fn run_sword_return(
     // Attachment can refuse (CR 701.3b); the Sword then stays where it entered,
     // unattached.
     let _ = state.attach_object_exact(sword, sword_count, creature, count);
-    Ok(())
+    crossed_v1(state)
 }
 
 /// Iron Man Armor's "Equip {2}": attach the Armor to target 0 if it is still
