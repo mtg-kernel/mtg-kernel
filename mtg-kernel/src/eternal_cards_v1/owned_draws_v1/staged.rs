@@ -375,7 +375,8 @@ pub(crate) fn begin(
             return Err("Occult Epiphany changed its original draw count".into());
         }
         super::require_new_instruction(state, pending)?;
-        start_instruction(state, pending, instruction, source, count, extra);
+        start_instruction(state, pending, instruction, source, count, extra)
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     } else {
         super::start_with(state, pending, instruction, source, count, |started| {
             JournalV1::StartedLeafV1 {
@@ -383,7 +384,8 @@ pub(crate) fn begin(
                 extra,
                 path: path.to_vec(),
             }
-        });
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     Ok(true)
 }

@@ -9,6 +9,7 @@ use crate::step_bound_v1::receipt_tests_v1::around_receipt;
 fn world() -> GameState {
     let mut state = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 17);
     state.step = Step::Main1;
+    put(&mut state, PlayerId::P1, "Island", Zone::Library);
     state
 }
 
@@ -60,6 +61,7 @@ fn replacement_world() -> GameState {
 fn brainstorm_miracle_receipt_stops_before_staging_its_remainder() {
     let mut state = world();
     let brain = put(&mut state, PlayerId::P0, "Brainstorm", Zone::Hand);
+    assert_ne!(brain, ObjectId(0));
     let fanatic = put(
         &mut state,
         PlayerId::P0,
@@ -68,6 +70,7 @@ fn brainstorm_miracle_receipt_stops_before_staging_its_remainder() {
     );
     cast(&mut state, brain, ManaColor::U, 0);
 
+    crate::step_bound_v1::late_writes_v1::take();
     let ((below, continued), (crossed, stopped)) =
         around_receipt(&state, resolve_top_of_stack, |event| {
             matches!(event, CommittedEvent::MiracleDrawSuspendedV1 { drawn, remaining: 2, .. }
@@ -81,6 +84,7 @@ fn brainstorm_miracle_receipt_stops_before_staging_its_remainder() {
     assert_eq!(stopped, ResolutionProgress::Suspended);
     assert!(crossed.engine.pending_effect.is_none());
     assert!(crossed.stack.is_empty());
+    assert!(!crate::step_bound_v1::late_writes_v1::take().contains(&"miracle remainder frame"));
     assert_eq!(crossed.objects.get(fanatic).zone, Zone::Hand);
     assert_eq!(
         crossed.engine.halted,
@@ -90,15 +94,7 @@ fn brainstorm_miracle_receipt_stops_before_staging_its_remainder() {
 
 #[test]
 fn frog_owned_draw_start_stops_before_progress_and_choice() {
-    let mut state = replacement_world();
-    let frog = put(&mut state, PlayerId::P0, "Psychic Frog", Zone::Battlefield);
-    state.step = Step::DeclareAttackers;
-    apply_declare_attackers(&mut state, vec![frog]).unwrap();
-    state.step = Step::CombatDamage;
-    deal_combat_damage(&mut state);
-    collect_and_queue_triggers(&mut state);
-    assert!(drain_pending_triggers_or_decide(&mut state).is_none());
-    assert_eq!(state.stack.last().unwrap().source, frog);
+    let (state, frog) = frog_trigger();
 
     let ((below, _), (crossed, stopped)) = around_receipt(&state, resolve_top_of_stack, |event| {
         matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
@@ -113,6 +109,48 @@ fn frog_owned_draw_start_stops_before_progress_and_choice() {
         crossed.engine.halted,
         Some((UnsupportedMechanic::StepBoundExceeded, frog))
     );
+}
+
+#[test]
+fn frog_owned_draw_completion_keeps_progress_when_its_receipt_crosses() {
+    let (mut state, frog) = frog_trigger();
+    assert_eq!(
+        resolve_top_of_stack(&mut state),
+        ResolutionProgress::Suspended
+    );
+    answer_jace_choice(&mut state, false);
+    let initial_progress = state.eternal_owned_draw_progress_v1.expect("started draw");
+    let ((below, _), (crossed, stopped)) =
+        around_receipt(&state, resume_owned_pending_effect, |event| {
+            matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
+            if matches!(journal.as_ref(), JournalV1::Completed { ordinal: 0, .. }))
+        });
+    assert!(below.eternal_owned_draw_progress_v1.is_none());
+    assert_eq!(
+        crossed.eternal_owned_draw_progress_v1,
+        Some(initial_progress)
+    );
+    assert_eq!(
+        stopped,
+        Some(Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: frog
+        })
+    );
+}
+
+fn frog_trigger() -> (GameState, ObjectId) {
+    let mut state = replacement_world();
+    let frog = put(&mut state, PlayerId::P0, "Psychic Frog", Zone::Battlefield);
+    assert_ne!(frog, ObjectId(0));
+    state.step = Step::DeclareAttackers;
+    apply_declare_attackers(&mut state, vec![frog]).unwrap();
+    state.step = Step::CombatDamage;
+    deal_combat_damage(&mut state);
+    collect_and_queue_triggers(&mut state);
+    assert!(drain_pending_triggers_or_decide(&mut state).is_none());
+    assert_eq!(state.stack.last().unwrap().source, frog);
+    (state, frog)
 }
 
 #[test]

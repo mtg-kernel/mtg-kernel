@@ -871,7 +871,8 @@ pub(crate) fn begin_draw(
             SourceV1::Spell(source),
             u32::from(count),
             extra,
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }

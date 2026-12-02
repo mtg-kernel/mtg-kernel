@@ -146,8 +146,8 @@ pub(crate) fn begin(
         SourceV1::Spell(source),
         7,
         first_extra,
-    );
-    Ok(())
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)
 }
 
 pub(super) fn start_draws(
@@ -156,7 +156,7 @@ pub(super) fn start_draws(
     shuffled_at: usize,
     drawer: PlayerId,
     source: SourceV1,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     let extra = event::draw_instruction_extra(state, drawer, 7);
     start_instruction(
         state,
@@ -168,7 +168,7 @@ pub(super) fn start_draws(
         source,
         7,
         extra,
-    );
+    )
 }
 
 fn journal(state: &GameState, at: usize) -> Option<JournalV1> {

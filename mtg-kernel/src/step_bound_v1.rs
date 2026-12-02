@@ -623,6 +623,11 @@ pub(crate) mod deferred_sites_v1 {
 }
 
 impl BoundCrossedV1 {
+    /// Pass a crossing through a native caller whose error type is `String`.
+    pub(crate) fn into_native_v1(self) -> String {
+        RECONSTRUCTION_CROSSED_V1.into()
+    }
+
     /// Record the crossing on the world that carries the work: the bound
     /// halt, or the precedence an earlier halt or natural terminal keeps.
     pub(crate) fn settle(self, state: &mut GameState) -> Option<ObjectId> {
@@ -708,7 +713,7 @@ impl StopV1 {
     /// enclosing boundary settles it; a refusal stays itself.
     pub(crate) fn into_native_v1(self) -> String {
         match self {
-            Self::Crossed(_crossed) => RECONSTRUCTION_CROSSED_V1.into(),
+            Self::Crossed(crossed) => crossed.into_native_v1(),
             Self::Refused(refusal) => refusal,
         }
     }

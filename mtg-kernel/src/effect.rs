@@ -13991,6 +13991,8 @@ pub(crate) fn suspend_miracle_draw(
             remaining,
         })
         .map_err(|crossed| crate::step_bound_v1::StopV1::Crossed(crossed).into_native_v1())?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "miracle remainder frame");
     continuation
         .frames
         .push(EffectFrame::MiracleDrawRemainderV1 {
@@ -14241,6 +14243,7 @@ pub(crate) fn validate_resolution_play_authorization(
 
 fn drive_resumable(state: &mut GameState) -> Result<ResumableProgress, String> {
     let result = inspiration_resolution_v1::drive(state);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if result.is_err() || state.engine.halted.is_some() {
         state.coveted_jewel_draw_progress_v1 = None;
         state.paradoxical_outcome_draw_progress_v1 = None;
@@ -22261,7 +22264,9 @@ fn execute_with_native_row_v1(
     let enclosing = crate::eternal_premodern_p3d_v1::enter_resolution(state, ctx);
     execute_in_departure_scope_v1(op, ctx, state, native_proof);
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
+    if !crate::step_bound_v1::work_exceeded_v1(state) {
+        crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
+    }
 }
 
 /// CR 400.7: a graveyard ability refers to its source's original incarnation.

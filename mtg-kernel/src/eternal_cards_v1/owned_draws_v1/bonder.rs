@@ -298,8 +298,8 @@ pub(crate) fn begin(
         SourceV1::Ability(source),
         1,
         first_extra,
-    );
-    Ok(())
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)
 }
 
 pub(super) fn finish_leg(
@@ -328,7 +328,8 @@ pub(super) fn finish_leg(
             source,
             1,
             extra,
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }
