@@ -8,6 +8,9 @@ use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
+#[cfg(feature = "eternal-fixtures")]
+use crate::step_bound_v1::StopV1;
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
@@ -200,7 +203,8 @@ pub(crate) fn record_activated_ability(
     state: &mut GameState,
     id: StackItemId,
     payment_history_start: usize,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     let Some(row) = state
         .stack
         .last()
@@ -231,8 +235,7 @@ pub(crate) fn record_activated_ability(
         .event_history
         .push(CommittedEvent::CopyProducerAbilityPublishedV1 {
             publication: Box::new(publication),
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(())
 }
 
@@ -240,10 +243,11 @@ pub(crate) fn record_activated_ability(
 pub(crate) fn record_triggered_ability(
     state: &mut GameState,
     item: &StackItem,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     use crate::eternal_cards_v1::EternalOpV1;
     use crate::eternal_e5a_v1::E5aOpV1;
     use crate::standard_cards_v1::StandardOpV1;
+    crossed_v1(state)?;
     let Some((_, _, source)) = ability_route(item) else {
         return Ok(());
     };
@@ -302,8 +306,7 @@ pub(crate) fn record_triggered_ability(
         .event_history
         .push(CommittedEvent::CopyProducerAbilityPublishedV1 {
             publication: Box::new(publication),
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(())
 }
 
@@ -777,8 +780,13 @@ pub enum ProvenanceV1 {
 }
 
 fn push_provenance(state: &mut GameState, journal: ProvenanceV1) {
+    try_push_provenance(state, journal).defer_crossing_v1();
+}
+
+fn try_push_provenance(state: &mut GameState, journal: ProvenanceV1) -> ChargeV1 {
+    crossed_v1(state)?;
     if !cfg!(feature = "eternal-fixtures") {
-        return;
+        return Ok(());
     }
     state
         .engine
@@ -786,7 +794,6 @@ fn push_provenance(state: &mut GameState, journal: ProvenanceV1) {
         .push(event::CommittedEvent::CopyEntryProvenanceV1 {
             journal: Box::new(journal),
         })
-        .defer_crossing_v1();
 }
 
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
@@ -797,8 +804,8 @@ pub(crate) fn record_land_animated(
     until_end_of_turn: bool,
     stack_item: crate::ids::StackItemId,
     animation_timestamp: u64,
-) {
-    push_provenance(
+) -> ChargeV1 {
+    try_push_provenance(
         state,
         ProvenanceV1::LandAnimated {
             host,
@@ -807,7 +814,7 @@ pub(crate) fn record_land_animated(
             stack_item,
             animation_timestamp,
         },
-    );
+    )
 }
 
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
@@ -837,15 +844,15 @@ pub(crate) fn record_entry_copy_applied(
     host: ObjectLinkV4,
     donor: ObjectLinkV4,
     values: CopiableValuesV1,
-) {
-    push_provenance(
+) -> ChargeV1 {
+    try_push_provenance(
         state,
         ProvenanceV1::EntryCopyApplied {
             host,
             donor,
             values,
         },
-    );
+    )
 }
 
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
@@ -883,8 +890,8 @@ pub(crate) fn record_token_copy_created(
     donor: ObjectLinkV4,
     values: CopiableValuesV1,
     stack_item: crate::ids::StackItemId,
-) {
-    push_provenance(
+) -> ChargeV1 {
+    try_push_provenance(
         state,
         ProvenanceV1::TokenCopyCreated {
             token,
@@ -894,7 +901,7 @@ pub(crate) fn record_token_copy_created(
             values,
             stack_item,
         },
-    );
+    )
 }
 
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
@@ -920,15 +927,16 @@ pub(crate) fn record_copy_discard_paid(
 pub(crate) fn record_ability_countered_if_relevant(
     state: &mut GameState,
     item: &crate::state::StackItem,
-) {
+) -> ChargeV1 {
     use crate::effect::EffectOp;
     use crate::eternal_cards_v1::EternalOpV1;
     use crate::eternal_cube_c8b_v1::C8bOpV1;
     use crate::eternal_cube_c8c_v1::C8cOpV1;
     use crate::standard_cards_v1::StandardOpV1;
 
+    crossed_v1(state)?;
     if item.kind == crate::state::StackItemKind::Spell {
-        return;
+        return Ok(());
     }
     let kind = match item.inline_effect.as_ref() {
         Some(EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::C8bV1(
@@ -955,7 +963,7 @@ pub(crate) fn record_ability_countered_if_relevant(
                     })
                 })
             else {
-                return;
+                return Ok(());
             };
             CounteredAbilityKindV1::LandAnimate { host }
         }
@@ -975,7 +983,7 @@ pub(crate) fn record_ability_countered_if_relevant(
                 ) =>
         {
             let Some(ability_index) = item.v4.activated_ability_index.map(usize::from) else {
-                return;
+                return Ok(());
             };
             let Some(source) = item
                 .v4
@@ -991,22 +999,22 @@ pub(crate) fn record_ability_countered_if_relevant(
                     })
                 })
             else {
-                return;
+                return Ok(());
             };
             CounteredAbilityKindV1::EffectDiscard {
                 source,
                 ability_index,
             }
         }
-        _ => return,
+        _ => return Ok(()),
     };
-    push_provenance(
+    try_push_provenance(
         state,
         ProvenanceV1::AbilityCountered {
             stack_item: item.v4.stack_item_id,
             kind,
         },
-    );
+    )
 }
 
 fn object_was_link_on_battlefield_prior_to(

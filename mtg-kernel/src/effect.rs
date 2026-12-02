@@ -24778,7 +24778,7 @@ fn execute_in_departure_scope_v1(
             state.objects.get_mut(ctx.source).v4.animation_timestamp = Some(timestamp);
             #[cfg(feature = "eternal-fixtures")]
             if let Some(stack_item) = ctx.stack_item_id {
-                crate::copy_entry_v1::record_land_animated(
+                if crate::copy_entry_v1::record_land_animated(
                     state,
                     crate::state::ObjectLinkV4 {
                         object: ctx.source,
@@ -24788,7 +24788,11 @@ fn execute_in_departure_scope_v1(
                     animation.until_end_of_turn,
                     stack_item,
                     timestamp,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
             let printed_mask = crate::card_def::mana_colors_mask(animation.colors);
             let mapped_mask =

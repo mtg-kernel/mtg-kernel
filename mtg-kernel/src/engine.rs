@@ -22988,6 +22988,9 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
 
         let pending = state.engine.pending_triggers.remove(0);
         if let Err(_error) = push_trigger_onto_stack(state, pending.clone()) {
+            if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
+                return Some(terminal);
+            }
             #[cfg(test)]
             eprintln!("Trigger placement rejected: {_error}");
             state.engine.halted = Some((
@@ -23807,7 +23810,8 @@ fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(
     crate::drakuseth_damage_source_v76::publish(state, stack_item_id)?;
     crate::extra_turn_v1::record_trigger_publication(state, &finalized);
     #[cfg(feature = "eternal-fixtures")]
-    crate::copy_entry_v1::record_triggered_ability(state, &finalized)?;
+    crate::copy_entry_v1::record_triggered_ability(state, &finalized)
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
     // Immediate capture hooks append to the queue. Preserve the exact
     // remaining batch and carry those captures into the next checkpoint.
     state
@@ -25846,7 +25850,9 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
         #[cfg(feature = "eternal-fixtures")]
-        crate::copy_entry_v1::record_ability_countered_if_relevant(state, &item);
+        if crate::copy_entry_v1::record_ability_countered_if_relevant(state, &item).is_err() {
+            return Ok(None);
+        }
         crate::fiend_artisan_receipts_v1::record_countered(state, &item);
         crate::etali_primal_storm_receipts_v1::record_countered(state, &item);
     }
@@ -33127,6 +33133,7 @@ fn finish_optional_trigger_targets(state: &mut GameState) -> Result<(), String> 
     // to fail after the pending trigger was removed.
     let pending = state.engine.pending_triggers.remove(0);
     if push_trigger_onto_stack(state, pending.clone()).is_err() {
+        crate::step_bound_v1::crossed_native_v1(state)?;
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -38467,17 +38474,22 @@ fn push_paid_activation(
         return;
     }
     #[cfg(feature = "eternal-fixtures")]
-    if crate::copy_entry_v1::record_activated_ability(
+    if let Err(stop) = crate::copy_entry_v1::record_activated_ability(
         state,
         stack_item_id,
         frozen.payment_history_start,
-    )
-    .is_err()
-    {
-        state.engine.halted = Some((
-            UnsupportedMechanic::InvalidEffectContinuation,
-            pending.source,
-        ));
+    ) {
+        match stop {
+            crate::step_bound_v1::StopV1::Crossed(crossed) => {
+                crossed.settle_at(state, pending.source);
+            }
+            crate::step_bound_v1::StopV1::Refused(_) => {
+                state.engine.halted = Some((
+                    UnsupportedMechanic::InvalidEffectContinuation,
+                    pending.source,
+                ));
+            }
+        }
         return;
     }
     if let Some(revealed) = frozen.martyr_revealed {
@@ -50870,3 +50882,7 @@ mod effective_keywords_parity_tests;
 #[cfg(test)]
 #[path = "engine/issued_admission_v1_tests.rs"]
 mod issued_admission_v1_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_copy_receipts_tests.rs"]
+mod t17_copy_receipts_tests;
