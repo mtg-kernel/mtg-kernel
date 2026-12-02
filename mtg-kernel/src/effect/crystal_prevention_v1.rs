@@ -323,7 +323,8 @@ pub(crate) fn shield_operation(
     state: &mut GameState,
     replacement: &ActiveReplacement,
     amount: i32,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     if !crate::twinflame_tyrant_v1::combat::shield_is_owned(state, replacement) && !boundaries(state).any(|b| b.pending.as_deref().and_then(|p| p.choice.as_ref())
         .is_some_and(|c| matches!(c, PendingEffectChoice::ChooseOption {
             purpose: EffectOptionChoicePurpose::CrystalPreventionV1 { choice }, ..
@@ -355,8 +356,7 @@ pub(crate) fn shield_operation(
     state
         .engine
         .event_history
-        .push(CommittedEvent::CrystalShieldOperationV1 { operation })
-        .defer_crossing_v1();
+        .push(CommittedEvent::CrystalShieldOperationV1 { operation })?;
     Ok(())
 }
 fn collect_expected_shields(

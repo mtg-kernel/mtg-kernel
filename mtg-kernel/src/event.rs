@@ -3428,19 +3428,15 @@ pub(crate) fn replacement_apply(
             ReplacementEffectKind::PreventNextDamage { remaining, .. },
             ProposedEvent::Damage(mut d),
         ) => {
-            if crate::effect::crystal_prevention_v1::shield_operation(state, repl, d.amount)
-                .is_err()
+            if let Err(stop) =
+                crate::effect::crystal_prevention_v1::shield_operation(state, repl, d.amount)
             {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    d.source,
-                ));
-                return None;
-            }
-            // The shield receipt may be the crossing: the shield is not
-            // consumed, no later replacement applies and the event is not
-            // committed (`step_bound_v1`).
-            if crate::step_bound_v1::work_exceeded_v1(state) {
+                if stop.into_crossing_v1().is_ok() {
+                    state.engine.halted = Some((
+                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        d.source,
+                    ));
+                }
                 return None;
             }
             let prevented = (*remaining).min(d.amount);
@@ -3980,7 +3976,7 @@ pub(crate) fn try_propose_and_commit(
     );
     // Hallow's life for the damage this event's shield prevented (wave Pf1c).
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_pauper_pf1c_v1::gain_hallow_life(state);
+    crate::eternal_pauper_pf1c_v1::gain_hallow_life(state)?;
     crate::step_bound_v1::crossed_v1(state)
 }
 
@@ -7779,7 +7775,7 @@ fn finish_batch_audit(state: &mut GameState) -> ChargeV1 {
     crossed_v1(state)?;
     // Hallow's life for the damage the batch's shields prevented (wave Pf1c).
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_pauper_pf1c_v1::gain_hallow_life(state);
+    crate::eternal_pauper_pf1c_v1::gain_hallow_life(state)?;
     crossed_v1(state)
 }
 
@@ -8062,13 +8058,13 @@ fn batch_with_aura_token_hosts_v1(
         #[cfg(feature = "eternal-fixtures")]
         let prepared_damage = {
             let result = crate::linked_aura_operation_v1::prepare_hallow_batch(state, &mut events);
-            crossed_v1(state)?;
             match result {
                 Ok(crate::eternal_prevention_order_v1::BatchDamageResultV1::Suspended) => {
                     return Ok(())
                 }
                 Ok(crate::eternal_prevention_order_v1::BatchDamageResultV1::Complete(plan)) => plan,
-                Err(_) => {
+                Err(stop) => {
+                    stop.into_crossing_v1()?;
                     state.engine.halted = Some((
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ObjectId(0),

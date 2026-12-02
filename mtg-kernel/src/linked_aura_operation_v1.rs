@@ -986,14 +986,16 @@ fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decis
             // A direct public Event has no enclosing Advance/Effect tail to
             // finish prevention after its last saved answer is resumed.
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_pauper_pf1c_v1::gain_hallow_life(state);
+            crate::eternal_pauper_pf1c_v1::gain_hallow_life(state)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             Ok(None)
         }
         OperationV1::Batch(events) => {
             crate::event::batch_without_linked_aura_v1(state, events.clone())
                 .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_pauper_pf1c_v1::gain_hallow_life(state);
+            crate::eternal_pauper_pf1c_v1::gain_hallow_life(state)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             Ok(None)
         }
         OperationV1::Effect { op, ctx } => {
@@ -1191,7 +1193,7 @@ fn request_hallow(
 pub(crate) fn prepare_hallow_batch(
     state: &mut GameState,
     events: &mut Vec<ProposedEvent>,
-) -> Result<crate::eternal_prevention_order_v1::BatchDamageResultV1, String> {
+) -> Result<crate::eternal_prevention_order_v1::BatchDamageResultV1, StopV1> {
     if !(crate::eternal_pauper_pf1c_v1::may_need_hallow_choice(state)
         || crate::eternal_prevention_order_v1::may_need_choice(state))
         || !events
