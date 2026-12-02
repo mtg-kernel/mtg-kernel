@@ -2170,7 +2170,11 @@ mod tests {
             // The commit gate writes a real marker, which the gate then holds to.
             config
                 .publish_complete_v1(0, || {
-                    publish_json(&root.join("collect"), "complete.json", &json!({"complete": true}))
+                    publish_json(
+                        &root.join("collect"),
+                        "complete.json",
+                        &json!({"complete": true}),
+                    )
                 })
                 .unwrap();
             assert!(root.join("collect/complete.json").exists());

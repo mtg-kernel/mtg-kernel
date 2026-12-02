@@ -108,16 +108,12 @@ impl<'a> InboxV1<'a> {
 
 /// Matches the GRANT for `transmission`.
 fn grant_v1(transmission: u64) -> impl Fn(&FrameHeaderV1) -> bool {
-    move |header: &FrameHeaderV1| {
-        matches!(header, FrameHeaderV1::Grant { transmission: id, .. } if *id == transmission)
-    }
+    move |header: &FrameHeaderV1| matches!(header, FrameHeaderV1::Grant { transmission: id, .. } if *id == transmission)
 }
 
 /// Matches the ACK for `transmission`.
 fn ack_v1(transmission: u64) -> impl Fn(&FrameHeaderV1) -> bool {
-    move |header: &FrameHeaderV1| {
-        matches!(header, FrameHeaderV1::Ack { transmission: id, .. } if *id == transmission)
-    }
+    move |header: &FrameHeaderV1| matches!(header, FrameHeaderV1::Ack { transmission: id, .. } if *id == transmission)
 }
 
 /// The RTS announcing `record`: its identity under its transmission id.
@@ -318,7 +314,10 @@ fn p7_receiver_the_gap_body_is_served_by_a_gap_worker_within_one_service_time() 
     );
     let took = started.elapsed();
     let bound = bound_v1(baseline, 1, 0);
-    assert!(took <= bound, "the gap's body took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "the gap's body took {took:?}, above {bound:?}"
+    );
     assert!(rig.durable_v1(1));
     assert!(
         !inbox.has_v1(ack_v1(2)),
@@ -358,9 +357,15 @@ fn p7_the_watchdog_declares_hello_header_and_body_stalls() {
     let opened = silent_peer_v1(&rig.receiver, "stall-hello");
     let took = started.elapsed();
     assert!(opened.is_err(), "a silent actor's session never opens");
-    assert!(took >= deadline, "ended by its deadline, not before: {took:?}");
+    assert!(
+        took >= deadline,
+        "ended by its deadline, not before: {took:?}"
+    );
     let bound = deadline + SWEEP_V1 + SLACK_V1;
-    assert!(took <= bound, "the HELLO stall took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "the HELLO stall took {took:?}, above {bound:?}"
+    );
     // Header.
     let header = live_peer_v1(&rig.receiver, "stall-header", 1);
     let body = live_peer_v1(&rig.receiver, "stall-body", 1);
@@ -376,23 +381,36 @@ fn p7_the_watchdog_declares_hello_header_and_body_stalls() {
     let took = started.elapsed();
     let end = header.peer.end_v1().unwrap();
     assert!(end.contains("deadline"), "{end}");
-    assert!(took >= deadline, "ended by its deadline, not before: {took:?}");
-    assert!(took <= bound, "the header stall took {took:?}, above {bound:?}");
+    assert!(
+        took >= deadline,
+        "ended by its deadline, not before: {took:?}"
+    );
+    assert!(
+        took <= bound,
+        "the header stall took {took:?}, above {bound:?}"
+    );
     assert_eq!(header.peer.credit_used_v1(), (0, 0));
     // Body.
     let started = Instant::now();
     body.send_raw_v1(&half_frame_v1(&record));
-    eventually_v1("the stalled body is charged to the session's credit", || {
-        body.peer.credit_used_v1() == charge_v1(&record)
-    });
+    eventually_v1(
+        "the stalled body is charged to the session's credit",
+        || body.peer.credit_used_v1() == charge_v1(&record),
+    );
     eventually_v1("the body stall closes its session", || {
         body.peer.end_v1().is_some()
     });
     let took = started.elapsed();
     let end = body.peer.end_v1().unwrap();
     assert!(end.contains("deadline"), "{end}");
-    assert!(took >= deadline, "ended by its deadline, not before: {took:?}");
-    assert!(took <= bound, "the body stall took {took:?}, above {bound:?}");
+    assert!(
+        took >= deadline,
+        "ended by its deadline, not before: {took:?}"
+    );
+    assert!(
+        took <= bound,
+        "the body stall took {took:?}, above {bound:?}"
+    );
     assert_eq!(
         body.peer.credit_used_v1(),
         (0, 0),
@@ -468,10 +486,7 @@ fn gap_rollover_under_saturation_grants_the_next_gap_and_closes_a_partial_gap_bo
         inbox_old.wait_v1(WAIT_V1, grant_v1(1)).is_some(),
         "the gap's RTS is granted from the GRANT reserve"
     );
-    assert!(
-        inbox_x.quiet_v1(grant_v1(1)),
-        "ordinary GRANTs are held"
-    );
+    assert!(inbox_x.quiet_v1(grant_v1(1)), "ordinary GRANTs are held");
     assert!(!inbox_y.has_v1(grant_v1(2)));
     // The gap slot commits locally while its GRANT is unused.
     let rolled = Instant::now();
@@ -483,11 +498,17 @@ fn gap_rollover_under_saturation_grants_the_next_gap_and_closes_a_partial_gap_bo
     );
     let took = rolled.elapsed();
     let bound = bound_v1(baseline, 1, 1);
-    assert!(took <= bound, "the next gap's GRANT took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "the next gap's GRANT took {took:?}, above {bound:?}"
+    );
     // The partial-body ordering.
     x.send_raw_v1(&half_frame_v1(&next_record));
     settle_v1(baseline);
-    assert!(x.peer.end_v1().is_none(), "the stalled body's session is still open");
+    assert!(
+        x.peer.end_v1().is_none(),
+        "the stalled body's session is still open"
+    );
     let durable_at = Instant::now();
     win_locally_v1(&rig, next.1);
     eventually_v1("the sweep closes the partial body's session", || {
@@ -502,7 +523,10 @@ fn gap_rollover_under_saturation_grants_the_next_gap_and_closes_a_partial_gap_bo
         "the new gap's RTS on another session is granted"
     );
     let took = durable_at.elapsed();
-    assert!(took <= bound, "the new gap's GRANT took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "the new gap's GRANT took {took:?}, above {bound:?}"
+    );
     assert!(y.peer.end_v1().is_none());
     assert!(holder_old.peer.end_v1().is_none());
     assert!(!rig.receiver.run_stop_v1().stopped_v1());
@@ -565,7 +589,9 @@ fn coverage_the_outcome_and_credit_wait_for_the_paused_ordinary_worker() {
     );
     rig.receiver.set_hooks_v1(ReceiverHooksV1::default());
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(1)).is_some());
-    eventually_v1("the credit returns", || live.peer.credit_used_v1() == (0, 0));
+    eventually_v1("the credit returns", || {
+        live.peer.credit_used_v1() == (0, 0)
+    });
     assert!(!rig.receiver.run_stop_v1().stopped_v1());
     rig.close_v1();
 }
@@ -614,7 +640,10 @@ fn both_sides_of_the_claim_publish_without_waiting_on_the_held_worker() {
     win_locally_v1(&rig, keys[0].1);
     eventually_v1("the gap worker commits slot 1", || rig.durable_v1(1));
     let baseline = rolled.elapsed();
-    assert!(inbox.quiet_v1(ack_v1(1)), "the outcome waits for the held worker");
+    assert!(
+        inbox.quiet_v1(ack_v1(1)),
+        "the outcome waits for the held worker"
+    );
     assert_eq!(live.peer.credit_used_v1(), charged);
     // The ordinary worker claims while the gap worker is held before its claim.
     rig.receiver.set_hooks_v1(ReceiverHooksV1 {
@@ -625,7 +654,10 @@ fn both_sides_of_the_claim_publish_without_waiting_on_the_held_worker() {
     win_locally_v1(&rig, keys[2].1);
     assert_eq!(gap_v1(&rig), Some(3));
     settle_v1(baseline);
-    assert!(!rig.durable_v1(3), "the gap worker is held before its claim");
+    assert!(
+        !rig.durable_v1(3),
+        "the gap worker is held before its claim"
+    );
     let released = Instant::now();
     rig.receiver.set_hooks_v1(ReceiverHooksV1 {
         hold_gap_before_claim: true,
@@ -634,16 +666,24 @@ fn both_sides_of_the_claim_publish_without_waiting_on_the_held_worker() {
     eventually_v1("the ordinary worker commits slot 3", || rig.durable_v1(3));
     let took = released.elapsed();
     let bound = bound_v1(baseline, 2, 0);
-    assert!(took <= bound, "the ordinary publication took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "the ordinary publication took {took:?}, above {bound:?}"
+    );
     assert!(
         inbox.wait_v1(WAIT_V1, ack_v1(1)).is_some(),
         "the first job's outcome follows its released ordinary worker"
     );
-    assert!(inbox.quiet_v1(ack_v1(2)), "the outcome waits for the held gap worker");
+    assert!(
+        inbox.quiet_v1(ack_v1(2)),
+        "the outcome waits for the held gap worker"
+    );
     assert_eq!(live.peer.credit_used_v1(), charge_v1(&second));
     rig.receiver.set_hooks_v1(ReceiverHooksV1::default());
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(2)).is_some());
-    eventually_v1("the credit returns", || live.peer.credit_used_v1() == (0, 0));
+    eventually_v1("the credit returns", || {
+        live.peer.credit_used_v1() == (0, 0)
+    });
     assert!(!rig.receiver.run_stop_v1().stopped_v1());
     rig.close_v1();
 }
@@ -701,7 +741,10 @@ fn rollover_priority_serves_the_grant_reserve_job_first_and_grants_the_new_gap()
     );
     let took = rolled.elapsed();
     let bound = bound_v1(baseline, 1, 1);
-    assert!(took <= bound, "the new gap's GRANT took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "the new gap's GRANT took {took:?}, above {bound:?}"
+    );
     assert!(
         inbox.wait_v1(WAIT_V1, ack_v1(2)).is_some(),
         "the GRANT reserve's job is served"
@@ -713,7 +756,9 @@ fn rollover_priority_serves_the_grant_reserve_job_first_and_grants_the_new_gap()
     assert_eq!(live.peer.credit_used_v1(), charge_v1(&in_credit));
     rig.receiver.set_hooks_v1(ReceiverHooksV1::default());
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(4)).is_some());
-    eventually_v1("the credit returns", || live.peer.credit_used_v1() == (0, 0));
+    eventually_v1("the credit returns", || {
+        live.peer.credit_used_v1() == (0, 0)
+    });
     live.send_v1(&new_gap);
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(3)).is_some());
     assert!(rig.durable_v1(2));
@@ -770,8 +815,14 @@ fn two_gap_workers_serve_the_granted_body_beside_an_old_gap_body() {
     let next = rig.record_v1(keys[1], 5);
     live.send_v1(&rts_v1(&next));
     settle_v1(baseline);
-    assert!(!rig.durable_v1(0), "both gap workers hold before their claims");
-    assert!(!inbox.has_v1(grant_v1(5)), "B still holds the GRANT reserve");
+    assert!(
+        !rig.durable_v1(0),
+        "both gap workers hold before their claims"
+    );
+    assert!(
+        !inbox.has_v1(grant_v1(5)),
+        "B still holds the GRANT reserve"
+    );
     let rolled = Instant::now();
     win_locally_v1(&rig, keys[0].1);
     rig.receiver.set_hooks_v1(ReceiverHooksV1 {
@@ -785,7 +836,10 @@ fn two_gap_workers_serve_the_granted_body_beside_an_old_gap_body() {
     );
     let took = rolled.elapsed();
     let bound = bound_v1(baseline, 1, 1);
-    assert!(took <= bound, "the next gap's GRANT took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "the next gap's GRANT took {took:?}, above {bound:?}"
+    );
     let sent = Instant::now();
     live.send_v1(&next);
     assert!(
@@ -794,13 +848,18 @@ fn two_gap_workers_serve_the_granted_body_beside_an_old_gap_body() {
     );
     let took = sent.elapsed();
     let bound = bound_v1(baseline, 1, 0);
-    assert!(took <= bound, "the next gap's record took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "the next gap's record took {took:?}, above {bound:?}"
+    );
     assert!(rig.durable_v1(1));
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(3)).is_some(), "A is judged");
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(4)).is_some(), "B is judged");
     rig.receiver.set_hooks_v1(ReceiverHooksV1::default());
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(2)).is_some());
-    eventually_v1("the credit returns", || live.peer.credit_used_v1() == (0, 0));
+    eventually_v1("the credit returns", || {
+        live.peer.credit_used_v1() == (0, 0)
+    });
     assert!(!rig.receiver.run_stop_v1().stopped_v1());
     rig.close_v1();
 }
@@ -867,7 +926,10 @@ fn the_extra_gap_service_leaves_the_other_gap_worker_free_for_the_granted_body()
     // Step 3.
     live.send_v1(&granted);
     settle_v1(baseline);
-    assert!(!rig.durable_v1(1), "every worker serving slot 1 is held before its claim");
+    assert!(
+        !rig.durable_v1(1),
+        "every worker serving slot 1 is held before its claim"
+    );
     let durable_at = Instant::now();
     win_locally_v1(&rig, keys[1].1);
     assert_eq!(gap_v1(&rig), Some(2));
@@ -882,7 +944,10 @@ fn the_extra_gap_service_leaves_the_other_gap_worker_free_for_the_granted_body()
     );
     let took = durable_at.elapsed();
     let bound = bound_v1(baseline, 1, 0);
-    assert!(took <= bound, "the waiting body took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "the waiting body took {took:?}, above {bound:?}"
+    );
     assert!(
         !inbox.has_v1(grant_v1(5)),
         "the granted body still holds the GRANT reserve"
@@ -897,13 +962,18 @@ fn the_extra_gap_service_leaves_the_other_gap_worker_free_for_the_granted_body()
     );
     let took = durable_at.elapsed();
     let bound = bound_v1(baseline, 2, 1);
-    assert!(took <= bound, "slot 2's GRANT took {took:?}, above {bound:?}");
+    assert!(
+        took <= bound,
+        "slot 2's GRANT took {took:?}, above {bound:?}"
+    );
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(3)).is_some());
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(4)).is_some());
     live.send_v1(&next);
     assert!(inbox.wait_v1(WAIT_V1, ack_v1(5)).is_some());
     assert!(rig.durable_v1(2));
-    eventually_v1("the credit returns", || live.peer.credit_used_v1() == (0, 0));
+    eventually_v1("the credit returns", || {
+        live.peer.credit_used_v1() == (0, 0)
+    });
     assert!(!rig.receiver.run_stop_v1().stopped_v1());
     rig.close_v1();
 }
@@ -984,7 +1054,10 @@ fn registration_cutoff_cancels_a_paused_reader_and_judges_registered_jobs() {
     };
     live.send_v1(&fail);
     std::thread::sleep(QUIET_V1);
-    assert!(live.peer.end_v1().is_none(), "the session is open while its reader waits");
+    assert!(
+        live.peer.end_v1().is_none(),
+        "the session is open while its reader waits"
+    );
     assert!(!committing.is_finished(), "the gate drains");
     rig.receiver.set_hooks_v1(ReceiverHooksV1::default());
     eventually_v1("the mismatch closes the session", || {
@@ -1000,7 +1073,10 @@ fn registration_cutoff_cancels_a_paused_reader_and_judges_registered_jobs() {
         .any(|r| r["slot"].as_u64() == Some(mismatch_key.1)));
     // Time for the paused reader to see its session closed.
     std::thread::sleep(QUIET_V1);
-    assert!(!committing.is_finished(), "the held registration still drains the gate");
+    assert!(
+        !committing.is_finished(),
+        "the held registration still drains the gate"
+    );
     drop(held);
     let committed = committing.join().unwrap();
     assert!(committed.is_ok(), "{committed:?}");
@@ -1011,7 +1087,10 @@ fn registration_cutoff_cancels_a_paused_reader_and_judges_registered_jobs() {
         BatchPhaseV1::Committed,
         "the paused FAIL is never judged"
     );
-    assert!(!rig.receiver.run_stop_v1().stopped_v1(), "the FAIL never halts");
+    assert!(
+        !rig.receiver.run_stop_v1().stopped_v1(),
+        "the FAIL never halts"
+    );
     assert!(journal_kinds_v1(&rig, "run_halted").is_empty());
     rig.close_v1();
 }

@@ -384,30 +384,25 @@ fn local_submission_v1(
 
 /// The test for ACK `id`.
 fn ack_of_v1(id: u64) -> impl Fn(&FrameHeaderV1) -> bool {
-    move |header: &FrameHeaderV1| {
-        matches!(header, FrameHeaderV1::Ack { transmission, .. } if *transmission == id)
-    }
+    move |header: &FrameHeaderV1| matches!(header, FrameHeaderV1::Ack { transmission, .. } if *transmission == id)
 }
 
 /// The test for RELEASE `id`.
 fn release_of_v1(id: u64) -> impl Fn(&FrameHeaderV1) -> bool {
-    move |header: &FrameHeaderV1| {
-        matches!(header, FrameHeaderV1::Release { transmission, .. } if *transmission == id)
-    }
+    move |header: &FrameHeaderV1| matches!(header, FrameHeaderV1::Release { transmission, .. } if *transmission == id)
 }
 
 /// The test for GRANT `id`.
 fn grant_of_v1(id: u64) -> impl Fn(&FrameHeaderV1) -> bool {
-    move |header: &FrameHeaderV1| {
-        matches!(header, FrameHeaderV1::Grant { transmission, .. } if *transmission == id)
-    }
+    move |header: &FrameHeaderV1| matches!(header, FrameHeaderV1::Grant { transmission, .. } if *transmission == id)
 }
 
 /// The test for either outcome of `id`, ACK or RELEASE.
 fn outcome_of_v1(id: u64) -> impl Fn(&FrameHeaderV1) -> bool {
     move |header: &FrameHeaderV1| match header {
-        FrameHeaderV1::Ack { transmission, .. }
-        | FrameHeaderV1::Release { transmission, .. } => *transmission == id,
+        FrameHeaderV1::Ack { transmission, .. } | FrameHeaderV1::Release { transmission, .. } => {
+            *transmission == id
+        }
         _ => false,
     }
 }
@@ -416,7 +411,10 @@ fn outcome_of_v1(id: u64) -> impl Fn(&FrameHeaderV1) -> bool {
 fn closed_with_v1(live: &LivePeerV1, reason: &str) {
     eventually_v1("the session closes", || live.peer.end_v1().is_some());
     let end = live.peer.end_v1().unwrap();
-    assert!(end.contains(reason), "closed for {end:?}, not for {reason:?}");
+    assert!(
+        end.contains(reason),
+        "closed for {end:?}, not for {reason:?}"
+    );
 }
 
 /// Whether the journal holds a refusal of a record for `slot`.
@@ -832,7 +830,11 @@ fn late_record_identical_on_a_durable_slot_gets_ack() {
         ),
         "{answer:?}"
     );
-    assert_eq!(peak, (0, 0), "a durable identical body needs no reservation");
+    assert_eq!(
+        peak,
+        (0, 0),
+        "a durable identical body needs no reservation"
+    );
     assert!(live.peer.end_v1().is_none());
     assert_running_v1(&rig);
     rig.close_v1();
@@ -924,14 +926,21 @@ fn late_record_for_an_expired_unused_lease_binds_its_grant_and_commits() {
     let expired = leased + term + Duration::from_millis(600);
     std::thread::sleep(expired.saturating_duration_since(Instant::now()));
     assert!(live.peer.end_v1().is_none(), "the grant is not yet due");
-    assert!(!rig.durable_v1(key.1), "nothing committed while the lease ran");
+    assert!(
+        !rig.durable_v1(key.1),
+        "nothing committed while the lease ran"
+    );
     live.send_v1(&record);
     assert!(
         reply_within_v1(&live, WAIT_V1, ack_of_v1(1)).is_some(),
         "the body for the expired lease is the first valid submission"
     );
     assert!(rig.durable_v1(key.1));
-    assert_eq!(live.peer.credit_used_v1(), (0, 0), "the credit was never used");
+    assert_eq!(
+        live.peer.credit_used_v1(),
+        (0, 0),
+        "the credit was never used"
+    );
     assert_running_v1(&rig);
     rig.close_v1();
 }
@@ -966,11 +975,17 @@ fn verification_cutoff_judges_admitted_jobs_and_admits_nothing_after_the_close()
     live.send_v1(&malformed);
     let (valid_wire, valid_decoded) = charge_of_v1(&valid);
     let (malformed_wire, malformed_decoded) = charge_of_v1(&malformed);
-    let both = (valid_wire + malformed_wire, valid_decoded + malformed_decoded);
+    let both = (
+        valid_wire + malformed_wire,
+        valid_decoded + malformed_decoded,
+    );
     eventually_v1("both bodies are admitted", || {
         live.peer.credit_used_v1() == both
     });
-    assert!(live.peer.end_v1().is_none(), "nothing is judged while the workers are held");
+    assert!(
+        live.peer.end_v1().is_none(),
+        "nothing is judged while the workers are held"
+    );
     rig.receiver.set_hooks_v1(ReceiverHooksV1::default());
     closed_with_v1(&live, "a record failed verification");
     eventually_v1("the valid admitted job is judged", || {
@@ -1120,10 +1135,7 @@ fn a_stalled_writer_does_not_block_the_stop_and_only_release_is_decided_after_it
     other.send_v1(&rts_for_v1(&record, 1));
     other.send_v1(&record);
     let after_stop = |reply: &FrameHeaderV1| {
-        matches!(
-            reply,
-            FrameHeaderV1::Release { .. } | FrameHeaderV1::Bye {}
-        )
+        matches!(reply, FrameHeaderV1::Release { .. } | FrameHeaderV1::Bye {})
     };
     let deadline = Instant::now() + WAIT_V1;
     loop {
@@ -1139,7 +1151,10 @@ fn a_stalled_writer_does_not_block_the_stop_and_only_release_is_decided_after_it
     while let Some(reply) = other.next_reply_v1(Duration::from_millis(500)) {
         assert!(after_stop(&reply), "{reply:?} was decided after the stop");
     }
-    assert!(other.peer.end_v1().is_none(), "the idle session's writer never stalled");
+    assert!(
+        other.peer.end_v1().is_none(),
+        "the idle session's writer never stalled"
+    );
     assert!(journal_kinds_v1(&rig, "late_after_stop")
         .iter()
         .any(|r| r["slot"].as_u64() == Some(other_key.1)));
@@ -1163,10 +1178,7 @@ fn gate_drainage_commits_while_two_sessions_send_durable_replays() {
     let first = live_peer_v1(&rig.receiver, "drain-first", 1);
     let second = live_peer_v1(&rig.receiver, "drain-second", 1);
     rig.open_v1(&[&first, &second]);
-    let keys = [
-        first.next_lease_v1(WAIT_V1),
-        second.next_lease_v1(WAIT_V1),
-    ];
+    let keys = [first.next_lease_v1(WAIT_V1), second.next_lease_v1(WAIT_V1)];
     for slot in 0..rig.episodes.len() as u64 {
         assert_eq!(rig.commit_locally_v1(slot), IngestDecisionV1::Publish);
     }

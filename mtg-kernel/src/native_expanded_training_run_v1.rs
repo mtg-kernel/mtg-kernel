@@ -7977,11 +7977,18 @@ mod tests {
         for record in records.iter().filter(|r| r["kind"] == "identity") {
             let batch = record["batch"].as_u64().unwrap();
             let slot = record["slot"].as_u64().unwrap();
-            assert!(seen.insert((batch, slot)), "batch {batch} slot {slot} committed twice");
+            assert!(
+                seen.insert((batch, slot)),
+                "batch {batch} slot {slot} committed twice"
+            );
             let by_actor = record["source"]
                 .as_str()
                 .is_some_and(|source| source.starts_with("Remote"));
-            assert_eq!(by_actor, slot % 2 == 1, "batch {batch} slot {slot}: {record}");
+            assert_eq!(
+                by_actor,
+                slot % 2 == 1,
+                "batch {batch} slot {slot}: {record}"
+            );
             remote += usize::from(by_actor);
         }
         let slots: usize = config
@@ -7990,7 +7997,11 @@ mod tests {
             .map(|scheduled| scheduled.episodes.len())
             .sum();
         assert_eq!(seen.len(), slots);
-        assert_eq!(remote * 2, slots, "the actor played exactly half of the slots");
+        assert_eq!(
+            remote * 2,
+            slots,
+            "the actor played exactly half of the slots"
+        );
         eprintln!("pooled trainer exit: {remote} of {slots} slots played by the actor");
     }
 }
