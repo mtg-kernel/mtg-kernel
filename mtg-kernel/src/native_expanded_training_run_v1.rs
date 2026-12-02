@@ -1283,7 +1283,8 @@ fn reverify_validated_collection(
             .iter()
             .map(|trajectory| {
                 scope.spawn(move || {
-                    let _placement = cpu_placement_v1::register_v1(placement);
+                    let registration = cpu_placement_v1::register_v1(placement);
+                    registration.work_allowed_v1()?;
                     verify_pin(trajectory)
                 })
             })
@@ -1436,7 +1437,8 @@ fn validate_collection_episodes_bounded_v1(
             .zip(&admitted)
             .map(|(trajectory, admitted)| {
                 scope.spawn(move || -> Result<CollectionTrajectoryFieldsV1, String> {
-                    let _placement = cpu_placement_v1::register_v1(placement);
+                    let registration = cpu_placement_v1::register_v1(placement);
+                    registration.work_allowed_v1()?;
                     let bytes = read_pin_bounded_shared_v1(trajectory, ARTIFACT_CAP)?;
                     admitted.check_v1(&bytes)?;
                     match take_collection_fields_v1(&trajectory.sha256, &bytes) {
@@ -1497,11 +1499,17 @@ fn validate_collection_episodes_bounded_v1(
     Ok(trajectories)
 }
 
+/// A recovered update's preparation telemetry against the run's
+/// configuration. A `lagged` update (`collection_policy_lag_v1`) is
+/// prepared in order only: a lagged update refuses a staged batch at entry,
+/// so its record may not claim staged preparation, exactly as the signed
+/// lag line's validator required (769c212cc7 `:1504`).
 fn validate_preparation_execution(
     document: &Value,
     workers: usize,
     max_prepared_tensor_mebibytes: usize,
     max_preparation_groups: usize,
+    lagged: bool,
 ) -> Result<(), String> {
     let telemetry = document.get("update_preparation");
     if workers == 1 {
@@ -1519,7 +1527,7 @@ fn validate_preparation_execution(
         Some("mtg-kernel-ordered-update-preparation/v1") => {
             telemetry["started_workers"] == (workers as u64).min(jobs)
         }
-        Some("mtg-kernel-staged-update-preparation/v1") => telemetry["started_workers"]
+        Some("mtg-kernel-staged-update-preparation/v1") if !lagged => telemetry["started_workers"]
             .as_u64()
             .is_some_and(|actual| (1..=workers as u64).contains(&actual)),
         _ => false,
@@ -1601,6 +1609,7 @@ fn validate_update(
         preparation_workers,
         max_prepared_tensor_mebibytes,
         max_preparation_groups,
+        collection_policy_lag.is_some(),
     )?;
     check(
         document["complete"] == true
@@ -2190,15 +2199,22 @@ fn start_next_collection_v1(
             .name("lagged-collection".into())
             .stack_size(LAGGED_COLLECTION_STACK_BYTES)
             .spawn(move || {
-                let _placement = cpu_placement_v1::register_v1(helper);
+                let registration = cpu_placement_v1::register_v1(helper);
+                // A helper the generation check refuses collects nothing.
+                if let Err(refused) = registration.work_allowed_v1() {
+                    return (Err(refused), 0.0);
+                }
                 let started = Instant::now();
                 let result = execute_collection_v1(command, &attempt);
+                // Sampled where the collection returns, before any test
+                // point or placement work.
+                let seconds = started.elapsed().as_secs_f64();
                 #[cfg(test)]
                 let result = result.and_then(|()| {
                     lag_points_for_test_v1::hit_v1(&points, LagPointV1::HelperCollected(index))
                 });
                 cpu_placement_v1::close_overlap_v1(token);
-                (result, started.elapsed().as_secs_f64())
+                (result, seconds)
             }),
     };
     let handle = spawned.map_err(err)?;
@@ -2330,7 +2346,9 @@ fn run_attached_v1(
         .map_err(err)?;
     lock.try_lock()
         .map_err(|e| format!("run already has an active writer or cannot lock: {e}"))?;
-    cpu_placement_v1::admitted_v1();
+    // Under CPU placement, the run's receipt number is reserved now, while
+    // the run holds the writer lock.
+    cpu_placement_v1::admitted_v1()?;
     #[cfg(test)]
     let points = lag_points_for_test_v1::armed_v1(root);
     // A converted (no-state-digest) run loads its initial source before the
@@ -2891,6 +2909,9 @@ fn run_attached_v1(
                 "available":sq["available"]});
         }
         receipts.push(publish(&directory, "complete.json", &receipt)?);
+        // Sampled at the commit, before any placement work or test point.
+        let final_slot_to_commit_seconds = last_episode_finished
+            .map(|finished| iteration_started.elapsed().as_secs_f64() - finished);
         // CPU placement: the update is committed, so the next batch's
         // collection, if it still runs, takes every granted CPU.
         if let Some(flight) = &in_flight {
@@ -2898,8 +2919,6 @@ fn run_attached_v1(
         }
         #[cfg(test)]
         lag_points_for_test_v1::hit_v1(&points, LagPointV1::Committed(index))?;
-        let final_slot_to_commit_seconds = last_episode_finished
-            .map(|finished| iteration_started.elapsed().as_secs_f64() - finished);
         if lag {
             previous = Some((current.clone(), current_identity.clone()));
         }
@@ -3427,21 +3446,23 @@ mod tests {
         }
         let legacy = json!({"update_preparation": {"schema": "mtg-kernel-ordered-update-preparation/v1",
             "requested_workers": 4, "physical_group_jobs": 10, "started_workers": 4}});
-        validate_preparation_execution(&legacy, 4, 256, 65_536).unwrap();
-        assert!(validate_preparation_execution(&legacy, 4, 1024, 65_536)
-            .unwrap_err()
-            .contains("preparation bound differs"));
+        validate_preparation_execution(&legacy, 4, 256, 65_536, false).unwrap();
+        assert!(
+            validate_preparation_execution(&legacy, 4, 1024, 65_536, false)
+                .unwrap_err()
+                .contains("preparation bound differs")
+        );
         let recorded = json!({"update_preparation": {"schema": "mtg-kernel-ordered-update-preparation/v1",
             "requested_workers": 4, "physical_group_jobs": 10, "started_workers": 4,
             "max_decoded_tensor_bytes": 1024u64 * 1024 * 1024}});
-        validate_preparation_execution(&recorded, 4, 1024, 65_536).unwrap();
-        assert!(validate_preparation_execution(&recorded, 4, 256, 65_536).is_err());
+        validate_preparation_execution(&recorded, 4, 1024, 65_536, false).unwrap();
+        assert!(validate_preparation_execution(&recorded, 4, 256, 65_536, false).is_err());
         // The recovered job count is bounded by the run's group bound, which
         // follows `max_trajectory_batch_mebibytes` (65,536 by default).
         let large = json!({"update_preparation": {"schema": "mtg-kernel-ordered-update-preparation/v1",
             "requested_workers": 4, "physical_group_jobs": 70_000, "started_workers": 4}});
-        assert!(validate_preparation_execution(&large, 4, 256, 65_536).is_err());
-        validate_preparation_execution(&large, 4, 256, 262_144).unwrap();
+        assert!(validate_preparation_execution(&large, 4, 256, 65_536, false).is_err());
+        validate_preparation_execution(&large, 4, 256, 262_144, false).unwrap();
         let mut raised = schedule();
         raised.preparation_workers = 4;
         raised.max_trajectory_batch_mebibytes = 2048;
@@ -4184,14 +4205,14 @@ mod tests {
     #[test]
     fn recovered_update_must_match_actual_preparation_mode() {
         let serial = json!({});
-        validate_preparation_execution(&serial, 1, 256, 65_536).unwrap();
-        assert!(validate_preparation_execution(&serial, 4, 256, 65_536).is_err());
+        validate_preparation_execution(&serial, 1, 256, 65_536, false).unwrap();
+        assert!(validate_preparation_execution(&serial, 4, 256, 65_536, false).is_err());
         let prepared = json!({"update_preparation":{
             "schema":"mtg-kernel-ordered-update-preparation/v1",
             "requested_workers":4,"started_workers":3,"physical_group_jobs":3}});
-        validate_preparation_execution(&prepared, 4, 256, 65_536).unwrap();
-        assert!(validate_preparation_execution(&prepared, 1, 256, 65_536).is_err());
-        assert!(validate_preparation_execution(&prepared, 2, 256, 65_536).is_err());
+        validate_preparation_execution(&prepared, 4, 256, 65_536, false).unwrap();
+        assert!(validate_preparation_execution(&prepared, 1, 256, 65_536, false).is_err());
+        assert!(validate_preparation_execution(&prepared, 2, 256, 65_536, false).is_err());
         for (field, bad) in [
             ("schema", json!("unknown")),
             ("started_workers", json!(4)),
@@ -4200,8 +4221,19 @@ mod tests {
         ] {
             let mut changed = prepared.clone();
             changed["update_preparation"][field] = bad;
-            assert!(validate_preparation_execution(&changed, 4, 256, 65_536).is_err());
+            assert!(validate_preparation_execution(&changed, 4, 256, 65_536, false).is_err());
         }
+        // Staged preparation (persistent workers) is today's recipe only: a
+        // lagged update is prepared in order, as the signed lag line's
+        // validator required (769c212cc7 `:1504`; review round 1, finding 2).
+        validate_preparation_execution(&prepared, 4, 256, 65_536, true).unwrap();
+        let mut staged = prepared.clone();
+        staged["update_preparation"]["schema"] = json!("mtg-kernel-staged-update-preparation/v1");
+        validate_preparation_execution(&staged, 4, 256, 65_536, false).unwrap();
+        assert_eq!(
+            validate_preparation_execution(&staged, 4, 256, 65_536, true).unwrap_err(),
+            "recovered update preparation differs from run configuration"
+        );
     }
 
     #[test]

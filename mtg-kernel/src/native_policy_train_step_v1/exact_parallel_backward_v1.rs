@@ -1089,13 +1089,26 @@ fn drain_in_parallel_v1<T: Send, S>(
             work(&mut state, item);
         }
     };
-    let helper = || match mxcsr.verify_worker_v1() {
-        Ok(()) => drain(),
-        Err(error) => {
-            refused
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert(error);
+    // Learner threads under CPU placement (L1 partition delta §3.2): each
+    // helper registers before any work, and one the generation check
+    // refuses takes no item.
+    let placement = crate::cpu_placement_v1::child_v1(crate::cpu_placement_v1::RoleV1::Learner);
+    let helper = || {
+        let registration = crate::cpu_placement_v1::register_v1(placement);
+        let allowed = match registration.work_allowed_v1() {
+            Ok(()) => mxcsr.verify_worker_v1(),
+            Err(_) => Err(NativePolicyTrainErrorV1::CpuPlacement {
+                code: CPU_PLACEMENT_REFUSED_WORKER_V1,
+            }),
+        };
+        match allowed {
+            Ok(()) => drain(),
+            Err(error) => {
+                refused
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(error);
+            }
         }
     };
     thread::scope(|scope| {

@@ -4,7 +4,7 @@
 //! a stop at a declared update, and a crash at any publication.
 
 use super::*;
-use crate::cpu_placement_v1::test_support_v1::is_receipt_path_v1;
+use crate::cpu_placement_v1::test_support_v1::{is_receipt_path_v1, receipts_v1};
 use crate::durable_publication_v1::crash_points_for_test_v1::{
     with_crash_at_path_v1, with_crash_point_v1, CrashPointV1,
 };
@@ -734,14 +734,66 @@ fn a_lag_run_stopped_at_an_update_resumes_to_the_uninterrupted_result_v1() {
 #[test]
 #[ignore = "slow: one crashed run and its resume per crash point; run before shipping a lag change"]
 fn a_lag_run_crashed_at_any_publication_resumes_to_the_uninterrupted_result_v1() {
-    crash_sweep_v1("lag-crash-points");
+    crash_sweep_v1("lag-crash-points", false);
+}
+
+/// The placement receipts of the invocations so far under `directory`
+/// (review round 1, finding 3): none without placement; with it, one per
+/// invocation, numbered in order, each with no degradation event, one attach
+/// and one detach, and its invocation's outcome from `outcomes`: an error
+/// that contains the text given, or None for a complete run.
+pub(super) fn assert_receipts_v1(
+    case: &str,
+    directory: &Path,
+    placed: bool,
+    outcomes: &[Option<&str>],
+) {
+    let receipts = receipts_v1(directory);
+    if !placed {
+        assert!(
+            receipts.is_empty(),
+            "{case}: an unplaced run wrote a placement receipt"
+        );
+        return;
+    }
+    assert_eq!(
+        receipts.len(),
+        outcomes.len(),
+        "{case}: one placement receipt per invocation"
+    );
+    for (index, (receipt, outcome)) in receipts.iter().zip(outcomes).enumerate() {
+        let at = format!("{case}, invocation {index}");
+        assert_eq!(receipt["invocation"], index, "{at}");
+        assert_eq!(
+            receipt["degradation_events"], 0,
+            "{at}: {}",
+            receipt["degradations"]
+        );
+        assert_eq!(receipt["unattached_degradation_events"], 0, "{at}");
+        assert_eq!(receipt["event_counts"]["attach"], 1, "{at}");
+        assert_eq!(receipt["event_counts"]["detach"], 1, "{at}");
+        match outcome {
+            Some(text) => assert!(
+                receipt["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(text)),
+                "{at}: {}",
+                receipt["error"]
+            ),
+            None => {
+                assert_eq!(receipt["error"], Value::Null, "{at}");
+                assert_eq!(receipt["completed_iterations"], 3, "{at}");
+            }
+        }
+    }
 }
 
 /// The crash sweep above for a run labelled `label`, under whatever CPU
 /// placement the calling thread has installed (`cpu_placement_tests` runs it
-/// under each placement). Placement receipts are not publications: the sweep
-/// leaves them out.
-pub(super) fn crash_sweep_v1(label: &str) {
+/// under each placement, with `placed`). Placement receipts are not
+/// publications: the file checks leave them out, and `assert_receipts_v1`
+/// checks every invocation's receipt before each cleanup.
+pub(super) fn crash_sweep_v1(label: &str, placed: bool) {
     let config = lag_config_v1(label, 3);
     config.validate_v1().unwrap();
     let directory = config.output_directory.clone();
@@ -755,6 +807,7 @@ pub(super) fn crash_sweep_v1(label: &str) {
     assert!(!crashed);
     assert_eq!(reference["complete"], true);
     assert_eq!(reference["actual_identity"]["adam_step"], 3);
+    assert_receipts_v1("uninterrupted", &directory, placed, &[None]);
     fs::rename(&directory, &reference_directory).unwrap();
     let reference_files: std::collections::BTreeMap<PathBuf, Vec<u8>> =
         files_under_v1(&reference_directory)
@@ -793,6 +846,7 @@ pub(super) fn crash_sweep_v1(label: &str) {
             assert!(crashed, "{case}: never reached");
             let error = crashed_run.unwrap_err();
             assert!(error.contains("injected crash"), "{case}: {error}");
+            assert_receipts_v1(&case, &directory, placed, &[Some("injected crash")]);
             for (path, bytes) in files_under_v1(&directory) {
                 let name = path.file_name().unwrap().to_str().unwrap();
                 if (name.starts_with('.') && name.contains(".stage")) || is_receipt_path_v1(&path) {
@@ -818,6 +872,7 @@ pub(super) fn crash_sweep_v1(label: &str) {
                     "{case}: {field}"
                 );
             }
+            assert_receipts_v1(&case, &directory, placed, &[Some("injected crash"), None]);
             fs::remove_dir_all(&directory).unwrap();
         }
     }

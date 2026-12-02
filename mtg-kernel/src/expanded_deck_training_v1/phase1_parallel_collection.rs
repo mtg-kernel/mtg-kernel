@@ -159,7 +159,12 @@ where
                 .name(format!("expanded-collector-{worker}"))
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
-                    let _placement = crate::cpu_placement_v1::register_v1(placement);
+                    let registration = crate::cpu_placement_v1::register_v1(placement);
+                    // A collector the generation check refuses plays no game.
+                    if let Err(refused) = registration.work_allowed_v1() {
+                        cancelled.store(true, Ordering::Release);
+                        return Err(format!("collector {worker}: {refused}"));
+                    }
                     // Policy forwards on this thread may use the exact GPU
                     // service when the run installed one (same bits).
                     #[cfg(feature = "gpu-exact-v1")]

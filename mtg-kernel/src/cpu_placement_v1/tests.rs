@@ -306,7 +306,7 @@ fn disabled_placement_is_inert_and_takes_no_lock_v1() {
         close_overlap_v1(None);
         assert_eq!(spawn_child_v1(|| Ok(7)).unwrap(), 7);
         assert!(timing_member_v1(true).is_none());
-        admitted_v1();
+        admitted_v1().unwrap();
         assert!(current_v1().is_none());
         assert_eq!(locks_taken_v1(), 0);
     })
@@ -365,7 +365,7 @@ fn a_run_attaches_alone_and_detaches_with_its_receipt_v1() {
         assert!(current_v1().is_none());
         // Admitted: the receipt is also written under the output.
         let run = attach_v1(&output);
-        admitted_v1();
+        admitted_v1().unwrap();
         let result = run
             .finish_v1(Ok(json!({"completed_iterations": 3})))
             .unwrap();
@@ -731,7 +731,7 @@ fn failed_calls_and_mismatches_are_counted_degradations_v1() {
     let output = scratch_v1("degradations");
     on_thread_v1(controller, move || {
         let run = attach_v1(&output);
-        admitted_v1();
+        admitted_v1().unwrap();
         let generation = controller.attached_v1().unwrap();
         let learner =
             WorkerV1::spawn_v1(controller, Some(os), "learner", child_v1(RoleV1::Learner));
@@ -1272,7 +1272,7 @@ fn invocation_numbers_follow_writer_ownership_v1() {
         thread::spawn(move || {
             with_installed_v1(second, || {
                 let run = attach_v1(&output);
-                admitted_v1();
+                admitted_v1().unwrap();
                 run.finish_v1(Ok(json!({"completed_iterations": 7})))
                     .unwrap();
             })
@@ -1284,7 +1284,7 @@ fn invocation_numbers_follow_writer_ownership_v1() {
         let output = output.clone();
         on_thread_v1(first, move || {
             let run = attach_v1(&output);
-            admitted_v1();
+            admitted_v1().unwrap();
             run.finish_v1(Ok(json!({"completed_iterations": 3})))
                 .unwrap();
         });
@@ -1329,7 +1329,7 @@ fn a_receipt_appears_under_its_final_name_only_complete_v1() {
             let output = output.clone();
             on_thread_v1(controller, move || {
                 let run = attach_v1(&output);
-                admitted_v1();
+                admitted_v1().unwrap();
                 run.finish_v1(Ok(json!({}))).unwrap();
             })
         },
@@ -1349,7 +1349,7 @@ fn the_receipt_keeps_every_audit_detail_v1() {
     let written = output.clone();
     on_thread_v1(controller, move || {
         let run = attach_v1(&written);
-        admitted_v1();
+        admitted_v1().unwrap();
         let learner =
             WorkerV1::spawn_v1(controller, Some(os), "learner", child_v1(RoleV1::Learner));
         let guard = open_overlap_v1(1).unwrap();
@@ -1434,10 +1434,8 @@ mod kernel {
             (PlacementModeV1::Priority, None),
             (PlacementModeV1::Shared, None),
         ] {
-            let Some(controller) = platform_controller_v1(mode, split) else {
-                eprintln!("{mode:?} skipped: one granted CPU");
-                continue;
-            };
+            let controller = platform_controller_v1(mode, split)
+                .unwrap_or_else(|| panic!("{mode:?}: a partition needs two granted CPUs"));
             on_thread_v1(controller, move || {
                 let os = controller.os_v1();
                 let (g, c, l) = controller.sets_v1();
@@ -1505,10 +1503,8 @@ mod kernel {
     /// records, and runs on, G.
     #[test]
     fn kernel_an_external_child_inherits_the_recorded_placement_v1() {
-        let Some(controller) = platform_controller_v1(PlacementModeV1::Partition, Some(1)) else {
-            eprintln!("skipped: one granted CPU");
-            return;
-        };
+        let controller = platform_controller_v1(PlacementModeV1::Partition, Some(1))
+            .expect("a partition needs two granted CPUs");
         on_thread_v1(controller, move || {
             let os = controller.os_v1();
             let run = attach_v1(Path::new("/never-written"));

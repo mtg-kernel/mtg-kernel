@@ -1475,7 +1475,15 @@ pub(crate) enum NativePolicyTrainErrorV1 {
     MxcsrPinnedState {
         observed: u32,
     },
+    /// A worker thread that CPU placement refused by its run generation
+    /// (L1 partition delta §3.2, "Generation check"): it did no work.
+    CpuPlacement {
+        code: &'static str,
+    },
 }
+
+/// The code of a worker that CPU placement refused by its run generation.
+pub(crate) const CPU_PLACEMENT_REFUSED_WORKER_V1: &str = "cpu-placement-stale-generation";
 
 impl Display for NativePolicyTrainErrorV1 {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
@@ -4024,9 +4032,22 @@ fn fixed_partition_backward_gradients_dims_v1<D: NetDimsV1>(
                     thread::Builder::new()
                         .name(format!("native-fixed-backward-{worker_index}"))
                         .spawn_scoped(scope, move || {
-                            let _placement = crate::cpu_placement_v1::register_v1(placement);
-                            // A worker outside the pinned MXCSR state fails
-                            // each of its partitions without computing them.
+                            let registration = crate::cpu_placement_v1::register_v1(placement);
+                            // A worker the generation check refuses, or one
+                            // outside the pinned MXCSR state, fails each of
+                            // its partitions without computing them.
+                            if registration.work_allowed_v1().is_err() {
+                                return chunk
+                                    .iter()
+                                    .map(|_| {
+                                        FixedPartitionBackwardOutcomeV1::Completed(Err(
+                                            NativePolicyTrainErrorV1::CpuPlacement {
+                                                code: CPU_PLACEMENT_REFUSED_WORKER_V1,
+                                            },
+                                        ))
+                                    })
+                                    .collect();
+                            }
                             if let Err(error) = mxcsr.verify_worker_v1() {
                                 return chunk
                                     .iter()
@@ -4263,7 +4284,21 @@ fn collect_parallel_packed_recomputes_v1(
                 thread::Builder::new()
                     .name(format!("native-packed-recompute-{worker_index}"))
                     .spawn_scoped(scope, move || {
-                        let _placement = crate::cpu_placement_v1::register_v1(placement);
+                        let registration = crate::cpu_placement_v1::register_v1(placement);
+                        // A worker the generation check refuses recomputes
+                        // none of its substeps.
+                        if registration.work_allowed_v1().is_err() {
+                            return chunk
+                                .iter()
+                                .map(|_| {
+                                    PackedIndependentRecomputeOutcomeV1::Completed(Err(
+                                        NativePolicyTrainErrorV1::CpuPlacement {
+                                            code: CPU_PLACEMENT_REFUSED_WORKER_V1,
+                                        },
+                                    ))
+                                })
+                                .collect();
+                        }
                         recompute_packed_chunk_v1(
                             parameters,
                             config,

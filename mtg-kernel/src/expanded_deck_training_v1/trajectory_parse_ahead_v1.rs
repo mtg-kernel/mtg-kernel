@@ -21,7 +21,7 @@
 //! those bytes returns the same values; nothing is left for helpers to parse.
 
 use super::*;
-use crate::cpu_placement_v1::{self, HelperReservationV1, RegistrationV1, RoleV1};
+use crate::cpu_placement_v1::{self, HelperReservationV1, OwnerV1, RegistrationV1, RoleV1};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -129,6 +129,11 @@ struct EntryV1 {
     /// length, so held parses stay bounded as before.
     charge: usize,
     slots: [SlotV1; 2],
+    /// Under CPU placement, the run that offered the bytes (None when
+    /// unplaced). Only that run's helpers claim the entry's queued parses
+    /// (L1 partition delta §3.2); a reader of the same bytes still takes the
+    /// result, whichever run it belongs to.
+    owner: Option<OwnerV1>,
 }
 
 #[derive(Default)]
@@ -153,21 +158,45 @@ impl StateV1 {
         }
     }
 
-    /// The next queued parse, marked running.
-    fn claim_v1(&mut self) -> Option<(String, KindV1, Arc<Vec<u8>>)> {
+    /// The next queued parse that `owner`'s run offered, marked running.
+    /// Queued parses of other runs stay queued for their own helpers; keys
+    /// whose parse is no longer queued are dropped from the queues.
+    fn claim_v1(&mut self, owner: Option<OwnerV1>) -> Option<(String, KindV1, Arc<Vec<u8>>)> {
         for kind in [KindV1::CollectionFields, KindV1::Trajectory] {
-            while let Some(key) = self.queues[kind as usize].pop_front() {
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    let slot = &mut entry.slots[kind as usize];
-                    if matches!(slot, SlotV1::Queued) {
-                        *slot = SlotV1::Running;
+            let queue = &mut self.queues[kind as usize];
+            let mut index = 0;
+            while index < queue.len() {
+                match self.entries.get_mut(&queue[index]) {
+                    Some(entry) if matches!(entry.slots[kind as usize], SlotV1::Queued) => {
+                        if entry.owner != owner {
+                            index += 1;
+                            continue;
+                        }
+                        entry.slots[kind as usize] = SlotV1::Running;
                         let bytes = Arc::clone(&entry.bytes);
+                        let key = queue.remove(index).expect("a queued key at its index");
                         return Some((key, kind, bytes));
+                    }
+                    _ => {
+                        queue.remove(index);
                     }
                 }
             }
         }
         None
+    }
+
+    /// Whether a parse that `owner`'s run offered is queued.
+    fn has_queued_v1(&self, owner: Option<OwnerV1>) -> bool {
+        [KindV1::CollectionFields, KindV1::Trajectory]
+            .into_iter()
+            .any(|kind| {
+                self.queues[kind as usize].iter().any(|key| {
+                    self.entries.get(key).is_some_and(|entry| {
+                        entry.owner == owner && matches!(entry.slots[kind as usize], SlotV1::Queued)
+                    })
+                })
+            })
     }
 
     /// Stores a finished parse if its entry still waits for it.
@@ -293,23 +322,33 @@ fn insert_v1(sha256: &str, bytes: impl Into<Arc<Vec<u8>>>, slots: [SlotV1; 2]) {
     let Ok(charge) = record_envelope_v1::record_length_v1(&bytes, MAX_FILE_BYTES) else {
         return;
     };
+    // The offering thread's run, under CPU placement.
+    let owner = cpu_placement_v1::owner_v1();
     let shared = shared_v1();
-    if insert_locked_v1(&mut lock_v1(shared), sha256, bytes, charge as usize, slots) {
+    if insert_locked_v1(
+        &mut lock_v1(shared),
+        sha256,
+        bytes,
+        charge as usize,
+        slots,
+        owner,
+    ) {
         // A reader waiting on a dropped entry parses its bytes itself.
         shared.changed.notify_all();
     }
 }
 
-/// Inserts an entry for a record of `record_length` bytes into the locked
-/// store, charged what it keeps alive (`retained_charge_v1`), dropping the
-/// oldest entries to make room. False when it is not held (too large, or
-/// already there).
+/// Inserts an entry for a record of `record_length` bytes, offered under
+/// `owner`'s run, into the locked store, charged what it keeps alive
+/// (`retained_charge_v1`), dropping the oldest entries to make room. False
+/// when it is not held (too large, or already there).
 fn insert_locked_v1(
     state: &mut StateV1,
     sha256: &str,
     bytes: Arc<Vec<u8>>,
     record_length: usize,
     slots: [SlotV1; 2],
+    owner: Option<OwnerV1>,
 ) -> bool {
     let charge = retained_charge_v1(record_length, bytes.capacity());
     if charge > PARSE_AHEAD_RETAINED_BYTES_V1 || state.entries.contains_key(sha256) {
@@ -336,6 +375,7 @@ fn insert_locked_v1(
             bytes,
             charge,
             slots,
+            owner,
         },
     );
     true
@@ -348,12 +388,15 @@ fn insert_locked_v1(
 /// Under CPU placement (L1 partition delta §3.2) the helper takes the
 /// starting collector's role, batch and run, reserved before the spawn, so
 /// that the run's detach waits for it. If the spawn fails, the dropped
-/// closure releases that reservation at once.
+/// closure releases that reservation at once. The helper claims only parses
+/// its own run offered, and starts only if one is queued.
 pub(super) fn start_helper_v1() {
     let shared = shared_v1();
     {
         let mut state = lock_v1(shared);
-        if state.queues.iter().all(VecDeque::is_empty) || state.helpers >= PARSE_AHEAD_HELPERS_V1 {
+        if !state.has_queued_v1(cpu_placement_v1::owner_v1())
+            || state.helpers >= PARSE_AHEAD_HELPERS_V1
+        {
             return;
         }
         state.helpers += 1;
@@ -428,17 +471,21 @@ impl Drop for ClaimV1 {
 }
 
 fn helper_v1(shared: &'static ParseAheadV1, reservation: Option<HelperReservationV1>) {
-    #[cfg(test)]
-    hold_helper_for_test_v1(reservation.as_ref());
-    // First statement: register. A helper the generation check refuses
-    // registered nothing and leaves the store's queue untouched.
-    let exit = HelperExitV1 {
+    let owner = reservation.as_ref().map(HelperReservationV1::owner_v1);
+    let child = reservation.as_ref().map(HelperReservationV1::child_v1);
+    // The exit guard exists before the helper registers, so a registration
+    // that unwinds still gives back the helper's place among the store's
+    // helpers, and then its reservation.
+    let mut exit = HelperExitV1 {
         shared,
-        registration: cpu_placement_v1::register_v1(
-            reservation.as_ref().map(HelperReservationV1::child_v1),
-        ),
+        registration: RegistrationV1::inert_v1(),
         reservation,
     };
+    #[cfg(test)]
+    hold_helper_for_test_v1(exit.reservation.as_ref());
+    // First statement: register. A helper the generation check refuses
+    // registered nothing and leaves the store's queue untouched.
+    exit.registration = cpu_placement_v1::register_v1(child);
     if exit.registration.refused_v1() {
         return;
     }
@@ -449,9 +496,10 @@ fn helper_v1(shared: &'static ParseAheadV1, reservation: Option<HelperReservatio
         panic!("planned parse-ahead helper panic");
     }
     // Before each claim from the process-wide queue: is the helper's run
-    // still the attached one? If not, it takes no more work.
+    // still the attached one, not yet detaching? If not, it takes no more
+    // work. It claims only parses its own run offered.
     while exit.registration.current_v1() {
-        let claimed = lock_v1(shared).claim_v1();
+        let claimed = lock_v1(shared).claim_v1(owner);
         let Some((key, kind, bytes)) = claimed else {
             break;
         };

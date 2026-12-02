@@ -4366,6 +4366,27 @@ pub(crate) fn execute_with_staging_v1(
     staged_collection: Option<&mut persistent_actors_v1::StagedCollectionV1<'_>>,
     staged_update: Option<persistent_actors_v1::StagedUpdateV1>,
 ) -> Result<Value, String> {
+    // A lagged update consumes no staged batch (the lagged slot table is a
+    // later milestone, L1 pipeline design v4, M2). Refused here, before any
+    // command dispatches, so that no update, the serial one that takes no
+    // staging argument included, drops a staged batch it was given.
+    if staged_update.is_some() {
+        let lagged = match &command {
+            ExpandedTrainingCommandV1::Update {
+                collection_policy_lag_v1,
+                ..
+            }
+            | ExpandedTrainingCommandV1::UpdatePrepared {
+                collection_policy_lag_v1,
+                ..
+            } => collection_policy_lag_v1.is_some(),
+            _ => false,
+        };
+        ensure(
+            !lagged,
+            "collection_policy_lag_v1 is not available with a staged persistent-worker update",
+        )?;
+    }
     match command {
         ExpandedTrainingCommandV1::ESupportedUpdate {
             source,

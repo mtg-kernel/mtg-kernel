@@ -9,12 +9,12 @@
 //! registered thread's actual mask and policy.
 
 use super::collection_policy_lag_tests::{
-    after_states_v1, crash_sweep_v1, fresh_directory_v1, lag_config_v1, TIMED,
+    after_states_v1, assert_receipts_v1, crash_sweep_v1, fresh_directory_v1, lag_config_v1, TIMED,
 };
 use super::*;
 use crate::cpu_placement_v1::test_support_v1::{
     current_v1, is_receipt_path_v1, locks_taken_v1, on_stale_thread_v1, platform_controller_v1,
-    receipts_v1, with_installed_v1,
+    platform_granted_v1, platform_partition_controller_v1, receipts_v1, with_installed_v1,
 };
 use crate::cpu_placement_v1::{
     ControllerV1, CpuSetV1, HookCallV1, HookPointV1, PhaseV1, PlacementModeV1, REFUSED_WORKER_V1,
@@ -24,41 +24,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Every placement M1.2 checks: shared, priority, and partitions with G's
-/// first CPU as C and with all but G's last CPU as C. A partition needs two
-/// granted CPUs.
+/// Every placement M1.2 checks: shared, priority, and two partitions with C
+/// and L swapped ([`partitions_for_v1`]). A qualifying result needs both
+/// partitions, so fewer than two granted CPUs are refused.
 fn placements_v1() -> Vec<(&'static str, &'static ControllerV1)> {
-    let shared = platform_controller_v1(PlacementModeV1::Shared, None).unwrap();
-    let granted = shared.sets_v1().0.count_v1();
     let mut placements = vec![
-        ("shared", shared),
+        (
+            "shared",
+            platform_controller_v1(PlacementModeV1::Shared, None).unwrap(),
+        ),
         (
             "priority",
             platform_controller_v1(PlacementModeV1::Priority, None).unwrap(),
         ),
     ];
-    for (name, split) in [
-        ("partition-first", 1),
-        ("partition-last", granted.saturating_sub(1)),
-    ] {
-        match platform_controller_v1(PlacementModeV1::Partition, Some(split)) {
-            Some(controller) => placements.push((name, controller)),
-            None => eprintln!("{name} skipped: {granted} granted CPU"),
-        }
+    let partitions = partitions_for_v1(&platform_granted_v1());
+    for (name, (collection, learner)) in ["partition-c-first", "partition-l-first"]
+        .into_iter()
+        .zip(partitions)
+    {
+        placements.push((name, platform_partition_controller_v1(collection, learner)));
     }
     placements
 }
 
-/// A partition (G's first CPU as C), or shared placement on one CPU.
-fn partition_or_shared_v1() -> &'static ControllerV1 {
+/// A partition with G's first CPU as C, refused on one granted CPU.
+fn partition_v1() -> &'static ControllerV1 {
     platform_controller_v1(PlacementModeV1::Partition, Some(1))
-        .or_else(|| platform_controller_v1(PlacementModeV1::Shared, None))
-        .unwrap()
+        .expect("a partition needs two granted CPUs")
 }
 
 /// A timing document's deterministic contents (L1 pipeline design v4, §5
-/// item 2): without its timing members and worker telemetry, and with only
-/// the path of each pin that names a timing document or `run.json`.
+/// item 2): every member but timings (names ending `_seconds` or `_ns`, and
+/// the phase profiles, which hold only timings) and worker telemetry, and of
+/// each pin that names a timing document or `run.json` only its path (such
+/// pins resolve within their own store, [`assert_pins_resolve_v1`]).
+/// `update_preparation` is compared without its own timings and worker
+/// telemetry (review round 1, finding 3).
 fn deterministic_v1(value: &Value) -> Value {
     match value {
         Value::Object(members) => {
@@ -75,12 +77,10 @@ fn deterministic_v1(value: &Value) -> Value {
                             || name.ends_with("_ns")
                             || matches!(
                                 name.as_str(),
-                                "update_preparation"
-                                    | "gae_phase_profile"
+                                "gae_phase_profile"
+                                    | "collection_phase_profile"
                                     | "collection_worker_timings"
                                     | "worker_timings"
-                                    | "timing_scope"
-                                    | "memory_scope"
                             )
                             || (names_timed && name.as_str() != "path"))
                     })
@@ -93,14 +93,102 @@ fn deterministic_v1(value: &Value) -> Value {
     }
 }
 
-/// Compares a run's files with a reference run's at the same paths: every
-/// file but the lock and placement receipts byte for byte, and the timing
-/// documents in their deterministic contents.
+/// A file's JSON record: the file itself, or a sealed record's contents
+/// (`record_envelope_v1`). None for any other file (a binary checkpoint).
+fn json_record_v1(bytes: &[u8]) -> Option<Value> {
+    serde_json::from_slice(bytes).ok().or_else(|| {
+        let record =
+            crate::expanded_deck_training_v1::record_envelope_v1::open_v1(bytes, ARTIFACT_CAP)
+                .ok()?;
+        serde_json::from_slice(&record).ok()
+    })
+}
+
+/// Every SHA-256 pin (`{"path", "sha256"}`) in a JSON value.
+fn pins_in_v1(value: &Value, pins: &mut Vec<(PathBuf, String)>) {
+    match value {
+        Value::Object(members) => {
+            if let (Some(Value::String(path)), Some(Value::String(sha256))) =
+                (members.get("path"), members.get("sha256"))
+            {
+                pins.push((PathBuf::from(path), sha256.clone()));
+            }
+            for member in members.values() {
+                pins_in_v1(member, pins);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                pins_in_v1(item, pins);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// v4 §5 item 4 within one store (review round 1, finding 3): every SHA-256
+/// pin in the store's documents resolves to a file of that store with
+/// exactly that hash, pins of timing documents and `run.json` included. A
+/// store is read from its snapshot, never through the paths its pins name:
+/// the root those paths share is the store's own, though the store may
+/// since have been renamed. A pin of a file outside that root (a shared
+/// input) resolves on disk.
+fn assert_pins_resolve_v1(case: &str, files: &BTreeMap<PathBuf, Vec<u8>>) {
+    let mut pins = Vec::new();
+    for bytes in files.values() {
+        if let Some(document) = json_record_v1(bytes) {
+            pins_in_v1(&document, &mut pins);
+        }
+    }
+    // The root the store's own pins name: the prefix most pins share before
+    // a path of the store.
+    let mut roots: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for (path, _) in &pins {
+        if let Some(relative) = files
+            .keys()
+            .filter(|relative| path.ends_with(relative))
+            .max_by_key(|relative| relative.components().count())
+        {
+            let mut root = path.clone();
+            for _ in relative.components() {
+                root.pop();
+            }
+            *roots.entry(root).or_default() += 1;
+        }
+    }
+    let root = roots
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(root, _)| root);
+    for (path, sha256) in &pins {
+        let bytes = match root.as_ref().and_then(|root| path.strip_prefix(root).ok()) {
+            Some(relative) => files.get(relative).cloned().unwrap_or_else(|| {
+                panic!("{case}: pin {} names no file of its store", path.display())
+            }),
+            None => fs::read(path).unwrap_or_else(|error| {
+                panic!("{case}: pin {} outside the store: {error}", path.display())
+            }),
+        };
+        assert_eq!(
+            &digest(&bytes),
+            sha256,
+            "{case}: pin {} does not resolve within its store",
+            path.display()
+        );
+    }
+}
+
+/// Compares a run's files with a reference run's at the same paths (v4 §5
+/// items 2 and 4): first every pin of each store resolves within that store;
+/// then every file but the lock and placement receipts matches byte for
+/// byte, and the timing documents in their deterministic contents.
 fn assert_same_files_v1(
     case: &str,
     files: &BTreeMap<PathBuf, Vec<u8>>,
     reference: &BTreeMap<PathBuf, Vec<u8>>,
 ) {
+    assert_pins_resolve_v1(&format!("{case}, candidate"), files);
+    assert_pins_resolve_v1(&format!("{case}, reference"), reference);
     let published: BTreeSet<&PathBuf> = files
         .keys()
         .filter(|path| !is_receipt_path_v1(path))
@@ -160,6 +248,9 @@ fn every_placement_trains_the_same_states_and_bytes_v1() {
     let reference_directory = fresh_directory_v1(&base, "placed-reference");
     let reference = run_native_expanded_training_v1(&config, None).unwrap();
     assert_eq!(reference["complete"], true);
+    // The reference's states are read from its own store, before the rename
+    // that frees its paths for the candidates (review round 1, finding 3).
+    let reference_states = after_states_v1(&reference);
     fs::rename(&config.output_directory, &reference_directory).unwrap();
     let reference_files = files_under_v1(&reference_directory);
     for (name, controller) in placements_v1() {
@@ -172,11 +263,7 @@ fn every_placement_trains_the_same_states_and_bytes_v1() {
             result["actual_identity"], reference["actual_identity"],
             "{name}"
         );
-        assert_eq!(
-            after_states_v1(&result),
-            after_states_v1(&reference),
-            "{name}"
-        );
+        assert_eq!(after_states_v1(&result), reference_states, "{name}");
         assert_same_files_v1(
             name,
             &files_under_v1(&config.output_directory),
@@ -261,7 +348,7 @@ fn assert_placed_v1(controller: &ControllerV1, at: &str) {
 #[test]
 fn elastic_endpoints_hold_with_a_fast_and_a_slow_helper_v1() {
     for case in ["fast", "slow"] {
-        let controller = partition_or_shared_v1();
+        let controller = partition_v1();
         let mut config = lag_config_v1(&format!("placement-{case}-helper"), 3);
         config.output_directory = fresh_directory_v1(&config, &format!("placed-{case}"));
         let seen = Arc::new(SeenV1::default());
@@ -340,7 +427,7 @@ fn every_failure_path_leaves_no_open_overlap_v1() {
         ("helper panic", LagPointV1::HelperCollected(1)),
         ("update error", LagPointV1::UpdateStarting(1)),
     ] {
-        let controller = partition_or_shared_v1();
+        let controller = partition_v1();
         let mut config = lag_config_v1("placement-cleanup", 3);
         config.output_directory =
             fresh_directory_v1(&config, &format!("placed-{}", case.replace(' ', "-")));
@@ -392,7 +479,7 @@ fn every_failure_path_leaves_no_open_overlap_v1() {
 /// and the next run attaches on an empty registry.
 #[test]
 fn a_surviving_run_thread_detaches_and_attaches_each_run_v1() {
-    let controller = partition_or_shared_v1();
+    let controller = partition_v1();
     let mut generations = Vec::new();
     for segment in 0..3 {
         let mut config = lag_config_v1(&format!("placement-follow-{segment}"), 2);
@@ -475,20 +562,19 @@ fn placement_refuses_persistent_workers_before_any_input_v1() {
 }
 
 /// The two partitions M1.2 checks on the granted CPUs, as (C, L): G's first
-/// CPU as C, and all but G's last CPU as C. A split that would leave a set
-/// empty is dropped.
+/// CPU as C and the rest as L, then the same two sets swapped, so that the
+/// two assignments differ on any G of two or more CPUs (review round 1,
+/// finding 4). One granted CPU is refused, not dropped.
 fn partitions_for_v1(granted: &CpuSetV1) -> Vec<(CpuSetV1, CpuSetV1)> {
     let cpus: Vec<usize> = granted.cpus_v1().collect();
-    [1, cpus.len().saturating_sub(1)]
-        .into_iter()
-        .filter(|split| (1..cpus.len()).contains(split))
-        .map(|split| {
-            (
-                CpuSetV1::of_v1(cpus[..split].iter().copied()).unwrap(),
-                CpuSetV1::of_v1(cpus[split..].iter().copied()).unwrap(),
-            )
-        })
-        .collect()
+    assert!(
+        cpus.len() >= 2,
+        "a qualifying result needs two partitions, on two or more granted CPUs; {} granted",
+        cpus.len()
+    );
+    let first = CpuSetV1::of_v1([cpus[0]]).unwrap();
+    let rest = CpuSetV1::of_v1(cpus[1..].iter().copied()).unwrap();
+    vec![(first, rest), (rest, first)]
 }
 
 /// A qualifying result needs two distinct partitions (review round 1,
@@ -785,8 +871,67 @@ fn real_validation_workers_register_before_work_across_a_transition_v1() {
 fn a_crashed_placed_lag_run_resumes_to_the_uninterrupted_result_v1() {
     for (name, controller) in placements_v1() {
         with_installed_v1(controller, || {
-            crash_sweep_v1(&format!("lag-crash-placed-{name}"))
+            crash_sweep_v1(&format!("lag-crash-placed-{name}"), true)
         });
         assert!(controller.attached_v1().is_none(), "{name}");
     }
+}
+
+/// The placed crash sweep's receipt check (review round 1, finding 3): one
+/// receipt per invocation, numbered in order, with the invocation's outcome
+/// and no degradation event. A degradation during a crash or a resume fails
+/// it, as does a missing receipt.
+#[test]
+fn the_placed_crash_receipt_check_refuses_an_unexpected_degradation_v1() {
+    let directory = std::env::temp_dir().join(format!(
+        "mtg-placement-receipt-check-{}",
+        std::process::id()
+    ));
+    let receipts = directory.join(crate::cpu_placement_v1::RECEIPT_DIRECTORY_V1);
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&receipts).unwrap();
+    let receipt = |invocation: usize, degradations: u64, error: Option<&str>| {
+        json!({"invocation": invocation, "degradation_events": degradations,
+            "degradations": [], "unattached_degradation_events": 0,
+            "event_counts": {"attach": 1, "detach": 1}, "error": error,
+            "completed_iterations": error.is_none().then_some(3)})
+    };
+    let write = |invocation: usize, value: Value| {
+        fs::write(
+            receipts.join(format!("invocation-{invocation:06}.json")),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap()
+    };
+    let outcomes = [Some("injected crash"), None];
+    write(0, receipt(0, 0, Some("injected crash at a publication")));
+    write(1, receipt(1, 0, None));
+    assert_receipts_v1("clean", &directory, true, &outcomes);
+    for (case, invocation, value) in [
+        ("a degradation during the resume", 1, receipt(1, 1, None)),
+        (
+            "a degradation during the crash",
+            0,
+            receipt(0, 2, Some("injected crash at a publication")),
+        ),
+    ] {
+        write(invocation, value);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_receipts_v1(case, &directory, true, &outcomes)
+        }));
+        assert!(refused.is_err(), "{case} passed");
+        write(0, receipt(0, 0, Some("injected crash at a publication")));
+        write(1, receipt(1, 0, None));
+    }
+    // A missing receipt, and an unplaced run's receipt, fail it too.
+    fs::remove_file(receipts.join("invocation-000001.json")).unwrap();
+    assert!(std::panic::catch_unwind(|| assert_receipts_v1(
+        "missing", &directory, true, &outcomes
+    ))
+    .is_err());
+    assert!(
+        std::panic::catch_unwind(|| assert_receipts_v1("unplaced", &directory, false, &[]))
+            .is_err()
+    );
+    fs::remove_dir_all(&directory).unwrap();
 }

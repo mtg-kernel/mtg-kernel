@@ -24,7 +24,9 @@
 //!
 //! Placement never changes a result. No training file records it: its
 //! receipt goes to stderr and to `cpu-placement-receipts/`, and the states
-//! and deterministic bytes are the same in every mode (delta §5). Without
+//! and deterministic bytes are the same in every mode (delta §5). A run's
+//! receipt number is reserved when the run takes its output's writer lock,
+//! and the receipt is published under it, complete, by a rename. Without
 //! the option nothing here runs: no run admission, no registry and no lock
 //! on any thread path.
 
@@ -60,7 +62,6 @@ pub const RECEIPT_DIRECTORY_V1: &str = "cpu-placement-receipts";
 
 /// What a thread at a role site reports when the generation check refuses
 /// it (delta §3.2, "Generation check"): it does no work, and its site fails.
-#[cfg(test)]
 pub(crate) const REFUSED_WORKER_V1: &str =
     "cpu placement: this thread's run has detached (a stale run generation); it does no work";
 
@@ -70,6 +71,18 @@ const CPU_WORDS_V1: usize = 16;
 /// Linux's "no such process", which a thread that exited returns.
 const ESRCH_V1: i32 = 3;
 const MAX_KEPT_DEGRADATIONS_V1: usize = 256;
+/// The events a receipt keeps in full: every kind but those
+/// [`COUNTED_ONLY_V1`] names.
+const MAX_KEPT_EVENTS_V1: usize = 4096;
+/// Event kinds a receipt counts without keeping their details: one or more
+/// for every thread at a role site. A failure among them is a separate
+/// degradation event, which the receipt keeps.
+const COUNTED_ONLY_V1: [&str; 4] = [
+    "register",
+    "deregister",
+    "helper_reserved",
+    "helper_released",
+];
 const MAX_KEPT_LAUNCHES_V1: usize = 4096;
 const MAX_LISTED_UNREGISTERED_V1: usize = 64;
 #[cfg(test)]
@@ -534,14 +547,50 @@ pub(crate) struct LaunchV1 {
 /// The attached run.
 struct RunStateV1 {
     generation: u64,
-    /// The run took its output's writer lock, so its receipt may go there.
-    admitted: bool,
+    /// Where the run's receipt goes once the run holds the output's writer
+    /// lock.
+    output: PathBuf,
+    /// The receipt number reserved under the run's writer lock, once the run
+    /// took that lock.
+    invocation: Option<InvocationV1>,
+    /// Detach has begun: the run's parse-ahead helpers take no more work.
+    detaching: bool,
     first_epoch: u64,
     counts: BTreeMap<&'static str, u64>,
     degradations: u64,
     kept_degradations: Vec<Value>,
+    /// Every event but those [`COUNTED_ONLY_V1`] names, in full, up to
+    /// [`MAX_KEPT_EVENTS_V1`].
+    events: Vec<Value>,
+    events_dropped: u64,
     launches: Vec<LaunchV1>,
     launches_reported: usize,
+}
+
+/// A run's receipt number, reserved under its writer lock: the receipt is
+/// written to `partial` and then renamed to `path`.
+#[derive(Clone, Debug)]
+struct InvocationV1 {
+    index: usize,
+    partial: PathBuf,
+    path: PathBuf,
+}
+
+/// The run a thread's work belongs to: its controller (by address) and run
+/// generation. Parse-ahead claims stay within it (delta §3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnerV1 {
+    controller: usize,
+    generation: u64,
+}
+
+impl OwnerV1 {
+    fn of_v1(controller: &ControllerV1, generation: u64) -> Self {
+        Self {
+            controller: controller as *const ControllerV1 as usize,
+            generation,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -613,6 +662,9 @@ struct CurrentV1 {
     generation: u64,
     role: RoleV1,
     batch: Option<usize>,
+    /// The thread's expected policy is `SCHED_IDLE`: it was demoted, or it
+    /// inherited that from a demoted creator in priority mode.
+    idle: bool,
 }
 
 thread_local! {
@@ -691,20 +743,111 @@ pub(crate) fn attach_run_v1(
     controller.attach_v1(output).map(Some)
 }
 
-/// Records that the attached run took its output's writer lock, so that its
-/// receipt may be written under that output.
-pub(crate) fn admitted_v1() {
+/// Records that the attached run took its output's writer lock, and
+/// reserves its receipt number under that lock, so that receipts are
+/// numbered in the order runs took the lock (review round 1, finding 7).
+/// Refused when the reservation cannot be written: the run then does no
+/// work. Without placement, nothing.
+pub(crate) fn admitted_v1() -> Result<(), String> {
     let Some(current) = CURRENT_V1.get() else {
-        return;
+        return Ok(());
     };
-    let mut state = current.controller.lock_v1();
+    let controller = current.controller;
+    let output = {
+        let state = controller.lock_v1();
+        match state
+            .run
+            .as_ref()
+            .filter(|run| run.generation == current.generation)
+        {
+            Some(run) if run.invocation.is_none() => run.output.clone(),
+            _ => return Ok(()),
+        }
+    };
+    // The caller holds the output's writer lock, so no other run on this
+    // output reserves a number at the same time.
+    let invocation = reserve_invocation_v1(&output)
+        .map_err(|error| format!("cpu placement receipt reservation: {error}"))?;
+    let mut state = controller.lock_v1();
     if let Some(run) = state
         .run
         .as_mut()
         .filter(|run| run.generation == current.generation)
     {
-        run.admitted = true;
+        run.invocation = Some(invocation);
     }
+    Ok(())
+}
+
+/// The receipt name of invocation `index`.
+fn invocation_name_v1(index: usize) -> String {
+    format!("invocation-{index:06}.json")
+}
+
+/// The number in a receipt's name, published (`invocation-NNNNNN.json`) or
+/// reserved (`invocation-NNNNNN.json.partial`).
+fn invocation_index_v1(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("invocation-")?;
+    let digits = rest
+        .strip_suffix(".json")
+        .or_else(|| rest.strip_suffix(".json.partial"))?;
+    if digits.len() == 6 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Reserves the next receipt number under `output`: one past every number
+/// already published or reserved there, held by a new, empty `.partial`
+/// file that the receipt is later written to and renamed from.
+fn reserve_invocation_v1(output: &Path) -> io::Result<InvocationV1> {
+    let directory = output.join(RECEIPT_DIRECTORY_V1);
+    std::fs::create_dir_all(&directory)?;
+    let mut next = 0;
+    for entry in std::fs::read_dir(&directory)? {
+        if let Some(index) = entry?.file_name().to_str().and_then(invocation_index_v1) {
+            next = next.max(index + 1);
+        }
+    }
+    loop {
+        let path = directory.join(invocation_name_v1(next));
+        let partial = directory.join(format!("{}.partial", invocation_name_v1(next)));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+        {
+            Ok(file) => {
+                file.sync_all()?;
+                sync_directory_v1(&directory)?;
+                return Ok(InvocationV1 {
+                    index: next,
+                    partial,
+                    path,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => next += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Makes a directory's entries durable on Linux. Elsewhere the file's own
+/// flush and the rename are all the platform offers.
+fn sync_directory_v1(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+/// Writes one line to stderr. A failed write is ignored: placement never
+/// fails, or unwinds, because stderr cannot be written.
+fn stderr_line_v1(line: impl fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// What a thread created at a role site registers with: its role, its batch
@@ -715,6 +858,9 @@ pub(crate) struct ChildV1 {
     generation: u64,
     role: RoleV1,
     batch: Option<usize>,
+    /// The creator's expected policy is `SCHED_IDLE`: in priority mode a
+    /// child that inherited it keeps it as its expectation.
+    creator_idle: bool,
 }
 
 /// The placement of a thread the caller is about to create at a role site:
@@ -731,11 +877,23 @@ pub(crate) fn child_v1(role: RoleV1) -> Option<ChildV1> {
         generation: current.generation,
         role,
         batch,
+        creator_idle: current.idle,
     })
 }
 
+/// The run the calling thread's work belongs to, None unless it is placed.
+/// Takes no lock.
+pub(crate) fn owner_v1() -> Option<OwnerV1> {
+    CURRENT_V1
+        .get()
+        .map(|current| OwnerV1::of_v1(current.controller, current.generation))
+}
+
 /// Registers the calling thread, as the first statement of a thread created
-/// at a role site. Inert without a placement.
+/// at a role site. Inert without a placement. A thread whose run generation
+/// is no longer the attached run's is refused: it registers nothing, the
+/// refusal is a degradation event, and the thread does no work
+/// ([`RegistrationV1::work_allowed_v1`]; delta §3.2, "Generation check").
 pub(crate) fn register_v1(child: Option<ChildV1>) -> RegistrationV1 {
     match child {
         Some(child) => {
@@ -785,14 +943,30 @@ impl RegistrationV1 {
         }
     }
 
+    /// A registration of nothing, for an exit guard that exists before its
+    /// thread registers.
+    pub(crate) fn inert_v1() -> Self {
+        Self::of_v1(RegistrationStateV1::Inert)
+    }
+
+    /// Whether the thread may work (delta §3.2, "Generation check"): a thread
+    /// the generation check refused does no work, and its site reports this
+    /// error instead of doing its share.
+    pub(crate) fn work_allowed_v1(&self) -> Result<(), String> {
+        match self.state {
+            RegistrationStateV1::Refused => Err(REFUSED_WORKER_V1.to_owned()),
+            RegistrationStateV1::Inert | RegistrationStateV1::Registered { .. } => Ok(()),
+        }
+    }
+
     /// The generation check refused the thread: it registered nothing, and a
     /// parse-ahead helper in this state takes no work.
     pub(crate) fn refused_v1(&self) -> bool {
         matches!(self.state, RegistrationStateV1::Refused)
     }
 
-    /// Whether the thread's run is still the attached one (always true for
-    /// an unplaced thread).
+    /// Whether the thread's run is still the attached one and has not begun
+    /// to detach (always true for an unplaced thread).
     pub(crate) fn current_v1(&self) -> bool {
         match self.state {
             RegistrationStateV1::Inert => true,
@@ -805,7 +979,7 @@ impl RegistrationV1 {
                 .lock_v1()
                 .run
                 .as_ref()
-                .is_some_and(|run| run.generation == generation),
+                .is_some_and(|run| run.generation == generation && !run.detaching),
         }
     }
 
@@ -870,6 +1044,11 @@ impl HelperReservationV1 {
         self.child
     }
 
+    /// The run whose queued parses the helper may claim.
+    pub(crate) fn owner_v1(&self) -> OwnerV1 {
+        OwnerV1::of_v1(self.child.controller, self.child.generation)
+    }
+
     pub(crate) fn release_v1(&mut self) {
         if !std::mem::take(&mut self.held) {
             return;
@@ -930,6 +1109,8 @@ impl OverlapGuardV1 {
             generation: token.generation,
             role: RoleV1::Collection,
             batch: Some(token.batch),
+            // The run thread opens the overlap, and it is never demoted.
+            creator_idle: false,
         };
         (child, token)
     }
@@ -1006,15 +1187,15 @@ pub(crate) struct RunV1 {
     controller: &'static ControllerV1,
     generation: u64,
     tid: i32,
-    output: PathBuf,
     done: bool,
     _thread: PhantomData<*const ()>,
 }
 
 impl RunV1 {
     /// Detaches, as the run's last act, and publishes the run's receipt: on
-    /// stderr, and under the output once the run took its writer lock. An
-    /// otherwise successful run whose receipt cannot be written fails.
+    /// stderr, and under the number the run reserved when it took its
+    /// output's writer lock. An otherwise successful run whose receipt
+    /// cannot be written fails.
     pub(crate) fn finish_v1(mut self, result: Result<Value, String>) -> Result<Value, String> {
         #[cfg(test)]
         self.controller.hook_v1(
@@ -1025,13 +1206,13 @@ impl RunV1 {
         );
         self.done = true;
         let outcome = result.as_ref().map_err(String::as_str);
-        let (receipt, admitted) = self
+        let (receipt, invocation) = self
             .controller
             .detach_v1(self.generation, self.tid, outcome);
-        match (publish_receipt_v1(&self.output, &receipt, admitted), result) {
+        match (publish_receipt_v1(&receipt, invocation.as_ref()), result) {
             (Err(error), Ok(_)) => Err(format!("cpu placement receipt not written: {error}")),
             (Err(error), Err(failure)) => {
-                eprintln!("cpu placement receipt not written: {error}");
+                stderr_line_v1(format_args!("cpu placement receipt not written: {error}"));
                 Err(failure)
             }
             (Ok(()), result) => result,
@@ -1044,11 +1225,11 @@ impl Drop for RunV1 {
         if self.done {
             return;
         }
-        let (receipt, admitted) =
+        let (receipt, invocation) =
             self.controller
                 .detach_v1(self.generation, self.tid, Err("the run unwound"));
-        if let Err(error) = publish_receipt_v1(&self.output, &receipt, admitted) {
-            eprintln!("cpu placement receipt not written: {error}");
+        if let Err(error) = publish_receipt_v1(&receipt, invocation.as_ref()) {
+            stderr_line_v1(format_args!("cpu placement receipt not written: {error}"));
         }
     }
 }
@@ -1074,38 +1255,37 @@ fn receipt_hook_for_test_v1(directory: &Path) {
     }
 }
 
-/// Writes a receipt to stderr and, for an admitted run, to a new file under
-/// `RECEIPT_DIRECTORY_V1`; `create_new` keeps concurrent invocations apart.
-fn publish_receipt_v1(output: &Path, receipt: &Value, admitted: bool) -> Result<(), String> {
-    eprintln!("{receipt}");
-    if !admitted {
+/// Writes a receipt to stderr and, for a run that took its output's writer
+/// lock, under the number it reserved then: into the reservation's
+/// `.partial` file, flushed, and then renamed to its final name, so a
+/// receipt appears under that name only complete.
+fn publish_receipt_v1(receipt: &Value, invocation: Option<&InvocationV1>) -> Result<(), String> {
+    stderr_line_v1(receipt);
+    let Some(invocation) = invocation else {
         return Ok(());
-    }
+    };
+    let failed = |path: &Path, error: io::Error| format!("{}: {error}", path.display());
     let bytes = serde_json::to_vec_pretty(receipt).map_err(|error| error.to_string())?;
-    let directory = output.join(RECEIPT_DIRECTORY_V1);
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("{}: {error}", directory.display()))?;
-    for index in 0usize.. {
-        let path = directory.join(format!("invocation-{index:06}.json"));
-        match std::fs::OpenOptions::new()
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                #[cfg(test)]
-                receipt_hook_for_test_v1(&directory);
-                use std::io::Write;
-                return file
-                    .write_all(&bytes)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|error| format!("{}: {error}", path.display()));
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("{}: {error}", path.display())),
-        }
+            .truncate(true)
+            .open(&invocation.partial)
+            .map_err(|error| failed(&invocation.partial, error))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| failed(&invocation.partial, error))?;
     }
-    unreachable!("receipt names are unbounded")
+    let directory = invocation
+        .path
+        .parent()
+        .ok_or("a receipt path has no directory")?;
+    #[cfg(test)]
+    receipt_hook_for_test_v1(directory);
+    std::fs::rename(&invocation.partial, &invocation.path)
+        .map_err(|error| failed(&invocation.path, error))?;
+    sync_directory_v1(directory).map_err(|error| failed(directory, error))
 }
 
 impl ControllerV1 {
@@ -1191,10 +1371,7 @@ impl ControllerV1 {
             detail,
         };
         if degradation {
-            eprintln!(
-                "{}",
-                json!({"cpu_placement_degradation_v1": event.json_v1()})
-            );
+            stderr_line_v1(json!({"cpu_placement_degradation_v1": event.json_v1()}));
         }
         match state.run.as_mut() {
             Some(run) => {
@@ -1203,6 +1380,15 @@ impl ControllerV1 {
                     run.degradations += 1;
                     if run.kept_degradations.len() < MAX_KEPT_DEGRADATIONS_V1 {
                         run.kept_degradations.push(event.json_v1());
+                    }
+                }
+                // The audit's details (delta §3.2, "The audit") are kept in
+                // production, not only counted.
+                if !COUNTED_ONLY_V1.contains(&kind) {
+                    if run.events.len() < MAX_KEPT_EVENTS_V1 {
+                        run.events.push(event.json_v1());
+                    } else {
+                        run.events_dropped += 1;
                     }
                 }
             }
@@ -1282,7 +1468,9 @@ impl ControllerV1 {
 
     /// Registers `tid` under the lock: its policy, read and never raised,
     /// and the mask its role and batch get in the current phase, applied and
-    /// read back. False when `tid` is already registered.
+    /// read back. `creator_idle` says the thread's creator is expected at
+    /// `SCHED_IDLE`. Returns the thread's expected policy, or None when
+    /// `tid` is already registered.
     fn register_locked_v1(
         &self,
         state: &mut StateV1,
@@ -1290,11 +1478,12 @@ impl ControllerV1 {
         role: RoleV1,
         batch: Option<usize>,
         generation: u64,
-    ) -> bool {
+        creator_idle: bool,
+    ) -> Option<PolicyV1> {
         if state.registry.contains_key(&tid) {
             let detail = json!({"role": role, "batch": batch});
             self.record_v1(state, "already_registered", true, Some(tid), detail);
-            return false;
+            return None;
         }
         let comm = self.os.comm_v1(tid);
         let actual = match self.os.policy_v1(tid) {
@@ -1318,9 +1507,14 @@ impl ControllerV1 {
                 PolicyV1::Normal
             }
             RoleV1::Collection => match actual {
-                // Inherited from a demoted creator, a late child included:
-                // recorded as expected, never restored.
-                Some(PolicyV1::Idle) => PolicyV1::Idle,
+                // Inherited from a demoted creator in priority mode, a late
+                // child included: recorded as expected, never restored.
+                Some(PolicyV1::Idle)
+                    if self.mode == PlacementModeV1::Priority
+                        && (creator_idle || overlap_of_batch) =>
+                {
+                    PolicyV1::Idle
+                }
                 _ if self.mode == PlacementModeV1::Priority && overlap_of_batch => {
                     match self.os.set_idle_v1(tid) {
                         Ok(()) => match self.os.policy_v1(tid) {
@@ -1348,7 +1542,11 @@ impl ControllerV1 {
                     }
                     PolicyV1::Idle
                 }
-                Some(PolicyV1::Other(_)) => {
+                // Idle outside priority mode, or inherited from a creator
+                // expected at normal policy, is drift (review round 1,
+                // finding 5), as is any other policy: recorded with normal
+                // as the expectation, and never raised.
+                Some(PolicyV1::Idle | PolicyV1::Other(_)) => {
                     let detail = json!({"comm": comm, "role": role,
                         "expected_policy": PolicyV1::Normal, "actual_policy": actual});
                     self.record_v1(state, "policy_mismatch", true, Some(tid), detail);
@@ -1373,7 +1571,7 @@ impl ControllerV1 {
                 expected: PlacementV1 { mask, policy },
             },
         );
-        true
+        Some(policy)
     }
 
     fn register_child_v1(&'static self, child: ChildV1) -> RegistrationV1 {
@@ -1385,15 +1583,23 @@ impl ControllerV1 {
             self.record_v1(&mut state, "stale_generation", true, Some(tid), detail);
             return RegistrationV1::of_v1(RegistrationStateV1::Refused);
         }
-        if !self.register_locked_v1(&mut state, tid, child.role, child.batch, child.generation) {
+        let Some(policy) = self.register_locked_v1(
+            &mut state,
+            tid,
+            child.role,
+            child.batch,
+            child.generation,
+            child.creator_idle,
+        ) else {
             return RegistrationV1::of_v1(RegistrationStateV1::Inert);
-        }
+        };
         drop(state);
         CURRENT_V1.set(Some(CurrentV1 {
             controller: self,
             generation: child.generation,
             role: child.role,
             batch: child.batch,
+            idle: policy == PolicyV1::Idle,
         }));
         RegistrationV1::of_v1(RegistrationStateV1::Registered {
             controller: self,
@@ -1531,30 +1737,34 @@ impl ControllerV1 {
         state.phase = PhaseV1::Solo;
         state.run = Some(RunStateV1 {
             generation,
-            admitted: false,
+            output: output.to_path_buf(),
+            invocation: None,
+            detaching: false,
             first_epoch: state.epoch,
             counts: BTreeMap::new(),
             degradations: 0,
             kept_degradations: Vec::new(),
+            events: Vec::new(),
+            events_dropped: 0,
             launches: Vec::new(),
             launches_reported: 0,
         });
         let detail = json!({"mode": self.mode});
         self.record_v1(&mut state, "attach", false, Some(tid), detail);
         // The run thread: learner role, on G, at normal policy.
-        self.register_locked_v1(&mut state, tid, RoleV1::Learner, None, generation);
+        self.register_locked_v1(&mut state, tid, RoleV1::Learner, None, generation, false);
         drop(state);
         CURRENT_V1.set(Some(CurrentV1 {
             controller: self,
             generation,
             role: RoleV1::Learner,
             batch: None,
+            idle: false,
         }));
         Ok(RunV1 {
             controller: self,
             generation,
             tid,
-            output: output.to_path_buf(),
             done: false,
             _thread: PhantomData,
         })
@@ -1575,11 +1785,28 @@ impl ControllerV1 {
         }
     }
 
-    /// The run's last act (delta §3.2, "Run ownership"): drain the helpers,
-    /// then under the lock audit, remove the run thread, require that no
-    /// other entry remains, record the detach and clear the run. Returns the
-    /// run's receipt and whether the run was admitted.
-    fn detach_v1(&self, generation: u64, tid: i32, outcome: Result<&Value, &str>) -> (Value, bool) {
+    /// The run's last act (delta §3.2, "Run ownership"): its parse-ahead
+    /// helpers stop taking work, the drain waits for them, and then, under
+    /// the lock, it audits, removes the run thread, requires that no other
+    /// entry remains, records the detach and clears the run. Returns the
+    /// run's receipt and the receipt number it reserved under its writer
+    /// lock, if it took that lock.
+    fn detach_v1(
+        &self,
+        generation: u64,
+        tid: i32,
+        outcome: Result<&Value, &str>,
+    ) -> (Value, Option<InvocationV1>) {
+        if let Some(run) = self
+            .lock_v1()
+            .run
+            .as_mut()
+            .filter(|run| run.generation == generation)
+        {
+            // Helpers check this before each claim: none drains its run's
+            // remaining queued parses while detach waits for it.
+            run.detaching = true;
+        }
         self.drain_helpers_v1();
         let mut state = self.lock_v1();
         self.audit_v1(&mut state, "detach");
@@ -1618,11 +1845,10 @@ impl ControllerV1 {
         }
         self.record_v1(&mut state, "detach", false, Some(tid), Value::Null);
         let receipt = self.receipt_v1(&state, outcome);
-        let admitted = state.run.as_ref().is_some_and(|run| run.admitted);
-        state.run = None;
+        let invocation = state.run.take().and_then(|run| run.invocation);
         drop(state);
         CURRENT_V1.set(None);
-        (receipt, admitted)
+        (receipt, invocation)
     }
 
     fn receipt_v1(&self, state: &StateV1, outcome: Result<&Value, &str>) -> Value {
@@ -1631,6 +1857,7 @@ impl ControllerV1 {
         let launches = run.map_or(&[][..], |run| &run.launches[..]);
         json!({"schema": RECEIPT_SCHEMA_V1,
             "entry": "ordinary",
+            "invocation": run.and_then(|run| run.invocation.as_ref()).map(|invocation| invocation.index),
             "mode": self.mode,
             "granted_cpus": self.granted,
             "collection_cpus": partition.then_some(self.collection),
@@ -1641,6 +1868,8 @@ impl ControllerV1 {
             "event_counts": run.map(|run| &run.counts),
             "degradation_events": run.map_or(0, |run| run.degradations),
             "degradations": run.map(|run| &run.kept_degradations),
+            "events": run.map(|run| &run.events),
+            "events_dropped": run.map_or(0, |run| run.events_dropped),
             "unattached_degradation_events": state.unattached_degradations,
             "external_collector": (!launches.is_empty())
                 .then(|| json!({"backend": EXTERNAL_BACKEND_V1, "launches": launches})),
@@ -1723,6 +1952,27 @@ impl ControllerV1 {
         let tid = self.os.tid_v1();
         let mut state = self.lock_v1();
         let placement = self.observe_v1(&mut state, tid, "external launch");
+        // The child inherits what was observed, for good: compare it with the
+        // launching thread's expectation now (review round 1, finding 5). A
+        // failed read is already a degradation event.
+        let entry = state
+            .registry
+            .get(&tid)
+            .filter(|entry| entry.generation == current.generation)
+            .cloned();
+        match (entry, placement) {
+            (Some(entry), Some(actual)) if actual != entry.expected => {
+                let detail = json!({"comm": entry.comm, "role": entry.role,
+                    "batch": entry.batch, "expected": entry.expected, "actual": actual});
+                self.record_v1(&mut state, "launch_mismatch", true, Some(tid), detail);
+            }
+            (None, Some(actual)) => {
+                let detail = json!({"role": current.role, "batch": current.batch,
+                    "thread_generation": current.generation, "actual": actual});
+                self.record_v1(&mut state, "launch_unregistered", true, Some(tid), detail);
+            }
+            _ => {}
+        }
         let result = spawn();
         let launch = LaunchV1 {
             backend: EXTERNAL_BACKEND_V1,
@@ -1850,12 +2100,42 @@ pub(crate) mod test_support_v1 {
         (Box::new(stand_in_v1::StandInHandleV1(os)), os.topology_v1())
     }
 
-    /// The receipts a run wrote under `output`, in the order written.
+    /// A partition with exactly these sets: the kernel's calls on 64-bit
+    /// Linux, with G the calling thread's affinity, and elsewhere a stand-in
+    /// on CPUs 0-7. The sets must split G.
+    pub(crate) fn platform_partition_controller_v1(
+        collection: CpuSetV1,
+        learner: CpuSetV1,
+    ) -> &'static ControllerV1 {
+        let (os, topology) = platform_os_v1();
+        let spec = PlacementSpecV1 {
+            schema: SPEC_SCHEMA_V1.into(),
+            mode: PlacementModeV1::Partition,
+            collection_cpus: Some(collection.list_v1()),
+            learner_cpus: Some(learner.list_v1()),
+        };
+        ControllerV1::leak_v1(spec, os, topology).expect("a test partition")
+    }
+
+    /// The CPUs a test controller is granted on this platform: the calling
+    /// thread's affinity on 64-bit Linux, and CPUs 0-7 elsewhere.
+    pub(crate) fn platform_granted_v1() -> CpuSetV1 {
+        let (os, _) = platform_os_v1();
+        os.mask_v1(os.tid_v1()).expect("the test thread's affinity")
+    }
+
+    /// The receipts a run wrote under `output`, in the order of their
+    /// numbers. Reservations not yet published (`.partial`) are left out.
     pub(crate) fn receipts_v1(output: &Path) -> Vec<Value> {
         let directory = output.join(RECEIPT_DIRECTORY_V1);
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(directory) {
             Ok(entries) => entries
                 .map(|entry| entry.expect("receipt entry").path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".json"))
+                })
                 .collect(),
             Err(_) => return Vec::new(),
         };

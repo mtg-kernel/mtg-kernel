@@ -1601,6 +1601,9 @@ fn precompute_encoded_forward_tapes_dims_v1<D: NetDimsV1>(
         return None;
     }
     let chunk_size = tasks.len().div_ceil(worker_count);
+    // Learner threads under CPU placement (L1 partition delta §3.2): each
+    // registers before any work.
+    let placement = crate::cpu_placement_v1::child_v1(crate::cpu_placement_v1::RoleV1::Learner);
     let outcomes = thread::scope(|scope| {
         let jobs = tasks
             .chunks(chunk_size)
@@ -1609,8 +1612,22 @@ fn precompute_encoded_forward_tapes_dims_v1<D: NetDimsV1>(
                 let spawned = thread::Builder::new()
                     .name(format!("native-gae-forward-{worker_index}"))
                     .spawn_scoped(scope, move || {
-                        // A worker outside the pinned MXCSR state fails each
-                        // of its substeps without computing them.
+                        let registration = crate::cpu_placement_v1::register_v1(placement);
+                        // A worker the generation check refuses, or one
+                        // outside the pinned MXCSR state, fails each of its
+                        // substeps without computing them.
+                        if registration.work_allowed_v1().is_err() {
+                            return chunk
+                                .iter()
+                                .map(|_| {
+                                    GaeForwardOutcomeV1::Completed(Err(
+                                        NativePolicyTrainErrorV1::CpuPlacement {
+                                            code: CPU_PLACEMENT_REFUSED_WORKER_V1,
+                                        },
+                                    ))
+                                })
+                                .collect();
+                        }
                         if let Err(error) = mxcsr.verify_worker_v1() {
                             return chunk
                                 .iter()
