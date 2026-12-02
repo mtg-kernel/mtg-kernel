@@ -232,6 +232,16 @@ fn open_remote_v1(
 
 static CONFIGURED: OnceLock<PooledConfigV1> = OnceLock::new();
 
+/// Selects the pooled backend for the rest of this test process with `config`, as
+/// [`configure_v1`] does from a transport file. The trainer's §5.2 exit runs it in a child test
+/// process, with actors in the process, since the backend is chosen once per process.
+#[cfg(test)]
+pub(crate) fn configure_for_test_v1(config: PooledConfigV1) -> Result<(), String> {
+    CONFIGURED
+        .set(config)
+        .map_err(|_| "the pooled backend was already configured".to_string())
+}
+
 /// The backend for this process, when `--pooled-stream-v1` selected it.
 pub(crate) fn configured_v1() -> Option<&'static PooledConfigV1> {
     CONFIGURED.get()
