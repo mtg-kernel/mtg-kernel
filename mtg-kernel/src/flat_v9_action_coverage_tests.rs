@@ -725,8 +725,10 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
             let visits: Vec<_> = run
                 .visits
                 .iter()
-                .map(|visit| {
+                .enumerate()
+                .map(|(index, visit)| {
                     serde_json::json!({
+                        "index": index,
                         "step": visit.step,
                         "physical_decision_id": visit.physical_decision_id,
                         "substep_index": visit.substep_index,
@@ -747,6 +749,8 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
                     "label": run.label,
                     "session": "cube-engine-windows-fixture",
                     "visits": visits,
+                    "visit_count": run.visits.len(),
+                    "end": {"status": "fixture", "refusal": null, "error": null},
                 }))
                 .unwrap(),
             )
@@ -3854,8 +3858,9 @@ fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
 /// (design v8 B21, B36). Each `*.json` file is one record in the B3 corpus
 /// form the action-coverage fixtures write
 /// (`MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR`): `{"label", "session", "visits":
-/// [...]}`. `session` names the session settings its game was played under
-/// (`recorded_template_v1`). Each visit holds `step`, the state at the
+/// [...], "visit_count", "end"}`. `session` names the session settings its
+/// game was played under (`recorded_template_v1`). Its visits carry their
+/// indices `0..visit_count` in order; each holds `step`, the state at the
 /// decision, the answers given earlier within its physical decision
 /// (`substeps`: a partially selected trigger order or a combat inclusion
 /// prefix, empty at its first substep), `substep_index` and `menu_sha256_v1`
@@ -3867,8 +3872,10 @@ fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
 /// The reached decision must have the recorded substep index and exactly the
 /// recorded menu. Every decision only FlatV9 admits is then checked like a
 /// fixture's, its rebuilds carrying the same substeps. A failure is any
-/// unreadable record, an unknown session kind, a missing or undecodable
-/// field, a decision that does not rebuild, a replay that leaves its
+/// unreadable record, an unknown session kind, a record with no visits, a
+/// missing or undecodable field, a visit out of order or missing (its
+/// index), a count that is not the number of visits, an `end` that carries
+/// an error, a decision that does not rebuild, a replay that leaves its
 /// physical decision, another substep index or menu, and a FlatV9 refusal.
 fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
     use serde_json::Value;
@@ -3921,14 +3928,37 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
             ));
             continue;
         };
-        let Some(visits) = record["visits"].as_array() else {
+        let Some(visits) = record["visits"]
+            .as_array()
+            .filter(|visits| !visits.is_empty())
+        else {
             report.failures.push(format!("{label}: no visits"));
             continue;
         };
-        for visit in visits {
+        if record["visit_count"].as_u64() != u64::try_from(visits.len()).ok() {
+            report.failures.push(format!(
+                "{label}: {} visits for the recorded count {}",
+                visits.len(),
+                record["visit_count"]
+            ));
+        }
+        if !record["end"]["error"].is_null() {
+            report.failures.push(format!(
+                "{label}: the recording ended with {}",
+                record["end"]["error"]
+            ));
+        }
+        for (position, visit) in visits.iter().enumerate() {
             report.visits += 1;
             let step = &visit["step"];
             let at = format!("{label} step {step}");
+            if visit["index"].as_u64() != u64::try_from(position).ok() {
+                report.failures.push(format!(
+                    "{at}: visit {} where visit {position} belongs",
+                    visit["index"]
+                ));
+                continue;
+            }
             let state = match serde_json::from_value::<GameState>(visit["state"].clone()) {
                 Ok(state) => state,
                 Err(error) => {
@@ -4042,10 +4072,27 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
     report
 }
 
+/// The failure of `report` against an independent expected visit count, if
+/// any (`MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS`).
+fn expected_visits_failure_v1(
+    report: &RecordedReportV1,
+    expected: Option<usize>,
+) -> Option<String> {
+    expected
+        .filter(|&expected| report.visits != expected)
+        .map(|expected| {
+            format!(
+                "B21 read {} recorded visits, not the expected {expected}",
+                report.visits
+            )
+        })
+}
+
 /// `MTG_KERNEL_FLAT_V9_B21_STATES_DIR`: B21 on the recorded decisions there
 /// (`read_recorded_states_v1`). The test fails on any failure the reader
-/// finds and on fewer checked decisions than
-/// `MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED` (default 1). With
+/// finds; with `MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS` set, on any other
+/// number of visits read than that independent count; and on fewer checked
+/// decisions than `MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED` (default 1). With
 /// `MTG_KERNEL_FLAT_V9_B21_EXPORT_OUT` set, every checked decision and its
 /// transformations are written there for the Python reference, whose parity
 /// test reads that file standalone. It reports the counts on one line.
@@ -4066,12 +4113,14 @@ fn flat_v9_b21_on_recorded_states() {
         minimum > 0,
         "the minimum count of checked decisions is positive"
     );
+    let expected = count("MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS");
     let report = read_recorded_states_v1(std::path::Path::new(&dir));
     eprintln!(
         "B21 read {} recorded visits in {} records: {} checked, {} base successes",
         report.visits, report.records, report.checked, report.base_successes
     );
     assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!(expected_visits_failure_v1(&report, expected), None);
     assert!(
         report.checked >= minimum,
         "B21 checked {} recorded admitted decisions, fewer than the minimum {minimum}",
@@ -4183,6 +4232,81 @@ fn flat_v9_b21_restores_a_partial_trigger_order() {
     let report = read_recorded_states_v1(&root.join("engine-windows"));
     assert_eq!(report.failures.len(), 4, "{:?}", report.failures);
     assert_eq!(report.checked, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Round-4 delta review, finding 2: the reader checks a record's visits
+/// exactly. Three priority decisions of one game read back as three visits,
+/// and an independent expected count other than three fails; the same
+/// record with its second visit dropped (its indices skip and its count is
+/// not its length), with no visits, or cut short fails.
+#[test]
+fn flat_v9_b21_recorded_counts_are_exact() {
+    let root = std::env::temp_dir().join(format!(
+        "mtg-kernel-flat-v9-b21-counts-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut session =
+        FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(ready_v1(PlayerId::P0));
+    let mut visits = Vec::new();
+    for _ in 0..3 {
+        visits.push(recorded_visit_v1(&session, visits.len(), &[]));
+        let d = decision_v1(&session);
+        let menu = session.diagnostic_current_action_semantics().unwrap();
+        let pass = menu.iter().position(is_pass_v1).unwrap();
+        session
+            .step(d.episode_id, d.step, u32::try_from(pass).unwrap())
+            .unwrap();
+    }
+    let kind = "cube-engine-windows-fixture";
+    let write = |name: &str, record: &serde_json::Value| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("record.json"), serde_json::to_vec(record).unwrap()).unwrap();
+        dir
+    };
+    let whole = recorded_record_v1("counts", kind, &visits);
+    let report = read_recorded_states_v1(&write("whole", &whole));
+    assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!(report.visits, 3);
+    assert_eq!(expected_visits_failure_v1(&report, Some(3)), None);
+    assert!(expected_visits_failure_v1(&report, Some(4)).is_some());
+    let mut dropped = whole.clone();
+    dropped["visits"].as_array_mut().unwrap().remove(1);
+    let report = read_recorded_states_v1(&write("dropped", &dropped));
+    for wanted in ["where visit 1 belongs", "for the recorded count"] {
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.contains(wanted)),
+            "{wanted}: {:?}",
+            report.failures
+        );
+    }
+    let report = read_recorded_states_v1(&write("empty", &recorded_record_v1("counts", kind, &[])));
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("no visits")),
+        "{:?}",
+        report.failures
+    );
+    let bytes = serde_json::to_vec(&whole).unwrap();
+    let cut = root.join("cut");
+    std::fs::create_dir_all(&cut).unwrap();
+    std::fs::write(cut.join("record.json"), &bytes[..bytes.len() / 2]).unwrap();
+    let report = read_recorded_states_v1(&cut);
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("unreadable record")),
+        "{:?}",
+        report.failures
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
