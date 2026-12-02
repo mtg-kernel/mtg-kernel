@@ -319,6 +319,13 @@ impl LivePeerV1 {
         self.behavior.lock().unwrap().clone().expect("a VERSION")
     }
 
+    /// Writes raw bytes to the learner: part of a frame, to stall it (the watchdog exits).
+    pub(super) fn send_raw_v1(&self, bytes: &[u8]) {
+        let mut writer = self.writer.lock().unwrap();
+        writer.write_all(bytes).unwrap();
+        writer.flush().unwrap();
+    }
+
     /// The next LEASE, as (batch, slot, generation).
     pub(super) fn next_lease_v1(&self, timeout: Duration) -> (u64, u64, u64) {
         self.leases
@@ -332,6 +339,20 @@ impl LivePeerV1 {
     pub(super) fn next_reply_v1(&self, timeout: Duration) -> Option<FrameHeaderV1> {
         self.replies.lock().unwrap().recv_timeout(timeout).ok()
     }
+}
+
+/// Opens a session whose actor never answers HELLO (the HELLO stall): the receiver's watchdog
+/// must end it at its deadline, so this returns the open's error. The far end is held open
+/// meanwhile, so only the deadline can end it.
+pub(super) fn silent_peer_v1(
+    receiver: &Arc<ReceiverV1>,
+    name: &str,
+) -> Result<Arc<PeerSessionV1>, String> {
+    let (near, far) = socket_pair_v1();
+    let (stream, interrupt) = learner_stream_v1(near);
+    let opened = receiver.open_session_v1(name, 1, stream, Some(interrupt));
+    drop(far);
+    opened
 }
 
 /// Opens a [`LivePeerV1`] named `name` with `workers` lease capacity.

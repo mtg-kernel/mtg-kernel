@@ -1549,7 +1549,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::super::pooled_test_support_v1::{
-        loopback_peer_v1, pooled_fixture_v1, pooled_test_config_v1, test_receiver_v1,
+        loopback_peer_v1, pooled_fixture_v1, pooled_test_config_v1, test_receiver_with_v1,
     };
     use super::*;
     use std::sync::{Arc, Barrier};
@@ -2088,6 +2088,7 @@ mod tests {
     #[test]
     fn pooled_collection_with_a_loopback_actor_matches_the_in_process_collection() {
         use super::super::pooled_journal_v1::read_journal_v1;
+        use super::super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1};
         use super::super::pooled_stream_v1::{PooledConfigV1, RemotePlayV1};
         use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
         let (root, source, episodes) = pooled_fixture_v1("pooled-loopback", 6, 2_026_120_400);
@@ -2113,7 +2114,20 @@ mod tests {
         for (label, local_play) in [("half", true), ("all", false)] {
             let (config, journal) =
                 pooled_test_config_v1(&root.join(format!("{label}.journal")), "pooled-loopback");
-            let receiver = test_receiver_v1(&config, &root.join(format!("{label}.journal")));
+            // The measured shares (M1b design §6): at half, slot affinity gives the actor exactly
+            // the odd slots and the local workers the even ones; at all, local play is off.
+            let receiver = test_receiver_with_v1(
+                &config,
+                &root.join(format!("{label}.journal")),
+                ReceiverSettingsV1 {
+                    version_wait_ms: 10_000,
+                    ..ReceiverSettingsV1::default()
+                },
+                ReceiverHooksV1 {
+                    slot_affinity: local_play.then_some((2, 1)),
+                    ..ReceiverHooksV1::default()
+                },
+            );
             let peer = loopback_peer_v1(&receiver, label, 2);
             let config = config.with_remote_v1(RemotePlayV1 {
                 receiver,
@@ -2149,11 +2163,17 @@ mod tests {
                 .count();
             eprintln!("loopback {label}: {remote} of 6 slots played by the actor");
             if local_play {
-                assert!(remote >= 1, "{label}: the actor played no slot");
+                assert_eq!(remote, 3, "{label}: exactly the actor's affinity slots");
             } else {
                 assert_eq!(remote, 6, "{label}: every slot is the actor's");
             }
-            config.publish_complete_v1(0, || Ok(())).unwrap();
+            // The commit gate writes a real marker, which the gate then holds to.
+            config
+                .publish_complete_v1(0, || {
+                    publish_json(&root.join("collect"), "complete.json", &json!({"complete": true}))
+                })
+                .unwrap();
+            assert!(root.join("collect/complete.json").exists());
             fs::rename(root.join("collect"), root.join(format!("collect-{label}"))).unwrap();
         }
     }

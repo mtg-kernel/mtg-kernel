@@ -132,6 +132,9 @@ pub(crate) struct ReceiverHooksV1 {
     /// Each session's writer stalls inside its write, once the send is decided, until the hook
     /// clears or the session ends (the stalled-writer exit, §6).
     pub(crate) stall_writes: bool,
+    /// The measured-shares hook (§5): each batch opened leases by slot affinity, (modulus,
+    /// remainder): the remote slots are those with `slot % modulus == remainder`.
+    pub(crate) slot_affinity: Option<(u64, u64)>,
 }
 
 /// What a bound body holds until its last reference (revision 8 §4.9).
@@ -1907,6 +1910,12 @@ impl ReceiverV1 {
         lock(&self.state)
             .batches
             .insert(batch.batch, RoutableV1::Live(Arc::clone(batch)));
+        #[cfg(test)]
+        if let Some(affinity) = lock(&self.state).hooks.slot_affinity {
+            batch
+                .committer
+                .with_table_v1(|table| table.set_affinity_for_test_v1(Some(affinity)));
+        }
         let checkpoint = serde_json::to_value(&version).map_err(err)?;
         let mut asked = Vec::new();
         for peer in peers.iter().filter(|peer| peer.alive_v1()) {

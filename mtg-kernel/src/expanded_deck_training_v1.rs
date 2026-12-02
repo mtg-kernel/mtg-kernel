@@ -170,6 +170,8 @@ mod pooled_exit_tests_v1;
 #[cfg(test)]
 mod pooled_fault_tests_v1;
 #[cfg(test)]
+mod pooled_gap_exit_tests_v1;
+#[cfg(test)]
 mod pooled_frame_relay_v1;
 mod pooled_frames_v1;
 mod pooled_ingest_v1;

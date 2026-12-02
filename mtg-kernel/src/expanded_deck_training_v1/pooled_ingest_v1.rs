@@ -182,6 +182,9 @@ struct SlotV1 {
 pub(crate) struct SlotTableV1 {
     phase: BatchPhaseV1,
     slots: Vec<SlotV1>,
+    /// The measured-shares hook (M1b design §5, slot affinity): (modulus, remainder).
+    #[cfg(test)]
+    affinity: Option<(u64, u64)>,
 }
 
 impl SlotTableV1 {
@@ -189,6 +192,8 @@ impl SlotTableV1 {
         let mut table = Self {
             phase: BatchPhaseV1::NotOpen,
             slots: vec![SlotV1::default(); slots],
+            #[cfg(test)]
+            affinity: None,
         };
         table.slots[audit_slot]
             .cross_checks
@@ -220,8 +225,9 @@ impl SlotTableV1 {
         if self.phase != BatchPhaseV1::Open {
             return None;
         }
-        let index = self.slots.iter().position(|slot| {
+        let index = self.slots.iter().enumerate().position(|(index, slot)| {
             slot.committed.is_none()
+                && self.affine_v1(index, claim)
                 && match &slot.lease {
                     None => claim != LeaseClaimV1::LocalExpiredOnly,
                     Some(lease) => lease.expires <= now && claim != LeaseClaimV1::Remote,
@@ -245,6 +251,24 @@ impl SlotTableV1 {
             generation: slot.generation,
             replaced,
         })
+    }
+
+    /// The measured-shares hook (M1b design §5): with an affinity (modulus, remainder), remote
+    /// claims take only the slots where `slot % modulus == remainder`, and local claims only the
+    /// others, so a run's remote share is exact.
+    #[cfg(test)]
+    pub(crate) fn set_affinity_for_test_v1(&mut self, affinity: Option<(u64, u64)>) {
+        self.affinity = affinity;
+    }
+
+    /// Whether `claim` may take `slot` under the measured-shares hook; always, without it.
+    fn affine_v1(&self, slot: usize, claim: LeaseClaimV1) -> bool {
+        #[cfg(test)]
+        if let Some((modulus, remainder)) = self.affinity {
+            return ((slot as u64) % modulus == remainder) == (claim == LeaseClaimV1::Remote);
+        }
+        let _ = (slot, claim);
+        true
     }
 
     /// Ends every live lease of `holder` (its session ended), so each slot is reissued at once
