@@ -165,6 +165,19 @@ mod e3_codec_qualification_tests;
 mod pooled_commit_v1;
 mod pooled_ingest_v1;
 mod pooled_journal_v1;
+pub(crate) mod pooled_stream_v1;
+
+/// Selects the pooled collection backend for this process (E3, design v5 §4): a process
+/// option, never a run-config member, so `run.json` and every command keep their bytes. The
+/// launch receipt goes to the external journal named by the transport file.
+pub fn configure_pooled_stream_v1(transport: &Path, run_output_root: &Path) -> Result<(), String> {
+    let build = json!({
+        "git_commit": env!("MTG_KERNEL_BUILD_GIT_HEAD"),
+        "tracked_tree_sha256": env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256"),
+        "crate_version": env!("CARGO_PKG_VERSION"),
+    });
+    pooled_stream_v1::configure_v1(transport, run_output_root, build)
+}
 mod trajectory_parse_ahead_v1;
 pub mod v8_inclusion_conversion_v1;
 pub(crate) mod verified_bytes_cache_v1;
@@ -6273,6 +6286,7 @@ fn execute_command_v1(
             encoder_refusal_voids,
             output_directory,
             carried_collect,
+            pooled_stream_v1::configured_v1(),
         )
         .map(|value| (value, None)),
         ExpandedTrainingCommandV1::Collect {

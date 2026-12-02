@@ -1,8 +1,8 @@
 mtg_kernel::fast_global_allocator!();
 
 use mtg_kernel::expanded_deck_training_v1::{
-    configure_opponent_caches_v1, portable_chain_v1, ExpandedModelSourceV1,
-    OpponentCacheRunOptionsV1,
+    configure_opponent_caches_v1, configure_pooled_stream_v1, portable_chain_v1,
+    ExpandedModelSourceV1, OpponentCacheRunOptionsV1,
 };
 use mtg_kernel::native_expanded_training_run_v1::interval_clock_v1::{
     publish_interval_record_v1, IntervalClockV1, T9_THROUGH_UPDATES_V1,
@@ -79,7 +79,8 @@ fn run() -> Result<(), String> {
         "[--collection-opponent-cache-entries N] [--collection-opponent-cache-mib N] ",
         "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] ",
-        "[--portable-output ABS_PACKAGE_DIRECTORY] [--interval-clock-v1 ABS_RECORD.json]"
+        "[--portable-output ABS_PACKAGE_DIRECTORY] [--interval-clock-v1 ABS_RECORD.json] ",
+        "[--pooled-stream-v1 ABS_TRANSPORT.json]"
     );
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or(usage)?);
@@ -92,6 +93,7 @@ fn run() -> Result<(), String> {
     let mut gpu_wait: Option<String> = None;
     let mut portable_output = None;
     let mut interval_record: Option<PathBuf> = None;
+    let mut pooled_transport: Option<PathBuf> = None;
     let number = |value: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
         value
             .ok_or(format!("missing {what}"))?
@@ -170,6 +172,15 @@ fn run() -> Result<(), String> {
                 }
                 interval_record = Some(record);
             }
+            // Pooled collection (E3): a backend chosen outside the run config, so the
+            // run's files keep their bytes; its launch receipt goes to the external journal.
+            Some("--pooled-stream-v1") if pooled_transport.is_none() => {
+                let transport = PathBuf::from(args.next().ok_or("missing pooled transport path")?);
+                if !transport.is_absolute() {
+                    return Err("the pooled transport path must be absolute".into());
+                }
+                pooled_transport = Some(transport);
+            }
             _ => return Err(format!("unknown option; {usage}")),
         }
     }
@@ -201,6 +212,9 @@ fn run() -> Result<(), String> {
     let config: NativeExpandedTrainingRunV1 =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     configure_opponent_caches_v1(&opponent_cache)?;
+    if let Some(transport) = &pooled_transport {
+        configure_pooled_stream_v1(transport, &config.output_directory)?;
+    }
     // The kernel version and wait mode change timing only, like the backends.
     if gpu_kernels.is_some() || gpu_wait.is_some() {
         #[cfg(feature = "gpu-exact-v1")]

@@ -217,6 +217,11 @@ impl SlotTableV1 {
         self.slots.iter().position(|slot| slot.committed.is_none())
     }
 
+    /// Whether a slot holds a committed record.
+    pub(crate) fn committed_v1(&self, slot: usize) -> bool {
+        self.slots[slot].committed.is_some()
+    }
+
     /// The decision a submission would get, with no change to the table. The commit path peeks
     /// under the slot's lock, publishes and journals for `Publish`, then calls
     /// [`Self::judge_v1`], which under the same lock reaches the same decision and records it.
