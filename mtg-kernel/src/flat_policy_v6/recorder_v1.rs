@@ -12,7 +12,7 @@
 //! ```text
 //! {"label": <label>, "session": <kind>, "visits": [
 //!  {"index", "step", "physical_decision_id", "substep_index", "substep_count",
-//!   "seat", "pregame", "menu", "menu_sha256", "substeps", "state"},
+//!   "seat", "pregame", "menu", "menu_sha256", "substeps", "state", "answer"},
 //!  ...],
 //!  "visit_count": <visits>, "end": {"status", "refusal", "error"}}
 //! ```
@@ -21,20 +21,22 @@
 //! with (`SESSION_T13_V1` for the T13 panel's episodes), and `pregame` marks
 //! a London pregame decision.
 //!
-//! A visit is a decision FlatV9 encoded, recorded before its row is selected
-//! and applied: the game state with its real object ids, the decision's ids,
-//! the SHA-256 of its exact menu (`menu_sha256_v1`) and the answers given
-//! earlier within its physical decision (`substeps`, a partially selected
-//! trigger order or combat inclusion prefix), which the reader replays. The
-//! answer applied at a substep is recovered when the next substep arrives: the
-//! row whose application on a copy of the earlier session reaches exactly the
-//! next decision. A refusal ends the applied prefix: `end.refusal` names its
-//! step and substep. A file cut off before its `end` is not valid JSON, and an
+//! A visit is a decision FlatV9 encoded: the game state with its real object
+//! ids, the decision's ids, the SHA-256 of its exact menu (`menu_sha256_v1`),
+//! the answers given earlier within its physical decision (`substeps`, a
+//! partially selected trigger order or combat inclusion prefix), which the
+//! reader replays, and the row the session then applied (`answer`). Each
+//! answer is recorded explicitly when the session applies it
+//! (`observe_answer_v1`, from `FastActorSessionV1::step`), never inferred
+//! from the next menu (final review, finding 4), so a visit is written once
+//! its answer is known; a final visit the episode never answered has a null
+//! `answer`. A refusal ends the applied prefix: `end.refusal` names its step
+//! and substep. A file cut off before its `end` is not valid JSON, and an
 //! `end` with an error is not a complete record; the reader rejects both.
 
 use crate::flat_policy_v2::FlatDecisionErrorV2;
 use crate::rl::ActionSemanticV1;
-use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessionV1};
+use crate::rl_session::{FastActorDecisionV1, FastActorSessionV1};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -73,19 +75,21 @@ fn menu_label_v1(menu: &[ActionSemanticV1]) -> String {
     format!("{} x{}", kinds.join("+"), menu.len())
 }
 
-/// The last recorded decision, its row count and a copy of its session.
-struct LastV1 {
+/// A recorded visit waiting for the answer the session applies to it.
+struct PendingV1 {
     decision: FastActorDecisionV1,
-    rows: usize,
-    session: FastActorSessionV1,
+    visit: serde_json::Value,
 }
 
 struct EpisodeV1 {
     label: String,
     file: std::io::BufWriter<std::fs::File>,
     visits: u64,
-    last: Option<LastV1>,
-    /// The answers given so far within the current physical decision.
+    /// The last recorded decision.
+    last: Option<FastActorDecisionV1>,
+    /// The last recorded visit, until its answer is applied.
+    pending: Option<PendingV1>,
+    /// The answers applied so far within the current physical decision.
     substeps: Vec<u32>,
     refusal: Option<serde_json::Value>,
     error: Option<String>,
@@ -94,9 +98,6 @@ struct EpisodeV1 {
 thread_local! {
     static EPISODE: RefCell<Option<EpisodeV1>> = const { RefCell::new(None) };
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    /// Set while the recorder steps a session copy, whose own encodes are
-    /// never recorded.
-    static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
 fn io_error(error: impl std::fmt::Display) -> String {
@@ -112,11 +113,6 @@ pub(crate) fn recording_v1() -> bool {
 /// decision FlatV9 encodes on this thread until `end_episode_v1`; `session`
 /// names the session settings the episode plays under.
 pub(crate) fn begin_episode_v1(dir: &Path, label: &str, session: &str) -> Result<(), String> {
-    // Recovering a substep's answer steps a session copy, which shares the
-    // gameplay trace's pending slot.
-    if cfg!(feature = "gameplay-decision-trace-v1") {
-        return Err("the B21 recorder does not run with the gameplay trace".to_owned());
-    }
     if label.is_empty()
         || !label
             .chars()
@@ -149,6 +145,7 @@ pub(crate) fn begin_episode_v1(dir: &Path, label: &str, session: &str) -> Result
             file,
             visits: 0,
             last: None,
+            pending: None,
             substeps: Vec::new(),
             refusal: None,
             error: None,
@@ -160,7 +157,8 @@ pub(crate) fn begin_episode_v1(dir: &Path, label: &str, session: &str) -> Result
 
 /// Closes the open episode with its outcome `status` and returns its visit
 /// count; an error recorded on the way is returned instead (the file still
-/// ends with it, so the reader rejects the record).
+/// ends with it, so the reader rejects the record). A last visit the episode
+/// never answered is written with a null `answer`.
 pub(crate) fn end_episode_v1(status: &str) -> Result<u64, String> {
     ACTIVE.with(|active| active.set(false));
     EPISODE.with(|cell| {
@@ -168,6 +166,15 @@ pub(crate) fn end_episode_v1(status: &str) -> Result<u64, String> {
             .borrow_mut()
             .take()
             .ok_or("no recorded episode is open")?;
+        if let Some(pending) = episode.pending.take() {
+            if episode.error.is_none() {
+                let mut visit = pending.visit;
+                visit["answer"] = serde_json::Value::Null;
+                if let Err(error) = write_visit_v1(&mut episode, &visit) {
+                    episode.error = Some(error);
+                }
+            }
+        }
         let end = json!({
             "status": status,
             "refusal": episode.refusal,
@@ -175,7 +182,9 @@ pub(crate) fn end_episode_v1(status: &str) -> Result<u64, String> {
         });
         write!(
             episode.file,
-            "\n],\"visit_count\":{},\"end\":{end}}}\n",
+            "
+],\"visit_count\":{},\"end\":{end}}}
+",
             episode.visits
         )
         .and_then(|()| episode.file.flush())
@@ -190,16 +199,12 @@ pub(crate) fn end_episode_v1(status: &str) -> Result<u64, String> {
 /// Records `session`'s decision `expected` once FlatV9 has encoded it for
 /// scoring, or its refusal (`refusal`). Only the open episode's own decisions
 /// are recorded, once each: a decision of the same step again (a second
-/// encode, a session rebuilt at it) is skipped, as is any encode while the
-/// recorder steps a copy.
+/// encode, a session rebuilt at it) is skipped.
 pub(crate) fn observe_v1(
     session: &FastActorSessionV1,
     expected: FastActorDecisionV1,
     refusal: Option<&FlatDecisionErrorV2>,
 ) {
-    if BUSY.with(Cell::get) {
-        return;
-    }
     EPISODE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let Some(episode) = slot.as_mut() else {
@@ -214,6 +219,54 @@ pub(crate) fn observe_v1(
     });
 }
 
+/// Records the row `answer` the session applies at `step` of `episode_id`
+/// (from `FastActorSessionV1::step`, once the step is applied): the open
+/// episode's waiting visit takes it as its `answer` and is written, and the
+/// answer joins the substeps of its physical decision. A step of another
+/// decision (one never encoded for scoring, or another session's) records
+/// nothing.
+pub(crate) fn observe_answer_v1(episode_id: u64, step: u64, answer: u32) {
+    if !recording_v1() {
+        return;
+    }
+    EPISODE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(episode) = slot.as_mut() else {
+            return;
+        };
+        if episode.error.is_some() {
+            return;
+        }
+        let Some(pending) = episode.pending.take() else {
+            return;
+        };
+        if pending.decision.episode_id != episode_id || pending.decision.step != step {
+            episode.pending = Some(pending);
+            return;
+        }
+        let mut visit = pending.visit;
+        visit["answer"] = json!(answer);
+        match write_visit_v1(episode, &visit) {
+            Ok(()) => episode.substeps.push(answer),
+            Err(error) => episode.error = Some(error),
+        }
+    });
+}
+
+fn write_visit_v1(episode: &mut EpisodeV1, visit: &serde_json::Value) -> Result<(), String> {
+    let separator: &[u8] = if episode.visits == 0 {
+        b"
+"
+    } else {
+        b",
+"
+    };
+    episode.file.write_all(separator).map_err(io_error)?;
+    serde_json::to_writer(&mut episode.file, visit).map_err(io_error)?;
+    episode.visits += 1;
+    Ok(())
+}
+
 fn record_v1(
     episode: &mut EpisodeV1,
     session: &FastActorSessionV1,
@@ -221,10 +274,16 @@ fn record_v1(
     refusal: Option<&FlatDecisionErrorV2>,
 ) -> Result<(), String> {
     if let Some(last) = &episode.last {
-        if d.episode_id != last.decision.episode_id || d.step <= last.decision.step {
+        if d.episode_id != last.episode_id || d.step <= last.step {
             // Another session, or a decision already recorded.
             return Ok(());
         }
+    }
+    if let Some(pending) = &episode.pending {
+        return Err(format!(
+            "step {}: the recorded decision at step {} has no applied answer",
+            d.step, pending.decision.step
+        ));
     }
     if let Some(error) = refusal {
         // The game stops at a refusal: the visits so far are its applied
@@ -242,23 +301,20 @@ fn record_v1(
     let menu = session
         .diagnostic_current_action_semantics()
         .ok_or_else(|| format!("step {}: a scored decision has no menu", d.step))?;
-    let menu_sha256 = menu_sha256_v1(&menu);
     match &episode.last {
-        Some(last) if last.decision.physical_decision_id == d.physical_decision_id => {
-            if d.step != last.decision.step + 1 {
+        Some(last) if last.physical_decision_id == d.physical_decision_id => {
+            if d.step != last.step + 1 {
                 return Err(format!(
                     "step {}: a substep after an unrecorded decision",
                     d.step
                 ));
             }
-            let answer = recover_answer_v1(last, &d, &menu_sha256)?;
-            episode.substeps.push(answer);
         }
         _ => episode.substeps.clear(),
     }
     if episode.substeps.len() != d.substep_index as usize {
         return Err(format!(
-            "step {}: {} recovered substeps at substep index {}",
+            "step {}: {} recorded answers at substep index {}",
             d.step,
             episode.substeps.len(),
             d.substep_index
@@ -276,52 +332,11 @@ fn record_v1(
             Ok(Some(_))
         ),
         "menu": menu_label_v1(&menu),
-        "menu_sha256": menu_sha256,
+        "menu_sha256": menu_sha256_v1(&menu),
         "substeps": episode.substeps,
         "state": session.game_state(),
     });
-    let separator: &[u8] = if episode.visits == 0 { b"\n" } else { b",\n" };
-    episode.file.write_all(separator).map_err(io_error)?;
-    serde_json::to_writer(&mut episode.file, &visit).map_err(io_error)?;
-    episode.visits += 1;
-    episode.last = Some(LastV1 {
-        decision: d,
-        rows: menu.len(),
-        session: session.clone(),
-    });
+    episode.pending = Some(PendingV1 { decision: d, visit });
+    episode.last = Some(d);
     Ok(())
-}
-
-/// The row of `last`'s menu whose application on a copy of its session
-/// reaches `now` exactly: the same step and physical decision, and the same
-/// menu. Two rows that both do are interchangeable for a replay.
-fn recover_answer_v1(
-    last: &LastV1,
-    now: &FastActorDecisionV1,
-    menu_sha256: &str,
-) -> Result<u32, String> {
-    BUSY.with(|busy| busy.set(true));
-    let found = (0..last.rows)
-        .filter_map(|row| u32::try_from(row).ok())
-        .find(|&row| {
-            let mut copy = last.session.clone();
-            copy.step(last.decision.episode_id, last.decision.step, row)
-                .is_ok()
-                && matches!(
-                    copy.current_response(),
-                    FastActorResponseV1::Decision(next)
-                        if next.step == now.step
-                            && next.physical_decision_id == now.physical_decision_id
-                )
-                && copy
-                    .diagnostic_current_action_semantics()
-                    .is_some_and(|menu| menu_sha256_v1(&menu) == menu_sha256)
-        });
-    BUSY.with(|busy| busy.set(false));
-    found.ok_or_else(|| {
-        format!(
-            "step {}: no row of step {} reaches it",
-            now.step, last.decision.step
-        )
-    })
 }

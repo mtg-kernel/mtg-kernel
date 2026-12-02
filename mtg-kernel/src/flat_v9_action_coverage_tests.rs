@@ -219,11 +219,14 @@ struct VisitV1 {
     /// The label, outcome, observation (when it builds), menu and, when
     /// FlatV9 encodes, every tensor, for the Python reference.
     export: Option<serde_json::Value>,
-    /// Design v8 B3: FlatV9, FlatV4, FlatV7 and FlatV8 on a session rebuilt
-    /// fresh from the visited state, as the base matrix records them.
-    rebuilt: Option<(ScorersV1, Option<String>)>,
+    /// Design v8 B3: FlatV9, FlatV4, FlatV7, FlatV8 and FlatV3 on the live
+    /// decision, at its own substep, as the base matrix records them (the
+    /// base recorder replays the visit's substeps; final review, finding 3).
+    live: ScorersV1,
     /// The visited state, kept only while the B3 corpus is being recorded.
     corpus_state: Option<GameState>,
+    /// The row answered at this decision, if the run answered it.
+    answer: Option<u32>,
 }
 
 /// A scenario's session and the decisions it visited.
@@ -357,7 +360,7 @@ impl RunV1 {
             });
             (detail, Some(export))
         };
-        let rebuilt = rebuilt_scorers_v1(self.state());
+        let live = scorers_v1(&self.session);
         let corpus_state = b3_corpus_dir_v1().map(|_| self.state().clone());
         self.visits.push(VisitV1 {
             step: d.step,
@@ -374,8 +377,9 @@ impl RunV1 {
             detail,
             digest,
             export,
-            rebuilt,
+            live,
             corpus_state,
+            answer: None,
         });
         outcome
     }
@@ -384,6 +388,9 @@ impl RunV1 {
     fn answer(&mut self, index: usize) {
         self.visit();
         let d = decision_v1(&self.session);
+        if let Some(visit) = self.visits.last_mut().filter(|visit| visit.step == d.step) {
+            visit.answer = Some(u32::try_from(index).unwrap());
+        }
         self.answers
             .push((d.physical_decision_id, u32::try_from(index).unwrap()));
         if let Err(error) = self
@@ -675,23 +682,6 @@ fn scorers_v1(session: &FastActorSessionV1) -> ScorersV1 {
     [v9, predecessor(4), predecessor(7), predecessor(8), v3]
 }
 
-/// The B3 outcomes on a Cube session rebuilt fresh from `state`, with the
-/// FlatV9 tensor digest when it encodes, as the base matrix records them
-/// (`None` when the rebuilt session has no decision).
-fn rebuilt_scorers_v1(state: &GameState) -> Option<(ScorersV1, Option<String>)> {
-    let session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state.clone());
-    if !matches!(
-        session.current_response(),
-        crate::rl_session::FastActorResponseV1::Decision(_)
-    ) {
-        return None;
-    }
-    let digest = encode_v1(&session)
-        .ok()
-        .map(|(tensor, pairs)| tensor_digest_v1(&tensor, &pairs));
-    Some((scorers_v1(&session), digest))
-}
-
 /// `MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR`: while set, every run checked against
 /// the base matrix writes its visited states there, one file per run, for the
 /// base recorder (`data/flat_policy_v9/b3_base_matrix_v1.md`).
@@ -718,6 +708,7 @@ fn run_record_v1(run: &RunV1) -> serde_json::Value {
                 "menu_sha256": visit.menu_sha256,
                 "substeps": visit.substeps,
                 "state": visit.corpus_state,
+                "answer": visit.answer,
             })
         })
         .collect();
@@ -733,8 +724,9 @@ fn run_record_v1(run: &RunV1) -> serde_json::Value {
 }
 
 /// The base matrix: for each run label, the B3 outcomes the base of this
-/// change gave at each visited step, on the same rebuilt sessions. Read when
-/// the tests run, so a regenerated matrix needs no rebuild.
+/// change gave at each visited decision, rebuilt from its state with the
+/// visit's substeps replayed, so at the live decision's own substep. Read
+/// when the tests run, so a regenerated matrix needs no rebuild.
 fn b3_base_matrix_v1() -> &'static serde_json::Value {
     static MATRIX: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
     MATRIX.get_or_init(|| {
@@ -747,8 +739,10 @@ fn b3_base_matrix_v1() -> &'static serde_json::Value {
 }
 
 /// Design v8 B3 and the refusal-only claim, exactly, against the base
-/// matrix: at every visited step the FlatV4, FlatV7 and FlatV8 scorers return
-/// the base's outcome, and the base FlatV9 refused exactly the decisions in
+/// matrix, on the live decisions (final review, finding 3): at every visited
+/// decision the FlatV4, FlatV7, FlatV8 and FlatV3 scorers return the base's
+/// outcome, every base success keeps the base's FlatV9 tensors byte for byte
+/// (the live digest), and the base FlatV9 refused exactly the decisions in
 /// `base` (seat, menu and error, in order). While the corpus is recorded the
 /// runs are written instead.
 fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]>) {
@@ -778,15 +772,10 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
         let mut base_refusals = Vec::new();
         for (visit, entry) in run.visits.iter().zip(expected) {
             let outcomes: Vec<String> = visit
-                .rebuilt
-                .as_ref()
-                .map(|(scorers, _)| {
-                    scorers
-                        .iter()
-                        .map(|outcome| format!("{outcome:?}"))
-                        .collect()
-                })
-                .unwrap_or_default();
+                .live
+                .iter()
+                .map(|outcome| format!("{outcome:?}"))
+                .collect();
             let wanted: Vec<String> = entry["outcomes"]
                 .as_array()
                 .unwrap()
@@ -805,12 +794,9 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
             );
             if wanted.first().is_some_and(|outcome| outcome == "Encodes") {
                 // A base success keeps its FlatV9 tensors and pairing byte
-                // for byte.
+                // for byte, at the live decision.
                 assert_eq!(
-                    visit
-                        .rebuilt
-                        .as_ref()
-                        .and_then(|(_, digest)| digest.as_deref()),
+                    visit.digest.as_deref(),
                     entry["v9_digest"].as_str(),
                     "{} step {}: a base success's FlatV9 tensors changed\n{}",
                     run.label,
@@ -3650,6 +3636,134 @@ fn flat_v9_b21_recorder_writes_what_the_reader_checks() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Final review, finding 4: the recorder records each answer the session
+/// applies, and the reader checks every replayed prefix against those
+/// answers. The opponent attacks with Carnage Interpreter, which has no
+/// menace while its controller holds two cards, into `actor`'s two Myr
+/// Enforcers: the defender's second inclusion has the same menu whether the
+/// first blocker was included or not. For both choices, the record written
+/// through the recorder's own path (the scoring encode, then the session's
+/// step) gives the second inclusion exactly the answer given at the first,
+/// and the reader accepts it; the include record carrying the exclude
+/// record's prefix fails.
+#[test]
+fn flat_v9_b21_recorder_records_each_applied_answer() {
+    use crate::flat_policy_v6::recorder_v1;
+    let root = std::env::temp_dir().join(format!(
+        "mtg-kernel-flat-v9-b21-answers-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let actor = PlayerId::P0;
+    let opponent = actor.opponent();
+    let mut records = Vec::new();
+    for include_first in [true, false] {
+        let mut state = ready_v1(opponent);
+        let carnage = put(
+            &mut state,
+            opponent,
+            "Carnage Interpreter",
+            Zone::Battlefield,
+        );
+        for _ in 0..2 {
+            put(&mut state, opponent, "Island", Zone::Hand);
+            put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        }
+        let mut session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
+        let dir = root.join(if include_first { "include" } else { "exclude" });
+        recorder_v1::begin_episode_v1(&dir, "blocks", "cube-engine-windows-fixture").unwrap();
+        let mut first_answer = None;
+        let mut blocked = false;
+        for _ in 0..64 {
+            let crate::rl_session::FastActorResponseV1::Decision(d) = session.current_response()
+            else {
+                break;
+            };
+            // The scoring encode records the decision.
+            encode_v1(&session).unwrap();
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            if blocked && session.game_state().step == Step::Main2 && menu.iter().any(is_pass_v1) {
+                break;
+            }
+            let blocking = menu
+                .iter()
+                .any(|row| matches!(row, ActionSemanticV1::ChooseBlockerInclusion { .. }));
+            let index = menu
+                .iter()
+                .position(|row| match row {
+                    ActionSemanticV1::ChooseAttackerInclusion {
+                        attacker, include, ..
+                    } => (attacker.arena_id == carnage.0) == *include,
+                    // The first blocker as chosen; the second always included.
+                    ActionSemanticV1::ChooseBlockerInclusion { include, .. } => {
+                        *include == (d.substep_index > 0 || include_first)
+                    }
+                    _ => false,
+                })
+                .or_else(|| menu.iter().position(is_pass_v1))
+                .unwrap_or(0);
+            let index = u32::try_from(index).unwrap();
+            if blocking {
+                blocked = true;
+                if d.substep_index == 0 {
+                    first_answer = Some(index);
+                }
+            }
+            session.step(d.episode_id, d.step, index).unwrap();
+        }
+        recorder_v1::end_episode_v1("fixture").unwrap();
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("blocks.json")).unwrap()).unwrap();
+        let second = record["visits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|visit| {
+                visit["menu"]
+                    .as_str()
+                    .is_some_and(|menu| menu.starts_with("choose_blocker_inclusion"))
+                    && visit["substep_index"] == 1
+            })
+            .unwrap_or_else(|| panic!("the second inclusion was recorded: {record}"))
+            .clone();
+        assert_eq!(
+            second["substeps"],
+            serde_json::json!([first_answer.unwrap()]),
+            "include_first {include_first}: the second inclusion replays the answer given"
+        );
+        let report = read_recorded_states_v1(&dir);
+        assert_eq!(report.failures, Vec::<String>::new());
+        records.push((dir, record, second));
+    }
+    // The two choices reach the same menu by different answers.
+    let (include, exclude) = (&records[0], &records[1]);
+    assert_eq!(include.2["menu_sha256"], exclude.2["menu_sha256"]);
+    assert_ne!(include.2["substeps"], exclude.2["substeps"]);
+    let mut swapped = include.1.clone();
+    for visit in swapped["visits"].as_array_mut().unwrap() {
+        if visit["index"] == include.2["index"] {
+            visit["substeps"] = exclude.2["substeps"].clone();
+        }
+    }
+    let dir = root.join("swapped");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("blocks.json"),
+        serde_json::to_vec(&swapped).unwrap(),
+    )
+    .unwrap();
+    let report = read_recorded_states_v1(&dir);
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("not the answers recorded")),
+        "{:?}",
+        report.failures
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Seeds of the renumberings each admitted decision is checked under.
 const RENUMBERING_SEEDS_V1: [u64; 3] = [1, 2, 3];
 
@@ -4206,6 +4320,10 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
                 record["end"]["error"]
             ));
         }
+        // The answers recorded so far within the current physical decision:
+        // every later substep must replay exactly these (final review,
+        // finding 4).
+        let mut chain: Option<(u64, Vec<u32>)> = None;
         for (position, visit) in visits.iter().enumerate() {
             report.visits += 1;
             let step = &visit["step"];
@@ -4215,10 +4333,6 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
                     "{at}: visit {} where visit {position} belongs",
                     visit["index"]
                 ));
-                continue;
-            }
-            if visit["pregame"] == Value::Bool(true) {
-                report.pregame += 1;
                 continue;
             }
             let state = match serde_json::from_value::<GameState>(visit["state"].clone()) {
@@ -4265,6 +4379,60 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
                 report.failures.push(format!("{at}: no substep index"));
                 continue;
             };
+            // The answer the session applied here, recorded explicitly; only a
+            // record's last visit may be unanswered (final review, finding 4).
+            let answer = match visit.get("answer") {
+                Some(Value::Null) if position + 1 == visits.len() => None,
+                Some(value) => match value.as_u64().and_then(|index| u32::try_from(index).ok()) {
+                    Some(answer) => Some(answer),
+                    None => {
+                        report
+                            .failures
+                            .push(format!("{at}: undecodable answer {value}"));
+                        continue;
+                    }
+                },
+                None => {
+                    report.failures.push(format!("{at}: no answer"));
+                    continue;
+                }
+            };
+            let Some(physical) = visit.get("physical_decision_id").and_then(Value::as_u64) else {
+                report
+                    .failures
+                    .push(format!("{at}: no physical decision id"));
+                continue;
+            };
+            if chain.as_ref().is_none_or(|(id, _)| *id != physical) {
+                chain = Some((physical, Vec::new()));
+            }
+            let (_, recorded) = chain.as_mut().unwrap();
+            if substeps != *recorded {
+                report.failures.push(format!(
+                    "{at}: substeps {substeps:?} are not the answers recorded earlier in its                      physical decision ({recorded:?})"
+                ));
+                continue;
+            }
+            recorded.extend(answer);
+            // A London pregame visit is counted, not rebuilt, once its recorded
+            // fields are checked and its state is one (final review, earlier
+            // finding 6): the flag alone admits nothing.
+            let pregame = matches!(
+                crate::rl_session::pauper_london_v1::london_pregame_view_v1(&state),
+                Ok(Some(_))
+            );
+            if (visit["pregame"] == Value::Bool(true)) != pregame {
+                report.failures.push(format!(
+                    "{at}: pregame flag {} for a state that is {}a London pregame decision",
+                    visit["pregame"],
+                    if pregame { "" } else { "not " }
+                ));
+                continue;
+            }
+            if pregame {
+                report.pregame += 1;
+                continue;
+            }
             let identity: Vec<u32> = (0..u32::try_from(state.objects.len()).unwrap()).collect();
             let session = match rebuilt_at_v1(&template, state, &identity, &substeps) {
                 Ok(session) => session,
@@ -4426,11 +4594,13 @@ fn recorded_record_v1(label: &str, kind: &str, visits: &[serde_json::Value]) -> 
 }
 
 /// The corpus form of `session`'s live decision as the `index`th visit,
-/// reached after `substeps` within its physical decision.
+/// reached after `substeps` within its physical decision and answered with
+/// `answer` (`None` for a record's unanswered last visit).
 fn recorded_visit_v1(
     session: &FastActorSessionV1,
     index: usize,
     substeps: &[u32],
+    answer: Option<u32>,
 ) -> serde_json::Value {
     let d = decision_v1(session);
     let menu = session.diagnostic_current_action_semantics().unwrap();
@@ -4444,6 +4614,7 @@ fn recorded_visit_v1(
         "menu_sha256": menu_sha256_v1(&menu),
         "substeps": substeps,
         "state": session.game_state(),
+        "answer": answer,
     })
 }
 
@@ -4466,8 +4637,11 @@ fn flat_v9_b21_restores_a_partial_trigger_order() {
     for actor in SEATS {
         let mut session = staged_hidden_sources_above_a_stack_target_v1(actor);
         let mut substeps = Vec::new();
-        let mut visits = Vec::new();
-        for _ in 0..2 {
+        // Every substep is a visit with the answer it was given, the first
+        // included, so the reader checks each replayed prefix against the
+        // recorded answers (final review, finding 4).
+        let mut visits = vec![recorded_visit_v1(&session, 0, &substeps, Some(0))];
+        for round in 0..2 {
             let d = decision_v1(&session);
             session.step(d.episode_id, d.step, 0).unwrap();
             substeps.push(0);
@@ -4482,7 +4656,8 @@ fn flat_v9_b21_restores_a_partial_trigger_order() {
                 None
             );
             assert!(invariance_breaks_v1(&session, Some(&digest), true, &[]).is_some());
-            visits.push(recorded_visit_v1(&session, visits.len(), &substeps));
+            let answer = (round == 0).then_some(0);
+            visits.push(recorded_visit_v1(&session, visits.len(), &substeps, answer));
         }
         for (dir, kind) in [
             ("limited40", "cube-limited40-fixture"),
@@ -4500,9 +4675,11 @@ fn flat_v9_b21_restores_a_partial_trigger_order() {
     }
     let report = read_recorded_states_v1(&root.join("limited40"));
     assert_eq!(report.failures, Vec::<String>::new());
-    assert_eq!((report.visits, report.checked), (4, 4));
+    assert_eq!(report.visits, 6);
+    assert!(report.checked >= 4, "checked {}", report.checked);
+    assert_eq!(report.checked + report.base_successes, 6);
     let report = read_recorded_states_v1(&root.join("engine-windows"));
-    assert_eq!(report.failures.len(), 4, "{:?}", report.failures);
+    assert_eq!(report.failures.len(), 6, "{:?}", report.failures);
     assert_eq!(report.checked, 0);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -4557,6 +4734,9 @@ fn flat_v9_b21_restores_a_partial_combat_scan() {
             })
             .unwrap();
         let substeps = vec![u32::try_from(include).unwrap()];
+        // The first substep is a visit too, with its answer (final review,
+        // finding 4).
+        let first = recorded_visit_v1(&session, 0, &[], Some(substeps[0]));
         session.step(d.episode_id, d.step, substeps[0]).unwrap();
         let now = decision_v1(&session);
         assert_eq!(now.physical_decision_id, d.physical_decision_id);
@@ -4600,7 +4780,7 @@ fn flat_v9_b21_restores_a_partial_combat_scan() {
             serde_json::to_vec(&recorded_record_v1(
                 &label,
                 "cube-engine-windows-fixture",
-                &[recorded_visit_v1(&session, 0, &substeps)],
+                &[first, recorded_visit_v1(&session, 1, &substeps, None)],
             ))
             .unwrap(),
         )
@@ -4608,8 +4788,70 @@ fn flat_v9_b21_restores_a_partial_combat_scan() {
     }
     let report = read_recorded_states_v1(&root);
     assert_eq!(report.failures, Vec::<String>::new());
-    assert_eq!(report.visits, 2);
-    assert_eq!(report.checked + report.base_successes, 2);
+    assert_eq!(report.visits, 4);
+    assert_eq!(report.checked + report.base_successes, 4);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Three priority decisions of one game, each passed, as recorded visits:
+/// the first two answered, the last unanswered.
+fn priority_visits_v1() -> Vec<serde_json::Value> {
+    let mut session =
+        FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(ready_v1(PlayerId::P0));
+    let mut visits = Vec::new();
+    for round in 0..3 {
+        let menu = session.diagnostic_current_action_semantics().unwrap();
+        let pass = menu.iter().position(is_pass_v1).unwrap();
+        let answer = (round < 2).then(|| u32::try_from(pass).unwrap());
+        visits.push(recorded_visit_v1(&session, visits.len(), &[], answer));
+        let d = decision_v1(&session);
+        session
+            .step(d.episode_id, d.step, u32::try_from(pass).unwrap())
+            .unwrap();
+    }
+    visits
+}
+
+/// Final review, the earlier finding 6: the reader trusts a visit's
+/// `pregame` flag only once the visit's recorded fields check and its state
+/// is a London pregame decision. An in-game priority decision flagged
+/// pregame fails, and so does a flagged visit without its substep index.
+#[test]
+fn flat_v9_b21_reader_checks_the_pregame_flag() {
+    let root = std::env::temp_dir().join(format!(
+        "mtg-kernel-flat-v9-b21-pregame-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut flagged = recorded_record_v1(
+        "pregame",
+        "cube-engine-windows-fixture",
+        &priority_visits_v1(),
+    );
+    flagged["visits"][1]["pregame"] = true.into();
+    let mut unindexed = flagged.clone();
+    unindexed["visits"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("substep_index");
+    for (name, record, wanted) in [
+        ("flagged", &flagged, "pregame flag"),
+        ("unindexed", &unindexed, "no substep index"),
+    ] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("record.json"), serde_json::to_vec(record).unwrap()).unwrap();
+        let report = read_recorded_states_v1(&dir);
+        assert_eq!(report.pregame, 0, "{name}");
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.contains(wanted)),
+            "{name}: {:?}",
+            report.failures
+        );
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -4627,18 +4869,7 @@ fn flat_v9_b21_recorded_counts_are_exact() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
-    let mut session =
-        FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(ready_v1(PlayerId::P0));
-    let mut visits = Vec::new();
-    for _ in 0..3 {
-        visits.push(recorded_visit_v1(&session, visits.len(), &[]));
-        let d = decision_v1(&session);
-        let menu = session.diagnostic_current_action_semantics().unwrap();
-        let pass = menu.iter().position(is_pass_v1).unwrap();
-        session
-            .step(d.episode_id, d.step, u32::try_from(pass).unwrap())
-            .unwrap();
-    }
+    let visits = priority_visits_v1();
     let kind = "cube-engine-windows-fixture";
     let write = |name: &str, record: &serde_json::Value| {
         let dir = root.join(name);
@@ -6078,8 +6309,8 @@ fn flat_v9_coverage_w_search_and_effect_targets_above_a_queued_ward() {
         for visit in &run.visits {
             if visit.predecessor != OutcomeV1::Encodes {
                 assert_eq!(
-                    visit.rebuilt.as_ref().map(|(scorers, _)| scorers[4]),
-                    Some(action_v1(A::InvalidDecisionRelation)),
+                    visit.live[4],
+                    action_v1(A::InvalidDecisionRelation),
                     "{} step {}: the V3 cache error\n{}",
                     run.label,
                     visit.step,
@@ -6716,6 +6947,39 @@ fn flat_v9_coverage_p_forced_menace_blockers_encode() {
         })
         .collect();
     assert_admitted_v1(&runs, &[]);
+}
+
+/// Final review, finding 3: B3 compares each live decision, later substeps
+/// included. The menace blocker scan's second substep is held to its own
+/// base digest, and a change confined to that live substep (its FlatV9
+/// digest altered, the visited state and every other decision unchanged)
+/// fails the base matrix check.
+#[test]
+fn flat_v9_b3_holds_the_live_second_substep() {
+    if b3_corpus_dir_v1().is_some() {
+        return;
+    }
+    for actor in SEATS {
+        for include_first in [true, false] {
+            let mut run = menace_blocks_v1(actor, include_first);
+            let second = run
+                .visits
+                .iter()
+                .position(|visit| visit.substep_index == 1)
+                .unwrap_or_else(|| panic!("{}: a second substep\n{}", run.label, run.text()));
+            assert_base_matrix_v1(std::slice::from_ref(&run), None);
+            run.visits[second].digest = Some("0".repeat(64));
+            let changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_base_matrix_v1(std::slice::from_ref(&run), None);
+            }));
+            assert!(
+                changed.is_err(),
+                "{} step {}: a change confined to the live second substep must fail B3",
+                run.label,
+                run.visits[second].step
+            );
+        }
+    }
 }
 
 /// B20: Tidebinder targets the opponent's Polluted Delta ability; the Delta

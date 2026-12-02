@@ -10243,6 +10243,17 @@ impl FastActorSessionV1 {
             selected_index,
             FastActorApplyPathV1::InPlace,
         );
+        // B21's opt-in rehearsal recorder records each applied answer
+        // explicitly (`flat_policy_v6::recorder_v1`, eternal fixtures only;
+        // off unless an episode is open on this thread).
+        #[cfg(feature = "eternal-fixtures")]
+        if result.is_ok() {
+            crate::flat_policy_v6::recorder_v1::observe_answer_v1(
+                episode_id,
+                expected_step,
+                selected_index,
+            );
+        }
         #[cfg(feature = "gameplay-decision-trace-v1")]
         if let Some(pending) = pending {
             self.finish_gameplay_trace_v1(

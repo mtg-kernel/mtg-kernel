@@ -1132,6 +1132,62 @@ fn flat_v9_cr_r2_face_down_target_encodes_for_the_non_looker() {
     assert_face_down_substitution_v1(firebolt_manifest_v1);
 }
 
+/// B41's R3 condition, on the original capture (final review): `u58/j70/s0`
+/// at P1's policy step 843 establishes attacker 25 face down. The capture
+/// (`data/flat_policy_v9/r3_capture_u58_j70_s0.json`, an extract of the
+/// diagnostic replay's `invalid-blocker.capture.json` with that file's
+/// SHA-256) refused the defender P1's blocker inclusion against ObjectId(25),
+/// whose public reference in every candidate names the face-down sentinel.
+/// Its own record of object 25 is face down, looked at only by its
+/// controller P0, and entered the battlefield from the library (manifest
+/// dread), among the two declared attackers. That is the shape
+/// `manifest_attacker_v1` plays.
+#[test]
+fn flat_v9_cr_r3_capture_has_attacker_25_face_down() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../data/flat_policy_v9/r3_capture_u58_j70_s0.json"
+    );
+    let extract: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let capture = &extract["capture"];
+    assert_eq!(extract["key"], "u58/j70/s0");
+    assert_eq!(capture["policy_step"], 843);
+    assert_eq!(capture["actor"], 1);
+    assert_eq!(capture["decision_kind"], "BlockerInclusion");
+    assert_eq!(capture["detail"], "InvalidReference");
+    let sentinel = crate::card_def::card_id_by_name("Face-down creature").unwrap();
+    let candidates = capture["candidates"].as_array().unwrap();
+    assert!(!candidates.is_empty());
+    for candidate in candidates {
+        assert_eq!(candidate["action_kind"], "choose_blocker_inclusion");
+        assert_eq!(candidate["attacker"]["arena_id"], 25);
+        assert_eq!(candidate["attacker"]["controller"], "p0");
+        assert_eq!(candidate["attacker"]["card_db_id"], u64::from(sentinel));
+    }
+    let attacker = &extract["attacker"];
+    assert_eq!(attacker["controller"], 0);
+    assert_eq!(attacker["zone"], "Battlefield");
+    assert_eq!(
+        attacker["v4"]["face_down_v1"]["lookers"], 1,
+        "face down, looked at only by its controller P0"
+    );
+    assert!(
+        extract["attacker_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event
+                .as_str()
+                .unwrap()
+                .starts_with("ZoneChange { object: ObjectId(25), from: Library, to: Battlefield")),
+        "{extract}"
+    );
+    assert!(extract["combat"]
+        .as_str()
+        .unwrap()
+        .contains("attackers: [ObjectId(35), ObjectId(25)]"));
+}
+
 /// R3 (B41, the capture's cause): the defender, a non-looker, decides
 /// whether to block a land manifested face down by Abhorrent Oculus's
 /// manifest dread. Its blocker inclusion encodes with the face-down sentinel
@@ -1234,7 +1290,6 @@ fn flat_v9_cr_r3_partial_blocker_scan_holds_b21() {
                     "substep {}",
                     d.substep_index
                 );
-                visits.push(recorded_visit_v1(&session, visits.len(), &substeps));
             }
             let index = menu
                 .iter()
@@ -1250,6 +1305,16 @@ fn flat_v9_cr_r3_partial_blocker_scan_holds_b21() {
                 .or_else(|| menu.iter().position(is_pass_v1))
                 .unwrap_or(0);
             let index = u32::try_from(index).unwrap();
+            if blocking {
+                // Each substep's visit carries the answer then applied (final
+                // review, finding 4).
+                visits.push(recorded_visit_v1(
+                    &session,
+                    visits.len(),
+                    &substeps,
+                    Some(index),
+                ));
+            }
             session.step(d.episode_id, d.step, index).unwrap();
             if blocking {
                 substeps.push(index);
@@ -1336,13 +1401,61 @@ fn face_down_record_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
+/// The stack record's encoded endpoint in a non-looker's `tensor`: exactly
+/// one stack-target edge, whose source node carries `sentinel` and is its
+/// target too.
+fn assert_record_endpoint_v1(tensor: &serde_json::Value, sentinel: u64, run: &RunV1) {
+    let ints = |field: &str| -> Vec<u64> {
+        tensor[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_u64().unwrap())
+            .collect()
+    };
+    let (ids, sources, targets) = (
+        ints("object_card_ids"),
+        ints("edge_source_indices"),
+        ints("edge_target_indices"),
+    );
+    let features: Vec<f64> = tensor["edge_features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_f64().unwrap())
+        .collect();
+    assert!(!sources.is_empty(), "{}", run.text());
+    let width = features.len() / sources.len();
+    let role = crate::flat_policy_v2::FlatRelationRoleV2::StackTarget as usize;
+    let edges: Vec<(usize, usize)> = (0..sources.len())
+        .filter(|&edge| features[edge * width + role] == 1.0)
+        .map(|edge| {
+            (
+                usize::try_from(sources[edge]).unwrap(),
+                usize::try_from(targets[edge]).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(edges.len(), 1, "one stack-target edge\n{}", run.text());
+    let (source, target) = edges[0];
+    assert_eq!(
+        ids[source],
+        sentinel,
+        "the record's endpoint carries the sentinel\n{}",
+        run.text()
+    );
+    assert_eq!(source, target, "{}", run.text());
+}
+
 /// B41: with a record naming the face-down incarnation on the stack, every
 /// decision of the non-looker encodes with the sentinel wherever the record
-/// shows (never the manifested Mother of Runes' token); the looker's
-/// decisions keep base's outcome, refusal or success.
+/// shows (never the manifested Mother of Runes' token), and the record's
+/// encoded endpoint is the face-down incarnation's sentinel node; the
+/// looker's decisions keep base's outcome, refusal or success.
 #[test]
 fn flat_v9_cr_r_face_down_record_keeps_its_registered_authority() {
     let mother = crate::card_def::card_id_by_name("Mother of Runes").unwrap();
+    let sentinel = u64::from(crate::card_def::card_id_by_name("Face-down creature").unwrap()) + 1;
     for actor in SEATS {
         let run = face_down_record_v1(actor);
         eprintln!("{}", run.text());
@@ -1350,6 +1463,14 @@ fn flat_v9_cr_r_face_down_record_keeps_its_registered_authority() {
             if visit.seat == "actor" {
                 assert_eq!(visit.outcome, OutcomeV1::Encodes, "{}", run.text());
                 let export = visit.export.as_ref().expect("an encoded decision exports");
+                if visit.step == run.visits[0].step {
+                    // The encoded record endpoint (final review, finding 5):
+                    // while the record waits, its one stack-target edge
+                    // leaves the face-down incarnation's node, which carries
+                    // the sentinel, and targets that node (Mother of Runes
+                    // targets itself).
+                    assert_record_endpoint_v1(&export["tensor"], sentinel, &run);
+                }
                 for field in ["object_card_ids", "action_ref_card_ids"] {
                     let tokens: Vec<u64> = export["tensor"][field]
                         .as_array()
@@ -1427,6 +1548,19 @@ fn face_down_record_on_top_v1(run: &RunV1, manifested: ObjectId) -> crate::state
 /// before the crew ability resolves; the ability still resolves from its
 /// own record (CR 113.7a).
 fn swift_crew_manifest_v1(actor: PlayerId, card: &str, remove: bool) -> RunV1 {
+    swift_crew_manifest_in_v1(actor, card, remove, false)
+}
+
+/// Final review, finding 1: `swift_crew_manifest_v1`'s line, with the actor
+/// (the non-looker) answering the crew ability with Tishana's Tidebinder,
+/// whose trigger targets that ability (a stack entry whose captured source
+/// is the manifest) and counters it. While the trigger waits, the looker's
+/// decisions carry the stack-target edge to the manifest's existing row.
+fn swift_crew_tidebinder_v1(actor: PlayerId, card: &str) -> RunV1 {
+    swift_crew_manifest_in_v1(actor, card, false, true)
+}
+
+fn swift_crew_manifest_in_v1(actor: PlayerId, card: &str, remove: bool, tidebinder: bool) -> RunV1 {
     let opponent = actor.opponent();
     let (mut state, manifested) = manifested_state_v1(actor, card);
     let oculus = oculus_v1(&state, opponent);
@@ -1436,10 +1570,14 @@ fn swift_crew_manifest_v1(actor: PlayerId, card: &str, remove: bool) -> RunV1 {
         add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         put(&mut state, actor, "Boseiju, Who Endures", Zone::Hand)
     });
-    let name = if remove {
-        "cr-r-swift-crew-removed"
-    } else {
-        "cr-r-swift-crew"
+    let tidebinder = tidebinder.then(|| {
+        add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+        put(&mut state, actor, "Tishana's Tidebinder", Zone::Hand)
+    });
+    let name = match (remove, tidebinder.is_some()) {
+        (true, _) => "cr-r-swift-crew-removed",
+        (false, true) => "cr-r-swift-crew-tidebinder",
+        (false, false) => "cr-r-swift-crew",
     };
     let mut run = RunV1::new(manifest_label_v1(name, card, actor), actor, state);
     let crew = crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX;
@@ -1463,6 +1601,18 @@ fn swift_crew_manifest_v1(actor: PlayerId, card: &str, remove: bool) -> RunV1 {
         run.take("channel Boseiju", activate_v1(boseiju, None));
         run.take("destroy Swift Reconfiguration", object_target_v1(swift));
     }
+    if let Some(tidebinder) = tidebinder {
+        tidebinder_targets_entry_v1(&mut run, tidebinder, manifested);
+        run.settle(|_, _| None);
+        // The trigger countered the crew ability: the manifest was never
+        // crewed.
+        assert!(
+            !crate::standard_cards_v1::is_crewed_creature(run.state(), manifested),
+            "{}",
+            run.text()
+        );
+        return run;
+    }
     run.settle(|_, _| None);
     if remove {
         assert_ne!(run.state().objects.get(swift).zone, Zone::Battlefield);
@@ -1474,10 +1624,30 @@ fn swift_crew_manifest_v1(actor: PlayerId, card: &str, remove: bool) -> RunV1 {
     // artifact when Crew resolves (here, once Swift Reconfiguration has
     // left) stays a non-artifact creature, where the rules (Crew: "becomes
     // an artifact creature until end of turn"; CR 113.7a) make it an
-    // artifact creature.
+    // artifact creature. The exact engine type set pins that behavior
+    // (final review, finding 5): Artifact and Creature while the Aura makes
+    // the manifest a Vehicle artifact, Creature alone once it has left.
     assert!(
         crate::standard_cards_v1::is_crewed_creature(run.state(), manifested),
         "the crew ability resolved from its record: the manifest is crewed\n{}",
+        run.text()
+    );
+    let types: Vec<_> = crate::card_def::CardType::ALL
+        .into_iter()
+        .filter(|&card_type| crate::engine::object_has_type(run.state(), manifested, card_type))
+        .collect();
+    let expected: &[crate::card_def::CardType] = if remove {
+        &[crate::card_def::CardType::Creature]
+    } else {
+        &[
+            crate::card_def::CardType::Creature,
+            crate::card_def::CardType::Artifact,
+        ]
+    };
+    assert_eq!(
+        types,
+        expected,
+        "the crewed manifest's engine types (#1114)\n{}",
         run.text()
     );
     run
@@ -1607,6 +1777,10 @@ fn assert_face_down_substitution_between_v1(
 ) {
     for actor in SEATS {
         let (first, second) = (make(actor, a), make(actor, b));
+        // Neither card's token reaches the non-looker (final review,
+        // finding 5).
+        assert_face_down_record_v1(&first, a);
+        assert_face_down_record_v1(&second, b);
         assert_eq!(
             seat_digests_v1(&first, "actor"),
             seat_digests_v1(&second, "actor"),
@@ -1653,8 +1827,8 @@ const CAULDRON_CARDS_V1: [&str; 2] = ["Lightning Bolt", "Mother of Runes"];
 
 /// The non-looker's decisions of `run` from step `from` on keep base
 /// FlatV9's bytes: each is a base FlatV9 success in the B3 base matrix and
-/// its rebuilt tensors have the base's digest. (While the corpus is being
-/// recorded the matrix is not read.)
+/// its live tensors have the base's digest (final review, finding 5). (While
+/// the corpus is being recorded the matrix is not read.)
 fn assert_non_looker_keeps_base_bytes_from_v1(run: &RunV1, from: u64) {
     if b3_corpus_dir_v1().is_some() {
         return;
@@ -1679,10 +1853,7 @@ fn assert_non_looker_keeps_base_bytes_from_v1(run: &RunV1, from: u64) {
             run.text()
         );
         assert_eq!(
-            visit
-                .rebuilt
-                .as_ref()
-                .and_then(|(_, digest)| digest.as_deref()),
+            visit.digest.as_deref(),
             entry["v9_digest"].as_str(),
             "{} step {}: the non-looker keeps base FlatV9's bytes (#1116)\n{}",
             run.label,
@@ -1758,6 +1929,119 @@ fn flat_v9_cr_r_cauldron_grant_names_the_face_down_source() {
             "the controller looks at its manifested card"
         );
     }
+}
+
+// ---- The looker's views of a manifest (final review, finding 1) --------------------
+
+/// B25 with a manifested candidate: at the actor's main phase the opponent's
+/// Flash puts Phantasmal Image, whose copy menu (issued while Flash is
+/// suspended) offers the opponent's own manifest, which the opponent looked
+/// at. The opponent copies Abhorrent Oculus, then Flash sacrifices the copy.
+fn flash_image_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
+    let opponent = actor.opponent();
+    let (mut state, manifested) = manifested_state_v1(actor, card);
+    let oculus = oculus_v1(&state, opponent);
+    let flash = put(&mut state, opponent, "Flash", Zone::Hand);
+    let image = put(&mut state, opponent, "Phantasmal Image", Zone::Hand);
+    add_mana_v1(&mut state, opponent, &[(ManaColor::U, 2)]);
+    let mut run = RunV1::new(
+        manifest_label_v1("cr-i-flash-image-manifest", card, actor),
+        actor,
+        state,
+    );
+    run.pass_until("the opponent's Flash on offer", |menu| {
+        menu.iter().any(cast_v1(flash))
+    });
+    run.take("cast Flash", cast_v1(flash));
+    run.pass_until("Flash's creature choice", |menu| {
+        menu.iter().any(object_target_v1(image))
+    });
+    run.take("put Phantasmal Image", object_target_v1(image));
+    run.finish_if_offered();
+    run.visit();
+    assert!(
+        run.menu().iter().any(object_target_v1(manifested)),
+        "the copy menu offers the manifest\n{}",
+        run.text()
+    );
+    choose_copy_v1(&mut run, image, oculus);
+    run.settle(|_, menu| options_of_v1(menu, flash, 2).then_some(1));
+    run
+}
+
+/// B39 with a manifested candidate: at the actor's main phase the opponent's
+/// Flash puts Phyrexian Metamorph, whose copy entry offers the opponent's own
+/// manifest, which the opponent looked at. The opponent declines the copy.
+fn flash_metamorph_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
+    let opponent = actor.opponent();
+    let (mut state, manifested) = manifested_state_v1(actor, card);
+    let flash = put(&mut state, opponent, "Flash", Zone::Hand);
+    let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Hand);
+    add_mana_v1(&mut state, opponent, &[(ManaColor::U, 2)]);
+    let mut run = RunV1::new(
+        manifest_label_v1("cr-c-flash-metamorph-manifest", card, actor),
+        actor,
+        state,
+    );
+    run.pass_until("the opponent's Flash on offer", |menu| {
+        menu.iter().any(cast_v1(flash))
+    });
+    run.take("cast Flash", cast_v1(flash));
+    drive_to_copy_menu_v1(&mut run, metamorph, |_| None);
+    assert!(
+        run.menu().iter().any(object_target_v1(manifested)),
+        "the copy menu offers the manifest\n{}",
+        run.text()
+    );
+    finish_copy_v1(&mut run, metamorph, None);
+    run
+}
+
+/// Final review, finding 1: the looker's views of a manifest, for both
+/// seats. Tishana's Tidebinder targets the Crew ability waiting with the
+/// manifest as its source (an S stack target), and Flash puts Phantasmal
+/// Image (B25) and Phyrexian Metamorph (B39) with the opponent's own
+/// manifest among the copy candidates. Every run holds B3 and B21, every
+/// decision of the looker (the opponent, the manifest's controller) encodes,
+/// and the non-looker never carries the manifested card's token. The runs
+/// join the Python export, whose parity test holds the reference to these
+/// tensors bit for bit.
+#[test]
+fn flat_v9_cr_r_looker_views_of_a_manifest_encode() {
+    let runs: Vec<_> = SEATS
+        .into_iter()
+        .flat_map(|actor| {
+            [
+                swift_crew_tidebinder_v1(actor, "Lightning Bolt"),
+                flash_image_manifest_v1(actor, "Lightning Bolt"),
+                flash_metamorph_manifest_v1(actor, "Lightning Bolt"),
+            ]
+        })
+        .collect();
+    assert_renumbering_invariant_v1(&runs);
+    for run in &runs {
+        eprintln!("{}", run.text());
+        assert_face_down_record_v1(run, "Lightning Bolt");
+        for visit in run.visits.iter().filter(|visit| visit.seat == "opponent") {
+            assert_eq!(
+                visit.outcome,
+                OutcomeV1::Encodes,
+                "the looker's {} at step {}\n{}",
+                visit.menu,
+                visit.step,
+                run.text()
+            );
+        }
+    }
+    let tidebinder = &runs[0];
+    assert!(
+        tidebinder
+            .visits
+            .iter()
+            .any(|visit| visit.seat == "opponent" && visit.stack_targets),
+        "the looker decides with the stack target waiting\n{}",
+        tidebinder.text()
+    );
 }
 
 // ---- IR: an inherited copy target whose controller changed (key u66/j12/s0) -------
@@ -2371,6 +2655,9 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
         swift_crew_manifest_v1(actor, "Lightning Bolt", true),
         cauldron_manifest_v1(actor, "Lightning Bolt"),
         cauldron_manifest_v1(actor, "Mother of Runes"),
+        swift_crew_tidebinder_v1(actor, "Lightning Bolt"),
+        flash_image_manifest_v1(actor, "Lightning Bolt"),
+        flash_metamorph_manifest_v1(actor, "Lightning Bolt"),
         dack_chain_lightning_v1(actor, "Myr Enforcer", true),
         dack_chain_lightning_v1(actor, "Gingerbrute Token", false),
         dack_oculus_v1(actor, true),

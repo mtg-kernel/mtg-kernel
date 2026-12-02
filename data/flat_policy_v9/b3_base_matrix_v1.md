@@ -3,7 +3,7 @@
 `b3_base_matrix_v1.json` pins, for every run the action-coverage fixtures
 check (`assert_admitted_v1` and `assert_renumbering_invariant_v1`, which
 every run of the Python export also passes), the outcomes the base of this
-change gives at each visited step:
+change gives at each visited decision:
 
 - `outcomes`: FlatV9, then the predecessor scorers FlatV4, FlatV7 and FlatV8
   (each with its own encoder and tensorizer), then FlatV3's encode, which
@@ -14,15 +14,21 @@ change gives at each visited step:
 - `v9_digest`: the base FlatV9 tensor and pairing digest
   (`tensor_digest_v1`) when FlatV9 encodes at base.
 
-Every outcome is taken on a Cube session rebuilt fresh from the visited state
-(`FastActorSessionV1::from_cube_v1_engine_windows_fixture_state`), on the base
-and on the candidate alike, so the comparison is between the same inputs.
+Every outcome is taken at the visited decision itself, at its own substep.
+On the base, the recorder rebuilds a Cube session fresh from the visited
+state (`FastActorSessionV1::from_cube_v1_engine_windows_fixture_state`) and
+replays the visit's `substeps`, the answers given earlier within its physical
+decision, which a fresh rebuild does not restore, and checks that it reaches
+the recorded `substep_index`. On the candidate, the fixtures score the live
+decision directly, so a change confined to a later substep (the second
+substep of a blocker scan, for example) is compared too.
 
 The candidate's fixtures then require, exactly:
 
-- FlatV4, FlatV7, FlatV8 and FlatV3 return the base's outcome at every step
-  (design v8 B3, B5);
-- every base success's FlatV9 tensors equal the base's digest (refusal-only);
+- FlatV4, FlatV7, FlatV8 and FlatV3 return the base's outcome at every
+  visited decision (design v8 B3, B5);
+- every base success's live FlatV9 tensors equal the base's digest
+  (refusal-only);
 - the base FlatV9 refusals of each run equal the refusals its test lists.
 
 ## Regenerating
@@ -33,7 +39,8 @@ The candidate's fixtures then require, exactly:
    also names its session settings (`session`) and its `visit_count`, and
    each visit carries its `index`, its decision's ids (its `substep_index`
    among them), its `substeps` (the answers given earlier within its
-   physical decision) and `menu_sha256` (its exact menu), which
+   physical decision), its `answer` (the row then applied, or null for a
+   record's unanswered last visit) and `menu_sha256` (its exact menu), which
    `flat_v9_b21_on_recorded_states` (`MTG_KERNEL_FLAT_V9_B21_STATES_DIR`,
    with the required independent visit count
    `MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS`) needs to reach and check the
@@ -43,7 +50,8 @@ The candidate's fixtures then require, exactly:
 2. In a checkout of the base, add the recorder test that reads that
    directory: a module beside `flat_v9_live_guard_tests.rs` that rebuilds
    each state with the base's `from_cube_v1_engine_windows_fixture_state`,
-   scores it with the base's FlatV9 (`encode_current_flat_scoring_decision_owned_v9`
+   replays the visit's `substeps` to its recorded `substep_index`, scores it
+   with the base's FlatV9 (`encode_current_flat_scoring_decision_owned_v9`
    and `NativeFlatTensorizerV9`), FlatV4, FlatV7 and FlatV8 (`owned_v4` with
    `NativeFlatTensorizerV4`, `V7` and `V8`) and FlatV3 (`owned_v3`), hashes the
    FlatV9 tensors as `tensor_digest_v1` does, and writes this file to
