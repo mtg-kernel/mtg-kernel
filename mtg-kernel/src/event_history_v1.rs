@@ -1573,7 +1573,7 @@ impl EventHistoryV1 {
         self.events.push(event);
         let charge = self.note_step_v1();
         #[cfg(all(test, feature = "eternal-fixtures"))]
-        crate::step_bound_v1::receipt_tests_v1::observe_departure(self, &charge);
+        crate::step_bound_v1::receipt_tests_v1::observe_move(self, &charge);
         charge
     }
 

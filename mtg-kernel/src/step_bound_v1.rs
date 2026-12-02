@@ -1428,29 +1428,30 @@ pub(crate) mod receipt_tests_v1 {
     use crate::event::CommittedEvent;
     use crate::event_history_v1::StepBudgetV1;
 
+    use crate::state::Zone;
+
     thread_local! {
-        static WATCHED_DEPARTURE: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
-        pub(crate) static DEPARTURE_CHARGE: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+        static WATCHED_MOVE: std::cell::Cell<Option<(ObjectId, Zone, Zone)>> = const { std::cell::Cell::new(None) };
+        pub(crate) static MOVE_CHARGE: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
     }
 
-    pub(crate) fn watch_departure(object: ObjectId) {
-        WATCHED_DEPARTURE.set(Some(object));
-        DEPARTURE_CHARGE.set(None);
+    pub(crate) fn watch_move(object: ObjectId, from: Zone, to: Zone) {
+        WATCHED_MOVE.set(Some((object, from, to)));
+        MOVE_CHARGE.set(None);
     }
 
-    pub(crate) fn observe_departure(
+    pub(crate) fn observe_move(
         history: &crate::event_history_v1::EventHistoryV1,
         charge: &ChargeV1,
     ) {
-        let Some(watched) = WATCHED_DEPARTURE.get() else {
+        let Some(watched) = WATCHED_MOVE.get() else {
             return;
         };
-        if matches!(history.last(), Some(CommittedEvent::ZoneChange {
-            object, from: crate::state::Zone::Battlefield, to: crate::state::Zone::Graveyard, ..
-        }) if *object == watched)
+        if matches!(history.last(), Some(CommittedEvent::ZoneChange { object, from, to, .. })
+            if (*object, *from, *to) == watched)
         {
-            DEPARTURE_CHARGE.set(Some((history.step_budget_v1().steps, charge.is_err())));
-            WATCHED_DEPARTURE.set(None);
+            MOVE_CHARGE.set(Some((history.step_budget_v1().steps, charge.is_err())));
+            WATCHED_MOVE.set(None);
         }
     }
 

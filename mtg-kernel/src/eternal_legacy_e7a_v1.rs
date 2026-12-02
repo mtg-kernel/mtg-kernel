@@ -39,6 +39,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, Target, Zone};
+use crate::step_bound_v1::StopV1;
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -1687,20 +1688,22 @@ fn therapy(ctx: &ExecCtx, state: &mut GameState, named: u16) {
 /// Echo of Eons: each player, in turn order, shuffles their hand and
 /// graveyard into their library; then each draws seven.
 fn echo_of_eons_effect(ctx: &ExecCtx, state: &mut GameState) {
-    if shuffle_echo_libraries(state).is_err() {
-        halt(state, ctx.source);
-        return;
+    match shuffle_echo_libraries(state) {
+        Ok(_) => draw_echo_cards(state),
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle_at(state, ctx.source);
+        }
+        Err(StopV1::Refused(_)) => halt(state, ctx.source),
     }
-    draw_echo_cards(state);
 }
 
 pub(crate) fn shuffle_echo_libraries(
     state: &mut GameState,
-) -> Result<[crate::eternal_cards_v1::owned_draws_v1::echo::ShuffleCommitV1; 2], String> {
+) -> Result<[crate::eternal_cards_v1::owned_draws_v1::echo::ShuffleCommitV1; 2], StopV1> {
     fn one(
         state: &mut GameState,
         player: PlayerId,
-    ) -> Result<crate::eternal_cards_v1::owned_draws_v1::echo::ShuffleCommitV1, String> {
+    ) -> Result<crate::eternal_cards_v1::owned_draws_v1::echo::ShuffleCommitV1, StopV1> {
         let moves_start = state.engine.event_history.len();
         let cards = state.players[player.index()]
             .hand
@@ -1709,19 +1712,21 @@ pub(crate) fn shuffle_echo_libraries(
             .chain(graveyard_cards(state, player))
             .collect::<Vec<_>>();
         if !cards.is_empty() {
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 cards
                     .into_iter()
                     .map(|card| ProposedEvent::zone_change(card, Zone::Library))
                     .collect(),
-            );
+            )?;
         }
         if state.engine.halted.is_some() || crate::linked_aura_operation_v1::has_pending(state) {
             return Err("Echo of Eons could not complete its return batch".into());
         }
         crate::eternal_cards_v1::owned_draws_v1::echo::commit_shuffle(state, player, moves_start)
+            .map_err(StopV1::from)
     }
+    crate::step_bound_v1::crossed_v1(state)?;
     let first = state.active_player;
     Ok([one(state, first)?, one(state, first.opponent())?])
 }
@@ -1995,7 +2000,8 @@ pub(crate) fn drive(
     let controller = continuation.ctx.controller;
     match op {
         E7aOpV1::EchoOfEonsV1 => {
-            crate::eternal_cards_v1::owned_draws_v1::echo::begin(state, continuation, &path)?;
+            crate::eternal_cards_v1::owned_draws_v1::echo::begin(state, continuation, &path)
+                .map_err(StopV1::into_native_v1)?;
             Ok(false)
         }
         E7aOpV1::GhostQuarterV1 => {

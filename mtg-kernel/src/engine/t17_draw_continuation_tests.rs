@@ -196,6 +196,104 @@ fn check_shuffle_receipts(name: &str, blue: u8, generic: u8) {
 }
 
 #[test]
+fn echo_and_timetwister_stop_before_shuffling_the_player_whose_return_crosses() {
+    use crate::environment_randomization_v2::PhysicalOwnerV2;
+    use crate::step_bound_v1::{
+        late_charges_v1,
+        receipt_tests_v1::{watch_move, MOVE_CHARGE},
+    };
+
+    let island = card_def::card_id_by_name("Island").unwrap();
+    let ordinals = |state: &GameState| {
+        let rng = state.environment_randomization_v2().unwrap();
+        [PhysicalOwnerV2::P0, PhysicalOwnerV2::P1].map(|owner| rng.next_live_shuffle_ordinal(owner))
+    };
+    for (name, blue, generic) in [("Echo of Eons", 2, 4), ("Timetwister", 1, 2)] {
+        let mut state = GameState::new_from_libraries_environment_v2(
+            &[island; 9],
+            &[island; 9],
+            crate::rl::card_name,
+            17,
+        );
+        state.step = Step::Main1;
+        let first = put(&mut state, PlayerId::P0, "Forest", Zone::Hand);
+        let second = put(&mut state, PlayerId::P1, "Swamp", Zone::Graveyard);
+        let spell = put(&mut state, PlayerId::P0, name, Zone::Hand);
+        state.players[0].mana_pool[ManaColor::U.pool_index()] = blue;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = generic;
+        begin_cast(&mut state, PlayerId::P0, spell);
+        finalize_cast(&mut state, Vec::new()).unwrap();
+        for _ in 0..2 {
+            issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
+        assert_eq!(ordinals(&state), [0, 0]);
+        for (owner, card, from, expected_ordinals) in [
+            (PlayerId::P0, first, Zone::Hand, [0, 0]),
+            (PlayerId::P1, second, Zone::Graveyard, [1, 0]),
+        ] {
+            let run = |prior| {
+                let mut branch = state.clone();
+                start_at(&mut branch, prior);
+                watch_move(card, from, Zone::Library);
+                late_charges_v1::take();
+                let decision = advance_until_decision_in_driver_v1(&mut branch);
+                let receipt = MOVE_CHARGE.take().expect("card returned to its library");
+                assert!(late_charges_v1::take().is_empty());
+                (branch, decision, receipt)
+            };
+            let (control, priority, (ordinal, crossed)) = run(0);
+            assert!(matches!(priority, Decision::CastSpellOrPass { .. }));
+            assert!(!crossed);
+            let total = steps_since_decision_v1(&control);
+            assert!((1..total).contains(&ordinal));
+            let (fit, finished, _) = run(STEP_BOUND_V1 - total);
+            assert_eq!(finished, priority);
+            assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+            assert_eq!(ordinals(&fit), [1, 1]);
+            assert!(fit.players.iter().all(|player| player.hand.len() == 7));
+
+            let (_, _, receipt) = run(STEP_BOUND_V1 - ordinal);
+            assert_eq!(receipt, (STEP_BOUND_V1, false));
+            let (mut stopped, decision, receipt) = run(STEP_BOUND_V1 + 1 - ordinal);
+            assert_eq!(receipt, (STEP_BOUND_V1 + 1, true));
+            assert_eq!(steps_since_decision_v1(&stopped), STEP_BOUND_V1 + 1);
+            assert_eq!(ordinals(&stopped), expected_ordinals);
+            assert_eq!(stopped.objects.get(card).zone, Zone::Library);
+            let preserved: Vec<_> = stopped.players[owner.index()]
+                .library
+                .iter()
+                .copied()
+                .filter(|object| *object != card)
+                .collect();
+            assert_eq!(preserved, state.players[owner.index()].library);
+            if owner == PlayerId::P0 {
+                assert_eq!(stopped.objects.get(second).zone, Zone::Graveyard);
+                assert_eq!(stopped.players[1].library, state.players[1].library);
+            }
+            for (before, after) in state.players.iter().zip(&stopped.players) {
+                assert_eq!(after.draws_this_turn, before.draws_this_turn);
+            }
+            assert!(matches!(stopped.engine.event_history.last(),
+                Some(CommittedEvent::ZoneChange { object, from: old, to: Zone::Library, .. })
+                if (*object, *old) == (card, from)));
+            let terminal = Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source: spell,
+            };
+            assert_eq!(decision, terminal);
+            assert_eq!(
+                stopped.engine.event_history.step_budget_v1().halt_source,
+                Some(spell)
+            );
+            let history_len = stopped.engine.event_history.len();
+            assert_eq!(advance_until_decision(&mut stopped), terminal);
+            assert_eq!(stopped.engine.event_history.len(), history_len);
+            assert!(late_charges_v1::take().is_empty());
+        }
+    }
+}
+
+#[test]
 fn echo_of_eons_shuffle_receipts_stop_before_the_next_receipt_or_draw() {
     check_shuffle_receipts("Echo of Eons", 2, 4);
 }

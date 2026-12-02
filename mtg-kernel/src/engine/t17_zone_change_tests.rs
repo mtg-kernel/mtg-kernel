@@ -222,7 +222,7 @@ fn pest_infestation_batch_stops_on_sol_ring_receipt() {
     use crate::eternal_premodern_p3d_v1::departure_batch_sizes;
     use crate::step_bound_v1::{
         crossed_v1, late_charges_v1,
-        receipt_tests_v1::{start_at, watch_departure, DEPARTURE_CHARGE},
+        receipt_tests_v1::{start_at, watch_move, MOVE_CHARGE},
         steps_since_decision_v1, STEP_BOUND_V1,
     };
 
@@ -247,10 +247,10 @@ fn pest_infestation_batch_stops_on_sol_ring_receipt() {
     let run = |prior| {
         let mut branch = state.clone();
         start_at(&mut branch, prior);
-        watch_departure(ring);
+        watch_move(ring, Zone::Battlefield, Zone::Graveyard);
         late_charges_v1::take();
         let decision = advance_until_decision_in_driver_v1(&mut branch);
-        let receipt = DEPARTURE_CHARGE.take().expect("live Sol Ring departure");
+        let receipt = MOVE_CHARGE.take().expect("live Sol Ring departure");
         assert!(late_charges_v1::take().is_empty());
         (branch, decision, receipt)
     };
