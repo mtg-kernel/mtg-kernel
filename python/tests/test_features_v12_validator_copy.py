@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from pathlib import Path
 import unittest
 
@@ -142,11 +141,13 @@ def mutations(base: dict):
 
 class ValidatorCopyAgreementTests(unittest.TestCase):
     def cases(self) -> list[tuple[str, dict]]:
+        from flat_v9_exports import optional_export
+
         out = [("synthetic in-game", with_extension(in_game()))]
         for variable in ("MTG_KERNEL_FLAT_V9_PARITY_OUT", "MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT",
                          "MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT"):
-            path = os.environ.get(variable)
-            if not path:
+            path = optional_export(variable)
+            if path is None:
                 continue
             data = json.loads(Path(path).read_text())
             groups = data if isinstance(data, list) else data.get("cases", data.get("encoded", []))

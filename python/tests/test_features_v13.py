@@ -122,30 +122,41 @@ class SuccessorTests(unittest.TestCase):
         with self.assertRaisesRegex(v13.FeatureSchemaError, "exact prefix or occurrence"):
             v13.encode_decision(observation, actions)
 
-    def test_staged_hidden_sources_above_a_stack_target_match_native_and_v12(self):
-        path = os.environ.get("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT")
-        if not path:
-            self.skipTest("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT is not set")
-        fixture = json.loads(Path(path).read_text())
+    def assert_staged_cases_match_native_and_v12(self, name: str) -> None:
+        """Every exported case of the family P session ``name`` (both seats,
+        with its renumbered and substituted cases): V13 equals Rust and V12
+        on all 14 tensors and the pairing."""
+        from flat_v9_exports import export_path
+
+        fixture = json.loads(Path(export_path("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT")).read_text())
         if fixture["schema"] == RECORDED_SCHEMA:
             self.skipTest("the recorded-state export holds no fixture cases")
         for seat in ("p0", "p1"):
-            run = f"p-staged-hidden-stack-target-{seat}"
+            run = f"{name}-{seat}"
             cases = [case for case in fixture["encoded"] if case["label"].split("/", 1)[0] == run]
             self.assertTrue(cases, run)
             for case in cases:
                 observation, actions = case["observation"], case["legal_actions"]
                 encoded = v13.encode_decision(observation, actions)
                 in_v12 = v12.encode_decision(observation, actions)
-                for name in (*TENSORS, "pairing_node_indices"):
-                    with self.subTest(case=case["label"], tensor=name):
-                        actual = getattr(encoded, name)
-                        native = torch.tensor(case["tensor"][name], dtype=actual.dtype)
-                        prior = getattr(in_v12, name)
+                for tensor in (*TENSORS, "pairing_node_indices"):
+                    with self.subTest(case=case["label"], tensor=tensor):
+                        actual = getattr(encoded, tensor)
+                        native = torch.tensor(case["tensor"][tensor], dtype=actual.dtype)
+                        prior = getattr(in_v12, tensor)
                         self.assertEqual(actual.shape, prior.shape)
                         self.assertEqual(actual.dtype, prior.dtype)
                         self.assertEqual(actual.numpy().tobytes(), native.numpy().tobytes())
                         self.assertEqual(actual.numpy().tobytes(), prior.numpy().tobytes())
+
+    def test_staged_hidden_sources_above_a_stack_target_match_native_and_v12(self):
+        self.assert_staged_cases_match_native_and_v12("p-staged-hidden-stack-target")
+
+    def test_staged_granted_face_down_source_matches_native_and_v12(self):
+        """Round 7, finding 2: Nadu's trigger from the actor's own face-down
+        manifest in a staged group. Its row carries the card the looker
+        knows, as native's ordinary action object does."""
+        self.assert_staged_cases_match_native_and_v12("p-staged-granted-manifest-source")
 
     def test_known_library_source_requires_exact_occurrence_and_live_known_row(self):
         obs, actions = staged(8, [])

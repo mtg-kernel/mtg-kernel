@@ -354,19 +354,17 @@ class RustParityTests(unittest.TestCase):
     the checked-in golden fixture follows the contract freeze."""
 
     def test_rust_cases_match_bit_for_bit(self):
-        import os
-        path = os.environ.get("MTG_KERNEL_FLAT_V9_PARITY_OUT")
-        if not path:
-            self.skipTest("MTG_KERNEL_FLAT_V9_PARITY_OUT is not set")
+        from flat_v9_exports import export_path
+
+        path = export_path("MTG_KERNEL_FLAT_V9_PARITY_OUT")
         fixture = json.loads(Path(path).read_text())
         self.assertEqual(fixture["schema"], "flat-policy-v9-parity-cases-1")
         self.assert_rust_matches(fixture)
 
     def test_cube_rust_cases_match_bit_for_bit(self):
-        import os
-        path = os.environ.get("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT")
-        if not path:
-            self.skipTest("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT is not set")
+        from flat_v9_exports import export_path
+
+        path = export_path("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT")
         fixture = json.loads(Path(path).read_text())
         self.assertEqual(fixture["schema"], "flat-policy-v9-cube-parity-cases-1")
         self.assertEqual([case["label"] for case in fixture["cases"]],

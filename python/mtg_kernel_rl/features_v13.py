@@ -220,7 +220,10 @@ def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -
     for row, action in enumerate(actions):
         semantic = action["semantic"]
         occurrence = semantic["trigger_index"]
-        source = sources[occurrence]
+        # A looker's face-down source carries the card it knows, as native's
+        # ordinary action object (B41) and the object rows (B42) do (round 7,
+        # finding 2); the menu itself names the public sentinel.
+        source = predecessor._with_granted_cards(sources[occurrence], nodes.grants)
         features[row, 52] = occurrence / 16.0
         canonical_source = {key: source[key] for key in ("card_db_id", "owner", "controller", "zone")}
         for seat in ("owner", "controller"):

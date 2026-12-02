@@ -43,9 +43,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from dataclasses import dataclass, replace
-from functools import cache
-from pathlib import Path
+from dataclasses import dataclass, field, replace
 from types import FunctionType
 from typing import Any
 
@@ -727,6 +725,7 @@ def _encode_unstaged_nodes(observation: dict[str, Any], legal_actions: list[dict
     menu = _with_granted_cards(public_menu, face_down)
     encoded, registry, base, nodes = _encode_flat_v8(
         relaxed, raw, extension, menu, admission, public_menu, face_down)
+    nodes = replace(nodes, grants=face_down)
     objects = encoded.object_features
     extra = torch.zeros((objects.shape[0], OBJECT_EXTRA_DIM), dtype=torch.float32)
     if rows and base is None:
@@ -940,18 +939,20 @@ def _validate_legend_menu(observation: dict[str, Any], actions: list[dict[str, A
 # -- P and IR: face-down grants and inherited targets (C/R addendum v3 B42-B44) ----
 
 FACE_DOWN_SENTINEL_IDS = frozenset({417, 418})
+STACK_TARGET_CARD_ERROR = ("a stack target's action object and its source row carry different cards "
+                           "(native InvalidReference)")
 CARD_REF_KEYS = frozenset({"arena_id", "card_db_id", "owner", "controller", "zone", "zone_change_count"})
 """Face-down creature and Face-down card: the cards a face-down object's
 public reference shows (pinned by the Rust fixture)."""
 
 
-@cache
-def _cube_card_count() -> int:
-    # build.rs concatenates these catalogs for eternal-fixtures and gives
-    # each card its zero-based index in the resulting CARD_DEFS array.
-    data = Path(__file__).resolve().parents[2] / "data"
-    catalogs = ("cards_v1.json", "standard/magezero_v1/cards_v1.json", "eternal_v1/cards_v1.json")
-    return sum(len(json.loads((data / path).read_text(encoding="utf-8"))["cards"]) for path in catalogs)
+# B42's registered card ids: build.rs concatenates data/cards_v1.json,
+# data/standard/magezero_v1/cards_v1.json and data/eternal_v1/cards_v1.json
+# for eternal-fixtures and gives each card its zero-based index in the
+# resulting CARD_DEFS array. The package carries the count, so an installed
+# copy reads no repository data (round 7, finding 3);
+# test_registered_card_count_matches_the_catalogs keeps it equal to them.
+CUBE_CARD_COUNT = 1701
 
 
 def _validate_face_down_grants(observation: dict[str, Any], grants: Any) -> None:
@@ -967,7 +968,7 @@ def _validate_face_down_grants(observation: dict[str, Any], grants: Any) -> None
     seen: list[dict[str, Any]] = []
     for grant in grants:
         if (not isinstance(grant, dict) or set(grant) != {"object", "card_db_id", "card_name"}
-                or type(grant["card_db_id"]) is not int or not 0 <= grant["card_db_id"] < _cube_card_count()
+                or type(grant["card_db_id"]) is not int or not 0 <= grant["card_db_id"] < CUBE_CARD_COUNT
                 or grant["card_db_id"] in FACE_DOWN_SENTINEL_IDS or not isinstance(grant["card_name"], str)):
             raise FeatureSchemaError("a face-down grant names its object and a real card")
         _validate_card_ref(grant["object"], ("known_face_down_cards", "object"))
@@ -1902,11 +1903,14 @@ class _FrozenSourceRegistry:
 
 @dataclass(frozen=True)
 class _NodesV12:
-    """The final node of every ``PendingTrigger{p}`` record, and the map
-    from a frozen-registry node to its final node (identity outside rule
-    H's canonical order)."""
+    """The final node of every ``PendingTrigger{p}`` record, the map from a
+    frozen-registry node to its final node (identity outside rule H's
+    canonical order), and the actor's face-down grants extended across each
+    incarnation (B42-B43), which the staged rows apply as the unstaged menu
+    does."""
     trigger: dict[int, int]
     remap: dict[int, int]
+    grants: list[tuple[dict[str, Any], int]] = field(default_factory=list)
 
     def final(self, node: int) -> int:
         return self.remap.get(node, node)
@@ -2011,7 +2015,7 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
                     and nodes and nodes[0] == rule_h.moved[pending_record][0]):
                 nodes = [rule_h.moved[pending_record][1]] + nodes[1:]
         elif row_kind == "stack_target":
-            row, refs, tokens, nodes = _stack_target_row(action, actor, rows_registry, base, rule_h)
+            row, refs, tokens, nodes = _stack_target_row(action, actor, rows_registry, base, rule_h, raw)
         elif row_kind == "legend":
             row, refs, tokens, nodes = _legend_row(action, actor, registry, admission, index)
         elif row_kind == "attack_target":
@@ -2348,18 +2352,30 @@ def _common_row_count(observation: dict[str, Any]) -> int:
 
 
 def _stack_target_row(action: dict[str, Any], actor: str, registry: Any, base: dict[str, Any],
-                      rule_h: _RuleH) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+                      rule_h: _RuleH, raw: dict[str, Any],
+                      ) -> tuple[list[float], list[list[float]], list[int], list[int]]:
     """B17, B18: ChooseTarget with target kind 3. The TargetObject
     reference is the targeted entry's public source, bound to the entry's own
     node (a hidden source's detached node under rule H); number is the
     targeted index, mode_index its kind of three, and the value column marks
-    a captured card that differs from the public one."""
+    a captured card that differs from the public one.
+
+    Native builds the TargetObject's action object from the menu's public
+    reference, the raw stack source, and maps it to that entry's source row,
+    which carries the actor's private card (``flat_action_v4.rs``,
+    ``flat_policy_v2.rs`` ``add_validated_historical_source_v3``); the scorer
+    refuses an action token that differs from its row's
+    (``InvalidReference``). A looker targeting an entry whose face-down
+    source it knows therefore refuses, here as there (round 7, finding 1)."""
     semantic = action["semantic"]
     target = semantic["target"]
     index = target["stack_index"]
     public = base["projection"]["stack"][index]["source"]
     captured = target["source"]
     differs = captured["card_db_id"] != public["card_db_id"]
+    target_node = rule_h.stack_source_node(index)
+    if frozen_v4._card_token(raw["projection"]["stack"][index]["source"]) != rule_h.tables["tokens"][target_node]:
+        raise FeatureSchemaError(STACK_TARGET_CARD_ERROR)
     pseudo = {"action_kind": "choose_target", "actor": semantic["actor"], "source": semantic["source"],
               "target": {"target_kind": "object"}, "remaining": semantic["remaining"],
               "mode_index": STACK_ITEM_KINDS.index(target["kind"]), "mode_count": 3, "number": index,
@@ -2371,7 +2387,7 @@ def _stack_target_row(action: dict[str, Any], actor: str, registry: Any, base: d
                             "stack_index": index, "target_kind": "stack_item"}}
     rows, tokens, nodes = [], [], []
     for role, ref, node in (("source", semantic["source"], registry.resolve(semantic["source"])),
-                            ("target_object", public, rule_h.stack_source_node(index))):
+                            ("target_object", public, target_node)):
         row, token = frozen_v4._action_ref_row(role, 0, ref, actor, 0)
         rows.append(row)
         tokens.append(token)
@@ -2606,7 +2622,10 @@ def _encode_staged_v13(observation: dict[str, Any], actions: list[dict[str, Any]
     for row, action in enumerate(actions):
         semantic = action["semantic"]
         occurrence = semantic["trigger_index"]
-        source = sources[occurrence]
+        # A looker's face-down source carries the card it knows, as native's
+        # ordinary action object (B41) and the object rows (B42) do (round 7,
+        # finding 2); the menu itself names the public sentinel.
+        source = _with_granted_cards(sources[occurrence], nodes.grants)
         features[row, 52] = occurrence / 16.0
         canonical_source = {key: source[key] for key in ("card_db_id", "owner", "controller", "zone")}
         for seat in ("owner", "controller"):

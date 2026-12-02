@@ -20,8 +20,14 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import inspect
 import json
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -37,7 +43,7 @@ SEATS = ("p0", "p1")
 COVERAGE_SCHEMA = "flat-policy-v9-cube-coverage-cases-2"
 RECORDED_SCHEMA = "flat-policy-v9-b21-recorded-cases-1"
 FAMILY_P = ("p-attack-target", "p-damage-range", "p-force-of-will-pitch", "p-lone-mox-diamond",
-            "p-staged-hidden-stack-target",
+            "p-staged-hidden-stack-target", "p-staged-granted-manifest-source",
             "p-doomsday-pile", "p-doomsday-mixed-picks", "p-staged-trigger-order")
 # B21's departed hidden-source target session (round 3), exported with its
 # transformations.
@@ -213,10 +219,9 @@ class ActionCoverageParityTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        path = os.environ.get("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT")
-        if not path:
-            raise unittest.SkipTest("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT is not set")
-        cls.fixture = json.loads(Path(path).read_text())
+        from flat_v9_exports import export_path
+
+        cls.fixture = json.loads(Path(export_path("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT")).read_text())
         cls.recorded = cls.fixture["schema"] == RECORDED_SCHEMA
 
     def fixture_only(self) -> None:
@@ -275,6 +280,13 @@ class ActionCoverageParityTests(unittest.TestCase):
                 if "interposed_effect_choice" in case["observation"]["extensions"]["flat_v9"]]
 
     def test_inherited_target_resolution_is_local_to_each_encode(self):
+        """Final review, finding 2: V12's inherited-target resolution is local
+        to each encode. Both Wishclaw payments pause inside their object
+        builder, at their registry's construction, while frozen V7 encodes run
+        and must see V7's own resolver and give their serial bytes; the first
+        payment then finishes before the second resumes, and both give their
+        serial bytes. A patch of V7's registry class around the whole encode,
+        or around the object builder alone (round 7), fails here."""
         self.fixture_only()
         from test_features_v10 import TENSORS
 
@@ -300,29 +312,38 @@ class ActionCoverageParityTests(unittest.TestCase):
         serial_payment = [tensor_bytes(encode_payment(case), payment_names) for case in payments]
         serial_pass = [tensor_bytes(encode_pass(case), TENSORS) for case in passes]
         resolver = frozen._NodeRegistry.resolve_context_ref_node
-        state_features = frozen._state_features
+        post_init = frozen._NodeRegistry.__post_init__
+        local = threading.local()
         waiting = {seat: Event() for seat in SEATS}
         resume = {seat: Event() for seat in SEATS}
         seen_by_frozen = []
 
-        def interleave(observation: dict):
-            pending = observation["projection"]["engine_context"]["pending_spell_copy"]
-            if pending is None:
+        def interleave(registry) -> None:
+            # Every registry, V7's or V12's, runs this while its object
+            # builder constructs it.
+            seat = getattr(local, "seat", None)
+            if seat is None:
                 seen_by_frozen.append(frozen._NodeRegistry.resolve_context_ref_node)
-            else:
-                seat = observation["acting_player"]
+            elif not local.paused:
+                local.paused = True
                 waiting[seat].set()
                 if not resume[seat].wait(10):
                     raise TimeoutError(f"did not resume the {seat} Wishclaw encode")
-            return state_features(observation)
+            post_init(registry)
 
-        with patch.object(frozen, "_state_features", interleave), ThreadPoolExecutor(max_workers=4) as pool:
+        def paused_payment(case: dict):
+            local.seat, local.paused = case["observation"]["acting_player"], False
             try:
-                # Pause both V12 calls just before building their registry.
-                # Let the first finish before the second reaches its lookup.
-                first = pool.submit(encode_payment, payments[0])
+                return encode_payment(case)
+            finally:
+                local.seat = None
+
+        with (patch.object(frozen._NodeRegistry, "__post_init__", interleave),
+              ThreadPoolExecutor(max_workers=4) as pool):
+            try:
+                first = pool.submit(paused_payment, payments[0])
                 self.assertTrue(waiting["p0"].wait(10))
-                second = pool.submit(encode_payment, payments[1])
+                second = pool.submit(paused_payment, payments[1])
                 self.assertTrue(waiting["p1"].wait(10))
                 frozen_futures = [pool.submit(encode_pass, case) for case in passes]
                 for future, expected in zip(frozen_futures, serial_pass):
@@ -336,7 +357,8 @@ class ActionCoverageParityTests(unittest.TestCase):
         with self.subTest(encode="overlapping Wishclaw payment"):
             self.assertEqual(tensor_bytes(second.result(), payment_names), serial_payment[1])
         with self.subTest(encode="frozen V7 during and after V12"):
-            self.assertEqual(seen_by_frozen, [resolver, resolver])
+            self.assertTrue(seen_by_frozen)
+            self.assertTrue(all(seen is resolver for seen in seen_by_frozen), seen_by_frozen)
             self.assertIs(frozen._NodeRegistry.resolve_context_ref_node, resolver)
 
     def test_pending_trigger_records_reach_the_reference(self):
@@ -737,6 +759,74 @@ class ActionCoverageParityTests(unittest.TestCase):
         print(f"{len(unreadable)} refusals without an observation")
         if not self.recorded:
             self.assertEqual(encoded, len(ENCODED_RUST_REFUSALS))
+
+    def test_a_looker_targeting_its_known_face_down_source_refuses_as_rust_does(self):
+        """Round 7, finding 1 (the looker's side): the looker answers its own
+        crew ability with Tishana's Tidebinder. Its target menu's StackItem
+        row names the crew record's public source, the face-down sentinel,
+        while the looker's row of that source carries the card it knows, so
+        Rust's scorer refuses with InvalidReference; the reference refuses the
+        same mismatch, for both seats."""
+        self.fixture_only()
+        cases = [case for case in self.fixture["refused"]
+                 if case["label"].startswith("cr-r-swift-crew-looker-tidebinder-")]
+        self.assertEqual(sorted(case["label"].split("/", 1)[0] for case in cases),
+                         [f"cr-r-swift-crew-looker-tidebinder-lightning-bolt-{seat}" for seat in SEATS])
+        for case in cases:
+            with self.subTest(case=case["label"]):
+                self.assertEqual(case["rust"], "Refuses(InvalidReference)")
+                self.assertTrue(case["observation"]["known_face_down_cards"])
+                self.assertTrue(any(v12._is_stack_target_row(action) for action in case["legal_actions"]))
+                self.assertEqual(outcome(case), "refuses: " + v12.STACK_TARGET_CARD_ERROR)
+
+
+def face_down_grant(card_db_id: int) -> tuple[dict, list[dict]]:
+    """A minimal observation with one face-down battlefield object, and a
+    grant of ``card_db_id`` naming it."""
+    ref = {"arena_id": 7, "card_db_id": 417, "owner": "p0", "controller": "p0", "zone": "Battlefield",
+           "zone_change_count": 1}
+    observation = {"projection": {"battlefield": [[{"stable": ref}], []], "graveyards": [[], []], "exile": []}}
+    return observation, [{"object": ref, "card_db_id": card_db_id, "card_name": "granted"}]
+
+
+class FaceDownGrantBoundTests(unittest.TestCase):
+    """B42: a face-down grant names a card id of the Rust catalog, a bound
+    the package carries (round 7, finding 3)."""
+
+    def test_registered_card_count_matches_the_catalogs(self):
+        data = Path(__file__).resolve().parents[2] / "data"
+        catalogs = ("cards_v1.json", "standard/magezero_v1/cards_v1.json", "eternal_v1/cards_v1.json")
+        count = sum(len(json.loads((data / path).read_text(encoding="utf-8"))["cards"]) for path in catalogs)
+        self.assertEqual(v12.CUBE_CARD_COUNT, count)
+
+    def test_the_bound_admits_the_last_card_and_refuses_the_count(self):
+        last = v12.CUBE_CARD_COUNT - 1
+        self.assertNotIn(last, v12.FACE_DOWN_SENTINEL_IDS)
+        v12._validate_face_down_grants(*face_down_grant(last))
+        for card in (v12.CUBE_CARD_COUNT, v12.CUBE_CARD_COUNT + 1, 65535, -1):
+            with self.subTest(card=card), self.assertRaisesRegex(v12.FeatureSchemaError, "a real card"):
+                v12._validate_face_down_grants(*face_down_grant(card))
+
+    def test_an_installed_copy_reads_no_repository_data(self):
+        """The package copied outside the repository, as a wheel installs it,
+        validates a grant: nothing reads the repository's catalogs."""
+        package = Path(v12.__file__).resolve().parent
+        script = "\n".join([
+            "import sys",
+            "from mtg_kernel_rl import features_v12 as v12",
+            "from test_grant import face_down_grant",
+            "assert v12.__file__.startswith(sys.argv[1]), v12.__file__",
+            "v12._validate_face_down_grants(*face_down_grant(5))",
+            "print('validated outside the repository')",
+        ])
+        with tempfile.TemporaryDirectory() as root:
+            shutil.copytree(package, Path(root) / "mtg_kernel_rl", ignore=shutil.ignore_patterns("__pycache__"))
+            Path(root, "test_grant.py").write_text(inspect.getsource(face_down_grant), encoding="utf-8")
+            env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+            result = subprocess.run([sys.executable, "-c", script, str(Path(root).resolve())], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=600)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertIn("validated outside the repository", result.stdout)
 
 
 if __name__ == "__main__":
