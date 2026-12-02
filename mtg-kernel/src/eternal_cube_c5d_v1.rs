@@ -970,7 +970,8 @@ fn stage_copy(
                     zone_change_count: host.expected_zone_change_count,
                 })
                 .collect(),
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
         return Ok(false);
     }
     offer(

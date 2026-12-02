@@ -426,7 +426,10 @@ pub(crate) fn before_protected_departures(
         before_departure_with_waiting(state, id, waiting);
     }
 }
-pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedEvent]) {
+pub(crate) fn before_batch_departures(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> crate::step_bound_v1::ChargeV1 {
     for event in events {
         if let ProposedEvent::ZoneChange(z) = event {
             if state
@@ -436,9 +439,11 @@ pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedE
                 && z.to_zone != Zone::Battlefield
             {
                 before_departure(state, z.object);
+                crate::step_bound_v1::crossed_v1(state)?;
             }
         }
     }
+    Ok(())
 }
 fn departure(state: &GameState, index: u32) -> Result<&DepartureV4, String> {
     let Some(CommittedEvent::EquipmentDamageDepartureV4 { departure: d }) =

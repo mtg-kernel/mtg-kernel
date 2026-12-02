@@ -1455,7 +1455,10 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
             if life > 0 {
                 #[cfg(test)]
-                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Reanimate life-loss effect");
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Reanimate life-loss effect",
+                );
                 crate::effect::execute(
                     &EffectOp::LoseLife {
                         player: PlayerRef::Controller,
@@ -1797,14 +1800,16 @@ fn goblin_welder_effect(ctx: &ExecCtx, state: &mut GameState) {
     if state.objects.get(card).owner != player {
         return;
     }
-    event::propose_and_commit_sacrifice_batch(
+    if let Err(crossed) = event::try_propose_and_commit_sacrifice_batch(
         state,
         artifact,
         vec![
             ProposedEvent::zone_change(artifact, Zone::Graveyard),
             ProposedEvent::zone_change_to_battlefield_under_controller(card, player),
         ],
-    );
+    ) {
+        crossed.settle_at(state, ctx.source);
+    }
 }
 
 /// `host` becomes a copy of `copied` (shown with `face`), keeping its own

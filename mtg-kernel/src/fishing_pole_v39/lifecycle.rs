@@ -789,7 +789,8 @@ pub(crate) fn complete(
                     crate::event::batch_without_linked_aura_v1(
                         state,
                         vec![ProposedEvent::create_token(fish, owner.item.controller)],
-                    );
+                    )
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                     token=state.engine.event_history.range_v2(start..).iter().enumerate().find_map(|(i,e)|
                         matches!(e,CommittedEvent::CreateToken {token_def,controller,..} if *token_def==fish && *controller==owner.item.controller).then_some((start+i) as u64));
                     if token.is_none() {

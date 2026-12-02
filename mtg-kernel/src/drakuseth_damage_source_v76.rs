@@ -183,16 +183,21 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
     publication(state, id)?;
     Ok(())
 }
-pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedEvent]) {
+pub(crate) fn before_batch_departures(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> crate::step_bound_v1::ChargeV1 {
     let mut seen = Vec::new();
     for e in events {
         if let ProposedEvent::ZoneChange(z) = e {
             if z.to_zone != Zone::Battlefield && !seen.contains(&z.object) {
                 seen.push(z.object);
                 before_departure(state, z.object);
+                crate::step_bound_v1::crossed_v1(state)?;
             }
         }
     }
+    Ok(())
 }
 pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
     let Some(live) = state

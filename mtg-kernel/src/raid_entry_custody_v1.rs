@@ -128,17 +128,20 @@ fn expected(source: AbilitySourceContractV4) -> PendingTrigger {
         paid_cost_refs: vec![],
     }
 }
-pub(crate) fn capture_entry(state: &mut GameState, entry_capture: usize) {
+pub(crate) fn capture_entry(
+    state: &mut GameState,
+    entry_capture: usize,
+) -> crate::step_bound_v1::ChargeV1 {
     let Some(CommittedEvent::RaidEntrySourceV1 { source, .. }) =
         state.engine.event_history.get(entry_capture)
     else {
-        return;
+        return Ok(());
     };
     let source = *source;
     if !definition(source) {
-        return;
+        return Ok(());
     }
-    if state.engine.event_history.scan_for_v1(&[EventKindV1::RaidEntryCaptureV1]).iter().any(|e|matches!(e,CommittedEvent::RaidEntryCaptureV1 {capture} if capture.entry_capture==entry_capture)){return;}
+    if state.engine.event_history.scan_for_v1(&[EventKindV1::RaidEntryCaptureV1]).iter().any(|e|matches!(e,CommittedEvent::RaidEntryCaptureV1 {capture} if capture.entry_capture==entry_capture)){return Ok(());}
     let live = state.objects.get(source.source);
     let face_index = live.v4.face_index;
     let printed_active = live.zone == Zone::Battlefield
@@ -167,16 +170,19 @@ pub(crate) fn capture_entry(state: &mut GameState, entry_capture: usize) {
                 face_index,
                 pending: pending.clone(),
             }),
-        })
-        .defer_crossing_v1();
+        })?;
     if let Some(pending) = pending {
         state
             .raid_waiting_v1
             .get_or_insert_with(Vec::new)
             .push(*pending);
     }
+    Ok(())
 }
-pub(crate) fn capture_batch_entries(state: &mut GameState, from: usize) {
+pub(crate) fn capture_batch_entries(
+    state: &mut GameState,
+    from: usize,
+) -> crate::step_bound_v1::ChargeV1 {
     let entries = state
         .engine
         .event_history
@@ -188,8 +194,9 @@ pub(crate) fn capture_batch_entries(state: &mut GameState, from: usize) {
         })
         .collect::<Vec<_>>();
     for index in entries {
-        capture_entry(state, index);
+        capture_entry(state, index)?;
     }
+    Ok(())
 }
 pub(crate) fn take_captures(state: &mut GameState) -> Vec<PendingTrigger> {
     state.raid_waiting_v1.take().unwrap_or_default()
@@ -792,8 +799,8 @@ mod tests {
             );
             let before = serde_json::to_vec(&state).unwrap();
             let hash = state.state_hash();
-            capture_entry(&mut state, usize::MAX);
-            capture_batch_entries(&mut state, 0);
+            capture_entry(&mut state, usize::MAX).unwrap();
+            capture_batch_entries(&mut state, 0).unwrap();
             validate(&state).unwrap();
             assert!(take_captures(&mut state).is_empty());
             assert_eq!(before, serde_json::to_vec(&state).unwrap());

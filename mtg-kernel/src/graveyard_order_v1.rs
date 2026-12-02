@@ -259,7 +259,11 @@ fn replay(
         quoting: false,
         invalid: false,
     }));
-    let result = match operation {
+    let held_source = match operation {
+        OperationV1::EffectBatch(_) => crate::eternal_premodern_p3d_v1::resolving_source(original),
+        _ => None,
+    };
+    let result: Result<_, StopV1> = match operation {
         // The staged world continues the driver call's step budget
         // (`step_bound_v1`): it replaces the live state with the work done.
         OperationV1::Advance => Ok(Some(crate::engine::advance_until_decision_in_driver_v1(
@@ -267,31 +271,38 @@ fn replay(
         ))),
         // A confirmed answer was admitted against its issued decision when
         // it was given; its replay applies it without a second admission.
-        OperationV1::Step(action) => {
-            crate::engine::step_admitted_v1(&mut staged, action.clone()).map(|()| None)
-        }
+        OperationV1::Step(action) => crate::engine::step_admitted_v1(&mut staged, action.clone())
+            .map(|()| None)
+            .map_err(StopV1::from),
         OperationV1::EffectBatch(events) => {
-            crate::event::propose_and_commit_batch(&mut staged, events.clone());
-            Ok(None)
+            crate::event::try_propose_and_commit_batch(&mut staged, events.clone())
+                .map(|()| None)
+                .map_err(StopV1::from)
         }
         OperationV1::StateBasedActions => {
             crate::trigger::sba_fixed_point(&mut staged);
             Ok(None)
         }
     };
-    let runner = staged.engine.graveyard_order_v1.runner.take();
-    // Every terminal kind ends the replay before it reads the runner.
-    if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(&mut staged) {
+    // The terminal world keeps the runner as it stood at the crossing.
+    if let Some(terminal) = crate::step_bound_v1::crossed_terminal_at_v1(&mut staged, held_source) {
         *meter = staged.engine.event_history.step_budget_v1();
         return Ok((staged, Some(terminal)));
     }
     // From here every outcome reports the staged work.
     *meter = staged.engine.event_history.step_budget_v1();
-    let runner = runner.ok_or("graveyard order lost its private operation owner")?;
+    let runner = staged
+        .engine
+        .graveyard_order_v1
+        .runner
+        .take()
+        .ok_or("graveyard order lost its private operation owner")?;
     if runner.consumed != answers.len() {
         return Err("graveyard order replay did not consume every exact answer".into());
     }
     if let Some((mut snapshot, choice)) = runner.checkpoint {
+        // The checkpoint was taken inside the batch. Publish the scope after normal unwinding.
+        snapshot.engine.departure_cause_v1 = std::mem::take(&mut staged.engine.departure_cause_v1);
         snapshot
             .engine
             .event_history
@@ -308,7 +319,7 @@ fn replay(
     if runner.invalid {
         return Err("native graveyard order could not authenticate its batch".into());
     }
-    Ok(result.map(|decision| (staged, decision))?)
+    result.map(|decision| (staged, decision))
 }
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
@@ -942,9 +953,6 @@ impl PreparedBatchV1 {
         state: &mut GameState,
         mut quote: GameState,
     ) -> Result<Option<OrderedEntrySceneV1>, String> {
-        if carry_replay_budget(state, quote.engine.event_history.step_budget_v1()).is_some() {
-            return Ok(None);
-        }
         if quote.engine.halted.is_some() || crate::linked_aura_operation_v1::has_pending(&quote) {
             return Err("graveyard entry quote could not complete its native batch".into());
         }
@@ -987,7 +995,8 @@ impl PreparedBatchV1 {
         self,
         state: &mut GameState,
         ordered_scene: Option<OrderedEntrySceneV1>,
-    ) -> Result<(), String> {
+    ) -> Result<(), StopV1> {
+        crate::step_bound_v1::crossed_v1(state)?;
         let runner = state
             .engine
             .graveyard_order_v1
@@ -999,14 +1008,6 @@ impl PreparedBatchV1 {
             .pop()
             .ok_or("graveyard order batch lost its frozen departure scene")?;
         let quoting = runner.quoting;
-        // A history append only counts its step; it does not halt. A batch
-        // whose commit crossed the bound settles here, quoting or not,
-        // before it collects arrivals, sizes the menu, clones candidates,
-        // snapshots the world or records a deferred trigger.
-        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
-            crossed.settle(state);
-            return Ok(());
-        }
         if quoting || state.engine.halted.is_some() || paused(state) {
             return Ok(());
         }
@@ -1032,11 +1033,8 @@ impl PreparedBatchV1 {
             return Err("graveyard entry quote lost its selected final text".into());
         }
         for index in scene.deferred_triggers {
-            // A capture receipt may be the crossing: no later trigger follows.
-            if crate::step_bound_v1::work_exceeded_v1(state) {
-                return Ok(());
-            }
             crate::full_text_v1::record_batch_entry_trigger(state, index)?;
+            crate::step_bound_v1::crossed_v1(state)?;
         }
         Ok(())
     }
@@ -1228,6 +1226,10 @@ mod tests {
         let source = put(&mut state, owner, "Volrath's Shapeshifter", Zone::Hand);
         let first = put(&mut state, owner, "Wall of Roots", Zone::Hand);
         let second = put(&mut state, owner, "Birds of Paradise", Zone::Hand);
+        let held = put(&mut state, owner, "Pest Infestation", Zone::Hand);
+        let mut ctx = crate::effect::ExecCtx::no_targets(held, owner);
+        ctx.stack_item_id = Some(crate::ids::StackItemId(1));
+        crate::eternal_premodern_p3d_v1::enter_resolution(&mut state, &ctx);
         state.engine.event_history.take_step_budget_v1();
         let events = vec![
             ProposedEvent::zone_change(source, Zone::Battlefield),
@@ -1238,6 +1240,10 @@ mod tests {
         let mut control = state.clone();
         crate::event::propose_and_commit_batch(&mut control, events.clone());
         assert!(control.engine.graveyard_order_v1.pending.is_some());
+        assert_eq!(
+            crate::eternal_premodern_p3d_v1::departure_batch_sizes(&control),
+            None
+        );
         let quote_steps = steps_since_decision_v1(&control);
         assert!(quote_steps >= 3);
 
@@ -1250,22 +1256,24 @@ mod tests {
                     .note_step_v1()
                     .defer_crossing_v1();
             }
-            with_bound_v1(STEP_BOUND_V1, || {
-                crate::event::propose_and_commit_batch(&mut branch, events.clone());
+            let result = with_bound_v1(STEP_BOUND_V1, || {
+                crate::event::try_propose_and_commit_batch(&mut branch, events.clone())
             });
+            assert_eq!(result.is_err(), extra == 1);
             assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + extra);
             if extra == 0 {
                 assert_eq!(branch, control);
             } else {
                 assert!(branch.engine.graveyard_order_v1.pending.is_none());
                 assert_eq!(branch.objects.get(source).zone, Zone::Hand);
-                assert!(matches!(
+                assert!(branch.engine.graveyard_order_v1.runner.is_some());
+                assert_eq!(
                     advance_until_decision(&mut branch),
                     Decision::Halted {
                         mechanic: UnsupportedMechanic::StepBoundExceeded,
-                        ..
+                        source: held,
                     }
-                ));
+                );
             }
         }
     }

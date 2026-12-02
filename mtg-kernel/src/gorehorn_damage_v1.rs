@@ -199,9 +199,9 @@ fn is_record(e: &CommittedEvent) -> bool {
 pub(crate) fn before_batch_departures(
     state: &mut GameState,
     events: &[crate::event::ProposedEvent],
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     if !enabled() {
-        return;
+        return Ok(());
     }
     let mut seen = Vec::new();
     for event in events {
@@ -215,9 +215,11 @@ pub(crate) fn before_batch_departures(
             {
                 seen.push(change.object);
                 before_departure(state, change.object);
+                crate::step_bound_v1::crossed_v1(state)?;
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {

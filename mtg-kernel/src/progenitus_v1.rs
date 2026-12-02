@@ -92,6 +92,25 @@ pub(crate) fn plan(
         shuffle,
     }))
 }
+
+#[derive(Debug)]
+pub(crate) enum FinishErrorV1 {
+    Invalid(ObjectId),
+    Crossed(crate::step_bound_v1::BoundCrossedV1),
+}
+
+impl From<ObjectId> for FinishErrorV1 {
+    fn from(source: ObjectId) -> Self {
+        Self::Invalid(source)
+    }
+}
+
+impl From<crate::step_bound_v1::BoundCrossedV1> for FinishErrorV1 {
+    fn from(crossed: crate::step_bound_v1::BoundCrossedV1) -> Self {
+        Self::Crossed(crossed)
+    }
+}
+
 impl PlanV1 {
     pub(crate) fn same_library(&self) -> bool {
         self.input.source.zone == Zone::Library
@@ -118,7 +137,7 @@ impl PlanV1 {
         state: &mut GameState,
         input_index: u64,
         move_index: Option<usize>,
-    ) -> Result<(), ObjectId> {
+    ) -> Result<(), FinishErrorV1> {
         let source = self.input.source;
         let live = state.objects.get(source.source);
         let moved = if let Some(index) = move_index {
@@ -139,7 +158,7 @@ impl PlanV1 {
             || !moved
             || !matches!(state.engine.event_history.get(input_index as usize),Some(CommittedEvent::ProgenitusInputV1{input})if input.as_ref()==&self.input)
         {
-            return Err(source.source);
+            return Err(source.source.into());
         }
         let receipt = CommittedEvent::ProgenitusShuffledV1 {
             input_history_index: input_index,
@@ -149,10 +168,10 @@ impl PlanV1 {
         // Revealing the selected source is public, while shuffling clears all
         // library-position knowledge through the existing RNG transaction.
         state.engine.event_log.push(receipt.clone());
-        state.engine.event_history.push(receipt).defer_crossing_v1();
+        state.engine.event_history.push(receipt)?;
         state
             .commit_library_shuffle(source.owner, self.shuffle)
-            .map_err(|_| source.source)
+            .map_err(|_| FinishErrorV1::Invalid(source.source))
     }
 }
 /// Private lexical completion held only by the original batch dispatcher.
@@ -172,7 +191,7 @@ impl CompletionV1 {
 pub(crate) fn finish_batch(
     state: &mut GameState,
     completions: Vec<CompletionV1>,
-) -> Result<(), ObjectId> {
+) -> Result<(), FinishErrorV1> {
     for mut completion in completions {
         let source = completion.plan.input.source;
         completion.plan.shuffle = state

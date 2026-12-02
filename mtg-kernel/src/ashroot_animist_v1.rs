@@ -88,7 +88,10 @@ fn needs_departure(state: &GameState, id: ObjectId) -> bool {
             })
 }
 /// Before any member of a simultaneous departure group changes continuous effects.
-pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedEvent]) {
+pub(crate) fn before_batch_departures(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> crate::step_bound_v1::ChargeV1 {
     let captures: Vec<_> = events
         .iter()
         .filter_map(|event| {
@@ -111,7 +114,9 @@ pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedE
         .collect();
     for (source, owner, power) in captures {
         record(state, source, owner, power);
+        crate::step_bound_v1::crossed_v1(state)?;
     }
+    Ok(())
 }
 fn record(state: &mut GameState, source: ObjectLinkV4, owner: PlayerId, power: i32) {
     if state.engine.event_history.scan_for_v1(&[EventKindV1::AshrootPowerBeforeDepartureV1]).iter().any(|event| matches!(event,CommittedEvent::AshrootPowerBeforeDepartureV1 { source: old,.. } if *old == source)) { return; }

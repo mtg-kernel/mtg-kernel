@@ -627,7 +627,6 @@ fn perform(state: &mut GameState, kind: InputKindV38, chosen: bool) -> Result<()
         };
         let log_start = state.engine.event_log.len();
         crate::event::commit_twinflame_prepared_combat(state, survivors(&after.outcomes)?, &owner)?;
-        crossed_v1(state)?;
         crate::engine::finish_combat_damage_events_v38(state, log_start);
         crossed_v1(state)?;
     }

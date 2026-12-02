@@ -990,7 +990,8 @@ fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decis
             Ok(None)
         }
         OperationV1::Batch(events) => {
-            crate::event::batch_without_linked_aura_v1(state, events.clone());
+            crate::event::batch_without_linked_aura_v1(state, events.clone())
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_pauper_pf1c_v1::gain_hallow_life(state);
             Ok(None)
@@ -1943,6 +1944,8 @@ fn replay_general_input_v1(
             .engine
             .event_history
             .set_issuance_v1(crate::step_bound_v1::IssuanceV1::Unissued);
+        checkpoint.engine.departure_cause_v1 =
+            std::mem::take(&mut staged.engine.departure_cause_v1);
         checkpoint
             .engine
             .event_history
@@ -2423,8 +2426,8 @@ pub(crate) fn return_departures(
             .iter()
             .map(|(_, choice, _, host)| (choice.aura, *host))
             .collect();
-        crate::event::batch_with_linked_aura_attachments_v1(state, events, attachments);
-        hook_crossed(state)?;
+        crate::event::batch_with_linked_aura_attachments_v1(state, events, attachments)
+            .map_err(crate::step_bound_v1::BoundCrossedV1::defer_to_replay)?;
         for (_, choice, at, host) in selected {
             record_answer(state, &choice, at, host, start)?;
         }

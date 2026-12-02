@@ -501,8 +501,15 @@ pub(crate) fn try_staged_effect_v1(
 /// halt with its first source, or the earlier halt or natural result that
 /// keeps precedence. `None` only when nothing crossed.
 pub(crate) fn crossed_terminal_v1(state: &mut GameState) -> Option<Decision> {
+    crossed_terminal_at_v1(state, None)
+}
+
+pub(crate) fn crossed_terminal_at_v1(
+    state: &mut GameState,
+    source: Option<ObjectId>,
+) -> Option<Decision> {
     // Also the state-aware boundary that snapshots an earlier halt.
-    if record_overrun_v1(state).is_none() && !work_exceeded_v1(state) {
+    if record_overrun_at(state, source).is_none() && !work_exceeded_v1(state) {
         return None;
     }
     Some(
@@ -1421,6 +1428,32 @@ pub(crate) mod receipt_tests_v1 {
     use crate::event::CommittedEvent;
     use crate::event_history_v1::StepBudgetV1;
 
+    thread_local! {
+        static WATCHED_DEPARTURE: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
+        pub(crate) static DEPARTURE_CHARGE: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn watch_departure(object: ObjectId) {
+        WATCHED_DEPARTURE.set(Some(object));
+        DEPARTURE_CHARGE.set(None);
+    }
+
+    pub(crate) fn observe_departure(
+        history: &crate::event_history_v1::EventHistoryV1,
+        charge: &ChargeV1,
+    ) {
+        let Some(watched) = WATCHED_DEPARTURE.get() else {
+            return;
+        };
+        if matches!(history.last(), Some(CommittedEvent::ZoneChange {
+            object, from: crate::state::Zone::Battlefield, to: crate::state::Zone::Graveyard, ..
+        }) if *object == watched)
+        {
+            DEPARTURE_CHARGE.set(Some((history.step_budget_v1().steps, charge.is_err())));
+            WATCHED_DEPARTURE.set(None);
+        }
+    }
+
     pub(crate) fn start_at(state: &mut GameState, steps: u64) {
         state.engine.event_history.set_step_budget_v1(StepBudgetV1 {
             steps,
@@ -1438,7 +1471,10 @@ pub(crate) mod receipt_tests_v1 {
     ) -> ((GameState, T), (GameState, T)) {
         let history_start = origin.engine.event_history.len();
         let find = |state: &GameState| {
-            state.engine.event_history.range_v2(history_start..state.engine.event_history.len())
+            state
+                .engine
+                .event_history
+                .range_v2(history_start..state.engine.event_history.len())
                 .iter()
                 .position(&receipt)
                 .map(|at| history_start + at)

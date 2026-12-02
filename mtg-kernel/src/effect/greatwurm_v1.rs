@@ -237,7 +237,11 @@ pub(crate) fn capture_wave(
     Ok(WaveV1 { sources })
 }
 impl WaveV1 {
-    pub(crate) fn finish(self, state: &mut GameState, history_start: usize) -> Result<(), String> {
+    pub(crate) fn finish(
+        self,
+        state: &mut GameState,
+        history_start: usize,
+    ) -> Result<(), crate::step_bound_v1::StopV1> {
         let damage_window_end =
             u64::try_from(state.engine.event_history.len()).map_err(|_| "damage window width")?;
         for (creature, observers, packets) in self.sources {
@@ -274,11 +278,7 @@ impl WaveV1 {
                     amount,
                 }),
             };
-            state
-                .engine
-                .event_history
-                .push(receipt.clone())
-                .defer_crossing_v1();
+            state.engine.event_history.push(receipt.clone())?;
             state.engine.event_log.push(receipt);
         }
         Ok(())
