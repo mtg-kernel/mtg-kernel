@@ -96,6 +96,8 @@ pub(crate) struct ReceiverHooksV1 {
     pub(crate) gap_to_ordinary: bool,
     /// No gap reserve (a negative control).
     pub(crate) no_gap_reserve: bool,
+    /// Ordinary RTSs wait ungranted while set (P7's sender case); the gap's RTS does not.
+    pub(crate) hold_ordinary_grants: bool,
 }
 
 /// The decoded memory a record holds while it is verified.
@@ -291,6 +293,7 @@ impl ReceiverV1 {
 
     pub(crate) fn set_hooks_v1(&self, hooks: ReceiverHooksV1) {
         lock(&self.state).hooks = hooks;
+        self.grant_waiting_v1();
         self.changed.notify_all();
     }
 
@@ -456,14 +459,9 @@ impl ReceiverV1 {
                 let Some(job) = self.enqueue_v1(job) else {
                     return Ok(());
                 };
-                // The compare-only path (§7.2 item 4): the identity decides, unless the slot
-                // could still commit, which then needs the full verification.
-                let slot = job.identity.slot as usize;
-                let verify = batch.committer.with_table_v1(|table| {
-                    table.phase_v1() == BatchPhaseV1::Open && !table.committed_v1(slot)
-                });
+                // The compare-only path (§7.2 item 4), judged inline.
                 let reservation = job.reservation;
-                let judged = self.judge_v1(&job, verify);
+                let judged = self.judge_v1(&job);
                 self.release_v1(reservation);
                 if let Err(error) = judged {
                     eprintln!(
@@ -561,6 +559,7 @@ impl ReceiverV1 {
             if gap && state.budget.try_reserve_gap_v1(identity.decoded_length) {
                 Some(ReservationV1::Gap)
             } else if state.pending_rts.is_empty()
+                && !state.hooks.hold_ordinary_grants
                 && state.budget.try_reserve_v1(identity.decoded_length)
             {
                 Some(ReservationV1::Ordinary(identity.decoded_length))
@@ -588,18 +587,45 @@ impl ReceiverV1 {
     fn grant_waiting_v1(&self) {
         loop {
             let granted = {
-                let mut state = lock(&self.state);
-                let Some((_, _, identity)) = state.pending_rts.front() else {
-                    return;
-                };
-                let bytes = identity.decoded_length;
-                if !state.budget.try_reserve_v1(bytes) {
-                    return;
+                let mut guard = lock(&self.state);
+                // Disjoint borrows of the waiting requests and the budget.
+                let state = &mut *guard;
+                // The gap's RTS goes ahead of every waiting request, from the gap reserve, even
+                // when it arrived before its slot became the gap (§8.2).
+                let gap = state
+                    .pending_rts
+                    .iter()
+                    .position(|(_, batch, identity)| Self::is_gap_v1(batch, identity.slot));
+                let gap = gap.filter(|&position| {
+                    let bytes = state.pending_rts[position].2.decoded_length;
+                    state.budget.try_reserve_gap_v1(bytes)
+                });
+                if let Some(position) = gap {
+                    let (peer, _, identity) =
+                        state.pending_rts.remove(position).expect("found above");
+                    let key = (identity.batch, identity.slot, identity.generation);
+                    state.grants.insert(key, ReservationV1::Gap);
+                    Some((peer, key))
+                } else if state.hooks.hold_ordinary_grants {
+                    None
+                } else {
+                    match state.pending_rts.front() {
+                        Some((_, _, identity))
+                            if state.budget.try_reserve_v1(identity.decoded_length) =>
+                        {
+                            let bytes = identity.decoded_length;
+                            let (peer, _, identity) =
+                                state.pending_rts.pop_front().expect("checked above");
+                            let key = (identity.batch, identity.slot, identity.generation);
+                            state.grants.insert(key, ReservationV1::Ordinary(bytes));
+                            Some((peer, key))
+                        }
+                        _ => None,
+                    }
                 }
-                let (peer, _, identity) = state.pending_rts.pop_front().expect("checked above");
-                let key = (identity.batch, identity.slot, identity.generation);
-                state.grants.insert(key, ReservationV1::Ordinary(bytes));
-                (peer, key)
+            };
+            let Some(granted) = granted else {
+                return;
             };
             let (peer, key) = granted;
             let _ = peer.send_v1(&FrameHeaderV1::Grant {
@@ -688,7 +714,7 @@ impl ReceiverV1 {
                 job.reservation = self.reserve_for_v1(&job, gap_worker);
             }
             let reservation = job.reservation;
-            if let Err(error) = self.judge_v1(&job, true) {
+            if let Err(error) = self.judge_v1(&job) {
                 // A record that fails verification does not match its lease binding (the
                 // leased episode, the retry rule, one open and parse): it never reaches ingest,
                 // its slot is re-leased, and the session is ejected (§7.2).
@@ -729,11 +755,16 @@ impl ReceiverV1 {
     }
 
     /// Verifies a record (§7.5 item 2) and submits it; ACK only after COMPLETE (item 5).
-    /// `verify` is false on the compare-only path, where the payload digest decides.
-    fn judge_v1(&self, job: &RecordJobV1, verify: bool) -> Result<(), String> {
+    fn judge_v1(&self, job: &RecordJobV1) -> Result<(), String> {
         let identity = &job.identity;
         let batch = &job.batch;
         let slot = identity.slot as usize;
+        // A record that could still commit is verified in full first (§7.5 item 2). Against a
+        // committed slot, or a sealed or committed batch, the identity decides: an identical
+        // record is a no-op and a different one is a conflict (§7.3), whatever its contents.
+        let verify = batch.committer.with_table_v1(|table| {
+            table.phase_v1() == BatchPhaseV1::Open && !table.committed_v1(slot)
+        });
         let entries = parse_ledger_v1(&job.ledger)?;
         ensure(
             ledger_sha256_v1(&entries)? == identity.ledger_sha256

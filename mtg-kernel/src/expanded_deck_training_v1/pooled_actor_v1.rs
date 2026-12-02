@@ -201,6 +201,43 @@ struct SharedV1 {
     state: Mutex<ActorStateV1>,
     leases_ready: Condvar,
     frames_ready: Condvar,
+    hooks: ActorHooksV1,
+}
+
+/// Test hooks for the fault cases (E3 design v5 §7.8, §8.3); all off by default.
+#[derive(Clone, Default)]
+pub(crate) struct ActorHooksV1 {
+    /// Slots whose results wait until they are removed from the set ("the peer withholds slot
+    /// 0", P7), with the condition variable a test notifies when it changes the set.
+    pub(crate) held_slots: Arc<(Mutex<BTreeSet<u64>>, Condvar)>,
+    /// One FIFO across the send classes, with no promotion (a P7 negative control).
+    pub(crate) fifo_send_queue: bool,
+}
+
+impl ActorHooksV1 {
+    /// Holds or releases `slot`'s result.
+    pub(crate) fn hold_slot_v1(&self, slot: u64, held: bool) {
+        let (slots, changed) = &*self.held_slots;
+        let mut slots = slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if held {
+            slots.insert(slot);
+        } else {
+            slots.remove(&slot);
+        }
+        changed.notify_all();
+    }
+
+    /// Waits while `slot` is held, unless the actor is stopping.
+    fn wait_for_slot_v1(&self, slot: u64, stopping: impl Fn() -> bool) {
+        let (slots, changed) = &*self.held_slots;
+        let mut held = slots.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.contains(&slot) && !stopping() {
+            held = changed
+                .wait_timeout(held, std::time::Duration::from_millis(20))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
 }
 
 fn lock(shared: &SharedV1) -> std::sync::MutexGuard<'_, ActorStateV1> {
@@ -269,6 +306,16 @@ pub(crate) fn run_actor_v1(
     writer: &mut (impl Write + Send),
     workers: usize,
 ) -> Result<(), String> {
+    run_actor_with_hooks_v1(reader, writer, workers, ActorHooksV1::default())
+}
+
+/// [`run_actor_v1`] with test hooks.
+pub(crate) fn run_actor_with_hooks_v1(
+    reader: &mut (impl Read + Send),
+    writer: &mut (impl Write + Send),
+    workers: usize,
+    hooks: ActorHooksV1,
+) -> Result<(), String> {
     ensure((1..=64).contains(&workers), "an actor runs 1 to 64 workers")?;
     let build = own_build_v1()?;
     let hello = read_frame_v1(reader, CONTROL_BODY_LIMIT_V1)
@@ -303,7 +350,11 @@ pub(crate) fn run_actor_v1(
             leases: VecDeque::new(),
             revoked: BTreeSet::new(),
             setups: BTreeMap::new(),
-            queue: SendQueueV1::new_v1(),
+            queue: if hooks.fifo_send_queue {
+                SendQueueV1::fifo_for_test_v1()
+            } else {
+                SendQueueV1::new_v1()
+            },
             credit: WireCreditV1::new_v1(credit_bytes),
             awaiting_grant: BTreeMap::new(),
             gap: None,
@@ -312,6 +363,7 @@ pub(crate) fn run_actor_v1(
         }),
         leases_ready: Condvar::new(),
         frames_ready: Condvar::new(),
+        hooks,
     };
     let session = (lineage, epoch, build);
     std::thread::scope(|scope| {
@@ -573,6 +625,9 @@ fn serve_lease_v1(
         trajectory_format: setup.trajectory_format,
     };
     let played = play_slot_v1(collector, &play, slot);
+    shared
+        .hooks
+        .wait_for_slot_v1(lease.slot, || lock(shared).stopping);
     if lock(shared).revoked.contains(&lease.key_v1()) {
         return Ok(());
     }
