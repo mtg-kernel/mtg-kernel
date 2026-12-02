@@ -3,6 +3,7 @@
 //! local winners that submit the uninterrupted reference's bytes. No game is played after the
 //! reference collection.
 
+use super::pooled_frame_relay_v1::deliver_v1;
 use super::pooled_frames_v1::{sha256_hex_v1, FrameHeaderV1, FrameV1, RecordIdentityV1};
 use super::pooled_ingest_v1::{
     BatchPhaseV1, IngestDecisionV1, SlotIdentityV1, SubmissionKindV1, SubmissionSourceV1,
@@ -10,7 +11,6 @@ use super::pooled_ingest_v1::{
 };
 use super::pooled_journal_v1::read_journal_v1;
 use super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1};
-use super::pooled_frame_relay_v1::deliver_v1;
 use super::pooled_test_support_v1::{
     live_peer_v1, record_frame_v1, scripted_peer_v1, LivePeerV1, RigV1,
 };
@@ -1290,18 +1290,30 @@ fn p3_journal_failure_v1(rig: &RigV1, live: &LivePeerV1) -> (u64, FrameV1, PathB
     live.send_v1(&frame);
     assert!(
         reply_within_v1(live, WAIT_V1, |header| {
-            matches!(header, FrameHeaderV1::Release { transmission: 1, .. })
+            matches!(
+                header,
+                FrameHeaderV1::Release {
+                    transmission: 1,
+                    ..
+                }
+            )
         })
         .is_some(),
         "a local failure gives the transmission RELEASE"
     );
     assert!(!rig.durable_v1(key.1), "the slot is not complete");
-    assert!(live.peer.end_v1().is_none(), "a local failure blames no one");
+    assert!(
+        live.peer.end_v1().is_none(),
+        "a local failure blames no one"
+    );
     let path = rig.root.join(format!(
         "rig/iterations/000000/attempt-000000/collect/episode-{:04}.json",
         key.1
     ));
-    assert!(path.exists(), "the payload was published before the journal append");
+    assert!(
+        path.exists(),
+        "the payload was published before the journal append"
+    );
     (key.1, frame, path)
 }
 
@@ -1335,7 +1347,11 @@ fn p3_a_journal_failure_is_reissued_locally_and_an_equal_record_adopts_the_file(
     let (late, mut script, _replies) = scripted_peer_v1(&rig.receiver, "p3-equal-late");
     deliver_v1(&mut script, &frame).unwrap();
     eventually_v1("the replacement session closes", || late.end_v1().is_some());
-    assert_eq!(rig.receiver.refused_bindings_v1(), refused + 1, "refused and counted");
+    assert_eq!(
+        rig.receiver.refused_bindings_v1(),
+        refused + 1,
+        "refused and counted"
+    );
     assert!(!rig.receiver.run_stop_v1().stopped_v1());
     assert_eq!(rig.committer.phase_v1(), BatchPhaseV1::Open);
     live.peer.close_v1(Duration::from_secs(5));
@@ -1366,7 +1382,11 @@ fn p3_a_divergent_local_record_after_a_journal_failure_takes_the_stop_exit() {
     ));
     assert_eq!(rig.committer.phase_v1(), BatchPhaseV1::Failed);
     assert!(rig.receiver.run_stop_v1().stopped_v1());
-    assert_eq!(fs::read(&path).unwrap(), rig.reference_v1(slot), "the file stands");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        rig.reference_v1(slot),
+        "the file stands"
+    );
     live.peer.close_v1(Duration::from_secs(5));
     rig.close_v1();
 }
