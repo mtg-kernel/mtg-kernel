@@ -163,6 +163,7 @@ pub use trajectory_container_v1::TrajectoryRecordFormatV1;
 #[cfg(test)]
 mod e3_codec_qualification_tests;
 mod pooled_ingest_v1;
+mod pooled_journal_v1;
 mod trajectory_parse_ahead_v1;
 pub mod v8_inclusion_conversion_v1;
 pub(crate) mod verified_bytes_cache_v1;
