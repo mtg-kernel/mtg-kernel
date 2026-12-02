@@ -2447,6 +2447,186 @@
         "v9_digest": "d4fe673b4847b03e7ce9738cd11e5beaddba748e4e2525e51bcbbe6358aa5cef"
       }
     ],
+    "cr-c-flash-metamorph-manifest-lightning-bolt-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "2644acd0a9c01fc85b0330e7e2e6296c718ff6dca17dd32c86ed52360f949e37"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "c32cd9618df89d426eedd359b96d6c84590abc02feeffd567d2bcb7cc8fa37b3"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "814e3855275737065e5262012ca59212b3811fc46825461052ac3cbc8fef8a21"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "2d9a3cdb017003443de4060f7c0c17a891b9d2d3a4599893502c65c0b1af0696"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "95ac196bd74ad525424640154082f0b63929feb98e8ec96108977b32b9d0ed24"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(CorruptCurrentBinding))",
+          "Refuses(Action(CorruptCurrentBinding))",
+          "Refuses(Action(CorruptCurrentBinding))",
+          "Refuses(Action(CorruptCurrentBinding))",
+          "Refuses(Action(CorruptCurrentBinding))"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "2e21356b0a44ed3415002f393ce8c2ae2173ee1c6f21042cf1b6f5e29607e123"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "2c20d1787fedbd93c14fe62092f685d308ffb1162a6a09ef717e087587a31f47"
+      }
+    ],
+    "cr-c-flash-metamorph-manifest-lightning-bolt-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "2644acd0a9c01fc85b0330e7e2e6296c718ff6dca17dd32c86ed52360f949e37"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "c32cd9618df89d426eedd359b96d6c84590abc02feeffd567d2bcb7cc8fa37b3"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "814e3855275737065e5262012ca59212b3811fc46825461052ac3cbc8fef8a21"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "2d9a3cdb017003443de4060f7c0c17a891b9d2d3a4599893502c65c0b1af0696"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "95ac196bd74ad525424640154082f0b63929feb98e8ec96108977b32b9d0ed24"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(CorruptCurrentBinding))",
+          "Refuses(Action(CorruptCurrentBinding))",
+          "Refuses(Action(CorruptCurrentBinding))",
+          "Refuses(Action(CorruptCurrentBinding))",
+          "Refuses(Action(CorruptCurrentBinding))"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "2e21356b0a44ed3415002f393ce8c2ae2173ee1c6f21042cf1b6f5e29607e123"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "2c20d1787fedbd93c14fe62092f685d308ffb1162a6a09ef717e087587a31f47"
+      }
+    ],
     "cr-c-goblin-welder-copy-p0": [
       {
         "outcomes": [
@@ -6197,6 +6377,186 @@
         "v9_digest": "0e93c1860eb58e76259b59f5ffd5a127a3e9e0c0d170fea38c82b84a87ca14fa"
       }
     ],
+    "cr-i-flash-image-manifest-lightning-bolt-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "2644acd0a9c01fc85b0330e7e2e6296c718ff6dca17dd32c86ed52360f949e37"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "386df103d284e52c2e214fbb326da018c08e228c1c5e9ec0534c80004b3d60c7"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "2e751f2d187fb6ba16053cdc68201d388083b0b2c9eca319f1d3e32783b86c8a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "2d9a3cdb017003443de4060f7c0c17a891b9d2d3a4599893502c65c0b1af0696"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "0ec00724c1a895bbf0fc969445468f77737e191636a74291c355dcb787411528"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidActionReference))",
+          "Refuses(Action(InvalidActionReference))",
+          "Refuses(Action(InvalidActionReference))",
+          "Refuses(Action(InvalidActionReference))",
+          "Refuses(Action(InvalidActionReference))"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "dc48c46581eccf8ff6bf0384caf35821ffcf1fb5b1666e3a132c7f780f69c3a5"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "651193295f9b3f774ac1630d4d9c94ae05fa17848a4431866a41d285ae73c7f4"
+      }
+    ],
+    "cr-i-flash-image-manifest-lightning-bolt-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "2644acd0a9c01fc85b0330e7e2e6296c718ff6dca17dd32c86ed52360f949e37"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "386df103d284e52c2e214fbb326da018c08e228c1c5e9ec0534c80004b3d60c7"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "2e751f2d187fb6ba16053cdc68201d388083b0b2c9eca319f1d3e32783b86c8a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "2d9a3cdb017003443de4060f7c0c17a891b9d2d3a4599893502c65c0b1af0696"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "0ec00724c1a895bbf0fc969445468f77737e191636a74291c355dcb787411528"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidActionReference))",
+          "Refuses(Action(InvalidActionReference))",
+          "Refuses(Action(InvalidActionReference))",
+          "Refuses(Action(InvalidActionReference))",
+          "Refuses(Action(InvalidActionReference))"
+        ],
+        "step": 5,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "dc48c46581eccf8ff6bf0384caf35821ffcf1fb5b1666e3a132c7f780f69c3a5"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "651193295f9b3f774ac1630d4d9c94ae05fa17848a4431866a41d285ae73c7f4"
+      }
+    ],
     "cr-ir-chain-plain-p0": [
       {
         "outcomes": [
@@ -9935,6 +10295,384 @@
         "v9_digest": "ef1c55a15251e95022026778862d56049c0d746e76e4206fdb3e8d177da98355"
       }
     ],
+    "cr-r-swift-crew-tidebinder-lightning-bolt-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "deee4ee4366b1f9935ecd0dd5ec53cdc17c5c64d0d7a4d9a64e2781151d8d5ec"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "95bd137d386fb9789c2b6a1b8820dc63db98f9179f8fba13bc0d0a4e3d22cb1c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "53d3c28252ccb1032f69ce41681039e2b0ffee2c8cd478a990121063a2c45a7f"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "3a04e37a7a9a14cac356769ee05f67e85dab8351af0811d0a3f6e8ee276333ea"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "e93806c3ebafc958ea91ebe17e01bc582199fd1a696fd94117fd29e187bbea8c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "cb542f72d98769eb0526b436f138557febe6c5c6c45464e4b403fa68cbfb42ee"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "edf55df1f7d452eab316a92765ea30d110a550976c8fae44593df60012be8e4b"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "171a7bf8ebb17a5ceb6f0509c2619f755d2a0d2814838755734e473f97fd1ef1"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "bb30ae8f0d98d8fc39cf27a73cecf72e8db9dc1e6ed1b3720bfeb0c588221908"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "19b7c13cc65804e12d50e24561190c031788b15666a248c7f360314f83f96318"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 10,
+        "v9_digest": "a2e83466c7d48e71fa31d0c7f704c273ff73bf977bb88d856e672a27f002f719"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 11,
+        "v9_digest": "1f1304176fdd19280809fc0227419fbd9a597b3c1fe39160f6b46e579eebfb2a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 12,
+        "v9_digest": "f7f251236fe2b0a8ee7ea288f50f49587caff314d372e45bf41bee068b846154"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 15,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 16,
+        "v9_digest": "5d5ad0fd5c55ee02ada3c5341a08bcd8bd7080adf41cede170f80356944f9ac1"
+      }
+    ],
+    "cr-r-swift-crew-tidebinder-lightning-bolt-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "deee4ee4366b1f9935ecd0dd5ec53cdc17c5c64d0d7a4d9a64e2781151d8d5ec"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "95bd137d386fb9789c2b6a1b8820dc63db98f9179f8fba13bc0d0a4e3d22cb1c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "53d3c28252ccb1032f69ce41681039e2b0ffee2c8cd478a990121063a2c45a7f"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "3a04e37a7a9a14cac356769ee05f67e85dab8351af0811d0a3f6e8ee276333ea"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "e93806c3ebafc958ea91ebe17e01bc582199fd1a696fd94117fd29e187bbea8c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "cb542f72d98769eb0526b436f138557febe6c5c6c45464e4b403fa68cbfb42ee"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "edf55df1f7d452eab316a92765ea30d110a550976c8fae44593df60012be8e4b"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "171a7bf8ebb17a5ceb6f0509c2619f755d2a0d2814838755734e473f97fd1ef1"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "bb30ae8f0d98d8fc39cf27a73cecf72e8db9dc1e6ed1b3720bfeb0c588221908"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "19b7c13cc65804e12d50e24561190c031788b15666a248c7f360314f83f96318"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 10,
+        "v9_digest": "a2e83466c7d48e71fa31d0c7f704c273ff73bf977bb88d856e672a27f002f719"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 11,
+        "v9_digest": "1f1304176fdd19280809fc0227419fbd9a597b3c1fe39160f6b46e579eebfb2a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 12,
+        "v9_digest": "f7f251236fe2b0a8ee7ea288f50f49587caff314d372e45bf41bee068b846154"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 15,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 16,
+        "v9_digest": "5d5ad0fd5c55ee02ada3c5341a08bcd8bd7080adf41cede170f80356944f9ac1"
+      }
+    ],
     "cr-r1-sculler-countered-p0": [
       {
         "outcomes": [
@@ -11175,7 +11913,7 @@
           "Encodes"
         ],
         "step": 22,
-        "v9_digest": "5f96ecdc5e7ef1dc06aee51d075ef8a97e7dc8f81c0ca7ce528c17074a1f8322"
+        "v9_digest": "eda656419b04dcd491b92af1d543a26e2ae03cc9564da7ed59a04b0e41fc3822"
       },
       {
         "outcomes": [
@@ -11540,7 +12278,7 @@
           "Encodes"
         ],
         "step": 22,
-        "v9_digest": "5f96ecdc5e7ef1dc06aee51d075ef8a97e7dc8f81c0ca7ce528c17074a1f8322"
+        "v9_digest": "eda656419b04dcd491b92af1d543a26e2ae03cc9564da7ed59a04b0e41fc3822"
       },
       {
         "outcomes": [
@@ -14525,7 +15263,7 @@
           "Encodes"
         ],
         "step": 8,
-        "v9_digest": "250813a0b9dfad26aa2abb0f6e647fabbfa258755b5140b45f5721e68dc2dc55"
+        "v9_digest": "bc0b4f632d6b885dbf5467157fcd7091ae6cbcf855c9b190b987fd06d2ba3930"
       },
       {
         "outcomes": [
@@ -14703,7 +15441,7 @@
           "Encodes"
         ],
         "step": 8,
-        "v9_digest": "250813a0b9dfad26aa2abb0f6e647fabbfa258755b5140b45f5721e68dc2dc55"
+        "v9_digest": "bc0b4f632d6b885dbf5467157fcd7091ae6cbcf855c9b190b987fd06d2ba3930"
       },
       {
         "outcomes": [
@@ -14881,7 +15619,7 @@
           "Encodes"
         ],
         "step": 8,
-        "v9_digest": "250813a0b9dfad26aa2abb0f6e647fabbfa258755b5140b45f5721e68dc2dc55"
+        "v9_digest": "6696c51aa042922634268b8e3cf1332fdddb05b87dae4dcee0ba544b4df307d1"
       },
       {
         "outcomes": [
@@ -15059,7 +15797,7 @@
           "Encodes"
         ],
         "step": 8,
-        "v9_digest": "250813a0b9dfad26aa2abb0f6e647fabbfa258755b5140b45f5721e68dc2dc55"
+        "v9_digest": "6696c51aa042922634268b8e3cf1332fdddb05b87dae4dcee0ba544b4df307d1"
       },
       {
         "outcomes": [
