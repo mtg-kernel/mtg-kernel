@@ -270,7 +270,7 @@ pub(crate) fn drive_draws(
                 // A printed draw stops through its authenticated remainder,
                 // which offers each later attempt's replacement again.
                 #[cfg(feature = "eternal-fixtures")]
-                if crate::effect::suspend_miracle_draw(state, continuation, drawer, &path, count) {
+                if crate::effect::suspend_miracle_draw(state, continuation, drawer, &path, count)? {
                     return Ok(true);
                 }
                 if count > 0 {
@@ -768,11 +768,12 @@ pub(crate) fn stop_after_choice_draw(
     pending: &mut EffectContinuation,
     drawer: PlayerId,
     path: &[u16],
-) {
+) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state).is_none()
         || owned_draws_v1::draw_stage_matches(state, pending, drawer, path, &pending.frames)
     {
-        return;
+        return Ok(());
     }
     let rest = match pending.frames.last() {
         Some(EffectFrame::Program {
@@ -782,9 +783,10 @@ pub(crate) fn stop_after_choice_draw(
         _ => None,
     };
     let staged = rest.and_then(|_| pending.frames.pop());
-    if !crate::effect::suspend_miracle_draw(state, pending, drawer, path, rest.unwrap_or(0)) {
+    if !crate::effect::suspend_miracle_draw(state, pending, drawer, path, rest.unwrap_or(0))? {
         pending.frames.extend(staged);
     }
+    Ok(())
 }
 
 /// Mills the card's dredge number, then returns it from the graveyard to

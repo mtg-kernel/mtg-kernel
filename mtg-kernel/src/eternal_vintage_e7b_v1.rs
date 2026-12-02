@@ -2264,7 +2264,7 @@ pub(crate) fn finish_selection(
             dredge::finish(state, continuation, choice, chosen);
             crate::step_bound_v1::crossed_native_v1(state)?;
             #[cfg(feature = "eternal-fixtures")]
-            dredge::stop_after_choice_draw(state, continuation, player, &choice.path);
+            dredge::stop_after_choice_draw(state, continuation, player, &choice.path)?;
             Ok(false)
         }
         E7bChoiceV1::JaceOrHullbreacherV1 => {

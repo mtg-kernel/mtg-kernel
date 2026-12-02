@@ -1,8 +1,8 @@
 use super::*;
-use crate::effect::{EffectContinuation, EffectTargetSelectionPurpose, PendingEffectChoice};
-use crate::eternal_cards_v1::e3::{E3ChoiceKindV1, E3ChoiceV1};
+use crate::effect::{EffectFrame, EffectTargetSelectionPurpose, PendingEffectChoice};
+use crate::eternal_cards_v1::e3::E3ChoiceKindV1;
 use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
-use crate::eternal_vintage_e7b_v1::{dredge, E7bChoiceV1};
+use crate::eternal_vintage_e7b_v1::E7bChoiceV1;
 use crate::policy_observation_v6::tests::put;
 use crate::step_bound_v1::receipt_tests_v1::around_receipt;
 
@@ -19,16 +19,16 @@ fn cast(state: &mut GameState, spell: ObjectId, color: ManaColor, generic: u8) {
     finalize_cast(state, Vec::new()).unwrap();
 }
 
-fn jace_choice(state: &mut GameState) -> (EffectContinuation, E3ChoiceV1) {
-    let mut pending = state
+fn answer_jace_choice(state: &mut GameState, choose_jace: bool) {
+    let pending = state
         .engine
         .pending_effect
-        .take()
+        .as_ref()
         .expect("draw is suspended");
     let Some(PendingEffectChoice::SelectTargets {
         purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
         ..
-    }) = pending.choice.take()
+    }) = pending.choice.as_ref()
     else {
         panic!("draw is waiting for its replacement choice");
     };
@@ -36,7 +36,12 @@ fn jace_choice(state: &mut GameState) -> (EffectContinuation, E3ChoiceV1) {
         choice.kind,
         E3ChoiceKindV1::E7bV1(E7bChoiceV1::JaceOrHullbreacherV1)
     ));
-    (pending, *choice)
+    if choose_jace {
+        let target = choice.candidates[0];
+        effect::choose_resumable_target(state, target).unwrap();
+    } else {
+        effect::finish_resumable_target_selection(state).unwrap();
+    }
 }
 
 fn replacement_world() -> GameState {
@@ -52,10 +57,70 @@ fn replacement_world() -> GameState {
 }
 
 #[test]
+fn brainstorm_miracle_receipt_stops_before_staging_its_remainder() {
+    let mut state = world();
+    let brain = put(&mut state, PlayerId::P0, "Brainstorm", Zone::Hand);
+    let fanatic = put(
+        &mut state,
+        PlayerId::P0,
+        "Metamorphosis Fanatic",
+        Zone::Library,
+    );
+    cast(&mut state, brain, ManaColor::U, 0);
+
+    let ((below, continued), (crossed, stopped)) =
+        around_receipt(&state, resolve_top_of_stack, |event| {
+            matches!(event, CommittedEvent::MiracleDrawSuspendedV1 { drawn, remaining: 2, .. }
+                if drawn.object == fanatic)
+        });
+    assert_eq!(continued, ResolutionProgress::Suspended);
+    assert!(matches!(
+        below.engine.pending_effect.unwrap().frames.last(),
+        Some(EffectFrame::MiracleDrawRemainderV1 { remaining: 2, .. })
+    ));
+    assert_eq!(stopped, ResolutionProgress::Suspended);
+    assert!(crossed.engine.pending_effect.is_none());
+    assert!(crossed.stack.is_empty());
+    assert_eq!(crossed.objects.get(fanatic).zone, Zone::Hand);
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, brain))
+    );
+}
+
+#[test]
+fn frog_owned_draw_start_stops_before_progress_and_choice() {
+    let mut state = replacement_world();
+    let frog = put(&mut state, PlayerId::P0, "Psychic Frog", Zone::Battlefield);
+    state.step = Step::DeclareAttackers;
+    apply_declare_attackers(&mut state, vec![frog]).unwrap();
+    state.step = Step::CombatDamage;
+    deal_combat_damage(&mut state);
+    collect_and_queue_triggers(&mut state);
+    assert!(drain_pending_triggers_or_decide(&mut state).is_none());
+    assert_eq!(state.stack.last().unwrap().source, frog);
+
+    let ((below, _), (crossed, stopped)) = around_receipt(&state, resolve_top_of_stack, |event| {
+        matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
+                if matches!(journal.as_ref(), JournalV1::Started(_)))
+    });
+    assert!(below.eternal_owned_draw_progress_v1.is_some());
+    assert_eq!(stopped, ResolutionProgress::Suspended);
+    assert!(crossed.eternal_owned_draw_progress_v1.is_none());
+    assert!(crossed.engine.pending_effect.is_none());
+    assert!(crossed.stack.is_empty());
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, frog))
+    );
+}
+
+#[test]
 fn fear_draw_answer_receipt_stops_before_jace_draw_commit() {
     let mut state = replacement_world();
     let fear = put(&mut state, PlayerId::P0, "Fear of Missing Out", Zone::Hand);
     let discard = put(&mut state, PlayerId::P0, "Island", Zone::Hand);
+    put(&mut state, PlayerId::P0, "Island", Zone::Hand);
     cast(&mut state, fear, ManaColor::R, 1);
     assert_eq!(
         resolve_top_of_stack(&mut state),
@@ -68,22 +133,20 @@ fn fear_draw_answer_receipt_stops_before_jace_draw_commit() {
         ResolutionProgress::Suspended
     );
     issue_and_step_for_test(&mut state, Action::Discard(vec![discard])).unwrap();
-    let (pending, choice) = jace_choice(&mut state);
+    answer_jace_choice(&mut state, true);
 
-    let ((below, _), (crossed, stopped)) = around_receipt(
-        &state,
-        |state| {
-            dredge::finish_jace_or_hullbreacher(
-                state,
-                &mut pending.clone(),
-                &choice,
-                choice.bindings.first().copied(),
-            )
-        },
-        |event| matches!(event, CommittedEvent::ResolutionDrawChoiceAnsweredV1 { .. }),
-    );
+    let ((below, _), (crossed, stopped)) =
+        around_receipt(&state, resume_owned_pending_effect, |event| {
+            matches!(event, CommittedEvent::ResolutionDrawChoiceAnsweredV1 { .. })
+        });
     assert!(below.players[1].has_lost);
-    assert!(stopped.is_err());
+    assert_eq!(
+        stopped,
+        Some(Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: fear
+        })
+    );
     assert!(!crossed.players[1].has_lost);
 }
 
@@ -111,13 +174,12 @@ fn legacy_brainstorm_offer_stops_before_recording_draw_attempt() {
         CommittedEvent::EternalOwnedDrawV1 { journal }
             if matches!(journal.as_ref(), JournalV1::GeneratedDrawV1 { .. }))
     });
-    let (pending, choice) = jace_choice(&mut state);
+    answer_jace_choice(&mut state, false);
 
-    let ((below, _), (crossed, stopped)) = around_receipt(
-        &state,
-        |state| dredge::finish_jace_or_hullbreacher(state, &mut pending.clone(), &choice, None),
-        |event| matches!(event, CommittedEvent::ResolutionDrawChoiceOfferedV1 { .. }),
-    );
+    let ((below, _), (crossed, stopped)) =
+        around_receipt(&state, resume_owned_pending_effect, |event| {
+            matches!(event, CommittedEvent::ResolutionDrawChoiceOfferedV1 { .. })
+        });
     let attempted = |state: &GameState| {
         state.engine.event_history.iter().any(|event| {
             matches!(event,
@@ -126,7 +188,13 @@ fn legacy_brainstorm_offer_stops_before_recording_draw_attempt() {
         })
     };
     assert!(attempted(&below));
-    assert!(stopped.is_err());
+    assert_eq!(
+        stopped,
+        Some(Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: brainstorm
+        })
+    );
     assert!(!attempted(&crossed));
 }
 
@@ -174,11 +242,19 @@ fn copter_wait_receipt_stops_before_installing_discard() {
     );
     issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
 
-    let ((below, _), (crossed, _)) = around_receipt(&state, resume_owned_pending_effect, |event| {
-        matches!(event, CommittedEvent::ResolutionDiscardWaitsV1 { .. })
-    });
+    let ((below, _), (crossed, stopped)) =
+        around_receipt(&state, resume_owned_pending_effect, |event| {
+            matches!(event, CommittedEvent::ResolutionDiscardWaitsV1 { .. })
+        });
     assert!(below.engine.pending_discard.is_some());
     assert!(crossed.engine.pending_discard.is_none());
     assert!(crossed.engine.pending_effect.is_none());
     assert!(crossed.stack.is_empty());
+    assert_eq!(
+        stopped,
+        Some(Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: copter
+        })
+    );
 }

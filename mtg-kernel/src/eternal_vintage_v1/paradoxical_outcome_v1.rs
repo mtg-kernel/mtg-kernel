@@ -194,6 +194,7 @@ pub(crate) fn begin(
     }
     owned_draws_v1::require_new_instruction(state, pending)?;
     let returned = return_targets(state, &pending.ctx);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("Paradoxical Outcome return batch halted".into());
     }
@@ -202,8 +203,7 @@ pub(crate) fn begin(
     }
     let count = u32::try_from(returned.arrivals.len())
         .map_err(|_| "Paradoxical Outcome draw count overflow")?;
-    owned_draws_v1::begin_outcome(state, pending, source, returned.start, count);
-    Ok(())
+    owned_draws_v1::begin_outcome(state, pending, source, returned.start, count)
 }
 
 fn progress<'a>(state: &'a GameState, pending: &EffectContinuation) -> Option<&'a DrawProgressV1> {

@@ -13955,9 +13955,10 @@ pub(crate) fn suspend_miracle_draw(
     player: PlayerId,
     path: &[u16],
     remaining: u32,
-) -> bool {
+) -> Result<bool, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let Some(card) = crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state) else {
-        return false;
+        return Ok(false);
     };
     let start =
         crate::eternal_cards_v1::owned_draws_v1::staged::attempts(state, continuation, path)
@@ -13973,7 +13974,7 @@ pub(crate) fn suspend_miracle_draw(
             )
         });
     if !authenticated {
-        return false;
+        return Ok(false);
     }
     let link = crate::state::ObjectLinkV4 {
         object: card,
@@ -13989,7 +13990,7 @@ pub(crate) fn suspend_miracle_draw(
             drawn: link,
             remaining,
         })
-        .defer_crossing_v1();
+        .map_err(|crossed| crate::step_bound_v1::StopV1::Crossed(crossed).into_native_v1())?;
     continuation
         .frames
         .push(EffectFrame::MiracleDrawRemainderV1 {
@@ -14001,7 +14002,7 @@ pub(crate) fn suspend_miracle_draw(
             },
             remaining,
         });
-    true
+    Ok(true)
 }
 
 /// Authenticates a suspended miracle draw remainder: the printed draw at
@@ -18782,7 +18783,7 @@ fn drive_resumable_in_departure_scope_v1(
                                 player,
                                 &path,
                                 attempts - attempt,
-                            ) {
+                            )? {
                                 break;
                             }
                         }
