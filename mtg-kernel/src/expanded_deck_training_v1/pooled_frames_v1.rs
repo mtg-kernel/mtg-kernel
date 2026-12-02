@@ -84,6 +84,8 @@ pub(crate) enum FrameHeaderV1 {
         /// Wire credit for this connection, in bytes: the receiver has reserved buffers for
         /// this many body bytes in flight (section 8.1).
         credit_bytes: u64,
+        /// The session's decoded credit, in bytes, for in-credit bodies' decoded lengths.
+        decoded_credit_bytes: u64,
     },
     /// Behavior policy offered by the learner.
     Version {
@@ -119,6 +121,16 @@ pub(crate) enum FrameHeaderV1 {
         /// Slot within the batch.
         slot: u64,
         /// Generation being acknowledged.
+        generation: u64,
+    },
+    /// The learner freed this transmission's memory without committing it; every received
+    /// transmission gets exactly one ACK or RELEASE.
+    Release {
+        /// Batch containing the released slot.
+        batch: u64,
+        /// Slot within the batch.
+        slot: u64,
+        /// Generation being released.
         generation: u64,
     },
     /// Learner revocation of a lease generation.
@@ -224,6 +236,7 @@ impl FrameHeaderV1 {
             Self::Lease { .. } => "LEASE",
             Self::Grant { .. } => "GRANT",
             Self::Ack { .. } => "ACK",
+            Self::Release { .. } => "RELEASE",
             Self::Revoke { .. } => "REVOKE",
             Self::Gap { .. } => "GAP",
             Self::Watermark { .. } => "WATERMARK",
@@ -778,6 +791,7 @@ mod tests {
                     schema: FRAME_SCHEMA_V1.into(),
                     accepted_build: "actor".into(),
                     credit_bytes: 1 << 20,
+                    decoded_credit_bytes: 1 << 22,
                 },
             ),
             (
@@ -807,6 +821,14 @@ mod tests {
             (
                 "ACK",
                 FrameHeaderV1::Ack {
+                    batch: 1,
+                    slot: 2,
+                    generation: 3,
+                },
+            ),
+            (
+                "RELEASE",
+                FrameHeaderV1::Release {
                     batch: 1,
                     slot: 2,
                     generation: 3,
