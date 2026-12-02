@@ -275,11 +275,23 @@ fn p1_a_record_cut_mid_body_is_reissued_locally_and_its_late_copy_is_refused() {
         Duration::from_secs(30),
     );
     assert!(reply.is_err(), "the copy is never acknowledged: {reply:?}");
-    assert_eq!(receiver.refused_bindings_v1(), refused + 1, "refused and counted");
+    assert_eq!(
+        receiver.refused_bindings_v1(),
+        refused + 1,
+        "refused and counted"
+    );
     assert!(late.end_v1().is_some(), "the replacement session closed");
-    assert_eq!(case.files_v1("collect"), before, "the late copy writes nothing");
+    assert_eq!(
+        case.files_v1("collect"),
+        before,
+        "the late copy writes nothing"
+    );
     let (records_after, _) = read_journal_v1(&journal).unwrap();
-    assert_eq!(identities(&records_after), identities(&records_before), "never judged");
+    assert_eq!(
+        identities(&records_after),
+        identities(&records_before),
+        "never judged"
+    );
     relayed.peer.close_v1(Duration::from_secs(5));
 }
 
@@ -376,10 +388,24 @@ fn p6_a_conflicting_resend_fails_the_open_batch() {
             let key = live.next_lease_v1(Duration::from_secs(120));
             let behavior = live.behavior_v1();
             let bytes = canonical(key.1);
-            live.send_v1(&record_frame_v1(&receiver, "pooled-p6", &behavior, key, &bytes, 1));
+            live.send_v1(&record_frame_v1(
+                &receiver,
+                "pooled-p6",
+                &behavior,
+                key,
+                &bytes,
+                1,
+            ));
             await_ack_v1(&live, 1);
             let other = changed_v1(bytes);
-            live.send_v1(&record_frame_v1(&receiver, "pooled-p6", &behavior, key, &other, 2));
+            live.send_v1(&record_frame_v1(
+                &receiver,
+                "pooled-p6",
+                &behavior,
+                key,
+                &other,
+                2,
+            ));
             key
         });
         let result = case.collect_v1(Some(&config));
@@ -392,7 +418,10 @@ fn p6_a_conflicting_resend_fails_the_open_batch() {
     assert!(!collect.join("collection.json").exists());
     assert!(!collect.join("non-natural.json").exists());
     let name = format!("episode-{:04}.json", key.1);
-    assert_eq!(fs::read(collect.join(&name)).unwrap(), case.reference_v1(key.1));
+    assert_eq!(
+        fs::read(collect.join(&name)).unwrap(),
+        case.reference_v1(key.1)
+    );
     await_journal_v1(&journal, |r| {
         r["kind"] == "batch_failed" && r["slot"].as_u64() == Some(key.1)
     });
@@ -457,7 +486,14 @@ fn c5_late_frames_after_the_seal_stop_the_run_before_complete() {
             }
         } else {
             let other = changed_v1(canonical(key.1));
-            record_frame_v1(&receiver, label, &live.behavior_v1(), key, &other, last + 100)
+            record_frame_v1(
+                &receiver,
+                label,
+                &live.behavior_v1(),
+                key,
+                &other,
+                last + 100,
+            )
         };
         live.send_v1(&late);
         await_journal_v1(&journal, |r| {
@@ -474,7 +510,11 @@ fn c5_late_frames_after_the_seal_stop_the_run_before_complete() {
             "{label}: the commit gate refuses complete.json"
         );
         assert!(!written, "{label}");
-        assert_eq!(case.files_v1("collect"), sealed, "{label}: the sealed files stand");
+        assert_eq!(
+            case.files_v1("collect"),
+            sealed,
+            "{label}: the sealed files stand"
+        );
         live.peer.close_v1(Duration::from_secs(5));
     }
 }

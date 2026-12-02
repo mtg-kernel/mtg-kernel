@@ -166,14 +166,14 @@ mod pooled_actor_v1;
 mod pooled_carrier_v1;
 mod pooled_commit_v1;
 #[cfg(test)]
+mod pooled_fault_tests_v1;
+#[cfg(test)]
 mod pooled_frame_relay_v1;
 mod pooled_frames_v1;
 mod pooled_ingest_v1;
 mod pooled_journal_v1;
 mod pooled_receiver_v1;
 pub(crate) mod pooled_stream_v1;
-#[cfg(test)]
-mod pooled_fault_tests_v1;
 #[cfg(test)]
 mod pooled_test_support_v1;
 

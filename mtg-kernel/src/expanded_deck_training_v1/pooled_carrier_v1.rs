@@ -153,8 +153,7 @@ pub(crate) struct LearnerExecutableCarrierV1 {
 /// digest (it differs when the file was replaced after the learner started, for example).
 fn learner_executable_v1() -> Result<PathBuf, String> {
     let build = own_build_v1()?;
-    let program =
-        std::env::current_exe().map_err(|e| format!("the learner's executable: {e}"))?;
+    let program = std::env::current_exe().map_err(|e| format!("the learner's executable: {e}"))?;
     let digest = file_sha256_v1(&program)?;
     if digest != build {
         return Err(format!(
@@ -419,7 +418,10 @@ mod tests {
     #[test]
     fn the_client_is_an_absolute_path_outside_mnt() {
         for accepted in ["/usr/bin/ssh", "/mntx/ssh"] {
-            assert!(check_client_path_v1(Path::new(accepted)).is_ok(), "{accepted}");
+            assert!(
+                check_client_path_v1(Path::new(accepted)).is_ok(),
+                "{accepted}"
+            );
         }
         for refused in [
             "ssh",
@@ -427,7 +429,10 @@ mod tests {
             "/mnt/c/Windows/System32/OpenSSH/ssh.exe",
             "//mnt/c/ssh.exe",
         ] {
-            assert!(check_client_path_v1(Path::new(refused)).is_err(), "{refused}");
+            assert!(
+                check_client_path_v1(Path::new(refused)).is_err(),
+                "{refused}"
+            );
         }
     }
 

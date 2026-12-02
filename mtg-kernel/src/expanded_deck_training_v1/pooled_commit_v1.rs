@@ -141,7 +141,10 @@ impl RetainedBatchV1 {
     /// identity or a FAIL halts the run.
     pub(crate) fn judge_v1(&self, submission: &SubmissionV1) -> IngestDecisionV1 {
         let slot = submission.slot;
-        match (&submission.kind, self.slots.get(slot).and_then(Option::as_ref)) {
+        match (
+            &submission.kind,
+            self.slots.get(slot).and_then(Option::as_ref),
+        ) {
             (SubmissionKindV1::Record(identity), Some(committed))
                 if identity.behavior_sha256 == self.behavior_sha256
                     && identity.payload_sha256 == committed.payload_sha256
@@ -394,7 +397,10 @@ impl BatchCommitterV1 {
         entries: Vec<NonNaturalLedgerEntryV1>,
     ) -> Result<CommitOutcomeV1, String> {
         let slot = submission.slot;
-        ensure(slot < self.slot_locks.len(), "a submission outside the batch")?;
+        ensure(
+            slot < self.slot_locks.len(),
+            "a submission outside the batch",
+        )?;
         let _slot_lock = lock(&self.slot_locks[slot]);
         if let SubmissionKindV1::Record(identity) = &submission.kind {
             match sealed {
@@ -726,8 +732,9 @@ impl BatchCommitterV1 {
             .fail_ledger_after_link_for_test
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Err("non-natural.json: the directory sync failed after the link (test hook)"
-                .into());
+            return Err(
+                "non-natural.json: the directory sync failed after the link (test hook)".into(),
+            );
         }
         Ok(Some(pin))
     }
@@ -907,7 +914,10 @@ impl BatchCommitterV1 {
         }
         {
             let mut gate = lock(&self.gate.state);
-            debug_assert_eq!(gate.registered, 0, "registrations pause while the gate closes");
+            debug_assert_eq!(
+                gate.registered, 0,
+                "registrations pause while the gate closes"
+            );
             gate.closed = true;
         }
         let mut table = lock(&self.table);
@@ -1067,7 +1077,11 @@ mod tests {
             .submit_v1(&late_fail(), None, None, Vec::new())
             .unwrap();
         assert_eq!(outcome.decision, IngestDecisionV1::EvidenceOnly);
-        assert_eq!(fs::read(&ledger).unwrap(), bytes, "the ledger path is never rewritten");
+        assert_eq!(
+            fs::read(&ledger).unwrap(),
+            bytes,
+            "the ledger path is never rewritten"
+        );
         assert!(committer
             .commit_with_v1(Duration::from_secs(5), || Ok(()))
             .is_err());
@@ -1093,7 +1107,10 @@ mod tests {
             .find(|r| r["kind"] == "batch_failed")
             .unwrap();
         assert!(failed["ledger"]["sha256"].is_string());
-        assert!(failed["ledger_error"].is_null(), "the failure did not write the ledger");
+        assert!(
+            failed["ledger_error"].is_null(),
+            "the failure did not write the ledger"
+        );
     }
 
     #[test]
@@ -1160,7 +1177,9 @@ mod tests {
         let (committer, _) = committer(&root.0, 2);
         let (pending, _) = record(1, b"{\"slot\":1}", remote());
         assert!(
-            committer.submit_v1(&pending, None, None, Vec::new()).is_err(),
+            committer
+                .submit_v1(&pending, None, None, Vec::new())
+                .is_err(),
             "a slot that is not durable needs the bytes"
         );
         let (zero, bytes) = record(0, b"{\"slot\":0}", SubmissionSourceV1::Local { worker: 0 });
@@ -1168,15 +1187,14 @@ mod tests {
             .submit_v1(&zero, Some(&bytes), None, Vec::new())
             .unwrap();
         let (same, _) = record(0, b"{\"slot\":0}", remote());
-        let outcome = committer
-            .submit_v1(&same, None, None, Vec::new())
-            .unwrap();
+        let outcome = committer.submit_v1(&same, None, None, Vec::new()).unwrap();
         assert_eq!(outcome.decision, IngestDecisionV1::AlreadyCommitted);
         let (other, _) = record(0, b"{\"slot\":\"other\"}", remote());
-        let outcome = committer
-            .submit_v1(&other, None, None, Vec::new())
-            .unwrap();
-        assert!(matches!(outcome.decision, IngestDecisionV1::FailBatch { .. }));
+        let outcome = committer.submit_v1(&other, None, None, Vec::new()).unwrap();
+        assert!(matches!(
+            outcome.decision,
+            IngestDecisionV1::FailBatch { .. }
+        ));
     }
 
     fn record(
@@ -1390,7 +1408,9 @@ mod tests {
         );
         assert!(!collect.join("collection.json").exists());
         assert!(
-            committer.commit_with_v1(Duration::from_secs(5), receipt("complete.json")).is_err(),
+            committer
+                .commit_with_v1(Duration::from_secs(5), receipt("complete.json"))
+                .is_err(),
             "an open batch does not commit"
         );
         let (replay, replay_bytes) = record(
@@ -1405,7 +1425,9 @@ mod tests {
         committer.seal_with_v1(sealing("collection.json")).unwrap();
         assert_eq!(committer.phase_v1(), BatchPhaseV1::Sealed);
         assert!(!collect.join("complete.json").exists());
-        committer.commit_with_v1(Duration::from_secs(5), receipt("complete.json")).unwrap();
+        committer
+            .commit_with_v1(Duration::from_secs(5), receipt("complete.json"))
+            .unwrap();
         assert_eq!(committer.phase_v1(), BatchPhaseV1::Committed);
         assert!(collect.join("collection.json").exists() && collect.join("complete.json").exists());
         let (records, torn) = read_journal_v1(&journal).unwrap();

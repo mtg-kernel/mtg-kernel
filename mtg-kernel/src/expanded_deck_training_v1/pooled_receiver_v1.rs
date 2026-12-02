@@ -31,8 +31,7 @@
 #![allow(dead_code)]
 
 use super::pooled_actor_v1::{
-    ledger_sha256_v1, own_build_v1, platform_v1, record_schema_v1, BatchVersionV1,
-    LeaseBindingV1,
+    ledger_sha256_v1, own_build_v1, platform_v1, record_schema_v1, BatchVersionV1, LeaseBindingV1,
 };
 use super::pooled_carrier_v1::{CarrierStreamV1, ChildGuardV1};
 use super::pooled_commit_v1::{BatchCommitterV1, GateTicketV1, RetainedBatchV1, RunStopV1};
@@ -532,7 +531,9 @@ impl ReceiverV1 {
         {
             let mut state = lock(&self.state);
             if !state.wire.try_reserve_v1(carve.0) {
-                return Err(format!("peer {name}: the wire budget cannot back its credit"));
+                return Err(format!(
+                    "peer {name}: the wire budget cannot back its credit"
+                ));
             }
             if !state.decoded.try_reserve_v1(carve.1) {
                 state.wire.release_v1(carve.0);
@@ -581,8 +582,10 @@ impl ReceiverV1 {
             else {
                 return Err("the actor's first frame is not HELLO_A".to_string());
             };
-            self.journal_v1(&json!({"kind": "session_hello", "peer": name, "build": build,
-                "platform": platform, "workers": actor_workers, "admission": admission}));
+            self.journal_v1(
+                &json!({"kind": "session_hello", "peer": name, "build": build,
+                "platform": platform, "workers": actor_workers, "admission": admission}),
+            );
             ensure(
                 build == self.build
                     && platform == self.platform
@@ -658,9 +661,8 @@ impl ReceiverV1 {
                     continue;
                 }
             }
-            lock(&peer.state).io = Some(IoV1::Writing(
-                Instant::now() + self.settings.deadline_v1(0),
-            ));
+            lock(&peer.state).io =
+                Some(IoV1::Writing(Instant::now() + self.settings.deadline_v1(0)));
             let written = write_frame_v1(writer, &header, &[])
                 .map_err(|e| e.to_string())
                 .and_then(|()| writer.flush().map_err(err));
@@ -699,9 +701,8 @@ impl ReceiverV1 {
             if !peer.alive_v1() {
                 break "the session closed".to_string();
             }
-            lock(&peer.state).io = Some(IoV1::Reading(
-                Instant::now() + self.settings.deadline_v1(0),
-            ));
+            lock(&peer.state).io =
+                Some(IoV1::Reading(Instant::now() + self.settings.deadline_v1(0)));
             let mut chained = (&first[..]).chain(&mut *reader);
             let head = match read_frame_head_v1(&mut chained, self.settings.record_bound_bytes) {
                 Ok(Some(head)) => head,
@@ -987,7 +988,12 @@ impl ReceiverV1 {
 
     /// Moves `transmission` from awaiting GRANT to granted, holding `reservation`, and sends
     /// its GRANT. An id no longer awaiting, or a closed session, gives the reservation back.
-    fn grant_v1(&self, peer: &PeerSessionV1, transmission: u64, reservation: Option<ReservationV1>) {
+    fn grant_v1(
+        &self,
+        peer: &PeerSessionV1,
+        transmission: u64,
+        reservation: Option<ReservationV1>,
+    ) {
         let granted = {
             let mut state = lock(&peer.state);
             let identity = match state.ids.get(&transmission) {
@@ -1221,15 +1227,14 @@ impl ReceiverV1 {
             return Err("the session closed while its body was read".into());
         };
         // The canonical bytes and their digest (§2): a mismatch is a corrupt frame (S1).
-        let canonical = canonical_v1(batch.envelope, &wire, identity.decoded_length).and_then(
-            |canonical| {
+        let canonical =
+            canonical_v1(batch.envelope, &wire, identity.decoded_length).and_then(|canonical| {
                 ensure(
                     sha256_hex_v1(&canonical) == identity.payload_sha256,
                     "a body whose canonical bytes do not match its digest",
                 )?;
                 Ok(canonical)
-            },
-        );
+            });
         let canonical = match canonical {
             Ok(canonical) => canonical,
             Err(error) => {
@@ -1385,9 +1390,11 @@ impl ReceiverV1 {
             .copied()
             .unwrap_or(batch);
         self.run_stop.stop_v1(reason);
-        self.journal_v1(&json!({"kind": "run_halted", "batch": batch, "slot": submission.slot,
+        self.journal_v1(
+            &json!({"kind": "run_halted", "batch": batch, "slot": submission.slot,
             "reason": reason, "source": format!("{:?}", submission.source),
-            "implicated": {"from": batch, "through": through}}));
+            "implicated": {"from": batch, "through": through}}),
+        );
     }
 
     /// Decides an id's one outcome (§2) and sends it.
@@ -1785,9 +1792,7 @@ impl ReceiverV1 {
             }),
             _ => return,
         };
-        state
-            .batches
-            .insert(batch, RoutableV1::Retained(retained));
+        state.batches.insert(batch, RoutableV1::Retained(retained));
     }
 
     /// The local workers' lease claim (§4.11): any slot with local play on or with no open
@@ -1805,7 +1810,13 @@ impl ReceiverV1 {
     }
 
     /// Sends REVOKE to the remote holder of a replaced generation (§4.5).
-    pub(crate) fn revoke_v1(&self, batch: &RemoteBatchV1, slot: u64, holder: &str, generation: u64) {
+    pub(crate) fn revoke_v1(
+        &self,
+        batch: &RemoteBatchV1,
+        slot: u64,
+        holder: &str,
+        generation: u64,
+    ) {
         let key = (batch.batch, slot, generation);
         for peer in self.live_sessions_v1() {
             if peer.holder == holder && peer.alive_v1() {
@@ -1837,7 +1848,12 @@ impl ReceiverV1 {
     /// earliest gaps first (never an expired slot), GAP when the gap moves, REVOKE to a remote
     /// holder it replaces. It ends with the batch, the run or the session; a pump that fails
     /// closes its session (S1, §4.11).
-    pub(crate) fn pump_v1(&self, peer: &Arc<PeerSessionV1>, batch: &RemoteBatchV1, lease_term: Duration) {
+    pub(crate) fn pump_v1(
+        &self,
+        peer: &Arc<PeerSessionV1>,
+        batch: &RemoteBatchV1,
+        lease_term: Duration,
+    ) {
         if let Err(error) = self.pump_leases_v1(peer, batch, lease_term) {
             self.close_session_v1(peer, &format!("the lease pump failed: {error}"));
         }
@@ -2111,9 +2127,7 @@ fn stream_canonical_digest_v1(
         let mut decoder = zstd::stream::read::Decoder::new(tee)
             .map_err(err)?
             .single_frame();
-        decoder
-            .window_log_max(DECODE_WINDOW_LOG_V1)
-            .map_err(err)?;
+        decoder.window_log_max(DECODE_WINDOW_LOG_V1).map_err(err)?;
         let mut content = 0u64;
         let mut buffer = vec![0u8; 64 << 10];
         loop {

@@ -839,10 +839,18 @@ impl OutboxV1 {
             None
         };
         let (stage, class, kind) = if charge.is_some() {
-            (ResultStageV1::Queued, SendClassV1::Body, OutboundKindV1::Body)
+            (
+                ResultStageV1::Queued,
+                SendClassV1::Body,
+                OutboundKindV1::Body,
+            )
         } else {
             self.rts_held += 1;
-            (ResultStageV1::RtsQueued, SendClassV1::Rts, OutboundKindV1::Rts)
+            (
+                ResultStageV1::RtsQueued,
+                SendClassV1::Rts,
+                OutboundKindV1::Rts,
+            )
         };
         match room.place {
             PlaceV1::Limit => self.used_bytes = self.used_bytes.saturating_add(wire),
@@ -1393,10 +1401,7 @@ fn read_loop_v1(shared: &SharedV1, reader: &mut impl Read, workers: usize) -> Re
                 checkpoint,
             } => {
                 let version: BatchVersionV1 = serde_json::from_value(checkpoint).map_err(err)?;
-                let known = lock_v1(shared)
-                    .setups
-                    .get(&version.command_sha256)
-                    .cloned();
+                let known = lock_v1(shared).setups.get(&version.command_sha256).cloned();
                 let setup = match known {
                     Some(setup) => setup,
                     None => {
@@ -1489,9 +1494,7 @@ fn read_loop_v1(shared: &SharedV1, reader: &mut impl Read, workers: usize) -> Re
                     state.fences.raise_watermark_v1(batch);
                     let fences = &state.fences;
                     state.leases.retain(|lease| !fences.fenced_v1(lease.batch));
-                    state
-                        .outbox
-                        .discard_v1(|queued| fences.fenced_v1(queued.0));
+                    state.outbox.discard_v1(|queued| fences.fenced_v1(queued.0));
                     shared.changed_v1();
                 }
             }
@@ -1660,8 +1663,7 @@ fn serve_lease_v1(
         return refuse("no VERSION for the lease's command");
     };
     // The binding's epoch passed the fences when the LEASE was accepted.
-    if lease.binding.lineage != session.lineage
-        || lease.binding.behavior_sha256 != setup.state_hash
+    if lease.binding.lineage != session.lineage || lease.binding.behavior_sha256 != setup.state_hash
     {
         return refuse("the lease's binding is not this session's batch");
     }
@@ -1807,7 +1809,10 @@ mod tests {
 
     /// Offers a result that must find room; returns whether it went in credit.
     fn offer_v1(outbox: &mut OutboxV1, key: LeaseKeyV1, wire: usize, decoded: u64) -> bool {
-        outbox.offer_v1(result_v1(key, wire, decoded)).unwrap().in_credit
+        outbox
+            .offer_v1(result_v1(key, wire, decoded))
+            .unwrap()
+            .in_credit
     }
 
     /// Takes the next frame without completing its write: what it is, and for a RECORD what its
@@ -1885,13 +1890,25 @@ mod tests {
         let mut fences = FencesV1::new_v1("epoch".into());
         assert!(fences.accept_lease_v1((1, 0, 0), "another").is_err());
         assert!(fences.accept_lease_v1((1, 0, 0), "epoch").is_ok());
-        assert!(fences.accept_lease_v1((1, 0, 0), "epoch").is_err(), "a duplicate");
-        assert!(fences.accept_lease_v1((1, 1, 0), "epoch").is_ok(), "another slot");
+        assert!(
+            fences.accept_lease_v1((1, 0, 0), "epoch").is_err(),
+            "a duplicate"
+        );
+        assert!(
+            fences.accept_lease_v1((1, 1, 0), "epoch").is_ok(),
+            "another slot"
+        );
         assert!(fences.accept_lease_v1((1, 0, 2), "epoch").is_ok());
-        assert!(fences.accept_lease_v1((1, 0, 1), "epoch").is_err(), "an older generation");
+        assert!(
+            fences.accept_lease_v1((1, 0, 1), "epoch").is_err(),
+            "an older generation"
+        );
         fences.revoke_v1((1, 0, 3));
         assert!(!fences.live_v1((1, 0, 3)));
-        assert!(fences.accept_lease_v1((1, 0, 3), "epoch").is_err(), "revoked first");
+        assert!(
+            fences.accept_lease_v1((1, 0, 3), "epoch").is_err(),
+            "revoked first"
+        );
         assert!(fences.accept_lease_v1((1, 0, 4), "epoch").is_ok());
         assert!(fences.live_v1((1, 0, 4)));
         fences.revoke_v1((1, 0, 4));
@@ -1910,7 +1927,10 @@ mod tests {
         assert!(fences.accept_lease_v1((2, 1, 0), "epoch").is_err());
         assert!(fences.accept_lease_v1((3, 0, 0), "epoch").is_ok());
         fences.raise_watermark_v1(1);
-        assert!(!fences.live_v1((2, 0, 0)), "a lower WATERMARK never lowers the fence");
+        assert!(
+            !fences.live_v1((2, 0, 0)),
+            "a lower WATERMARK never lowers the fence"
+        );
         assert!(fences.leased.keys().all(|&(batch, _)| batch > 2));
     }
 
@@ -1918,8 +1938,14 @@ mod tests {
     #[test]
     fn a_body_is_in_credit_only_if_both_lengths_fit_and_its_charge_returns_once() {
         let mut credit = SessionCreditV1::new_v1(10, 100);
-        assert!(credit.try_charge_v1(11, 1).is_none(), "over the wire credit");
-        assert!(credit.try_charge_v1(1, 101).is_none(), "over the decoded credit");
+        assert!(
+            credit.try_charge_v1(11, 1).is_none(),
+            "over the wire credit"
+        );
+        assert!(
+            credit.try_charge_v1(1, 101).is_none(),
+            "over the decoded credit"
+        );
         let first = credit.try_charge_v1(6, 60).unwrap();
         assert!(credit.try_charge_v1(4, 41).is_none());
         let second = credit.try_charge_v1(4, 40).unwrap();
@@ -1937,22 +1963,47 @@ mod tests {
         let mut outbox = outbox_v1((100, 100), 1_000, 2, false);
         assert!(offer_v1(&mut outbox, (1, 0, 0), 10, 10));
         assert!(!offer_v1(&mut outbox, (1, 1, 0), 200, 10));
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(0))));
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)), Some(1))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 0, 0)), Some(0)))
+        );
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 1, 0)), Some(1)))
+        );
         assert_eq!(outbox.grant_v1(2), IdVerdictV1::NeverSent);
         assert_eq!(outbox.outcome_v1(2), IdVerdictV1::NeverSent);
-        assert_eq!(outbox.grant_v1(0), IdVerdictV1::Ignored, "an in-credit id has no RTS");
+        assert_eq!(
+            outbox.grant_v1(0),
+            IdVerdictV1::Ignored,
+            "an in-credit id has no RTS"
+        );
         assert_eq!(outbox.grant_v1(1), IdVerdictV1::Applied);
         assert_eq!(outbox.grant_v1(1), IdVerdictV1::Ignored, "a repeated GRANT");
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 1, 0)), Some(1))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 1, 0)), Some(1)))
+        );
         assert_eq!(send_v1(&mut outbox), None, "a body is sent once");
         assert_eq!(outbox.credit.remaining_v1(), (90, 90));
         assert_eq!(outbox.outcome_v1(0), IdVerdictV1::Applied);
         assert_eq!(outbox.credit.remaining_v1(), (100, 100));
-        assert_eq!(outbox.outcome_v1(0), IdVerdictV1::Ignored, "a repeated outcome");
+        assert_eq!(
+            outbox.outcome_v1(0),
+            IdVerdictV1::Ignored,
+            "a repeated outcome"
+        );
         assert_eq!(outbox.outcome_v1(1), IdVerdictV1::Applied);
-        assert_eq!(outbox.credit.remaining_v1(), (100, 100), "a granted body held no credit");
-        assert_eq!(outbox.grant_v1(1), IdVerdictV1::Ignored, "a GRANT after the outcome");
+        assert_eq!(
+            outbox.credit.remaining_v1(),
+            (100, 100),
+            "a granted body held no credit"
+        );
+        assert_eq!(
+            outbox.grant_v1(1),
+            IdVerdictV1::Ignored,
+            "a GRANT after the outcome"
+        );
         assert!(outbox.outcomes.is_empty() && outbox.rts_ids.is_empty());
     }
 
@@ -2018,10 +2069,19 @@ mod tests {
         assert!(!offer_v1(&mut outbox, (1, 0, 0), 5, 5));
         let waiting = outbox.offer_v1(result_v1((1, 1, 0), 5, 5)).unwrap_err();
         outbox.gap_v1((1, 2));
-        assert!(!offer_v1(&mut outbox, (1, 2, 0), 5, 5), "the gap's result takes it");
+        assert!(
+            !offer_v1(&mut outbox, (1, 2, 0), 5, 5),
+            "the gap's result takes it"
+        );
         let waiting = outbox.offer_v1(waiting).unwrap_err();
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 2, 0)), Some(0))));
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 0, 0)), Some(1))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 2, 0)), Some(0)))
+        );
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 0, 0)), Some(1)))
+        );
         assert_eq!(outbox.grant_v1(1), IdVerdictV1::Applied);
         let waiting = outbox.offer_v1(waiting).unwrap_err();
         assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
@@ -2041,10 +2101,16 @@ mod tests {
         assert_eq!(outbox.offer_v1(waiting).unwrap().place, PlaceV1::GapPlace);
         assert_eq!(outbox.gap_place, Some((1, 1, 0)));
         let other = outbox.offer_v1(result_v1((1, 2, 0), 5, 5)).unwrap_err();
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 1, 0)), Some(0))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 1, 0)), Some(0)))
+        );
         assert_eq!(outbox.gap_place, None);
         let other = outbox.offer_v1(other).unwrap_err();
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(1))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 0, 0)), Some(1)))
+        );
         assert_eq!(outbox.offer_v1(other).unwrap().place, PlaceV1::Limit);
     }
 
@@ -2056,7 +2122,10 @@ mod tests {
         outbox.gap_v1((1, 0));
         let room = outbox.offer_v1(result_v1((1, 0, 0), 5, 5)).unwrap();
         assert_eq!(room.place, PlaceV1::GapPlace);
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 0, 0)), Some(0))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 0, 0)), Some(0)))
+        );
         outbox.gap_v1((1, 1));
         let waiting = outbox.offer_v1(result_v1((1, 1, 0), 5, 5)).unwrap_err();
         assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
@@ -2065,7 +2134,10 @@ mod tests {
         let waiting = outbox.offer_v1(waiting).unwrap_err();
         outbox.written_v1(written.unwrap(), Instant::now());
         assert_eq!(outbox.offer_v1(waiting).unwrap().place, PlaceV1::GapPlace);
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)), Some(1))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 1, 0)), Some(1)))
+        );
     }
 
     /// REVOKE and WATERMARK drop only results not yet announced, with their queued FAILs, and
@@ -2075,7 +2147,10 @@ mod tests {
     fn a_revoke_keeps_a_result_whose_rts_is_outstanding() {
         let mut outbox = outbox_v1((10, 10), 1_000, 2, false);
         assert!(!offer_v1(&mut outbox, (1, 0, 0), 20, 5));
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 0, 0)), Some(0))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 0, 0)), Some(0)))
+        );
         assert!(offer_v1(&mut outbox, (1, 1, 0), 10, 5));
         assert!(!offer_v1(&mut outbox, (1, 2, 0), 20, 5));
         outbox.push_frame_v1(Some((1, 3, 0)), fail_v1((1, 3, 0)));
@@ -2087,7 +2162,10 @@ mod tests {
         assert_eq!(send_v1(&mut outbox), Some(("VERSION_ACK", None, None)));
         assert_eq!(send_v1(&mut outbox), None);
         assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(0))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 0, 0)), Some(0)))
+        );
     }
 
     /// GAP sends its slot's RTS and RECORD ahead of ordinary bodies and RTSs, including a body
@@ -2099,19 +2177,40 @@ mod tests {
         assert!(!offer_v1(&mut outbox, (1, 1, 0), 10, 10));
         assert!(!offer_v1(&mut outbox, (1, 2, 0), 10, 10));
         assert_eq!(outbox.gap_v1((1, 2)), 1);
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 2, 0)), Some(0))));
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(1))));
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)), Some(2))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 2, 0)), Some(0)))
+        );
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 0, 0)), Some(1)))
+        );
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 1, 0)), Some(2)))
+        );
         assert_eq!(outbox.grant_v1(2), IdVerdictV1::Applied);
         assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 2, 0)), Some(0))));
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 1, 0)), Some(2))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 2, 0)), Some(0)))
+        );
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 1, 0)), Some(2)))
+        );
         assert_eq!(outbox.outcome_v1(1), IdVerdictV1::Applied);
         assert_eq!(outbox.gap_v1((1, 4)), 0);
         assert!(offer_v1(&mut outbox, (1, 3, 0), 5, 5));
         assert!(offer_v1(&mut outbox, (1, 4, 0), 5, 5));
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 4, 0)), Some(3))));
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 3, 0)), Some(4))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 4, 0)), Some(3)))
+        );
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 3, 0)), Some(4)))
+        );
     }
 
     /// The FIFO hook blocks the line behind an RTS until its GRANT, when its RECORD goes next,
@@ -2124,11 +2223,20 @@ mod tests {
         assert!(!offer_v1(&mut outbox, (1, 1, 0), 1, 1));
         outbox.push_frame_v1(None, version_ack_v1());
         assert_eq!(outbox.gap_v1((1, 1)), 0);
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 0, 0)), Some(0))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 0, 0)), Some(0)))
+        );
         assert_eq!(send_v1(&mut outbox), None);
         assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
-        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(0))));
-        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)), Some(1))));
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RECORD", Some((1, 0, 0)), Some(0)))
+        );
+        assert_eq!(
+            send_v1(&mut outbox),
+            Some(("RTS", Some((1, 1, 0)), Some(1)))
+        );
         assert_eq!(send_v1(&mut outbox), None);
         assert_eq!(outbox.discard_v1(|key| key == (1, 1, 0)), 0);
         assert_eq!(send_v1(&mut outbox), None);
@@ -2155,7 +2263,10 @@ mod tests {
         }
         assert_eq!(platform, platform_v1());
         assert!(["gnu", "musl", "msvc", "none"].contains(&platform["libc"].as_str().unwrap()));
-        assert!(platform["libm"].as_str().unwrap().ends_with(" platform-libm"));
+        assert!(platform["libm"]
+            .as_str()
+            .unwrap()
+            .ends_with(" platform-libm"));
         let cpu: Vec<&str> = platform["cpu"]
             .as_array()
             .unwrap()
@@ -2319,7 +2430,9 @@ mod tests {
         });
         let ended = actor.join().unwrap();
         assert!(
-            ended.as_ref().is_err_and(|error| error.contains("never sent")),
+            ended
+                .as_ref()
+                .is_err_and(|error| error.contains("never sent")),
             "{ended:?}"
         );
         assert_eq!(next(), None, "nothing else was sent");

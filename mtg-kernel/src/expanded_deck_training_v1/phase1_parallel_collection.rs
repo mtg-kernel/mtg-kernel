@@ -1547,10 +1547,10 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::pooled_test_support_v1::{
         loopback_peer_v1, pooled_fixture_v1, pooled_test_config_v1, test_receiver_v1,
     };
+    use super::*;
     use std::sync::{Arc, Barrier};
 
     #[test]

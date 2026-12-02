@@ -37,11 +37,12 @@ pub(super) fn pooled_fixture_v1(
 ) {
     let feature_identity = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V3;
     let root = crate::test_temp_dir_v1::TempTestDir::new_v1(&format!("expanded-collect-{label}"));
-    let source_struct = fresh_initialization_source::write_synthetic_fresh_source_with_parameters_v1(
-        &root.join("source"),
-        feature_identity,
-        |_parameters| {},
-    );
+    let source_struct =
+        fresh_initialization_source::write_synthetic_fresh_source_with_parameters_v1(
+            &root.join("source"),
+            feature_identity,
+            |_parameters| {},
+        );
     let descriptor_path = root.join("descriptor.json");
     let descriptor_bytes = serde_json::to_vec(&source_struct).unwrap();
     fs::write(&descriptor_path, &descriptor_bytes).unwrap();
@@ -59,7 +60,8 @@ pub(super) fn pooled_fixture_v1(
         w_learner: None,
     };
     let deck = |id: &str| {
-        let registration = crate::sideboard::checked_in_pauper_registered_deck_by_id_v1(id).unwrap();
+        let registration =
+            crate::sideboard::checked_in_pauper_registered_deck_by_id_v1(id).unwrap();
         let cards = registration.registered_configuration();
         ExpandedDeckListV1 {
             label: id.into(),
@@ -198,7 +200,13 @@ fn relay_thread_v1(
     far: TcpStream,
 ) {
     std::thread::spawn(move || {
-        match relay_v1(&mut from, &mut to, &mut *plan, &recorded, RELAY_BODY_LIMIT_V1) {
+        match relay_v1(
+            &mut from,
+            &mut to,
+            &mut *plan,
+            &recorded,
+            RELAY_BODY_LIMIT_V1,
+        ) {
             Ok(end) => eprintln!("relay {name}: {end:?}"),
             Err(error) => eprintln!("relay {name}: {error}"),
         }
@@ -313,7 +321,11 @@ impl LivePeerV1 {
 
     /// The next LEASE, as (batch, slot, generation).
     pub(super) fn next_lease_v1(&self, timeout: Duration) -> (u64, u64, u64) {
-        self.leases.lock().unwrap().recv_timeout(timeout).expect("a LEASE in time")
+        self.leases
+            .lock()
+            .unwrap()
+            .recv_timeout(timeout)
+            .expect("a LEASE in time")
     }
 
     /// The next other frame from the learner, if one comes within `timeout`.
