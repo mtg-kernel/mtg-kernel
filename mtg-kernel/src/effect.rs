@@ -18195,7 +18195,8 @@ fn drive_resumable_in_departure_scope_v1(
                     &continuation.ctx,
                     state,
                     native_row,
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                 let canonical_path = path.clone();
                 let expected_remaining_frames = continuation.frames.clone();
                 continuation.choice = Some(PendingEffectChoice::ChooseBoolean {
@@ -18865,6 +18866,7 @@ fn drive_resumable_in_departure_scope_v1(
                     }
                 }
                 execute_native_child_v1(&leaf, &continuation.ctx, state, native_row)
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
         }
     }
@@ -22265,6 +22267,9 @@ fn execute_with_native_row_v1(
     state: &mut GameState,
     native_proof: Option<&NativeExecutionProofV1<'_>>,
 ) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     #[cfg(feature = "eternal-fixtures")]
     let enclosing = crate::eternal_premodern_p3d_v1::enter_resolution(state, ctx);
     execute_in_departure_scope_v1(op, ctx, state, native_proof);
@@ -22330,7 +22335,9 @@ fn execute_graveyard_return_tapped(
     {
         return true;
     }
-    execute_native_child_v1(&ops[0], ctx, state, native_row);
+    if execute_native_child_v1(&ops[0], ctx, state, native_row).is_err() {
+        return true;
+    }
     if state.engine.halted.is_none()
         && !crate::eternal_cards_v1::owned_draws_v1::program_stops_after_win(state)
         && state.objects.try_get(ctx.source).is_some_and(|source| {
@@ -22741,12 +22748,12 @@ fn execute_in_departure_scope_v1(
                 return;
             }
             for inner in ops {
-                execute_native_child_v1(inner, ctx, state, native_row);
+                if execute_native_child_v1(inner, ctx, state, native_row).is_err() {
+                    return;
+                }
                 // A player who won the game ends it at once (104.1): the
-                // later instructions do not happen. Nor do they after a
-                // child's work crossed the driver's bound (`step_bound_v1`).
+                // later instructions do not happen.
                 if state.engine.halted.is_some()
-                    || crate::step_bound_v1::work_exceeded_v1(state)
                     || crate::eternal_cards_v1::owned_draws_v1::program_stops_after_win(state)
                 {
                     break;
@@ -22764,11 +22771,17 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::Conditional { cond, then, else_ } => {
             let taken = eval_cond(cond, ctx, state);
-            execute_native_child_v1(if taken { then } else { else_ }, ctx, state, native_row);
+            let Ok(()) =
+                execute_native_child_v1(if taken { then } else { else_ }, ctx, state, native_row)
+            else {
+                return;
+            };
         }
         EffectOp::Choice { options, .. } => {
             if let Some(first) = options.first() {
-                execute_native_child_v1(first, ctx, state, native_row);
+                let Ok(()) = execute_native_child_v1(first, ctx, state, native_row) else {
+                    return;
+                };
             }
         }
         EffectOp::DealDamage { target, amount } => {
@@ -22889,7 +22902,7 @@ fn execute_in_departure_scope_v1(
                     unreachable!("creature source")
                 };
                 if *plus1_plus1 != 0 {
-                    execute_native_child_v1(
+                    let Ok(()) = execute_native_child_v1(
                         &EffectOp::AddCountersToTarget {
                             target_index: source_index as u8,
                             optional: false,
@@ -22900,7 +22913,9 @@ fn execute_in_departure_scope_v1(
                         ctx,
                         state,
                         native_row,
-                    );
+                    ) else {
+                        return;
+                    };
                 }
                 if target_legal {
                     let amount = crate::engine::effective_power(state, source).max(0);
@@ -23529,14 +23544,16 @@ fn execute_in_departure_scope_v1(
             if ctx.targets.first() == Some(&Target::Object(*other_than)) {
                 return;
             }
-            execute_native_child_v1(
+            let Ok(()) = execute_native_child_v1(
                 &EffectOp::PutPlusOnePlusOneCounter {
                     object: ObjectRef::Target(0),
                 },
                 ctx,
                 state,
                 native_row,
-            );
+            ) else {
+                return;
+            };
         }
         EffectOp::CastExiledWithoutMana { .. }
         | EffectOp::PlayExiledLand { .. }
@@ -24119,7 +24136,9 @@ fn execute_in_departure_scope_v1(
             ) = (stats(entrant), stats(source))
             {
                 if entrant_power > source_power || entrant_toughness > source_toughness {
-                    execute_native_child_v1(then, ctx, state, native_row);
+                    let Ok(()) = execute_native_child_v1(then, ctx, state, native_row) else {
+                        return;
+                    };
                 }
             }
         }
@@ -24605,7 +24624,7 @@ fn execute_in_departure_scope_v1(
                 ctx,
                 state,
             ) {
-                execute_native_child_v1(
+                let Ok(()) = execute_native_child_v1(
                     &EffectOp::MoveObject {
                         object: ObjectRef::Target(*target_index),
                         to_zone: Zone::Graveyard,
@@ -24613,7 +24632,9 @@ fn execute_in_departure_scope_v1(
                     ctx,
                     state,
                     native_row,
-                );
+                ) else {
+                    return;
+                };
             }
             if state.engine.halted.is_some() {
                 return;
@@ -24630,7 +24651,7 @@ fn execute_in_departure_scope_v1(
             let mut reward_ctx = ctx.clone();
             reward_ctx.controller = controller;
             for _ in 0..*count {
-                execute_native_child_v1(
+                let Ok(()) = execute_native_child_v1(
                     &EffectOp::CreateToken {
                         token_def: *token_def,
                         controller: PlayerRef::Controller,
@@ -24638,7 +24659,9 @@ fn execute_in_departure_scope_v1(
                     &reward_ctx,
                     state,
                     native_row,
-                );
+                ) else {
+                    return;
+                };
             }
         }
         EffectOp::MoveAllTargets { to_zone } => {
@@ -24669,10 +24692,12 @@ fn execute_in_departure_scope_v1(
                 )
                 && !without_regenerated_v1(state, vec![object]).is_empty()
             {
-                event::propose_and_commit(
+                let Ok(()) = event::try_propose_and_commit(
                     state,
                     event::ProposedEvent::zone_change(object, Zone::Graveyard),
-                );
+                ) else {
+                    return;
+                };
             }
         }
         EffectOp::DestroyObjectThenCreateTokens {
@@ -24685,25 +24710,26 @@ fn execute_in_departure_scope_v1(
                 return;
             }
             let controller = state.objects.get(id).controller;
-            execute_native_child_v1(
+            let Ok(()) = execute_native_child_v1(
                 &EffectOp::DestroyObject { object: *object },
                 ctx,
                 state,
                 native_row,
-            );
-            if crate::step_bound_v1::work_exceeded_v1(state) {
+            ) else {
                 return;
-            }
+            };
             #[cfg(test)]
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Get Lost token setup");
             if crate::doubling_season_v48::requires_successor(state) {
                 if state.engine.halted.is_none() {
-                    event::propose_and_commit_batch(
+                    let Ok(()) = event::try_propose_and_commit_batch(
                         state,
                         (0..*count)
                             .map(|_| event::ProposedEvent::create_token(*token_def, controller))
                             .collect(),
-                    );
+                    ) else {
+                        return;
+                    };
                 }
                 return;
             }
@@ -25415,7 +25441,9 @@ fn execute_in_departure_scope_v1(
                 // immediately (Glint Hawk with no artifact to return), or
                 // no-ops for every pre-existing consumer (`otherwise: None`).
                 if let Some(otherwise) = otherwise {
-                    execute_native_child_v1(otherwise, ctx, state, native_row);
+                    let Ok(()) = execute_native_child_v1(otherwise, ctx, state, native_row) else {
+                        return;
+                    };
                 }
                 return;
             }
@@ -25551,7 +25579,7 @@ fn execute_in_departure_scope_v1(
                     let mut token_ctx = ctx.clone();
                     token_ctx.source = object;
                     token_ctx.ability_source_contract = None;
-                    execute_native_child_v1(
+                    let Ok(()) = execute_native_child_v1(
                         &EffectOp::GrantKeywordTargetUntilEndOfTurn {
                             object: ObjectRef::ThisSource,
                             keyword: Keywords::HASTE,
@@ -25559,7 +25587,9 @@ fn execute_in_departure_scope_v1(
                         &token_ctx,
                         state,
                         native_row,
-                    );
+                    ) else {
+                        return;
+                    };
                 }
             }
         }
@@ -30591,13 +30621,15 @@ fn execute_native_child_v1(
     ctx: &ExecCtx,
     state: &mut GameState,
     native_row: Option<&NativeExecutionOwnerV1>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     if let Some(owner) = native_row {
         let proof = NativeExecutionProofV1 { owner, ctx };
         execute_with_native_row_v1(op, ctx, state, Some(&proof));
     } else {
         execute(op, ctx, state);
     }
+    crate::step_bound_v1::crossed_v1(state)
 }
 
 // Published occurrence, not a caller-editable root/kind, selects this family.
