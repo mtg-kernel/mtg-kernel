@@ -10325,6 +10325,14 @@ fn refresh_alesha_raid_power_lki(
 /// its leaves-the-battlefield return still resolves from the row by source
 /// contract.
 pub fn cease_to_exist(state: &mut GameState, id: ObjectId) -> bool {
+    try_cease_to_exist(state, id).unwrap_or(false)
+}
+
+pub(crate) fn try_cease_to_exist(
+    state: &mut GameState,
+    id: ObjectId,
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     let temporal_copy = state
         .stack
         .iter()
@@ -10360,10 +10368,12 @@ pub fn cease_to_exist(state: &mut GameState, id: ObjectId) -> bool {
                 .push(CommittedEvent::ExtraTurnVirtualCeasedV1 {
                     source,
                     stack_item_id,
-                })
-                .defer_crossing_v1();
+                })?;
         }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "virtual object relations");
         crate::banishing_light_v1::record_recipient_ceased(state, &banishing_records);
+        crate::step_bound_v1::crossed_v1(state)?;
         state.forget_hand_object(id);
         state.clear_object_relations(id);
         state
@@ -10371,7 +10381,7 @@ pub fn cease_to_exist(state: &mut GameState, id: ObjectId) -> bool {
             .linked_exile_records
             .retain(|record| record.exiled != id);
     }
-    removed
+    Ok(removed)
 }
 
 /// Returns whether `id` was actually present in `zone`'s list before being

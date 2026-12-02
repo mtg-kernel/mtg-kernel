@@ -5,8 +5,7 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{PlayerId, StackItemId};
 use crate::state::{GameState, StackItem, StackItemKind, Step};
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -55,10 +54,11 @@ fn cast_trigger(item: &StackItem) -> bool {
 
 /// Publishes a just-placed extra-turn trigger, as `record_publication` does
 /// for a paid spell.
-pub(crate) fn record_trigger_publication(state: &mut GameState, item: &StackItem) {
+pub(crate) fn record_trigger_publication(state: &mut GameState, item: &StackItem) -> ChargeV1 {
     if cast_trigger(item) {
-        record_publication(state, item.v4.stack_item_id);
+        return record_publication(state, item.v4.stack_item_id);
     }
+    Ok(())
 }
 
 pub(crate) fn selected_definition(id: u16) -> bool {
@@ -154,14 +154,15 @@ pub(crate) struct ResolutionOwnerV1 {
     item: StackItem,
 }
 /// Called only after real complete payment or actual virtual-copy creation.
-pub(crate) fn record_publication(state: &mut GameState, id: StackItemId) {
+pub(crate) fn record_publication(state: &mut GameState, id: StackItemId) -> ChargeV1 {
+    crossed_v1(state)?;
     let Some(item) = state
         .stack
         .iter()
         .find(|item| item.v4.stack_item_id == id)
         .cloned()
     else {
-        return;
+        return Ok(());
     };
     if selected(&item, state) {
         state
@@ -169,9 +170,9 @@ pub(crate) fn record_publication(state: &mut GameState, id: StackItemId) {
             .event_history
             .push(CommittedEvent::ExtraTurnOwnerPublishedV1 {
                 item: Box::new(item),
-            })
-            .defer_crossing_v1();
+            })?;
     }
+    Ok(())
 }
 fn publication(state: &GameState, item: &StackItem) -> Result<usize, String> {
     let rows: Vec<_> = state
@@ -199,7 +200,8 @@ pub(crate) fn acquire_counter(
 ) -> Result<Option<ResolutionOwnerV1>, String> {
     acquire_live(state, item, false)
 }
-pub(crate) fn record_countered(state: &mut GameState, owner: Option<ResolutionOwnerV1>) {
+pub(crate) fn record_countered(state: &mut GameState, owner: Option<ResolutionOwnerV1>) -> ChargeV1 {
+    crossed_v1(state)?;
     if let Some(owner) = owner {
         state
             .engine
@@ -207,11 +209,15 @@ pub(crate) fn record_countered(state: &mut GameState, owner: Option<ResolutionOw
             .push(CommittedEvent::ExtraTurnOwnerRemovedV1 {
                 item: Box::new(owner.item),
                 outcome: RemovalV1::Countered,
-            })
-            .defer_crossing_v1();
+            })?;
     }
+    Ok(())
 }
-pub(crate) fn record_other_departure(state: &mut GameState, owner: Option<ResolutionOwnerV1>) {
+pub(crate) fn record_other_departure(
+    state: &mut GameState,
+    owner: Option<ResolutionOwnerV1>,
+) -> ChargeV1 {
+    crossed_v1(state)?;
     if let Some(owner) = owner {
         state
             .engine
@@ -219,9 +225,9 @@ pub(crate) fn record_other_departure(state: &mut GameState, owner: Option<Resolu
             .push(CommittedEvent::ExtraTurnOwnerRemovedV1 {
                 item: Box::new(owner.item),
                 outcome: RemovalV1::LeftStackWithoutResolving,
-            })
-            .defer_crossing_v1();
+            })?;
     }
+    Ok(())
 }
 
 pub(crate) fn acquire(
@@ -273,7 +279,8 @@ fn acquire_live(
 pub(crate) fn schedule_owned(
     state: &mut GameState,
     owner: ResolutionOwnerV1,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     if state
         .stack
         .iter()
@@ -289,8 +296,7 @@ pub(crate) fn schedule_owned(
         .push(CommittedEvent::ExtraTurnOwnerRemovedV1 {
             item: Box::new(owner.item.clone()),
             outcome: RemovalV1::Resolved,
-        })
-        .defer_crossing_v1();
+        })?;
     if state.extra_turn_v1.is_none() {
         let initial = ExtraTurnStateV1 {
             occurrence: state.turn,
@@ -312,8 +318,7 @@ pub(crate) fn schedule_owned(
                 initial: initial.clone(),
                 round: state.turn,
                 active_player: state.active_player,
-            })
-            .defer_crossing_v1();
+            })?;
         state.extra_turn_v1 = Some(initial);
     }
     state
@@ -321,8 +326,7 @@ pub(crate) fn schedule_owned(
         .event_history
         .push(CommittedEvent::ExtraTurnScheduledV1 {
             item: Box::new(owner.item.clone()),
-        })
-        .defer_crossing_v1();
+        })?;
     state
         .extra_turn_v1
         .as_mut()
@@ -378,7 +382,8 @@ fn initial_own_turns(round: u32, active: PlayerId, starting: PlayerId) -> [u32; 
 }
 
 /// Called only at the real completed Cleanup boundary, before Untap work.
-pub(crate) fn begin_next_turn(state: &mut GameState) -> Result<bool, String> {
+pub(crate) fn begin_next_turn(state: &mut GameState) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     let Some(previous) = state.extra_turn_v1.as_ref() else {
         return Ok(false);
     };
@@ -404,8 +409,7 @@ pub(crate) fn begin_next_turn(state: &mut GameState) -> Result<bool, String> {
             after: after.clone(),
             round,
             active_player: player,
-        })
-        .defer_crossing_v1();
+        })?;
     state.extra_turn_v1 = Some(after);
     state.turn = round;
     state.active_player = player;

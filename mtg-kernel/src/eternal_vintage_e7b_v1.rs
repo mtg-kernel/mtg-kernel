@@ -1435,6 +1435,9 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     halt(state, ctx.source);
                     return;
                 }
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return;
+                }
             }
         }
         E7bOpV1::TargetCardToLibraryTopV1 => {

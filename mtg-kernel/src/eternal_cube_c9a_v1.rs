@@ -1343,6 +1343,9 @@ pub(crate) fn execute(op: &C9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 }
                 _ => return,
             }
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return;
+            }
             let Some(after) = state.objects.try_get(target) else {
                 return;
             };

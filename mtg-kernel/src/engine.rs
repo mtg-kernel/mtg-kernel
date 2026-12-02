@@ -23808,7 +23808,8 @@ fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(
     crate::banishing_light_v1::publish(state, &finalized)?;
     crate::stromkirk_dispatch_v1::publish(state, &finalized)?;
     crate::drakuseth_damage_source_v76::publish(state, stack_item_id)?;
-    crate::extra_turn_v1::record_trigger_publication(state, &finalized);
+    crate::extra_turn_v1::record_trigger_publication(state, &finalized)
+        .map_err(|crossed| crate::step_bound_v1::StopV1::Crossed(crossed).into_native_v1())?;
     #[cfg(feature = "eternal-fixtures")]
     crate::copy_entry_v1::record_triggered_ability(state, &finalized)
         .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
@@ -25688,12 +25689,14 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
                         .v4
                         .source_contract
                         .is_some_and(|contract| contract.zone_change_count == live_generation)
-            }) && {
-                let ceased = event::cease_to_exist(state, source);
-                faebloom_ceased = ceased;
-                !ceased
-            } {
-                return Err("the virtual spell copy could not cease to exist".to_string());
+            }) {
+                match event::try_cease_to_exist(state, source) {
+                    Ok(true) => faebloom_ceased = true,
+                    Ok(false) => {
+                        return Err("the virtual spell copy could not cease to exist".to_string());
+                    }
+                    Err(_crossed) => return Ok(()),
+                }
             }
             crate::eternal_vintage_e7b_v1::forget_prepare_copy(state, source);
         }
@@ -25844,6 +25847,9 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     if temporal_owner.is_some() && item.is_copy {
         if let Some(plan) = departure.take() {
             apply_spell_departure(state, plan)?;
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return Ok(None);
+            }
         }
     } else {
         state.stack.remove(position);
@@ -25951,7 +25957,9 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
             crate::fake_your_own_death_v50::spell_custody::RemovalV50::Countered,
         )?;
     }
-    crate::extra_turn_v1::record_countered(state, temporal_owner);
+    if crate::extra_turn_v1::record_countered(state, temporal_owner).is_err() {
+        return Ok(None);
+    }
     crate::banishing_light_v1::record_removed(
         state,
         banishing_owner,
@@ -26215,7 +26223,9 @@ fn apply_live_stack_spell_departure_placed(
         )?;
     }
     apply_spell_departure(state, departure)?;
-    crate::extra_turn_v1::record_other_departure(state, temporal_owner);
+    if crate::extra_turn_v1::record_other_departure(state, temporal_owner).is_err() {
+        return Ok(true);
+    }
     Ok(true)
 }
 
@@ -27428,6 +27438,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
     let temporal_owner = match temporal_owner {
         Some(owner) if item.kind == StackItemKind::ActivatedAbility => {
             if crate::extra_turn_v1::schedule_owned(state, owner).is_err() {
+                if stop_crossed_resolution_v1(state, &item) {
+                    return ResolutionProgress::Suspended;
+                }
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
@@ -27464,6 +27477,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         let scheduled = temporal_owner
             .is_some_and(|owner| crate::extra_turn_v1::schedule_owned(state, owner).is_ok());
         if !scheduled {
+            if stop_crossed_resolution_v1(state, &item) {
+                return ResolutionProgress::Suspended;
+            }
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -27633,6 +27649,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         if program != Some(crate::extra_turn_v1::recipe())
             || crate::extra_turn_v1::schedule_owned(state, owner).is_err()
         {
+            if stop_crossed_resolution_v1(state, &item) {
+                return ResolutionProgress::Suspended;
+            }
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -27973,7 +27992,11 @@ fn advance_step(state: &mut GameState) {
                         state.turn += 1;
                     }
                 }
-                Err(_) => {
+                Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+                    crossed.settle(state);
+                    return;
+                }
+                Err(crate::step_bound_v1::StopV1::Refused(_)) => {
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                     return;
@@ -34141,7 +34164,9 @@ pub(crate) fn copy_spell_for(
     copy.v4.paid_cost_refs = Vec::new();
     copy.v4.optional_additional_cost_paid = None;
     state.stack.push(copy);
-    crate::extra_turn_v1::record_publication(state, copy_stack_item);
+    if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
+        return None;
+    }
     if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
         || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(
             state,
@@ -34582,7 +34607,9 @@ fn create_spell_copy(state: &mut GameState, pending: &PendingSpellCopy) -> (Obje
         source_contract,
     );
     state.stack.push(copy);
-    crate::extra_turn_v1::record_publication(state, copy_stack_item);
+    if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
+        return (copy_source, copy_stack_item);
+    }
     if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
         || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(
             state,
@@ -35312,7 +35339,7 @@ fn apply_choose_paid_spell_copy(state: &mut GameState, option: u16) -> Result<()
 
 fn enter_spell_copy_retarget(state: &mut GameState, pending: &PendingSpellCopy) {
     let (copy_source, copy_stack_item) = create_spell_copy(state, pending);
-    if state.engine.halted.is_some() {
+    if state.engine.halted.is_some() || crate::step_bound_v1::work_exceeded_v1(state) {
         return;
     }
     let live = state
@@ -37411,7 +37438,9 @@ fn finalize_owned_cast(
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    crate::extra_turn_v1::record_publication(state, stack_item_id);
+    if crate::extra_turn_v1::record_publication(state, stack_item_id).is_err() {
+        return Ok(());
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::note_cast(state, stack_item_id);
     crate::faebloom_trick_v43::publish_spell(state, stack_item_id)?;
@@ -38573,7 +38602,10 @@ fn push_paid_activation(
         return;
     }
     #[cfg(feature = "eternal-fixtures")]
-    crate::extra_turn_v1::record_publication(state, stack_item_id);
+    if let Err(crossed) = crate::extra_turn_v1::record_publication(state, stack_item_id) {
+        crossed.settle_at(state, pending.source);
+        return;
+    }
     crate::source_power_activation_v1::record_paid(state, stack_item_id);
     if crate::source_power_activation_v1::bombardment::mark_paid(
         state,
@@ -50913,3 +50945,7 @@ mod t17_copy_receipts_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_cast_receipts_tests.rs"]
 mod t17_cast_receipts_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_extra_turn_tests.rs"]
+mod t17_extra_turn_tests;
