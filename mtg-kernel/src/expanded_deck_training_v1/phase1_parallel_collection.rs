@@ -961,7 +961,7 @@ pub(super) fn collect_parallel_v1(
                 match outcome.decision {
                     IngestDecisionV1::Publish => Ok(Some((
                         outcome.pin.ok_or("a published slot has its pin")?,
-                        None,
+                        None::<PinnedFileV1>,
                         uniform,
                     ))),
                     IngestDecisionV1::AlreadyCommitted => Ok(None),
@@ -987,7 +987,9 @@ pub(super) fn collect_parallel_v1(
             let outputs = pins
                 .into_iter()
                 .zip(local)
-                .map(|(pin, played)| (pin, None, played.and_then(|(_, _, uniform)| uniform)))
+                .map(|(pin, played)| {
+                    (pin, None::<PinnedFileV1>, played.and_then(|(_, _, uniform)| uniform))
+                })
                 .collect();
             Ok((outputs, timings))
         })

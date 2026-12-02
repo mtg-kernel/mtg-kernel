@@ -351,7 +351,7 @@ impl ReceiverV1 {
         Ok(peer)
     }
 
-    fn read_loop_v1(self: &Arc<Self>, peer: &Arc<PeerSessionV1>, reader: &mut dyn Read) {
+    fn read_loop_v1(self: &Arc<Self>, peer: &Arc<PeerSessionV1>, reader: &mut Box<dyn Read + Send>) {
         let end = loop {
             let frame = match read_frame_v1(reader, self.settings.record_bound_bytes) {
                 Ok(Some(frame)) => frame,

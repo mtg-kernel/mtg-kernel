@@ -332,7 +332,8 @@ pub(crate) fn run_actor_v1(
         shared.stop_v1(read.as_ref().err().cloned());
         Ok::<(), String>(())
     })?;
-    match lock(&shared).failure.take() {
+    let failure = lock(&shared).failure.take();
+    match failure {
         Some(failure) => Err(failure),
         None => Ok(()),
     }
