@@ -84,7 +84,8 @@ V7_COEXISTENCE_REFUSALS = frozenset(
 #   not know a pending activation's chosen object cost (`object_cost_chosen`,
 #   a base field of rl.rs's pending-activation view), so the reference
 #   refuses where Rust encodes: the crew activation's cost selection on
-#   Swift Reconfiguration's line once Abhorrent Oculus is chosen to tap.
+#   Swift Reconfiguration's lines (with and without Tishana's Tidebinder)
+#   once Abhorrent Oculus is chosen to tap.
 #   A reviewed validator extension is tracked in mtg-kernel/mtg-kernel#1122.
 # Tensor differences are pinned as (flat index, Rust value, Python value),
 # using the bit patterns as signed integers for float32. Each case must also
@@ -112,6 +113,8 @@ BASE_DIFFERENCES = {
          "differs: object_features [(490, 1149239296, 0)]"),
         ("cr-r-swift-crew-lightning-bolt", "opponent", 8, "object cost", "refuses: " + OBJECT_COST_ERROR),
         ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 8, "object cost", "refuses: " + OBJECT_COST_ERROR),
+        ("cr-r-swift-crew-tidebinder-lightning-bolt", "opponent", 8, "object cost",
+         "refuses: " + OBJECT_COST_ERROR),
         # Boseiju's departed Aura target above its granted Crew ability: 1024.0 vs 0.0.
         ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 14, "target ordinal",
          "differs: object_features [(1538, 1149239296, 0)]"),
