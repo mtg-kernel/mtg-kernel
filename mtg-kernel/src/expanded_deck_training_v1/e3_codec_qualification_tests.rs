@@ -25,7 +25,7 @@
 use super::trajectory_container_v1::{decode_v1, encode_v1};
 use super::*;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
