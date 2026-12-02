@@ -2385,6 +2385,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 let timestamp = crate::engine::next_timestamp(state);
                 let source = state.objects.get_mut(ctx.source);
                 source.v4.crew_timestamp = Some(timestamp);
+                source.v4.crew_animation_resolved = true;
                 let key = (ctx.source, source.zone_change_count);
                 let standard = state.standard_v1.get_or_insert_with(Default::default);
                 if !standard.crewed_creatures.contains(&key) {
@@ -6526,6 +6527,14 @@ pub(crate) fn is_crewed_creature(state: &GameState, object: ObjectId) -> bool {
     })
 }
 
+pub(crate) fn has_resolved_crew_animation(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.v4.crew_animation_resolved)
+        || is_crewed_creature(state, object)
+}
+
 pub(crate) fn crew_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
     if !is_crewed_creature(state, object) {
         return None;
@@ -6557,6 +6566,16 @@ pub fn crew_animation() -> EffectOp {
 }
 pub(crate) fn cleanup(state: &mut GameState) {
     if let Some(standard) = state.standard_v1.as_mut() {
+        // Main-era saves can carry a live animation without the durable flag.
+        for &(id, generation) in &standard.crewed_creatures {
+            if state.objects.try_get(id).is_some_and(|object| {
+                object.zone == Zone::Battlefield
+                    && object.zone_change_count == generation
+                    && !object.v4.crew_animation_resolved
+            }) {
+                state.objects.get_mut(id).v4.crew_animation_resolved = true;
+            }
+        }
         standard.crewed_creatures.clear();
         standard.graveyard_casts.clear();
     }

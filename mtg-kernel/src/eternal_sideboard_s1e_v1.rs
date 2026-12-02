@@ -418,15 +418,15 @@ pub(crate) fn adds_artifact_creature(state: &GameState, object: ObjectId) -> boo
     cfg!(feature = "eternal-fixtures") && scream_timestamp(state, object).is_some()
 }
 
-/// Scream's type contribution on a crewed host must survive the same Layer 4
-/// setters as Crew. Keep the original Scream query for hosts without Crew.
+/// Scream's type contribution must survive later Layer 4 setters on a host
+/// that resolved a Crew animation, including after that animation expires.
 pub(crate) fn scream_type_timestamp(
     state: &GameState,
     host: ObjectId,
     card_type: CardType,
 ) -> Option<u64> {
     scream_timestamp(state, host).filter(|&scream| {
-        !crate::standard_cards_v1::is_crewed_creature(state, host)
+        !crate::standard_cards_v1::has_resolved_crew_animation(state, host)
             || crate::continuous_characteristics_v1::type_setter_timestamp(state, host, card_type)
                 .is_none_or(|setter| scream > setter)
     })

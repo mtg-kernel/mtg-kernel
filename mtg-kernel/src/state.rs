@@ -334,6 +334,10 @@ pub struct ObjectStateV4 {
     /// Latest Crew resolution for this incarnation, until cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crew_timestamp: Option<u64>,
+    /// This battlefield incarnation has resolved an animation through Crew's
+    /// effect path. The type-ordering scope survives expiry of the animation.
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub crew_animation_resolved: bool,
     /// Latest layer-7b base setting until cleanup, kept on this incarnation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_base_pt_v1: Option<(i16, i16, u64)>,
@@ -438,6 +442,9 @@ impl Hash for ObjectStateV4 {
             "crew_timestamp/v1".hash(state);
             timestamp.hash(state);
         }
+        if self.crew_animation_resolved {
+            "crew-animation-resolved/v1".hash(state);
+        }
         if let Some(upgrade) = &self.creature_upgrade {
             "creature_upgrade/v1".hash(state);
             upgrade.hash(state);
@@ -525,6 +532,7 @@ impl ObjectStateV4 {
             enduring_enchantment_v1: false,
             animation_timestamp: None,
             crew_timestamp: None,
+            crew_animation_resolved: false,
             temporary_base_pt_v1: None,
             creature_upgrade: None,
             skrelv_grants_v1: None,
@@ -2966,24 +2974,41 @@ impl GameState {
 impl<'de> Deserialize<'de> for GameState {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let state = GameStateWire::deserialize(deserializer)?;
-        for (id, object) in state.objects.iter() {
-            let Some(timestamp) = object.v4.crew_timestamp else {
-                continue;
+        let validate_crew_timestamp =
+            |link: ObjectLinkV4, timestamp: u64| -> Result<(), D::Error> {
+                let live = state.objects.try_get(link.object).is_some_and(|object| {
+                    object.zone_change_count == link.zone_change_count
+                        && state
+                            .players
+                            .get(object.controller.index())
+                            .is_some_and(|player| player.battlefield.contains(&link.object))
+                });
+                if !live || !crate::standard_cards_v1::is_crewed_creature(&state, link.object) {
+                    return Err(serde::de::Error::custom(
+                        "Crew timestamp requires a live crewed battlefield incarnation",
+                    ));
+                }
+                if timestamp >= state.engine.next_effect_timestamp {
+                    return Err(serde::de::Error::custom(
+                        "Crew timestamp must be below next_effect_timestamp",
+                    ));
+                }
+                Ok(())
             };
-            if !crate::standard_cards_v1::is_crewed_creature(&state, id)
-                || !state
-                    .players
-                    .get(object.controller.index())
-                    .is_some_and(|player| player.battlefield.contains(&id))
-            {
-                return Err(serde::de::Error::custom(
-                    "Crew timestamp requires a live crewed battlefield incarnation",
-                ));
+        for (id, object) in state.objects.iter() {
+            if let Some(timestamp) = object.v4.crew_timestamp {
+                validate_crew_timestamp(
+                    ObjectLinkV4 {
+                        object: id,
+                        zone_change_count: object.zone_change_count,
+                    },
+                    timestamp,
+                )?;
             }
-            if timestamp >= state.engine.next_effect_timestamp {
-                return Err(serde::de::Error::custom(
-                    "Crew timestamp must be below next_effect_timestamp",
-                ));
+        }
+        if let Some(eternal) = &state.eternal_v1 {
+            for &(link, timestamp) in &eternal.c9b.crewed_after_reconfig {
+                validate_crew_timestamp(link, timestamp)?;
             }
         }
         Ok(state)
