@@ -1010,6 +1010,21 @@ fn at(state: &GameState, index: u64) -> Result<&RecordV1, String> {
     Ok(row)
 }
 fn emit(state: &mut GameState, value: JournalV1) -> Result<u64, String> {
+    emit_with(state, value, |_| {})
+}
+
+/// Appends one journal row as the last write of its commit: after every
+/// refusal check, `record` writes the state the row records and the row is
+/// counted, then the row is pushed. A row that is the crossing charge stays
+/// appended and counted with the state it records, and nothing is written
+/// after it: the operation stops (no later row, capture or replay work), and
+/// the boundary settles the bound halt (over any refusal a caller records
+/// after the crossing), live or in a replay (`step_bound_v1`).
+fn emit_with(
+    state: &mut GameState,
+    value: JournalV1,
+    record: impl FnOnce(&mut GameState),
+) -> Result<u64, String> {
     // An interval that already crossed appends no further row; the
     // operation stops here (`step_bound_v1`).
     crate::step_bound_v1::crossed_native_v1(state)?;
@@ -1024,18 +1039,17 @@ fn emit(state: &mut GameState, value: JournalV1) -> Result<u64, String> {
         .ok_or("Drake journal count overflow")?;
     let index =
         u64::try_from(state.engine.event_history.len()).map_err(|_| "Drake history overflow")?;
-    let charged = state
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "drake journal commit");
+    record(state);
+    state.engine.drake_ledger_v1.issued = next;
+    state
         .engine
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: Arc::new(RecordV1 { index, value }),
-        });
-    state.engine.drake_ledger_v1.issued = next;
-    // A row that is the crossing charge stays appended and counted, and the
-    // operation stops after it: no later row, capture or replay work. The
-    // boundary settles the bound halt (over any refusal a caller records
-    // after the crossing), live or in a replay (`step_bound_v1`).
-    charged.map_err(|_crossed| crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string())?;
+        })
+        .map_err(|_crossed| crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string())?;
     Ok(index)
 }
 // Caller and serde spans are diagnostic children of the existing inclusive
@@ -1797,7 +1811,9 @@ pub(crate) fn debit(
         return Err("Drake typed counter cost arithmetic changed".into());
     }
     let source = AbilitySourceContractV4::capture(state, object);
-    emit(
+    // The counter change and its debit row are one commit, the row last: a
+    // row that is the crossing charge stands with the change it records.
+    emit_with(
         state,
         JournalV1::Debit {
             source,
@@ -1805,6 +1821,11 @@ pub(crate) fn debit(
             count,
             before,
             after,
+        },
+        |state| match kind {
+            SourceCounterKindV1::Incubation => {
+                state.objects.get_mut(object).counters.incubation = after;
+            }
         },
     )?;
     Ok(())

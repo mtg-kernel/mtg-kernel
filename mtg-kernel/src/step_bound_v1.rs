@@ -271,6 +271,10 @@ pub(crate) struct IssuedWorldV1(u64);
 impl IssuedWorldV1 {
     pub(crate) fn of(state: &GameState) -> Self {
         use std::hash::{Hash, Hasher};
+        #[cfg(test)]
+        if work_exceeded_v1(state) {
+            late_fingerprints_v1::note();
+        }
         let mut hasher = std::hash::DefaultHasher::new();
         (
             state.turn,
@@ -322,6 +326,50 @@ impl IssuedWorldV1 {
     }
 }
 
+/// World fingerprints taken while an interval had crossed (tests only): a
+/// fingerprint visits every object, so none may follow a crossing.
+#[cfg(test)]
+pub(crate) mod late_fingerprints_v1 {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LATE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note() {
+        LATE.with(|late| late.set(late.get() + 1));
+    }
+
+    /// The count since the last take, and clears it.
+    pub(crate) fn take() -> u64 {
+        LATE.with(|late| late.replace(0))
+    }
+}
+
+/// State writes made while an interval had crossed, by site (tests only): a
+/// write a commit records belongs before the commit's crossing charge, so
+/// none may follow a crossing.
+#[cfg(test)]
+pub(crate) mod late_writes_v1 {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SITES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Notes `site` when `state`'s interval already crossed.
+    pub(crate) fn note_if_crossed(state: &crate::state::GameState, site: &'static str) {
+        if super::work_exceeded_v1(state) {
+            SITES.with(|sites| sites.borrow_mut().push(site));
+        }
+    }
+
+    /// The sites since the last take, and clears them.
+    pub(crate) fn take() -> Vec<&'static str> {
+        SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()))
+    }
+}
+
 /// A world's issuance evidence. Transient exactly like the budget: kept in
 /// `EventHistoryV1`, copied by a clone (an in-process snapshot keeps its
 /// evidence), never serialized, hashed, compared or printed.
@@ -336,13 +384,19 @@ pub(crate) enum IssuanceV1 {
     Restored,
     /// The exact offer, with its issuer.
     Issued(std::sync::Arc<IssuedOfferV1>),
+    /// The terminal a crossed interval returned (the bound halt with its
+    /// first source, or the earlier halt or natural result that kept
+    /// precedence), kept once by the driver that returned it, as it is: no
+    /// world fingerprint or other work follows the crossing. A terminal
+    /// admits no answer.
+    Terminal(std::sync::Arc<Decision>),
 }
 
 impl IssuanceV1 {
     pub(crate) fn offer(&self) -> Option<&IssuedOfferV1> {
         match self {
             Self::Issued(offer) => Some(offer),
-            Self::Unissued | Self::Restored => None,
+            Self::Unissued | Self::Restored | Self::Terminal(_) => None,
         }
     }
 }
@@ -1116,6 +1170,9 @@ fn finish(state: &mut GameState) {
 /// exposes stays on record as the exact offer of the next answer; a surface
 /// that exposes a reshaping of an engine decision keeps the engine decision
 /// its in-driver advance recorded, since the surface applies that answer.
+/// A crossed interval's terminal is kept once, as it is
+/// ([`IssuanceV1::Terminal`]): no world fingerprint or other recording
+/// follows the crossing, and the in-driver advance records nothing for it.
 #[inline]
 pub(crate) fn drive<T: BoundHaltV1>(
     state: &mut GameState,
@@ -1123,30 +1180,43 @@ pub(crate) fn drive<T: BoundHaltV1>(
 ) -> T {
     #[cfg(test)]
     let _call = unmetered_reconstructions_v1::enter();
-    let decision = match bound_terminal(state) {
-        Some(terminal) => terminal,
-        None => {
-            let decision = run(state);
-            bound_terminal(state).unwrap_or(decision)
-        }
-    };
-    match decision.issued_v1() {
-        Some(issued) => record_issued_v1(state, issued.clone(), T::ISSUER),
-        // The engine decision the surface's in-driver advance recorded stays
-        // on record, now kept by the surface that exposed it.
-        None => {
-            if let IssuanceV1::Issued(offer) = state.engine.event_history.issuance_v1() {
-                let mut offer = IssuedOfferV1::clone(offer);
-                offer.issuer = T::ISSUER;
-                state
-                    .engine
-                    .event_history
-                    .set_issuance_v1(IssuanceV1::Issued(std::sync::Arc::new(offer)));
-            }
-        }
+    let mut terminal = bound_terminal::<Decision>(state);
+    let mut ran = None;
+    if terminal.is_none() {
+        ran = Some(run(state));
+        terminal = bound_terminal::<Decision>(state);
     }
+    let result = match (terminal, ran) {
+        (Some(terminal), _) => {
+            state
+                .engine
+                .event_history
+                .set_issuance_v1(IssuanceV1::Terminal(std::sync::Arc::new(terminal.clone())));
+            T::terminal_v1(terminal)
+        }
+        (None, Some(decision)) => {
+            match decision.issued_v1() {
+                Some(issued) => record_issued_v1(state, issued.clone(), T::ISSUER),
+                // The engine decision the surface's in-driver advance
+                // recorded stays on record, now kept by the surface that
+                // exposed it.
+                None => {
+                    if let IssuanceV1::Issued(offer) = state.engine.event_history.issuance_v1() {
+                        let mut offer = IssuedOfferV1::clone(offer);
+                        offer.issuer = T::ISSUER;
+                        state
+                            .engine
+                            .event_history
+                            .set_issuance_v1(IssuanceV1::Issued(std::sync::Arc::new(offer)));
+                    }
+                }
+            }
+            decision
+        }
+        (None, None) => unreachable!("an uncrossed call runs"),
+    };
     finish(state);
-    decision
+    result
 }
 
 fn bound_terminal<T: BoundHaltV1>(state: &mut GameState) -> Option<T> {
@@ -1407,6 +1477,10 @@ pub(crate) mod sweep_v1 {
         pub(crate) ended_at: u64,
         pub(crate) appended_after: Vec<String>,
         pub(crate) sites: Vec<String>,
+        /// World fingerprints taken after the crossing (none may be).
+        pub(crate) late_fingerprints: u64,
+        /// State writes made after the crossing, by site (none may be).
+        pub(crate) late_writes: Vec<&'static str>,
     }
 
     fn pick(seed: u64, interval: usize, count: usize) -> usize {
@@ -1602,12 +1676,16 @@ pub(crate) mod sweep_v1 {
                 with_bound_v1(k - 1, || {
                     take_driver_counts_v1();
                     late_charges_v1::take();
+                    late_fingerprints_v1::take();
+                    late_writes_v1::take();
                     let _ = engine::step(&mut branch, action.clone());
                     engine::advance_until_decision(&mut branch);
                     let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
                     let sites = late_charges_v1::take();
+                    let late_fingerprints = late_fingerprints_v1::take();
+                    let late_writes = late_writes_v1::take();
                     swept += 1;
-                    if ended_at != k {
+                    if ended_at != k || late_fingerprints != 0 || !late_writes.is_empty() {
                         let history = &branch.engine.event_history;
                         let extra = usize::try_from(ended_at.saturating_sub(k)).unwrap();
                         let from = history.len().saturating_sub(extra).max(before_len);
@@ -1621,6 +1699,8 @@ pub(crate) mod sweep_v1 {
                                 .map(|event| format!("{:?}", event.kind_v1()))
                                 .collect(),
                             sites,
+                            late_fingerprints,
+                            late_writes,
                         });
                     }
                 });
@@ -1949,6 +2029,83 @@ mod tests {
             late.is_empty(),
             "(bound, late donor scans, result): {late:?}"
         );
+    }
+
+    /// T17: a crossed interval's terminal is kept once, as it is. After the
+    /// crossing neither the in-driver advance nor the driver fingerprints the
+    /// world, on the engine driver and through the V2 surface: every charge
+    /// of an answered interval is made the crossing in turn.
+    #[test]
+    fn a_crossed_interval_keeps_its_terminal_once_without_a_world_fingerprint() {
+        use crate::surface::SurfaceDecision;
+        use crate::surface_v2::HarnessSurfaceV2;
+        let mut state = opening_state();
+        // An interval with real work: pass priority until a pass costs more
+        // than a few charges (the turn moves on through its steps).
+        let mut answered = None;
+        for _ in 0..40 {
+            let decision = engine::advance_until_decision(&mut state);
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                other => panic!("unexpected decision {other:?}"),
+            };
+            let mut probe = state.clone();
+            take_driver_counts_v1();
+            engine::step(&mut probe, action.clone()).unwrap();
+            engine::advance_until_decision(&mut probe);
+            let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            if cost >= 4 {
+                answered = Some((action, cost));
+                break;
+            }
+            engine::step(&mut state, action).unwrap();
+        }
+        let (action, cost) = answered.expect("an interval with at least four charges");
+        let mut swept = 0;
+        for k in 1..=cost {
+            // The engine driver.
+            let mut branch = state.clone();
+            late_fingerprints_v1::take();
+            let decision = with_bound_v1(k - 1, || {
+                let _ = engine::step(&mut branch, action.clone());
+                engine::advance_until_decision(&mut branch)
+            });
+            assert!(
+                matches!(decision, Decision::Halted { .. } | Decision::GameOver { .. }),
+                "charge {k}: {decision:?}"
+            );
+            assert_eq!(late_fingerprints_v1::take(), 0, "engine driver, charge {k}");
+            assert!(
+                matches!(
+                    branch.engine.event_history.issuance_v1(),
+                    IssuanceV1::Terminal(kept) if **kept == decision
+                ),
+                "charge {k}"
+            );
+            // The V2 surface's driver call.
+            let mut branch = state.clone();
+            let mut surface = HarnessSurfaceV2::new();
+            late_fingerprints_v1::take();
+            let decision = with_bound_v1(k - 1, || {
+                let _ = engine::step(&mut branch, action.clone());
+                surface.next_decision(&mut branch)
+            });
+            let SurfaceDecision::Decision(decision) = decision else {
+                panic!("charge {k}: a surface reshaping of a crossed interval");
+            };
+            assert_eq!(late_fingerprints_v1::take(), 0, "V2 surface, charge {k}");
+            assert!(
+                matches!(
+                    branch.engine.event_history.issuance_v1(),
+                    IssuanceV1::Terminal(kept) if **kept == decision
+                ),
+                "charge {k}"
+            );
+            swept += 1;
+        }
+        assert!(swept >= 4, "{swept}");
     }
 
     #[test]

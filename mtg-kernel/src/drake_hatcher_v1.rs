@@ -51,19 +51,11 @@ pub(crate) fn pay(
     crate::step_bound_v1::crossed_v1(state).ok()?;
     let before = count(state, source, kind)?;
     let after = before.checked_sub(i32::from(amount))?;
-    let debited = custody::debit(state, source, kind, amount, before, after);
-    // A debit row that was the crossing charge stands with the counter change
-    // it records; the payment then stops (`step_bound_v1`).
-    let crossed = debited.is_err() && crate::step_bound_v1::work_exceeded_v1(state);
-    if debited.is_err() && !crossed {
-        return None;
-    }
-    match kind {
-        SourceCounterKindV1::Incubation => {
-            state.objects.get_mut(source).counters.incubation = after
-        }
-    }
-    (!crossed).then_some(())
+    // The debit writes the counter change and its row as one commit, the row
+    // last: a row that is the crossing charge stands with the change it
+    // records, and the payment stops there with nothing written after it
+    // (`step_bound_v1`). A refusal writes neither.
+    custody::debit(state, source, kind, amount, before, after).ok()
 }
 pub fn combat_binder() -> EffectOp {
     EffectOp::IncubationFromCombatDamageV1 { amount: None }

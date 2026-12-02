@@ -1674,16 +1674,34 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
 /// mana ability (605.1b): it resolves at once. Called after `land` was
 /// tapped for mana.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
+    // Each observer may itself be the crossing: no later observer runs, and
+    // the caller stops at the same latch (`step_bound_v1`).
+    let crossed = |state: &GameState| crate::step_bound_v1::crossed_v1(state).is_err();
     // Hickory Woodlot and Sandstone Needle remove a depletion counter.
     crate::eternal_pauper_e8b_v1::after_tapped_for_mana(state, land);
+    if crossed(state) {
+        return;
+    }
     // Wild Growth adds {G}.
     crate::eternal_e9b_v1::after_tapped_for_mana(state, land);
+    if crossed(state) {
+        return;
+    }
     // Eumidian Hatchery gets a hatchling counter (wave E9a).
     crate::eternal_legacy_e9a_v1::statics::after_tapped_for_mana(state, land);
+    if crossed(state) {
+        return;
+    }
     // Badgermole Cub adds {G} when its controller taps a creature for mana (wave C9a).
     crate::eternal_cube_c9a_v1::after_tapped_for_mana(state, land);
+    if crossed(state) {
+        return;
+    }
     // Nissa, Who Shakes the World adds an additional {G} for Forests (wave C9c).
     crate::eternal_cube_c9c_v1::after_tapped_for_mana(state, land);
+    if crossed(state) {
+        return;
+    }
     if state.objects.get(land).zone != Zone::Battlefield {
         return;
     }

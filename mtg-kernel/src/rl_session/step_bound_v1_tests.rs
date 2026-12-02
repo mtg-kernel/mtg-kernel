@@ -373,6 +373,8 @@ struct LateWorkV1 {
     appended_after: Vec<String>,
     /// `crossing site -> late site` of every charge past the crossing.
     sites: Vec<String>,
+    /// World fingerprints taken after the crossing (none may be).
+    late_fingerprints: u64,
 }
 
 /// The late intervals and where their first late charge came from, most
@@ -397,9 +399,9 @@ fn ran_on_after_the_crossing(late: Vec<LateWorkV1>) -> Vec<LateWorkV1> {
     let (early, late): (Vec<_>, Vec<_>) = late
         .into_iter()
         .partition(|work| work.ended_at < work.crossing_charge);
-    assert!(early
-        .iter()
-        .all(|work| work.appended_after.is_empty() && work.sites.is_empty()));
+    assert!(early.iter().all(|work| work.appended_after.is_empty()
+        && work.sites.is_empty()
+        && work.late_fingerprints == 0));
     late
 }
 
@@ -444,11 +446,13 @@ fn sweep_fast(
             with_bound_v1(k - 1, || {
                 take_driver_counts_v1();
                 crate::step_bound_v1::late_charges_v1::take();
+                crate::step_bound_v1::late_fingerprints_v1::take();
                 let _ = branch.step(decision.episode_id, decision.step, index);
                 let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
                 let sites = crate::step_bound_v1::late_charges_v1::take();
+                let late_fingerprints = crate::step_bound_v1::late_fingerprints_v1::take();
                 swept += 1;
-                if ended_at != k {
+                if ended_at != k || late_fingerprints != 0 {
                     late.push(LateWorkV1 {
                         seed,
                         step: decision.step,
@@ -460,6 +464,7 @@ fn sweep_fast(
                             ended_at.saturating_sub(k),
                         ),
                         sites,
+                        late_fingerprints,
                     });
                 }
             });
@@ -511,11 +516,13 @@ fn every_charge_of_played_games_ends_its_interval_at_the_crossing() {
                 with_bound_v1(k - 1, || {
                     take_driver_counts_v1();
                     crate::step_bound_v1::late_charges_v1::take();
+                    crate::step_bound_v1::late_fingerprints_v1::take();
                     let _ = branch.step(branch.episode_id, step, index as u32, &id);
                     let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
                     let sites = crate::step_bound_v1::late_charges_v1::take();
+                    let late_fingerprints = crate::step_bound_v1::late_fingerprints_v1::take();
                     swept += 1;
-                    if ended_at != k {
+                    if ended_at != k || late_fingerprints != 0 {
                         late.push(LateWorkV1 {
                             seed,
                             step,
@@ -527,6 +534,7 @@ fn every_charge_of_played_games_ends_its_interval_at_the_crossing() {
                                 ended_at.saturating_sub(k),
                             ),
                             sites,
+                            late_fingerprints,
                         });
                     }
                 });
@@ -714,6 +722,91 @@ fn every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_cross
     );
 }
 
+/// A land tapped for mana with a tap observer (Wild Growth adds {G}): when a
+/// charge of the activation is the crossing, the observer's included, no
+/// priority, activation or trigger write follows it. Each activation path
+/// with an observer: the general path (a Forest), the granted-color path
+/// (a Plains that Yavimaya, Cradle of Growth makes a Forest, tapped for {G})
+/// and the restricted-mana path (Plaza of Heroes for {W}). Every charge of
+/// the activation's interval is made the crossing in turn, in both seats.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
+    use crate::engine::{self, Action};
+    use crate::mana::ManaColor;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::{ObjectLinkV4, Zone};
+
+    fn attach(state: &mut crate::state::GameState, aura: crate::ids::ObjectId, host: crate::ids::ObjectId) {
+        let link = ObjectLinkV4 {
+            object: host,
+            zone_change_count: state.objects.get(host).zone_change_count,
+        };
+        state.objects.get_mut(host).attachments.push(aura);
+        state.objects.get_mut(aura).v4.attached_to = Some(link);
+    }
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for (path, land, color) in [
+            ("general", "Forest", ManaColor::G),
+            ("granted", "Plains", ManaColor::G),
+            ("restricted", "Plaza of Heroes", ManaColor::W),
+        ] {
+            let mut state = ready_state_for(actor);
+            if path == "granted" {
+                put(&mut state, actor, "Yavimaya, Cradle of Growth", Zone::Battlefield);
+            }
+            let source = put(&mut state, actor, land, Zone::Battlefield);
+            let growth = put(&mut state, actor, "Wild Growth", Zone::Battlefield);
+            attach(&mut state, growth, source);
+            engine::advance_until_decision(&mut state);
+            let action = Action::ActivateManaAbilityChoice(source, color);
+            // The activation's own charges (its tap, its mana and the
+            // observer's mana), then the advance after it.
+            let mut answered = state.clone();
+            take_driver_counts_v1();
+            engine::step(&mut answered, action.clone()).unwrap();
+            let activation = crate::step_bound_v1::steps_since_decision_v1(&answered);
+            engine::advance_until_decision(&mut answered);
+            let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            assert!(activation >= 3, "{path}: {activation}");
+            assert_eq!(
+                answered.players[actor.index()].mana_pool[ManaColor::G.pool_index()]
+                    - state.players[actor.index()].mana_pool[ManaColor::G.pool_index()],
+                if color == ManaColor::G { 2 } else { 1 },
+                "{path}: the observer's {{G}} is added"
+            );
+            let unchanged = |branch: &crate::state::GameState| {
+                branch.engine.mana_ability_activations == state.engine.mana_ability_activations
+                    && branch.engine.last_mana_ability_activator
+                        == state.engine.last_mana_ability_activator
+                    && branch.engine.priority_passes == state.engine.priority_passes
+            };
+            for k in 1..=cost {
+                let mut branch = state.clone();
+                with_bound_v1(k - 1, || {
+                    take_driver_counts_v1();
+                    let _ = engine::step(&mut branch, action.clone());
+                    engine::advance_until_decision(&mut branch);
+                    let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    swept += 1;
+                    // A crossing inside the activation writes none of it.
+                    if ended_at != k || (k <= activation && !unchanged(&branch)) {
+                        late.push((actor, path, k, ended_at, branch.engine.mana_ability_activations));
+                    }
+                });
+            }
+        }
+    }
+    assert!(swept >= 18, "{swept}");
+    assert!(
+        late.is_empty(),
+        "(seat, path, crossing charge, ended at, activations): {late:?}"
+    );
+}
+
 /// The same sweep through dredge: a draw instruction whose draws a
 /// graveyard card may replace (the dredge choice, its mill and return, the
 /// draws that follow) and the turn after it, in both seats. Every charge of
@@ -757,9 +850,9 @@ fn every_charge_of_eternal_dredge_games_ends_its_interval_at_the_crossing() {
     let (early, late): (Vec<_>, Vec<_>) = late
         .into_iter()
         .partition(|work| work.ended_at < work.crossing_charge);
-    assert!(early
-        .iter()
-        .all(|work| work.appended_after.is_empty() && work.sites.is_empty()));
+    assert!(early.iter().all(|work| work.appended_after.is_empty()
+        && work.sites.is_empty()
+        && work.late_fingerprints == 0));
     assert!(
         late.is_empty(),
         "{} late ({} ended early): {:?}",

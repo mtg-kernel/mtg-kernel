@@ -16246,8 +16246,17 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         {
             return Ok(());
         }
+        // The tap observer may itself be the crossing: no priority, activation
+        // or trigger write follows it (`step_bound_v1`).
         #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
+        {
+            crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(());
+            }
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana activation writes");
         state.engine.priority_passes = [false, false];
         state.engine.mana_ability_activations += 1;
         state.engine.last_mana_ability_activator = Some(player);
@@ -16275,8 +16284,17 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         {
             return Ok(());
         }
+        // The tap observer may itself be the crossing: no priority, activation
+        // or trigger write follows it (`step_bound_v1`).
         #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
+        {
+            crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(());
+            }
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana activation writes");
         state.engine.priority_passes = [false, false];
         state.engine.mana_ability_activations += 1;
         state.engine.last_mana_ability_activator = Some(player);
@@ -16342,8 +16360,17 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                 .restricted_mana_pool
                 .0
                 .push(unit);
+            // The tap observer may itself be the crossing: no priority,
+            // activation or trigger write follows it (`step_bound_v1`).
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
+            {
+                crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
+                if crate::step_bound_v1::crossed_v1(state).is_err() {
+                    return Ok(());
+                }
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana activation writes");
             state.engine.priority_passes = [false, false];
             state.engine.mana_ability_activations += 1;
             state.engine.last_mana_ability_activator = Some(player);
@@ -16708,13 +16735,20 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     if cost_targets.len() != 2 && rich.is_none_or(|r| mana_ability_cost_taps_source(r.cost)) {
         crate::eternal_e5a_v1::note_tapped_for_mana(state, player, source);
     }
+    // Each tap observer may itself be the crossing: no use record, trigger,
+    // priority or activation write follows it (`step_bound_v1`).
     #[cfg(feature = "eternal-fixtures")]
     if cost_targets.len() != 2
         && rich.is_none_or(|r| mana_ability_cost_taps_source(r.cost))
         && state.objects.get(source).tapped
     {
         crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(());
+        }
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana activation writes");
     if let Some(text) = donated_wall {
         text.record_wall_mana_use(state);
     } else if state.objects.get(source).zone_change_count == source_zone_change_count {
@@ -17422,13 +17456,15 @@ pub fn advance_until_decision(state: &mut GameState) -> Decision {
 /// [`advance_until_decision`] inside an enclosing driver call, whose step
 /// budget it continues.
 pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Decision {
-    let mut decision = advance_loop_in_driver_v1(state);
+    let decision = advance_loop_in_driver_v1(state);
     // A decision reached after a charge crossed (an append right before the
     // loop returned) is not offered: the latched terminal is returned, so no
-    // caller answers, records or hashes a menu of a spent interval.
+    // caller answers, records or hashes a menu of a spent interval. Nothing
+    // is recorded here: the enclosing driver keeps the terminal once, as it
+    // is (`step_bound_v1::drive`), with no world fingerprint.
     if crate::step_bound_v1::work_exceeded_v1(state) {
         if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
-            decision = terminal;
+            return terminal;
         }
     }
     // The exact offer the next answer is checked against, kept even when an
@@ -32063,6 +32099,12 @@ enum AdmissionV1 {
 /// cast keeps that exact refusal, before any reissue.
 fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<AdmissionV1, String> {
     use crate::step_bound_v1::{IssuanceV1, IssuedWorldV1, IssuerV1};
+    if matches!(
+        state.engine.event_history.issuance_v1(),
+        IssuanceV1::Terminal(_)
+    ) {
+        return Err("the decision driver returned a terminal, which admits no answer".into());
+    }
     let stale = matches!(state.engine.event_history.issuance_v1(),
         IssuanceV1::Issued(offer) if offer.world != IssuedWorldV1::of(state));
     if stale || !matches!(state.engine.event_history.issuance_v1(), IssuanceV1::Issued(_)) {

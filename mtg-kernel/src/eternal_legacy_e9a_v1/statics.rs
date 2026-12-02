@@ -370,6 +370,10 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
     crate::eternal_premodern_p2c_v1::statics::after_tapped_for_mana(state, land);
     // Gemstone Mine's mining counters (wave P1a).
     crate::eternal_premodern_p1a_v1::statics::after_tapped_for_mana(state, land);
+    // Its sacrifice may be the crossing: no counter is written after it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     if definition_name(state, land) != Some(EUMIDIAN_HATCHERY)
         || state.objects.get(land).zone != Zone::Battlefield
         || !active_named(state, land, EUMIDIAN_HATCHERY)
