@@ -662,8 +662,10 @@ fn m1_resident_in_process_matrix() {
             &gpu_identity,
         );
     }
-    // The first update too, for the commit points.
-    for site in ["fail-before-marker", "fail-before-promotion"] {
+    // The first update too, for the commit points, and for `upload` (one bit
+    // of the freshly uploaded copy altered: the first update reloads, and
+    // the upload witness must stop it before first use).
+    for site in ["fail-before-marker", "fail-before-promotion", "upload"] {
         faulted_row(&mut matrix, &format!("E fault {site}@0"), &config, &format!("{site}@0"), true, &gpu_files, &gpu_identity);
     }
 
@@ -835,7 +837,7 @@ fn m1_resident_in_process_matrix() {
         ("A", 3),
         ("B", 3),
         ("C", 3 + crash_rows),
-        ("E", 9),
+        ("E", 10),
         ("F", 4),
         ("D", 4),
         ("K", 2),
