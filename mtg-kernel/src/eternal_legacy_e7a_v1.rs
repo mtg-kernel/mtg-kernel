@@ -1533,8 +1533,9 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             );
             if let Some(card) = legal_object_target(ctx, state, 0, spec) {
                 let owner = state.objects.get(card).owner;
-                // No further work is needed in this leaf.
-                let _ = put_onto_battlefield(state, card, owner);
+                if let Err(crossed) = put_onto_battlefield(state, card, owner) {
+                    crossed.settle_at(state, ctx.source);
+                }
             }
         }
         E7aOpV1::GoblinWelderV1 => goblin_welder_effect(ctx, state),

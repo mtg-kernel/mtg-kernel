@@ -23,7 +23,7 @@ fn installed(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
         &state,
         Target::Object(recipient),
     ));
-    gain_control(&ctx, 0, &mut state);
+    gain_control(&ctx, 0, &mut state).unwrap();
     authority::validate(&state).unwrap();
     (state, source, recipient)
 }
@@ -34,6 +34,51 @@ fn restore(state: &GameState) -> GameState {
     assert_eq!(state.state_hash(), restored.state_hash());
     restored
 }
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn cleanup_control_receipt_stops_before_returning_the_next_permanent() {
+    let actor = PlayerId::P0;
+    let owner = actor.opponent();
+    let mut state = GameState::new_from_libraries_with_graveyard_order_v1(
+        &[],
+        &[],
+        crate::rl::card_name,
+        17,
+        actor,
+    );
+    state.step = crate::state::Step::Main1;
+    let source = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    let targets = ["Llanowar Elves", "Llanowar Elves"]
+        .map(|name| put(&mut state, owner, name, Zone::Battlefield));
+    for object in targets {
+        let mut ctx = ExecCtx::no_targets(source, actor);
+        ctx.targets.push(Target::Object(object));
+        ctx.target_contracts.push(StackTargetContractV4::capture(
+            &state,
+            Target::Object(object),
+        ));
+        gain_control(&ctx, 0, &mut state).unwrap();
+    }
+    state.step = crate::state::Step::Cleanup;
+    let ((below, _), (crossed, halt)) = crate::step_bound_v1::receipt_tests_v1::around_receipt(
+        &state,
+        |state| {
+            expire_at_cleanup(state);
+            crate::step_bound_v1::record_overrun_v1(state)
+        },
+        |event| {
+            matches!(event, CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, controller }
+            if permanent.object == targets[1] && *controller == owner)
+        },
+    );
+    assert_eq!(below.objects.get(targets[0]).controller, owner);
+    assert_eq!(crossed.objects.get(targets[1]).controller, owner);
+    assert_eq!(crossed.objects.get(targets[0]).controller, actor);
+    // Cleanup has no resolving spell, ability or waiting trigger.
+    assert_eq!(halt, Some(ObjectId(0)));
+}
+
 fn readonly_refusal(state: GameState, source: ObjectId) {
     for mut restored in [restore(&state), restore(&restore(&state))] {
         let before = serde_json::to_vec(&restored).unwrap();
@@ -300,7 +345,7 @@ fn later_same_cleanup_installation_expires_via_real_repeated_cleanup_before_play
             &state,
             Target::Object(recipient),
         ));
-        gain_control(&ctx, 0, &mut state);
+        gain_control(&ctx, 0, &mut state).unwrap();
         authority::validate(&state).unwrap();
         let mut restored = restore(&state);
         finish_later_cleanup(&mut restored, actor);

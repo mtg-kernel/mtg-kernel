@@ -185,10 +185,9 @@ pub(crate) fn expire_at_cleanup(state: &mut GameState) {
             live.zone == Zone::Battlefield
                 && live.zone_change_count == incarnation
                 && live.controller == controller
-        }) {
-            if transfer(state, object, previous).is_err() {
-                return;
-            }
+        }) && transfer(state, object, previous).is_err()
+        {
+            return;
         }
     }
 }
