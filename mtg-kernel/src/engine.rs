@@ -28390,7 +28390,9 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
         return answer;
     }
     if let Some(face) = state.objects.get(id).v4.face_down_v1 {
-        return face.disguised && card_type == CardType::Creature;
+        return (face.disguised && card_type == CardType::Creature)
+            || (card_type == CardType::Artifact
+                && crate::standard_cards_v1::is_crewed_creature(state, id));
     }
     #[cfg(feature = "eternal-fixtures")]
     if let Some(answer) = crate::eternal_vintage_v1::has_type_override(state, id, card_type) {
@@ -28465,7 +28467,9 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
     if crate::continuous_characteristics_v1::creature_override(state, id).is_some() {
         return card_type == CardType::Creature;
     }
-    if card_type == CardType::Creature && crate::standard_cards_v1::is_crewed_creature(state, id) {
+    if matches!(card_type, CardType::Creature | CardType::Artifact)
+        && crate::standard_cards_v1::is_crewed_creature(state, id)
+    {
         return true;
     }
     // An animated land keeps its printed types and gains Creature (and

@@ -1573,6 +1573,95 @@ fn swift_reconfiguration_types_subtypes_devoted_druid_sba_and_crew_5() {
 }
 
 #[test]
+fn swift_reconfiguration_crew_grants_artifact_after_the_aura_is_destroyed() {
+    for face_down in [false, true] {
+        let mut state = plains();
+        let oculus = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+        let host = if face_down {
+            pass_to_player_main1(&mut state, P1);
+            let manifest = state.players[P0.index()]
+                .battlefield
+                .iter()
+                .copied()
+                .find(|&object| state.objects.get(object).v4.face_down_v1.is_some())
+                .expect("Oculus manifested a card");
+            pass_to_player_main1(&mut state, P0);
+            manifest
+        } else {
+            put(&mut state, P0, "Elvish Mystic", Zone::Battlefield)
+        };
+        let reconfig = put(&mut state, P0, "Swift Reconfiguration", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::W], 0);
+        cast(&mut state, reconfig, &[Target::Object(host)]);
+        settled(&mut state);
+        assert!(engine::has_effective_subtype(
+            &state,
+            host,
+            Subtype::Vehicle
+        ));
+        assert!(engine::object_has_type(&state, host, CardType::Artifact));
+        assert!(!engine::object_has_type(&state, host, CardType::Creature));
+
+        crew_with(&mut state, host, 253, &[oculus]);
+        let disenchant = put(&mut state, P1, "Disenchant", Zone::Hand);
+        pool(&mut state, P1, &[ManaColor::W], 1);
+        assert!(matches!(
+            next(&mut state),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        act(&mut state, Action::Pass);
+        cast(&mut state, disenchant, &[Target::Object(reconfig)]);
+        pass_until(&mut state, |s| zone(s, reconfig) == Zone::Graveyard);
+        assert_eq!(state.stack.len(), 1, "Crew is still on the stack");
+        assert!(engine::object_has_type(&state, host, CardType::Creature));
+        assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+
+        settled(&mut state);
+        assert!(engine::object_has_type(&state, host, CardType::Artifact));
+        assert!(engine::object_has_type(&state, host, CardType::Creature));
+        assert!(!engine::object_has_type(&state, host, CardType::Land));
+        assert_eq!(state.objects.get(host).v4.face_down_v1.is_some(), face_down);
+
+        pass_until(&mut state, |s| s.step == Step::End);
+        assert!(engine::object_has_type(&state, host, CardType::Artifact));
+        assert!(engine::object_has_type(&state, host, CardType::Creature));
+
+        pass_to_player_main1(&mut state, P1);
+        assert_eq!(zone(&state, host), Zone::Battlefield);
+        assert!(engine::object_has_type(&state, host, CardType::Creature));
+        assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+    }
+}
+
+#[test]
+fn printed_vehicle_crew_keeps_artifact_through_cleanup() {
+    let mut state = plains();
+    let copter = put(&mut state, P0, "Smuggler's Copter", Zone::Battlefield);
+    let elf = put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    assert!(engine::object_has_type(&state, copter, CardType::Artifact));
+    assert!(!engine::object_has_type(&state, copter, CardType::Creature));
+
+    crew_with(&mut state, copter, 0, &[elf]);
+    settled(&mut state);
+    assert!(engine::object_has_type(&state, copter, CardType::Artifact));
+    assert!(engine::object_has_type(&state, copter, CardType::Creature));
+    assert!(engine::has_effective_subtype(
+        &state,
+        copter,
+        Subtype::Vehicle
+    ));
+
+    pass_to_player_main1(&mut state, P1);
+    assert!(engine::object_has_type(&state, copter, CardType::Artifact));
+    assert!(!engine::object_has_type(&state, copter, CardType::Creature));
+    assert!(engine::has_effective_subtype(
+        &state,
+        copter,
+        Subtype::Vehicle
+    ));
+}
+
+#[test]
 fn swift_reconfiguration_combat_removal_vehicle_timestamps_and_stony_silence() {
     // 1. Flashing Swift Reconfiguration onto an attacking creature removes it from combat!
     let mut state = plains();
