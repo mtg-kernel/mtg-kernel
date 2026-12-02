@@ -1736,6 +1736,38 @@ where
             core.maximum = *maximum;
             push_ref(FlatActionRefRoleV1::Source, 0, 0, source)?;
         }
+        ActionSemanticV1::ChooseCombatDamageRange {
+            actor,
+            source,
+            recipient,
+            minimum,
+            maximum,
+            split_at,
+            upper_half,
+        } if cube_v1 => {
+            check_actor(*actor)?;
+            core.kind = FlatActionKindV1::ChooseEffectBoolean;
+            core.number = *split_at;
+            core.minimum = *minimum;
+            core.maximum = *maximum;
+            if *upper_half {
+                core.flags |= FLAT_ACTION_FLAG_VALUE_V1;
+            }
+            push_ref(FlatActionRefRoleV1::Source, 0, 0, source)?;
+            match recipient {
+                TargetRefV1::Player { player } => {
+                    core.target_kind = 1;
+                    core.target_player = flat_relative_seat_v1(*player, expected_actor)? + 1;
+                }
+                TargetRefV1::Object { object } => {
+                    core.target_kind = 2;
+                    push_ref(FlatActionRefRoleV1::TargetObject, 0, 0, object)?;
+                }
+                TargetRefV1::StackItem { .. } => {
+                    return Err(FlatActionDecisionSliceErrorV1::InvalidActionRange);
+                }
+            }
+        }
         ActionSemanticV1::ChooseEffectBoolean {
             actor,
             source,
@@ -2749,8 +2781,7 @@ fn flat_validate_origin_decision_akroma_inner(
         crate::rl::CommonProjectionScopeV42::ExistingV40,
     )
 }
-/// The V3 origin relation for the session's contract. Only CubeV1 admits a
-/// `ChooseAttackTarget` origin; every other mode keeps the frozen refusal.
+/// CubeV1 also admits combat target and damage assignment prompts.
 fn flat_validate_origin_decision_for_contract_v1(
     session: &FastActorSessionV1,
     current: &FastActorCurrentDecisionV1,
@@ -3698,6 +3729,44 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 }
             }
         }
+        Decision::ChooseCombatDamageRange {
+            player,
+            source,
+            recipient,
+            minimum,
+            maximum,
+            split_at,
+        } if accept_cube => {
+            if current.actor != *player || candidates.len() != 2 {
+                return Err(invalid());
+            }
+            for (candidate, expected_half) in candidates.iter().zip([false, true]) {
+                if !matches!(
+                    (&candidate.semantic, &candidate.policy_action),
+                    (
+                        ActionSemanticV1::ChooseCombatDamageRange {
+                            actor,
+                            source: semantic_source,
+                            recipient: semantic_recipient,
+                            minimum: semantic_minimum,
+                            maximum: semantic_maximum,
+                            split_at: semantic_split,
+                            upper_half,
+                        },
+                        PolicyActionV5::Surface(SurfaceAction::Action(
+                            Action::ChooseCombatDamageRange { upper_half: actual },
+                        )),
+                    ) if actor_matches(*actor, *player)
+                        && flat_ref_matches_object_v1(semantic_source, *source)
+                        && flat_target_matches_v1(semantic_recipient, *recipient)
+                        && (semantic_minimum, semantic_maximum, semantic_split)
+                            == (minimum, maximum, split_at)
+                        && *upper_half == expected_half && *actual == expected_half
+                ) {
+                    return Err(invalid());
+                }
+            }
+        }
         Decision::ChooseVariableCastTargets { .. }
         | Decision::ChooseVariableCastKicker { .. }
         | Decision::ChooseEntryColorV36 { .. }
@@ -4014,6 +4083,14 @@ fn flat_validate_semantic_policy_pair_for_contract_v1(
                 PolicyActionV5::Surface(SurfaceAction::Action(Action::ChooseAttackTarget(
                     actual,
                 ))) if flat_target_matches_v1(target, *actual) => Ok(()),
+                _ => Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation),
+            };
+        }
+        if let ActionSemanticV1::ChooseCombatDamageRange { upper_half, .. } = &candidate.semantic {
+            return match &candidate.policy_action {
+                PolicyActionV5::Surface(SurfaceAction::Action(
+                    Action::ChooseCombatDamageRange { upper_half: actual },
+                )) if actual == upper_half => Ok(()),
                 _ => Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation),
             };
         }
@@ -4617,6 +4694,25 @@ fn flat_action_binding_v2(
     legal_action_count: u32,
     candidate_order_commitment: [u8; 16],
 ) -> FlatActionDecisionBindingV2 {
+    #[cfg(feature = "limited-fdn-fixtures")]
+    let candidate_order_commitment = match current.candidates.first().map(|row| &row.semantic) {
+        Some(ActionSemanticV1::ChooseTriggerOrderNext { ordered_prefix, .. }) => {
+            // The same remaining menu can follow two different ordered prefixes.
+            // Bind the actual sequence without changing the model's row layout.
+            let mut hash = Sha256::new();
+            hash.update(b"flat-action-trigger-order-prefix-v1");
+            hash.update(candidate_order_commitment);
+            hash.update((ordered_prefix.len() as u64).to_le_bytes());
+            for &index in ordered_prefix {
+                hash.update((index as u64).to_le_bytes());
+            }
+            let digest = hash.finalize();
+            let mut commitment = [0; 16];
+            commitment.copy_from_slice(&digest[..16]);
+            commitment
+        }
+        _ => candidate_order_commitment,
+    };
     FlatActionDecisionBindingV2 {
         slice_version: FLAT_ACTION_DECISION_SLICE_VERSION_V2,
         ref_role_mapping_version: FLAT_ACTION_REF_ROLE_MAPPING_VERSION_V2,
@@ -7661,7 +7757,7 @@ impl RlEpisodeSessionV1 {
             return;
         };
         let observation = match measure_optional(&mut profile, RlPhaseV1::Observe, || {
-            observe_policy_v5(
+            let observation = observe_policy_v5(
                 &self.state,
                 &self.surface,
                 actor,
@@ -7669,7 +7765,18 @@ impl RlEpisodeSessionV1 {
                 self.physical_decision_count,
                 substep_index,
                 substep_count,
-            )
+            )?;
+            #[cfg(feature = "limited-fdn-fixtures")]
+            if let Some(order) = &self.limited_trigger_order {
+                let mut observation = observation;
+                crate::rl::bind_limited_staged_trigger_order_observation_v1(
+                    &self.state,
+                    &order.pending,
+                    &mut observation,
+                )?;
+                return Ok(observation);
+            }
+            Ok::<_, RlContractError>(observation)
         }) {
             Ok(observation) => observation,
             Err(err) => {

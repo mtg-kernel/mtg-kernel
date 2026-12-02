@@ -638,6 +638,12 @@ impl NativeExpandedTrainingRunV1 {
 
     fn validate_with_projection_v1(&self) -> Result<Option<CardSemanticsV1>, String> {
         let mut projection = None;
+        // Uniform chairs are measurement-only (Cube M2 T9 `bytes-v1`, T13):
+        // they collect through collect_parallel and never train.
+        check(
+            !self.collection_sampler.is_encoder_checked_uniform_v1(),
+            "the encoder-checked uniform selector is measurement-only; a training run refuses it",
+        )?;
         crate::expanded_deck_training_v1::validate_card_semantics_run_v1(
             self.card_semantics.as_ref(),
             &self.initial_source,
@@ -2195,6 +2201,22 @@ pub fn run_native_expanded_training_v1(
     run_native_expanded_training_noting_v1(config, max_new_iterations, &mut std::io::stderr())
 }
 
+/// [`run_native_expanded_training_v1`] observed by an opt-in
+/// [`interval_clock_v1::IntervalClockV1`]. The run, its stdout and every
+/// artifact are those of the unobserved run; the clock only reads time.
+pub fn run_native_expanded_training_timed_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    clock: &mut interval_clock_v1::IntervalClockV1,
+) -> Result<Value, String> {
+    run_native_expanded_training_observed_v1(
+        config,
+        max_new_iterations,
+        &mut std::io::stderr(),
+        Some(clock),
+    )
+}
+
 /// [`run_native_expanded_training_v1`] with its operator notes written to
 /// `notes`, one whole line per write, so tests can read exactly what the run
 /// prints. A note that cannot be written never stops the run.
@@ -2202,6 +2224,15 @@ fn run_native_expanded_training_noting_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
     notes: &mut dyn Write,
+) -> Result<Value, String> {
+    run_native_expanded_training_observed_v1(config, max_new_iterations, notes, None)
+}
+
+fn run_native_expanded_training_observed_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    notes: &mut dyn Write,
+    mut clock: Option<&mut interval_clock_v1::IntervalClockV1>,
 ) -> Result<Value, String> {
     let mut projection = config.validate_with_projection_v1()?;
     config.update_backend.require_compiled_v1()?;
@@ -2278,7 +2309,8 @@ fn run_native_expanded_training_noting_v1(
     record_loss_selection_execution(config, &mut manifest);
     record_collection_execution(config, &mut manifest);
     let manifest_path = root.join("run.json");
-    if manifest_path.exists() {
+    let fresh_output = !manifest_path.exists();
+    if !fresh_output {
         check(
             read_json(&manifest_path, SMALL_CAP)? == manifest,
             "resume plan or implementation differs",
@@ -2289,6 +2321,9 @@ fn run_native_expanded_training_noting_v1(
             "run artifacts exist without their original plan",
         )?;
         publish(root, "run.json", &manifest)?;
+    }
+    if let Some(clock) = clock.as_deref_mut() {
+        clock.plan_v1(fresh_output, config.iterations.len());
     }
     let iterations_root = root.join("iterations");
     fs::create_dir_all(&iterations_root).map_err(err)?;
@@ -2450,6 +2485,9 @@ fn run_native_expanded_training_noting_v1(
             }
             receipts.push(pin(&complete_path)?);
             cache_diagnostics_v1::append_iteration_v1(index, false)?;
+            if let Some(clock) = clock.as_deref_mut() {
+                clock.completed_before_v1(index);
+            }
             continue;
         }
         if stopped_at_ledger || max_new_iterations.is_some_and(|limit| newly_completed >= limit) {
@@ -2483,6 +2521,9 @@ fn run_native_expanded_training_noting_v1(
             }
         }
         attempts.sort_by_key(|entry| entry.0);
+        if let Some(clock) = clock.as_deref_mut().filter(|_| !attempts.is_empty()) {
+            clock.prior_attempts_v1(index);
+        }
         let mut collection_pin = None;
         let mut update_pin = None;
         // Only a collection fully validated in this invocation may reuse its
@@ -2612,6 +2653,9 @@ fn run_native_expanded_training_noting_v1(
             publish(&attempt, "collect-command.json", &collect_command)?;
             if collection_pin.is_none() {
                 let started = Instant::now();
+                if let Some(clock) = clock.as_deref_mut() {
+                    clock.collect_dispatch_v1(index, started);
+                }
                 execute_collect_with_carried_v1(collect_command, carried.as_ref())?;
                 collection_execution_seconds += started.elapsed().as_secs_f64();
                 collection_pin = Some(pin(&attempt.join("collect/collection.json"))?);
@@ -2766,7 +2810,11 @@ fn run_native_expanded_training_noting_v1(
         if take_fail_before_complete_for_test_v1(index) {
             return Err("failpoint: before complete.json".into());
         }
-        receipts.push(publish(&directory, "complete.json", &receipt)?);
+        let published = publish(&directory, "complete.json", &receipt)?;
+        if let Some(clock) = clock.as_deref_mut() {
+            clock.published_v1(index);
+        }
+        receipts.push(published);
         carried = pending_carried.and_then(|pending| pending.commit_v1(&next, &after));
         projection = next_projection;
         current = next;
@@ -2874,6 +2922,8 @@ fn run_after_iteration_commit_for_test_v1(iteration: usize, has_carried: bool) {
         }
     });
 }
+
+pub mod interval_clock_v1;
 
 #[cfg(test)]
 mod fixture_bench_v1;
@@ -3047,6 +3097,16 @@ mod tests {
             trajectory_format: Default::default(),
             output_directory: std::env::temp_dir().join("native-expanded-validation-only"),
         }
+    }
+
+    /// Cube M2: the encoder-checked uniform selector collects only; a
+    /// training run refuses it before any work.
+    #[test]
+    fn training_runs_refuse_the_encoder_checked_uniform_selector() {
+        let mut run = schedule();
+        run.collection_sampler = CollectionSamplerV1::EncoderCheckedUniformV1;
+        let error = run.validate_v1().unwrap_err();
+        assert!(error.contains("measurement-only"), "{error}");
     }
 
     /// `schedule()` with both seats' registered and selected lists replaced
@@ -7597,5 +7657,117 @@ mod tests {
             .contains("requires"));
         assert!(!config.output_directory.join("iterations/000000").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The opt-in interval clock on the real driver: a fresh run is timed from
+    /// its first collect dispatch to the last declared publication and trains
+    /// the same states as an unobserved run; a resumed run and a run stopped
+    /// short of the endpoint report no interval.
+    #[test]
+    fn interval_clock_times_one_fresh_invocation_and_refuses_resumes_and_missing_updates() {
+        use super::interval_clock_v1::IntervalClockV1;
+        let gae = ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+            gamma: 1.0,
+            lambda: 0.9,
+            entropy_coefficient: 0.0,
+            pregame_advantage: crate::expanded_deck_training_v1::PregameAdvantageV1::default(),
+        };
+        let states = |result: &Value| {
+            (0..2)
+                .map(|i| {
+                    let update: PinnedFileV1 =
+                        serde_json::from_value(iteration_receipt_v1(result, i)["update"].clone())
+                            .unwrap();
+                    read_pin(&update).unwrap()["after_state_sha256"].clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        let reasons = |record: &Value| -> Vec<String> {
+            serde_json::from_value(record["interval"]["incomplete_reasons"].clone()).unwrap()
+        };
+        let (_plain_root, plain) =
+            real_two_iteration_config_v1("interval-clock-plain", gae, ExpandedUpdateBackendV1::Cpu);
+        let reference = run_native_expanded_training_v1(&plain, None).unwrap();
+
+        // Fresh: valid, integer, the exact last publication offset.
+        let (_timed_root, timed) =
+            real_two_iteration_config_v1("interval-clock-timed", gae, ExpandedUpdateBackendV1::Cpu);
+        let before_run = Instant::now();
+        let mut clock = IntervalClockV1::new_v1(2, before_run);
+        let result = run_native_expanded_training_timed_v1(&timed, None, &mut clock).unwrap();
+        let record = clock.finish_v1(Ok(result["complete"] == true));
+        assert_eq!(record["valid"], true, "{record}");
+        let elapsed = record["interval"]["elapsed_ns"].as_u64().unwrap();
+        assert!(elapsed > 0);
+        assert_eq!(record["interval"]["published_ns"][1], elapsed);
+        assert_eq!(record["interval"]["collect_dispatch_ns"][0], 0);
+        assert!(
+            record["interval"]["collect_dispatch_ns"][1]
+                .as_u64()
+                .unwrap()
+                > record["interval"]["published_ns"][0].as_u64().unwrap()
+        );
+        // Setup (plan, genesis load) precedes the interval and is reported apart.
+        assert!(record["outside_interval"]["setup_ns"].as_u64().unwrap() > 0);
+        assert!(record["outside_interval"]["final_ns"].is_u64());
+        assert_eq!(states(&reference), states(&result));
+        // The observer writes nothing into the run.
+        let names = |dir: &Path| {
+            let mut out: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(
+            names(&timed.output_directory),
+            names(&plain.output_directory)
+        );
+
+        // Missing update: an iteration limit stops before the endpoint.
+        let (_short_root, short) =
+            real_two_iteration_config_v1("interval-clock-short", gae, ExpandedUpdateBackendV1::Cpu);
+        let mut clock = IntervalClockV1::new_v1(2, Instant::now());
+        let result = run_native_expanded_training_timed_v1(&short, Some(1), &mut clock).unwrap();
+        assert_eq!(result["complete"], false);
+        let record = clock.finish_v1(Ok(false));
+        assert_eq!(record["valid"], false);
+        assert!(record["interval"]["elapsed_ns"].is_null());
+        assert_eq!(reasons(&record), vec!["published 1 of 2 updates"]);
+
+        // Resume after a crash before iteration 1's complete.json: the second
+        // invocation finishes the run but its interval is refused.
+        let (_resumed_root, resumed) = real_two_iteration_config_v1(
+            "interval-clock-resumed",
+            gae,
+            ExpandedUpdateBackendV1::Cpu,
+        );
+        arm_fail_before_complete_for_test_v1(1);
+        let mut clock = IntervalClockV1::new_v1(2, Instant::now());
+        let error = run_native_expanded_training_timed_v1(&resumed, None, &mut clock).unwrap_err();
+        assert_eq!(error, "failpoint: before complete.json");
+        let record = clock.finish_v1(Err(&error));
+        assert_eq!(record["valid"], false);
+        assert_eq!(
+            reasons(&record),
+            vec!["published 1 of 2 updates; update 1 was dispatched"]
+        );
+        let mut clock = IntervalClockV1::new_v1(2, Instant::now());
+        let result = run_native_expanded_training_timed_v1(&resumed, None, &mut clock).unwrap();
+        assert_eq!(result["complete"], true);
+        assert_eq!(states(&reference), states(&result));
+        let record = clock.finish_v1(Ok(true));
+        assert_eq!(record["valid"], false);
+        assert!(record["interval"]["elapsed_ns"].is_null());
+        let got = reasons(&record);
+        for want in [
+            "the output directory held a run plan before this invocation",
+            "iteration 0 was complete before this invocation",
+            "iteration 1 had an attempt from an earlier invocation",
+            "the first event is Published(1), not a collect dispatch",
+        ] {
+            assert!(got.iter().any(|reason| reason == want), "{want}: {got:?}");
+        }
     }
 }

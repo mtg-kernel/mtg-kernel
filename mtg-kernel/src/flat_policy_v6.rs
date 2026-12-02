@@ -31,10 +31,12 @@ use crate::state::GameState;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 
+mod granted_abilities_v1;
+
 /// Width of the FlatV9 columns appended to each object row.
 pub(crate) const FLAT_V9_OBJECT_EXTRA_DIM_V1: usize = 33;
 /// Width of the FlatV9 columns appended to the state row.
-pub(crate) const FLAT_V9_STATE_EXTRA_DIM_V1: usize = 51;
+pub(crate) const FLAT_V9_STATE_EXTRA_DIM_V1: usize = 53 + granted_abilities_v1::COLUMNS;
 
 /// The seven engine keyword bits FlatV8's fourteen keyword columns lack, in
 /// mask order (`FlatV9CardFactsV1::keywords`).
@@ -89,7 +91,7 @@ pub(crate) fn relaxed_v1() -> bool {
 /// (`features_v12.sanitize_observation`):
 ///
 /// - `projection.creatures_attacked_this_turn`, `projection.poison_counters`,
-///   `projection.restricted_mana`, `projection.public_shroud` and
+///   `projection.ninja_emblems`, `projection.restricted_mana`, `projection.public_shroud` and
 ///   `projection.turn_schedule` become absent;
 /// - every public card's charge counters become zero, and its
 ///   `creature_upgrade` and `characteristics.effective_identity` absent;
@@ -127,11 +129,14 @@ pub(crate) fn sanitize_observation_v1(observation: &mut ObservationV6) {
     projection.surface.engine_context.planeswalkers = None;
     projection.creatures_attacked_this_turn = None;
     projection.poison_counters = None;
+    projection.ninja_emblems = None;
     projection.restricted_mana = None;
     // Read only by FlatV9's columns; the shared flat encoder ignores both
     // and the Python FlatV7 reference refuses them.
     projection.public_shroud = None;
     projection.turn_schedule = None;
+    granted_abilities_v1::clear_inherited_fields(observation);
+    let projection = &mut observation.projection;
     let surface = &mut projection.surface;
     for card in surface
         .battlefield
@@ -185,6 +190,15 @@ pub(crate) struct FlatV9ExtensionV1 {
     pub(crate) creatures_attacked_this_turn: u32,
     /// Turn sequence, turn facts and tutor markers (`flat_v9_history_v1`).
     pub(crate) history: crate::flat_v9_history_v1::FlatV9HistoryFactsV1,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) granted_abilities_v1: Vec<granted_abilities_v1::FlatV9GrantedAbilityV1>,
+}
+
+#[cfg(feature = "limited-fdn-fixtures")]
+#[derive(Serialize)]
+struct KnownStagedTriggerSourceV1 {
+    position: usize,
+    source: crate::rl::CardStableRefV1,
 }
 
 fn public_cards_v1(observation: &ObservationV6) -> impl Iterator<Item = &CardPublicV2> {
@@ -257,6 +271,7 @@ pub(crate) fn extension_v1(
         cards,
         creatures_attacked_this_turn: state.creatures_attacked_this_turn_v1(),
         history: history.facts_v1(state),
+        granted_abilities_v1: granted_abilities_v1::observe(observation)?,
     })
 }
 
@@ -463,6 +478,10 @@ pub(crate) fn columns_v1(
         state[21] = scaled_v1(i64::from(poison[relative[0]]), 10.0);
         state[22] = scaled_v1(i64::from(poison[relative[1]]), 10.0);
     }
+    if let Some(emblems) = observation.projection.ninja_emblems {
+        state[51] = scaled_v1(i64::from(emblems[relative[0]]), 10.0);
+        state[52] = scaled_v1(i64::from(emblems[relative[1]]), 10.0);
+    }
     if let Some(shroud) = &observation.projection.public_shroud {
         state[23] = f32::from(shroud.players[relative[0]]);
         state[24] = f32::from(shroud.players[relative[1]]);
@@ -510,6 +529,11 @@ pub(crate) fn columns_v1(
     }
     state[31] = f32::from(history.consecutive_turn);
     state[34] = f32::from(history.creature_died);
+    granted_abilities_v1::append_columns(
+        observation,
+        &extension.granted_abilities_v1,
+        &mut state[53..],
+    )?;
     Ok(FlatV9ColumnsV1 { public_rows, state })
 }
 
@@ -551,7 +575,7 @@ impl crate::rl_session::FastActorSessionV1 {
 
     /// The unsanitized observation with its FlatV9 extension under
     /// `extensions.flat_v9`, as the Python reference reads it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "limited-fdn-fixtures"))]
     pub(crate) fn flat_v9_observation_json_v1(
         &self,
         expected: crate::rl_session::FastActorDecisionV1,
@@ -579,8 +603,76 @@ impl crate::rl_session::FastActorSessionV1 {
         }
         Ok(value)
     }
+
+    /// Serializes the staged trigger-order decision for the Python FlatV9
+    /// successor. Its occurrence bindings are transport metadata. Native
+    /// scoring still reads the original observation and action slices.
+    #[cfg(feature = "limited-fdn-fixtures")]
+    pub fn flat_v9_staged_trigger_order_json_v1(
+        &self,
+        expected: crate::rl_session::FastActorDecisionV1,
+    ) -> Result<String, FlatDecisionErrorV2> {
+        use crate::rl::ActionSemanticV1::ChooseTriggerOrderNext;
+        let mut observation = self.flat_v9_observation_json_v1(expected)?;
+        let actor = crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player);
+        let state = self.game_state();
+        let semantics = self
+            .diagnostic_current_action_semantics()
+            .ok_or(FlatDecisionErrorV2::ObservationContract)?;
+        let Some(ChooseTriggerOrderNext { pending_count, .. }) = semantics.first() else {
+            return Err(FlatDecisionErrorV2::ObservationContract);
+        };
+        let pending = state
+            .engine
+            .pending_triggers
+            .get(..*pending_count)
+            .ok_or(FlatDecisionErrorV2::ObservationContract)?;
+        let historical = if self.is_cube_v1() {
+            crate::policy_observation_v7::policy_observation_extensions_v7_for_cube_v1(state, actor)
+        } else {
+            crate::policy_observation_v7::policy_observation_extensions_v7(state, actor)
+        }
+        .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        observation["extensions"]["historical_public_sources"] =
+            serde_json::to_value(historical.historical_public_sources)
+                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        let mut known_sources = Vec::new();
+        for (position, trigger) in pending.iter().enumerate() {
+            if trigger.controller != actor {
+                return Err(FlatDecisionErrorV2::ObservationContract);
+            }
+            let source = crate::rl::staged_trigger_order_wire_source_v1(state, trigger)
+                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+            if observation["projection"]["engine_context"]["pending_triggers"][position]["source"]
+                .is_null()
+                && !crate::trigger::pending_trigger_frozen_source_v4(state, trigger)
+                && (source.zone == crate::state::Zone::Library
+                    || (source.zone == crate::state::Zone::Hand
+                        && source.owner != expected.acting_player))
+            {
+                known_sources.push(KnownStagedTriggerSourceV1 { position, source });
+            }
+        }
+        observation["extensions"]["staged_trigger_order_known_sources"] =
+            serde_json::to_value(known_sources)
+                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        let mut legal_actions = Vec::with_capacity(semantics.len());
+        for (i, mut semantic) in semantics.into_iter().enumerate() {
+            crate::rl::bind_staged_trigger_order_wire_source_v1(state, &mut semantic)
+                .map_err(|_| FlatDecisionErrorV2::InvalidReference)?;
+            let index = u32::try_from(i).map_err(|_| FlatDecisionErrorV2::CheckedIntegerRange)?;
+            legal_actions.push(
+                crate::rl::make_legal_action_v5(index, semantic, None)
+                    .map_err(|_| FlatDecisionErrorV2::InvalidReference)?,
+            );
+        }
+        serde_json::to_string(
+            &serde_json::json!({ "observation": observation, "legal_actions": legal_actions }),
+        )
+        .map_err(|_| FlatDecisionErrorV2::ObservationContract)
+    }
 }
 
 #[cfg(test)]
 #[path = "flat_policy_v6_tests.rs"]
-mod tests;
+pub(crate) mod tests;

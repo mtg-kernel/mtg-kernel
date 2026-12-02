@@ -1,6 +1,17 @@
 {
   "additions": {
-    "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; attack count; history facts",
+    "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; attack count; history facts; granted_abilities_v1 records",
+    "granted_abilities_v1": {
+      "action": "existing Cube activate_ability identity with host/source, donor/card and ordinal",
+      "fields": [
+        "stack_index",
+        "host",
+        "donor",
+        "printed_ability_ordinal"
+      ],
+      "order": "pending (stack_index null), then stack order",
+      "references": "captured public incarnations; hash uses card, actor-relative owner and controller, zone and live public position, never arena ids or counters"
+    },
     "object_columns": {
       "first": 98,
       "names": [
@@ -39,7 +50,7 @@
         "plotted_turns_ago/8"
       ]
     },
-    "relaxed_observation": "the FlatV8 tensors of the observation with the FlatV9 fields cleared",
+    "relaxed_observation": "the FlatV8 tensors with fields cleared after reading Ninja emblem counts and pending or stacked granted abilities from public state",
     "state_columns": {
       "first": 219,
       "names": [
@@ -93,8 +104,31 @@
         "opponent_tutor_drawn_or_removed",
         "opponent_tutor_invalidated",
         "opponent_tutor_depth/8",
-        "opponent_tutor_draws_since/8"
+        "opponent_tutor_draws_since/8",
+        "self_ninja_emblems/10",
+        "opponent_ninja_emblems/10",
+        "pending_granted_ability",
+        "stack_granted_abilities/128",
+        "granted_ability_context_hash_0",
+        "granted_ability_context_hash_1",
+        "granted_ability_context_hash_2",
+        "granted_ability_context_hash_3",
+        "granted_ability_context_hash_4",
+        "granted_ability_context_hash_5",
+        "granted_ability_context_hash_6",
+        "granted_ability_context_hash_7",
+        "granted_ability_context_hash_8",
+        "granted_ability_context_hash_9",
+        "granted_ability_context_hash_10",
+        "granted_ability_context_hash_11",
+        "granted_ability_context_hash_12",
+        "granted_ability_context_hash_13",
+        "granted_ability_context_hash_14",
+        "granted_ability_context_hash_15"
       ]
+    },
+    "transport_metadata": {
+      "projection.surface_context.engine_priority_version": "optional integer 1, excluded from tensors"
     }
   },
   "design": "collab LANES/lead/reviews/cube-briefs-20261122/m2-design-hp/M2-DESIGN.md section 2d; LANES/cube-m2-20261127/DECISIONS-1.md T6 with RULING-DECISIONS-1.md",
@@ -104,14 +138,14 @@
     "edge": 41,
     "object": 131,
     "object_groups": 20,
-    "state": 270
+    "state": 290
   },
-  "feature_contract_digest": "bb2fe40e67e069d3f355879b7a8fa0df47b6b5178861a47766d704cfd4d7fe95",
-  "feature_encoding_digest": "8092ef1468ce7717d8f63ab902eb01aa4c1f7d23da9c370da543fadcfd600c0b",
+  "feature_contract_digest": "ca177be99466b87550218eb23056dca7f4e802cb76803a69b763a5e8a4fd909c",
+  "feature_encoding_digest": "ca52d7f0b8500463ae9b7088a68825e59ec8444ae65f16658951bdfc8ba7c7ff",
   "feature_registry_version": "rust-observation-v12-action-v8-registry-1",
-  "feature_schema_version": "actor-relative-v12-python-1",
+  "feature_schema_version": "actor-relative-v12-python-2",
   "features_source_path": "python/mtg_kernel_rl/features_v12.py",
-  "features_source_sha256": "cbe302598a08e5eebde034a8ba9595fcc44d157dd123a4de0df834a504d22d96",
+  "features_source_sha256": "e4e1bef419d42ca7762da9eb050922ef2ad29fca243f4d5d145359d4b3789db7",
   "legal_action_schema": 5,
   "model_contract_version": "kernel-policy-value-net-9",
   "predecessor_features_source_path": "python/mtg_kernel_rl/features_v11.py",

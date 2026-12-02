@@ -582,7 +582,9 @@ fn brain_freeze_recast_after_remand_or_reprieve_keeps_its_first_storm_trigger() 
 
         // The second cast counts Lotus Petal, the first Brain Freeze and the
         // bounce spell: three copies.
-        cast(&mut state, freeze, &[Target::Player(P1)]);
+        let own_before = state.players[0].library.len();
+        let other_before = state.players[1].library.len();
+        cast(&mut state, freeze, &[Target::Player(P0)]);
         assert!(
             matches!(
                 next(&mut state),
@@ -596,24 +598,98 @@ fn brain_freeze_recast_after_remand_or_reprieve_keeps_its_first_storm_trigger() 
             3,
             "{bounce}: the first trigger, the second cast and its trigger"
         );
+        let two_triggers = serde_json::to_vec(&state).unwrap();
+        for (from, into, replace_contract) in [(2, 0, false), (2, 0, true), (0, 2, true)] {
+            let mut substituted: GameState = serde_json::from_slice(&two_triggers).unwrap();
+            let effect = substituted.stack[from].inline_effect.clone();
+            let Some(mtg_kernel::effect::EffectOp::CreateStormCopies { binding }) = &effect else {
+                panic!("both Storm triggers have bound copy effects");
+            };
+            let other_contract = Some(binding.source_contract);
+            assert_ne!(
+                substituted.stack[into].v4.source_contract, other_contract,
+                "the recast is a distinct incarnation"
+            );
+            substituted.stack[into].inline_effect = effect;
+            if replace_contract {
+                substituted.stack[into].v4.source_contract = other_contract;
+            }
+            let before = substituted.state_hash();
+            let priority = (
+                substituted.priority_player,
+                substituted.engine.priority_passes,
+                substituted.engine.priority_round,
+            );
+            assert!(engine::step(&mut substituted, Action::Pass)
+                .unwrap_err()
+                .contains("Storm trigger changed its exact producing cast binding"));
+            assert_eq!(substituted.state_hash(), before);
+            assert_eq!(
+                engine::advance_until_decision(&mut substituted),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    source: freeze,
+                },
+            );
+            assert_eq!(
+                (
+                    substituted.priority_player,
+                    substituted.engine.priority_passes,
+                    substituted.engine.priority_round,
+                ),
+                priority,
+            );
+        }
+
+        let recast_id = state
+            .stack
+            .iter()
+            .find(|item| {
+                item.source == freeze && item.kind == mtg_kernel::state::StackItemKind::Spell
+            })
+            .unwrap()
+            .v4
+            .stack_item_id;
+        pass_until(&mut state, |state| {
+            zone(state, freeze) == Zone::Graveyard && state.stack.len() == 1
+        });
+        assert_eq!(state.players[0].library.len(), own_before - 12, "{bounce}");
+        assert_eq!(state.players[1].library.len(), other_before, "{bounce}");
+
         let saved = serde_json::to_vec(&state).unwrap();
         let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
-        let milled_before = state.players[1].graveyard.len();
-        let library_before = state.players[1].library.len();
+        let mut forged: GameState = serde_json::from_slice(&saved).unwrap();
+        let Some(mtg_kernel::effect::EffectOp::CreateStormCopies { binding }) =
+            forged.stack[0].inline_effect.as_mut()
+        else {
+            panic!("first Storm trigger has no bound copy effect");
+        };
+        binding.producing_stack_item = recast_id;
+        for _ in 0..4 {
+            match engine::advance_until_decision(&mut forged) {
+                Decision::CastSpellOrPass { .. } => act(&mut forged, Action::Pass),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ..
+                } => break,
+                other => panic!("forged producer reached {other:?}"),
+            }
+        }
+        assert!(matches!(
+            engine::advance_until_decision(&mut forged),
+            Decision::Halted { .. }
+        ));
+        assert_eq!(forged.players[1].library.len(), other_before, "{bounce}");
+
         for branch in [&mut state, &mut restored] {
-            settle_with(branch, |_, decision| match decision {
-                Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Player(P1)),
-                other => first_answer(other),
-            });
+            settle_first(branch);
             assert!(branch.stack.is_empty(), "{bounce}");
-            assert_eq!(zone(branch, freeze), Zone::Graveyard, "{bounce}");
-            // Second cast: 1 + 3 copies. First trigger: 1 copy. 5 x 3 cards.
+            assert_eq!(branch.players[0].library.len(), own_before - 12, "{bounce}");
             assert_eq!(
-                branch.players[1].graveyard.len(),
-                milled_before + 15,
+                branch.players[1].library.len(),
+                other_before - 3,
                 "{bounce}"
             );
-            assert_eq!(branch.players[1].library.len(), library_before - 15);
         }
         assert_eq!(state.state_hash(), restored.state_hash(), "{bounce}");
     }

@@ -98,7 +98,7 @@ fn v8_tensors_v1(
 }
 
 /// The FlatV9 decision, tensors and pairing of the session's decision.
-fn v9_tensors_v1(
+pub(crate) fn v9_tensors_v1(
     session: &FastActorSessionV1,
 ) -> Result<(FlatDecisionV9, NativeFlatDecisionTensorV2, Vec<i64>), FlatDecisionErrorV2> {
     let mut owned = OwnedV1::default();
@@ -252,6 +252,7 @@ fn sanitize_clears_exactly_the_flat_v9_fields() {
     let projection = &mut value["projection"];
     projection["creatures_attacked_this_turn"] = serde_json::json!(2);
     projection["poison_counters"] = serde_json::json!([1, 0]);
+    projection["ninja_emblems"] = serde_json::json!([1, 2]);
     projection["restricted_mana"] = serde_json::json!([[], []]);
     projection["public_shroud"] = serde_json::json!({"permanents": [], "players": [true, false]});
     let card = &mut projection["battlefield"][1][0];
@@ -607,9 +608,7 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
             .iter()
             .enumerate()
             .map(|(index, semantic)| {
-                serde_json::json!({"schema_version": 5, "selected_index": index,
-                    "stable_id": format!("legal-action-v5:v9-cube-{index}"),
-                    "display_text": null, "semantic": semantic})
+                crate::rl::make_legal_action_v5(index as u32, semantic.clone(), None).unwrap()
             })
             .collect();
         let value = serde_json::json!({
@@ -739,6 +738,9 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     assert_eq!(t.state[s + 31], 0.0);
     cases.push(value);
 
+    live_guards::kaito_emblem_cases(|session, label| cases.push(case(session, label).1));
+    live_guards::cauldron_cases(|session, label| cases.push(case(session, label).1));
+
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT") {
         std::fs::write(
             path,
@@ -752,3 +754,7 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
         .unwrap();
     }
 }
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "flat_v9_live_guard_tests.rs"]
+mod live_guards;

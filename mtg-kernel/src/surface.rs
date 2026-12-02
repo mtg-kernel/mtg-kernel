@@ -388,6 +388,11 @@ impl HarnessSurfaceV1 {
     }
 
     fn next_decision_inner(&mut self, state: &mut GameState) -> SurfaceDecision {
+        if self.blockers.is_some() {
+            if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
+                return SurfaceDecision::Decision(decision);
+            }
+        }
         loop {
             if let Some(sd) = self.next_blockers_subdecision() {
                 return sd;
@@ -530,8 +535,12 @@ impl HarnessSurfaceV1 {
     /// Applies the answer to the most recently returned [`SurfaceDecision`].
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
         // An interval that already crossed admits no answer: settled here,
-        // before the reshape records a block or finishes.
+        // before the reshape records a block or finishes, and before the
+        // Storm receipt check scans the stack.
         crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
+        if self.blockers.is_some() {
+            engine::validate_storm_cast_receipts_v1(state)?;
+        }
         match action {
             SurfaceAction::Action(a) => engine::step(state, a),
             SurfaceAction::DeclareBlockersForAttacker(blockers) => {
