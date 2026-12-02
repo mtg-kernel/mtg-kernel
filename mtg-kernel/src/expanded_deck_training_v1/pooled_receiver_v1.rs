@@ -351,7 +351,11 @@ impl ReceiverV1 {
         Ok(peer)
     }
 
-    fn read_loop_v1(self: &Arc<Self>, peer: &Arc<PeerSessionV1>, reader: &mut Box<dyn Read + Send>) {
+    fn read_loop_v1(
+        self: &Arc<Self>,
+        peer: &Arc<PeerSessionV1>,
+        reader: &mut Box<dyn Read + Send>,
+    ) {
         let end = loop {
             let frame = match read_frame_v1(reader, self.settings.record_bound_bytes) {
                 Ok(Some(frame)) => frame,
@@ -494,7 +498,9 @@ impl ReceiverV1 {
                         reason,
                     },
                 };
-                let outcome = remote.committer.submit_v1(&submission, None, None, entries)?;
+                let outcome = remote
+                    .committer
+                    .submit_v1(&submission, None, None, entries)?;
                 peer.forget_v1((batch, slot, generation));
                 self.note_decision_v1(&remote, outcome.decision);
                 Ok(())
@@ -518,9 +524,9 @@ impl ReceiverV1 {
     /// Ends `peer`'s lease at once so the slot is reissued.
     fn drop_lease_v1(&self, peer: &PeerSessionV1, batch: &RemoteBatchV1, key: (u64, u64, u64)) {
         peer.forget_v1(key);
-        batch.committer.with_table_v1(|table| {
-            table.expire_lease_v1(key.1 as usize, key.2, Instant::now())
-        });
+        batch
+            .committer
+            .with_table_v1(|table| table.expire_lease_v1(key.1 as usize, key.2, Instant::now()));
         self.changed.notify_all();
     }
 
@@ -557,9 +563,11 @@ impl ReceiverV1 {
             {
                 Some(ReservationV1::Ordinary(identity.decoded_length))
             } else {
-                state
-                    .pending_rts
-                    .push_back((Arc::clone(peer), Arc::clone(batch), identity.clone()));
+                state.pending_rts.push_back((
+                    Arc::clone(peer),
+                    Arc::clone(batch),
+                    identity.clone(),
+                ));
                 None
             }
         };
@@ -684,7 +692,11 @@ impl ReceiverV1 {
                     "e3 receiver: peer {} batch {} slot {}: {error}",
                     job.peer.name, job.identity.batch, job.identity.slot
                 );
-                let key = (job.identity.batch, job.identity.slot, job.identity.generation);
+                let key = (
+                    job.identity.batch,
+                    job.identity.slot,
+                    job.identity.generation,
+                );
                 self.drop_lease_v1(&job.peer, &job.batch, key);
             }
             self.release_v1(reservation);
@@ -758,9 +770,10 @@ impl ReceiverV1 {
                 ledger_sha256: identity.ledger_sha256.clone(),
             }),
         };
-        let outcome = batch
-            .committer
-            .submit_v1(&submission, Some(&job.body), trajectory, entries)?;
+        let outcome =
+            batch
+                .committer
+                .submit_v1(&submission, Some(&job.body), trajectory, entries)?;
         let key = (identity.batch, identity.slot, identity.generation);
         match &outcome.decision {
             IngestDecisionV1::Publish | IngestDecisionV1::AlreadyCommitted => {

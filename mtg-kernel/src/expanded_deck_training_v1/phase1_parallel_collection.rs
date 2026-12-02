@@ -393,6 +393,10 @@ pub(super) enum SlotPurposeV1 {
 /// cancels it from outside (a batch failed by a remote frame), and while `may_play` is false the
 /// workers lease no slot and only run cross-checks. `C` is a worker's own context (a
 /// [`CollectorV1`] in collection).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the runner's inputs, plus remote play's stop and local-play gate"
+)]
 pub(super) fn pooled_parallel_jobs_v1<C, T, F, I>(
     contexts: Vec<C>,
     job_count: usize,
@@ -824,16 +828,15 @@ pub(super) fn collect_parallel_v1(
                     encoder_refusal_voids: None,
                     output_directory: output_directory.clone(),
                 };
-                let batch =
-                    std::sync::Arc::new(super::pooled_receiver_v1::RemoteBatchV1::new_v1(
-                        std::sync::Arc::clone(committer),
-                        episodes.clone(),
-                        state_hash.clone(),
-                        max_non_natural_episode_fraction,
-                        command,
-                        trajectory_format,
-                        &record_envelope,
-                    )?);
+                let batch = std::sync::Arc::new(super::pooled_receiver_v1::RemoteBatchV1::new_v1(
+                    std::sync::Arc::clone(committer),
+                    episodes.clone(),
+                    state_hash.clone(),
+                    max_non_natural_episode_fraction,
+                    command,
+                    trajectory_format,
+                    &record_envelope,
+                )?);
                 let admitted = remote.receiver.open_batch_v1(&batch, &remote.peers)?;
                 Some((remote, batch, admitted))
             }
@@ -863,116 +866,116 @@ pub(super) fn collect_parallel_v1(
                 }
             }
             let played = pooled_parallel_jobs_v1(
-            contexts,
-            episodes.len(),
-            committer,
-            config.lease_term,
-            |collector, worker, index, generation, purpose| {
-                use super::pooled_ingest_v1::{
-                    IngestDecisionV1, SlotIdentityV1, SubmissionKindV1, SubmissionSourceV1,
-                    SubmissionV1,
-                };
-                let episode = &episodes[index];
-                eprintln!(
-                    "collect pooled episode {}/{} {}{}",
-                    index + 1,
-                    episodes.len(),
-                    episode.id,
-                    if purpose == SlotPurposeV1::CrossCheck {
-                        " (cross-check)"
-                    } else {
-                        ""
-                    }
-                );
-                let source = match purpose {
-                    SlotPurposeV1::Play => SubmissionSourceV1::Local { worker },
-                    SlotPurposeV1::CrossCheck => SubmissionSourceV1::CrossCheck { worker },
-                };
-                // A replay never adds to the ledger: the slot's entries arrived with its play.
-                let record_ledger = |entries: &[NonNaturalLedgerEntryV1]| {
-                    if purpose == SlotPurposeV1::Play {
-                        ledger
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .extend(entries.iter().cloned());
-                    }
-                };
-                let (trajectory, entries, _ex1_record) = match play_slot_v1(collector, &play, index)
-                {
-                    Ok(played) => played,
-                    Err((collection_error, entries)) => {
-                        record_ledger(&entries);
-                        // The failure is also external evidence; the batch fails as in-process.
-                        let fail = SubmissionV1 {
-                            slot: index,
-                            generation,
-                            source,
-                            kind: SubmissionKindV1::Fail {
-                                ledger_sha256: ledger_sha256(&entries),
-                                reason: collection_error.clone(),
-                            },
+                contexts,
+                episodes.len(),
+                committer,
+                config.lease_term,
+                |collector, worker, index, generation, purpose| {
+                    use super::pooled_ingest_v1::{
+                        IngestDecisionV1, SlotIdentityV1, SubmissionKindV1, SubmissionSourceV1,
+                        SubmissionV1,
+                    };
+                    let episode = &episodes[index];
+                    eprintln!(
+                        "collect pooled episode {}/{} {}{}",
+                        index + 1,
+                        episodes.len(),
+                        episode.id,
+                        if purpose == SlotPurposeV1::CrossCheck {
+                            " (cross-check)"
+                        } else {
+                            ""
+                        }
+                    );
+                    let source = match purpose {
+                        SlotPurposeV1::Play => SubmissionSourceV1::Local { worker },
+                        SlotPurposeV1::CrossCheck => SubmissionSourceV1::CrossCheck { worker },
+                    };
+                    // A replay never adds to the ledger: the slot's entries arrived with its play.
+                    let record_ledger = |entries: &[NonNaturalLedgerEntryV1]| {
+                        if purpose == SlotPurposeV1::Play {
+                            ledger
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .extend(entries.iter().cloned());
+                        }
+                    };
+                    let (trajectory, entries, _ex1_record) =
+                        match play_slot_v1(collector, &play, index) {
+                            Ok(played) => played,
+                            Err((collection_error, entries)) => {
+                                record_ledger(&entries);
+                                // The failure is also external evidence; the batch fails as in-process.
+                                let fail = SubmissionV1 {
+                                    slot: index,
+                                    generation,
+                                    source,
+                                    kind: SubmissionKindV1::Fail {
+                                        ledger_sha256: ledger_sha256(&entries),
+                                        reason: collection_error.clone(),
+                                    },
+                                };
+                                let _ = committer.submit_v1(&fail, None, None, Vec::new());
+                                return Err(collection_error);
+                            }
                         };
-                        let _ = committer.submit_v1(&fail, None, None, Vec::new());
-                        return Err(collection_error);
+                    record_ledger(&entries);
+                    let SealedSlotRecordV1 { bytes, uniform, .. } = seal_slot_record_v1(
+                        collector,
+                        &trajectory,
+                        index,
+                        trajectory_format,
+                        record_envelope,
+                    )?;
+                    let identity = SlotIdentityV1 {
+                        behavior_sha256: state_hash.clone(),
+                        payload_sha256: hex(&Sha256::digest(bytes.as_slice())),
+                        attempt: entries.len() as u32,
+                        ledger_sha256: ledger_sha256(&entries),
+                    };
+                    let submission = SubmissionV1 {
+                        slot: index,
+                        generation,
+                        source,
+                        kind: SubmissionKindV1::Record(identity),
+                    };
+                    let offered = (purpose == SlotPurposeV1::Play).then_some(trajectory);
+                    #[cfg(test)]
+                    let fault = (purpose == SlotPurposeV1::Play)
+                        .then(|| c4_fault_for_test_v1(episode.seed))
+                        .flatten();
+                    #[cfg(test)]
+                    let mut fault_failure = match fault {
+                        Some(kind) if kind.before_v1() => {
+                            kind.submit_v1(committer, &submission, &bytes)?
+                        }
+                        _ => None,
+                    };
+                    let outcome =
+                        committer.submit_v1(&submission, Some(&bytes), offered, Vec::new())?;
+                    #[cfg(test)]
+                    if let Some(kind) = fault.filter(|kind| !kind.before_v1()) {
+                        fault_failure = kind.submit_v1(committer, &submission, &bytes)?;
                     }
-                };
-                record_ledger(&entries);
-                let SealedSlotRecordV1 { bytes, uniform, .. } = seal_slot_record_v1(
-                    collector,
-                    &trajectory,
-                    index,
-                    trajectory_format,
-                    record_envelope,
-                )?;
-                let identity = SlotIdentityV1 {
-                    behavior_sha256: state_hash.clone(),
-                    payload_sha256: hex(&Sha256::digest(bytes.as_slice())),
-                    attempt: entries.len() as u32,
-                    ledger_sha256: ledger_sha256(&entries),
-                };
-                let submission = SubmissionV1 {
-                    slot: index,
-                    generation,
-                    source,
-                    kind: SubmissionKindV1::Record(identity),
-                };
-                let offered = (purpose == SlotPurposeV1::Play).then_some(trajectory);
-                #[cfg(test)]
-                let fault = (purpose == SlotPurposeV1::Play)
-                    .then(|| c4_fault_for_test_v1(episode.seed))
-                    .flatten();
-                #[cfg(test)]
-                let mut fault_failure = match fault {
-                    Some(kind) if kind.before_v1() => {
-                        kind.submit_v1(committer, &submission, &bytes)?
+                    #[cfg(test)]
+                    if let Some(reason) = fault_failure {
+                        return Err(reason);
                     }
-                    _ => None,
-                };
-                let outcome =
-                    committer.submit_v1(&submission, Some(&bytes), offered, Vec::new())?;
-                #[cfg(test)]
-                if let Some(kind) = fault.filter(|kind| !kind.before_v1()) {
-                    fault_failure = kind.submit_v1(committer, &submission, &bytes)?;
-                }
-                #[cfg(test)]
-                if let Some(reason) = fault_failure {
-                    return Err(reason);
-                }
-                match outcome.decision {
-                    IngestDecisionV1::Publish => Ok(Some((
-                        outcome.pin.ok_or("a published slot has its pin")?,
-                        None::<PinnedFileV1>,
-                        uniform,
-                    ))),
-                    IngestDecisionV1::AlreadyCommitted => Ok(None),
-                    // The batch already failed; the worker that failed it reports why.
-                    IngestDecisionV1::EvidenceOnly => Ok(None),
-                    other => Err(format!("slot {index}: {other:?}")),
-                }
-            },
-            trajectory_parse_ahead_v1::start_helper_v1,
-            &may_play,
-            &stop,
+                    match outcome.decision {
+                        IngestDecisionV1::Publish => Ok(Some((
+                            outcome.pin.ok_or("a published slot has its pin")?,
+                            None::<PinnedFileV1>,
+                            uniform,
+                        ))),
+                        IngestDecisionV1::AlreadyCommitted => Ok(None),
+                        // The batch already failed; the worker that failed it reports why.
+                        IngestDecisionV1::EvidenceOnly => Ok(None),
+                        other => Err(format!("slot {index}: {other:?}")),
+                    }
+                },
+                trajectory_parse_ahead_v1::start_helper_v1,
+                &may_play,
+                &stop,
             );
             if let Some((remote, batch, _)) = &remote {
                 remote.receiver.close_batch_v1(batch);
@@ -988,7 +991,11 @@ pub(super) fn collect_parallel_v1(
                 .into_iter()
                 .zip(local)
                 .map(|(pin, played)| {
-                    (pin, None::<PinnedFileV1>, played.and_then(|(_, _, uniform)| uniform))
+                    (
+                        pin,
+                        None::<PinnedFileV1>,
+                        played.and_then(|(_, _, uniform)| uniform),
+                    )
                 })
                 .collect();
             Ok((outputs, timings))

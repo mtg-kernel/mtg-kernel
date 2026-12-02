@@ -8,9 +8,7 @@
 use super::pooled_carrier_v1::{CarrierV1, ProcessCarrierV1};
 use super::pooled_commit_v1::BatchCommitterV1;
 use super::pooled_journal_v1::JournalV1;
-use super::pooled_receiver_v1::{
-    PeerSessionV1, ReceiverHooksV1, ReceiverSettingsV1, ReceiverV1,
-};
+use super::pooled_receiver_v1::{PeerSessionV1, ReceiverHooksV1, ReceiverSettingsV1, ReceiverV1};
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};

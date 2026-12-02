@@ -296,14 +296,20 @@ impl fmt::Display for FrameErrorV1 {
             }
             Self::BadMagic(magic) => write!(f, "invalid frame magic: {magic:02x?}"),
             Self::HeaderTooLarge(length) => {
-                write!(f, "header length {length} exceeds limit {MAX_HEADER_BYTES_V1}")
+                write!(
+                    f,
+                    "header length {length} exceeds limit {MAX_HEADER_BYTES_V1}"
+                )
             }
             Self::BodyTooLarge { length, limit } => {
                 write!(f, "body length {length} exceeds limit {limit}")
             }
             Self::BadHeader(reason) => write!(f, "invalid frame header: {reason}"),
             Self::LengthMismatch { declared, actual } => {
-                write!(f, "record declares {declared} wire bytes but the body has {actual}")
+                write!(
+                    f,
+                    "record declares {declared} wire bytes but the body has {actual}"
+                )
             }
             Self::Io(error) => write!(f, "frame I/O: {error}"),
         }
@@ -344,7 +350,8 @@ pub(crate) fn encode_frame_v1(
 ) -> Result<Vec<u8>, FrameErrorV1> {
     let body_length = body.len() as u64;
     validate_body_v1(header, body_length)?;
-    let json = serde_json::to_vec(header).map_err(|err| FrameErrorV1::BadHeader(err.to_string()))?;
+    let json =
+        serde_json::to_vec(header).map_err(|err| FrameErrorV1::BadHeader(err.to_string()))?;
     let header_length = u32::try_from(json.len()).unwrap_or(u32::MAX);
     if header_length > MAX_HEADER_BYTES_V1 {
         return Err(FrameErrorV1::HeaderTooLarge(header_length));
@@ -1025,7 +1032,10 @@ mod tests {
             (Rts, other, 7),
         ] {
             let frame = queue.pop_v1().unwrap();
-            assert_eq!((frame.class, frame.slot, frame.bytes), (class, slot, vec![byte]));
+            assert_eq!(
+                (frame.class, frame.slot, frame.bytes),
+                (class, slot, vec![byte])
+            );
         }
         assert!(queue.is_empty_v1());
         assert!(queue.pop_v1().is_none());

@@ -287,7 +287,10 @@ mod tests {
         let frames = sample_v1();
         let (end, mut bytes, recorded) = run_v1(&frames, &[RelayFaultV1::Pass, RelayFaultV1::Drop]);
         assert_eq!(end, RelayEndV1::SourceClosed);
-        assert_eq!(read_all_v1(bytes.clone()), [frames[0].clone(), frames[2].clone()]);
+        assert_eq!(
+            read_all_v1(bytes.clone()),
+            [frames[0].clone(), frames[2].clone()]
+        );
         assert_eq!(recorded, frames.to_vec());
         deliver_v1(&mut bytes, &recorded[1]).unwrap();
         assert_eq!(
@@ -313,7 +316,11 @@ mod tests {
         let frames = sample_v1();
         let (_, bytes, _) = run_v1(
             &frames,
-            &[RelayFaultV1::Reorder, RelayFaultV1::Pass, RelayFaultV1::Reorder],
+            &[
+                RelayFaultV1::Reorder,
+                RelayFaultV1::Pass,
+                RelayFaultV1::Reorder,
+            ],
         );
         assert_eq!(
             read_all_v1(bytes),
@@ -374,6 +381,8 @@ mod tests {
         }
         assert!(faults.contains(&RelayFaultV1::Reorder));
         assert!(faults.contains(&RelayFaultV1::Duplicate));
-        assert!(faults.iter().any(|fault| matches!(fault, RelayFaultV1::Delay(_))));
+        assert!(faults
+            .iter()
+            .any(|fault| matches!(fault, RelayFaultV1::Delay(_))));
     }
 }

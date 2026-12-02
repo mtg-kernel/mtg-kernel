@@ -22,8 +22,8 @@ use super::phase1_parallel_collection::{
     SlotPlayV1,
 };
 use super::pooled_frames_v1::{
-    encode_frame_v1, read_frame_v1, sha256_hex_v1, FrameHeaderV1, PayloadKindV1,
-    RecordIdentityV1, SendClassV1, SendQueueV1, WireCreditV1, FRAME_SCHEMA_V1,
+    encode_frame_v1, read_frame_v1, sha256_hex_v1, FrameHeaderV1, PayloadKindV1, RecordIdentityV1,
+    SendClassV1, SendQueueV1, WireCreditV1, FRAME_SCHEMA_V1,
 };
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
@@ -269,10 +269,7 @@ pub(crate) fn run_actor_v1(
     writer: &mut (impl Write + Send),
     workers: usize,
 ) -> Result<(), String> {
-    ensure(
-        (1..=64).contains(&workers),
-        "an actor runs 1 to 64 workers",
-    )?;
+    ensure((1..=64).contains(&workers), "an actor runs 1 to 64 workers")?;
     let build = own_build_v1()?;
     let hello = read_frame_v1(reader, CONTROL_BODY_LIMIT_V1)
         .map_err(|e| e.to_string())?
