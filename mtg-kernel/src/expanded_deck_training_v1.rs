@@ -142,6 +142,8 @@ pub use checkpoint_container_v1::CheckpointRecordFormatV1;
 use checkpoint_container_v1::{BorrowedParameterBitsV1, ParameterBitsRefV1};
 pub use line_b_teacher_packet_v1::{LineBGameSeedsV1, LineBTeacherOptionsV1};
 pub use record_envelope_v1::RecordEnvelopeV1;
+#[cfg(test)]
+pub(crate) use trajectory_parse_ahead_v1::{helper_test_plan_v1, offer_and_start_for_test_v1};
 pub(crate) use trajectory_parse_ahead_v1::{
     take_collection_fields_v1, CollectionTrajectoryFieldsV1,
 };

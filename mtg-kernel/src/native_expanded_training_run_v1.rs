@@ -1,6 +1,7 @@
 //! Resumable training with CPU V3 collection and an explicit update backend.
 //! This successor owns its checkpoints; it does not reinterpret legacy Stores.
 
+use crate::cpu_placement_v1::{self, RoleV1};
 use crate::durable_publication_v1::{capture_existing_publication_parent_v1, publish_new_bytes_v1};
 use crate::expanded_deck_training_v1::e_supported_teacher_v1::{
     continuation_identity as e_supported_continuation_identity_v1, ESupportedSlotV1,
@@ -1274,10 +1275,18 @@ fn reverify_validated_collection(
     if let Some(ledger) = collection_non_natural_ledger_pin(collection)? {
         verify_pin(&ledger)?;
     }
+    // Learner threads under CPU placement (L1 partition delta §3.2): each
+    // registers before any work.
+    let placement = cpu_placement_v1::child_v1(RoleV1::Learner);
     let checked: Vec<Result<(), String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = trajectories
             .iter()
-            .map(|trajectory| scope.spawn(move || verify_pin(trajectory)))
+            .map(|trajectory| {
+                scope.spawn(move || {
+                    let _placement = cpu_placement_v1::register_v1(placement);
+                    verify_pin(trajectory)
+                })
+            })
             .collect();
         handles
             .into_iter()
@@ -1417,6 +1426,9 @@ fn validate_collection_episodes_bounded_v1(
         batch_bytes,
     )?;
     let parsed_ahead = std::sync::atomic::AtomicUsize::new(0);
+    // Learner threads under CPU placement (L1 partition delta §3.2): each
+    // registers before any work.
+    let placement = cpu_placement_v1::child_v1(RoleV1::Learner);
     let saved: Vec<Result<CollectionTrajectoryFieldsV1, String>> = std::thread::scope(|scope| {
         let parsed_ahead = &parsed_ahead;
         let handles: Vec<_> = trajectories
@@ -1424,6 +1436,7 @@ fn validate_collection_episodes_bounded_v1(
             .zip(&admitted)
             .map(|(trajectory, admitted)| {
                 scope.spawn(move || -> Result<CollectionTrajectoryFieldsV1, String> {
+                    let _placement = cpu_placement_v1::register_v1(placement);
                     let bytes = read_pin_bounded_shared_v1(trajectory, ARTIFACT_CAP)?;
                     admitted.check_v1(&bytes)?;
                     match take_collection_fields_v1(&trajectory.sha256, &bytes) {
@@ -1980,9 +1993,14 @@ fn execute_collection_v1(command: ExpandedTrainingCommandV1, attempt: &Path) -> 
         matches!(command, ExpandedTrainingCommandV1::CollectParallel { .. }),
         "an external collector needs collection_workers above 1",
     )?;
-    let status = std::process::Command::new(program)
-        .arg(attempt.join("collect-command.json"))
-        .status()
+    // Under CPU placement the child is created while the placement lock is
+    // held, after the launching thread's placement is recorded, and is then
+    // waited for outside the lock (L1 partition delta §3.2: static collection
+    // endpoints).
+    let mut collector = std::process::Command::new(program);
+    collector.arg(attempt.join("collect-command.json"));
+    let status = cpu_placement_v1::spawn_child_v1(|| collector.spawn())
+        .and_then(|mut child| child.wait())
         .map_err(|error| format!("external collector: {error}"))?;
     check(status.success(), "external collector failed")?;
     check(
@@ -2053,9 +2071,21 @@ const LAGGED_COLLECTION_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// collector outlives its run or the run's lock.
 struct InFlightCollectionV1 {
     handle: Option<std::thread::JoinHandle<(Result<(), String>, f64)>>,
+    /// The batch's overlap under CPU placement (L1 partition delta §3.2).
+    /// Rust drops a value's fields after running its `Drop`, which joins, so
+    /// the overlap closes, and the solo placement returns, after the join.
+    placement: Option<cpu_placement_v1::OverlapGuardV1>,
 }
 
 impl InFlightCollectionV1 {
+    /// Closes the overlap once the update is committed: a collection that
+    /// still runs takes every granted CPU.
+    fn close_overlap_v1(&self) {
+        if let Some(placement) = &self.placement {
+            placement.close_v1();
+        }
+    }
+
     /// Waits for the collection: its outcome and its wall seconds.
     fn join_v1(mut self) -> (Result<(), String>, f64) {
         match self.handle.take() {
@@ -2138,17 +2168,43 @@ fn start_next_collection_v1(
     }
     let command = collection_command(config, index, behaviour, &episodes, attempt.join("collect"));
     publish(&attempt, "collect-command.json", &command)?;
-    let handle = std::thread::Builder::new()
-        .name("lagged-collection".into())
-        .stack_size(LAGGED_COLLECTION_STACK_BYTES)
-        .spawn(move || {
-            let started = Instant::now();
-            let result = execute_collection_v1(command, &attempt);
-            (result, started.elapsed().as_secs_f64())
-        })
-        .map_err(err)?;
+    // CPU placement (L1 partition delta §3.2): the batch's overlap opens just
+    // before its helper is spawned, and a failed spawn drops the guard here,
+    // which closes the overlap again. The helper registers as its first
+    // statement and closes the overlap when its collection returns.
+    let placement = cpu_placement_v1::open_overlap_v1(index);
+    let (helper, token) = placement
+        .as_ref()
+        .map(cpu_placement_v1::OverlapGuardV1::helper_v1)
+        .unzip();
+    #[cfg(test)]
+    let points = lag_points_for_test_v1::armed_v1(root);
+    #[cfg(test)]
+    let planned_failure =
+        lag_points_for_test_v1::hit_v1(&points, LagPointV1::HelperSpawn(index)).err();
+    #[cfg(not(test))]
+    let planned_failure: Option<String> = None;
+    let spawned = match planned_failure {
+        Some(failure) => Err(std::io::Error::other(failure)),
+        None => std::thread::Builder::new()
+            .name("lagged-collection".into())
+            .stack_size(LAGGED_COLLECTION_STACK_BYTES)
+            .spawn(move || {
+                let _placement = cpu_placement_v1::register_v1(helper);
+                let started = Instant::now();
+                let result = execute_collection_v1(command, &attempt);
+                #[cfg(test)]
+                let result = result.and_then(|()| {
+                    lag_points_for_test_v1::hit_v1(&points, LagPointV1::HelperCollected(index))
+                });
+                cpu_placement_v1::close_overlap_v1(token);
+                (result, started.elapsed().as_secs_f64())
+            }),
+    };
+    let handle = spawned.map_err(err)?;
     Ok(Some(InFlightCollectionV1 {
         handle: Some(handle),
+        placement,
     }))
 }
 
@@ -2179,6 +2235,22 @@ pub fn run_native_expanded_training_v1(
 
 /// The same resume and publication path with an optional single-host actor pool.
 pub fn run_with_persistent_workers_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    workers: Option<&mut PersistentWorkersV1>,
+) -> Result<Value, String> {
+    // CPU placement (L1 partition delta §3.2, run ownership): attaching is
+    // the run's first act and detaching its last, on every exit path. Without
+    // `--cpu-partition-v1` both do nothing.
+    let placement = cpu_placement_v1::attach_run_v1(workers.is_some(), &config.output_directory)?;
+    let result = run_attached_v1(config, max_new_iterations, workers);
+    match placement {
+        Some(run) => run.finish_v1(result),
+        None => result,
+    }
+}
+
+fn run_attached_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
     mut workers: Option<&mut PersistentWorkersV1>,
@@ -2258,6 +2330,9 @@ pub fn run_with_persistent_workers_v1(
         .map_err(err)?;
     lock.try_lock()
         .map_err(|e| format!("run already has an active writer or cannot lock: {e}"))?;
+    cpu_placement_v1::admitted_v1();
+    #[cfg(test)]
+    let points = lag_points_for_test_v1::armed_v1(root);
     // A converted (no-state-digest) run loads its initial source before the
     // plan, which records its validated effective identity and contract. An
     // unconverted run keeps its plan bytes and loads afterwards, as before.
@@ -2729,6 +2804,8 @@ pub fn run_with_persistent_workers_v1(
                     &history,
                 )?;
             }
+            #[cfg(test)]
+            lag_points_for_test_v1::hit_v1(&points, LagPointV1::UpdateStarting(index))?;
             let started = Instant::now();
             execute_with_staging_v1(update_command, None, staged_update)?;
             update_execution_seconds += started.elapsed().as_secs_f64();
@@ -2814,6 +2891,13 @@ pub fn run_with_persistent_workers_v1(
                 "available":sq["available"]});
         }
         receipts.push(publish(&directory, "complete.json", &receipt)?);
+        // CPU placement: the update is committed, so the next batch's
+        // collection, if it still runs, takes every granted CPU.
+        if let Some(flight) = &in_flight {
+            flight.close_overlap_v1();
+        }
+        #[cfg(test)]
+        lag_points_for_test_v1::hit_v1(&points, LagPointV1::Committed(index))?;
         let final_slot_to_commit_seconds = last_episode_finished
             .map(|finished| iteration_started.elapsed().as_secs_f64() - finished);
         if lag {
@@ -2851,6 +2935,11 @@ pub fn run_with_persistent_workers_v1(
         if let Some(seconds) = next_collection_seconds {
             // Wall time of the next batch's collection beside this update.
             line["scheduler_timing"]["next_collection_execution_seconds"] = json!(seconds);
+        }
+        if let Some(member) =
+            cpu_placement_v1::timing_member_v1(EXTERNAL_COLLECTOR_V1.get().is_some())
+        {
+            line["cpu_placement"] = member;
         }
         println!("{line}");
     }
@@ -2896,6 +2985,70 @@ pub fn run_with_persistent_workers_v1(
 
 pub mod follow_v1;
 
+/// Planned points in a lagged iteration, for the tests of CPU placement's
+/// endpoints and cleanup (L1 partition delta §3.2): the helper's spawn, the
+/// return of its collection, the update's start and the commit. A hook armed
+/// for a run's output directory runs at each point. An error it returns is a
+/// planned failure there; at `HelperSpawn` it stands for a failed spawn.
+#[cfg(test)]
+pub(crate) mod lag_points_for_test_v1 {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum LagPointV1 {
+        /// Just before the helper that collects batch `index` is spawned.
+        HelperSpawn(usize),
+        /// On the helper, once batch `index`'s collection has returned.
+        HelperCollected(usize),
+        /// On the run thread, just before update `index` executes.
+        UpdateStarting(usize),
+        /// On the run thread, once iteration `index` is committed.
+        Committed(usize),
+    }
+
+    pub(crate) type HookV1 = Arc<dyn Fn(LagPointV1) -> Result<(), String> + Send + Sync>;
+
+    static HOOK: Mutex<Option<(PathBuf, HookV1)>> = Mutex::new(None);
+    /// One armed hook at a time, across test threads.
+    static ARMED: Mutex<()> = Mutex::new(());
+
+    /// Runs `body` with `hook` armed for runs whose output is `root`.
+    pub(crate) fn with_lag_points_v1<R>(
+        root: &Path,
+        hook: impl Fn(LagPointV1) -> Result<(), String> + Send + Sync + 'static,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        struct DisarmV1;
+        impl Drop for DisarmV1 {
+            fn drop(&mut self) {
+                *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
+        let _armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        *HOOK.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((root.to_path_buf(), Arc::new(hook)));
+        let _disarm = DisarmV1;
+        body()
+    }
+
+    /// The hook armed for `root`, if any.
+    pub(crate) fn armed_v1(root: &Path) -> Option<HookV1> {
+        HOOK.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(armed, _)| armed == root)
+            .map(|(_, hook)| Arc::clone(hook))
+    }
+
+    pub(crate) fn hit_v1(hook: &Option<HookV1>, point: LagPointV1) -> Result<(), String> {
+        hook.as_ref().map_or(Ok(()), |hook| hook(point))
+    }
+}
+
+#[cfg(test)]
+use lag_points_for_test_v1::LagPointV1;
+
 #[cfg(test)]
 mod verified_pin_tests;
 
@@ -2904,6 +3057,7 @@ mod tests {
     use super::*;
 
     mod collection_policy_lag_tests;
+    mod cpu_placement_tests;
     mod follow_tests;
     /// The final state of `portable_math_run_trains_one_state_on_every_system_and_worker_count`,
     /// the same on every system. Native236 and CI39598628050 observe this CPU

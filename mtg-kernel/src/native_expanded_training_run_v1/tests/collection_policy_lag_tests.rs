@@ -4,13 +4,14 @@
 //! a stop at a declared update, and a crash at any publication.
 
 use super::*;
+use crate::cpu_placement_v1::test_support_v1::is_receipt_path_v1;
 use crate::durable_publication_v1::crash_points_for_test_v1::{
     with_crash_at_path_v1, with_crash_point_v1, CrashPointV1,
 };
 use crate::native_expanded_training_run_v1::follow_v1::check_continuation_v1;
 
 /// Documents that carry timing telemetry, or the digest of one.
-const TIMED: [&str; 5] = [
+pub(super) const TIMED: [&str; 5] = [
     "collection.json",
     "update.json",
     "update-input.json",
@@ -21,7 +22,7 @@ const TIMED: [&str; 5] = [
 /// `parallel_two_iteration_config_v1` (two games an iteration, each against
 /// the current policy, parallel collection and preparation, the CPU GAE loss)
 /// with `iterations` iterations, under `collection_policy_lag_v1`.
-fn lag_config_v1(label: &str, iterations: usize) -> NativeExpandedTrainingRunV1 {
+pub(super) fn lag_config_v1(label: &str, iterations: usize) -> NativeExpandedTrainingRunV1 {
     let mut config = parallel_two_iteration_config_v1(label);
     while config.iterations.len() < iterations {
         let index = config.iterations.len();
@@ -105,7 +106,7 @@ fn lag_update_command_v1(
 }
 
 /// A fresh output directory beside the config's own, named `name`.
-fn fresh_directory_v1(config: &NativeExpandedTrainingRunV1, name: &str) -> PathBuf {
+pub(super) fn fresh_directory_v1(config: &NativeExpandedTrainingRunV1, name: &str) -> PathBuf {
     let directory = config.output_directory.with_file_name(name);
     let _ = fs::remove_dir_all(&directory);
     directory
@@ -125,7 +126,7 @@ fn source_v1(result: &Value, index: usize) -> ExpandedModelSourceV1 {
 }
 
 /// Every iteration's after-state digest.
-fn after_states_v1(result: &Value) -> Vec<Value> {
+pub(super) fn after_states_v1(result: &Value) -> Vec<Value> {
     (0..result["completed_iterations"].as_u64().unwrap() as usize)
         .map(|index| iteration_update_v1(result, index)["after_state_sha256"].clone())
         .collect()
@@ -733,7 +734,15 @@ fn a_lag_run_stopped_at_an_update_resumes_to_the_uninterrupted_result_v1() {
 #[test]
 #[ignore = "slow: one crashed run and its resume per crash point; run before shipping a lag change"]
 fn a_lag_run_crashed_at_any_publication_resumes_to_the_uninterrupted_result_v1() {
-    let config = lag_config_v1("lag-crash-points", 3);
+    crash_sweep_v1("lag-crash-points");
+}
+
+/// The crash sweep above for a run labelled `label`, under whatever CPU
+/// placement the calling thread has installed (`cpu_placement_tests` runs it
+/// under each placement). Placement receipts are not publications: the sweep
+/// leaves them out.
+pub(super) fn crash_sweep_v1(label: &str) {
+    let config = lag_config_v1(label, 3);
     config.validate_v1().unwrap();
     let directory = config.output_directory.clone();
     let reference_directory = directory.with_file_name("uninterrupted");
@@ -747,7 +756,11 @@ fn a_lag_run_crashed_at_any_publication_resumes_to_the_uninterrupted_result_v1()
     assert_eq!(reference["complete"], true);
     assert_eq!(reference["actual_identity"]["adam_step"], 3);
     fs::rename(&directory, &reference_directory).unwrap();
-    let reference_files = files_under_v1(&reference_directory);
+    let reference_files: std::collections::BTreeMap<PathBuf, Vec<u8>> =
+        files_under_v1(&reference_directory)
+            .into_iter()
+            .filter(|(path, _)| !is_receipt_path_v1(path))
+            .collect();
     let published: Vec<PathBuf> = reference_files
         .keys()
         .filter(|path| path.file_name().unwrap() != "run.lock")
@@ -782,7 +795,7 @@ fn a_lag_run_crashed_at_any_publication_resumes_to_the_uninterrupted_result_v1()
             assert!(error.contains("injected crash"), "{case}: {error}");
             for (path, bytes) in files_under_v1(&directory) {
                 let name = path.file_name().unwrap().to_str().unwrap();
-                if name.starts_with('.') && name.contains(".stage") {
+                if (name.starts_with('.') && name.contains(".stage")) || is_receipt_path_v1(&path) {
                     continue;
                 }
                 let expected = reference_files

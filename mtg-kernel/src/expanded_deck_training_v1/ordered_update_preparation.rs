@@ -282,6 +282,9 @@ where
     )?;
     let next = AtomicUsize::new(0);
     let first_error = AtomicUsize::new(job_count);
+    // Learner threads under CPU placement (L1 partition delta §3.2): each
+    // registers before any work.
+    let placement = crate::cpu_placement_v1::child_v1(crate::cpu_placement_v1::RoleV1::Learner);
     thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut spawn_error = None;
@@ -294,6 +297,7 @@ where
                 .name(format!("expanded-preparation-{worker}"))
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn_scoped(scope, move || {
+                    let _placement = crate::cpu_placement_v1::register_v1(placement);
                     let mut state = state();
                     let mut values = Vec::new();
                     let mut busy = 0.0;

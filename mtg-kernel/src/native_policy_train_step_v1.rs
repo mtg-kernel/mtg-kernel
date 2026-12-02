@@ -4007,6 +4007,9 @@ fn fixed_partition_backward_gradients_dims_v1<D: NetDimsV1>(
         )
     } else {
         let partitions_per_worker = partition_count.div_ceil(worker_count);
+        // Learner threads under CPU placement (L1 partition delta §3.2): each
+        // registers before any work.
+        let placement = crate::cpu_placement_v1::child_v1(crate::cpu_placement_v1::RoleV1::Learner);
         thread::scope(|scope| {
             let mut jobs = Vec::with_capacity(worker_count);
             for (worker_index, chunk) in
@@ -4021,6 +4024,7 @@ fn fixed_partition_backward_gradients_dims_v1<D: NetDimsV1>(
                     thread::Builder::new()
                         .name(format!("native-fixed-backward-{worker_index}"))
                         .spawn_scoped(scope, move || {
+                            let _placement = crate::cpu_placement_v1::register_v1(placement);
                             // A worker outside the pinned MXCSR state fails
                             // each of its partitions without computing them.
                             if let Err(error) = mxcsr.verify_worker_v1() {
@@ -4244,6 +4248,9 @@ fn collect_parallel_packed_recomputes_v1(
         }
     }
     let chunk_size = tasks.len().div_ceil(worker_count);
+    // Learner threads under CPU placement (L1 partition delta §3.2): each
+    // registers before any work.
+    let placement = crate::cpu_placement_v1::child_v1(crate::cpu_placement_v1::RoleV1::Learner);
     Some(thread::scope(|scope| {
         let mut jobs = Vec::with_capacity(worker_count);
         for (worker_index, chunk) in tasks.chunks(chunk_size).enumerate() {
@@ -4256,6 +4263,7 @@ fn collect_parallel_packed_recomputes_v1(
                 thread::Builder::new()
                     .name(format!("native-packed-recompute-{worker_index}"))
                     .spawn_scoped(scope, move || {
+                        let _placement = crate::cpu_placement_v1::register_v1(placement);
                         recompute_packed_chunk_v1(
                             parameters,
                             config,

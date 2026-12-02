@@ -144,6 +144,9 @@ where
     )?;
     let next = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
+    // Collection threads under CPU placement (L1 partition delta §3.2): each
+    // registers before any work, with its creator's batch.
+    let placement = crate::cpu_placement_v1::child_v1(crate::cpu_placement_v1::RoleV1::Collection);
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(contexts.len());
         let mut failure = None;
@@ -156,6 +159,7 @@ where
                 .name(format!("expanded-collector-{worker}"))
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
+                    let _placement = crate::cpu_placement_v1::register_v1(placement);
                     // Policy forwards on this thread may use the exact GPU
                     // service when the run installed one (same bits).
                     #[cfg(feature = "gpu-exact-v1")]

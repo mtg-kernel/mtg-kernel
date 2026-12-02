@@ -21,6 +21,7 @@
 //! those bytes returns the same values; nothing is left for helpers to parse.
 
 use super::*;
+use crate::cpu_placement_v1::{self, HelperReservationV1, RegistrationV1, RoleV1};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -343,6 +344,11 @@ fn insert_locked_v1(
 /// Starts a helper thread for the queued parses, unless none are queued or
 /// enough helpers run. A collection worker with no game left calls this, so
 /// helpers take the cores the collection leaves idle.
+///
+/// Under CPU placement (L1 partition delta §3.2) the helper takes the
+/// starting collector's role, batch and run, reserved before the spawn, so
+/// that the run's detach waits for it. If the spawn fails, the dropped
+/// closure releases that reservation at once.
 pub(super) fn start_helper_v1() {
     let shared = shared_v1();
     {
@@ -352,12 +358,47 @@ pub(super) fn start_helper_v1() {
         }
         state.helpers += 1;
     }
+    let reservation = cpu_placement_v1::child_v1(RoleV1::Collection)
+        .map(cpu_placement_v1::ChildV1::reserve_helper_v1);
+    #[cfg(test)]
+    let spawned = if helper_spawn_fails_for_test_v1(reservation.as_ref()) {
+        drop(reservation);
+        Err(std::io::Error::other(
+            "planned parse-ahead helper spawn failure",
+        ))
+    } else {
+        thread::Builder::new()
+            .name("trajectory-parse-ahead".into())
+            .stack_size(PARSE_AHEAD_STACK_BYTES_V1)
+            .spawn(move || helper_v1(shared, reservation))
+    };
+    #[cfg(not(test))]
     let spawned = thread::Builder::new()
         .name("trajectory-parse-ahead".into())
         .stack_size(PARSE_AHEAD_STACK_BYTES_V1)
-        .spawn(move || helper_v1(shared));
+        .spawn(move || helper_v1(shared, reservation));
     if spawned.is_err() {
         lock_v1(shared).helpers -= 1;
+    }
+}
+
+/// A helper's exit, on return and on unwind: it deregisters from CPU
+/// placement, then gives back its place among the store's helpers, and
+/// releases its placement reservation as its very last act.
+struct HelperExitV1 {
+    shared: &'static ParseAheadV1,
+    registration: RegistrationV1,
+    reservation: Option<HelperReservationV1>,
+}
+
+impl Drop for HelperExitV1 {
+    fn drop(&mut self) {
+        self.registration.deregister_v1();
+        lock_v1(self.shared).helpers -= 1;
+        self.shared.changed.notify_all();
+        if let Some(reservation) = self.reservation.as_mut() {
+            reservation.release_v1();
+        }
     }
 }
 
@@ -378,8 +419,30 @@ impl Drop for ClaimV1 {
     }
 }
 
-fn helper_v1(shared: &'static ParseAheadV1) {
-    loop {
+fn helper_v1(shared: &'static ParseAheadV1, reservation: Option<HelperReservationV1>) {
+    #[cfg(test)]
+    hold_helper_for_test_v1(reservation.as_ref());
+    // First statement: register. A helper the generation check refuses
+    // registered nothing and leaves the store's queue untouched.
+    let exit = HelperExitV1 {
+        shared,
+        registration: cpu_placement_v1::register_v1(
+            reservation.as_ref().map(HelperReservationV1::child_v1),
+        ),
+        reservation,
+    };
+    if exit.registration.refused_v1() {
+        return;
+    }
+    #[cfg(test)]
+    if take_planned_v1(exit.reservation.as_ref(), |plan| {
+        &mut plan.panics_after_registering
+    }) {
+        panic!("planned parse-ahead helper panic");
+    }
+    // Before each claim from the process-wide queue: is the helper's run
+    // still the attached one? If not, it takes no more work.
+    while exit.registration.current_v1() {
         let claimed = lock_v1(shared).claim_v1();
         let Some((key, kind, bytes)) = claimed else {
             break;
@@ -398,7 +461,89 @@ fn helper_v1(shared: &'static ParseAheadV1) {
         drop(state);
         drop(claim);
     }
-    lock_v1(shared).helpers -= 1;
+}
+
+#[cfg(test)]
+static HELPER_TEST_PLAN_V1: Mutex<HelperTestPlanV1> = Mutex::new(HelperTestPlanV1 {
+    controller: 0,
+    hold: None,
+    fail_spawns: 0,
+    panics_after_registering: 0,
+});
+
+/// Test plans for the parse-ahead helpers that one placement controller's
+/// runs start (CPU placement tests): a gate each new helper waits at before
+/// its first statement, spawns that fail, and helpers that panic once
+/// registered. Other helpers ignore the plan.
+#[cfg(test)]
+pub(crate) struct HelperTestPlanV1 {
+    /// The controller the plan applies to (its address), or 0 for none.
+    pub(crate) controller: usize,
+    pub(crate) hold: Option<Arc<(Mutex<bool>, Condvar)>>,
+    pub(crate) fail_spawns: usize,
+    pub(crate) panics_after_registering: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn helper_test_plan_v1() -> MutexGuard<'static, HelperTestPlanV1> {
+    HELPER_TEST_PLAN_V1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether the plan applies to a helper with this reservation.
+#[cfg(test)]
+fn planned_for_v1(plan: &HelperTestPlanV1, reservation: Option<&HelperReservationV1>) -> bool {
+    reservation.is_some_and(|reservation| {
+        plan.controller != 0 && reservation.controller_address_v1() == plan.controller
+    })
+}
+
+/// Takes one planned event from a counter of the plan, for a helper the
+/// plan applies to.
+#[cfg(test)]
+fn take_planned_v1(
+    reservation: Option<&HelperReservationV1>,
+    counter: impl FnOnce(&mut HelperTestPlanV1) -> &mut usize,
+) -> bool {
+    let mut plan = helper_test_plan_v1();
+    if !planned_for_v1(&plan, reservation) {
+        return false;
+    }
+    let count = counter(&mut plan);
+    let planned = *count > 0;
+    *count = count.saturating_sub(1);
+    planned
+}
+
+#[cfg(test)]
+fn helper_spawn_fails_for_test_v1(reservation: Option<&HelperReservationV1>) -> bool {
+    take_planned_v1(reservation, |plan| &mut plan.fail_spawns)
+}
+
+#[cfg(test)]
+fn hold_helper_for_test_v1(reservation: Option<&HelperReservationV1>) {
+    let gate = {
+        let plan = helper_test_plan_v1();
+        planned_for_v1(&plan, reservation)
+            .then(|| plan.hold.clone())
+            .flatten()
+    };
+    if let Some(gate) = gate {
+        let (open, opened) = &*gate;
+        let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*open {
+            open = opened.wait(open).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Queues `bytes` under `sha256` and starts a helper from the calling
+/// thread, as an idle collection worker does.
+#[cfg(test)]
+pub(crate) fn offer_and_start_for_test_v1(sha256: &str, bytes: Vec<u8>) {
+    offer_v1(sha256, bytes);
+    start_helper_v1();
 }
 
 /// The parse of exactly `bytes`, if it was parsed ahead; waits while it is

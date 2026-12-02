@@ -56,7 +56,9 @@ fn run() -> Result<(), String> {
         "usage: native_expanded_training_run_v1 CONFIG.json [--max-new-iterations N] ",
         "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] [--collect-external PROGRAM] [--persistent-actors ACTORS PREPARERS] ",
-        "| CONFIG.json --follow SPOOL [--follow-driver-lock] [--persistent-actors ACTORS PREPARERS]"
+        "[--cpu-partition-v1 PLACEMENT.json] ",
+        "| CONFIG.json --follow SPOOL [--follow-driver-lock] [--persistent-actors ACTORS PREPARERS] ",
+        "[--cpu-partition-v1 PLACEMENT.json]"
     );
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or(usage)?);
@@ -70,6 +72,7 @@ fn run() -> Result<(), String> {
     let mut follow: Option<PathBuf> = None;
     let mut follow_driver_lock = false;
     let mut persistent = None;
+    let mut cpu_partition: Option<PathBuf> = None;
     let number = |value: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
         value
             .ok_or(format!("missing {what}"))?
@@ -116,6 +119,9 @@ fn run() -> Result<(), String> {
                 follow = Some(PathBuf::from(text(args.next(), "spool directory")?));
             }
             Some("--follow-driver-lock") if !follow_driver_lock => follow_driver_lock = true,
+            Some("--cpu-partition-v1") if cpu_partition.is_none() => {
+                cpu_partition = Some(PathBuf::from(text(args.next(), "cpu placement file")?));
+            }
             _ => return Err(format!("unknown option; {usage}")),
         }
     }
@@ -147,6 +153,16 @@ fn run() -> Result<(), String> {
             "--gpu-exact-kernels and --gpu-exact-wait need --gpu-exact-inference or --gpu-exact-learner"
                 .into(),
         );
+    }
+    // CPU placement (`cpu_placement_v1`) changes timing only: an execution
+    // option outside the run identity, for the ordinary entry (with or
+    // without --follow), installed before anything else is read. Persistent
+    // workers' placement is a later milestone.
+    if let Some(placement) = &cpu_partition {
+        if persistent.is_some() {
+            return Err("--cpu-partition-v1 is not available with --persistent-actors".into());
+        }
+        mtg_kernel::cpu_placement_v1::install_v1(placement)?;
     }
     // Zero: eager batching (every queued request, no extra wait).
     let gpu_latency_us = gpu_latency_us.unwrap_or(0);
