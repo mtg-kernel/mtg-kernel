@@ -1485,7 +1485,10 @@ fn swift_crew_manifest_v1(actor: PlayerId, card: &str, remove: bool) -> RunV1 {
 /// gains Ballista's activated abilities. The opponent removes that counter
 /// to have the manifest deal 1 damage to the actor; the ability waits on the
 /// stack with the face-down incarnation as its source and the Cauldron's
-/// grant as its provenance while the actor, the non-looker, decides.
+/// grant as its provenance while the actor, the non-looker, decides. The
+/// cost removed the manifest's only counter, so the grant has ended while
+/// the ping waits, and the ping resolves from its record and deals its
+/// damage: B41's historical authority, reached naturally.
 fn cauldron_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
     let opponent = actor.opponent();
     let (mut state, manifested) = manifested_state_v1(actor, card);
@@ -1526,11 +1529,31 @@ fn cauldron_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
     run.pass_until("Ballista's granted ping on offer", |menu| {
         menu.iter().any(granted)
     });
+    assert_eq!(
+        run.state().objects.get(manifested).counters.plus1_plus1,
+        1,
+        "the Cauldron's counter is the manifest's only one"
+    );
     run.take("remove the counter to ping", granted);
     run.take("ping the actor", player_target_v1(actor));
     let record = face_down_record_on_top_v1(&run, manifested);
     assert!(!record.v4.cauldron_grant.is_empty(), "{}", run.text());
+    // The ping's cost removed the manifest's only counter, so the grant has
+    // ended while the ping waits: B41's historical authority, reached
+    // naturally. The ping must resolve from its record and deal its damage.
+    assert_eq!(run.state().objects.get(manifested).counters.plus1_plus1, 0);
+    assert!(
+        crate::standard_cards_v1::cauldron_granted_abilities(run.state(), manifested).is_empty(),
+        "the host no longer has the granted ability"
+    );
+    let life = run.state().players[actor.index()].life;
     run.settle(|_, _| None);
+    assert_eq!(
+        run.state().players[actor.index()].life,
+        life - 1,
+        "the ping resolved from its record and dealt its 1 damage\n{}",
+        run.text()
+    );
     run
 }
 
