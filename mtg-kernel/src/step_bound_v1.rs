@@ -525,8 +525,45 @@ pub(crate) trait DeferCrossingV1 {
 
 impl DeferCrossingV1 for ChargeV1 {
     #[inline]
+    #[cfg_attr(test, track_caller)]
     fn defer_crossing_v1(self) {
+        #[cfg(test)]
+        if self.is_err() {
+            deferred_sites_v1::note(std::panic::Location::caller());
+        }
         let _latched = self;
+    }
+}
+
+/// The deferral sites that deferred an actual crossing on this thread
+/// (tests only): a crossing sweep that passes through such a site shows that
+/// no work followed the crossing there, so the sites a sweep reaches are the
+/// demonstrated ones.
+#[cfg(test)]
+#[allow(dead_code)] // Its users are feature-gated sweeps.
+pub(crate) mod deferred_sites_v1 {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::panic::Location;
+
+    thread_local! {
+        static SITES: RefCell<BTreeSet<(&'static str, u32)>> = const { RefCell::new(BTreeSet::new()) };
+    }
+
+    pub(super) fn note(at: &'static Location<'static>) {
+        SITES.with(|sites| {
+            sites.borrow_mut().insert((at.file(), at.line()));
+        });
+    }
+
+    /// The sites since the last take, as `file:line`, and clears them.
+    pub(crate) fn take() -> Vec<String> {
+        SITES.with(|sites| {
+            std::mem::take(&mut *sites.borrow_mut())
+                .into_iter()
+                .map(|(file, line)| format!("{file}:{line}"))
+                .collect()
+        })
     }
 }
 
@@ -610,6 +647,17 @@ impl StopV1 {
         }
     }
 
+    /// For a native routine that only returns `String` errors: the crossing,
+    /// latched in the interval's meter, refuses with
+    /// [`RECONSTRUCTION_CROSSED_V1`] (final: no caller retries it), and the
+    /// enclosing boundary settles it; a refusal stays itself.
+    pub(crate) fn into_native_v1(self) -> String {
+        match self {
+            Self::Crossed(_crossed) => RECONSTRUCTION_CROSSED_V1.into(),
+            Self::Refused(refusal) => refusal,
+        }
+    }
+
     /// The crossing as an error to propagate with `?`; a plain refusal is
     /// left to the caller, which handles it after this returns `Ok`.
     pub(crate) fn into_crossing_v1(self) -> ChargeV1 {
@@ -648,6 +696,339 @@ pub(crate) fn classify_refusal_v1(state: &GameState, refusal: String) -> StopV1 
     }
 }
 
+/// **Saved-state validation frames.** A validation reads a world through a
+/// shared borrow. Some validations rebuild a saved operation on a world
+/// restored from its saved input (a reconstruction: a Drake enclosing
+/// operation, a Panda operation, a Time Stop journal operation). A restored
+/// world starts with an empty budget, so that work used to run uncounted.
+///
+/// A metered entry ([`validate_metered_v1`]) opens a frame for the world it
+/// validates: at the driver's and the step's validation boundaries and on
+/// each engine path that validates a world it is changing. Each
+/// reconstruction of that world starts from the frame's meter
+/// ([`reconstruction_v1`]) and reports its meter back on every outcome
+/// ([`ReconstructionV1::finish`]). A crossing inside one is settled there,
+/// with the source of the item that reconstruction was processing (an
+/// earlier halt or natural result keeps its precedence), and every later
+/// reconstruction under the frame refuses at once. When the validation
+/// returns, the frame's meter is the world's budget, and a crossing returns
+/// [`StopV1::Crossed`] for the entry's boundary to settle.
+///
+/// A reconstruction of a world with no frame (a read-only consumer outside
+/// a driver call, such as an observation or an export) runs on its own
+/// budget, as before. Frames are keyed by the validated world's address: the
+/// validation borrows the world, so it cannot move or change while its frame
+/// is open, and the address is only compared, never read through. A
+/// reconstruction that validates the world it is rebuilding (a Time Stop
+/// disposal checks the Drake history it replays) opens its own frame where
+/// it changes that world, so its work flows into the enclosing frame.
+#[derive(Clone, Copy)]
+struct ValidationFrameV1 {
+    world: *const GameState,
+    meter: crate::event_history_v1::StepBudgetV1,
+}
+
+thread_local! {
+    static VALIDATION_FRAMES_V1: std::cell::RefCell<Vec<ValidationFrameV1>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn frame_meter_v1(state: &GameState) -> Option<crate::event_history_v1::StepBudgetV1> {
+    let world = std::ptr::from_ref(state);
+    VALIDATION_FRAMES_V1.with(|frames| {
+        frames
+            .borrow()
+            .iter()
+            .rev()
+            .find(|frame| std::ptr::eq(frame.world, world))
+            .map(|frame| frame.meter)
+    })
+}
+
+fn set_frame_meter_v1(state: &GameState, meter: crate::event_history_v1::StepBudgetV1) {
+    let world = std::ptr::from_ref(state);
+    VALIDATION_FRAMES_V1.with(|frames| {
+        if let Some(frame) = frames
+            .borrow_mut()
+            .iter_mut()
+            .rev()
+            .find(|frame| std::ptr::eq(frame.world, world))
+        {
+            frame.meter = meter;
+        }
+    });
+}
+
+/// Whether a frame meters validations of `state`: its reconstructions are
+/// charged to that interval, so they must run whatever any process-local
+/// memo holds (the Drake memos are not consulted).
+pub(crate) fn validation_metered_v1(state: &GameState) -> bool {
+    frame_meter_v1(state).is_some()
+}
+
+/// Runs `validate` on `state` with every reconstruction it runs charged to
+/// `state`'s interval (see [`ValidationFrameV1`]). An interval that already
+/// crossed runs nothing. The work counts on every outcome: a refusal keeps
+/// its charges, and a crossing (here or in a reconstruction) returns
+/// [`StopV1::Crossed`] with the meter on `state`, for the caller to settle.
+pub(crate) fn validate_metered_v1<T>(
+    state: &mut GameState,
+    validate: impl FnOnce(&GameState) -> Result<T, String>,
+) -> Result<T, StopV1> {
+    crossed_v1(state)?;
+    let mut meter = state.engine.event_history.step_budget_v1();
+    let result = validate_with_meter_v1(state, &mut meter, validate);
+    state.engine.event_history.set_step_budget_v1(meter);
+    match result {
+        Ok(value) => crossed_v1(state).map(|()| value).map_err(StopV1::Crossed),
+        Err(refusal) => Err(classify_refusal_v1(state, refusal)),
+    }
+}
+
+/// [`validate_metered_v1`] for a world that is not itself the interval's
+/// owner (a saved original a replay validates before staging it): the
+/// frame starts from `meter` and its reconstructions report to `meter`.
+/// Returns the validation's own result; the caller reads the crossing from
+/// `meter` (a crossing refuses with [`RECONSTRUCTION_CROSSED_V1`]).
+pub(crate) fn validate_with_meter_v1<T>(
+    world: &GameState,
+    meter: &mut crate::event_history_v1::StepBudgetV1,
+    validate: impl FnOnce(&GameState) -> Result<T, String>,
+) -> Result<T, String> {
+    #[cfg(test)]
+    if FRAMES_OFF_V1.with(std::cell::Cell::get) {
+        return validate(world);
+    }
+    if budget_crossed_v1(*meter).is_err() {
+        return Err(RECONSTRUCTION_CROSSED_V1.into());
+    }
+    struct Close;
+    impl Drop for Close {
+        fn drop(&mut self) {
+            VALIDATION_FRAMES_V1.with(|frames| {
+                frames.borrow_mut().pop();
+            });
+        }
+    }
+    VALIDATION_FRAMES_V1.with(|frames| {
+        frames.borrow_mut().push(ValidationFrameV1 {
+            world: std::ptr::from_ref(world),
+            meter: *meter,
+        });
+    });
+    let close = Close;
+    let result = validate(world);
+    if let Some(frame) = VALIDATION_FRAMES_V1.with(|frames| frames.borrow().last().copied()) {
+        *meter = frame.meter;
+    }
+    drop(close);
+    result
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRAMES_OFF_V1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with no validation frame opened on this thread (tests only):
+/// reconstructions run on their own budgets and the Drake memos are
+/// consulted, as before validations were metered. For cost comparisons.
+#[cfg(test)]
+#[allow(dead_code)] // Its user is a feature-gated measurement.
+pub(crate) fn without_validation_frames_v1<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FRAMES_OFF_V1.with(|off| off.set(self.0));
+        }
+    }
+    let _restore = Restore(FRAMES_OFF_V1.with(|off| off.replace(true)));
+    f()
+}
+
+/// The refusal a validation returns when a reconstruction crossed: final
+/// (no caller retries it under another digest or order), and its metered
+/// entry turns it into the crossing.
+pub(crate) const RECONSTRUCTION_CROSSED_V1: &str =
+    crate::linked_aura_operation_v1::VALIDATION_EXHAUSTED_V1;
+
+/// A reconstruction of a validated world's saved input, metered when a
+/// frame meters that world.
+#[must_use = "a reconstruction reports its work on every outcome"]
+pub(crate) struct ReconstructionV1 {
+    metered: bool,
+}
+
+/// Starts a reconstruction of `state`'s saved input on `replay`, a world
+/// restored from it: with a frame for `state`, `replay` starts from the
+/// frame's meter. Refuses at once (nothing runs) when that interval already
+/// crossed.
+#[cfg_attr(test, track_caller)]
+pub(crate) fn reconstruction_v1(
+    state: &GameState,
+    replay: &mut GameState,
+) -> Result<ReconstructionV1, String> {
+    let Some(meter) = frame_meter_v1(state) else {
+        #[cfg(test)]
+        unmetered_reconstructions_v1::note(std::panic::Location::caller());
+        return Ok(ReconstructionV1 { metered: false });
+    };
+    if budget_crossed_v1(meter).is_err() {
+        return Err(RECONSTRUCTION_CROSSED_V1.into());
+    }
+    replay.engine.event_history.set_step_budget_v1(meter);
+    Ok(ReconstructionV1 { metered: true })
+}
+
+/// [`reconstruction_v1`] for a replay that takes its meter separately: the
+/// meter it starts from (`None` when unmetered).
+#[cfg_attr(test, track_caller)]
+pub(crate) fn reconstruction_meter_v1(
+    state: &GameState,
+) -> Result<
+    (
+        ReconstructionV1,
+        Option<crate::event_history_v1::StepBudgetV1>,
+    ),
+    String,
+> {
+    let Some(meter) = frame_meter_v1(state) else {
+        #[cfg(test)]
+        unmetered_reconstructions_v1::note(std::panic::Location::caller());
+        return Ok((ReconstructionV1 { metered: false }, None));
+    };
+    if budget_crossed_v1(meter).is_err() {
+        return Err(RECONSTRUCTION_CROSSED_V1.into());
+    }
+    Ok((ReconstructionV1 { metered: true }, Some(meter)))
+}
+
+impl ReconstructionV1 {
+    /// Whether this reconstruction is charged to a frame.
+    pub(crate) fn metered(&self) -> bool {
+        self.metered
+    }
+
+    /// Reports `replay`'s work to the frame of `state`, on every outcome.
+    /// Refuses with [`RECONSTRUCTION_CROSSED_V1`] when the interval crossed,
+    /// before the caller compares or reads anything the replay produced.
+    pub(crate) fn finish(self, state: &GameState, replay: &GameState) -> Result<(), String> {
+        self.finish_meter(
+            state,
+            replay.engine.event_history.step_budget_v1(),
+            Some(replay),
+        )
+    }
+
+    /// [`Self::finish`] for a replay of a saved operation of `source` (a
+    /// resolving ability or spell): a crossing inside it settles with that
+    /// source, which the restored world may no longer show on its stack.
+    pub(crate) fn finish_for(
+        self,
+        state: &GameState,
+        replay: &GameState,
+        source: ObjectId,
+    ) -> Result<(), String> {
+        self.settle_into_frame(
+            state,
+            replay.engine.event_history.step_budget_v1(),
+            Some(source),
+            Some(replay),
+        )
+    }
+
+    /// [`Self::finish`] with the meter the replay reported, and the world it
+    /// left (absent when the replay refused and dropped it).
+    pub(crate) fn finish_meter(
+        self,
+        state: &GameState,
+        meter: crate::event_history_v1::StepBudgetV1,
+        replay: Option<&GameState>,
+    ) -> Result<(), String> {
+        self.settle_into_frame(state, meter, None, replay)
+    }
+
+    fn settle_into_frame(
+        self,
+        state: &GameState,
+        mut meter: crate::event_history_v1::StepBudgetV1,
+        operation_source: Option<ObjectId>,
+        replay: Option<&GameState>,
+    ) -> Result<(), String> {
+        if !self.metered {
+            return Ok(());
+        }
+        let crossed = budget_crossed_v1(meter).is_err();
+        // Settle a crossing the replay itself did not: the saved operation's
+        // source, else the item the replay was processing, unless an earlier
+        // halt of the interval (carried in the meter) or the validated
+        // world's natural result keeps precedence.
+        if crossed
+            && meter.halt_source.is_none()
+            && meter.halt_before_overrun.is_none()
+            && crate::engine::check_game_over(state).is_none()
+        {
+            meter.halt_source = Some(
+                operation_source
+                    .or_else(|| replay.and_then(halt_source))
+                    .unwrap_or(ObjectId(0)),
+            );
+        }
+        set_frame_meter_v1(state, meter);
+        if crossed {
+            Err(RECONSTRUCTION_CROSSED_V1.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Reconstructions that ran on their own budget inside a driver or step call
+/// (tests only): the call site of each, so a sweep names any validation path
+/// a metered entry does not cover yet.
+#[cfg(test)]
+pub(crate) mod unmetered_reconstructions_v1 {
+    use std::cell::{Cell, RefCell};
+    use std::panic::Location;
+
+    thread_local! {
+        static METERED_CALLS: Cell<u32> = const { Cell::new(0) };
+        static UNMETERED: RefCell<Vec<&'static Location<'static>>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    /// Marks a driver or step call for its duration (dropped on return).
+    pub(crate) struct CallV1(());
+
+    impl Drop for CallV1 {
+        fn drop(&mut self) {
+            METERED_CALLS.with(|calls| calls.set(calls.get() - 1));
+        }
+    }
+
+    pub(crate) fn enter() -> CallV1 {
+        METERED_CALLS.with(|calls| calls.set(calls.get() + 1));
+        CallV1(())
+    }
+
+    pub(super) fn note(at: &'static Location<'static>) {
+        if METERED_CALLS.with(Cell::get) > 0 {
+            UNMETERED.with(|unmetered| unmetered.borrow_mut().push(at));
+        }
+    }
+
+    /// The call sites since the last take, as `file:line`, and clears them.
+    #[allow(dead_code)] // Its users are feature-gated fixtures.
+    pub(crate) fn take() -> Vec<String> {
+        UNMETERED.with(|unmetered| {
+            std::mem::take(&mut *unmetered.borrow_mut())
+                .into_iter()
+                .map(|at| format!("{}:{}", at.file(), at.line()))
+                .collect()
+        })
+    }
+}
+
 /// Err once any charge of this interval crossed the bound. Called directly
 /// after work this path cannot meter itself (a native routine it invokes).
 #[inline]
@@ -657,6 +1038,25 @@ pub(crate) fn crossed_v1(state: &GameState) -> Result<(), BoundCrossedV1> {
     } else {
         Ok(())
     }
+}
+
+/// An answer's entry: an interval an earlier charge already carried past
+/// the bound admits no answer. Settles it and refuses before any clone,
+/// validation, menu or dispatch (`engine::step` and both surfaces' `apply`).
+pub(crate) fn refuse_crossed_entry_v1(state: &mut GameState) -> Result<(), String> {
+    if let Err(crossed) = crossed_v1(state) {
+        crossed.settle(state);
+        return Err("the decision driver's interval already crossed its work bound".into());
+    }
+    Ok(())
+}
+
+/// [`crossed_v1`] for a native routine that only returns `String` errors:
+/// the crossing refuses with [`RECONSTRUCTION_CROSSED_V1`], latched in the
+/// meter for the enclosing boundary to settle.
+#[inline]
+pub(crate) fn crossed_native_v1(state: &GameState) -> Result<(), String> {
+    crossed_v1(state).map_err(|_crossed| RECONSTRUCTION_CROSSED_V1.into())
 }
 
 /// Err when a budget (of a world not yet staged) already crossed.
@@ -721,6 +1121,8 @@ pub(crate) fn drive<T: BoundHaltV1>(
     state: &mut GameState,
     run: impl FnOnce(&mut GameState) -> T,
 ) -> T {
+    #[cfg(test)]
+    let _call = unmetered_reconstructions_v1::enter();
     let decision = match bound_terminal(state) {
         Some(terminal) => terminal,
         None => {
@@ -1230,6 +1632,12 @@ pub(crate) mod sweep_v1 {
                 break;
             }
         }
+        // The deferral sites this sweep made defer a crossing (shown with
+        // `--nocapture`): the sweep's verdict covers each of them.
+        println!(
+            "deferred_sites_v1 {}",
+            super::deferred_sites_v1::take().join(" ")
+        );
         (swept, late)
     }
 }
@@ -1412,6 +1820,135 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A saved-state validation's reconstruction is work of the validated
+    /// world's interval: it starts from the frame's meter, reports back on
+    /// every outcome, and a crossing inside it settles with the item it was
+    /// processing; every later reconstruction under the frame refuses at once.
+    #[test]
+    fn a_reconstruction_charges_its_frame_and_settles_with_its_own_source() {
+        use crate::state::{StackItem, StackItemKind};
+        let mut live = opening_state();
+        live.engine.event_history.take_step_budget_v1();
+        for _ in 0..3 {
+            live.engine.event_history.note_step_v1().defer_crossing_v1();
+        }
+        let rebuilt_source = ObjectId(41);
+        let mut saved = opening_state();
+        saved.stack.push(StackItem {
+            kind: StackItemKind::TriggeredAbility,
+            source: rebuilt_source,
+            controller: crate::ids::PlayerId::P0,
+            targets: Vec::new(),
+            is_copy: false,
+            inline_effect: None,
+            discarded: Vec::new(),
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            v4: crate::state::StackStateV4::default(),
+        });
+        let run = |live: &mut GameState, charges: u64| {
+            validate_metered_v1(live, |world| {
+                let mut replay = saved.clone();
+                let rebuild = reconstruction_v1(world, &mut replay)?;
+                assert!(rebuild.metered());
+                assert_eq!(steps_since_decision_v1(&replay), 3, "starts from the frame");
+                for _ in 0..charges {
+                    if replay.engine.event_history.note_step_v1().is_err() {
+                        break;
+                    }
+                }
+                rebuild.finish(world, &replay)?;
+                // A second reconstruction after a crossing refuses at once.
+                let mut again = saved.clone();
+                let second = reconstruction_v1(world, &mut again)?;
+                second.finish(world, &again)
+            })
+        };
+        // Below the bound: both reconstructions' work is on the live meter.
+        let mut below = live.clone();
+        assert!(with_bound_v1(10, || run(&mut below, 4)).is_ok());
+        assert_eq!(steps_since_decision_v1(&below), 7);
+        // Crossing inside the first: the meter stops there, with its source.
+        let mut crossed = live.clone();
+        let result = with_bound_v1(5, || run(&mut crossed, 4));
+        assert!(matches!(result, Err(StopV1::Crossed(_))), "{result:?}");
+        assert_eq!(steps_since_decision_v1(&crossed), 6);
+        let decision = with_bound_v1(5, || {
+            drive(&mut crossed, |_| Decision::GameOver { winner: None })
+        });
+        assert_eq!(
+            decision,
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source: rebuilt_source,
+            }
+        );
+        // Without a frame a reconstruction keeps its own budget.
+        let mut unframed = saved.clone();
+        let rebuild = reconstruction_v1(&live, &mut unframed).unwrap();
+        assert!(!rebuild.metered());
+        assert_eq!(steps_since_decision_v1(&unframed), 0);
+        rebuild.finish(&live, &unframed).unwrap();
+        assert_eq!(steps_since_decision_v1(&live), 3);
+    }
+
+    /// T17: when a crossing keeps an established natural result (the halt
+    /// field stays empty), the driver returns that terminal at once: no
+    /// battlefield scan for an unsupported donor follows the crossing. With
+    /// both libraries empty the first draw loses the game, and under the
+    /// historical rules the engine runs on after that state-based loss; every
+    /// charge of every interval of the game is made the crossing in turn.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_crossing_that_keeps_a_natural_result_scans_no_donor_after_it() {
+        let mut world = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 17);
+        // `None`: the game's first advance; else the answer to the decision.
+        let mut answer: Option<Action> = None;
+        let mut late = Vec::new();
+        let mut swept = 0u64;
+        let mut ended = false;
+        for _ in 0..64 {
+            let start = world.clone();
+            let run = |world: &mut GameState| {
+                if let Some(action) = &answer {
+                    let _ = engine::step(world, action.clone());
+                }
+                engine::advance_until_decision(world)
+            };
+            take_driver_counts_v1();
+            let decision = run(&mut world);
+            let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            for bound in 0..cost {
+                let mut branch = start.clone();
+                crate::full_text_v1::late_donor_scans_v1::take();
+                let result = with_bound_v1(bound, || run(&mut branch));
+                let scans = crate::full_text_v1::late_donor_scans_v1::take();
+                swept += 1;
+                if scans != 0 {
+                    late.push((bound, scans, result));
+                }
+            }
+            if matches!(decision, Decision::GameOver { .. }) {
+                ended = true;
+                break;
+            }
+            answer = Some(match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                other => panic!("unexpected decision {other:?}"),
+            });
+        }
+        assert!(ended, "a draw from an empty library ends the game");
+        assert!(swept > 10, "{swept}");
+        assert!(
+            late.is_empty(),
+            "(bound, late donor scans, result): {late:?}"
+        );
     }
 
     #[test]

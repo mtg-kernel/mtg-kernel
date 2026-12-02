@@ -370,6 +370,30 @@ fn donor_refusal_deferred(state: &GameState) -> bool {
         || !state.engine.graveyard_order_v1.is_empty()
 }
 
+/// Battlefield scans for an unsupported donor that ran after the interval
+/// crossed (tests only): the scan reads every permanent, so after a crossing
+/// it is work the step bound forbids, though it charges nothing.
+#[cfg(test)]
+pub(crate) mod late_donor_scans_v1 {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LATE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note(state: &crate::state::GameState) {
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            LATE.with(|late| late.set(late.get() + 1));
+        }
+    }
+
+    /// The late scans since the last take, and clears them.
+    #[allow(dead_code)] // Its users are Eternal fixtures.
+    pub(crate) fn take() -> u64 {
+        LATE.with(|late| late.replace(0))
+    }
+}
+
 /// Halt with the typed donor refusal when an unsupported donor is in place.
 /// Returns the halt when the game is halted by it, now or earlier, so that a
 /// caller can report it before any other decision or terminal.
@@ -389,6 +413,13 @@ pub(crate) fn donor_refusal(
     if donor_refusal_deferred(state) {
         return None;
     }
+    // After a crossing the latched terminal is the call's result: no scan of
+    // the battlefield for a donor follows it, at any site (`step_bound_v1`).
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return None;
+    }
+    #[cfg(test)]
+    late_donor_scans_v1::note(state);
     let host = refused_donor(state)?;
     let halt = (UnsupportedMechanic::FullTextDonorOutsideSetV1, host);
     Some(crate::step_bound_v1::establish_halt_v1(state, halt))

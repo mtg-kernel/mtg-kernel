@@ -483,3 +483,65 @@ fn genuine_automatic_creature_card_activation_pays_both_pips_and_preserves_nativ
         assert!(s.objects.get(skeleton).tapped);
     }
 }
+
+/// T17: the Courtyard's restricted mana. A crossing at its tap or at its
+/// mana stops the activation there, before either pool is touched: no debit
+/// without its credit, no restricted unit without its debit and no later
+/// charge (a crossing mana commit leaves its unit where the commit put it).
+/// Every charge of the activation's interval, made the crossing, ends the
+/// interval at that charge.
+#[test]
+fn step_bound_every_charge_of_a_restricted_mana_activation_ends_at_the_crossing_both_seats() {
+    use crate::step_bound_v1::{take_driver_counts_v1, with_bound_v1};
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut s = ready(actor);
+        let source = land(&mut s, actor, CreatureTypeV60::ALL[0]);
+        let action = Action::ActivateManaAbilityChoice(source, ManaColor::W);
+        let mut answered = s.clone();
+        take_driver_counts_v1();
+        engine::step(&mut answered, action.clone()).unwrap();
+        engine::advance_until_decision(&mut answered);
+        let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+        assert!(cost >= 2, "{cost}");
+        assert_eq!(
+            answered.players[actor.index()].restricted_mana_pool.0.len(),
+            1
+        );
+        let mut late = Vec::new();
+        for k in 1..=cost {
+            let mut branch = s.clone();
+            with_bound_v1(k - 1, || {
+                take_driver_counts_v1();
+                let _ = engine::step(&mut branch, action.clone());
+                engine::advance_until_decision(&mut branch);
+                let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                let seat = &branch.players[actor.index()];
+                let before = s.players[actor.index()].mana_pool;
+                let white = ManaColor::W.pool_index();
+                // At most the one white unit exists, in one of the pools,
+                // and no other color moved.
+                let credited = seat.mana_pool[white].checked_sub(before[white]);
+                let consistent = (0..6).all(|i| i == white || seat.mana_pool[i] == before[i])
+                    && credited.is_some_and(|credited| {
+                        usize::from(credited) + seat.restricted_mana_pool.0.len() <= 1
+                    });
+                if ended_at != k || !consistent {
+                    late.push((
+                        k,
+                        ended_at,
+                        seat.mana_pool,
+                        seat.restricted_mana_pool.0.len(),
+                    ));
+                }
+            });
+        }
+        println!(
+            "deferred_sites_v1 {}",
+            crate::step_bound_v1::deferred_sites_v1::take().join(" ")
+        );
+        assert!(
+            late.is_empty(),
+            "(crossing, ended at, pool, restricted units): {late:?}"
+        );
+    }
+}

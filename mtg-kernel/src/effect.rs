@@ -910,8 +910,8 @@ pub(crate) mod alesha_optional_v1 {
         }
         state.stack.insert(owner.position, owner.item.clone());
         let loaned = state.stack.clone();
-        let result =
-            validate_pending_effect_choice(state).and_then(|_| super::drive_resumable(state));
+        let result = validate_pending_effect_choice_metered_v1(state)
+            .and_then(|_| super::drive_resumable(state));
         let returned = std::mem::replace(&mut state.stack, owner.remaining_stack);
         if returned != loaned {
             return Err("Alesha stack loan changed before return".into());
@@ -4849,7 +4849,7 @@ pub fn resume_resumable_resolution(state: &mut GameState) -> Result<ResumablePro
             || requires_printed_optional_trigger_stage(state, pending)
             || perforating_artist_v1::requires_stage(pending)
     }) {
-        let validation = validate_pending_effect_choice(state);
+        let validation = validate_pending_effect_choice_metered_v1(state);
         #[cfg(test)]
         if let Err(error) = &validation {
             eprintln!("native_continuation::resume::required_choice_validation_rejected: {error}");
@@ -5063,7 +5063,7 @@ pub(crate) fn resume_owned_printed_optional(
 /// owns resumption, preserving the usual step/advance separation and making a
 /// snapshot taken immediately after the action deterministic too.
 pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Result<(), String> {
-    validate_pending_effect_choice(state)?;
+    validate_pending_effect_choice_metered_v1(state)?;
     if crystal_prevention_v1::is_choice(state) {
         return crystal_prevention_v1::answer(state, option_index);
     }
@@ -5342,7 +5342,7 @@ pub fn choose_resumable_option(state: &mut GameState, option_index: u16) -> Resu
 /// only N-1 picks. Validation precedes mutation, making stale, duplicate, or
 /// wrong-shape actions byte-for-byte nonmutating.
 pub fn choose_resumable_target(state: &mut GameState, target: Target) -> Result<(), String> {
-    validate_pending_effect_choice(state)?;
+    validate_pending_effect_choice_metered_v1(state)?;
     let fiend_artisan = state
         .engine
         .pending_effect
@@ -5467,7 +5467,7 @@ pub fn choose_resumable_target(state: &mut GameState, target: Target) -> Result<
 /// met. Winding Way's graveyard ordering has `min == max`, so its forced
 /// final card auto-completes and this action is never legal there.
 pub fn finish_resumable_target_selection(state: &mut GameState) -> Result<(), String> {
-    validate_pending_effect_choice(state)?;
+    validate_pending_effect_choice_metered_v1(state)?;
     let fiend_artisan = state
         .engine
         .pending_effect
@@ -5553,7 +5553,7 @@ pub fn finish_resumable_target_selection(state: &mut GameState) -> Result<(), St
 /// The next engine advance owns the accepted shuffle, keeping `step()` a
 /// pure continuation transition and making post-action snapshots stable.
 pub fn choose_resumable_boolean(state: &mut GameState, value: bool) -> Result<(), String> {
-    validate_pending_effect_choice(state)?;
+    validate_pending_effect_choice_metered_v1(state)?;
     let curator_pile = match state.engine.pending_effect.as_ref() {
         Some(p) => match p.choice.as_ref() {
             Some(PendingEffectChoice::ChooseBoolean {
@@ -11342,6 +11342,17 @@ pub fn validate_pending_effect_choice(state: &GameState) -> Result<(), String> {
     )
 }
 
+/// [`validate_pending_effect_choice`] on a world this path is changing, in a
+/// metered frame (`step_bound_v1`): the reconstructions it runs are charged
+/// to the interval, and a crossing refuses with the crossing latched in the
+/// meter for the boundary to settle.
+pub(crate) fn validate_pending_effect_choice_metered_v1(
+    state: &mut GameState,
+) -> Result<(), String> {
+    crate::step_bound_v1::validate_metered_v1(state, validate_pending_effect_choice)
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)
+}
+
 fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String> {
     let _memo = crate::borrow_memo_v1::ScopeV1::enter(state);
     kaito_cunning_v75::validate_state(state)?;
@@ -14329,7 +14340,7 @@ fn drive_resumable_in_departure_scope_v1(
         native_waiting_source_v1(state, &p.ctx)
             && !distinct_published_program_v1(state, &p.resolving_item)
     }) {
-        validate_pending_effect_choice(state)?;
+        validate_pending_effect_choice_metered_v1(state)?;
         resumed_owner = NativeExecutionOwnerV1::from_validated_pending(state)?;
         Some(&resumed_owner)
     } else {

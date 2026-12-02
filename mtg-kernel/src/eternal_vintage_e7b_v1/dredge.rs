@@ -727,15 +727,20 @@ pub(crate) fn finish(
         commit_resolution_draw(state, pending, player, &choice.path);
         return;
     };
-    if !dredge(
+    match dredge(
         state,
         player,
         card.object,
         binding_link(&card),
         Some(&pending.resolving_item),
-    ) && state.engine.halted.is_none()
-    {
-        commit_resolution_draw(state, pending, player, &choice.path);
+    ) {
+        Ok(false) if state.engine.halted.is_none() => {
+            commit_resolution_draw(state, pending, player, &choice.path);
+        }
+        Ok(_) => {}
+        // The mill or the return was the crossing: the replaced draw is
+        // over, and the continuation's boundary settles the latch.
+        Err(_crossed) => {}
     }
 }
 
@@ -770,25 +775,28 @@ pub(crate) fn stop_after_choice_draw(
 }
 
 /// Mills the card's dredge number, then returns it from the graveyard to
-/// its owner's hand. `false` (and nothing happens) if it can no longer
-/// dredge. `resolving` is the spell or ability whose resolution draws, held
-/// by the interpreter outside the public stack; the draw step has none.
+/// its owner's hand. `Ok(false)` (and nothing happens) if it can no longer
+/// dredge. `Err` when the mill or the return is the crossing: the dredged
+/// card does not return after a crossing mill, the replaced draw is over,
+/// and the caller does nothing more (`step_bound_v1`). `resolving` is the
+/// spell or ability whose resolution draws, held by the interpreter outside
+/// the public stack; the draw step has none.
 fn dredge(
     state: &mut GameState,
     player: PlayerId,
     card: ObjectId,
     link: crate::state::ObjectLinkV4,
     resolving: Option<&crate::state::StackItem>,
-) -> bool {
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
     let Some(count) = definition(state, card).and_then(|def| dredge_count(def.name)) else {
-        return false;
+        return Ok(false);
     };
     let library = state.players[player.index()].library.clone();
     if !link_live_in(state, link, Zone::Graveyard)
         || state.objects.get(card).owner != player
         || library.len() < usize::from(count)
     {
-        return false;
+        return Ok(false);
     }
     let captures = if state.engine.event_log.is_empty() {
         Vec::new()
@@ -800,7 +808,7 @@ fn dredge(
             None => crate::trigger::capture_triggers_without_sba(state),
         };
         if state.engine.halted.is_some() {
-            return false;
+            return Ok(false);
         }
         captures
     };
@@ -814,16 +822,14 @@ fn dredge(
         .collect::<Vec<_>>();
     // The mill may be the crossing: the dredged card does not return, and
     // the replaced draw is over (`step_bound_v1`).
-    if event::try_propose_and_commit_batch(state, milled).is_err() {
-        return true;
-    }
+    event::try_propose_and_commit_batch(state, milled)?;
     if link_live_in(state, link, Zone::Graveyard) {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change_preserving_known_identity(card, Zone::Hand),
-        );
+        )?;
     }
-    true
+    Ok(true)
 }
 
 // ---- The draw step ------------------------------------------------------------------
@@ -886,6 +892,8 @@ fn drive_draw_step_draws(state: &mut GameState, player: PlayerId, mut remaining:
 /// Riddler's) waits for that reveal. The wait is the remaining count without
 /// a replacement choice (`dredge_draw` is `None`).
 fn wait_for_miracle(state: &mut GameState, player: PlayerId, remaining: u32) -> bool {
+    #[cfg(test)]
+    late_miracle_scans_v1::note(state);
     let Some(drawn) = crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state) else {
         return false;
     };
@@ -1275,12 +1283,24 @@ pub(crate) fn answer_pending_decision(state: &mut GameState, option: u16) -> Res
             let e7b = e7b_state(state);
             e7b.dredge_draw = None;
             e7b.draw_step_remaining = super::OptionalRemainingV1(None);
-            let dredged = card.is_some_and(|card| {
-                let link = super::live_link(state, card);
-                dredge(state, player, card, link, None)
-            });
-            if !dredged && state.engine.halted.is_none() {
-                event::propose_draw_attempt(state, player);
+            let dredged = match card {
+                Some(card) => {
+                    let link = super::live_link(state, card);
+                    dredge(state, player, card, link, None)
+                }
+                None => Ok(false),
+            };
+            match dredged {
+                Ok(false) if state.engine.halted.is_none() => {
+                    event::propose_draw_attempt(state, player);
+                }
+                Ok(_) => {}
+                // The mill or the return was the crossing: the replaced draw
+                // is over; no miracle scan or later draw follows.
+                Err(crossed) => {
+                    crossed.settle(state);
+                    return Ok(true);
+                }
             }
         }
         DrawStepChoiceV1::JaceOrHullbreacher(_) => {
@@ -1297,9 +1317,40 @@ pub(crate) fn answer_pending_decision(state: &mut GameState, option: u16) -> Res
             }
         }
     }
+    // The replacement or the draw may be the crossing: no miracle scan,
+    // receipt or later draw follows it (the resolution and automatic draw
+    // loops stop the same way right after each draw).
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle(state);
+        return Ok(true);
+    }
     let later = remaining.saturating_sub(1);
     if !wait_for_miracle(state, player, later) && later != 0 {
         drive_draw_step_draws(state, player, later);
     }
     Ok(true)
+}
+
+/// Miracle scans of the history that ran after the interval crossed (tests
+/// only): the scan reads the whole history, so after a crossing it is work
+/// the step bound forbids, though it charges nothing a sweep could see.
+#[cfg(test)]
+pub(crate) mod late_miracle_scans_v1 {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LATE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note(state: &crate::state::GameState) {
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            LATE.with(|late| late.set(late.get() + 1));
+        }
+    }
+
+    /// The late scans since the last take, and clears them.
+    #[allow(dead_code)] // Its users are Eternal fixtures.
+    pub(crate) fn take() -> u64 {
+        LATE.with(|late| late.replace(0))
+    }
 }

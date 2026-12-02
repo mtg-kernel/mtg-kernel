@@ -1010,6 +1010,9 @@ fn at(state: &GameState, index: u64) -> Result<&RecordV1, String> {
     Ok(row)
 }
 fn emit(state: &mut GameState, value: JournalV1) -> Result<u64, String> {
+    // An interval that already crossed appends no further row; the
+    // operation stops here (`step_bound_v1`).
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if !crate::linked_aura_operation_v1::locally_owned(state) {
         return Err("Drake record lacks actual enclosing operation owner".into());
     }
@@ -1021,14 +1024,18 @@ fn emit(state: &mut GameState, value: JournalV1) -> Result<u64, String> {
         .ok_or("Drake journal count overflow")?;
     let index =
         u64::try_from(state.engine.event_history.len()).map_err(|_| "Drake history overflow")?;
-    state
+    let charged = state
         .engine
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: Arc::new(RecordV1 { index, value }),
-        })
-        .defer_crossing_v1();
+        });
     state.engine.drake_ledger_v1.issued = next;
+    // A row that is the crossing charge stays appended and counted, and the
+    // operation stops after it: no later row, capture or replay work. The
+    // boundary settles the bound halt (over any refusal a caller records
+    // after the crossing), live or in a replay (`step_bound_v1`).
+    charged.map_err(|_crossed| crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string())?;
     Ok(index)
 }
 // Caller and serde spans are diagnostic children of the existing inclusive
@@ -2523,7 +2530,16 @@ mod reference_v0;
 
 fn validate_checked(state: &GameState) -> Result<(), String> {
     let history = &state.engine.event_history;
-    let memo = checked_prefix(history);
+    // A metered validation (`step_bound_v1::validation_metered_v1`) charges
+    // each enclosing replay to its interval, so what it replays cannot
+    // depend on what this process remembered: it reads neither the checked
+    // prefix nor the replay memo, and checks every row.
+    let metered = crate::step_bound_v1::validation_metered_v1(state);
+    let memo = if metered {
+        None
+    } else {
+        checked_prefix(history)
+    };
     let checked = memo.as_ref().map_or(0, |(memo, _)| memo.covered);
     // Shared persistent chunks with the memo until new rows append into the tail leaf.
     let mut rows = memo.as_ref().map_or_else(
@@ -2607,7 +2623,7 @@ fn validate_checked(state: &GameState) -> Result<(), String> {
     // Only rows outside the checked prefix replay, and a validation with a
     // checked prefix replays them without the replay memo: keys are computed
     // (and the replay memo fed) only when nothing is checked yet.
-    let keys = if verifying || checked > 0 || last_closed.is_none() {
+    let keys = if verifying || checked > 0 || last_closed.is_none() || metered {
         ReplayKeys::default()
     } else {
         replay_keys(history)
@@ -2954,7 +2970,12 @@ fn check_row(
                 return Err("Drake operation original ledger changed".into());
             }
             if !verifying {
-                let key = keys.get(&row.index);
+                // A metered validation (`step_bound_v1::validation_metered_v1`)
+                // charges every replay to its interval, so it replays every
+                // row whatever this process remembers: the replay memo is not
+                // consulted (nor is the checked prefix, see `validate_checked`).
+                let metered = crate::step_bound_v1::validation_metered_v1(state);
+                let key = keys.get(&row.index).filter(|_| !metered);
                 let hit = key.is_some_and(replay_cached);
                 #[cfg(all(
                     test,
@@ -2976,18 +2997,50 @@ fn check_row(
                                 )
                             };
                             let input = restore()?;
-                            let replay = {
+                            // The replay starts from the interval's meter and
+                            // reports to it on every outcome; a crossing ends
+                            // the validation before any comparison.
+                            let (rebuild, mut meter) =
+                                crate::step_bound_v1::reconstruction_meter_v1(state)?;
+                            let replayed = {
                                 #[cfg(test)]
                                 let _timing = crate::rl_session::test_timing_v1::span(
                                     crate::rl_session::test_timing_v1::Phase::DrakeActualEnclosingReplay,
                                 );
-                                crate::linked_aura_operation_v1::replay_drake_enclosing_owned_v1(
+                                crate::linked_aura_operation_v1::replay_drake_enclosing_metered_v1(
                                     input,
                                     operation,
                                     answers,
                                     *used_banner,
                                     &restore,
-                                )?
+                                    meter.as_mut(),
+                                )
+                            };
+                            let replay = match replayed {
+                                Ok((replay, _decision)) => {
+                                    if rebuild.metered() {
+                                        rebuild.finish_meter(
+                                            state,
+                                            meter.unwrap_or_default(),
+                                            Some(&replay),
+                                        )?;
+                                    } else {
+                                        // Unmetered: a replay that crossed its
+                                        // own budget is refused like any other.
+                                        crate::step_bound_v1::crossed_native_v1(&replay)?;
+                                    }
+                                    replay
+                                }
+                                Err(stop) => {
+                                    if rebuild.metered() {
+                                        rebuild.finish_meter(
+                                            state,
+                                            meter.unwrap_or_default(),
+                                            None,
+                                        )?;
+                                    }
+                                    return Err(stop.into_refusal());
+                                }
                             };
                             if replay.engine.event_history.get_range_v2(*start as usize..)
                                 != state

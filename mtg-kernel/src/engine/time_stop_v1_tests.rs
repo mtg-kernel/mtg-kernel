@@ -757,6 +757,7 @@ fn paid_heartfire_disposal_cannot_gain_a_second_finished_or_live_outcome_both_se
 fn step_bound_every_charge_through_an_end_turn_ends_its_interval_at_the_crossing() {
     let mut swept = 0;
     let mut late = Vec::new();
+    crate::step_bound_v1::unmetered_reconstructions_v1::take();
     for player in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready(player);
         for _ in 0..9 {
@@ -770,20 +771,49 @@ fn step_bound_every_charge_through_an_end_turn_ends_its_interval_at_the_crossing
         }
     }
     assert!(swept > 50, "{swept}");
-    // An interval that ends before its crossing charge did no work past it:
-    // the sweep's lowered bound also lowers the fresh budget on which the
-    // end-turn journal validation replays its saved operation (not charged
-    // to the interval, the reconstruction accounting still open), so that
-    // validation stops first. Only work after the crossing is asserted here.
+    // The end-turn journal validation's replays are charged to the interval
+    // (`step_bound_v1::validate_metered_v1`), so a crossing inside one ends
+    // the interval at that charge like any other: no interval ends early (a
+    // replay on its own budget used to stop first) and none runs on.
+    let unmetered = crate::step_bound_v1::unmetered_reconstructions_v1::take();
     let (early, late): (Vec<_>, Vec<_>) = late
         .into_iter()
         .partition(|work| work.ended_at < work.crossing_charge);
-    assert!(early.iter().all(|work| work.appended_after.is_empty()));
     assert!(
-        late.is_empty(),
-        "{} late ({} ended early): {:?}",
+        late.is_empty() && early.is_empty(),
+        "{} late, {} ended early: {:?} {:?}",
         late.len(),
         early.len(),
-        late.iter().take(5).collect::<Vec<_>>()
+        late.iter().take(3).collect::<Vec<_>>(),
+        early.iter().take(3).collect::<Vec<_>>()
     );
+    assert!(
+        unmetered.is_empty(),
+        "unmetered reconstructions: {unmetered:?}"
+    );
+}
+
+/// T17 row 19: the end-turn journal validation the driver runs replays each
+/// saved operation inside its own interval. Under a bound its first replay
+/// (the disposal) charge crosses, and the call halts there with the bound halt
+/// and that operation's own source, the Time Stop (a replay on its own budget
+/// used to stop first and refuse the world).
+#[test]
+fn step_bound_time_stop_journal_replays_are_charged_to_the_interval_both_seats() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(player);
+        let time_stop = cast(&mut state, player, "Time Stop", &[], 6);
+        end_turn(&mut state);
+        let mut bounded = state.clone();
+        let halted =
+            crate::step_bound_v1::with_bound_v1(0, || advance_until_decision(&mut bounded));
+        assert_eq!(
+            halted,
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                source: time_stop,
+            }
+        );
+        assert!(!matches!(next(&mut state), Decision::Halted { .. }));
+    }
 }

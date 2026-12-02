@@ -529,6 +529,9 @@ impl HarnessSurfaceV1 {
 
     /// Applies the answer to the most recently returned [`SurfaceDecision`].
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        // An interval that already crossed admits no answer: settled here,
+        // before the reshape records a block or finishes.
+        crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
         match action {
             SurfaceAction::Action(a) => engine::step(state, a),
             SurfaceAction::DeclareBlockersForAttacker(blockers) => {

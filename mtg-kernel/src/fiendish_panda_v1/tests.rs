@@ -254,6 +254,71 @@ mod printed {
         }
     }
 
+    /// T17 row 19: the driver's Panda custody validation replays each
+    /// completed operation inside its own interval. Under a bound its first
+    /// replay charge crosses, and the call halts there with the bound halt and
+    /// the operation's own source (the Panda), not a refusal of the world or
+    /// a later charge's source.
+    #[test]
+    fn step_bound_panda_operation_replays_are_charged_to_the_interval_both_seats() {
+        use crate::engine::UnsupportedMechanic;
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(actor);
+            let source = panda(&mut state, actor);
+            event::propose_and_commit(&mut state, ProposedEvent::life_gain(actor, 5));
+            settle_stack(&mut state);
+            assert_eq!(state.objects.get(source).counters.plus1_plus1, 1);
+            let mut bounded = state.clone();
+            let halted = crate::step_bound_v1::with_bound_v1(0, || {
+                engine::advance_until_decision(&mut bounded)
+            });
+            assert_eq!(
+                halted,
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    source,
+                }
+            );
+            assert!(!matches!(
+                engine::advance_until_decision(&mut state),
+                Decision::Halted { .. }
+            ));
+        }
+    }
+
+    /// The crossing sweep from a world with a completed Panda operation:
+    /// every charge of each interval, the custody replays included, made the
+    /// crossing, ends that interval there, and no reconstruction runs outside
+    /// a metered frame.
+    #[test]
+    fn step_bound_every_charge_of_panda_custody_intervals_ends_at_the_crossing() {
+        use crate::step_bound_v1::{sweep_v1, unmetered_reconstructions_v1};
+        let mut swept = 0;
+        let mut late = Vec::new();
+        unmetered_reconstructions_v1::take();
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(actor);
+            panda(&mut state, actor);
+            event::propose_and_commit(&mut state, ProposedEvent::life_gain(actor, 5));
+            settle_stack(&mut state);
+            let (count, found) = sweep_v1::sweep(state, 8, u64::from(actor.0));
+            swept += count;
+            late.extend(found);
+        }
+        let unmetered = unmetered_reconstructions_v1::take();
+        assert!(swept > 20, "{swept}");
+        assert!(
+            late.is_empty(),
+            "{} intervals did not end at their crossing: {:?}",
+            late.len(),
+            late.iter().take(4).collect::<Vec<_>>()
+        );
+        assert!(
+            unmetered.is_empty(),
+            "unmetered reconstructions: {unmetered:?}"
+        );
+    }
+
     fn death_publication(state: &mut GameState, source: ObjectId, target: ObjectId) {
         event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Graveyard));
         assert!(matches!(

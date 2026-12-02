@@ -94,7 +94,16 @@ const SLOW: [DealV1; 4] = [
 
 /// Plays `deal`, showing `observe` the state before each step, and checks
 /// it ends as recorded.
+/// Plays `deal` outside validation frames: the engine's Drake validations are
+/// unmetered and use the memos these tests are about. Metered validations
+/// (inside a frame) consult no memo and replay every enclosing row;
+/// `metered_drake_validation_cost_by_history_length` measures them and checks
+/// their verdicts against these.
 fn play(deal: &DealV1, observe: &mut dyn FnMut(&GameState)) {
+    crate::step_bound_v1::without_validation_frames_v1(|| play_framed(deal, observe));
+}
+
+fn play_framed(deal: &DealV1, observe: &mut dyn FnMut(&GameState)) {
     let decks = split_decks(deal.split);
     let (indices, env_seed, starting) = deal_pair_v1(1, deal.pair, decks.len()).unwrap();
     assert_eq!(indices.map(|i| decks[i].0.as_str()), deal.decks);
@@ -278,6 +287,199 @@ fn slow_drake_staging_train_597() {
 #[ignore = "paired recorded-game timing and full receipt comparison"]
 fn slow_drake_staging_eval_458() {
     compare_slow_deal_staging(&SLOW[3], false);
+}
+
+/// Cost of metered Drake custody validation by history length (T17 row 19).
+/// Along recorded train pair 29, at the first decision with at least 1, 2,
+/// 4, ... journal rows and at its last decision: one metered validation
+/// (every enclosing row replayed and charged, no memo consulted) against one
+/// unmetered validation with the memos the game left, and one decision
+/// interval (a pass or an empty declaration) played metered and unmetered.
+/// Prints the charged steps and wall times, and checks that the metered and
+/// unmetered verdicts agree. Measurement only: `cargo test --features
+/// limited-fdn-fixtures --lib metered_drake_validation_cost -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "measurement of metered Drake custody validation"]
+fn metered_drake_validation_cost_by_history_length() {
+    use crate::engine::{self, Action, Decision};
+    use crate::step_bound_v1::{
+        steps_since_decision_v1, take_driver_counts_v1, validate_metered_v1,
+        without_validation_frames_v1, StopV1,
+    };
+    use std::time::Instant;
+
+    let mut samples = Vec::new();
+    let mut next = 1;
+    let mut last = None;
+    play(&PAIR_29, &mut |state| {
+        if rows(state) >= next {
+            next = rows(state) * 2;
+            samples.push(state.clone());
+        }
+        last = Some(state.clone());
+    });
+    samples.extend(last);
+    for state in samples {
+        let journal_rows = rows(&state);
+        let enclosing = state
+            .engine
+            .event_history
+            .iter()
+            .filter_map(custody::journal)
+            .filter(|row| matches!(row.value, JournalV1::Enclosing { .. }))
+            .count();
+        let started = Instant::now();
+        let unmetered = custody::validate(&state);
+        let unmetered_ms = started.elapsed().as_millis() as u64;
+        let mut world = state.clone();
+        world.engine.event_history.take_step_budget_v1();
+        custody::reset_replay_memo_for_test();
+        let started = Instant::now();
+        let metered = validate_metered_v1(&mut world, custody::validate);
+        let metered_ms = started.elapsed().as_millis() as u64;
+        let crossed = matches!(metered, Err(StopV1::Crossed(_)));
+        if !crossed {
+            assert_eq!(metered.is_ok(), unmetered.is_ok(), "{journal_rows} rows");
+        }
+        // One decision interval from this state: (charged steps, ms).
+        let interval = |framed: bool| {
+            let mut world = state.clone();
+            let mut run = || {
+                let action = match engine::advance_until_decision(&mut world) {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                    Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                    _ => return None,
+                };
+                take_driver_counts_v1();
+                let started = Instant::now();
+                let _ = engine::step(&mut world, action);
+                engine::advance_until_decision(&mut world);
+                let steps = take_driver_counts_v1().into_iter().sum::<u64>();
+                Some((steps, started.elapsed().as_millis() as u64))
+            };
+            if framed {
+                run()
+            } else {
+                without_validation_frames_v1(run)
+            }
+        };
+        println!(
+            "metered_drake_validation_v1 {}",
+            serde_json::json!({
+                "rows": journal_rows,
+                "enclosing_rows": enclosing,
+                "validation_metered_steps": steps_since_decision_v1(&world),
+                "validation_metered_ms": metered_ms,
+                "validation_unmetered_ms": unmetered_ms,
+                "validation_crossed": crossed,
+                "interval_metered": interval(true),
+                "interval_unmetered": interval(false),
+            })
+        );
+    }
+}
+
+/// T17 crossing sweep in a recorded game: from the first decision at which
+/// train pair 29 has Drake custody rows, every charge of the next intervals
+/// (the custody replays and the native work of the deal's cards included),
+/// made the crossing, ends that interval there, and no reconstruction runs
+/// outside a metered frame. Heavy: `cargo test --features
+/// limited-fdn-fixtures --lib sweep_of_recorded_drake -- --ignored`.
+#[test]
+#[ignore = "heavy recorded-game crossing sweep"]
+fn step_bound_sweep_of_recorded_drake_pair_29_after_the_hatcher() {
+    use crate::step_bound_v1::{sweep_v1, unmetered_reconstructions_v1};
+    let mut start = None;
+    play(&PAIR_29, &mut |state| {
+        if start.is_none() && rows(state) > 0 {
+            start = Some(state.clone());
+        }
+    });
+    let state = start.expect("the deal reaches Drake custody");
+    unmetered_reconstructions_v1::take();
+    let (swept, late) = sweep_v1::sweep(state, 12, 29);
+    let unmetered = unmetered_reconstructions_v1::take();
+    println!("drake_pair_29_sweep_v1 swept={swept} late={}", late.len());
+    assert!(swept > 50, "{swept}");
+    assert!(
+        late.is_empty(),
+        "{} intervals did not end at their crossing: {:?}",
+        late.len(),
+        late.iter().take(4).collect::<Vec<_>>()
+    );
+    assert!(
+        unmetered.is_empty(),
+        "unmetered reconstructions: {unmetered:?}"
+    );
+}
+
+/// T17 crossing sweep at the openings of limited deals, reaching the
+/// deferral sites of more cards: train pairs 0 to 7 of the sample, each
+/// played 40 decisions in with random policies, then 8 intervals swept with
+/// seeded answers. Every charge, made the crossing, ends its interval there
+/// (an interval that ends before its crossing charge did no work past it),
+/// and no reconstruction runs outside a metered frame. Heavy: `cargo test
+/// --features limited-fdn-fixtures --lib sweep_of_limited_deal_openings --
+/// --ignored --nocapture`.
+#[test]
+#[ignore = "heavy crossing sweep over limited deals"]
+fn step_bound_sweep_of_limited_deal_openings() {
+    use crate::step_bound_v1::{sweep_v1, unmetered_reconstructions_v1};
+    let decks = split_decks("train");
+    let limits = GameLimitsV1 {
+        max_turns: 100,
+        max_decisions: 40,
+        full_validation: false,
+        session: RULES_ONLY_ALL,
+    };
+    let random = PolicySpecV1::Random;
+    let mut swept = 0;
+    let mut late = Vec::new();
+    unmetered_reconstructions_v1::take();
+    for pair in 0..8 {
+        let (indices, env_seed, starting) = deal_pair_v1(1, pair, decks.len()).unwrap();
+        let mut last = None;
+        let _ = play_game_observed_v1(
+            indices.map(|i| decks[i].1.as_slice()),
+            [&random, &random],
+            [None, None],
+            env_seed,
+            starting,
+            limits,
+            &mut |session| last = Some(session.game_state().clone()),
+        );
+        let (count, found) = sweep_v1::sweep(last.expect("an observed state"), 8, pair);
+        swept += count;
+        late.extend(found);
+    }
+    let unmetered = unmetered_reconstructions_v1::take();
+    let (early, late): (Vec<_>, Vec<_>) = late
+        .into_iter()
+        .partition(|work| work.ended_at < work.crossing_charge);
+    println!(
+        "limited_deal_openings_sweep_v1 swept={swept} early={} late={}",
+        early.len(),
+        late.len()
+    );
+    for work in &late {
+        println!("limited_deal_openings_late_v1 {work:?}");
+    }
+    assert!(swept > 100, "{swept}");
+    assert!(early
+        .iter()
+        .all(|work| work.appended_after.is_empty() && work.sites.is_empty()));
+    assert!(
+        late.is_empty(),
+        "{} intervals ran on after their crossing: {:?}",
+        late.len(),
+        late.iter().take(4).collect::<Vec<_>>()
+    );
+    assert!(
+        unmetered.is_empty(),
+        "unmetered reconstructions: {unmetered:?}"
+    );
 }
 
 fn kind_name(value: &JournalV1) -> &'static str {
@@ -473,11 +675,17 @@ fn rows_checked_per_step_stay_bounded_after_drake_hatcher_is_cast() {
                 }
             });
         };
-        if memo {
-            run();
-        } else {
-            custody::without_prefix_memo_for_test(run);
-        }
+        // Metered validations (those the driver and the step run) consult
+        // neither memo (T17 row 19; `metered_drake_custody_cost_on_recorded_deals`
+        // measures them), so the memos are measured where they are still
+        // used: validations outside a metered frame.
+        crate::step_bound_v1::without_validation_frames_v1(|| {
+            if memo {
+                run();
+            } else {
+                custody::without_prefix_memo_for_test(run);
+            }
+        });
         let windows = marks
             .windows(2)
             .map(|pair| {

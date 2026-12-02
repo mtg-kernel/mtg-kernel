@@ -1612,6 +1612,9 @@ impl HarnessSurfaceV2 {
 
     /// See `HarnessSurfaceV1::apply`.
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        // An interval that already crossed admits no answer: settled here,
+        // before the reshape's blocks are cloned or validated.
+        crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
         let forced_pass =
             self.awaiting_loop_pass && matches!(action, SurfaceAction::Action(Action::Pass));
         self.apply_inner(state, action)?;
@@ -2238,6 +2241,67 @@ mod tests {
             assert_eq!(engine.engine_window_seats_v1(), [false, false]);
         }
         assert!(engine.set_engine_window_seats_v1([false, false]).is_ok());
+    }
+
+    /// T17: an answer to a blocker reshape on an interval that already
+    /// crossed is refused at `apply`'s entry, before the reshape's blocks
+    /// are cloned, validated or recorded: the reshape keeps its blocks and
+    /// current attacker, and the world gets only the bound halt.
+    #[test]
+    fn a_crossed_interval_refuses_a_blocker_reshape_answer_untouched() {
+        let mut state = empty_game();
+        let attacker_a = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let attacker_b = put_on_battlefield(&mut state, PlayerId::P0, "Voldaren Epicure");
+        let blocker_a = put_on_battlefield(&mut state, PlayerId::P1, "Masked Meower");
+        put_on_battlefield(&mut state, PlayerId::P1, "Masked Meower");
+        state.objects.get_mut(attacker_a).controller = PlayerId::P0;
+        state.objects.get_mut(attacker_b).controller = PlayerId::P0;
+        state.active_player = PlayerId::P0;
+        state.step = Step::DeclareBlockers;
+        state.engine.combat.attackers_declared = true;
+        state.engine.combat.attackers = vec![attacker_a, attacker_b];
+        state.priority_player = PlayerId::P0;
+
+        let mut surface = HarnessSurfaceV2::new();
+        assert!(matches!(
+            surface.next_decision(&mut state),
+            SurfaceDecision::DeclareBlockersForAttacker { attacker, .. } if attacker == attacker_a
+        ));
+        let reshape = |surface: &HarnessSurfaceV2| {
+            surface.blockers.as_ref().map(|reshape| {
+                (
+                    reshape.accumulated.clone(),
+                    reshape.current_attacker,
+                    reshape.remaining.clone(),
+                )
+            })
+        };
+        let before = reshape(&surface);
+        assert!(before
+            .as_ref()
+            .is_some_and(|(_, _, remaining)| !remaining.is_empty()));
+        let mut expected = state.clone();
+        crate::step_bound_v1::with_bound_v1(0, || {
+            use crate::step_bound_v1::DeferCrossingV1 as _;
+            state
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
+            assert!(surface
+                .apply(
+                    &mut state,
+                    SurfaceAction::DeclareBlockersForAttacker(vec![blocker_a]),
+                )
+                .is_err());
+        });
+        assert_eq!(reshape(&surface), before);
+        assert!(matches!(
+            state.engine.halted,
+            Some((crate::engine::UnsupportedMechanic::StepBoundExceeded, _))
+        ));
+        expected.engine.halted = state.engine.halted;
+        assert_eq!(state, expected);
     }
 
     /// Mirrors `surface::tests::declare_blockers_is_reshaped_per_attacker_and_skips_the_ineligible_one`.

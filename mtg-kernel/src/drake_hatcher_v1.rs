@@ -47,15 +47,23 @@ pub(crate) fn pay(
     if !can_pay(state, source, kind, amount) {
         return None;
     }
+    // An interval that already crossed takes no payment.
+    crate::step_bound_v1::crossed_v1(state).ok()?;
     let before = count(state, source, kind)?;
     let after = before.checked_sub(i32::from(amount))?;
-    custody::debit(state, source, kind, amount, before, after).ok()?;
+    let debited = custody::debit(state, source, kind, amount, before, after);
+    // A debit row that was the crossing charge stands with the counter change
+    // it records; the payment then stops (`step_bound_v1`).
+    let crossed = debited.is_err() && crate::step_bound_v1::work_exceeded_v1(state);
+    if debited.is_err() && !crossed {
+        return None;
+    }
     match kind {
         SourceCounterKindV1::Incubation => {
             state.objects.get_mut(source).counters.incubation = after
         }
     }
-    Some(())
+    (!crossed).then_some(())
 }
 pub fn combat_binder() -> EffectOp {
     EffectOp::IncubationFromCombatDamageV1 { amount: None }
@@ -1546,5 +1554,88 @@ mod tests {
             }
             assert_eq!(worlds[0], worlds[1]);
         }
+    }
+
+    /// T17 row 19: the driver's Drake custody validation replays every
+    /// enclosing row inside its own interval, whatever this process
+    /// remembers. A world whose memos are warm and a bytes-restored world
+    /// with cold memos cross a lowered bound identically, at the first
+    /// replay charge, and an unbounded call charges both the same.
+    #[test]
+    fn step_bound_drake_replays_are_charged_to_the_interval_whatever_the_memo_both_seats() {
+        use crate::engine::UnsupportedMechanic;
+        use crate::step_bound_v1::{take_driver_counts_v1, with_bound_v1};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let (state, _) = paid_replay_memo_state(actor);
+            let run = |world: &mut GameState, bound: Option<u64>| match bound {
+                Some(bound) => with_bound_v1(bound, || engine::advance_until_decision(world)),
+                None => engine::advance_until_decision(world),
+            };
+            let mut outcomes = Vec::new();
+            for warm in [true, false] {
+                let mut world = if warm {
+                    let world = state.clone();
+                    // Leaves the checked prefix and the replay memo warm.
+                    custody::validate(&world).unwrap();
+                    world
+                } else {
+                    custody::reset_replay_memo_for_test();
+                    restored(&state)
+                };
+                let mut unbounded = world.clone();
+                // The bounded call first, while a cold memo is still cold.
+                let halted = run(&mut world, Some(0));
+                take_driver_counts_v1();
+                let decision = run(&mut unbounded, None);
+                let counts = take_driver_counts_v1();
+                outcomes.push((decision, counts, halted));
+            }
+            assert_eq!(outcomes[0], outcomes[1], "warm and cold memos");
+            let (decision, _, halted) = &outcomes[0];
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{decision:?}"
+            );
+            assert!(
+                matches!(
+                    halted,
+                    Decision::Halted {
+                        mechanic: UnsupportedMechanic::StepBoundExceeded,
+                        ..
+                    }
+                ),
+                "{halted:?}"
+            );
+        }
+    }
+
+    /// The crossing sweep from a world with Drake enclosing rows: every
+    /// charge of each interval, the driver's and the step's custody replays
+    /// included, made the crossing, ends that interval there, and no
+    /// reconstruction runs outside a metered frame.
+    #[test]
+    fn step_bound_every_charge_of_drake_custody_intervals_ends_at_the_crossing() {
+        use crate::step_bound_v1::{sweep_v1, unmetered_reconstructions_v1};
+        let mut swept = 0;
+        let mut late = Vec::new();
+        unmetered_reconstructions_v1::take();
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let (state, _) = paid_replay_memo_state(actor);
+            let (count, found) = sweep_v1::sweep(state, 6, u64::from(actor.0));
+            swept += count;
+            late.extend(found);
+        }
+        let unmetered = unmetered_reconstructions_v1::take();
+        assert!(swept > 50, "{swept}");
+        assert!(
+            late.is_empty(),
+            "{} intervals did not end at their crossing: {:?}",
+            late.len(),
+            late.iter().take(4).collect::<Vec<_>>()
+        );
+        assert!(
+            unmetered.is_empty(),
+            "unmetered reconstructions: {unmetered:?}"
+        );
     }
 }

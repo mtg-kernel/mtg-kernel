@@ -16026,6 +16026,11 @@ fn activate_contaminated_land(
         &[],
         false,
     )?;
+    // The underlying activation may have crossed: the pool is not rewritten
+    // and no replacement mana follows.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     let seat = &mut state.players[player.index()];
     let produced = seat
         .mana_pool
@@ -16035,8 +16040,11 @@ fn activate_contaminated_land(
         || seat.restricted_mana_pool.0.len() != restricted_before;
     seat.mana_pool = pool_before;
     seat.restricted_mana_pool.0.truncate(restricted_before);
-    if produced {
-        event::propose_and_commit(state, ProposedEvent::mana_add(player, vec![ManaColor::B]));
+    if produced
+        && event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![ManaColor::B]))
+            .is_err()
+    {
+        return Ok(());
     }
     if checkpoint {
         collect_and_queue_triggers(state);
@@ -16085,8 +16093,16 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         if cost_target.is_some() || choice != ManaColor::C {
             return Err("land override mana has no other cost or color".into());
         }
-        event::propose_and_commit(state, ProposedEvent::tap(source));
-        event::propose_and_commit(state, ProposedEvent::mana_add(player, vec![ManaColor::C]));
+        // The tap or the mana may be the crossing: nothing follows it.
+        if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
+            || event::try_propose_and_commit(
+                state,
+                ProposedEvent::mana_add(player, vec![ManaColor::C]),
+            )
+            .is_err()
+        {
+            return Ok(());
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
         state.engine.priority_passes = [false, false];
@@ -16109,8 +16125,13 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         {
             return Err("granted tap mana source cannot tap".into());
         }
-        event::propose_and_commit(state, ProposedEvent::tap(source));
-        event::propose_and_commit(state, ProposedEvent::mana_add(player, vec![choice]));
+        // The tap or the mana may be the crossing: nothing follows it.
+        if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
+            || event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![choice]))
+                .is_err()
+        {
+            return Ok(());
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
         state.engine.priority_passes = [false, false];
@@ -16161,8 +16182,18 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                 },
                 source_card_def: card_def,
             };
-            event::propose_and_commit(state, ProposedEvent::tap(source));
-            event::propose_and_commit(state, ProposedEvent::mana_add(player, vec![choice]));
+            // The tap or the mana may be the crossing: the pool is not
+            // touched (no unmatched debit, no restricted unit) and nothing
+            // follows it.
+            if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
+                || event::try_propose_and_commit(
+                    state,
+                    ProposedEvent::mana_add(player, vec![choice]),
+                )
+                .is_err()
+            {
+                return Ok(());
+            }
             state.players[player.index()].mana_pool[choice.pool_index()] -= 1;
             state.players[player.index()]
                 .restricted_mana_pool
@@ -17282,6 +17313,14 @@ fn advance_loop_in_driver_v1(state: &mut GameState) -> Decision {
         return Decision::Halted { mechanic, source };
     }
     let decision = advance_until_decision_unaudited(state);
+    // A crossing ends the call with its terminal (the bound halt, or an
+    // earlier halt or natural result that keeps precedence): no donor scan
+    // of the battlefield follows it.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
+            return terminal;
+        }
+    }
     // Automatic work (state-based deaths, upkeep, draws) can change a top
     // without passing an event site: no decision or terminal leaves the engine
     // while an unsupported donor is in place.
@@ -17331,10 +17370,10 @@ fn advance_until_decision_historical(state: &mut GameState) -> Decision {
     })
 }
 
-fn advance_historical_preflight(
-    state: &mut GameState,
-    linked_decision: Option<Decision>,
-) -> Decision {
+/// The halt the driver's preflight records for a world whose saved state
+/// fails validation, in the order the checks run (`None`: all pass). Read
+/// only; [`advance_historical_preflight`] runs it in a metered frame.
+fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
     if let Err(_error) = time_stop_v1::validate(state)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
@@ -17353,39 +17392,28 @@ fn advance_historical_preflight(
     {
         #[cfg(test)]
         eprintln!("Native prework validation rejected: {_error}");
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        state.engine.halted = Some((mechanic, ObjectId(0)));
-        return Decision::Halted {
-            mechanic,
-            source: ObjectId(0),
-        };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if native_validation_stage("leyline", crate::leyline_axe_v1::validate(state)).is_err() {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     // A halted state only ever returns its halt, so keep its own source.
     if state.engine.halted.is_none()
         && (waiting_placement_v1::validate(state).is_err()
             || validate_trigger_placement_group(state).is_err())
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
-    if halt_on_invalid_battlefield_pt(state) {
-        let (mechanic, source) = state.engine.halted.expect("PT refusal halted");
-        return Decision::Halted { mechanic, source };
+    // A halted state only ever returns its halt.
+    if let Some(halt) = state.engine.halted {
+        return Some(halt);
+    }
+    if let Err(source) = validate_battlefield_pt(state) {
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, source));
     }
     if native_validation_stage("drake", crate::drake_hatcher_v1::custody::validate(state)).is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if crate::fake_your_own_death_v50::spell_custody::validate_retained_grant_history(state)
         .is_err()
@@ -17393,37 +17421,21 @@ fn advance_historical_preflight(
         || crate::snack_wide_life_v59::validate(state).is_err()
         || crate::doubling_season_v48::validate_token_journals(state).is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if let Err(_error) = crate::fiendish_panda_v1::validate_state(state) {
         #[cfg(test)]
         eprintln!("Panda prework validation rejected: {_error}");
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if mandatory_cast_cost_v1::validate_state(state).is_err() {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if crate::high_society_hunter_custody_v45::validate(state).is_err() {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-        return Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source: ObjectId(0),
-        };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if crate::faebloom_trick_v43::validate_state(state).is_err() {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if native_validation_stage(
         "color_history",
@@ -17431,21 +17443,13 @@ fn advance_historical_preflight(
     )
     .is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if crate::heraldic_banner_v1::validate_state(state).is_err() {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if let Err(source) = event::validate_exile_if_dies_replacements(state) {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, source));
     }
     // Refuse lost captured Raid owners before refresh, legend, SBA or automatic work.
     if native_validation_stage(
@@ -17490,16 +17494,38 @@ fn advance_historical_preflight(
         )
         .is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
-        state.engine.halted = Some((mechanic, source));
-        return Decision::Halted { mechanic, source };
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if crate::twinflame_tyrant_v1::combat::has_pending(state)
         && effect::validate_pending_effect_choice(state).is_err()
     {
-        let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-        let source = ObjectId(0);
+        return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+    }
+    None
+}
+
+fn advance_historical_preflight(
+    state: &mut GameState,
+    linked_decision: Option<Decision>,
+) -> Decision {
+    // The saved-state validations run in one metered frame
+    // (`step_bound_v1::validate_metered_v1`): the reconstructions they run
+    // (Drake, Panda and Time Stop operations) are charged to this interval,
+    // and a crossing inside one settles with its own source before any
+    // validation halt is recorded.
+    let halt = match crate::step_bound_v1::validate_metered_v1(state, |state| {
+        Ok(preflight_halt_v1(state))
+    }) {
+        Ok(halt) => halt,
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            return crossed.settle_decision(state);
+        }
+        // The checks never refuse: each failure is a halt.
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)))
+        }
+    };
+    if let Some((mechanic, source)) = halt {
         state.engine.halted = Some((mechanic, source));
         return Decision::Halted { mechanic, source };
     }
@@ -18356,6 +18382,25 @@ pub(crate) fn finalized_cast_method(
     }
 }
 
+/// [`validate_pending_discard_binding`] on a world this path is changing, in
+/// a metered frame (`step_bound_v1`): the saved-state reconstructions it
+/// runs (a Time Stop cleanup's journal, the effect choice's custody) are
+/// charged to the interval, and a crossing refuses with the crossing latched
+/// in the meter for the boundary to settle.
+fn validate_pending_discard_binding_metered_v1(
+    state: &mut GameState,
+    pending_discard: &PendingDiscard,
+) -> Result<(), (ObjectId, String)> {
+    let mut refused_source = None;
+    crate::step_bound_v1::validate_metered_v1(state, |state| {
+        validate_pending_discard_binding(state, pending_discard).map_err(|(source, message)| {
+            refused_source = Some(source);
+            message
+        })
+    })
+    .map_err(|stop| (refused_source.unwrap_or(ObjectId(0)), stop.into_native_v1()))
+}
+
 /// Cross-slot validation for an interactive activation discard. The resume
 /// record duplicates the exact activation identity so a stale or tampered
 /// snapshot cannot redirect a discard to another player/ability or mutate
@@ -18529,7 +18574,7 @@ pub(crate) fn pending_discard_decision_v1(
 
 fn drain_pending_discard_or_decide(state: &mut GameState) -> Option<Decision> {
     let pd = state.engine.pending_discard.clone()?;
-    if let Err((source, _message)) = validate_pending_discard_binding(state, &pd) {
+    if let Err((source, _message)) = validate_pending_discard_binding_metered_v1(state, &pd) {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return Some(Decision::Halted {
             mechanic: UnsupportedMechanic::InvalidEffectContinuation,
@@ -18678,7 +18723,9 @@ fn commit_discarded_cards_inner(
 }
 
 fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: PendingDiscard) {
-    if let Err((source, _message)) = validate_pending_discard_binding(state, &pending_discard) {
+    if let Err((source, _message)) =
+        validate_pending_discard_binding_metered_v1(state, &pending_discard)
+    {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return;
     }
@@ -25484,7 +25531,9 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     stack_item_id: StackItemId,
     counter_zone: Zone,
 ) -> Result<Option<StackItem>, String> {
-    crate::drake_hatcher_v1::custody::validate(state)?;
+    // Its enclosing replays are work of this interval.
+    crate::step_bound_v1::validate_metered_v1(state, crate::drake_hatcher_v1::custody::validate)
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
     if crate::drake_hatcher_v1::custody::relevant(state)
         && !crate::linked_aura_operation_v1::locally_owned(state)
     {
@@ -31728,6 +31777,8 @@ fn action_matches_pending_activation_stage(
 /// reissue), and the same decision stays open. An admitted answer that the
 /// native rules then refuse keeps its charges in the interval.
 pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
+    #[cfg(test)]
+    let _call = crate::step_bound_v1::unmetered_reconstructions_v1::enter();
     if matches!(
         state.engine.halted,
         Some((UnsupportedMechanic::StepBoundExceeded, _))
@@ -31736,10 +31787,7 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
     }
     // An interval an earlier append already carried past the bound admits
     // no answer: settle it here, before any validation or dispatch.
-    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
-        crossed.settle(state);
-        return Err("the decision driver's interval already crossed its work bound".into());
-    }
+    crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
     let issued = match admit_issued_offer_v1(state, &action)? {
         AdmissionV1::Admitted(issued) => issued,
         // The metered reissue of a restored checkpoint crossed: its own
@@ -31904,6 +31952,9 @@ fn admit_issued_offer_v1(state: &mut GameState, action: &Action) -> Result<Admis
             (Decision::CastSpellOrPass { .. }, Action::PlayLand(_)) => {
                 Some("not a legal land drop".to_string())
             }
+            (Decision::CastSpellOrPass { .. }, Action::CastSpell(_)) => {
+                Some("the spell is not castable now".to_string())
+            }
             (Decision::OrderTriggers { .. }, Action::OrderTriggers(_)) => {
                 Some("the order is not a permutation of the pending triggers".to_string())
             }
@@ -32006,17 +32057,27 @@ fn driver_step_route(state: &GameState) -> Result<DriverStepRouteV1, String> {
     Ok(DriverStepRouteV1::Linked)
 }
 
+/// [`driver_step_route`] in a metered frame (`step_bound_v1`): the
+/// reconstructions its validations run are charged to this answer's
+/// interval. A crossing refuses with the crossing latched in the meter, and
+/// the step's boundary settles it.
+fn metered_driver_step_route_v1(state: &mut GameState) -> Result<DriverStepRouteV1, String> {
+    crate::step_bound_v1::validate_metered_v1(state, driver_step_route)
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)
+}
+
 fn step_after_linked_validation(
     state: &mut GameState,
     action: Action,
     linked: Option<crate::linked_aura_operation_v1::ValidatedAnswer>,
 ) -> Result<(), String> {
     let route = if linked.is_some() {
-        crate::linked_aura_operation_v1::preflight_with_validated_checkpoint(state, |state| {
-            driver_step_route(state)
-        })?
+        crate::linked_aura_operation_v1::preflight_with_validated_checkpoint(
+            state,
+            metered_driver_step_route_v1,
+        )?
     } else {
-        driver_step_route(state)?
+        metered_driver_step_route_v1(state)?
     };
     match route {
         DriverStepRouteV1::EternalOpening => crate::eternal_opening_v1::answer(state, action),
@@ -32139,8 +32200,9 @@ pub(crate) fn step_without_linked_aura_v1(
             ));
         }
     }
-    if let Some(pending_discard) = state.engine.pending_discard.as_ref() {
-        validate_pending_discard_binding(state, pending_discard).map_err(|(_, message)| message)?;
+    if let Some(pending_discard) = state.engine.pending_discard.clone() {
+        validate_pending_discard_binding_metered_v1(state, &pending_discard)
+            .map_err(|(_, message)| message)?;
         if !matches!(&action, Action::Discard(_)) {
             return Err("only the exact Discard action may answer a pending discard".to_string());
         }
@@ -33443,7 +33505,7 @@ fn apply_discard_action(state: &mut GameState, chosen: Vec<ObjectId>) -> Result<
         .pending_discard
         .clone()
         .ok_or("no discard is pending")?;
-    validate_pending_discard_binding(state, &pd).map_err(|(_, message)| message)?;
+    validate_pending_discard_binding_metered_v1(state, &pd).map_err(|(_, message)| message)?;
     let exclude = match &pd.resume {
         DiscardResume::FinishCast { .. } => state.engine.pending_cast.as_ref().map(|p| p.spell),
         DiscardResume::FinishActivation { source, .. } => Some(*source),
@@ -38357,10 +38419,19 @@ pub(crate) fn pay_plan(state: &mut GameState, player: PlayerId, plan: &mana::Pay
         {
             return 0;
         }
+        // Each tap observer may itself be the crossing: the payment stops
+        // right after it, before the next tap or any surplus mana.
         #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_e5a_v1::note_tapped_for_mana(state, player, id);
-        #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, id);
+        {
+            crate::eternal_e5a_v1::note_tapped_for_mana(state, player, id);
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return 0;
+            }
+            crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, id);
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return 0;
+            }
+        }
     }
     // A multi-yield source (an assembled Urza land) added more than the one
     // mana its own tap paid for. `PaymentPlan::surplus` is exactly the part

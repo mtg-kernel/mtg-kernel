@@ -390,9 +390,9 @@ fn late_report(late: &[LateWorkV1], swept: u64) -> String {
 
 /// Splits off the intervals that ended before their crossing charge: they
 /// did no work past it. The sweep's lowered bound also lowers the fresh
-/// budget on which a saved-state validation replays its operation (not
-/// charged to the interval; that reconstruction accounting is still open),
-/// so such a validation can stop first. Only work after a crossing remains.
+/// budget on which a saved-state validation not yet charged to the interval
+/// replays its operation, so such a validation can stop first. Only work
+/// after a crossing remains.
 fn ran_on_after_the_crossing(late: Vec<LateWorkV1>) -> Vec<LateWorkV1> {
     let (early, late): (Vec<_>, Vec<_>) = late
         .into_iter()
@@ -534,8 +534,184 @@ fn every_charge_of_played_games_ends_its_interval_at_the_crossing() {
         }
     }
     assert!(swept > 1_000, "{swept}");
+    println!(
+        "deferred_sites_v1 {}",
+        crate::step_bound_v1::deferred_sites_v1::take().join(" ")
+    );
     let late = ran_on_after_the_crossing(late);
     assert!(late.is_empty(), "{}", late_report(&late, swept));
+}
+
+/// The flat-route sweep above over the pauper deck pairs (each deck against
+/// the next, one seed each), reaching the deferral sites of more cards.
+/// Heavy: `cargo test --lib every_charge_of_pauper_deck_pair_games --
+/// --ignored --nocapture`.
+#[test]
+#[ignore = "heavy crossing sweep over the pauper deck pairs"]
+fn every_charge_of_pauper_deck_pair_games_ends_its_interval_at_the_crossing() {
+    const DECKS: [&str; 8] = [
+        "Wildfire", "Rally", "Affinity", "Elves", "Spy", "Burn", "CawGates", "Faeries",
+    ];
+    const DECISIONS: u64 = 60;
+    let mut late = Vec::new();
+    let mut swept = 0u64;
+    for (index, deck) in DECKS.iter().enumerate() {
+        let seed = 31 + index as u64;
+        let decks = [
+            (*deck).to_string(),
+            DECKS[(index + 1) % DECKS.len()].to_string(),
+        ];
+        let session = FastActorSessionV1::reset_with_decks_and_limits(
+            1,
+            seed,
+            MAX_DECISIONS,
+            MAX_DECISIONS.saturating_mul(128),
+            decks,
+        )
+        .unwrap();
+        let (count, found) = sweep_fast(session, seed, DECISIONS);
+        swept += count;
+        late.extend(found);
+    }
+    assert!(swept > 1_000, "{swept}");
+    println!(
+        "deferred_sites_v1 {}",
+        crate::step_bound_v1::deferred_sites_v1::take().join(" ")
+    );
+    let late = ran_on_after_the_crossing(late);
+    assert!(late.is_empty(), "{}", late_report(&late, swept));
+}
+
+/// A draw-step dredge answer whose replacement or draw crosses: nothing
+/// reads the history for a Miracle reveal after the crossing, whether the
+/// player dredges (the mill or the return crosses) or declines (the draw
+/// crosses), and each interval ends at its crossing charge.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_crossing_draw_step_dredge_answer_scans_nothing_after_the_crossing() {
+    use crate::engine::{self, Action, Decision};
+    use crate::eternal_vintage_e7b_v1::dredge;
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::Zone;
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        for player in [actor, actor.opponent()] {
+            for _ in 0..12 {
+                put(&mut state, player, "Swamp", Zone::Library);
+            }
+        }
+        put(&mut state, actor, "Golgari Thug", Zone::Graveyard);
+        // Play to the actor's next draw step, where the draw waits for the
+        // dredge choice.
+        let mut decision = engine::advance_until_decision(&mut state);
+        for _ in 0..64 {
+            if dredge::draw_step_pending(&state) {
+                break;
+            }
+            let action = match &decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                other => panic!("unexpected decision before the draw step: {other:?}"),
+            };
+            engine::step(&mut state, action).unwrap();
+            decision = engine::advance_until_decision(&mut state);
+        }
+        assert!(dredge::draw_step_pending(&state), "{decision:?}");
+        assert!(
+            matches!(
+                decision,
+                Decision::ChooseEffectOption {
+                    option_count: 2,
+                    ..
+                }
+            ),
+            "{decision:?}"
+        );
+        // Option 1 dredges the Thug; option 0 declines and draws.
+        for option in [1u16, 0] {
+            let mut answered = state.clone();
+            take_driver_counts_v1();
+            engine::step(&mut answered, Action::ChooseEffectOption(option)).unwrap();
+            engine::advance_until_decision(&mut answered);
+            let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            assert!(cost > 2, "{cost}");
+            for k in 1..=cost {
+                let mut branch = state.clone();
+                with_bound_v1(k - 1, || {
+                    take_driver_counts_v1();
+                    dredge::late_miracle_scans_v1::take();
+                    let _ = engine::step(&mut branch, Action::ChooseEffectOption(option));
+                    engine::advance_until_decision(&mut branch);
+                    let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    let scans = dredge::late_miracle_scans_v1::take();
+                    swept += 1;
+                    if ended_at != k || scans != 0 {
+                        late.push((actor, option, k, ended_at, scans));
+                    }
+                });
+            }
+        }
+    }
+    assert!(swept > 10, "{swept}");
+    println!(
+        "deferred_sites_v1 {}",
+        crate::step_bound_v1::deferred_sites_v1::take().join(" ")
+    );
+    assert!(
+        late.is_empty(),
+        "(seat, option, crossing charge, ended at, late Miracle scans): {late:?}"
+    );
+}
+
+/// A land tapped for mana under Contamination: a crossing at the underlying
+/// tap or mana stops the activation before the pool is rewritten or the
+/// replacement {B} is added. Every charge of the activation's interval, made
+/// the crossing, ends the interval at that charge.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_crossing() {
+    use crate::engine::{self, Action};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::Zone;
+
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        put(&mut state, actor, "Contamination", Zone::Battlefield);
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        engine::advance_until_decision(&mut state);
+        let action = Action::ActivateManaAbility(forest);
+        let mut answered = state.clone();
+        take_driver_counts_v1();
+        engine::step(&mut answered, action.clone()).unwrap();
+        engine::advance_until_decision(&mut answered);
+        let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+        assert!(cost >= 2, "{cost}");
+        for k in 1..=cost {
+            let mut branch = state.clone();
+            with_bound_v1(k - 1, || {
+                take_driver_counts_v1();
+                let _ = engine::step(&mut branch, action.clone());
+                engine::advance_until_decision(&mut branch);
+                let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                if ended_at != k {
+                    late.push((actor, k, ended_at));
+                }
+            });
+        }
+    }
+    println!(
+        "deferred_sites_v1 {}",
+        crate::step_bound_v1::deferred_sites_v1::take().join(" ")
+    );
+    assert!(
+        late.is_empty(),
+        "(seat, crossing charge, ended at): {late:?}"
+    );
 }
 
 /// The same sweep through dredge: a draw instruction whose draws a

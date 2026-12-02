@@ -1663,7 +1663,12 @@ enum ReplayInputV1<'a> {
         original: &'a GameState,
         validation_budget: Option<&'a mut crate::event_history_v1::StepBudgetV1>,
     },
-    DrakeValidation(Box<GameState>),
+    /// An owned restored input of a Drake custody validation, with the
+    /// meter of the interval that validation is charged to, if any.
+    DrakeValidation {
+        original: Box<GameState>,
+        validation_budget: Option<&'a mut crate::event_history_v1::StepBudgetV1>,
+    },
 }
 
 fn settle_replayed_overrun(
@@ -1732,7 +1737,13 @@ fn replay_general_input_v1(
             .as_deref()
             .copied()
             .unwrap_or_else(|| original.engine.event_history.step_budget_v1()),
-        ReplayInputV1::DrakeValidation(original) => original.engine.event_history.step_budget_v1(),
+        ReplayInputV1::DrakeValidation {
+            original,
+            validation_budget,
+        } => validation_budget
+            .as_deref()
+            .copied()
+            .unwrap_or_else(|| original.engine.event_history.step_budget_v1()),
     };
     if let Err(crossed) = crate::step_bound_v1::budget_crossed_v1(entry_budget) {
         #[cfg(all(
@@ -1743,16 +1754,23 @@ fn replay_general_input_v1(
         note_bound_work_v1(|counts| counts.entry_crossings += 1);
         return match input {
             ReplayInputV1::Borrowed { .. } => Err(StopV1::Crossed(crossed)),
-            ReplayInputV1::DrakeValidation(original) => {
+            ReplayInputV1::DrakeValidation {
+                original,
+                validation_budget,
+            } => {
                 let mut staged = *original;
+                staged.engine.event_history.set_step_budget_v1(entry_budget);
                 let source = crossed.settle(&mut staged);
+                if let Some(meter) = validation_budget {
+                    *meter = staged.engine.event_history.step_budget_v1();
+                }
                 Ok((staged, source.map(bound_halt)))
             }
         };
     }
     let original: &GameState = match &input {
         ReplayInputV1::Borrowed { original, .. } => original,
-        ReplayInputV1::DrakeValidation(original) => original,
+        ReplayInputV1::DrakeValidation { original, .. } => original,
     };
     if has_pending(original) || locally_owned(original) {
         return Err("entry operation cannot recursively own another public checkpoint".into());
@@ -1818,13 +1836,16 @@ fn replay_general_input_v1(
             };
             (staged, Some(original), validation_budget)
         }
-        ReplayInputV1::DrakeValidation(original) => {
+        ReplayInputV1::DrakeValidation {
+            original,
+            validation_budget,
+        } => {
             if current_slots.is_some()
                 || !crate::drake_hatcher_v1::custody::enclosing_replay_active_v1()
             {
                 return Err("owned Drake replay requires its validation scope".into());
             }
-            (*original, None, None)
+            (*original, None, validation_budget)
         }
     };
     if let Some(budget) = validation_budget.as_deref() {
@@ -5549,7 +5570,9 @@ pub(crate) fn run_drake_operation_v1(
     state: &mut GameState,
     operation: &OperationV1,
 ) -> Result<(), String> {
-    crate::drake_hatcher_v1::custody::validate(state)?;
+    // Its enclosing replays are work of this interval.
+    crate::step_bound_v1::validate_metered_v1(state, crate::drake_hatcher_v1::custody::validate)
+        .map_err(StopV1::into_native_v1)?;
     let replayed = replay_live_v1(state, operation);
     install_replayed(state, replayed)
 }
@@ -5600,6 +5623,11 @@ pub(crate) fn with_borrowed_drake_replays_for_test<T>(run: impl FnOnce() -> T) -
 
 /// Consume the restored input of a custody validation. The original is
 /// reconstructed only if the operation must retain a suspended checkpoint.
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
 pub(crate) fn replay_drake_enclosing_owned_v1(
     original: GameState,
     operation: &OperationV1,
@@ -5607,16 +5635,56 @@ pub(crate) fn replay_drake_enclosing_owned_v1(
     used_banner: bool,
     restore_original: &dyn Fn() -> Result<GameState, String>,
 ) -> Result<GameState, String> {
+    replay_drake_enclosing_metered_v1(
+        original,
+        operation,
+        answers,
+        used_banner,
+        restore_original,
+        None,
+    )
+    .map(|(world, _)| world)
+    .map_err(StopV1::into_refusal)
+}
+
+/// [`replay_drake_enclosing_owned_v1`] charged to the meter of the interval
+/// its validation runs in, when it runs in one (`step_bound_v1`'s saved-state
+/// validation frames): the replay starts from that meter and reports to it
+/// on every outcome. Returns the replayed world with the decision it reached;
+/// a crossing is settled on that world (its halt is the decision, unless an
+/// earlier halt keeps precedence), and the caller reads it from the meter.
+pub(crate) fn replay_drake_enclosing_metered_v1(
+    original: GameState,
+    operation: &OperationV1,
+    answers: &[GeneralAnswerV36],
+    used_banner: bool,
+    restore_original: &dyn Fn() -> Result<GameState, String>,
+    validation_budget: Option<&mut crate::event_history_v1::StepBudgetV1>,
+) -> Result<(GameState, Option<Decision>), StopV1> {
     #[cfg(all(
         test,
         feature = "limited-fdn-fixtures",
         not(feature = "standard-magezero-fixtures")
     ))]
     if BORROWED_DRAKE_REPLAY_FOR_TEST.with(std::cell::Cell::get) {
-        return replay_drake_enclosing_v1(&original, operation, answers, used_banner);
+        return replay_general_input_v1(
+            ReplayInputV1::Borrowed {
+                original: &original,
+                validation_budget,
+            },
+            operation,
+            answers,
+            used_banner,
+            None,
+            None,
+            None,
+        );
     }
     replay_general_input_v1(
-        ReplayInputV1::DrakeValidation(Box::new(original)),
+        ReplayInputV1::DrakeValidation {
+            original: Box::new(original),
+            validation_budget,
+        },
         operation,
         answers,
         used_banner,
@@ -5624,8 +5692,6 @@ pub(crate) fn replay_drake_enclosing_owned_v1(
         Some(restore_original),
         None,
     )
-    .map(|(world, _)| world)
-    .map_err(StopV1::into_refusal)
 }
 
 /// Deliberately invalid saved-output mutation for the Drake memoization test.

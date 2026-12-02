@@ -508,6 +508,8 @@ pub(crate) fn resolve_owned(
         }
         _ => true, // The real engine's complete target recheck precedes this private loan.
     };
+    // The removal rows may be the crossing: no input capture follows.
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let world = WorldV1::capture(state)?;
     let input = append(
         state,
@@ -519,6 +521,8 @@ pub(crate) fn resolve_owned(
             world,
         },
     )?;
+    // The input row may be the crossing: the operation does not run.
+    crate::step_bound_v1::crossed_native_v1(state)?;
     super::execute_core(state, context, effect)?;
     if state.engine.halted.is_some() {
         return Err("Panda actual operation halted".into());
@@ -532,7 +536,10 @@ pub(crate) fn resolve_owned(
             operation: Some(operation),
         },
     )?;
-    validate_operation(state, operation)?;
+    // The self-check replays the operation: work of this interval, which a
+    // crossing (here or in an earlier row) ends before any replay.
+    crate::step_bound_v1::validate_metered_v1(state, |state| validate_operation(state, operation))
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
     Ok(())
 }
 fn validate_operation(state: &GameState, operation: u64) -> Result<(), String> {
@@ -590,17 +597,27 @@ fn validate_operation(state: &GameState, operation: u64) -> Result<(), String> {
     {
         return Err("Panda return input lost the original published target incarnation".into());
     }
-    replay
+    // The replay is work of the validated world's interval when a frame
+    // meters it (`step_bound_v1::validate_metered_v1`): it starts from that
+    // meter and reports back on every outcome. A crossing (the input row or
+    // the operation) ends it before any comparison.
+    let rebuild = crate::step_bound_v1::reconstruction_v1(state, &mut replay)?;
+    let replayed = replay
         .engine
         .event_history
         .push(state.engine.event_history[*input as usize].clone())
-        .defer_crossing_v1();
-    crate::linked_aura_operation_v1::with_panda_replay_borrow_v1(
-        &mut replay,
-        item,
-        &world.linked_borrow,
-        |replay| super::execute_core(replay, context, item.inline_effect.as_ref().unwrap()),
-    )?;
+        .map_err(|_crossed| String::from(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1))
+        .and_then(|()| {
+            crate::linked_aura_operation_v1::with_panda_replay_borrow_v1(
+                &mut replay,
+                item,
+                &world.linked_borrow,
+                |replay| super::execute_core(replay, context, item.inline_effect.as_ref().unwrap()),
+            )
+        })
+        .and_then(|()| crate::step_bound_v1::crossed_native_v1(&replay));
+    rebuild.finish_for(state, &replay, item.source)?;
+    replayed?;
     if replay.engine.halted.is_some()
         || replay.objects.try_get(object) != after.as_deref()
         || replay.engine.event_history.range_v2(*input as usize + 1..) != events
