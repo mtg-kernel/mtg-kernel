@@ -266,13 +266,63 @@ struct ProgramV2 {
     nvrtc_build: String,
 }
 
-/// The device-code path (`MTG_GPU_BATCHED_CODE`): `ptx` (default, M0) or
-/// `cubin`.
+/// The device-code path (`MTG_GPU_BATCHED_CODE`): `ptx` (default, M0),
+/// `cubin` (approved tuples only) or `cubin-qualify` (a qualification run:
+/// every image's complete tuple is recorded for the lead's approval, and the
+/// run's receipts name this mode).
 pub(crate) fn code_mode_v1() -> Result<&'static str, String> {
     match std::env::var("MTG_GPU_BATCHED_CODE").as_deref() {
         Err(_) | Ok("ptx") => Ok("ptx-jit"),
         Ok("cubin") => Ok("cubin"),
-        Ok(other) => Err(format!("MTG_GPU_BATCHED_CODE must be ptx or cubin, not {other}")),
+        Ok("cubin-qualify") => Ok("cubin-qualify"),
+        Ok(other) => Err(format!("MTG_GPU_BATCHED_CODE must be ptx, cubin or cubin-qualify, not {other}")),
+    }
+}
+
+/// The driver release (`610.88`, from nvidia-smi), once per process: the
+/// CUDA API version (`13030`) can stay the same across driver updates.
+static DRIVER_RELEASE: OnceLock<Result<String, String>> = OnceLock::new();
+
+/// The driver release; a CUBIN tuple needs it.
+pub(crate) fn driver_release_v1() -> Result<String, String> {
+    DRIVER_RELEASE
+        .get_or_init(|| {
+            for program in ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"] {
+                let Ok(out) = std::process::Command::new(program)
+                    .args(["--query-gpu=driver_version", "--format=csv,noheader"])
+                    .output()
+                else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                let first = text.lines().next().unwrap_or("").trim().to_owned();
+                if out.status.success() && !first.is_empty() && first.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    return Ok(first);
+                }
+            }
+            Err("the driver release is unknown (nvidia-smi gave none)".to_owned())
+        })
+        .clone()
+}
+
+/// The driver release if this process has read it (receipts).
+fn driver_release_recorded_v1() -> Option<String> {
+    DRIVER_RELEASE.get().and_then(|r| r.as_ref().ok().cloned())
+}
+
+/// Refuses an NVRTC identity that lacks its build ID or its full version.
+fn complete_nvrtc_build_v1(build: &str) -> Result<(), String> {
+    let parts: Vec<&str> = build.split("; ").collect();
+    let id = parts
+        .iter()
+        .any(|p| p.strip_prefix("Compiler Build ID:").is_some_and(|rest| !rest.trim().is_empty()));
+    let version = parts
+        .iter()
+        .any(|p| p.starts_with("Cuda compilation tools, release ") && p.contains(", V"));
+    if id && version {
+        Ok(())
+    } else {
+        Err(format!("incomplete NVRTC identity ({build}); a CUBIN tuple needs the build ID and the full version"))
     }
 }
 
@@ -294,34 +344,30 @@ pub(crate) fn nvrtc_build_v1(ptx: &str) -> String {
 }
 
 /// One qualified CUBIN (lead ruling for the M1 exit): the program, on this
-/// device architecture, driver and NVRTC build, gives this CUBIN.
+/// device architecture, driver (API version and release) and NVRTC build,
+/// gives this CUBIN.
 #[allow(dead_code)] // built only by the approved table, once tuples are pinned
 pub(crate) struct ApprovedCubinV1 {
     pub(crate) what: &'static str,
     pub(crate) arch: &'static str,
     pub(crate) driver_version: i32,
+    pub(crate) driver_release: &'static str,
     pub(crate) nvrtc_build: &'static str,
     pub(crate) program_sha256: &'static str,
     pub(crate) cubin_sha256: &'static str,
 }
 
 /// The approved CUBIN tuples. Empty until the lead approves the tuples of a
-/// qualification run (the matrix's K rows record them): until then cubin
-/// mode refuses every image. The default PTX mode does not use this table.
+/// qualification run of the production build (`cubin-qualify`, with the
+/// device loss on, at each width): until then cubin mode refuses every
+/// image. The default PTX mode does not use this table.
 pub(crate) const APPROVED_CUBINS_V1: &[ApprovedCubinV1] = &[];
 
-/// Tests: the qualification rows load unapproved tuples and record them.
-#[cfg(test)]
-static CUBIN_QUALIFY_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Tests: lets unapproved CUBIN tuples load, each recorded (`on`), or not.
-#[cfg(test)]
-pub(crate) fn set_cubin_qualify_for_test(on: bool) {
-    CUBIN_QUALIFY_FOR_TEST.store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Refuses a CUBIN whose (architecture, driver, NVRTC build, program,
-/// CUBIN) tuple is not approved: only qualified tuples load.
+/// Checks a CUBIN's complete tuple (architecture, driver API version and
+/// release, NVRTC build, program, CUBIN) before it loads. In `cubin` mode
+/// only approved tuples load; in `cubin-qualify` every complete tuple is
+/// recorded (`cubin-qualification`) for approval. Either way an incomplete
+/// NVRTC identity or an unknown driver release refuses the image.
 pub(crate) fn check_cubin_v1(
     what: &str,
     program_sha256: &str,
@@ -330,11 +376,14 @@ pub(crate) fn check_cubin_v1(
     driver_version: i32,
     cubin_sha256: &str,
 ) -> Result<(), String> {
+    complete_nvrtc_build_v1(nvrtc_build)?;
+    let driver_release = driver_release_v1()?;
     let arch = format!("sm_{}{}", cc.0, cc.1);
     let approved = APPROVED_CUBINS_V1.iter().any(|a| {
         a.what == what
             && a.arch == arch
             && a.driver_version == driver_version
+            && a.driver_release == driver_release
             && a.nvrtc_build == nvrtc_build
             && a.program_sha256 == program_sha256
             && a.cubin_sha256 == cubin_sha256
@@ -343,9 +392,9 @@ pub(crate) fn check_cubin_v1(
         return Ok(());
     }
     let tuple = serde_json::json!({"what": what, "arch": arch, "driver_version": driver_version,
-        "nvrtc_build": nvrtc_build, "program_sha256": program_sha256, "cubin_sha256": cubin_sha256});
-    #[cfg(test)]
-    if CUBIN_QUALIFY_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+        "driver_release": driver_release, "nvrtc_build": nvrtc_build, "program_sha256": program_sha256,
+        "cubin_sha256": cubin_sha256, "fault_cases_compiled": cfg!(any(test, feature = "gpu-exact-fault-injection-v1"))});
+    if code_mode_v1()? == "cubin-qualify" {
         resident::event("cubin-qualification", serde_json::json!({"tuple": tuple}));
         return Ok(());
     }
@@ -427,7 +476,7 @@ fn compile_program(
     let nvrtc_build = nvrtc_build_v1(&ptx_src);
     let code = code_mode_v1()?;
     let compiled_at = started.elapsed().as_secs_f64();
-    let (module, cubin_sha256, compile_seconds) = if code == "cubin" {
+    let (module, cubin_sha256, compile_seconds) = if code != "ptx-jit" {
         let image = nvrtc_cubin_v1(&source, "mtg_gpu_batched_v2.cu", cc, &COMPILE_OPTIONS)?;
         let cubin_sha256 = hex(&Sha256::digest(&image));
         check_cubin_v1(
@@ -1551,6 +1600,7 @@ pub fn receipt() -> Option<serde_json::Value> {
         "uuid": device.uuid,
         "compute_capability": [device.compute_capability.0, device.compute_capability.1],
         "driver_version": device.driver_version,
+        "driver_release": driver_release_recorded_v1(),
         "nvrtc_version": [device.nvrtc_version.0, device.nvrtc_version.1],
         "compile_options": COMPILE_OPTIONS,
         "cuda_source_sha256": hex(&Sha256::digest(SOURCE.as_bytes())),

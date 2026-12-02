@@ -155,7 +155,7 @@ impl BatchedDeviceV2 {
             let ptx_src = ptx.to_src();
             let ptx_sha256 = hex(&Sha256::digest(ptx_src.as_bytes()));
             let nvrtc_build = nvrtc_build_v1(&ptx_src);
-            let (module, cubin_sha256) = if code_mode_v1()? == "cubin" {
+            let (module, cubin_sha256) = if code_mode_v1()? != "ptx-jit" {
                 let image = nvrtc_cubin_v1(LOSS_SOURCE, "mtg_gpu_batched_v2_loss.cu", self.compute_capability, &COMPILE_OPTIONS)?;
                 let cubin_sha256 = hex(&Sha256::digest(&image));
                 check_cubin_v1(

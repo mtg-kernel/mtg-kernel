@@ -41,9 +41,11 @@
 //!
 //! **Records.** Resident-execution events go to stderr
 //! (`BATCHED_V2_RESIDENT {json}`) and, when `MTG_GPU_BATCHED_RESIDENT_LOG`
-//! names a file, to that JSON-lines file. The install checks the file
-//! against the run root and refuses a path under it. The records never enter
-//! a checkpoint, a committed record or the run identity.
+//! names a file, to that JSON-lines file. The install opens the file and
+//! keeps the handle, and refuses a destination under the run root (checked
+//! on the path, case-insensitively on Windows, and on the opened file's real
+//! path). The records never enter a checkpoint, a committed record or the
+//! run identity.
 //!
 //! **Fault cases** (tests and builds with `gpu-exact-fault-injection-v1`
 //! only; other builds compile no trap kernel):
@@ -377,9 +379,10 @@ fn fault_held(device: &mut BatchedDeviceV2, site: &str) -> bool {
 
 // ------------------------------------------------------------ records
 
-/// The resident log file the install accepted (`install_resident`): outside
-/// the run root it was given. Until then, events go to stderr only.
-static RESIDENT_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The resident log the install opened and accepted (`install_resident`):
+/// the open handle itself, so no later change of the pathname can redirect
+/// the appends. Until then, events go to stderr only.
+static RESIDENT_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 /// One resident event: stderr, and the accepted JSON-lines log, if any.
 pub(crate) fn event(kind: &str, fields: serde_json::Value) {
@@ -389,13 +392,61 @@ pub(crate) fn event(kind: &str, fields: serde_json::Value) {
     }
     let line = record.to_string();
     eprintln!("BATCHED_V2_RESIDENT {line}");
-    let path = RESIDENT_LOG.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    if let Some(path) = path {
+    let mut slot = RESIDENT_LOG.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(file) = slot.as_mut() {
         use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{line}");
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Whether `path` is `root` or lies under it, compared by components; on
+/// Windows without regard to case, as its file names are case-insensitive.
+fn under_v1(path: &Path, root: &Path) -> bool {
+    let fold = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| {
+                let part = c.as_os_str().to_string_lossy().into_owned();
+                if cfg!(windows) {
+                    part.to_lowercase()
+                } else {
+                    part
+                }
+            })
+            .collect()
+    };
+    let (path, root) = (fold(path), fold(root));
+    path.len() >= root.len() && path[..root.len()] == root[..]
+}
+
+/// Opens the resident log for appending and keeps the handle. A destination
+/// under the run root is refused twice: on the path before anything is
+/// opened (the run root resolved through its longest existing ancestor, so
+/// this holds before the run directory exists), and on the opened file's
+/// real path (links resolved). A file this call created is removed when the
+/// second check refuses it.
+fn open_resident_log_v1(log: &Path, run_root: Option<&Path>) -> Result<std::fs::File, String> {
+    if let Some(root) = run_root {
+        resident_log_outside_v1(log, root)?;
+    }
+    let existed = log.exists();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|e| format!("MTG_GPU_BATCHED_RESIDENT_LOG {}: {e}", log.display()))?;
+    if let Some(root) = run_root {
+        let real = log
+            .canonicalize()
+            .map_err(|e| format!("MTG_GPU_BATCHED_RESIDENT_LOG {}: {e}", log.display()))?;
+        if let Err(error) = resident_log_outside_v1(&real, root) {
+            drop(file);
+            if !existed {
+                let _ = std::fs::remove_file(&real);
+            }
+            return Err(error);
         }
     }
+    Ok(file)
 }
 
 /// `path` as an absolute path whose longest existing ancestor is
@@ -428,7 +479,7 @@ fn absolute_v1(path: &Path) -> Result<PathBuf, String> {
 fn resident_log_outside_v1(log: &Path, root: &Path) -> Result<PathBuf, String> {
     let log = absolute_v1(log)?;
     let root = absolute_v1(root)?;
-    if log.starts_with(&root) {
+    if under_v1(&log, &root) {
         return Err(format!(
             "MTG_GPU_BATCHED_RESIDENT_LOG {} lies under the run root {}; the resident log must be outside the run tree",
             log.display(),
@@ -542,7 +593,7 @@ impl BatchedDeviceV2 {
             let ptx_src = ptx.to_src();
             let ptx_sha256 = hex(&Sha256::digest(ptx_src.as_bytes()));
             let nvrtc_build = nvrtc_build_v1(&ptx_src);
-            let (module, cubin_sha256) = if code_mode_v1()? == "cubin" {
+            let (module, cubin_sha256) = if code_mode_v1()? != "ptx-jit" {
                 let image = nvrtc_cubin_v1(&source, "mtg_gpu_batched_v2_resident.cu", self.compute_capability, &COMPILE_OPTIONS)?;
                 let cubin_sha256 = hex(&Sha256::digest(&image));
                 check_cubin_v1(
@@ -902,10 +953,7 @@ impl BatchedDeviceV2 {
 /// `run_root` (the run's output tree), or the install is refused.
 pub fn install_resident(ordinal: usize, run_root: Option<&Path>) -> Result<(), String> {
     let log = match std::env::var_os("MTG_GPU_BATCHED_RESIDENT_LOG") {
-        Some(path) => Some(match run_root {
-            Some(root) => resident_log_outside_v1(Path::new(&path), root)?,
-            None => absolute_v1(Path::new(&path))?,
-        }),
+        Some(path) => Some(open_resident_log_v1(Path::new(&path), run_root)?),
         None => None,
     };
     *RESIDENT_LOG.lock().unwrap_or_else(PoisonError::into_inner) = log;
@@ -1075,6 +1123,19 @@ mod tests {
         assert!(resident_log_outside_v1(&root.join("..").join("run").join("x.jsonl"), &root).is_err());
         assert!(resident_log_outside_v1(&base.join("resident.jsonl"), &root).is_ok());
         assert!(resident_log_outside_v1(&base.join("run-other").join("x.jsonl"), &root).is_ok());
+        // Windows names are case-insensitive: another spelling of the root
+        // is the root.
+        if cfg!(windows) {
+            assert!(resident_log_outside_v1(&base.join("RUN").join("x.jsonl"), &root).is_err());
+        }
+        // The kept handle: opened outside the root and written; a log under
+        // the root is refused before any file is created.
+        let mut file = open_resident_log_v1(&base.join("resident.jsonl"), Some(&root)).unwrap();
+        use std::io::Write;
+        writeln!(file, "{{}}").unwrap();
+        assert!(open_resident_log_v1(&root.join("y.jsonl"), Some(&root)).is_err());
+        assert!(!root.join("y.jsonl").exists());
+        drop(file);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -127,7 +127,8 @@ fn timing_key(key: &str) -> bool {
         .any(|part| key.contains(part))
 }
 
-// ---- The recovery comparator (resumed against uninterrupted runs ONLY).
+// ---- The recovery comparator (resumed runs against the uninterrupted one;
+// also D and K's uninterrupted runs against the reference).
 //
 // Every normalization, what it neutralizes and why (each affected file's
 // content is still compared directly):
@@ -136,7 +137,7 @@ fn timing_key(key: &str) -> bool {
 //    earlier attempt's collection);
 // 2. the run directory, in its plain and canonical (`\\?\`) forms, becomes
 //    `<RUN>` inside JSON string fields; attempt numbers become `attempt-N`
-//    (in names, and in the contents of JSON and other text records);
+//    in file names and in JSON string fields and keys;
 // 3. any 64-hex string that is the sha256 of a file in the run (a pin's
 //    digest, or a loose field such as `output_identity.checkpoint_sha256`)
 //    becomes `<FILE:normalized name>`: such digests differ only through
@@ -152,9 +153,13 @@ fn timing_key(key: &str) -> bool {
 // its JSON document is normalized as JSON (rules 2 to 5, on its fields
 // only), and its header constants, section table and tensor data are
 // compared exactly, as entries of their own (`KEY#head`, `KEY#table`,
-// `KEY#tensors`). Any other binary record is compared exactly.
+// `KEY#tensors`). Normalization is chosen by known record format only (that
+// container, or a `.json` file that parses as JSON); every other file is an
+// unknown format and is compared verbatim (Astra round 2, finding 2).
 //
-// CPU-vs-GPU identity never uses this comparator: see `raw_identity_v1`.
+// Used for resumed runs against the uninterrupted one, and for D and K's
+// uninterrupted runs against the reference. CPU-vs-GPU identity never uses
+// this comparator: see `raw_identity_v1`.
 
 /// A v2 checkpoint container's parts by its layout: the constant header
 /// (magic, version, reserved), the JSON document, the section table, and the
@@ -190,9 +195,19 @@ fn normalize_json(value: &mut Value, runs: &[String], files: &BTreeMap<String, S
                     *text = text.replace(run.as_str(), "<RUN>");
                 }
             }
+            if text.contains("attempt-") {
+                *text = String::from_utf8(replace_attempt_numbers(text.as_bytes())).unwrap();
+            }
         }
         Value::Object(map) => {
             map.retain(|key, _| !timing_key(key));
+            // Attempt numbers in keys too (maps keyed by a path).
+            if map.keys().any(|key| key.contains("attempt-")) {
+                let entries = std::mem::take(map);
+                for (key, item) in entries {
+                    map.insert(String::from_utf8(replace_attempt_numbers(key.as_bytes())).unwrap(), item);
+                }
+            }
             for (key, item) in map.iter_mut() {
                 if key == "episodes_sha256" {
                     *item = json!("<DERIVED>");
@@ -249,17 +264,26 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
         // The v2 checkpoint container (named .json): its document as JSON;
         // its header constants, table and tensors exactly (see above).
         if let Some((head, document, table, data)) = container_parts_v1(raw) {
-            let mut value: Value = serde_json::from_slice(&replace_attempt_numbers(document)).unwrap();
-            normalize_json(&mut value, &runs, &files);
+            // A document that does not parse (an altered byte) is compared
+            // verbatim.
+            let document = match serde_json::from_slice::<Value>(document) {
+                Ok(mut value) => {
+                    normalize_json(&mut value, &runs, &files);
+                    serde_json::to_vec(&value).unwrap()
+                }
+                Err(_) => document.to_vec(),
+            };
             out.insert(format!("{key}#head"), head.to_vec());
             out.insert(format!("{key}#table"), table.to_vec());
             out.insert(format!("{key}#tensors"), data.to_vec());
-            out.insert(key, serde_json::to_vec(&value).unwrap());
+            out.insert(key, document);
             continue;
         }
-        let text = std::str::from_utf8(raw).is_ok_and(|t| !t.contains('\0'));
-        let parsed = if key.ends_with(".json") && text {
-            serde_json::from_slice::<Value>(&replace_attempt_numbers(raw)).ok()
+        // The other known record format: a JSON record (a `.json` file that
+        // parses as JSON), normalized in its fields. Any other file is an
+        // unknown format and is compared verbatim.
+        let parsed = if key.ends_with(".json") {
+            serde_json::from_slice::<Value>(raw).ok()
         } else {
             None
         };
@@ -268,9 +292,6 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
                 normalize_json(&mut value, &runs, &files);
                 serde_json::to_vec(&value).unwrap()
             }
-            // Other text records: attempt numbers only.
-            None if text => replace_attempt_numbers(raw),
-            // Other binary records: exactly as written.
             None => raw.clone(),
         };
         out.insert(key, bytes);
@@ -741,13 +762,13 @@ fn m1_resident_in_process_matrix() {
     for (case, env_name, env_value, rebuild) in [
         ("D device-loss qualify", "MTG_GPU_BATCHED_LOSS", "device-qualify", false),
         ("D device-loss", "MTG_GPU_BATCHED_LOSS", "device", false),
-        ("K cubin code", "MTG_GPU_BATCHED_CODE", "cubin", true),
+        // K runs the qualification mode: each complete tuple is recorded. The
+        // helper here is the test build's (with the trap kernel), so these
+        // tuples are not production ones; those come from the production
+        // build's own qualification run.
+        ("K cubin code", "MTG_GPU_BATCHED_CODE", "cubin-qualify", true),
     ] {
         std::env::set_var(env_name, env_value);
-        // The CUBIN rows qualify: an unapproved tuple loads and is recorded
-        // (a `cubin-qualification` event) for the lead's approval; outside
-        // tests, cubin mode loads approved tuples only.
-        batched_v2::set_cubin_qualify_for_test(rebuild);
         if rebuild {
             batched_v2::mark_lost_for_test("code path change");
         }
@@ -777,7 +798,6 @@ fn m1_resident_in_process_matrix() {
             let _ = fs::remove_dir_all(&run.output_directory);
         }
         std::env::remove_var(env_name);
-        batched_v2::set_cubin_qualify_for_test(false);
         if rebuild {
             batched_v2::mark_lost_for_test("code path change back");
         }
@@ -888,7 +908,8 @@ fn m1_resident_child_run() {
     let path = PathBuf::from(std::env::var_os("MTG_M1_CONFIG").expect("MTG_M1_CONFIG"));
     let config: NativeExpandedTrainingRunV1 = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     if let Some(ordinal) = std::env::var("MTG_M1_GPU").ok().and_then(|v| v.parse().ok()) {
-        crate::gpu_exact_v1::install_batched_v2_resident(ordinal, None).unwrap();
+        // The child's run root: its resident log must lie outside it.
+        crate::gpu_exact_v1::install_batched_v2_resident(ordinal, Some(config.output_directory.as_path())).unwrap();
     }
     let result = run_native_expanded_training_v1(&config, None).unwrap();
     println!("M1_CHILD_RESULT {}", json!({"identity": final_identity(&result).0,
