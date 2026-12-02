@@ -212,6 +212,28 @@ impl SlotTableV1 {
         Some((index, slot.generation))
     }
 
+    /// Ends every live lease of `holder` (its session ended), so each slot is reissued at once
+    /// with a new generation (§7.6: a lost actor's unfinished slots are re-leased).
+    pub(crate) fn expire_holder_v1(&mut self, holder: &str, now: Instant) {
+        for slot in &mut self.slots {
+            if let Some(lease) = slot.lease.as_mut().filter(|lease| lease.holder == holder) {
+                lease.expires = lease.expires.min(now);
+            }
+        }
+    }
+
+    /// Ends one lease generation at once (a REFUSE, or a record refused at the transport).
+    pub(crate) fn expire_lease_v1(&mut self, slot: usize, generation: u64, now: Instant) {
+        if let Some(lease) = self
+            .slots
+            .get_mut(slot)
+            .and_then(|slot| slot.lease.as_mut())
+            .filter(|lease| lease.generation == generation)
+        {
+            lease.expires = lease.expires.min(now);
+        }
+    }
+
     /// The lowest slot without a committed record (the gap the GAP frame announces).
     pub(crate) fn gap_v1(&self) -> Option<usize> {
         self.slots.iter().position(|slot| slot.committed.is_none())

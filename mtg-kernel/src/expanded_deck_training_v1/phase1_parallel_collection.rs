@@ -388,9 +388,11 @@ pub(super) enum SlotPurposeV1 {
 /// The pooled backend's job runner (E3, design v5 §7). Local workers lease the earliest gap
 /// from the batch's slot table and submit through its commit path. When no slot is left to
 /// lease, they replay the committed slots whose cross-check the batch still owes. Results come
-/// back in slot order with per-worker timings, as `ordered_parallel_jobs_scheduled_v1` returns
-/// them, and a failed or panicking job cancels new dispatch the same way. `C` is a worker's own
-/// context (a [`CollectorV1`] in collection).
+/// back by slot (`None` for a slot this host did not play) with per-worker timings, and a failed
+/// or panicking job cancels new dispatch as in `ordered_parallel_jobs_scheduled_v1`. `stop`
+/// cancels it from outside (a batch failed by a remote frame), and while `may_play` is false the
+/// workers lease no slot and only run cross-checks. `C` is a worker's own context (a
+/// [`CollectorV1`] in collection).
 pub(super) fn pooled_parallel_jobs_v1<C, T, F, I>(
     contexts: Vec<C>,
     job_count: usize,
@@ -398,7 +400,9 @@ pub(super) fn pooled_parallel_jobs_v1<C, T, F, I>(
     lease_term: std::time::Duration,
     work: F,
     on_idle: I,
-) -> Result<(Vec<T>, Vec<WorkerTimingV1>), String>
+    may_play: &(dyn Fn() -> bool + Sync),
+    stop: &(dyn Fn() -> Option<String> + Sync),
+) -> Result<(Vec<Option<T>>, Vec<WorkerTimingV1>), String>
 where
     C: Send,
     T: Send,
@@ -431,9 +435,17 @@ where
                     let mut episode_seconds = Vec::new();
                     let mut idle_called = false;
                     while !cancelled.load(Ordering::Acquire) {
-                        let lease = committer.with_table_v1(|table| {
-                            table.lease_v1(&holder, Instant::now(), lease_term)
-                        });
+                        if let Some(reason) = stop() {
+                            cancelled.store(true, Ordering::Release);
+                            return Err(reason);
+                        }
+                        let lease = if may_play() {
+                            committer.with_table_v1(|table| {
+                                table.lease_v1(&holder, Instant::now(), lease_term)
+                            })
+                        } else {
+                            None
+                        };
                         let (index, generation, purpose) = match lease {
                             Some((index, generation)) => (index, generation, SlotPurposeV1::Play),
                             None => {
@@ -533,12 +545,88 @@ where
         if let Some(error) = failure {
             return Err(error);
         }
-        let outputs = ordered
-            .into_iter()
-            .enumerate()
-            .map(|(index, result)| result.ok_or_else(|| format!("missing episode {index}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((outputs, timings))
+        Ok((ordered, timings))
+    })
+}
+
+/// What a collection's workers need, built once per collection and the same way on the learner
+/// host and on a pooled actor (E3 design v5 §4): the learner's policy forked per worker, the
+/// learner, its state digest, its input contract and the verified opponent sources.
+pub(super) struct CollectionSetupV1 {
+    pub(super) learner: ExpandedSeatBehaviorV1,
+    pub(super) state_hash: String,
+    pub(super) input_contract: Option<no_state_digest_v1::InputContractRecordV1>,
+    pub(super) verified_sources: Vec<ExpandedModelSourceV1>,
+    pub(super) contexts: Vec<CollectorV1>,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the collection command's setup fields"
+)]
+pub(super) fn collection_setup_v1(
+    source: &ExpandedModelSourceV1,
+    episodes: &[ExpandedEpisodeV1],
+    worker_count: usize,
+    collection_sampler: CollectionSamplerV1,
+    training_math: TrainingMathV1,
+    ex1: Option<&super::ex1_collect_v1::Ex1CollectOptionsV1>,
+    carried: Option<&super::CarriedLearnerV1>,
+    refusal_voids: bool,
+) -> Result<CollectionSetupV1, String> {
+    let (policy, learner, state_hash) = if source.s_learner.is_some() {
+        super::s_learner_v1::collection_learner_v1(source, training_math, collection_sampler)?
+    } else if source.w_learner.is_some() {
+        ensure(
+            ex1.is_none(),
+            "a wide learner refuses EX1 and W5 search collection",
+        )?;
+        super::w_learner_v1::collection_learner_v1(source, training_math, collection_sampler)?
+    } else {
+        let (mut policy, identity, transfer) =
+            super::load_collection_policy_and_identity_v1(source, carried)?;
+        super::bind_collection_training_math_v1(
+            source,
+            transfer.as_ref(),
+            training_math,
+            &mut policy,
+        )?;
+        collection_sampler.apply_to_learner_v1(&mut policy)?;
+        if let Some(context) = &transfer {
+            context.validate_batch(episodes)?;
+        }
+        let state_hash = identity.state_sha256.clone();
+        let learner = ExpandedSeatBehaviorV1 {
+            source: source.clone(),
+            identity,
+        };
+        (policy, learner, state_hash)
+    };
+    let input_contract = no_state_digest_v1::policy_contract_record_v1(&policy)?;
+    if refusal_voids {
+        // V4 and its FlatV9 successor emit typed encoder refusals. Learner
+        // and opponent generations are checked per episode by the collector.
+        ensure(
+            policy.feature_identity_v1().generation == FreshLineageGenerationV1::V4,
+            "encoder_refusal_voids requires the V4 feature generation",
+        )?;
+    }
+    let verified_sources = verify_collection_opponent_sources_v1(episodes)?;
+    let contexts = (0..worker_count)
+        .map(|_| {
+            Ok(CollectorV1 {
+                policy: policy.fork_for_collection_v3()?,
+                opponent_cache: OpponentCacheV1::for_collection(verified_sources.clone())
+                    .with_training_math_v1(training_math),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(CollectionSetupV1 {
+        learner,
+        state_hash,
+        input_contract,
+        verified_sources,
+        contexts,
     })
 }
 
@@ -602,6 +690,12 @@ pub(super) fn collect_parallel_v1(
             "the pooled backend refuses encoder refusal voids",
         )?;
     }
+    if pooled.is_some_and(|config| config.remote.is_some()) {
+        ensure(
+            !collection_sampler.is_encoder_checked_uniform_v1(),
+            "pooled actors refuse encoder-checked uniform measurement",
+        )?;
+    }
     let mut ids = BTreeSet::new();
     for episode in &episodes {
         episode.configurations()?;
@@ -611,55 +705,23 @@ pub(super) fn collect_parallel_v1(
         !output_directory.exists(),
         "output directory already exists",
     )?;
-    let (policy, learner, state_hash) = if source.s_learner.is_some() {
-        super::s_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
-    } else if source.w_learner.is_some() {
-        ensure(
-            ex1.is_none(),
-            "a wide learner refuses EX1 and W5 search collection",
-        )?;
-        super::w_learner_v1::collection_learner_v1(&source, training_math, collection_sampler)?
-    } else {
-        let (mut policy, identity, transfer) =
-            super::load_collection_policy_and_identity_v1(&source, carried)?;
-        super::bind_collection_training_math_v1(
-            &source,
-            transfer.as_ref(),
-            training_math,
-            &mut policy,
-        )?;
-        collection_sampler.apply_to_learner_v1(&mut policy)?;
-        if let Some(context) = &transfer {
-            context.validate_batch(&episodes)?;
-        }
-        let state_hash = identity.state_sha256.clone();
-        let learner = ExpandedSeatBehaviorV1 {
-            source: source.clone(),
-            identity,
-        };
-        (policy, learner, state_hash)
-    };
-    let input_contract = no_state_digest_v1::policy_contract_record_v1(&policy)?;
-    if encoder_refusal_voids.is_some() {
-        // V4 and its FlatV9 successor emit typed encoder refusals. Learner
-        // and opponent generations are checked per episode by the collector.
-        ensure(
-            policy.feature_identity_v1().generation == FreshLineageGenerationV1::V4,
-            "encoder_refusal_voids requires the V4 feature generation",
-        )?;
-    }
-    let verified_sources = verify_collection_opponent_sources_v1(&episodes)?;
-    let worker_count = workers.min(episodes.len());
-    let contexts = (0..worker_count)
-        .map(|_| {
-            Ok(CollectorV1 {
-                policy: policy.fork_for_collection_v3()?,
-                opponent_cache: OpponentCacheV1::for_collection(verified_sources.clone())
-                    .with_training_math_v1(training_math),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    drop(policy);
+    let CollectionSetupV1 {
+        learner,
+        state_hash,
+        input_contract,
+        verified_sources,
+        contexts,
+    } = collection_setup_v1(
+        &source,
+        &episodes,
+        workers.min(episodes.len()),
+        collection_sampler,
+        training_math,
+        ex1.as_ref(),
+        carried,
+        encoder_refusal_voids.is_some(),
+    )?;
+    let worker_count = contexts.len();
     let initialization_seconds = started.elapsed().as_secs_f64();
     // The pooled backend opens the batch with every new directory made durable (§7.5).
     let committer = match pooled {
@@ -746,7 +808,61 @@ pub(super) fn collect_parallel_v1(
                 serde_json::to_vec(entries).unwrap_or_default(),
             ))
         };
-        pooled_parallel_jobs_v1(
+        // Remote play (M1b): the batch is routable, and every live peer confirmed its behavior.
+        let remote = match &config.remote {
+            Some(remote) => {
+                let command = ExpandedTrainingCommandV1::CollectParallel {
+                    source: source.clone(),
+                    episodes: episodes.clone(),
+                    workers,
+                    max_non_natural_episode_fraction,
+                    collection_sampler,
+                    training_math,
+                    ex1: None,
+                    record_envelope,
+                    trajectory_format,
+                    encoder_refusal_voids: None,
+                    output_directory: output_directory.clone(),
+                };
+                let batch =
+                    std::sync::Arc::new(super::pooled_receiver_v1::RemoteBatchV1::new_v1(
+                        std::sync::Arc::clone(committer),
+                        episodes.clone(),
+                        state_hash.clone(),
+                        max_non_natural_episode_fraction,
+                        command,
+                        trajectory_format,
+                        &record_envelope,
+                    )?);
+                let admitted = remote.receiver.open_batch_v1(&batch, &remote.peers)?;
+                Some((remote, batch, admitted))
+            }
+            None => None,
+        };
+        let stop = || remote.as_ref().and_then(|(_, batch, _)| batch.failure_v1());
+        let may_play = || match &remote {
+            Some((remote, _, admitted)) => {
+                remote.local_play || admitted.iter().all(|peer| !peer.alive_v1())
+            }
+            None => true,
+        };
+        let played = std::thread::scope(|scope| {
+            if let Some((remote, batch, admitted)) = &remote {
+                batch.start_workers_v1();
+                let workers = remote.receiver.settings.workers;
+                for gap_worker in std::iter::repeat_n(false, workers).chain([true]) {
+                    scope.spawn(move || remote.receiver.verify_loop_v1(batch, gap_worker));
+                }
+                for peer in admitted {
+                    scope.spawn(move || {
+                        if let Err(error) = remote.receiver.pump_v1(peer, batch, config.lease_term)
+                        {
+                            eprintln!("e3 receiver: peer {}: {error}", peer.name);
+                        }
+                    });
+                }
+            }
+            let played = pooled_parallel_jobs_v1(
             contexts,
             episodes.len(),
             committer,
@@ -855,7 +971,26 @@ pub(super) fn collect_parallel_v1(
                 }
             },
             trajectory_parse_ahead_v1::start_helper_v1,
-        )
+            &may_play,
+            &stop,
+            );
+            if let Some((remote, batch, _)) = &remote {
+                remote.receiver.close_batch_v1(batch);
+            }
+            played
+        });
+        // Every slot's pin comes from the commit path; a local play adds its uniform counts.
+        played.and_then(|(local, timings)| {
+            let pins = committer
+                .pins_in_slot_order_v1()
+                .ok_or("a pooled batch ended with a slot missing")?;
+            let outputs = pins
+                .into_iter()
+                .zip(local)
+                .map(|(pin, played)| (pin, None, played.and_then(|(_, _, uniform)| uniform)))
+                .collect();
+            Ok((outputs, timings))
+        })
     } else {
         ordered_parallel_jobs_scheduled_v1(
             contexts,
@@ -917,6 +1052,19 @@ pub(super) fn collect_parallel_v1(
     let mut ledger_entries = ledger
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Remote records and FAILs bring their entries through the commit path (M1b); an entry a
+    // local worker also recorded appears once.
+    if let Some(committer) = &committer {
+        let mut known: BTreeSet<Vec<u8>> = ledger_entries
+            .iter()
+            .filter_map(|entry| serde_json::to_vec(entry).ok())
+            .collect();
+        for entry in committer.ledger_v1() {
+            if serde_json::to_vec(&entry).is_ok_and(|bytes| known.insert(bytes)) {
+                ledger_entries.push(entry);
+            }
+        }
+    }
     ledger_entries.sort_by_key(|entry| (entry.slot, entry.attempt));
     let failed_slots: BTreeSet<usize> = ledger_entries.iter().map(|entry| entry.slot).collect();
     let failed_fraction = failed_slots.len() as f32 / episodes.len() as f32;
@@ -1830,6 +1978,8 @@ mod tests {
                 Ok(None::<()>)
             },
             || {},
+            &|| true,
+            &|| None,
         );
         let error = result.unwrap_err();
         assert!(error.contains("episode 2: slot 2 failed"), "{error}");
@@ -1932,6 +2082,115 @@ mod tests {
             .filter(|kind| kind.starts_with("batch_"))
             .collect();
         assert_eq!(phases, ["batch_open", "batch_sealed", "batch_committed"]);
+    }
+
+    /// An actor in this process, over OS pipes: the identical executable, so HELLO admits it.
+    fn loopback_peer_v1(
+        receiver: &std::sync::Arc<super::super::pooled_receiver_v1::ReceiverV1>,
+        name: &str,
+        workers: usize,
+    ) -> std::sync::Arc<super::super::pooled_receiver_v1::PeerSessionV1> {
+        let (mut actor_reader, learner_writer) = std::io::pipe().unwrap();
+        let (learner_reader, mut actor_writer) = std::io::pipe().unwrap();
+        let label = name.to_string();
+        std::thread::spawn(move || {
+            if let Err(error) = super::super::pooled_actor_v1::run_actor_v1(
+                &mut actor_reader,
+                &mut actor_writer,
+                workers,
+            ) {
+                eprintln!("loopback actor {label}: {error}");
+            }
+        });
+        let stream = super::super::pooled_carrier_v1::CarrierStreamV1::from_parts_v1(
+            Box::new(learner_reader),
+            Box::new(learner_writer),
+        );
+        receiver
+            .open_session_v1(name, workers, 64 << 20, stream)
+            .unwrap()
+    }
+
+    /// The M1b exit on loopback (E3 design v5 §5.2): with an actor in this process over pipes,
+    /// the pooled store at 50% and at 100% remote share equals the in-process store at the same
+    /// logical root, and the journal shows which slots the actor played.
+    #[test]
+    fn pooled_collection_with_a_loopback_actor_matches_the_in_process_collection() {
+        use super::super::pooled_journal_v1::read_journal_v1;
+        use super::super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1, ReceiverV1};
+        use super::super::pooled_stream_v1::{PooledConfigV1, RemotePlayV1};
+        use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
+        let (root, source, episodes) = pooled_fixture_v1("pooled-loopback", 6, 2_026_120_400);
+        let run = |config: Option<&PooledConfigV1>| {
+            collect_parallel_v1(
+                source.clone(),
+                episodes.clone(),
+                2,
+                0.0,
+                CollectionSamplerV1::Legacy,
+                TrainingMathV1::PlatformLibm,
+                None,
+                Default::default(),
+                Default::default(),
+                None,
+                root.join("collect"),
+                None,
+                config,
+            )
+        };
+        run(None).unwrap();
+        fs::rename(root.join("collect"), root.join("collect-in-process")).unwrap();
+        for (label, local_play) in [("half", true), ("all", false)] {
+            let (config, journal) =
+                pooled_test_config_v1(&root.join(format!("{label}.journal")), "pooled-loopback");
+            let receiver = ReceiverV1::new_v1(
+                ReceiverSettingsV1::default(),
+                "pooled-loopback".into(),
+                ReceiverHooksV1::default(),
+            )
+            .unwrap();
+            let peer = loopback_peer_v1(&receiver, label, 2);
+            let config = config.with_remote_v1(RemotePlayV1 {
+                receiver,
+                peers: vec![std::sync::Arc::clone(&peer)],
+                local_play,
+            });
+            let result = run(Some(&config));
+            peer.close_v1(std::time::Duration::from_secs(5));
+            result.unwrap();
+            let comparison = compare_stores_v1(
+                &StoreV1 {
+                    directory: root.join("collect-in-process"),
+                    provenance: None,
+                },
+                &StoreV1 {
+                    directory: root.join("collect"),
+                    provenance: None,
+                },
+                &root.join("collect"),
+            )
+            .unwrap();
+            assert!(comparison.passed(), "{label}: {:?}", comparison.differences);
+            let (records, torn) = read_journal_v1(&journal).unwrap();
+            assert!(!torn);
+            let remote = records
+                .iter()
+                .filter(|r| {
+                    r["kind"] == "identity"
+                        && r["source"]
+                            .as_str()
+                            .is_some_and(|source| source.starts_with("Remote"))
+                })
+                .count();
+            eprintln!("loopback {label}: {remote} of 6 slots played by the actor");
+            if local_play {
+                assert!(remote >= 1, "{label}: the actor played no slot");
+            } else {
+                assert_eq!(remote, 6, "{label}: every slot is the actor's");
+            }
+            config.publish_complete_v1(0, || Ok(())).unwrap();
+            fs::rename(root.join("collect"), root.join(format!("collect-{label}"))).unwrap();
+        }
     }
 
     /// Parse-ahead end to end: every trajectory a parallel collection

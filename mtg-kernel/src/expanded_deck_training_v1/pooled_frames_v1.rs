@@ -4,6 +4,9 @@
 //! Each frame starts with magic, a little-endian u32 JSON header length and a
 //! little-endian u64 body length, followed by the header JSON and body bytes.
 
+// The actor and the receiver (M1b) are its callers.
+#![allow(dead_code)]
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -78,6 +81,9 @@ pub(crate) enum FrameHeaderV1 {
         schema: String,
         /// Actor build accepted by the learner.
         accepted_build: String,
+        /// Wire credit for this connection, in bytes: the receiver has reserved buffers for
+        /// this many body bytes in flight (section 8.1).
+        credit_bytes: u64,
     },
     /// Behavior policy offered by the learner.
     Version {
@@ -716,6 +722,7 @@ mod tests {
                     epoch: "epoch".into(),
                     schema: FRAME_SCHEMA_V1.into(),
                     accepted_build: "actor".into(),
+                    credit_bytes: 1 << 20,
                 },
             ),
             (

@@ -61,6 +61,16 @@ fn run() -> Result<(), String> {
         }
         Some("--write-portable-chain") => return write_portable_chain(),
         Some("--inspect-portable-chain") => return inspect_portable_chain(),
+        // E3 actor mode (design v5 §4): frames on stdin and stdout until the learner's BYE.
+        Some("--pooled-actor-v1") => {
+            let workers = match std::env::args().nth(2) {
+                Some(workers) => workers
+                    .parse()
+                    .map_err(|_| "usage: --pooled-actor-v1 [WORKERS]")?,
+                None => 2,
+            };
+            return mtg_kernel::expanded_deck_training_v1::run_pooled_actor_v1(workers);
+        }
         Some("--validate-config") => {
             // Only the read-only parser uses this stack.
             return std::thread::Builder::new()
