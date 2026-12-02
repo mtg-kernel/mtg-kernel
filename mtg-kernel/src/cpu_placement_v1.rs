@@ -347,6 +347,8 @@ pub(crate) mod linux_v1 {
 
     #[repr(C)]
     struct SchedParamV1 {
+        // Read by the kernel only.
+        #[allow(dead_code)]
         priority: c_int,
     }
 
@@ -1745,7 +1747,7 @@ pub(crate) mod test_support_v1 {
     /// The receipts a run wrote under `output`, in the order written.
     pub(crate) fn receipts_v1(output: &Path) -> Vec<Value> {
         let directory = output.join(RECEIPT_DIRECTORY_V1);
-        let mut paths: Vec<PathBuf> = match std::fs::read_dir(&directory) {
+        let mut paths: Vec<PathBuf> = match std::fs::read_dir(directory) {
             Ok(entries) => entries
                 .map(|entry| entry.expect("receipt entry").path())
                 .collect(),

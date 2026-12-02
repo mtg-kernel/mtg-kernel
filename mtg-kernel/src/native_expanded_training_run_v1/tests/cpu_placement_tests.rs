@@ -18,8 +18,8 @@ use crate::cpu_placement_v1::test_support_v1::{
 };
 use crate::cpu_placement_v1::{ControllerV1, PhaseV1, PlacementModeV1};
 use crate::native_expanded_training_run_v1::lag_points_for_test_v1::with_lag_points_v1;
-use std::collections::BTreeMap;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Every placement M1.2 checks: shared, priority, and partitions with G's
