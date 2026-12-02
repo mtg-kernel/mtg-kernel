@@ -3198,6 +3198,17 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
     // expose only the pending public copy menu or the viewer's own options.
     let mage_refused = if text_mode.accepts_public_shroud() {
         crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_copy_successor(state)
+    } else if text_mode == ObservationTextModeV2::CubeFlatV1
+        && crate::flat_policy_v6::in_v9_scope_v1()
+    {
+        // FlatV9's copy entry (C/R addendum v3 B38): inside the V9 scope a
+        // physical Phyrexian Metamorph's copy or option step that
+        // `flat_policy_v6::copy_entry_admitted_v1` proves is admitted; every
+        // other checkpoint, Show and Tell's private hand stage included, and
+        // the history clause still refuse.
+        (crate::copy_entry_v1::flat_pending_requires_successor(state)
+            && !crate::flat_policy_v6::copy_entry_admitted_v1(state))
+            || crate::copy_entry_v1::flat_history_requires_successor(state)
     } else if matches!(
         text_mode,
         ObservationTextModeV2::FlatForbiddenElided | ObservationTextModeV2::CubeFlatV1
@@ -4536,6 +4547,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
     if cube_v1_decision_local_library(state, acting_player, &mut observation.extensions) {
         cube_v1_order_observation_library_targets(&mut observation)?;
     }
+    cube_v9_copy_entry_library_v1(state, acting_player, &mut observation.extensions);
     Ok(observation)
 }
 
@@ -6871,7 +6883,54 @@ pub(crate) fn policy_observation_extensions_cube_v1(
         (accept_akroma, accept_faebloom, accept_hunter, accept_panda),
     )?;
     cube_v1_decision_local_library(state, acting_player, &mut extensions);
+    cube_v9_copy_entry_library_v1(state, acting_player, &mut extensions);
     Ok(extensions)
+}
+
+/// FlatV9's copy entry (C/R addendum v3 A2 C, B38): an admitted copy
+/// entry's Tinker entrant that its chooser does not know is shown to the
+/// chooser alone as a one-card decision-local library, positionless, as a
+/// search card is, so no library depth reaches the encoding. Only inside the
+/// V9 scope, when no decision-local library was built, and when the entrant
+/// is in the chooser's own library with no known-library entry; a known
+/// entrant (Oath of Druids reveals it to both players) keeps its known row.
+fn cube_v9_copy_entry_library_v1(
+    state: &GameState,
+    acting_player: PlayerId,
+    extensions: &mut PolicyObservationExtensionsV6,
+) {
+    if !crate::flat_policy_v6::in_v9_scope_v1() || extensions.decision_local_library.is_some() {
+        return;
+    }
+    let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(state) else {
+        return;
+    };
+    let entrant = authority.entrant;
+    if entrant.zone != Zone::Library
+        || authority.chooser != acting_player
+        || entrant.owner != acting_player
+        || state.library_knowledge[acting_player.index()][acting_player.index()]
+            .iter()
+            .any(|entry| {
+                entry.object == entrant.source
+                    && entry.zone_change_count == entrant.zone_change_count
+            })
+    {
+        return;
+    }
+    let Ok(card) = private_card(
+        state,
+        entrant.source,
+        ObservationTextModeV2::FlatForbiddenElided,
+        LimitedAppendixV1::Legacy,
+    ) else {
+        return;
+    };
+    extensions.decision_local_library = Some(DecisionLocalLibraryV6 {
+        chooser: acting_player.into(),
+        library_owner: acting_player.into(),
+        cards: vec![card],
+    });
 }
 
 /// CubeV1 only: the decision-local library of a search the frozen builder

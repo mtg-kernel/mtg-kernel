@@ -1961,6 +1961,40 @@ where
         &CardStableRefV1,
     ) -> Result<(), FlatActionDecisionSliceErrorV1>,
 {
+    // FlatV9 copy entry's option step (C/R addendum v3 B39): Source, then
+    // one Card reference to the donor the entering Phyrexian Metamorph
+    // copied, so the option's meaning reaches the model.
+    if let (
+        true,
+        ActionSemanticV1::ChooseEffectOption {
+            actor,
+            source,
+            option_index,
+            option_count,
+        },
+    ) = (
+        session.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1(),
+        semantic,
+    ) {
+        if let Some(donor) = crate::flat_policy_v6::copy_entry_donor_v1(&session.state, source) {
+            if *actor != expected_actor {
+                return Err(FlatActionDecisionSliceErrorV1::ActingPlayerMismatch);
+            }
+            if *option_count < 1 || *option_index >= *option_count {
+                return Err(FlatActionDecisionSliceErrorV1::InvalidActionRange);
+            }
+            emit_ref(FlatActionRefRoleV1::Source, 0, 0, source)?;
+            emit_ref(FlatActionRefRoleV1::Card, 0, 0, &donor)?;
+            return Ok(FlatActionCoreV1 {
+                kind: FlatActionKindV1::ChooseEffectOption,
+                option_index: *option_index,
+                option_count: *option_count,
+                ref_start,
+                ref_len: 2,
+                ..FlatActionCoreV1::default()
+            });
+        }
+    }
     if let (true, ActionSemanticV1::ChooseLegendPermanent { actor, keep, .. }) = (
         session.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1(),
         semantic,

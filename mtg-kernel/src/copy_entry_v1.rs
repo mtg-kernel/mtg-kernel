@@ -1315,12 +1315,20 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
 }
 
 pub(crate) fn flat_requires_successor(state: &GameState) -> bool {
-    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::{self as mage, JournalV1};
+    flat_pending_requires_successor(state) || flat_history_requires_successor(state)
+}
+
+/// The pending part of [`flat_requires_successor`]: an entry checkpoint other
+/// than Show and Tell's private hand stage.
+pub(crate) fn flat_pending_requires_successor(state: &GameState) -> bool {
     use crate::linked_aura_operation_v1::GeneralChoiceV36;
-    if state.engine.linked_aura_operation_v1.pending_meddling_mage_v1.as_ref().is_some_and(
-        |p| !matches!(&p.choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. } if choice.physical.is_none())) {
-        return true;
-    }
+    state.engine.linked_aura_operation_v1.pending_meddling_mage_v1.as_ref().is_some_and(
+        |p| !matches!(&p.choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. } if choice.physical.is_none()))
+}
+
+/// The history part of [`flat_requires_successor`].
+pub(crate) fn flat_history_requires_successor(state: &GameState) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::{self as mage, JournalV1};
     state.engine.event_history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::MeddlingMageEntryV1])
         .any(|(_, event)| matches!(event, crate::event::CommittedEvent::MeddlingMageEntryV1 { journal }
             if match journal.as_ref() {

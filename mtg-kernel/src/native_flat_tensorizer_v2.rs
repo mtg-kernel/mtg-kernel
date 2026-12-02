@@ -8158,6 +8158,29 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             semantic.insert("mode_count".to_owned(), Value::from(action.mode_count));
             projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
         }
+        // FlatV9 copy entry's option step (C/R addendum v3 B39): the Source
+        // reference, then one Card reference to the copied donor, whose
+        // canonical form is `copy_of`, so the option's meaning (Painter's
+        // color or Mox Diamond's discard) reaches the model.
+        FlatScorerActionKindV1::ChooseEffectOption
+            if rows.cube_v9
+                && resolved.len() == 2
+                && resolved[1].raw.projection_role_id == ROLE_CARD_V1 =>
+        {
+            if action.option_count < 1 || action.option_index >= action.option_count {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            expected.option_index = action.option_index;
+            expected.option_count = action.option_count;
+            let source = require_singular_ref(resolved, 0, ROLE_SOURCE_V1)?;
+            let donor = require_singular_ref(resolved, 1, ROLE_CARD_V1)?;
+            semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
+            semantic.insert("option_index".to_owned(), Value::from(action.option_index));
+            semantic.insert("option_count".to_owned(), Value::from(action.option_count));
+            semantic.insert("copy_of".to_owned(), canonical_card_ref_v1(donor)?);
+            projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+            projected_refs.push(projected_singular(donor, ROLE_CARD_V1));
+        }
         FlatScorerActionKindV1::ChooseEffectOption => {
             let minimum_options = if rows.cube_v1 { 1 } else { 2 };
             if action.option_count < minimum_options || action.option_index >= action.option_count {

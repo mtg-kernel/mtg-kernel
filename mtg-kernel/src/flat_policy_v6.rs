@@ -32,13 +32,20 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 
 mod additions_v1;
+mod copy_entry_choice_v1;
 mod granted_abilities_v1;
+mod hideaway_v1;
+mod inherited_target_v1;
 mod interposed_v1;
 mod legend_v1;
 pub(crate) mod rule_h_v1;
 pub(crate) mod stack_targets_v1;
 
 pub(crate) use additions_v1::{FlatV9EdgeV1, FlatV9WardLifePaymentsV1};
+pub(crate) use copy_entry_choice_v1::{
+    copy_entry_admitted_v1, copy_entry_authority_v1, copy_entry_binds_v1, copy_entry_donor_v1,
+    CopyEntryChoiceV1,
+};
 pub(crate) use interposed_v1::{interposed_source_v1, InterposedEffectChoiceV1};
 pub(crate) use legend_v1::{
     current_legend_group_v1, legend_groups_v1, legend_keep_position_v1, legend_public_order_v1,
@@ -151,6 +158,21 @@ pub(crate) fn relaxed_scope_v1() -> RelaxedScopeV1 {
 /// Whether the current thread is inside [`relaxed_scope_v1`].
 pub(crate) fn relaxed_v1() -> bool {
     RELAXED_V1.with(Cell::get)
+}
+
+/// The observation the V9 encode's relaxed V4 pass reads: `observation`
+/// (raw) with the C/R addendum v3's rewrites, then sanitized: the inherited
+/// copy target's live controller and the extended face-down grants (B43),
+/// and the departed hideaway links dropped (B40), each decided on the raw
+/// observation.
+pub(crate) fn sanitize_observation_for_encode_v1(
+    state: &GameState,
+    observation: &mut ObservationV6,
+) {
+    let links = hideaway_v1::departed_hideaway_links_v1(state, observation);
+    inherited_target_v1::rewrite_inherited_target_v1(observation);
+    sanitize_observation_v1(observation);
+    hideaway_v1::drop_departed_hideaway_links_v1(observation, &links);
 }
 
 /// Clears the public fields FlatV9 encodes in its own columns, so that the
@@ -280,6 +302,16 @@ pub(crate) struct FlatV9ExtensionV1 {
     /// input. Present only in the V9 exporters' JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) interposed_effect_choice: Option<InterposedEffectChoiceV1>,
+    /// The copy-entry marker (C/R addendum v3 B39) of a checkpoint B38
+    /// admits; the Python reference binds the menu to it. Not a tensor
+    /// input. Present only in the V9 exporters' JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) copy_entry_choice: Option<CopyEntryChoiceV1>,
+    /// Departed hideaway links (C/R addendum v3 B40): exactly the
+    /// `ExiledBy` pairs the V9 encode drops. Present only inside the V9
+    /// scope, where every earlier contract refused them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) departed_hideaway_links: Vec<hideaway_v1::DepartedHideawayLinkV1>,
 }
 
 #[cfg(feature = "limited-fdn-fixtures")]
@@ -366,6 +398,12 @@ pub(crate) fn extension_v1(
             None
         },
         interposed_effect_choice: None,
+        copy_entry_choice: None,
+        departed_hideaway_links: if in_v9_scope_v1() {
+            hideaway_v1::departed_hideaway_links_v1(state, observation)
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -715,6 +753,10 @@ impl crate::rl_session::FastActorSessionV1 {
         let mut observation = self.flat_policy_observation_raw_v4(expected)?;
         let mut extension = extension_v1(self.game_state(), &observation)?;
         extension.interposed_effect_choice = interposed_v1::interposed_marker_v1(self)?;
+        extension.copy_entry_choice = copy_entry_choice_v1::copy_entry_marker_v1(
+            self.game_state(),
+            crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player),
+        )?;
         observation.visible_projection_hash = 0;
         let mut value = serde_json::to_value(&observation)
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;

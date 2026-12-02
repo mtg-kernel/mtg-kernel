@@ -747,9 +747,24 @@ fn flat_visible_action_object_components_v4(
             )
         }
     };
+    // FlatV9 face-down action objects (C/R addendum v3, B41): inside the V9
+    // scope an ordinary action object carries the card its actor may see.
+    // A face-down object the actor has not looked at shows its projected
+    // card, which the reference already carries (checked above), as the
+    // scorer's row does; everywhere else the real card stays.
+    let card_db_id = if crate::flat_policy_v6::in_v9_scope_v1()
+        && object
+            .v4
+            .face_down_v1
+            .is_some_and(|face| face.lookers & (1 << actor.index()) == 0)
+    {
+        reference.card_db_id
+    } else {
+        object.card_def
+    };
     Ok((
         FlatVisibleActionObjectComponentsV1 {
-            card_db_id: object.card_def,
+            card_db_id,
             group,
             actor_visible_ordinal: ordinal,
             owner_relative: flat_relative_seat_v1(owner, actor.into())?,
@@ -1372,7 +1387,10 @@ impl FastActorSessionV1 {
         // FlatV9 (`flat_policy_v6.rs`): only inside its relaxed scope, which
         // clears the attack count itself.
         if crate::flat_policy_v6::relaxed_v1() {
-            crate::flat_policy_v6::sanitize_observation_v1(&mut observation);
+            crate::flat_policy_v6::sanitize_observation_for_encode_v1(
+                &self.state,
+                &mut observation,
+            );
         } else {
             attack_count_v1::omit_unread_attack_count_v1(&mut observation)?;
         }
@@ -1412,7 +1430,23 @@ impl FastActorSessionV1 {
                 current.substep_count,
             )
         };
-        observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)
+        let observation =
+            observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
+        // FlatV9's copy entry (C/R addendum v3 B38): an admitted checkpoint's
+        // menu must be exactly the decision recomputed from its choice, for
+        // its chooser; anything else refuses as base refused the checkpoint.
+        if self.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1() {
+            if let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(&self.state) {
+                if !crate::flat_policy_v6::copy_entry_binds_v1(
+                    &authority,
+                    &current.origin_decision,
+                    current.actor,
+                ) {
+                    return Err(FlatActionDecisionSliceErrorV1::CorruptCurrentBinding);
+                }
+            }
+        }
+        Ok(observation)
     }
 
     /// Recording-only diagnosis (mtg-kernel#380): the first check of the V4

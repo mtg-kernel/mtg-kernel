@@ -226,17 +226,25 @@ pub(super) fn normalize_candidates(
         .then(|| crate::flat_policy_v6::interposed_source_v1(state, origin, candidates))
         .flatten()
         .map(|source| source.0);
-    crate::rl::canonical_effect_rows_v1(
-        &mut normalized,
-        extension,
-        session.is_cube_v1(),
-        interposed,
-    )
-    .map_err(|error| match error {
-        RowsError::SourceMismatch => FlatActionDecisionSliceErrorV1::InvalidActionReference,
-        RowsError::NonLibraryRow => FlatActionDecisionSliceErrorV1::InvalidDecisionRelation,
-        RowsError::HiddenLibraryRow => FlatActionDecisionSliceErrorV1::HiddenActionReference,
-    })?;
+    // FlatV9 copy entry (C/R addendum v3 B38): an admitted copy menu keeps
+    // its checkpoint's candidate order. Its decision-local library holds the
+    // Tinker entrant, the rows' Source, never their targets.
+    let copy_entry = session.is_cube_v1()
+        && crate::flat_policy_v6::in_v9_scope_v1()
+        && crate::flat_policy_v6::copy_entry_admitted_v1(state);
+    if !copy_entry {
+        crate::rl::canonical_effect_rows_v1(
+            &mut normalized,
+            extension,
+            session.is_cube_v1(),
+            interposed,
+        )
+        .map_err(|error| match error {
+            RowsError::SourceMismatch => FlatActionDecisionSliceErrorV1::InvalidActionReference,
+            RowsError::NonLibraryRow => FlatActionDecisionSliceErrorV1::InvalidDecisionRelation,
+            RowsError::HiddenLibraryRow => FlatActionDecisionSliceErrorV1::HiddenActionReference,
+        })?;
+    }
     // FlatV9 legend keep-one (design v8 B10): inside the V9 scope a CubeV1
     // legend menu follows its members' public order, never the engine's
     // arena-id member order.
