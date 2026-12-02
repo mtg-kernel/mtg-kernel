@@ -9,7 +9,7 @@
 //! at test time. No GPU is used: the child sees no CUDA device.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn absent_input(tag: &str) -> PathBuf {
@@ -34,9 +34,9 @@ fn run(args: &[OsString]) -> (Option<i32>, String) {
     )
 }
 
-fn args(parts: &[&str], input: &PathBuf, position: usize) -> Vec<OsString> {
+fn args(parts: &[&str], input: &Path, position: usize) -> Vec<OsString> {
     let mut out: Vec<OsString> = parts.iter().map(OsString::from).collect();
-    out.insert(position, input.clone().into_os_string());
+    out.insert(position, input.to_path_buf().into_os_string());
     out
 }
 
