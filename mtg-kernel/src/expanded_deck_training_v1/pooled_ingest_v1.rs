@@ -39,7 +39,10 @@ pub(crate) struct SlotIdentityV1 {
 pub(crate) enum SubmissionKindV1 {
     Record(SlotIdentityV1),
     /// The slot's ordinary fatal outcome, with the digest of its ledger entries.
-    Fail { ledger_sha256: String, reason: String },
+    Fail {
+        ledger_sha256: String,
+        reason: String,
+    },
 }
 
 /// Where a submission came from. Cross-check replays are local submissions with a purpose.
@@ -100,7 +103,9 @@ pub(crate) fn decide_v1(
                     reason: format!("slot {slot}: a record for a sealed batch's uncommitted slot"),
                 },
                 BatchPhaseV1::Committed => IngestDecisionV1::HaltCommitted {
-                    reason: format!("slot {slot}: a record for a committed batch's uncommitted slot"),
+                    reason: format!(
+                        "slot {slot}: a record for a committed batch's uncommitted slot"
+                    ),
                 },
                 BatchPhaseV1::Failed | BatchPhaseV1::Stopped => IngestDecisionV1::EvidenceOnly,
             };
@@ -109,7 +114,10 @@ pub(crate) fn decide_v1(
             "slot {slot}: conflicting identities, committed {} and submitted {}",
             existing.payload_sha256, identity.payload_sha256
         )),
-        (SubmissionKindV1::Fail { reason, .. }, _) => Some(format!("slot {slot}: FAIL from generation {}: {reason}", submission.generation)),
+        (SubmissionKindV1::Fail { reason, .. }, _) => Some(format!(
+            "slot {slot}: FAIL from generation {}: {reason}",
+            submission.generation
+        )),
     };
     match (phase, difference) {
         (BatchPhaseV1::NotOpen, _) => IngestDecisionV1::RefuseNotOpen,
@@ -159,8 +167,13 @@ pub(crate) struct SlotTableV1 {
 
 impl SlotTableV1 {
     pub(crate) fn new_v1(slots: usize, audit_slot: usize) -> Self {
-        let mut table = Self { phase: BatchPhaseV1::NotOpen, slots: vec![SlotV1::default(); slots] };
-        table.slots[audit_slot].cross_checks.push(CrossCheckV1::Audit);
+        let mut table = Self {
+            phase: BatchPhaseV1::NotOpen,
+            slots: vec![SlotV1::default(); slots],
+        };
+        table.slots[audit_slot]
+            .cross_checks
+            .push(CrossCheckV1::Audit);
         table
     }
 
@@ -175,19 +188,27 @@ impl SlotTableV1 {
 
     /// Leases the lowest slot that is neither committed nor under a live lease (earliest gap
     /// first). An expired lease is replaced, and the slot's generation advances.
-    pub(crate) fn lease_v1(&mut self, holder: &str, now: Instant, term: Duration) -> Option<(usize, u64)> {
+    pub(crate) fn lease_v1(
+        &mut self,
+        holder: &str,
+        now: Instant,
+        term: Duration,
+    ) -> Option<(usize, u64)> {
         if self.phase != BatchPhaseV1::Open {
             return None;
         }
-        let index = self
-            .slots
-            .iter()
-            .position(|slot| slot.committed.is_none() && slot.lease.as_ref().is_none_or(|lease| lease.expires <= now))?;
+        let index = self.slots.iter().position(|slot| {
+            slot.committed.is_none() && slot.lease.as_ref().is_none_or(|lease| lease.expires <= now)
+        })?;
         let slot = &mut self.slots[index];
         if slot.lease.is_some() {
             slot.generation += 1;
         }
-        slot.lease = Some(LeaseV1 { holder: holder.to_string(), generation: slot.generation, expires: now + term });
+        slot.lease = Some(LeaseV1 {
+            holder: holder.to_string(),
+            generation: slot.generation,
+            expires: now + term,
+        });
         Some((index, slot.generation))
     }
 
@@ -203,8 +224,13 @@ impl SlotTableV1 {
         let decision = decide_v1(self.phase, slot.committed.as_ref(), submission);
         match &decision {
             IngestDecisionV1::Publish => {
-                let SubmissionKindV1::Record(identity) = &submission.kind else { unreachable!("only records publish") };
-                let stale = slot.lease.as_ref().is_some_and(|lease| lease.generation != submission.generation);
+                let SubmissionKindV1::Record(identity) = &submission.kind else {
+                    unreachable!("only records publish")
+                };
+                let stale = slot
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.generation != submission.generation);
                 let remote = matches!(submission.source, SubmissionSourceV1::Remote { .. });
                 let ledgered = identity.attempt > 0;
                 let slot = &mut self.slots[submission.slot];
@@ -227,9 +253,8 @@ impl SlotTableV1 {
                 }
             }
             IngestDecisionV1::FailBatch { .. } => self.phase = BatchPhaseV1::Failed,
-            IngestDecisionV1::StopBeforeComplete { .. } | IngestDecisionV1::HaltCommitted { .. } => {
-                self.phase = BatchPhaseV1::Stopped
-            }
+            IngestDecisionV1::StopBeforeComplete { .. }
+            | IngestDecisionV1::HaltCommitted { .. } => self.phase = BatchPhaseV1::Stopped,
             IngestDecisionV1::RefuseNotOpen | IngestDecisionV1::EvidenceOnly => {}
         }
         decision
@@ -254,18 +279,30 @@ impl SlotTableV1 {
     }
 
     pub(crate) fn seal_v1(&mut self) {
-        assert!(self.ready_to_seal_v1(), "seal at exact coverage after the cross-checks");
+        assert!(
+            self.ready_to_seal_v1(),
+            "seal at exact coverage after the cross-checks"
+        );
         self.phase = BatchPhaseV1::Sealed;
     }
 
     pub(crate) fn commit_v1(&mut self) {
-        assert_eq!(self.phase, BatchPhaseV1::Sealed, "a batch commits after it seals");
+        assert_eq!(
+            self.phase,
+            BatchPhaseV1::Sealed,
+            "a batch commits after it seals"
+        );
         self.phase = BatchPhaseV1::Committed;
     }
 
     /// Slots committed from a remote record, in slot order (for the timeline and the journal).
     pub(crate) fn remote_slots_v1(&self) -> Vec<usize> {
-        self.slots.iter().enumerate().filter(|(_, s)| s.committed_from_remote).map(|(i, _)| i).collect()
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.committed_from_remote)
+            .map(|(i, _)| i)
+            .collect()
     }
 }
 
@@ -290,21 +327,38 @@ mod tests {
         }
     }
 
-    fn record(slot: usize, generation: u64, source: SubmissionSourceV1, payload: &str) -> SubmissionV1 {
-        SubmissionV1 { slot, generation, source, kind: SubmissionKindV1::Record(identity(payload)) }
+    fn record(
+        slot: usize,
+        generation: u64,
+        source: SubmissionSourceV1,
+        payload: &str,
+    ) -> SubmissionV1 {
+        SubmissionV1 {
+            slot,
+            generation,
+            source,
+            kind: SubmissionKindV1::Record(identity(payload)),
+        }
     }
 
     fn fail(slot: usize, generation: u64) -> SubmissionV1 {
         SubmissionV1 {
             slot,
             generation,
-            source: SubmissionSourceV1::Remote { host: "peer".into() },
-            kind: SubmissionKindV1::Fail { ledger_sha256: "empty".into(), reason: "non-natural".into() },
+            source: SubmissionSourceV1::Remote {
+                host: "peer".into(),
+            },
+            kind: SubmissionKindV1::Fail {
+                ledger_sha256: "empty".into(),
+                reason: "non-natural".into(),
+            },
         }
     }
 
     fn remote() -> SubmissionSourceV1 {
-        SubmissionSourceV1::Remote { host: "peer".into() }
+        SubmissionSourceV1::Remote {
+            host: "peer".into(),
+        }
     }
 
     fn local() -> SubmissionSourceV1 {
@@ -320,7 +374,10 @@ mod tests {
     #[test]
     fn a_batch_not_yet_open_refuses_every_submission() {
         let mut table = SlotTableV1::new_v1(4, 3);
-        assert_eq!(table.judge_v1(&record(0, 0, remote(), "a")), IngestDecisionV1::RefuseNotOpen);
+        assert_eq!(
+            table.judge_v1(&record(0, 0, remote(), "a")),
+            IngestDecisionV1::RefuseNotOpen
+        );
         assert_eq!(table.judge_v1(&fail(0, 0)), IngestDecisionV1::RefuseNotOpen);
         assert_eq!(table.phase_v1(), BatchPhaseV1::NotOpen);
     }
@@ -328,9 +385,18 @@ mod tests {
     #[test]
     fn the_first_valid_identity_commits_and_an_identical_resend_is_a_no_op() {
         let mut table = open_table(4);
-        assert_eq!(table.judge_v1(&record(1, 0, remote(), "a")), IngestDecisionV1::Publish);
-        assert_eq!(table.judge_v1(&record(1, 0, remote(), "a")), IngestDecisionV1::AlreadyCommitted);
-        assert_eq!(table.judge_v1(&record(1, 3, local(), "a")), IngestDecisionV1::AlreadyCommitted);
+        assert_eq!(
+            table.judge_v1(&record(1, 0, remote(), "a")),
+            IngestDecisionV1::Publish
+        );
+        assert_eq!(
+            table.judge_v1(&record(1, 0, remote(), "a")),
+            IngestDecisionV1::AlreadyCommitted
+        );
+        assert_eq!(
+            table.judge_v1(&record(1, 3, local(), "a")),
+            IngestDecisionV1::AlreadyCommitted
+        );
         assert_eq!(table.phase_v1(), BatchPhaseV1::Open);
     }
 
@@ -338,11 +404,20 @@ mod tests {
     fn c1_and_c2_a_conflict_fails_the_open_batch_in_either_arrival_order() {
         for (first, second) in [("correct", "divergent"), ("divergent", "correct")] {
             let mut table = open_table(4);
-            assert_eq!(table.judge_v1(&record(2, 0, remote(), first)), IngestDecisionV1::Publish);
+            assert_eq!(
+                table.judge_v1(&record(2, 0, remote(), first)),
+                IngestDecisionV1::Publish
+            );
             let decision = table.judge_v1(&record(2, 1, local(), second));
-            assert!(matches!(decision, IngestDecisionV1::FailBatch { .. }), "{first} then {second}: {decision:?}");
+            assert!(
+                matches!(decision, IngestDecisionV1::FailBatch { .. }),
+                "{first} then {second}: {decision:?}"
+            );
             assert_eq!(table.phase_v1(), BatchPhaseV1::Failed);
-            assert_eq!(table.judge_v1(&record(3, 0, local(), "x")), IngestDecisionV1::EvidenceOnly);
+            assert_eq!(
+                table.judge_v1(&record(3, 0, local(), "x")),
+                IngestDecisionV1::EvidenceOnly
+            );
         }
     }
 
@@ -350,28 +425,59 @@ mod tests {
     fn c3_a_stale_fail_fails_an_open_batch_stops_a_sealed_one_and_halts_a_committed_one() {
         // (a) the replacement's record is pending: the FAIL fails the open batch.
         let mut table = open_table(2);
-        assert!(matches!(table.judge_v1(&fail(0, 0)), IngestDecisionV1::FailBatch { .. }));
+        assert!(matches!(
+            table.judge_v1(&fail(0, 0)),
+            IngestDecisionV1::FailBatch { .. }
+        ));
         // (b) the replacement committed, the batch is not sealed: still an open-batch failure.
         let mut table = open_table(2);
-        assert_eq!(table.judge_v1(&record(0, 1, local(), "a")), IngestDecisionV1::Publish);
-        assert!(matches!(table.judge_v1(&fail(0, 0)), IngestDecisionV1::FailBatch { .. }));
+        assert_eq!(
+            table.judge_v1(&record(0, 1, local(), "a")),
+            IngestDecisionV1::Publish
+        );
+        assert!(matches!(
+            table.judge_v1(&fail(0, 0)),
+            IngestDecisionV1::FailBatch { .. }
+        ));
         // Sealed, not committed (C5's window): the run stops before complete.json.
         let mut table = open_table(2);
         for slot in 0..2 {
-            assert_eq!(table.judge_v1(&record(slot, 0, local(), "a")), IngestDecisionV1::Publish);
+            assert_eq!(
+                table.judge_v1(&record(slot, 0, local(), "a")),
+                IngestDecisionV1::Publish
+            );
         }
-        assert_eq!(table.judge_v1(&record(1, 0, SubmissionSourceV1::CrossCheck { worker: 1 }, "a")), IngestDecisionV1::AlreadyCommitted);
+        assert_eq!(
+            table.judge_v1(&record(
+                1,
+                0,
+                SubmissionSourceV1::CrossCheck { worker: 1 },
+                "a"
+            )),
+            IngestDecisionV1::AlreadyCommitted
+        );
         table.seal_v1();
-        assert!(matches!(table.judge_v1(&fail(0, 0)), IngestDecisionV1::StopBeforeComplete { .. }));
+        assert!(matches!(
+            table.judge_v1(&fail(0, 0)),
+            IngestDecisionV1::StopBeforeComplete { .. }
+        ));
         // (c) after the batch committed: the run halts.
         let mut table = open_table(2);
         for slot in 0..2 {
             table.judge_v1(&record(slot, 0, local(), "a"));
         }
-        table.judge_v1(&record(1, 0, SubmissionSourceV1::CrossCheck { worker: 1 }, "a"));
+        table.judge_v1(&record(
+            1,
+            0,
+            SubmissionSourceV1::CrossCheck { worker: 1 },
+            "a",
+        ));
         table.seal_v1();
         table.commit_v1();
-        assert!(matches!(table.judge_v1(&fail(0, 0)), IngestDecisionV1::HaltCommitted { .. }));
+        assert!(matches!(
+            table.judge_v1(&fail(0, 0)),
+            IngestDecisionV1::HaltCommitted { .. }
+        ));
         assert_eq!(table.phase_v1(), BatchPhaseV1::Stopped);
     }
 
@@ -382,17 +488,31 @@ mod tests {
             for slot in 0..2 {
                 table.judge_v1(&record(slot, 0, remote(), "a"));
             }
-            table.judge_v1(&record(1, 0, SubmissionSourceV1::CrossCheck { worker: 0 }, "a"));
+            table.judge_v1(&record(
+                1,
+                0,
+                SubmissionSourceV1::CrossCheck { worker: 0 },
+                "a",
+            ));
             table.seal_v1();
             if committed {
                 table.commit_v1();
             }
-            assert_eq!(table.judge_v1(&record(0, 0, remote(), "a")), IngestDecisionV1::AlreadyCommitted);
+            assert_eq!(
+                table.judge_v1(&record(0, 0, remote(), "a")),
+                IngestDecisionV1::AlreadyCommitted
+            );
             let decision = table.judge_v1(&record(0, 0, remote(), "b"));
             if committed {
-                assert!(matches!(decision, IngestDecisionV1::HaltCommitted { .. }), "{decision:?}");
+                assert!(
+                    matches!(decision, IngestDecisionV1::HaltCommitted { .. }),
+                    "{decision:?}"
+                );
             } else {
-                assert!(matches!(decision, IngestDecisionV1::StopBeforeComplete { .. }), "{decision:?}");
+                assert!(
+                    matches!(decision, IngestDecisionV1::StopBeforeComplete { .. }),
+                    "{decision:?}"
+                );
             }
         }
     }
@@ -404,16 +524,29 @@ mod tests {
         let term = Duration::from_secs(2);
         assert_eq!(table.lease_v1("peer", now, term), Some((0, 0)));
         assert_eq!(table.lease_v1("peer", now, term), Some((1, 0)));
-        assert_eq!(table.judge_v1(&record(1, 0, remote(), "a")), IngestDecisionV1::Publish);
+        assert_eq!(
+            table.judge_v1(&record(1, 0, remote(), "a")),
+            IngestDecisionV1::Publish
+        );
         assert_eq!(table.gap_v1(), Some(0));
         assert_eq!(table.lease_v1("local", now, term), Some((2, 0)));
-        assert_eq!(table.lease_v1("local", now, term), None, "every open slot is under a live lease");
+        assert_eq!(
+            table.lease_v1("local", now, term),
+            None,
+            "every open slot is under a live lease"
+        );
         // Slot 0's lease expires; the reissue advances its generation.
         assert_eq!(table.lease_v1("local", now + term, term), Some((0, 1)));
         // The expired holder's record still reaches ingest and commits first; the slot owes a
         // stale-commit cross-check.
-        assert_eq!(table.judge_v1(&record(0, 0, remote(), "a")), IngestDecisionV1::Publish);
-        assert!(table.pending_cross_checks_v1().iter().any(|(slot, why)| *slot == 0 && why.contains(&CrossCheckV1::StaleCommit)));
+        assert_eq!(
+            table.judge_v1(&record(0, 0, remote(), "a")),
+            IngestDecisionV1::Publish
+        );
+        assert!(table
+            .pending_cross_checks_v1()
+            .iter()
+            .any(|(slot, why)| *slot == 0 && why.contains(&CrossCheckV1::StaleCommit)));
     }
 
     #[test]
@@ -421,15 +554,38 @@ mod tests {
         let mut table = open_table(3);
         let mut ledgered = identity("r");
         ledgered.attempt = 1;
-        table.judge_v1(&SubmissionV1 { slot: 0, generation: 0, source: remote(), kind: SubmissionKindV1::Record(ledgered.clone()) });
+        table.judge_v1(&SubmissionV1 {
+            slot: 0,
+            generation: 0,
+            source: remote(),
+            kind: SubmissionKindV1::Record(ledgered.clone()),
+        });
         table.judge_v1(&record(1, 0, local(), "b"));
         assert!(!table.ready_to_seal_v1(), "slot 2 is missing");
         table.judge_v1(&record(2, 0, local(), "c"));
-        let pending: Vec<usize> = table.pending_cross_checks_v1().into_iter().map(|(slot, _)| slot).collect();
-        assert_eq!(pending, vec![0, 2], "the ledgered remote slot and the audit slot");
+        let pending: Vec<usize> = table
+            .pending_cross_checks_v1()
+            .into_iter()
+            .map(|(slot, _)| slot)
+            .collect();
+        assert_eq!(
+            pending,
+            vec![0, 2],
+            "the ledgered remote slot and the audit slot"
+        );
         assert!(!table.ready_to_seal_v1());
-        table.judge_v1(&SubmissionV1 { slot: 0, generation: 0, source: SubmissionSourceV1::CrossCheck { worker: 0 }, kind: SubmissionKindV1::Record(ledgered) });
-        table.judge_v1(&record(2, 0, SubmissionSourceV1::CrossCheck { worker: 1 }, "c"));
+        table.judge_v1(&SubmissionV1 {
+            slot: 0,
+            generation: 0,
+            source: SubmissionSourceV1::CrossCheck { worker: 0 },
+            kind: SubmissionKindV1::Record(ledgered),
+        });
+        table.judge_v1(&record(
+            2,
+            0,
+            SubmissionSourceV1::CrossCheck { worker: 1 },
+            "c",
+        ));
         assert!(table.ready_to_seal_v1());
         assert_eq!(table.remote_slots_v1(), vec![0]);
     }
@@ -439,7 +595,12 @@ mod tests {
         let mut table = open_table(2);
         table.judge_v1(&record(0, 0, remote(), "a"));
         table.judge_v1(&record(1, 0, remote(), "b"));
-        let decision = table.judge_v1(&record(1, 0, SubmissionSourceV1::CrossCheck { worker: 0 }, "b-replayed-differently"));
+        let decision = table.judge_v1(&record(
+            1,
+            0,
+            SubmissionSourceV1::CrossCheck { worker: 0 },
+            "b-replayed-differently",
+        ));
         assert!(matches!(decision, IngestDecisionV1::FailBatch { .. }));
         assert!(!table.ready_to_seal_v1());
     }
@@ -449,7 +610,12 @@ mod tests {
         let a = audit_slot_v1("lineage", 7, 120);
         assert_eq!(a, audit_slot_v1("lineage", 7, 120));
         assert!(a < 120);
-        let picks: std::collections::BTreeSet<usize> = (0..64).map(|j| audit_slot_v1("lineage", j, 120)).collect();
-        assert!(picks.len() > 32, "picks spread over the batch: {}", picks.len());
+        let picks: std::collections::BTreeSet<usize> =
+            (0..64).map(|j| audit_slot_v1("lineage", j, 120)).collect();
+        assert!(
+            picks.len() > 32,
+            "picks spread over the batch: {}",
+            picks.len()
+        );
     }
 }
