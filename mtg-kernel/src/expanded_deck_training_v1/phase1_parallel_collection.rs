@@ -558,13 +558,15 @@ pub(super) fn collect_parallel_v1(
             let batch = super::pooled_stream_v1::batch_of_collect_dir_v1(&output_directory);
             let audit =
                 super::pooled_ingest_v1::audit_slot_v1(&config.lineage, batch, episodes.len());
-            Some(super::pooled_commit_v1::BatchCommitterV1::open_v1(
-                batch,
-                &output_directory,
-                episodes.len(),
-                audit,
-                std::sync::Arc::clone(&config.journal),
-            )?)
+            Some(std::sync::Arc::new(
+                super::pooled_commit_v1::BatchCommitterV1::open_v1(
+                    batch,
+                    &output_directory,
+                    episodes.len(),
+                    audit,
+                    std::sync::Arc::clone(&config.journal),
+                )?,
+            ))
         }
         None => {
             fs::create_dir(&output_directory).map_err(err)?;
@@ -719,6 +721,8 @@ pub(super) fn collect_parallel_v1(
                         uniform,
                     ))),
                     IngestDecisionV1::AlreadyCommitted => Ok(None),
+                    // The batch already failed; the worker that failed it reports why.
+                    IngestDecisionV1::EvidenceOnly => Ok(None),
                     other => Err(format!("slot {index}: {other:?}")),
                 }
             },
@@ -849,7 +853,17 @@ pub(super) fn collect_parallel_v1(
         let episodes: Vec<PinnedFileV1> = ex1_outputs.into_iter().flatten().collect();
         result["ex1"] = json!({"options":options,"episodes":episodes});
     }
-    publish_json(&output_directory, "collection.json", &result)?;
+    match (committer, pooled) {
+        // The batch seals at exact coverage as its receipt is published, and waits for the
+        // iteration's commit gate (§7.3).
+        (Some(committer), Some(config)) => {
+            committer.seal_with_v1(|| publish_json(&output_directory, "collection.json", &result))?;
+            config.hold_sealed_v1(committer);
+        }
+        _ => {
+            publish_json(&output_directory, "collection.json", &result)?;
+        }
+    }
     Ok(result)
 }
 
@@ -1372,18 +1386,19 @@ mod tests {
         (root, pins)
     }
 
-    /// The pooled backend at 0% remote share (E3 design v5 §5.2, the M1a exit): the same
-    /// collection through the pooled runner, at the same logical root, publishes byte-identical
-    /// trajectories and a collection receipt equal to the in-process run's in every deterministic
-    /// member, with every pin resolving, and journals one identity per slot outside the store.
-    #[test]
-    fn pooled_collection_matches_the_in_process_collection_at_zero_remote_share() {
-        use super::super::pooled_journal_v1::{read_journal_v1, JournalV1};
-        use super::super::pooled_stream_v1::PooledConfigV1;
-        use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
+    /// A small real collection for the pooled backend's tests: a synthetic fresh source and
+    /// `count` Affinity-against-Terror episodes from `seed_base`.
+    fn pooled_fixture_v1(
+        label: &str,
+        count: u64,
+        seed_base: u64,
+    ) -> (
+        crate::test_temp_dir_v1::TempTestDir,
+        ExpandedModelSourceV1,
+        Vec<ExpandedEpisodeV1>,
+    ) {
         let feature_identity = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V3;
-        let root =
-            crate::test_temp_dir_v1::TempTestDir::new_v1("expanded-collect-pooled-zero-remote");
+        let root = crate::test_temp_dir_v1::TempTestDir::new_v1(&format!("expanded-collect-{label}"));
         let source_struct =
             fresh_initialization_source::write_synthetic_fresh_source_with_parameters_v1(
                 &root.join("source"),
@@ -1417,10 +1432,10 @@ mod tests {
             }
         };
         let decks = [deck("Affinity"), deck("Terror")];
-        let episodes: Vec<_> = (0..5u64)
+        let episodes = (0..count)
             .map(|index| ExpandedEpisodeV1 {
-                id: format!("pooled-{index}"),
-                seed: 2_026_120_100 + index,
+                id: format!("{label}-{index}"),
+                seed: seed_base + index,
                 starting_player: (index % 2) as u8,
                 learner_seat: 0,
                 opponent: None,
@@ -1443,6 +1458,132 @@ mod tests {
                 deck_format: None,
             })
             .collect();
+        (root, source, episodes)
+    }
+
+    /// A pooled configuration whose journal lies outside every store under `root`.
+    fn pooled_test_config_v1(
+        root: &Path,
+        lineage: &str,
+    ) -> (super::super::pooled_stream_v1::PooledConfigV1, PathBuf) {
+        let journal_path = root.join("journal").join("pooled-journal.jsonl");
+        fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+        let journal = super::super::pooled_journal_v1::JournalV1::create_v1(
+            &journal_path,
+            json!({"test": true}),
+        )
+        .unwrap();
+        let config = super::super::pooled_stream_v1::PooledConfigV1::new_v1(
+            lineage.into(),
+            std::time::Duration::from_secs(600),
+            journal,
+        );
+        (config, journal_path)
+    }
+
+    /// C4 through the pooled backend (E3 design v5 §7.4, §7.8): open-batch failures follow the
+    /// in-process tolerance rules exactly, since the pooled runner feeds the in-process ledger
+    /// and tail. Tolerance on: a retried slot's ledger is published and the batch is admitted,
+    /// byte for byte as in-process. A fraction cap the failure exceeds: the ledger is still
+    /// published and the batch fails. Tolerance off: the first non-natural error propagates with
+    /// no retry and no ledger.
+    #[test]
+    fn c4_pooled_open_batch_failures_follow_the_in_process_tolerance_rules() {
+        use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
+        let (root, source, episodes) = pooled_fixture_v1("pooled-c4", 4, 2_026_120_200);
+        let forced = episodes[1].seed;
+        let (config, _journal) = pooled_test_config_v1(&root, "pooled-c4");
+        let run = |dir: &str, tolerance: f32, pooled: bool| {
+            collect_parallel_v1(
+                source.clone(),
+                episodes.clone(),
+                2,
+                tolerance,
+                CollectionSamplerV1::Legacy,
+                TrainingMathV1::PlatformLibm,
+                None,
+                Default::default(),
+                Default::default(),
+                None,
+                root.join(dir),
+                None,
+                pooled.then_some(&config),
+            )
+        };
+        set_force_non_natural_seeds_for_test_v1([forced]);
+        let admitted_in_process = run("collect", 0.5, false);
+        let moved = fs::rename(root.join("collect"), root.join("collect-in-process"));
+        let admitted_pooled = run("collect", 0.5, true);
+        let capped_in_process = run("capped-in-process", 0.1, false);
+        let capped_pooled = run("capped-pooled", 0.1, true);
+        let off_in_process = run("off-in-process", 0.0, false);
+        let off_pooled = run("off-pooled", 0.0, true);
+        clear_force_non_natural_seeds_for_test_v1([forced]);
+        moved.unwrap();
+        admitted_in_process.unwrap();
+        let admitted = admitted_pooled.unwrap();
+        assert!(
+            admitted["non_natural_ledger"].is_object(),
+            "the retried slot's ledger is published"
+        );
+        // Only the admitted batch sealed; the failed ones never reach a commit gate.
+        assert_eq!(config.sealed.lock().unwrap().len(), 1);
+        config.publish_complete_v1(0, || Ok(())).unwrap();
+        let comparison = compare_stores_v1(
+            &StoreV1 {
+                directory: root.join("collect-in-process"),
+                provenance: None,
+            },
+            &StoreV1 {
+                directory: root.join("collect"),
+                provenance: None,
+            },
+            &root.join("collect"),
+        )
+        .unwrap();
+        assert!(comparison.passed(), "{:?}", comparison.differences);
+        for (label, error, dir) in [
+            ("in-process", capped_in_process, "capped-in-process"),
+            ("pooled", capped_pooled, "capped-pooled"),
+        ] {
+            let error = error.unwrap_err();
+            assert!(error.contains("non-natural episode fraction"), "{label}: {error}");
+            let ledger: Value =
+                serde_json::from_slice(&fs::read(root.join(dir).join("non-natural.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                ledger["entries"].as_array().unwrap().len(),
+                1,
+                "{label}: the ledger is preserved"
+            );
+            assert_eq!(ledger["entries"][0]["slot"], 1, "{label}");
+        }
+        for (label, error, dir) in [
+            ("in-process", off_in_process, "off-in-process"),
+            ("pooled", off_pooled, "off-pooled"),
+        ] {
+            assert!(error.is_err(), "{label}: tolerance off fails at the first non-natural slot");
+            assert!(
+                !root.join(dir).join("non-natural.json").exists(),
+                "{label}: no ledger at tolerance off"
+            );
+            assert!(
+                !root.join(dir).join("collection.json").exists(),
+                "{label}: the batch never seals"
+            );
+        }
+    }
+
+    /// The pooled backend at 0% remote share (E3 design v5 §5.2, the M1a exit): the same
+    /// collection through the pooled runner, at the same logical root, publishes byte-identical
+    /// trajectories and a collection receipt equal to the in-process run's in every deterministic
+    /// member, with every pin resolving, and journals one identity per slot outside the store.
+    #[test]
+    fn pooled_collection_matches_the_in_process_collection_at_zero_remote_share() {
+        use super::super::pooled_journal_v1::read_journal_v1;
+        use super::super::pooled_stream_v1::PooledConfigV1;
+        use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
+        let (root, source, episodes) = pooled_fixture_v1("pooled-zero-remote", 5, 2_026_120_100);
         let collect = root.join("collect");
         let run = |pooled: Option<&PooledConfigV1>| {
             collect_parallel_v1(
@@ -1465,15 +1606,7 @@ mod tests {
         run(None);
         let reference = root.join("collect-in-process");
         fs::rename(&collect, &reference).unwrap();
-        let journal_path = root.join("journal").join("pooled-journal.jsonl");
-        fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
-        let config = PooledConfigV1 {
-            lineage: "pooled-zero-remote".into(),
-            lease_term: std::time::Duration::from_secs(600),
-            journal: std::sync::Arc::new(Mutex::new(
-                JournalV1::create_v1(&journal_path, json!({"test": true})).unwrap(),
-            )),
-        };
+        let (config, journal_path) = pooled_test_config_v1(&root, "pooled-zero-remote");
         run(Some(&config));
         let comparison = compare_stores_v1(
             &StoreV1 {
@@ -1496,6 +1629,19 @@ mod tests {
             comparison.pins_resolved >= 10,
             "every trajectory pin, in both stores"
         );
+        // Sealed as its receipt was published; the commit gate commits it once (§7.3).
+        let mut written = false;
+        config
+            .publish_complete_v1(0, || {
+                written = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(written);
+        assert!(
+            config.publish_complete_v1(0, || Ok(())).is_err(),
+            "a batch commits once"
+        );
         let (records, torn) = read_journal_v1(&journal_path).unwrap();
         assert!(!torn);
         let identities = records.iter().filter(|r| r["kind"] == "identity").count();
@@ -1503,6 +1649,12 @@ mod tests {
             identities, 5,
             "one identity per slot; the audit replay matched and wrote none"
         );
+        let phases: Vec<&str> = records
+            .iter()
+            .filter_map(|r| r["kind"].as_str())
+            .filter(|kind| kind.starts_with("batch_"))
+            .collect();
+        assert_eq!(phases, ["batch_open", "batch_sealed", "batch_committed"]);
     }
 
     /// Parse-ahead end to end: every trajectory a parallel collection

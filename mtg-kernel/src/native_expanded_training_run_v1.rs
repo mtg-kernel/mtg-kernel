@@ -2810,7 +2810,13 @@ fn run_native_expanded_training_observed_v1(
         if take_fail_before_complete_for_test_v1(index) {
             return Err("failpoint: before complete.json".into());
         }
-        let published = publish(&directory, "complete.json", &receipt)?;
+        // With `--pooled-stream-v1`, `complete.json` passes the batch's commit gate (E3 design
+        // v5 §7.3); without it, this is the plain publish.
+        let published =
+            crate::expanded_deck_training_v1::pooled_stream_v1::publish_iteration_complete_v1(
+                index as u64,
+                || publish(&directory, "complete.json", &receipt),
+            )?;
         if let Some(clock) = clock.as_deref_mut() {
             clock.published_v1(index);
         }

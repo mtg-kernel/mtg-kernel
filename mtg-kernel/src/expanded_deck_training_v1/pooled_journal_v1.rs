@@ -13,7 +13,7 @@
 //! **Reading.** A process crash can leave a torn final line. The reader returns every complete
 //! record and reports a torn tail separately; any malformed line before the last is an error.
 
-// The pooled backend's commit path, a later M1a step, is the production caller.
+// Remote ingest (M1b) is the production caller of the parts only tests reach today.
 #![allow(dead_code)]
 
 use serde_json::Value;

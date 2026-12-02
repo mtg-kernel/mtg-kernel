@@ -17,7 +17,7 @@
 //! - `HaltCommitted`: a conflict or FAIL against a committed batch. The run halts at once.
 //! - `EvidenceOnly`: the batch already failed or the run stopped. The frame is evidence only.
 
-// The pooled backend's commit path, a later M1a step, is the production caller.
+// Remote ingest (M1b) is the production caller of the parts only tests reach today.
 #![allow(dead_code)]
 
 use std::time::{Duration, Instant};

@@ -5,9 +5,11 @@
 //! bytes. The option's transport file, the build and the power-loss claim go to the external
 //! journal's header, which is the launch receipt; the journal lives outside the run store.
 
+use super::pooled_commit_v1::BatchCommitterV1;
 use super::pooled_journal_v1::JournalV1;
 use super::*;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 pub(crate) const TRANSPORT_SCHEMA_V1: &str = "mtg-kernel-pooled-transport/v1";
@@ -21,6 +23,61 @@ pub(crate) struct PooledConfigV1 {
     pub(crate) lease_term: Duration,
     /// The run's external journal, shared by every batch.
     pub(crate) journal: Arc<Mutex<JournalV1>>,
+    /// Batches this process sealed that wait for their commit gate, by iteration.
+    pub(crate) sealed: Arc<Mutex<BTreeMap<u64, Arc<BatchCommitterV1>>>>,
+}
+
+impl PooledConfigV1 {
+    pub(crate) fn new_v1(lineage: String, lease_term: Duration, journal: JournalV1) -> Self {
+        Self {
+            lineage,
+            lease_term,
+            journal: Arc::new(Mutex::new(journal)),
+            sealed: Arc::default(),
+        }
+    }
+
+    /// Holds a sealed batch for its iteration's commit gate.
+    pub(crate) fn hold_sealed_v1(&self, committer: Arc<BatchCommitterV1>) {
+        self.sealed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(committer.batch_v1(), committer);
+    }
+
+    /// The commit gate for iteration `batch` (§7.3): `publish` writes its `complete.json` only if
+    /// this process sealed the batch and nothing has stopped it since. A batch sealed by an
+    /// earlier process waits for pooled recovery (M1c), so the gate refuses it.
+    pub(crate) fn publish_complete_v1<T>(
+        &self,
+        batch: u64,
+        publish: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let committer = self
+            .sealed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&batch)
+            .ok_or_else(|| {
+                format!(
+                    "pooled batch {batch} was not sealed by this process; its complete.json is \
+                     not written without pooled recovery"
+                )
+            })?;
+        committer.commit_with_v1(publish)
+    }
+}
+
+/// Publishes iteration `batch`'s `complete.json` through `publish`: through the commit gate when
+/// `--pooled-stream-v1` selected the pooled backend, directly otherwise.
+pub(crate) fn publish_iteration_complete_v1<T>(
+    batch: u64,
+    publish: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match configured_v1() {
+        Some(config) => config.publish_complete_v1(batch, publish),
+        None => publish(),
+    }
 }
 
 /// The transport file of `--pooled-stream-v1`. Peers come with the transport (M1b); without them
@@ -98,11 +155,11 @@ pub(crate) fn configure_v1(
     } else {
         JournalV1::create_v1(&path, receipt)?
     };
-    let config = PooledConfigV1 {
-        lineage: transport.lineage,
-        lease_term: Duration::from_millis(transport.lease_term_ms),
-        journal: Arc::new(Mutex::new(journal)),
-    };
+    let config = PooledConfigV1::new_v1(
+        transport.lineage,
+        Duration::from_millis(transport.lease_term_ms),
+        journal,
+    );
     CONFIGURED
         .set(config)
         .map_err(|_| "the pooled backend was already configured".to_string())

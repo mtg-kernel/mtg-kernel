@@ -10,11 +10,13 @@
 //!    adopted with no relink, different bytes are a conflict that fails the batch.
 //! 4. **Journal, then complete.** The slot's identity is appended to the external journal and
 //!    synced; only then is the slot complete and a remote sender acknowledged.
+//! 5. **Seal, then commit.** The batch seals at exact coverage as `collection.json` is published,
+//!    and commits as the iteration's `complete.json` is, each with the table locked (§7.3).
 //!
 //! The batch's ledger collects every ledger entry submitted, as the in-process collector's side
 //! channel does, so the run's existing tail publishes it by tolerance (§7.4).
 
-// The pooled backend's job runner, a later M1a step, is the production caller.
+// Remote ingest (M1b) is the production caller of the parts only tests reach today.
 #![allow(dead_code)]
 
 use super::pooled_ingest_v1::{
@@ -305,6 +307,52 @@ impl BatchCommitterV1 {
     pub(crate) fn pins_in_slot_order_v1(&self) -> Option<Vec<PinnedFileV1>> {
         lock(&self.pins).iter().cloned().collect()
     }
+
+    pub(crate) fn batch_v1(&self) -> u64 {
+        self.batch
+    }
+
+    /// Seals the batch at exact coverage (§7.3 rule 4): every slot committed and every owed
+    /// cross-check matched. `publish` writes `collection.json` with the table locked, so a late
+    /// submission is judged against the open batch or against the sealed one, never between.
+    pub(crate) fn seal_with_v1<T>(
+        &self,
+        publish: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut table = lock(&self.table);
+        if !table.ready_to_seal_v1() {
+            return Err(format!(
+                "pooled batch {}: {:?}, not at exact coverage with its cross-checks matched",
+                self.batch,
+                table.phase_v1()
+            ));
+        }
+        let published = publish()?;
+        table.seal_v1();
+        lock(&self.journal).append_v1(&json!({"kind": "batch_sealed", "batch": self.batch}))?;
+        Ok(published)
+    }
+
+    /// The commit gate (§7.3): `publish` writes the iteration's `complete.json` only while the
+    /// batch is sealed (no conflict or FAIL has stopped it since), with the table locked, and the
+    /// batch commits with it.
+    pub(crate) fn commit_with_v1<T>(
+        &self,
+        publish: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut table = lock(&self.table);
+        if table.phase_v1() != BatchPhaseV1::Sealed {
+            return Err(format!(
+                "pooled batch {}: {:?} at the commit gate, so complete.json is not written",
+                self.batch,
+                table.phase_v1()
+            ));
+        }
+        let published = publish()?;
+        table.commit_v1();
+        lock(&self.journal).append_v1(&json!({"kind": "batch_committed", "batch": self.batch}))?;
+        Ok(published)
+    }
 }
 
 #[cfg(test)]
@@ -520,5 +568,91 @@ mod tests {
                 && pins[1].path.ends_with("episode-0001.json")
         );
         assert!(committer.ledger_v1().is_empty());
+    }
+
+    #[test]
+    fn the_batch_seals_at_exact_coverage_and_commits_only_through_the_gate() {
+        let root = temp("seal");
+        let (committer, journal) = committer(&root.0, 2);
+        let collect = root.0.join("run/iterations/000003/attempt-000000/collect");
+        let receipt = |name: &str| {
+            let path = collect.join(name);
+            move || fs::write(&path, b"{}").map_err(err)
+        };
+        let local = SubmissionSourceV1::Local { worker: 0 };
+        let (zero, zero_bytes) = record(0, b"{\"slot\":0}", local.clone());
+        committer
+            .submit_v1(&zero, Some(&zero_bytes), None, Vec::new())
+            .unwrap();
+        assert!(
+            committer.seal_with_v1(receipt("collection.json")).is_err(),
+            "slot 1 is missing"
+        );
+        let (one, one_bytes) = record(1, b"{\"slot\":1}", local);
+        committer
+            .submit_v1(&one, Some(&one_bytes), None, Vec::new())
+            .unwrap();
+        assert!(
+            committer.seal_with_v1(receipt("collection.json")).is_err(),
+            "the audit slot's cross-check is owed"
+        );
+        assert!(!collect.join("collection.json").exists());
+        assert!(
+            committer.commit_with_v1(receipt("complete.json")).is_err(),
+            "an open batch does not commit"
+        );
+        let (replay, replay_bytes) =
+            record(1, b"{\"slot\":1}", SubmissionSourceV1::CrossCheck { worker: 1 });
+        let outcome = committer
+            .submit_v1(&replay, Some(&replay_bytes), None, Vec::new())
+            .unwrap();
+        assert_eq!(outcome.decision, IngestDecisionV1::AlreadyCommitted);
+        committer.seal_with_v1(receipt("collection.json")).unwrap();
+        assert_eq!(committer.phase_v1(), BatchPhaseV1::Sealed);
+        assert!(!collect.join("complete.json").exists());
+        committer.commit_with_v1(receipt("complete.json")).unwrap();
+        assert_eq!(committer.phase_v1(), BatchPhaseV1::Committed);
+        assert!(collect.join("collection.json").exists() && collect.join("complete.json").exists());
+        let (records, torn) = read_journal_v1(&journal).unwrap();
+        assert!(!torn);
+        let phases: Vec<&str> = records
+            .iter()
+            .filter_map(|r| r["kind"].as_str())
+            .filter(|kind| kind.starts_with("batch_"))
+            .collect();
+        assert_eq!(phases, ["batch_open", "batch_sealed", "batch_committed"]);
+    }
+
+    #[test]
+    fn a_conflict_after_the_seal_stops_the_run_before_complete() {
+        let root = temp("sealed-conflict");
+        let (committer, _) = committer(&root.0, 1);
+        let (zero, zero_bytes) = record(0, b"{\"slot\":0}", SubmissionSourceV1::Local { worker: 0 });
+        committer
+            .submit_v1(&zero, Some(&zero_bytes), None, Vec::new())
+            .unwrap();
+        let (replay, replay_bytes) =
+            record(0, b"{\"slot\":0}", SubmissionSourceV1::CrossCheck { worker: 0 });
+        committer
+            .submit_v1(&replay, Some(&replay_bytes), None, Vec::new())
+            .unwrap();
+        committer.seal_with_v1(|| Ok(())).unwrap();
+        let (late, late_bytes) = record(0, b"{\"slot\":\"other\"}", remote());
+        let outcome = committer
+            .submit_v1(&late, Some(&late_bytes), None, Vec::new())
+            .unwrap();
+        assert!(matches!(
+            outcome.decision,
+            IngestDecisionV1::StopBeforeComplete { .. }
+        ));
+        let mut written = false;
+        assert!(committer
+            .commit_with_v1(|| {
+                written = true;
+                Ok(())
+            })
+            .is_err());
+        assert!(!written, "no complete.json for a stopped batch");
+        assert_eq!(committer.phase_v1(), BatchPhaseV1::Stopped);
     }
 }
