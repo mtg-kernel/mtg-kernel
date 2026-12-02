@@ -70,23 +70,40 @@ fn paid_graveyard_route_stops_before_finalizing_cast() {
 
 #[test]
 fn deluge_life_x_receipt_stops_before_finalizing_cast() {
-    let mut state = world();
-    let deluge = put(&mut state, PlayerId::P0, "Toxic Deluge", Zone::Hand);
-    state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
-    state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
-    begin_cast(&mut state, PlayerId::P0, deluge);
-    apply_pending_cast_effect_option(&mut state, 0).unwrap();
-    assert_cast_receipt_boundary(&state, deluge, |event| {
-        matches!(event, CommittedEvent::CastLifeXPaidV1 { spell, amount: 0, .. }
-            if *spell == deluge)
-    });
+    for x in [0, 2] {
+        let mut state = world();
+        let deluge = put(&mut state, PlayerId::P0, "Toxic Deluge", Zone::Hand);
+        let initial_life = state.players[0].life;
+        state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+        begin_cast(&mut state, PlayerId::P0, deluge);
+        apply_pending_cast_effect_option(&mut state, x).unwrap();
+        let crossed = assert_cast_receipt_boundary(&state, deluge, |event| {
+            matches!(event, CommittedEvent::CastLifeXPaidV1 { spell, amount, .. }
+                if *spell == deluge && *amount == x)
+        });
+        assert_eq!(crossed.players[0].life, initial_life - i32::from(x));
+        let Some(CommittedEvent::CastLifeXPaidV1 { loss, .. }) =
+            crossed.engine.event_history.last()
+        else {
+            panic!("life-X receipt must be the crossing");
+        };
+        if x == 0 {
+            assert!(loss.is_none());
+        } else {
+            let (at, paid) = loss.unwrap();
+            assert_eq!(paid, i32::from(x));
+            assert!(matches!(crossed.engine.event_history.get(at as usize),
+                Some(CommittedEvent::LifeLoss { player: PlayerId::P0, amount }) if *amount == paid));
+        }
+    }
 }
 
 fn assert_cast_receipt_boundary(
     state: &GameState,
     spell: ObjectId,
     receipt: impl Fn(&CommittedEvent) -> bool,
-) {
+) -> GameState {
     let ((below, _), (crossed, stopped)) =
         around_receipt(state, |state| finalize_cast(state, Vec::new()), receipt);
     stopped.unwrap();
@@ -102,4 +119,5 @@ fn assert_cast_receipt_boundary(
         crossed.engine.halted,
         Some((UnsupportedMechanic::StepBoundExceeded, spell))
     );
+    crossed
 }

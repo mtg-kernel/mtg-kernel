@@ -36297,6 +36297,7 @@ fn begin_cast_ex(
             return;
         }
         if let Err(source) = validate_battlefield_pt(&scene) {
+            state.engine.event_history.set_step_budget_v1(scene.engine.event_history.step_budget_v1());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }
