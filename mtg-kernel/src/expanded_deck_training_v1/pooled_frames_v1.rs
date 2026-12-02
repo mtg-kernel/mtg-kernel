@@ -86,6 +86,8 @@ pub(crate) enum FrameHeaderV1 {
         credit_bytes: u64,
         /// The session's decoded credit, in bytes, for in-credit bodies' decoded lengths.
         decoded_credit_bytes: u64,
+        /// The actor's byte limit for results not yet written (M1b design §3).
+        actor_limit_bytes: u64,
     },
     /// Behavior policy offered by the learner.
     Version {
@@ -113,6 +115,8 @@ pub(crate) enum FrameHeaderV1 {
         slot: u64,
         /// Generation covered by the grant.
         generation: u64,
+        /// The RTS's id.
+        transmission: u64,
     },
     /// Learner acknowledgment for a lease generation.
     Ack {
@@ -122,6 +126,8 @@ pub(crate) enum FrameHeaderV1 {
         slot: u64,
         /// Generation being acknowledged.
         generation: u64,
+        /// The id answered.
+        transmission: u64,
     },
     /// The learner freed this transmission's memory without committing it; every received
     /// transmission gets exactly one ACK or RELEASE.
@@ -132,6 +138,8 @@ pub(crate) enum FrameHeaderV1 {
         slot: u64,
         /// Generation being released.
         generation: u64,
+        /// The id answered.
+        transmission: u64,
     },
     /// Learner revocation of a lease generation.
     Revoke {
@@ -182,6 +190,8 @@ pub(crate) enum FrameHeaderV1 {
     Rts {
         /// Identity of the ready record.
         identity: RecordIdentityV1,
+        /// The per-session id the actor assigns. A granted RECORD repeats its RTS's id.
+        transmission: u64,
     },
     /// Actor delivery of a sealed record.
     Record {
@@ -189,6 +199,8 @@ pub(crate) enum FrameHeaderV1 {
         identity: RecordIdentityV1,
         /// Attempt ledger for the record.
         ledger: Vec<Value>,
+        /// The per-session id the actor assigns. A granted RECORD repeats its RTS's id.
+        transmission: u64,
     },
     /// Actor report of a failed lease.
     Fail {
@@ -767,6 +779,7 @@ mod tests {
         FrameHeaderV1::Record {
             identity: identity_v1(body),
             ledger: vec![json!({"attempt": 4})],
+            transmission: 5,
         }
     }
 
@@ -792,6 +805,7 @@ mod tests {
                     accepted_build: "actor".into(),
                     credit_bytes: 1 << 20,
                     decoded_credit_bytes: 1 << 22,
+                    actor_limit_bytes: 1 << 24,
                 },
             ),
             (
@@ -816,6 +830,7 @@ mod tests {
                     batch: 1,
                     slot: 2,
                     generation: 3,
+                    transmission: 4,
                 },
             ),
             (
@@ -824,6 +839,7 @@ mod tests {
                     batch: 1,
                     slot: 2,
                     generation: 3,
+                    transmission: 4,
                 },
             ),
             (
@@ -832,6 +848,7 @@ mod tests {
                     batch: 1,
                     slot: 2,
                     generation: 3,
+                    transmission: 4,
                 },
             ),
             (
@@ -871,6 +888,7 @@ mod tests {
                 "RTS",
                 FrameHeaderV1::Rts {
                     identity: identity_v1(body),
+                    transmission: 4,
                 },
             ),
             ("RECORD", record_v1(body)),
@@ -1044,7 +1062,7 @@ mod tests {
         for header in [
             json!({"kind": "BYE", "extra": 0}),
             json!({"kind": "GAP", "batch": 1, "slot": 2, "extra": 0}),
-            json!({"kind": "RTS", "identity": identity}),
+            json!({"kind": "RTS", "identity": identity, "transmission": 0}),
         ] {
             let header_bytes = serde_json::to_vec(&header).unwrap();
             let mut bytes = prefix_v1(header_bytes.len() as u32, 0);

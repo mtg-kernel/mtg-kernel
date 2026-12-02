@@ -226,6 +226,7 @@ mod tests {
                 header: FrameHeaderV1::Record {
                     identity,
                     ledger: Vec::new(),
+                    transmission: 0,
                 },
                 body,
             },
