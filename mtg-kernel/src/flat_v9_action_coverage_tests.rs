@@ -699,6 +699,39 @@ fn b3_corpus_dir_v1() -> Option<std::path::PathBuf> {
     std::env::var_os("MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR").map(std::path::PathBuf::from)
 }
 
+/// `run`'s visited states as one corpus record: the form the base recorder
+/// and the recorded-state reader (`read_recorded_states_v1`) read.
+fn run_record_v1(run: &RunV1) -> serde_json::Value {
+    let visits: Vec<_> = run
+        .visits
+        .iter()
+        .enumerate()
+        .map(|(index, visit)| {
+            serde_json::json!({
+                "index": index,
+                "step": visit.step,
+                "physical_decision_id": visit.physical_decision_id,
+                "substep_index": visit.substep_index,
+                "substep_count": visit.substep_count,
+                "seat": visit.seat,
+                "menu": visit.menu,
+                "menu_sha256": visit.menu_sha256,
+                "substeps": visit.substeps,
+                "state": visit.corpus_state,
+            })
+        })
+        .collect();
+    // Every run plays a Cube session with engine windows
+    // (`RunV1::new`, `recorded_template_v1`).
+    serde_json::json!({
+        "label": run.label,
+        "session": "cube-engine-windows-fixture",
+        "visits": visits,
+        "visit_count": run.visits.len(),
+        "end": {"status": "fixture", "refusal": null, "error": null},
+    })
+}
+
 /// The base matrix: for each run label, the B3 outcomes the base of this
 /// change gave at each visited step, on the same rebuilt sessions. Read when
 /// the tests run, so a regenerated matrix needs no rebuild.
@@ -722,37 +755,9 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
     if let Some(dir) = b3_corpus_dir_v1() {
         std::fs::create_dir_all(&dir).unwrap();
         for run in runs {
-            let visits: Vec<_> = run
-                .visits
-                .iter()
-                .enumerate()
-                .map(|(index, visit)| {
-                    serde_json::json!({
-                        "index": index,
-                        "step": visit.step,
-                        "physical_decision_id": visit.physical_decision_id,
-                        "substep_index": visit.substep_index,
-                        "substep_count": visit.substep_count,
-                        "seat": visit.seat,
-                        "menu": visit.menu,
-                        "menu_sha256": visit.menu_sha256,
-                        "substeps": visit.substeps,
-                        "state": visit.corpus_state,
-                    })
-                })
-                .collect();
-            // Every run plays a Cube session with engine windows
-            // (`RunV1::new`, `recorded_template_v1`).
             std::fs::write(
                 dir.join(format!("{}.json", run.label)),
-                serde_json::to_vec(&serde_json::json!({
-                    "label": run.label,
-                    "session": "cube-engine-windows-fixture",
-                    "visits": visits,
-                    "visit_count": run.visits.len(),
-                    "end": {"status": "fixture", "refusal": null, "error": null},
-                }))
-                .unwrap(),
+                serde_json::to_vec(&run_record_v1(run)).unwrap(),
             )
             .unwrap();
         }
@@ -3475,11 +3480,17 @@ fn replay_substeps_v1(session: &mut FastActorSessionV1, substeps: &[u32]) -> Res
 }
 
 /// `state` rebuilt as `session`'s decision (`imported_session_v1`, renamed
-/// by `objects`), then `substeps` replayed within its physical decision. A
-/// partially selected trigger order or combat inclusion prefix lives in the
-/// session surface, which a rebuild from a state does not carry, so every
-/// B21 rebuild replays the live decision's earlier substeps to reach the
-/// same decision (round-4 delta review, finding 1).
+/// by `objects`), then the answers of `substeps` the rebuild does not
+/// already hold replayed within its physical decision, so every B21 rebuild
+/// reaches the live decision's substep (round-4 delta review, finding 1).
+/// A partially selected trigger order lives only in the session surface,
+/// which a rebuild from a state does not carry: the rebuild presents the
+/// order's first substep and replays every earlier answer. A live combat
+/// scan's cursor and selected candidates travel with `session`'s surface
+/// context, which the import restores: the rebuild presents the scan at its
+/// own substep, and only the answers past it replay (round-5 delta review,
+/// finding 1). A rebuild from a fresh session restores no scan and replays
+/// the whole prefix.
 fn rebuilt_at_v1(
     session: &FastActorSessionV1,
     state: GameState,
@@ -3487,7 +3498,17 @@ fn rebuilt_at_v1(
     substeps: &[u32],
 ) -> Result<FastActorSessionV1, String> {
     let mut rebuilt = imported_session_v1(session, state, objects);
-    replay_substeps_v1(&mut rebuilt, substeps)?;
+    let crate::rl_session::FastActorResponseV1::Decision(first) = rebuilt.current_response() else {
+        return Err("the rebuilt session has no decision".into());
+    };
+    let restored = usize::try_from(first.substep_index).unwrap();
+    let Some(rest) = substeps.get(restored..) else {
+        return Err(format!(
+            "the rebuild restored substep {restored}, past its {} recorded answers",
+            substeps.len()
+        ));
+    };
+    replay_substeps_v1(&mut rebuilt, rest)?;
     Ok(rebuilt)
 }
 
@@ -4238,6 +4259,12 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
                     continue;
                 }
             };
+            // The substep the visit was recorded at is required and must be
+            // the one the replay reaches (round-5 delta review, finding 2).
+            let Some(recorded_substep) = visit.get("substep_index").and_then(Value::as_u64) else {
+                report.failures.push(format!("{at}: no substep index"));
+                continue;
+            };
             let identity: Vec<u32> = (0..u32::try_from(state.objects.len()).unwrap()).collect();
             let session = match rebuilt_at_v1(&template, state, &identity, &substeps) {
                 Ok(session) => session,
@@ -4248,9 +4275,7 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
             };
             let reached = decision_v1(&session).substep_index;
             if usize::try_from(reached).ok() != Some(substeps.len())
-                || visit
-                    .get("substep_index")
-                    .is_some_and(|index| index.as_u64() != Some(u64::from(reached)))
+                || recorded_substep != u64::from(reached)
             {
                 report.failures.push(format!(
                     "{at}: the replay reached substep {reached}, recorded {} after {} answers",
@@ -4331,9 +4356,10 @@ fn expected_visits_failure_v1(
 
 /// `MTG_KERNEL_FLAT_V9_B21_STATES_DIR`: B21 on the recorded decisions there
 /// (`read_recorded_states_v1`). The test fails on any failure the reader
-/// finds; with `MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS` set, on any other
-/// number of visits read than that independent count; and on fewer checked
-/// decisions than `MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED` (default 1). With
+/// finds; on any other number of visits read than the independent count
+/// `MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS`, which is required, so a record
+/// left out entirely is detected too; and on fewer checked decisions than
+/// `MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED` (default 1). With
 /// `MTG_KERNEL_FLAT_V9_B21_EXPORT_OUT` set, every checked decision and its
 /// transformations are written there for the Python reference, whose parity
 /// test reads that file standalone. It reports the counts on one line.
@@ -4354,14 +4380,19 @@ fn flat_v9_b21_on_recorded_states() {
         minimum > 0,
         "the minimum count of checked decisions is positive"
     );
-    let expected = count("MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS");
+    let expected = count("MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS").unwrap_or_else(|| {
+        panic!(
+            "MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS, the independent count of recorded visits, \
+             is required with MTG_KERNEL_FLAT_V9_B21_STATES_DIR"
+        )
+    });
     let report = read_recorded_states_v1(std::path::Path::new(&dir));
     eprintln!(
         "B21 read {} recorded visits in {} records: {} checked, {} base successes, {} pregame",
         report.visits, report.records, report.checked, report.base_successes, report.pregame
     );
     assert_eq!(report.failures, Vec::<String>::new());
-    assert_eq!(expected_visits_failure_v1(&report, expected), None);
+    assert_eq!(expected_visits_failure_v1(&report, Some(expected)), None);
     assert!(
         report.checked >= minimum,
         "B21 checked {} recorded admitted decisions, fewer than the minimum {minimum}",
@@ -4476,11 +4507,119 @@ fn flat_v9_b21_restores_a_partial_trigger_order() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Round-5 delta review, finding 1: a rebuild restores a live combat scan's
+/// cursor and selected candidates itself, so B21 replays only the answers
+/// past them. `actor` declares its two Myr Enforcers' attack one candidate
+/// at a time; once the first is included, the second's inclusion (substep 1
+/// of the declaration) rebuilds at that substep with exactly its menu,
+/// unchanged and under every renumbering, and B21 holds there. The whole
+/// prefix replayed over the import would answer the second candidate and
+/// complete the declaration. A record of the decision reads back with its
+/// exact menu from a fresh session, which restores no scan and replays the
+/// prefix.
+#[test]
+fn flat_v9_b21_restores_a_partial_combat_scan() {
+    let root = std::env::temp_dir().join(format!(
+        "mtg-kernel-flat-v9-b21-combat-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let is_inclusion =
+        |row: &ActionSemanticV1| matches!(row, ActionSemanticV1::ChooseAttackerInclusion { .. });
+    for actor in SEATS {
+        let mut state = ready_v1(actor);
+        for _ in 0..2 {
+            put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        }
+        let mut session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
+        for _ in 0..64 {
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            if menu.iter().any(is_inclusion) {
+                break;
+            }
+            let index = menu.iter().position(is_pass_v1).unwrap_or(0);
+            let d = decision_v1(&session);
+            session
+                .step(d.episode_id, d.step, u32::try_from(index).unwrap())
+                .unwrap();
+        }
+        let d = decision_v1(&session);
+        assert_eq!((d.substep_index, d.substep_count), (0, 2));
+        let menu = session.diagnostic_current_action_semantics().unwrap();
+        let include = menu
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    ActionSemanticV1::ChooseAttackerInclusion { include: true, .. }
+                )
+            })
+            .unwrap();
+        let substeps = vec![u32::try_from(include).unwrap()];
+        session.step(d.episode_id, d.step, substeps[0]).unwrap();
+        let now = decision_v1(&session);
+        assert_eq!(now.physical_decision_id, d.physical_decision_id);
+        assert_eq!((now.substep_index, now.substep_count), (1, 2));
+        let live_menu = session.diagnostic_current_action_semantics().unwrap();
+        assert!(live_menu.iter().all(is_inclusion), "{live_menu:?}");
+        // The import alone presents the scan at its own substep.
+        let (identity, _) = renumbering_v1(session.game_state(), 0);
+        let mut imported = imported_session_v1(&session, session.game_state().clone(), &identity);
+        assert_eq!(decision_v1(&imported).substep_index, 1);
+        let rebuilt =
+            rebuilt_at_v1(&session, session.game_state().clone(), &identity, &substeps).unwrap();
+        assert_eq!(decision_v1(&rebuilt).substep_index, 1);
+        assert_eq!(
+            rebuilt.diagnostic_current_action_semantics().unwrap(),
+            live_menu
+        );
+        for seed in RENUMBERING_SEEDS_V1 {
+            let (objects, stack_items) = renumbering_v1(session.game_state(), seed);
+            let state = relabeled_state_v1(session.game_state(), &objects, &stack_items);
+            let renumbered = rebuilt_at_v1(&session, state, &objects, &substeps).unwrap();
+            let at = decision_v1(&renumbered);
+            assert_eq!(
+                at.physical_decision_id, now.physical_decision_id,
+                "seed {seed}"
+            );
+            assert_eq!((at.substep_index, at.substep_count), (1, 2), "seed {seed}");
+        }
+        // The whole prefix replayed over the import answers the second
+        // candidate, which completes the declaration.
+        assert!(replay_substeps_v1(&mut imported, &substeps).is_err());
+        let (tensor, pairs) = encode_v1(&session).unwrap();
+        let digest = tensor_digest_v1(&tensor, &pairs);
+        assert_eq!(
+            invariance_breaks_v1(&session, Some(&digest), false, &substeps),
+            None
+        );
+        let label = label_v1("partial-combat", actor);
+        std::fs::write(
+            root.join(format!("{label}.json")),
+            serde_json::to_vec(&recorded_record_v1(
+                &label,
+                "cube-engine-windows-fixture",
+                &[recorded_visit_v1(&session, 0, &substeps)],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let report = read_recorded_states_v1(&root);
+    assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!(report.visits, 2);
+    assert_eq!(report.checked + report.base_successes, 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Round-4 delta review, finding 2: the reader checks a record's visits
 /// exactly. Three priority decisions of one game read back as three visits,
 /// and an independent expected count other than three fails; the same
 /// record with its second visit dropped (its indices skip and its count is
-/// not its length), with no visits, or cut short fails.
+/// not its length), with no visits, or cut short fails. So does a visit
+/// without its substep index or with another one (round-5 delta review,
+/// finding 2), and a record whose recording ended with an error.
 #[test]
 fn flat_v9_b21_recorded_counts_are_exact() {
     let root = std::env::temp_dir().join(format!(
@@ -4545,6 +4684,45 @@ fn flat_v9_b21_recorded_counts_are_exact() {
             .failures
             .iter()
             .any(|failure| failure.contains("unreadable record")),
+        "{:?}",
+        report.failures
+    );
+    // Round-5 delta review, finding 2: a visit's substep index is required
+    // and must be the one its replay reaches.
+    let mut unindexed = whole.clone();
+    unindexed["visits"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("substep_index");
+    let report = read_recorded_states_v1(&write("unindexed", &unindexed));
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("no substep index")),
+        "{:?}",
+        report.failures
+    );
+    let mut misindexed = whole.clone();
+    misindexed["visits"][1]["substep_index"] = 1.into();
+    let report = read_recorded_states_v1(&write("misindexed", &misindexed));
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("the replay reached substep 0, recorded 1")),
+        "{:?}",
+        report.failures
+    );
+    // A recording that ended with an error is not a complete record.
+    let mut ended = whole.clone();
+    ended["end"]["error"] = "the recorder stopped".into();
+    let report = read_recorded_states_v1(&write("ended", &ended));
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("the recording ended with")),
         "{:?}",
         report.failures
     );

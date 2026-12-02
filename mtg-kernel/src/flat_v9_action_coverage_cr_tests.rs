@@ -1183,6 +1183,97 @@ fn flat_v9_cr_r3_face_down_attacker_encodes_for_the_defender() {
     assert_face_down_substitution_v1(manifest_attacker_v1);
 }
 
+/// Round-5 delta review, finding 1, where B21 runs: the defender holds two
+/// Myr Enforcers against the manifested attacker, so its blocker inclusion
+/// is a two-candidate scan only the non-looker's FlatV9 admits; it includes
+/// the first candidate and excludes the second. At the second, B21's
+/// rebuilds restore the scan's cursor and selection and replay none of the
+/// prefix, so B21 holds; a record of both substeps reads back with B21
+/// checked at each, the reader's own rebuild replaying the prefix.
+#[test]
+fn flat_v9_cr_r3_partial_blocker_scan_holds_b21() {
+    let root = std::env::temp_dir().join(format!(
+        "mtg-kernel-flat-v9-cr-partial-blocks-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for actor in SEATS {
+        let (mut state, manifested) = manifested_state_v1(actor, "Forest");
+        for _ in 0..2 {
+            put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        }
+        let mut session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
+        let mut visits = Vec::new();
+        let mut substeps: Vec<u32> = Vec::new();
+        for _ in 0..128 {
+            let crate::rl_session::FastActorResponseV1::Decision(d) = session.current_response()
+            else {
+                break;
+            };
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            let blocking = menu
+                .iter()
+                .any(|row| matches!(row, ActionSemanticV1::ChooseBlockerInclusion { .. }));
+            if blocking {
+                assert_eq!(usize::try_from(d.substep_index).unwrap(), substeps.len());
+                assert_eq!(d.substep_count, 2);
+                assert_ne!(
+                    predecessor_v1(&session),
+                    OutcomeV1::Encodes,
+                    "only FlatV9 admits the blocks of a face-down attacker"
+                );
+                let (tensor, pairs) = encode_v1(&session).unwrap();
+                let digest = tensor_digest_v1(&tensor, &pairs);
+                assert_eq!(
+                    invariance_breaks_v1(&session, Some(&digest), false, &substeps),
+                    None,
+                    "substep {}",
+                    d.substep_index
+                );
+                visits.push(recorded_visit_v1(&session, visits.len(), &substeps));
+            }
+            let index = menu
+                .iter()
+                .position(|row| match row {
+                    ActionSemanticV1::ChooseAttackerInclusion {
+                        attacker, include, ..
+                    } => (attacker.arena_id == manifested.0) == *include,
+                    ActionSemanticV1::ChooseBlockerInclusion { include, .. } => {
+                        *include == substeps.is_empty()
+                    }
+                    _ => false,
+                })
+                .or_else(|| menu.iter().position(is_pass_v1))
+                .unwrap_or(0);
+            let index = u32::try_from(index).unwrap();
+            session.step(d.episode_id, d.step, index).unwrap();
+            if blocking {
+                substeps.push(index);
+                if substeps.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(visits.len(), 2, "both blocker candidates were visited");
+        let label = label_v1("cr-r3-partial-blocks", actor);
+        std::fs::write(
+            root.join(format!("{label}.json")),
+            serde_json::to_vec(&recorded_record_v1(
+                &label,
+                "cube-engine-windows-fixture",
+                &visits,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let report = read_recorded_states_v1(&root);
+    assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!((report.visits, report.checked), (4, 4));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// B41's historical authority, test-built: no pool card gives a face-down
 /// permanent an ability (manifest dread's 2/2 has none, and the pool has no
 /// cloak or disguise), so no natural record names a face-down source. The

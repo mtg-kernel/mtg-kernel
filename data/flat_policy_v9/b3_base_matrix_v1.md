@@ -31,10 +31,12 @@ The candidate's fixtures then require, exactly:
    `MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR=<dir>` set. Each checked run writes its
    visited states to `<dir>/<label>.json` instead of asserting. Each record
    also names its session settings (`session`) and its `visit_count`, and
-   each visit carries its `index`, its decision's ids, its `substeps` (the
-   answers given earlier within its physical decision) and `menu_sha256`
-   (its exact menu), which `flat_v9_b21_on_recorded_states`
-   (`MTG_KERNEL_FLAT_V9_B21_STATES_DIR`) requires to reach and check the
+   each visit carries its `index`, its decision's ids (its `substep_index`
+   among them), its `substeps` (the answers given earlier within its
+   physical decision) and `menu_sha256` (its exact menu), which
+   `flat_v9_b21_on_recorded_states` (`MTG_KERNEL_FLAT_V9_B21_STATES_DIR`,
+   with the required independent visit count
+   `MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS`) needs to reach and check the
    recorded decision. The rehearsal recorder
    (`flat_policy_v6/recorder_v1.rs`, `MTG_KERNEL_FLAT_V9_B21_RECORD_DIR`)
    writes the same form.
