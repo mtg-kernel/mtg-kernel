@@ -10,6 +10,11 @@ Reads the cases ``flat_v9_coverage_cases_for_python`` (in
   reference must encode each one bit for bit.
 - ``refused``: the observation and menu of each decision Rust refuses. The
   reference must refuse each one whose observation Rust can build.
+
+The recorded-state export of ``flat_v9_b21_on_recorded_states``
+(``MTG_KERNEL_FLAT_V9_B21_EXPORT_OUT``, schema
+``flat-policy-v9-b21-recorded-cases-1``) is read the same way: every encoded
+case must match, and the checks that need the fixtures' own cases skip.
 """
 from __future__ import annotations
 
@@ -25,9 +30,14 @@ from mtg_kernel_rl import features_v12 as v12
 
 
 SEATS = ("p0", "p1")
+COVERAGE_SCHEMA = "flat-policy-v9-cube-coverage-cases-2"
+RECORDED_SCHEMA = "flat-policy-v9-b21-recorded-cases-1"
 FAMILY_P = ("p-attack-target", "p-damage-range", "p-force-of-will-pitch", "p-lone-mox-diamond",
             "p-staged-hidden-stack-target",
             "p-doomsday-pile", "p-doomsday-mixed-picks", "p-staged-trigger-order")
+# B21's departed hidden-source target session (round 3), exported with its
+# transformations.
+B21_SESSIONS = ("s-departed-hidden-target",)
 # Ruling B-F: no Cube session enables foundations combat, so the damage
 # range is unreachable in M3. Its rows stay refused by the reference.
 UNREACHABLE = ("p-damage-range",)
@@ -83,16 +93,25 @@ class ActionCoverageParityTests(unittest.TestCase):
         if not path:
             raise unittest.SkipTest("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT is not set")
         cls.fixture = json.loads(Path(path).read_text())
+        cls.recorded = cls.fixture["schema"] == RECORDED_SCHEMA
+
+    def fixture_only(self) -> None:
+        """Skip a check that needs the fixtures' own cases on a recorded-state
+        export."""
+        if self.recorded:
+            self.skipTest("the recorded-state export holds no fixture cases")
 
     def test_the_export_is_for_this_contract(self):
-        self.assertEqual(self.fixture["schema"], "flat-policy-v9-cube-coverage-cases-2")
+        self.assertIn(self.fixture["schema"], (COVERAGE_SCHEMA, RECORDED_SCHEMA))
         self.assertEqual(self.fixture["feature_contract_digest"], v12.feature_contract_fingerprint())
 
     def test_the_reference_matches_every_encoded_case(self):
         labels = [case["label"] for case in self.fixture["encoded"]]
-        for name in FAMILY_P:
-            for seat in SEATS:
-                self.assertIn(f"{name}-{seat}", labels)
+        self.assertTrue(labels)
+        if not self.recorded:
+            for name in FAMILY_P + B21_SESSIONS:
+                for seat in SEATS:
+                    self.assertIn(f"{name}-{seat}", labels)
         failures = []
         kept_refusals = 0
         for case in self.fixture["encoded"]:
@@ -114,7 +133,8 @@ class ActionCoverageParityTests(unittest.TestCase):
                 failures.append((case["label"], result))
         print(f"{kept_refusals} base successes keep V7's coexistence refusal")
         self.assertEqual(failures, [])
-        self.assertEqual(kept_refusals, len(V7_COEXISTENCE_REFUSALS))
+        if not self.recorded:
+            self.assertEqual(kept_refusals, len(V7_COEXISTENCE_REFUSALS))
 
     def marked_cases(self) -> list[dict]:
         return [case for case in self.fixture["encoded"]
@@ -123,6 +143,7 @@ class ActionCoverageParityTests(unittest.TestCase):
     def test_pending_trigger_records_reach_the_reference(self):
         """B6, B21: the ordinary export carries V7 history; without its
         PendingTrigger records the reference no longer matches Rust."""
+        self.fixture_only()
         cases = [case for case in self.fixture["encoded"]
                  if any(record["context"]["kind"] == "pending_trigger"
                         for record in case["observation"]["extensions"]["historical_public_sources"])]
@@ -136,6 +157,7 @@ class ActionCoverageParityTests(unittest.TestCase):
                 self.assertNotEqual(outcome(stripped), "matches")
 
     def test_interposed_markers_bind_their_issuers(self):
+        self.fixture_only()
         issuers = {case["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"]["issuer"]
                    for case in self.marked_cases()}
         self.assertTrue({"painter", "phantasmal_image_copy", "superior_spider_man_copy", "miracle"} <= issuers,
@@ -144,6 +166,7 @@ class ActionCoverageParityTests(unittest.TestCase):
     def test_inconsistent_interposed_markers_refuse(self):
         """B25: an inconsistent count for each issuer, a mismatched source and a
         ChooseEffectTarget menu carrying a marker each refuse."""
+        self.fixture_only()
         marked = self.marked_cases()
         self.assertTrue(marked)
         base = marked[0]
@@ -184,6 +207,7 @@ class ActionCoverageParityTests(unittest.TestCase):
         support. The Cube fixtures reach Mox Diamond's entry only after the
         effect that put it there has finished (Tinker's included), so a
         Painter menu's suspended Flash stands in for that effect."""
+        self.fixture_only()
         case = next(case for case in self.marked_cases()
                     if case["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"]["issuer"] == "painter")
         observation = copy.deepcopy(case["observation"])
@@ -213,6 +237,7 @@ class ActionCoverageParityTests(unittest.TestCase):
         the frozen chain's tensors (features_v11.py) with FlatV9's columns
         appended, as base Python had them. The native difference on that
         case predates this change, so these cases are not parity cases."""
+        self.fixture_only()
         from mtg_kernel_rl import features_v11 as v11
         from test_features_v10 import TENSORS
         cases = self.fixture["frozen_reference"]

@@ -155,6 +155,13 @@ fn menu_label_v1(menu: &[ActionSemanticV1]) -> String {
     format!("{} x{}", kinds.join("+"), menu.len())
 }
 
+/// The SHA-256 of a menu's rows in JSON: the exact decision a recorded visit
+/// names (its targets and options included), where `menu_label_v1` names
+/// only the row kinds and count.
+fn menu_sha256_v1(menu: &[ActionSemanticV1]) -> String {
+    format!("{:x}", Sha256::digest(serde_json::to_vec(menu).unwrap()))
+}
+
 fn player_of_v1(seat: PlayerSeatV1) -> PlayerId {
     if seat == PlayerSeatV1::from(PlayerId::P0) {
         PlayerId::P0
@@ -185,9 +192,15 @@ fn s_visit_v1(session: &FastActorSessionV1, menu: &[ActionSemanticV1]) -> bool {
 /// One visited decision.
 struct VisitV1 {
     step: u64,
+    /// The answers given earlier within this physical decision (a partially
+    /// selected trigger order, a combat inclusion prefix): replaying them on
+    /// the decision's state reaches this exact decision.
+    substeps: Vec<u32>,
     /// The decision's actor relative to the scenario's actor.
     seat: &'static str,
     menu: String,
+    /// `menu_sha256_v1` of the visited menu.
+    menu_sha256: String,
     outcome: OutcomeV1,
     /// The predecessor outcome: the FlatV4-generation encode outside the V9
     /// scope (design v8 B3, B7).
@@ -220,6 +233,8 @@ struct RunV1 {
     invariance: Vec<(u64, String)>,
     /// Parity exports of the renumbered admitted states (B21).
     extra_exports: Vec<serde_json::Value>,
+    /// Every answer given, with its physical decision id.
+    answers: Vec<(u64, u32)>,
 }
 
 impl RunV1 {
@@ -239,6 +254,7 @@ impl RunV1 {
             visits: Vec::new(),
             invariance: Vec::new(),
             extra_exports: Vec::new(),
+            answers: Vec::new(),
         }
     }
 
@@ -277,6 +293,7 @@ impl RunV1 {
             "opponent"
         };
         let label = menu_label_v1(&menu);
+        let menu_sha256 = menu_sha256_v1(&menu);
         let predecessor = predecessor_v1(&self.session);
         let stack_targets = s_visit_v1(&self.session, &menu);
         if outcome == OutcomeV1::Encodes && predecessor != OutcomeV1::Encodes {
@@ -331,10 +348,18 @@ impl RunV1 {
         };
         let rebuilt = rebuilt_scorers_v1(self.state());
         let corpus_state = b3_corpus_dir_v1().map(|_| self.state().clone());
+        let substeps = self
+            .answers
+            .iter()
+            .filter(|(physical, _)| *physical == d.physical_decision_id)
+            .map(|(_, index)| *index)
+            .collect();
         self.visits.push(VisitV1 {
             step: d.step,
+            substeps,
             seat,
             menu: label,
+            menu_sha256,
             outcome,
             predecessor,
             stack_targets,
@@ -351,6 +376,8 @@ impl RunV1 {
     fn answer(&mut self, index: usize) {
         self.visit();
         let d = decision_v1(&self.session);
+        self.answers
+            .push((d.physical_decision_id, u32::try_from(index).unwrap()));
         if let Err(error) = self
             .session
             .step(d.episode_id, d.step, u32::try_from(index).unwrap())
@@ -695,6 +722,8 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
                         "step": visit.step,
                         "seat": visit.seat,
                         "menu": visit.menu,
+                        "menu_sha256": visit.menu_sha256,
+                        "substeps": visit.substeps,
                         "state": visit.corpus_state,
                     })
                 })
@@ -2315,9 +2344,10 @@ fn staged_trigger_order_v1(actor: PlayerId) -> FastActorSessionV1 {
 /// Round-1 A1: a staged trigger order above an S stack. The opponent cracks
 /// Polluted Delta and the actor's Tidebinder trigger targets the ability,
 /// whose sacrificed source has a captured-identity row (B20). Nine Elvish
-/// Mystics then enter under the actor's Guide of Souls, and Guide leaves for
-/// its owner's library before the nine triggers are ordered, so each names
-/// its frozen source through a `PendingTrigger{p}` record (B6). The staged
+/// Mystics then enter under the actor's two Guides of Souls, and both Guides
+/// leave for their owner's library before the eighteen triggers are
+/// ordered, so each names its frozen source through a `PendingTrigger{p}`
+/// record (B6), and B21 can re-point each to the other Guide. The staged
 /// rows, the records' rows and edges and the B20 row must all keep Rust's
 /// canonical places.
 fn staged_hidden_sources_above_a_stack_target_v1(actor: PlayerId) -> FastActorSessionV1 {
@@ -2343,7 +2373,7 @@ fn staged_hidden_sources_above_a_stack_target_v1(actor: PlayerId) -> FastActorSe
         "{}",
         run.text()
     );
-    let guide = put(&mut state, actor, "Guide of Souls", Zone::Battlefield);
+    let guides = [0, 1].map(|_| put(&mut state, actor, "Guide of Souls", Zone::Battlefield));
     let mystics: Vec<_> = (0..9)
         .map(|_| put(&mut state, actor, "Elvish Mystic", Zone::Hand))
         .collect();
@@ -2356,14 +2386,16 @@ fn staged_hidden_sources_above_a_stack_target_v1(actor: PlayerId) -> FastActorSe
             .collect(),
     );
     let triggers = crate::trigger::collect_and_process(&mut state);
-    assert_eq!(triggers.len(), 9);
+    assert_eq!(triggers.len(), 18);
     state.engine.pending_triggers.extend(triggers);
-    propose_and_commit(&mut state, ProposedEvent::zone_change(guide, Zone::Library));
+    for guide in guides {
+        propose_and_commit(&mut state, ProposedEvent::zone_change(guide, Zone::Library));
+    }
     state.engine.event_log.clear();
     let session = FastActorSessionV1::from_cube_v1_limited40_fixture_state(state);
     let menu = session.diagnostic_current_action_semantics().unwrap();
     assert!(
-        menu.len() == 9
+        menu.len() == 18
             && menu
                 .iter()
                 .all(|row| matches!(row, ActionSemanticV1::ChooseTriggerOrderNext { .. })),
@@ -2473,6 +2505,109 @@ fn departed_target_below_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
+/// B21's departed hidden-source target (design v8 A3 rule 2): the opponent
+/// holds two Boseiju, Who Endures, both known to the actor, and channels one
+/// at the actor's Polluted Delta (rule H variant C's setting). The actor's
+/// two Tidebinders both target the channel ability; the later trigger
+/// resolves first and counters it, so at the actor's next priority the
+/// earlier trigger targets a departed entry whose captured source, the
+/// channeled card's hand incarnation, is hidden from the actor. B21 can
+/// re-point that target to the other Boseiju.
+fn departed_hidden_target_v1(actor: PlayerId) -> FastActorSessionV1 {
+    let opponent = actor.opponent();
+    let mut state = ready_v1(opponent);
+    let delta = put(&mut state, actor, "Polluted Delta", Zone::Battlefield);
+    put(&mut state, actor, "Island", Zone::Library);
+    let copies = [0, 1].map(|_| put(&mut state, opponent, "Boseiju, Who Endures", Zone::Hand));
+    for copy in copies {
+        state
+            .reveal_distinct_hand_card(actor, opponent, copy)
+            .unwrap();
+    }
+    add_mana_v1(
+        &mut state,
+        opponent,
+        &[(ManaColor::G, 1), (ManaColor::C, 1)],
+    );
+    let tidebinders = [0, 1].map(|_| put(&mut state, actor, "Tishana's Tidebinder", Zone::Hand));
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 2), (ManaColor::C, 4)]);
+    let mut run = RunV1::new(
+        label_v1("s-departed-hidden-target-setup", actor),
+        actor,
+        state,
+    );
+    run.take("channel Boseiju", activate_v1(copies[0], None));
+    run.take("destroy the Delta", object_target_v1(delta));
+    for tidebinder in tidebinders {
+        tidebinder_targets_entry_v1(&mut run, tidebinder, copies[0]);
+    }
+    let departed = |run: &RunV1| {
+        let state = run.state();
+        state.stack.len() == 1
+            && state.stack[0]
+                .targets
+                .iter()
+                .any(|target| matches!(target, crate::state::Target::StackItem(_)))
+            && player_of_v1(decision_v1(&run.session).acting_player) == actor
+    };
+    for _ in 0..16 {
+        if departed(&run) {
+            break;
+        }
+        let index = run
+            .menu()
+            .iter()
+            .position(is_pass_v1)
+            .unwrap_or_else(|| panic!("waiting for the departed target\n{}", run.text()));
+        run.answer(index);
+    }
+    assert!(departed(&run), "{}", run.text());
+    run.session
+}
+
+/// The sessions that exercise B21's departed-target occurrence, by label;
+/// they join the Python export with their transformations.
+fn b21_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
+    vec![(
+        label_v1("s-departed-hidden-target", actor),
+        departed_hidden_target_v1(actor),
+    )]
+}
+
+/// Design v8 B21's two occurrence kinds round 3 added are exercised, not
+/// only listed: the staged fixture's triggers (two Guides of Souls supplied
+/// them) and the departed hidden-source target each yield substitutions,
+/// both decisions are ones only FlatV9 admits, and B21 holds on each.
+#[test]
+fn flat_v9_b21_substitutes_staged_triggers_and_departed_targets() {
+    for actor in SEATS {
+        for (session, kind) in [
+            (
+                staged_hidden_sources_above_a_stack_target_v1(actor),
+                "/engine/pending_triggers/",
+            ),
+            (departed_hidden_target_v1(actor), "/target/"),
+        ] {
+            let labels: Vec<String> = substitutions_v1(&session)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect();
+            assert!(
+                labels.iter().any(|label| label.contains(kind)),
+                "{kind}: {labels:?}"
+            );
+            assert_ne!(predecessor_v1(&session), OutcomeV1::Encodes, "{kind}");
+            let (tensor, pairs) = encode_v1(&session).unwrap();
+            let digest = tensor_digest_v1(&tensor, &pairs);
+            assert_eq!(
+                invariance_breaks_v1(&session, Some(&digest), parity_s_v1(&session)),
+                None,
+                "{kind}"
+            );
+        }
+    }
+}
+
 /// Every family P case by label.
 fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
     let [pile, mixed] = doomsday_v1(actor);
@@ -2500,6 +2635,16 @@ fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
     ]
 }
 
+/// Whether a family P case is an S decision: a stack entry targets a
+/// stack entry.
+fn parity_s_v1(session: &FastActorSessionV1) -> bool {
+    session.game_state().stack.iter().any(|item| {
+        item.targets
+            .iter()
+            .any(|target| matches!(target, crate::state::Target::StackItem(_)))
+    })
+}
+
 fn assert_encodes_v1(label: &str, session: &FastActorSessionV1) {
     let menu = session.diagnostic_current_action_semantics().unwrap();
     match encode_v1(session) {
@@ -2512,11 +2657,7 @@ fn assert_encodes_v1(label: &str, session: &FastActorSessionV1) {
         Ok((tensor, pairs)) => {
             eprintln!("{label}: {} encodes", menu_label_v1(&menu));
             // B21 holds at every admitted state, the family P cases included.
-            let stack_targets = session.game_state().stack.iter().any(|item| {
-                item.targets
-                    .iter()
-                    .any(|target| matches!(target, crate::state::Target::StackItem(_)))
-            });
+            let stack_targets = parity_s_v1(session);
             let digest = tensor_digest_v1(&tensor, &pairs);
             if let Some(failure) = invariance_breaks_v1(session, Some(&digest), stack_targets) {
                 panic!("{label}: B21: {failure}");
@@ -2605,13 +2746,21 @@ fn flat_v9_coverage_cases_for_python() {
                 .clone()
                 .filter(|_| !visit.stack_targets && visit.outcome == OutcomeV1::Encodes)
         }));
-        for (label, session) in parity_sessions_v1(actor) {
+        for (label, session) in parity_sessions_v1(actor)
+            .into_iter()
+            .chain(b21_sessions_v1(actor))
+        {
             assert_encodes_v1(&label, &session);
             let mut case = super::cube_parity_case_v1(&session, &label).1;
             let (observation, legal_actions) = python_input_v1(&session);
             case["observation"] = observation;
             case["legal_actions"] = serde_json::Value::Array(legal_actions);
             encoded.push(case);
+            // B21's renumbered and substituted decisions of an admitted case
+            // (the staged triggers above a stack target among them).
+            if predecessor_v1(&session) != OutcomeV1::Encodes {
+                encoded.extend(b21_exports_v1(&session, &label, parity_s_v1(&session)));
+            }
         }
         let runs = [
             flash_painter_v1(actor, true),
@@ -2654,9 +2803,13 @@ fn flat_v9_coverage_cases_for_python() {
             echo_miracle_v1(actor, false),
             interleaved_legend_v1(actor),
             rule_h_miracle_in_v1(actor, true, true),
+            rule_h_miracle_in_v1(actor, false, true),
             rule_h_channel_in_v1(actor, true, false, true),
+            rule_h_channel_in_v1(actor, false, false, true),
             rule_h_channel_in_v1(actor, true, true, true),
+            rule_h_channel_in_v1(actor, false, true, true),
             rule_h_frog_in_v1(actor, true, true),
+            rule_h_frog_in_v1(actor, false, true),
         ];
         let runs: Vec<_> = runs
             .into_iter()
@@ -3104,6 +3257,7 @@ fn relabeled_tagged_state_v1(
         }
     }
     walk(&mut value, &relabel_text);
+    relabel_history_stamps_v1(&mut value, objects);
     let count = objects.len();
     let items = value["objects"]["items"].as_array_mut().unwrap();
     let old = std::mem::take(items);
@@ -3142,6 +3296,25 @@ fn relabeled_tagged_state_v1(
     let mut out: GameState = serde_json::from_value(value).unwrap();
     crate::effect::refresh_binding_fingerprints_v1(&mut out);
     out
+}
+
+/// The FlatV9 history's turn stamps (`flat_v9_history_v1::TurnStampV1`:
+/// entries and plots) name objects by arena id as plain numbers, which the
+/// tag walk does not see; a renumbering moves them with their objects.
+fn relabel_history_stamps_v1(state: &mut serde_json::Value, objects: &[u32]) {
+    for list in ["entries", "plots"] {
+        let Some(stamps) = state
+            .pointer_mut(&format!("/flat_v9_history_v1/{list}"))
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for stamp in stamps {
+            if let Some(old) = stamp["object"].as_u64() {
+                stamp["object"] = objects[old as usize].into();
+            }
+        }
+    }
 }
 
 /// `session`'s live decision rebuilt from `state` with the session's own
@@ -3187,17 +3360,154 @@ fn imported_digest_v1(session: &FastActorSessionV1) -> Result<String, String> {
 /// Seeds of the renumberings each admitted decision is checked under.
 const RENUMBERING_SEEDS_V1: [u64; 3] = [1, 2, 3];
 
+/// A hidden occurrence of design v8 B21 (rule H's): its label, its captured
+/// source incarnation and how a substitution re-points it.
+struct OccurrenceV1 {
+    label: String,
+    captured: ObjectId,
+    zone: Zone,
+    kind: OccurrenceKindV1,
+}
+
+enum OccurrenceKindV1 {
+    /// A nonspell stack entry or the suspended effect's resolving item, or a
+    /// departed StackItem target, by the item's stack-item id: every copy of
+    /// the item, its execution context and every stack-item target naming
+    /// it.
+    Item(crate::ids::StackItemId),
+    /// One of the actor's own staged triggers whose source the projection
+    /// cannot name (its `PendingTrigger{p}` record), by pending position.
+    Trigger(usize),
+}
+
+/// The occurrences of design v8 B21 in `session`'s live state: a stack entry
+/// or the suspended effect's resolving item (`Stack{i}`, `PendingEffect`), a
+/// departed StackItem target, and one of the actor's own staged triggers
+/// (`PendingTrigger{p}`), each kept when its captured source is hidden: a
+/// library, or a hand the actor does not own. A staged trigger's record
+/// exists only when the projection cannot name its source, so such a
+/// trigger is hidden by construction, whatever its captured zone. Each
+/// occurrence carries its captured zone.
+fn occurrences_v1(session: &FastActorSessionV1) -> Vec<OccurrenceV1> {
+    let state = session.game_state();
+    let d = decision_v1(session);
+    let actor = player_of_v1(d.acting_player);
+    let hidden = |source: ObjectId, zone: Zone| {
+        zone == Zone::Library || (zone == Zone::Hand && state.objects.get(source).owner != actor)
+    };
+    let mut out = Vec::new();
+    let mut items: Vec<(String, &crate::state::StackItem)> = state
+        .stack
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (format!("/stack/{index}"), item))
+        .collect();
+    if let Some(pending) = state.engine.pending_effect.as_ref() {
+        items.push((
+            "/engine/pending_effect/resolving_item".to_owned(),
+            &pending.resolving_item,
+        ));
+    }
+    let present: Vec<_> = items
+        .iter()
+        .map(|(_, item)| item.v4.stack_item_id)
+        .collect();
+    for (pointer, item) in &items {
+        // An ability's captured source is its ability contract, a spell's its
+        // stack contract; without one, the live source.
+        let (captured, zone) = item
+            .v4
+            .ability_source_contract
+            .map(|contract| (contract.source, contract.zone))
+            .or_else(|| {
+                item.v4
+                    .source_contract
+                    .map(|contract| (contract.source, contract.zone))
+            })
+            .unwrap_or_else(|| (item.source, state.objects.get(item.source).zone));
+        if hidden(captured, zone) {
+            out.push(OccurrenceV1 {
+                label: pointer.clone(),
+                captured,
+                zone,
+                kind: OccurrenceKindV1::Item(item.v4.stack_item_id),
+            });
+        }
+        // A StackItem target whose item has departed keeps its captured
+        // source in the target contract alone.
+        let contracts = item.v4.target_contracts.iter().chain(
+            state
+                .engine
+                .pending_effect
+                .as_ref()
+                .filter(|_| pointer.starts_with("/engine"))
+                .map(|pending| pending.ctx.target_contracts.as_slice())
+                .unwrap_or_default(),
+        );
+        for (slot, contract) in contracts.enumerate() {
+            if let crate::state::StackTargetContractV4::StackItem {
+                stack_item_id,
+                source,
+                source_zone,
+                ..
+            } = contract
+            {
+                if !present.contains(stack_item_id)
+                    && hidden(*source, *source_zone)
+                    && !out.iter().any(|occurrence| {
+                        matches!(occurrence.kind, OccurrenceKindV1::Item(id) if id == *stack_item_id)
+                    })
+                {
+                    out.push(OccurrenceV1 {
+                        label: format!("{pointer}/target/{slot}"),
+                        captured: *source,
+                        zone: *source_zone,
+                        kind: OccurrenceKindV1::Item(*stack_item_id),
+                    });
+                }
+            }
+        }
+    }
+    // The actor's staged triggers the projection cannot name.
+    let observation = {
+        let _scope = crate::flat_policy_v6::v9_scope_v1();
+        session.flat_v9_observation_json_v1(d).ok()
+    };
+    for (position, trigger) in state.engine.pending_triggers.iter().enumerate() {
+        let unnamed = observation.as_ref().is_some_and(|observation| {
+            observation["projection"]["engine_context"]["pending_triggers"][position]["source"]
+                .is_null()
+        });
+        let Some(contract) = trigger.source_contract else {
+            continue;
+        };
+        if trigger.controller == actor && unnamed {
+            out.push(OccurrenceV1 {
+                label: format!("/engine/pending_triggers/{position}"),
+                captured: contract.source,
+                zone: contract.zone,
+                kind: OccurrenceKindV1::Trigger(position),
+            });
+        }
+    }
+    out
+}
+
 /// Design v8 B21's hidden-source substitutions of `session`'s live state.
-/// Each hidden occurrence (rule H's: the captured source of a stack entry or
-/// of the suspended effect's resolving item, captured in a library or in a
-/// hand the actor does not own, whether that incarnation is still there or
-/// has departed) is re-pointed, one at a time, to every other object the
-/// actor cannot tell apart from it: of the same owner and now in the
-/// captured zone, and either unknown to the actor (it becomes the same card)
-/// or known as the same card. Every copy of the item (the stack entry and the
-/// suspended effect's resolving item) and every stack-item target naming it
-/// then name that object's incarnation as its source. Each is a test-only
-/// copy, encoded and never played on.
+/// Each hidden occurrence (`occurrences_v1`) is re-pointed, one at a time,
+/// to every other object the actor cannot tell apart from its captured
+/// source: of the same owner, and either now in the captured zone when the
+/// actor cannot see into it (unknown to the actor, when it becomes the same
+/// card, or known as the same card) or departed from that zone as the same
+/// card (its incarnation there, the departed side of a variant such as F).
+/// A staged trigger whose source left a public zone (the battlefield) for a
+/// hidden one therefore takes only another copy that left it too: any other
+/// re-pointing would give the trigger a captured incarnation the engine
+/// rejects (`validate_historical_ability_source_contract`). An item's copies, its execution
+/// context and every stack-item target naming it, or a staged trigger's
+/// source and captured contract, then name that incarnation; never a cost
+/// the item paid (a channeled card stays the discarded one). Each is a
+/// test-only copy, encoded and never played on.
 fn substitutions_v1(session: &FastActorSessionV1) -> Vec<(String, GameState)> {
     use serde_json::Value;
     let state = session.game_state();
@@ -3213,62 +3523,56 @@ fn substitutions_v1(session: &FastActorSessionV1) -> Vec<(String, GameState)> {
                 .iter()
                 .any(|entry| entry.object == id)
     };
-    let mut items: Vec<(String, &crate::state::StackItem)> = state
-        .stack
-        .iter()
-        .enumerate()
-        .map(|(index, item)| (format!("/stack/{index}"), item))
-        .collect();
-    if let Some(pending) = state.engine.pending_effect.as_ref() {
-        items.push((
-            "/engine/pending_effect/resolving_item".to_owned(),
-            &pending.resolving_item,
-        ));
-    }
-    let mut out = Vec::new();
-    for (pointer, item) in items {
-        // An ability's captured source is its ability contract, a spell's its
-        // stack contract; without one, the live source.
-        let (captured, zone) = item
-            .v4
-            .ability_source_contract
-            .map(|contract| (contract.source, contract.zone))
-            .or_else(|| {
-                item.v4
-                    .source_contract
-                    .map(|contract| (contract.source, contract.zone))
+    // The incarnation an object had in `zone` before its last departure from
+    // it: its zone change count less the moves since that departure.
+    let departed_generation = |id: ObjectId, zone: Zone| {
+        let moves: Vec<_> = state
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                crate::event::CommittedEvent::ZoneChange { object, from, .. } if *object == id => {
+                    Some(*from)
+                }
+                _ => None,
             })
-            .unwrap_or_else(|| (item.source, state.objects.get(item.source).zone));
+            .collect();
+        let last = moves.iter().rposition(|from| *from == zone)?;
+        state
+            .objects
+            .get(id)
+            .zone_change_count
+            .checked_sub(u32::try_from(moves.len() - last).ok()?)
+    };
+    let mut out = Vec::new();
+    for occurrence in occurrences_v1(session) {
+        let captured = occurrence.captured;
+        let zone = occurrence.zone;
         let original = state.objects.get(captured);
         let owner = original.owner;
-        if !(zone == Zone::Library || (zone == Zone::Hand && owner != actor)) {
-            continue;
-        }
-        let substitutes: Vec<ObjectId> = state
+        let hidden_zone = zone == Zone::Library || (zone == Zone::Hand && owner != actor);
+        let substitutes: Vec<(ObjectId, u32)> = state
             .objects
             .iter()
             .map(|(id, _)| id)
-            .filter(|&id| {
+            .filter(|&id| id != captured && state.objects.get(id).owner == owner)
+            .filter_map(|id| {
                 let object = state.objects.get(id);
-                id != captured
-                    && object.owner == owner
-                    && object.zone == zone
-                    && (!known(id) || object.card_def == original.card_def)
+                if object.zone == zone {
+                    (hidden_zone && (!known(id) || object.card_def == original.card_def))
+                        .then_some((id, object.zone_change_count))
+                } else if object.card_def == original.card_def {
+                    departed_generation(id, zone).map(|generation| (id, generation))
+                } else {
+                    None
+                }
             })
             .collect();
-        for substitute in substitutes {
+        for (substitute, generation) in substitutes {
             let mut value = tagged_state_v1(state);
             let tag = |id: ObjectId| {
                 Value::String(format!("{}{}", crate::ids::OBJECT_ID_TAG_PREFIX_V1, id.0))
             };
-            let generation = state.objects.get(substitute).zone_change_count;
-            // The item's copies and the stack-item targets naming it, found by
-            // its stack-item id: only their captured-source fields move, never
-            // a cost the item paid (a channeled card stays the discarded one).
-            let item_tag = value
-                .pointer(&format!("{pointer}/v4/stack_item_id"))
-                .cloned()
-                .expect("the occurrence's item has a stack-item id");
             fn repoint_key(
                 map: &mut serde_json::Map<String, Value>,
                 key: &str,
@@ -3286,6 +3590,18 @@ fn substitutions_v1(session: &FastActorSessionV1) -> Vec<(String, GameState)> {
                     map.insert("zone_change_count".into(), generation.into());
                 }
             }
+            fn repoint_contracts(
+                map: &mut serde_json::Map<String, Value>,
+                from: &Value,
+                to: &Value,
+                generation: u32,
+            ) {
+                for key in ["ability_source_contract", "source_contract"] {
+                    if let Some(Value::Object(contract)) = map.get_mut(key) {
+                        repoint_key(contract, "source", from, to, generation);
+                    }
+                }
+            }
             fn repoint_occurrence(
                 value: &mut Value,
                 item: &Value,
@@ -3300,22 +3616,14 @@ fn substitutions_v1(session: &FastActorSessionV1) -> Vec<(String, GameState)> {
                         // of the item: its source and captured contracts.
                         if map.get("stack_item_id") == Some(item) {
                             repoint_key(map, "source", from, to, generation);
-                            for key in ["ability_source_contract", "source_contract"] {
-                                if let Some(Value::Object(contract)) = map.get_mut(key) {
-                                    repoint_key(contract, "source", from, to, generation);
-                                }
-                            }
+                            repoint_contracts(map, from, to, generation);
                         }
                         // A copy of the item: its source and captured
                         // contracts.
                         if map.get("v4").and_then(|v4| v4.get("stack_item_id")) == Some(item) {
                             repoint_key(map, "source", from, to, generation);
                             if let Some(Value::Object(v4)) = map.get_mut("v4") {
-                                for key in ["ability_source_contract", "source_contract"] {
-                                    if let Some(Value::Object(contract)) = v4.get_mut(key) {
-                                        repoint_key(contract, "source", from, to, generation);
-                                    }
-                                }
+                                repoint_contracts(v4, from, to, generation);
                             }
                         }
                         map.values_mut().for_each(|child| {
@@ -3328,21 +3636,36 @@ fn substitutions_v1(session: &FastActorSessionV1) -> Vec<(String, GameState)> {
                     _ => {}
                 }
             }
-            repoint_occurrence(
-                &mut value,
-                &item_tag,
-                &tag(captured),
-                &tag(substitute),
-                generation,
-            );
-            let entry = &mut value["objects"]["items"][substitute.0 as usize];
-            entry["card_def"] = original.card_def.into();
-            entry["name"] = original.name.clone().into();
+            let (from, to) = (tag(captured), tag(substitute));
+            match occurrence.kind {
+                OccurrenceKindV1::Item(id) => {
+                    let item_tag =
+                        Value::String(format!("{}{}", STACK_ITEM_ID_TAG_PREFIX_V1, id.0));
+                    repoint_occurrence(&mut value, &item_tag, &from, &to, generation);
+                }
+                OccurrenceKindV1::Trigger(position) => {
+                    if let Some(Value::Object(trigger)) =
+                        value.pointer_mut(&format!("/engine/pending_triggers/{position}"))
+                    {
+                        repoint_key(trigger, "source", &from, &to, generation);
+                        repoint_contracts(trigger, &from, &to, generation);
+                    }
+                }
+            }
+            if state.objects.get(substitute).zone == zone {
+                // An unknown card in the captured zone becomes the same card.
+                let entry = &mut value["objects"]["items"][substitute.0 as usize];
+                entry["card_def"] = original.card_def.into();
+                entry["name"] = original.name.clone().into();
+            }
             let (identity, _) = renumbering_v1(state, 0);
             let substituted =
                 relabeled_tagged_state_v1(value, &identity, &std::collections::BTreeMap::new());
             out.push((
-                format!("{pointer}: source {} for {}", substitute.0, captured.0),
+                format!(
+                    "{}: source {} for {}",
+                    occurrence.label, substitute.0, captured.0
+                ),
                 substituted,
             ));
         }
@@ -3428,75 +3751,202 @@ fn invariance_breaks_v1(
 
 /// `MTG_KERNEL_FLAT_V9_B21_STATES_DIR`: B21 on recorded decisions, such as
 /// the unscored rehearsal's (design v8 B21, B36). Each file holds visited
-/// states in the B3 corpus form (`{"label", "visits": [{"step", "state"}]}`).
-/// Every state whose decision only FlatV9 admits is rebuilt as a Cube
-/// session and checked like a fixture's; with
-/// `MTG_KERNEL_FLAT_V9_B21_EXPORT_OUT` set, the transformed decisions are
-/// written there for the Python reference too. Nothing runs without the
-/// directory.
+/// decisions in the B3 corpus form (`{"label", "visits": [{"step", "state",
+/// "substeps", "menu_sha256", "menu"}]}`): the state at the decision;
+/// `substeps`, the answers given earlier within the decision's physical
+/// decision (a partially selected trigger order, a combat inclusion prefix;
+/// empty at its first substep); `menu_sha256`, `menu_sha256_v1` of the
+/// decision's menu; and `menu`, an optional label. Each decision is rebuilt
+/// as a Cube session from its state through B21's rebuild path and its
+/// substeps are replayed within one physical decision, which restores the
+/// session surface, so the reached menu must be exactly the recorded one.
+/// Every decision only FlatV9 admits is then checked like a fixture's. An
+/// unreadable record, a missing or undecodable field, a decision that does
+/// not rebuild, a replay that leaves its physical decision, a different menu
+/// and a FlatV9 refusal each fail the test, as do fewer checked decisions
+/// than `MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED` (default 1). With
+/// `MTG_KERNEL_FLAT_V9_B21_EXPORT_OUT` set, every checked decision and its
+/// transformations are written there for the Python reference, whose parity
+/// test reads that file standalone. Nothing runs without the directory.
 #[test]
 fn flat_v9_b21_on_recorded_states() {
+    use serde_json::Value;
     let Some(dir) = std::env::var_os("MTG_KERNEL_FLAT_V9_B21_STATES_DIR") else {
         return;
     };
+    let minimum: usize = std::env::var("MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED")
+        .map(|text| {
+            text.parse()
+                .expect("MTG_KERNEL_FLAT_V9_B21_MIN_CHECKED is a count")
+        })
+        .unwrap_or(1);
+    assert!(
+        minimum > 0,
+        "the minimum count of checked decisions is positive"
+    );
     let mut paths: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     paths.sort();
-    let (mut checked, mut failures, mut exports) = (0, Vec::new(), Vec::new());
+    assert!(!paths.is_empty(), "no recorded decisions in {dir:?}");
+    // Every decision rebuilds through B21's own path (which also resumes a
+    // pending entry checkpoint), from a template with the Cube settings.
+    let template =
+        FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(ready_v1(PlayerId::P0));
+    let (mut checked, mut base_successes) = (0_usize, 0_usize);
+    let (mut failures, mut exports) = (Vec::new(), Vec::new());
     for path in paths {
-        let record: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let record: Value = match std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+        {
+            Ok(record) => record,
+            Err(error) => {
+                failures.push(format!("{path:?}: unreadable record: {error}"));
+                continue;
+            }
+        };
         let label = record["label"].as_str().unwrap_or("recorded").to_owned();
-        for visit in record["visits"].as_array().into_iter().flatten() {
-            let Ok(state) = serde_json::from_value::<GameState>(visit["state"].clone()) else {
-                continue;
-            };
-            let session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
-            if !matches!(
-                session.current_response(),
-                crate::rl_session::FastActorResponseV1::Decision(_)
-            ) {
-                continue;
-            }
-            let Ok((tensor, pairs)) = encode_v1(&session) else {
-                continue;
-            };
-            if predecessor_v1(&session) == OutcomeV1::Encodes {
-                continue;
-            }
-            let menu = session.diagnostic_current_action_semantics().unwrap();
-            let stack_targets = s_visit_v1(&session, &menu);
+        let Some(visits) = record["visits"].as_array() else {
+            failures.push(format!("{label}: no visits"));
+            continue;
+        };
+        for visit in visits {
             let step = &visit["step"];
+            let at = format!("{label} step {step}");
+            let state = match serde_json::from_value::<GameState>(visit["state"].clone()) {
+                Ok(state) => state,
+                Err(error) => {
+                    failures.push(format!("{at}: undecodable state: {error}"));
+                    continue;
+                }
+            };
+            let Some(recorded_menu) = visit.get("menu_sha256").and_then(Value::as_str) else {
+                failures.push(format!("{at}: no menu digest"));
+                continue;
+            };
+            let identity: Vec<u32> = (0..u32::try_from(state.objects.len()).unwrap()).collect();
+            let mut session = imported_session_v1(&template, state, &identity);
+            let substeps: Vec<u32> = match visit.get("substeps") {
+                None | Some(Value::Null) => {
+                    failures.push(format!("{at}: no substeps"));
+                    continue;
+                }
+                Some(Value::Array(items)) => {
+                    match items
+                        .iter()
+                        .map(|item| item.as_u64().and_then(|index| u32::try_from(index).ok()))
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        Some(substeps) => substeps,
+                        None => {
+                            failures.push(format!("{at}: undecodable substeps"));
+                            continue;
+                        }
+                    }
+                }
+                Some(other) => {
+                    failures.push(format!("{at}: undecodable substeps {other}"));
+                    continue;
+                }
+            };
+            // The replay stays within the rebuilt decision's physical
+            // decision: each answer is an earlier substep of it.
+            let crate::rl_session::FastActorResponseV1::Decision(first) =
+                session.current_response()
+            else {
+                failures.push(format!("{at}: the rebuilt session has no decision"));
+                continue;
+            };
+            let physical = first.physical_decision_id;
+            let mut replayed = true;
+            for index in substeps {
+                let d = decision_v1(&session);
+                if let Err(error) = session.step(d.episode_id, d.step, index) {
+                    failures.push(format!("{at}: replaying row {index}: {error:?}"));
+                    replayed = false;
+                    break;
+                }
+                let crate::rl_session::FastActorResponseV1::Decision(next) =
+                    session.current_response()
+                else {
+                    failures.push(format!("{at}: the replay ended the decision"));
+                    replayed = false;
+                    break;
+                };
+                if next.physical_decision_id != physical {
+                    failures.push(format!("{at}: the replay left its physical decision"));
+                    replayed = false;
+                    break;
+                }
+            }
+            if !replayed {
+                continue;
+            }
+            let Some(menu) = session.diagnostic_current_action_semantics() else {
+                failures.push(format!("{at}: the rebuilt decision has no menu"));
+                continue;
+            };
+            if menu_sha256_v1(&menu) != recorded_menu {
+                failures.push(format!(
+                    "{at}: the rebuilt menu ({}) is not the recorded one ({})",
+                    menu_label_v1(&menu),
+                    visit["menu"]
+                ));
+                continue;
+            }
+            if predecessor_v1(&session) == OutcomeV1::Encodes {
+                // Not a decision A4 admits: outside B21.
+                base_successes += 1;
+                continue;
+            }
+            let (tensor, pairs) = match encode_v1(&session) {
+                Ok(encoded) => encoded,
+                Err(outcome) => {
+                    failures.push(format!("{at}: FlatV9 refuses it: {outcome:?}"));
+                    continue;
+                }
+            };
+            let stack_targets = s_visit_v1(&session, &menu);
             let digest = tensor_digest_v1(&tensor, &pairs);
             checked += 1;
             if let Some(failure) = invariance_breaks_v1(&session, Some(&digest), stack_targets) {
-                failures.push(format!("{label} step {step}: {failure}"));
+                failures.push(format!("{at}: {failure}"));
             }
-            exports.extend(b21_exports_v1(
-                &session,
-                &format!("{label}/step-{step}"),
-                stack_targets,
-            ));
+            let case_label = format!("{label}/step-{step}");
+            exports.extend(
+                case_export_v1(&session, case_label.clone()).map(|mut value| {
+                    value["admitted"] = Value::Bool(true);
+                    value
+                }),
+            );
+            exports.extend(b21_exports_v1(&session, &case_label, stack_targets));
         }
     }
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_B21_EXPORT_OUT") {
         std::fs::write(
             path,
             serde_json::to_vec(&serde_json::json!({
-                "schema": "flat-policy-v9-cube-coverage-cases-2",
+                "schema": "flat-policy-v9-b21-recorded-cases-1",
                 "feature_contract_digest": crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
                 "encoded": exports,
                 "refused": [],
+                "frozen_reference": [],
             }))
             .unwrap(),
         )
         .unwrap();
     }
-    eprintln!("B21 checked {checked} recorded admitted decisions");
+    eprintln!(
+        "B21 checked {checked} recorded admitted decisions ({base_successes} base successes)"
+    );
     assert_eq!(failures, Vec::<String>::new());
+    assert!(
+        checked >= minimum,
+        "B21 checked {checked} recorded admitted decisions, fewer than the minimum {minimum}"
+    );
 }
 
 /// Checks B21 at every decision `runs` visited that only FlatV9 admits, and
