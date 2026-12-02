@@ -754,12 +754,14 @@ fn every_charge_of_a_contaminated_mana_activation_ends_its_interval_at_the_cross
 }
 
 /// A land tapped for mana with a tap observer (Wild Growth adds {G}): when a
-/// charge of the activation is the crossing, the observer's included, no
-/// priority, activation or trigger write follows it. Each activation path
-/// with an observer: the general path (a Forest), the granted-color path
-/// (a Plains that Yavimaya, Cradle of Growth makes a Forest, tapped for {G})
-/// and the restricted-mana path (Plaza of Heroes for {W}). Every charge of
-/// the activation's interval is made the crossing in turn, in both seats.
+/// charge of the activation up to the observer's is the crossing, no
+/// priority, activation or trigger write follows it; and no crossing, the
+/// trigger collection's included, has any write after it (`late_writes_v1`
+/// notes the priority write after a crossing). Each activation path with an
+/// observer: the general path (a Forest), the granted-color path (a Plains
+/// that Yavimaya, Cradle of Growth makes a Forest, tapped for {G}) and the
+/// restricted-mana path (Plaza of Heroes for {W}). Every charge of the
+/// activation's interval is made the crossing in turn, in both seats.
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
@@ -831,32 +833,55 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
                         == state.engine.last_mana_ability_activator
                     && branch.engine.priority_passes == state.engine.priority_passes
             };
+            // The {G} in the pool once the observer's mana is added (a
+            // crossing charge stays committed).
+            let green = if color == ManaColor::G { 2 } else { 1 };
+            let mut runs = Vec::new();
             for k in 1..=cost {
                 let mut branch = state.clone();
                 with_bound_v1(k - 1, || {
                     take_driver_counts_v1();
+                    crate::step_bound_v1::late_writes_v1::take();
                     let _ = engine::step(&mut branch, action.clone());
                     engine::advance_until_decision(&mut branch);
                     let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    let writes = crate::step_bound_v1::late_writes_v1::take();
                     swept += 1;
-                    // A crossing inside the activation writes none of it.
-                    if ended_at != k || (k <= activation && !unchanged(&branch)) {
-                        late.push((
-                            actor,
-                            path,
-                            k,
-                            ended_at,
-                            branch.engine.mana_ability_activations,
-                        ));
-                    }
+                    let observed = branch.players[actor.index()].mana_pool
+                        [ManaColor::G.pool_index()]
+                        - state.players[actor.index()].mana_pool[ManaColor::G.pool_index()]
+                        == green;
+                    runs.push((
+                        k,
+                        ended_at,
+                        observed,
+                        unchanged(&branch),
+                        writes,
+                        branch.engine.mana_ability_activations,
+                    ));
                 });
+            }
+            // The first crossing that keeps the observer's mana is the
+            // observer's own charge, one of the activation's.
+            let observer = runs
+                .iter()
+                .find(|run| run.2)
+                .map(|run| run.0)
+                .unwrap_or_else(|| panic!("{path}: no crossing kept the observer's mana"));
+            assert!(observer <= activation, "{path}: {observer} > {activation}");
+            for (k, ended_at, _, unchanged, writes, activations) in runs {
+                // No crossing runs on or writes after it, and one up to the
+                // observer's writes none of the activation.
+                if ended_at != k || !writes.is_empty() || (k <= observer && !unchanged) {
+                    late.push((actor, path, k, ended_at, activations, writes));
+                }
             }
         }
     }
     assert!(swept >= 18, "{swept}");
     assert!(
         late.is_empty(),
-        "(seat, path, crossing charge, ended at, activations): {late:?}"
+        "(seat, path, crossing charge, ended at, activations, late writes): {late:?}"
     );
 }
 
@@ -1168,8 +1193,12 @@ fn a_crossing_gemstone_mine_sacrifice_marker_moves_nothing_after_it() {
 /// removal-history scan (`late_writes_v1` notes one after a crossing),
 /// receipt, restore or push-back after it. The declaration, the trigger's
 /// targets and its resolution are swept, every charge made the crossing in
-/// turn, in both seats.
-#[cfg(feature = "eternal-fixtures")]
+/// turn, in both seats. Drakuseth is an FDN card, so this runs in the
+/// limited build.
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
 #[test]
 fn a_crossing_drakuseth_damage_batch_scans_no_removal_history() {
     use crate::engine::{self, Action, Decision};
@@ -1190,7 +1219,7 @@ fn a_crossing_drakuseth_damage_batch_scans_no_removal_history() {
         put(
             &mut state,
             actor.opponent(),
-            "Wild Mongrel",
+            "Llanowar Elves",
             Zone::Battlefield,
         );
         let decision = engine::advance_until_decision(&mut state);

@@ -16762,6 +16762,11 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     }
     if checkpoint {
         collect_and_queue_triggers(state);
+        // A crossing in that collection ends the activation: no priority or
+        // activation write follows it.
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(());
+        }
     }
 
     // 605.3b: mana abilities don't use the stack, so nothing goes on
@@ -16786,6 +16791,8 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
     // stale pass -- skipped straight to the next turn once
     // PlayerRL1 next had nothing left to do, silently losing both
     // points of self-damage.
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana activation priority");
     state.engine.priority_passes = [false, false];
     // See `EngineState::mana_ability_activations`'s doc: the
     // `DeclareAttackers`/`DeclareBlockers` combat throttle
@@ -38135,14 +38142,26 @@ fn finalize_activation(state: &mut GameState) {
         && crate::standard_cards_v1::is_special_action(host, pending.ability_index)
     {
         // A special action (116.2): no stack object; the activator receives
-        // priority again (116.3c).
+        // priority again (116.3c). A crossing in the action or in its trigger
+        // collection ends it there: nothing follows it.
         crate::standard_cards_v1::special_action(state, pending.source, pending.ability_index);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return;
+        }
         collect_and_queue_triggers(state);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return;
+        }
         state.engine.priority_passes = [false, false];
         state.priority_player = pending.controller;
         return;
     }
     push_paid_activation(state, pending, discarded, frozen);
+    // A crossing in the publication ends the activation: no ninjutsu record
+    // follows it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     if let Some(target) = ninjutsu_target {
         if let Some(item) = state.stack.last() {
             crate::standard_cards_v1::record_ninjutsu_target(state, item.v4.stack_item_id, target);
@@ -38674,6 +38693,11 @@ fn push_paid_activation(
     // being activated, but see `finalize_cast`'s identical call for why
     // this has to happen before priority is handed back regardless.
     collect_and_queue_triggers(state);
+    // A crossing in that collection ends the activation: no priority write
+    // follows it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "activation priority");
     state.engine.priority_passes = [false, false];
