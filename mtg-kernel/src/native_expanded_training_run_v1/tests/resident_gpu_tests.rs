@@ -152,14 +152,58 @@ fn timing_key(key: &str) -> bool {
 // checkpoint container (`checkpoint_container_v1`) is split by its layout:
 // its JSON document is normalized as JSON (rules 2 to 5, on its fields
 // only), and its header constants, section table and tensor data are
-// compared exactly, as entries of their own (`KEY#head`, `KEY#table`,
-// `KEY#tensors`). Normalization is chosen by known record format only (that
-// container, or a `.json` file that parses as JSON); every other file is an
-// unknown format and is compared verbatim (Astra round 2, finding 2).
+// compared exactly, as entries of their own. Normalization is chosen by
+// known record format only (that container, or a `.json` file that parses
+// as JSON); every other file is an unknown format and is compared verbatim
+// (Astra round 2, finding 2).
+//
+// Keys (Astra round 3, finding 4): a container's sections are keyed in a
+// namespace of their own (`EntryV1::Section`), which no file entry
+// (`EntryV1::File`) can take. Two names that normalize to one key (two JSON
+// keys of one object, or two files of one attempt) are a collision: no value
+// overwrites another, and each collision counts as a difference, so a
+// comparison involving one never passes. Rule 1's merge of an iteration's
+// attempts (different attempt numbers) is the only intended merge.
 //
 // Used for resumed runs against the uninterrupted one, and for D and K's
 // uninterrupted runs against the reference. CPU-vs-GPU identity never uses
 // this comparator: see `raw_identity_v1`.
+
+/// A key of the recovery comparator's view: a file of the run, by its
+/// normalized relative path, or one section of the v2 checkpoint container
+/// at such a path. Sections are their own variant, so no file entry can take
+/// a section's key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EntryV1 {
+    File(String),
+    Section(String, &'static str),
+}
+
+impl EntryV1 {
+    /// The file's normalized path (for a section, its container's).
+    fn path(&self) -> &str {
+        match self {
+            Self::File(path) | Self::Section(path, _) => path,
+        }
+    }
+}
+
+impl std::fmt::Display for EntryV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(path) => f.write_str(path),
+            Self::Section(path, section) => write!(f, "{path} (container section {section})"),
+        }
+    }
+}
+
+/// The recovery comparator's view of a run directory: its entries, and every
+/// normalized-key collision found while building them (each a difference).
+#[derive(Clone)]
+struct RunViewV1 {
+    entries: BTreeMap<EntryV1, Vec<u8>>,
+    collisions: Vec<String>,
+}
 
 /// A v2 checkpoint container's parts by its layout: the constant header
 /// (magic, version, reserved), the JSON document, the section table, and the
@@ -181,7 +225,16 @@ fn container_parts_v1(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8])> {
     Some((&bytes[..16], &bytes[32..document_end], &bytes[document_end..table_end], &bytes[data_start..]))
 }
 
-fn normalize_json(value: &mut Value, runs: &[String], files: &BTreeMap<String, String>) {
+/// Normalizes one JSON value of the file `file` in place (rules 2 to 5).
+/// Two keys of one object that normalize to one key are recorded in
+/// `collisions`; the first stays and the second is not written over it.
+fn normalize_json(
+    value: &mut Value,
+    runs: &[String],
+    files: &BTreeMap<String, String>,
+    file: &str,
+    collisions: &mut Vec<String>,
+) {
     match value {
         Value::String(text) => {
             if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -201,29 +254,40 @@ fn normalize_json(value: &mut Value, runs: &[String], files: &BTreeMap<String, S
         }
         Value::Object(map) => {
             map.retain(|key, _| !timing_key(key));
-            // Attempt numbers in keys too (maps keyed by a path).
+            // Attempt numbers in keys too (maps keyed by a path). A key that
+            // normalizes to one already present is a collision: recorded,
+            // never written over the first.
             if map.keys().any(|key| key.contains("attempt-")) {
                 let entries = std::mem::take(map);
                 for (key, item) in entries {
-                    map.insert(String::from_utf8(replace_attempt_numbers(key.as_bytes())).unwrap(), item);
+                    let normalized = String::from_utf8(replace_attempt_numbers(key.as_bytes())).unwrap();
+                    if map.contains_key(&normalized) {
+                        collisions.push(format!("{file}: JSON key {key} normalizes to the key {normalized} already present"));
+                    } else {
+                        map.insert(normalized, item);
+                    }
                 }
             }
             for (key, item) in map.iter_mut() {
                 if key == "episodes_sha256" {
                     *item = json!("<DERIVED>");
                 } else {
-                    normalize_json(item, runs, files);
+                    normalize_json(item, runs, files, file, collisions);
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| normalize_json(item, runs, files)),
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                normalize_json(item, runs, files, file, collisions);
+            }
+        }
         _ => {}
     }
 }
 
 /// The recovery comparator's view of a run directory (see above). Returns the
-/// files and the number of iterations that took more than one attempt.
-fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
+/// view and the number of iterations that took more than one attempt.
+fn normalized_run_v1(directory: &Path) -> (RunViewV1, usize) {
     let mut runs = vec![directory.to_string_lossy().to_string()];
     if let Ok(canonical) = directory.canonicalize() {
         runs.insert(0, canonical.to_string_lossy().to_string());
@@ -238,6 +302,7 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
         .collect();
     let mut chosen: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
     let mut multi = std::collections::BTreeSet::new();
+    let mut collisions = Vec::new();
     for path in all.keys() {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         if name == "run.lock" || name == "restarts.log" || (name.starts_with('.') && name.contains(".stage")) {
@@ -252,8 +317,18 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
         }
         let key = String::from_utf8(replace_attempt_numbers(text.as_bytes())).unwrap();
         match chosen.get(&key) {
-            Some((existing, _)) if existing.as_str() >= attempt.as_str() => {}
-            _ => {
+            // Rule 1: a higher attempt's copy of the same file wins.
+            Some((existing, _)) if existing.as_str() < attempt.as_str() => {
+                chosen.insert(key, (attempt, path.clone()));
+            }
+            Some((existing, _)) if existing.as_str() > attempt.as_str() => {}
+            // Two files of one attempt with one normalized name.
+            Some((_, other)) => collisions.push(format!(
+                "files {} and {} normalize to the name {key}",
+                other.display(),
+                path.display()
+            )),
+            None => {
                 chosen.insert(key, (attempt, path.clone()));
             }
         }
@@ -262,21 +337,21 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
     for (key, (_, path)) in chosen {
         let raw = &all[&path];
         // The v2 checkpoint container (named .json): its document as JSON;
-        // its header constants, table and tensors exactly (see above).
+        // its header constants, table and tensors exactly, as sections.
         if let Some((head, document, table, data)) = container_parts_v1(raw) {
             // A document that does not parse (an altered byte) is compared
             // verbatim.
             let document = match serde_json::from_slice::<Value>(document) {
                 Ok(mut value) => {
-                    normalize_json(&mut value, &runs, &files);
+                    normalize_json(&mut value, &runs, &files, &key, &mut collisions);
                     serde_json::to_vec(&value).unwrap()
                 }
                 Err(_) => document.to_vec(),
             };
-            out.insert(format!("{key}#head"), head.to_vec());
-            out.insert(format!("{key}#table"), table.to_vec());
-            out.insert(format!("{key}#tensors"), data.to_vec());
-            out.insert(key, document);
+            out.insert(EntryV1::Section(key.clone(), "head"), head.to_vec());
+            out.insert(EntryV1::Section(key.clone(), "table"), table.to_vec());
+            out.insert(EntryV1::Section(key.clone(), "tensors"), data.to_vec());
+            out.insert(EntryV1::File(key), document);
             continue;
         }
         // The other known record format: a JSON record (a `.json` file that
@@ -289,14 +364,14 @@ fn normalized_run_v1(directory: &Path) -> (BTreeMap<String, Vec<u8>>, usize) {
         };
         let bytes = match parsed {
             Some(mut value) => {
-                normalize_json(&mut value, &runs, &files);
+                normalize_json(&mut value, &runs, &files, &key, &mut collisions);
                 serde_json::to_vec(&value).unwrap()
             }
             None => raw.clone(),
         };
-        out.insert(key, bytes);
+        out.insert(EntryV1::File(key), bytes);
     }
-    (out, multi.len())
+    (RunViewV1 { entries: out, collisions }, multi.len())
 }
 
 /// CPU-vs-GPU identity: NO normalization of any kind and no options. The
@@ -339,10 +414,10 @@ fn copy_tree_v1(from: &Path, to: &Path) {
     }
 }
 
-/// Every difference between two normalized runs, by file.
-fn run_differences_v1(
-    reference: &BTreeMap<String, Vec<u8>>,
-    candidate: &BTreeMap<String, Vec<u8>>,
+/// Every difference between two maps, by key.
+fn map_differences_v1<K: Ord + std::fmt::Display>(
+    reference: &BTreeMap<K, Vec<u8>>,
+    candidate: &BTreeMap<K, Vec<u8>>,
 ) -> Vec<String> {
     let mut differences = Vec::new();
     for (key, bytes) in reference {
@@ -357,6 +432,17 @@ fn run_differences_v1(
             differences.push(format!("extra {key}"));
         }
     }
+    differences
+}
+
+/// Every difference between two normalized runs: each collision in either
+/// view (a collision is a difference, so a comparison involving one never
+/// passes), then by entry.
+fn run_differences_v1(reference: &RunViewV1, candidate: &RunViewV1) -> Vec<String> {
+    let mut differences: Vec<String> =
+        reference.collisions.iter().map(|c| format!("collision in the reference: {c}")).collect();
+    differences.extend(candidate.collisions.iter().map(|c| format!("collision: {c}")));
+    differences.extend(map_differences_v1(&reference.entries, &candidate.entries));
     differences
 }
 
@@ -427,7 +513,7 @@ fn faulted_row(
     config: &NativeExpandedTrainingRunV1,
     fault: &str,
     expect_error: bool,
-    reference: &BTreeMap<String, Vec<u8>>,
+    reference: &RunViewV1,
     reference_identity: &(Value, Value),
 ) {
     let _ = fs::remove_dir_all(&config.output_directory);
@@ -504,7 +590,8 @@ fn m1_resident_in_process_matrix() {
         let (files, _) = normalized_run_v1(&target);
         matrix.row(
             json!({"case": format!("A cpu-reference {name}"), "identity": identity.0, "adam_step": identity.1,
-                "files": files.len(), "seconds": started.elapsed().as_secs_f64()}),
+                "files": files.entries.len(), "collisions": files.collisions,
+                "seconds": started.elapsed().as_secs_f64()}),
             result["complete"] == true,
         );
         references.insert(name, (target, identity));
@@ -545,7 +632,7 @@ fn m1_resident_in_process_matrix() {
         let differences = if checkpoints == 0 {
             vec!["no committed checkpoint".to_owned()]
         } else {
-            run_differences_v1(&cpu_raw, &gpu_raw)
+            map_differences_v1(&cpu_raw, &gpu_raw)
         };
         let delta = log_delta(&before, &after);
         let resident_ok = after.promotions - before.promotions == iterations as u64
@@ -612,7 +699,12 @@ fn m1_resident_in_process_matrix() {
         let key = String::from_utf8(replace_attempt_numbers(target.to_string_lossy().as_bytes())).unwrap();
         let altered_reported = differences
             .iter()
-            .any(|d| *d == format!("differs {key}") || d.starts_with(&format!("differs {key}#")));
+            .any(|d| {
+                *d == format!("differs {}", EntryV1::File(key.clone()))
+                    || ["head", "table", "tensors"]
+                        .into_iter()
+                        .any(|section| *d == format!("differs {}", EntryV1::Section(key.clone(), section)))
+            });
         matrix.row(
             json!({"case": format!("C negative {what}"), "altered": target.to_string_lossy(), "altered_key": key,
                 "byte": at, "altered_file_reported": altered_reported, "differences": differences}),
@@ -827,16 +919,20 @@ fn m1_resident_in_process_matrix() {
         // prefix (iteration 0, the update before the fault) must be there.
         let sep = std::path::MAIN_SEPARATOR;
         let prefix = format!("iterations{sep}000000{sep}");
-        let prefix_keys: Vec<&String> = gpu_files.keys().filter(|key| key.starts_with(&prefix)).collect();
-        let prefix_missing: Vec<&String> = prefix_keys
+        let prefix_keys: Vec<&EntryV1> = gpu_files.entries.keys().filter(|key| key.path().starts_with(&prefix)).collect();
+        let prefix_missing: Vec<String> = prefix_keys
             .iter()
             .copied()
-            .filter(|key| files.get(*key) != gpu_files.get(*key))
+            .filter(|key| files.entries.get(*key) != gpu_files.entries.get(*key))
+            .map(ToString::to_string)
             .collect();
+        // A collision in either view fails the row, as in every comparison.
+        let collisions: Vec<&String> = gpu_files.collisions.iter().chain(&files.collisions).collect();
         let prefix_ok = !prefix_keys.is_empty()
             && prefix_missing.is_empty()
-            && files.keys().any(|key| key.contains("complete.json"))
-            && files.iter().all(|(key, bytes)| gpu_files.get(key) == Some(bytes));
+            && collisions.is_empty()
+            && files.entries.keys().any(|key| key.path().contains("complete.json"))
+            && files.entries.iter().all(|(key, bytes)| gpu_files.entries.get(key) == Some(bytes));
         let ok = fired
             && first.as_ref().is_err_and(|e| e.contains("CUDA"))
             && again.as_ref().is_err_and(|e| e.contains("CUDA"))
@@ -845,7 +941,7 @@ fn m1_resident_in_process_matrix() {
             json!({"case": "S sticky trap-compute@1 fails closed in process", "fired": fired,
                 "first_error": first.err(), "second_error": again.err(), "durable_prefix_equal": prefix_ok,
                 "prefix_files": prefix_keys.len(), "prefix_missing": prefix_missing,
-                "incomplete_attempts": incomplete}),
+                "collisions": collisions, "incomplete_attempts": incomplete}),
             ok,
         );
     }
@@ -914,4 +1010,64 @@ fn m1_resident_child_run() {
     let result = run_native_expanded_training_v1(&config, None).unwrap();
     println!("M1_CHILD_RESULT {}", json!({"identity": final_identity(&result).0,
         "adam_step": final_identity(&result).1, "resident": crate::gpu_exact_v1::batched_v2_resident_record()}));
+}
+
+/// Astra round 3, finding 4 (no GPU): the recovery comparator's keys. A
+/// container's sections never share a key with a file, even one named like
+/// the old synthetic keys; a normalized-key collision (two JSON keys of one
+/// object, or two files of one attempt) is a difference, even against the
+/// same view; rule 1's merge of two attempts is not a collision.
+#[test]
+fn the_comparator_keeps_sections_apart_and_fails_on_collisions() {
+    let base = std::env::temp_dir().join(format!("m1-comparator-keys-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let write = |relative: &str, bytes: &[u8]| {
+        let path = base.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    // A v2 container at c.json, and a file named like a section's old key.
+    let document = br#"{"k":1}"#;
+    let table = b"TT";
+    let mut container = b"MTGCKPT\0".to_vec();
+    container.extend_from_slice(&[0u8; 8]);
+    container.extend_from_slice(&(document.len() as u64).to_le_bytes());
+    container.extend_from_slice(&(table.len() as u64).to_le_bytes());
+    container.extend_from_slice(document);
+    container.extend_from_slice(table);
+    container.resize(256, 0);
+    container.extend_from_slice(b"tensor bytes");
+    write("c.json", &container);
+    write("c.json#head", b"a file, not a section");
+    // Rule 1: two attempts of one file merge (the higher attempt wins).
+    write("it/attempt-000000/x.json", br#"{"v":0}"#);
+    write("it/attempt-000001/x.json", br#"{"v":1}"#);
+    let (view, incomplete) = normalized_run_v1(&base);
+    assert!(view.collisions.is_empty(), "{:?}", view.collisions);
+    assert_eq!(incomplete, 1);
+    let sep = std::path::MAIN_SEPARATOR;
+    assert_eq!(view.entries[&EntryV1::File(format!("it{sep}attempt-N{sep}x.json"))], br#"{"v":1}"#.to_vec());
+    assert_eq!(view.entries[&EntryV1::Section("c.json".into(), "head")], container[..16].to_vec());
+    assert_eq!(view.entries[&EntryV1::Section("c.json".into(), "tensors")], b"tensor bytes".to_vec());
+    assert_eq!(view.entries[&EntryV1::File("c.json#head".into())], b"a file, not a section".to_vec());
+    assert_eq!(view.entries.len(), 6);
+    assert!(run_differences_v1(&view, &view).is_empty());
+    // One changed byte of the file named like a section: reported as that
+    // file, and nothing else differs.
+    write("c.json#head", b"a file, not a sectioN");
+    let (changed, _) = normalized_run_v1(&base);
+    assert_eq!(run_differences_v1(&view, &changed), vec!["differs c.json#head".to_owned()]);
+    // Two JSON keys of one object with one normalized key.
+    write("keys.json", br#"{"p/attempt-000000/f": 1, "p/attempt-000001/f": 2}"#);
+    let (keys, _) = normalized_run_v1(&base);
+    assert_eq!(keys.collisions.len(), 1, "{:?}", keys.collisions);
+    assert!(!run_differences_v1(&keys, &keys).is_empty());
+    fs::remove_file(base.join("keys.json")).unwrap();
+    // Two files of one attempt with one normalized name.
+    write("it/attempt-000001/attempt-000001.json", b"1");
+    write("it/attempt-000001/attempt-000002.json", b"2");
+    let (files, _) = normalized_run_v1(&base);
+    assert_eq!(files.collisions.len(), 1, "{:?}", files.collisions);
+    assert!(!run_differences_v1(&files, &files).is_empty());
+    let _ = fs::remove_dir_all(&base);
 }

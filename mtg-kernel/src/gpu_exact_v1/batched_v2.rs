@@ -283,10 +283,13 @@ pub(crate) fn code_mode_v1() -> Result<&'static str, String> {
 /// CUDA API version (`13030`) can stay the same across driver updates.
 static DRIVER_RELEASE: OnceLock<Result<String, String>> = OnceLock::new();
 
-/// The driver release; a CUBIN tuple needs it.
+/// The driver release; a CUBIN tuple needs it. Only a version-shaped
+/// release (`version_shaped_v1`: `610.88`) is accepted; anything else is an
+/// unknown release, which refuses every CUBIN in both CUBIN modes.
 pub(crate) fn driver_release_v1() -> Result<String, String> {
     DRIVER_RELEASE
         .get_or_init(|| {
+            let mut seen = Vec::new();
             for program in ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"] {
                 let Ok(out) = std::process::Command::new(program)
                     .args(["--query-gpu=driver_version", "--format=csv,noheader"])
@@ -296,13 +299,24 @@ pub(crate) fn driver_release_v1() -> Result<String, String> {
                 };
                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
                 let first = text.lines().next().unwrap_or("").trim().to_owned();
-                if out.status.success() && !first.is_empty() && first.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                if out.status.success() && version_shaped_v1(&first) {
                     return Ok(first);
                 }
+                seen.push(format!("{first:?}"));
             }
-            Err("the driver release is unknown (nvidia-smi gave none)".to_owned())
+            Err(format!(
+                "the driver release is unknown (nvidia-smi gave no version-shaped release; seen: [{}])",
+                seen.join(", ")
+            ))
         })
         .clone()
+}
+
+/// Whether `text` is version-shaped: two or more dot-separated groups, each
+/// one or more ASCII digits (`610.88`, `12.8.61`); not `..`, `610.`, `610`.
+fn version_shaped_v1(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('.').collect();
+    groups.len() >= 2 && groups.iter().all(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The driver release if this process has read it (receipts).
@@ -310,19 +324,27 @@ fn driver_release_recorded_v1() -> Option<String> {
     DRIVER_RELEASE.get().and_then(|r| r.as_ref().ok().cloned())
 }
 
-/// Refuses an NVRTC identity that lacks its build ID or its full version.
+/// Refuses an NVRTC identity without both its build ID (`Compiler Build ID:
+/// CL-` and digits) and its full version (`Cuda compilation tools, release
+/// R, VV` with both `R` and `V` version-shaped: `release 12.8, V12.8.61`).
+/// Both CUBIN modes refuse such an identity before anything else.
 fn complete_nvrtc_build_v1(build: &str) -> Result<(), String> {
-    let parts: Vec<&str> = build.split("; ").collect();
-    let id = parts
-        .iter()
-        .any(|p| p.strip_prefix("Compiler Build ID:").is_some_and(|rest| !rest.trim().is_empty()));
-    let version = parts
-        .iter()
-        .any(|p| p.starts_with("Cuda compilation tools, release ") && p.contains(", V"));
+    let parts: Vec<&str> = build.split("; ").map(str::trim).collect();
+    let id = parts.iter().any(|p| {
+        p.strip_prefix("Compiler Build ID: CL-")
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let version = parts.iter().any(|p| {
+        p.strip_prefix("Cuda compilation tools, release ")
+            .and_then(|rest| rest.split_once(", V"))
+            .is_some_and(|(release, full)| version_shaped_v1(release) && version_shaped_v1(full))
+    });
     if id && version {
         Ok(())
     } else {
-        Err(format!("incomplete NVRTC identity ({build}); a CUBIN tuple needs the build ID and the full version"))
+        Err(format!(
+            "incomplete NVRTC identity ({build}); a CUBIN tuple needs the build ID (CL- and digits) and the full version (V and a version)"
+        ))
     }
 }
 
@@ -365,9 +387,10 @@ pub(crate) const APPROVED_CUBINS_V1: &[ApprovedCubinV1] = &[];
 
 /// Checks a CUBIN's complete tuple (architecture, driver API version and
 /// release, NVRTC build, program, CUBIN) before it loads. In `cubin` mode
-/// only approved tuples load; in `cubin-qualify` every complete tuple is
-/// recorded (`cubin-qualification`) for approval. Either way an incomplete
-/// NVRTC identity or an unknown driver release refuses the image.
+/// only approved tuples load; in `cubin-qualify` every complete tuple,
+/// approved or not, is recorded (`cubin-qualification`, with `approved`)
+/// for approval. Either way an incomplete NVRTC identity or an unknown
+/// driver release refuses the image.
 pub(crate) fn check_cubin_v1(
     what: &str,
     program_sha256: &str,
@@ -388,14 +411,15 @@ pub(crate) fn check_cubin_v1(
             && a.program_sha256 == program_sha256
             && a.cubin_sha256 == cubin_sha256
     });
-    if approved {
-        return Ok(());
-    }
     let tuple = serde_json::json!({"what": what, "arch": arch, "driver_version": driver_version,
         "driver_release": driver_release, "nvrtc_build": nvrtc_build, "program_sha256": program_sha256,
         "cubin_sha256": cubin_sha256, "fault_cases_compiled": cfg!(any(test, feature = "gpu-exact-fault-injection-v1"))});
+    // A qualification run records every image's tuple, approved or not.
     if code_mode_v1()? == "cubin-qualify" {
-        resident::event("cubin-qualification", serde_json::json!({"tuple": tuple}));
+        resident::event("cubin-qualification", serde_json::json!({"tuple": tuple, "approved": approved}));
+        return Ok(());
+    }
+    if approved {
         return Ok(());
     }
     Err(format!("MTG_GPU_BATCHED_CODE=cubin: this CUBIN tuple is not approved: {tuple}"))
@@ -3474,4 +3498,42 @@ fn witness_roots(
         stride *= 2;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod identity_tests_v1 {
+    use super::*;
+
+    /// Astra round 3, finding 5: only complete identities qualify. The
+    /// driver release must be version-shaped, and the NVRTC identity must
+    /// carry a CL build ID with digits and a version-shaped V version. The
+    /// NVRTC check runs first in `check_cubin_v1`, before the mode is read,
+    /// so `cubin` and `cubin-qualify` both refuse.
+    #[test]
+    fn incomplete_cubin_identities_are_refused() {
+        for good in ["610.88", "535.104.05", "12.8.61"] {
+            assert!(version_shaped_v1(good), "{good}");
+        }
+        for bad in ["", ".", "..", "610", "610.", ".88", "610..88", "610.88a", "v610.88", " 610.88"] {
+            assert!(!version_shaped_v1(bad), "{bad:?}");
+        }
+        let full = "Compiler Build ID: CL-35404655; Cuda compilation tools, release 12.8, V12.8.61";
+        assert!(complete_nvrtc_build_v1(full).is_ok());
+        for bad in [
+            "unknown",
+            "Compiler Build ID: CL-35404655",
+            "Cuda compilation tools, release 12.8, V12.8.61",
+            "Compiler Build ID: ; Cuda compilation tools, release 12.8, V12.8.61",
+            "Compiler Build ID: CL-; Cuda compilation tools, release 12.8, V12.8.61",
+            "Compiler Build ID: CL-3540x655; Cuda compilation tools, release 12.8, V12.8.61",
+            "Compiler Build ID: 35404655; Cuda compilation tools, release 12.8, V12.8.61",
+            "Compiler Build ID: CL-35404655; Cuda compilation tools, release 12.8, V",
+            "Compiler Build ID: CL-35404655; Cuda compilation tools, release 12.8, V..",
+            "Compiler Build ID: CL-35404655; Cuda compilation tools, release 12.8, V12",
+            "Compiler Build ID: CL-35404655; Cuda compilation tools, release , V12.8.61",
+        ] {
+            assert!(complete_nvrtc_build_v1(bad).is_err(), "{bad}");
+            assert!(check_cubin_v1("x", "p", (8, 9), bad, 13030, "c").is_err(), "{bad}");
+        }
+    }
 }
