@@ -111,7 +111,7 @@ impl Default for ReceiverSettingsV1 {
             actor_limit_bytes: 1 << 30,
             id_history_limit: 1 << 18,
             typed_bound_factor: TYPED_BOUND_FACTOR_V1,
-            max_sessions: 8,
+            max_sessions: 4,
             outbox_frames: 4096,
             version_wait_ms: 600_000,
             deadline_base_ms: 30_000,

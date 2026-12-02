@@ -446,8 +446,10 @@ fn a_record_above_its_typed_bound_is_refused_on_both_sides_of_durability() {
     for (live, key) in [(&before, open_key), (&after, durable_key)] {
         let durable = rig.durable_v1(key.1);
         let reference = rig.reference_v1(key.1);
-        // Enough zeros that the record's typed size passes F times its length.
-        let zeros = (factor as usize * reference.len()) / (24 - 2 * factor as usize) + 100_000;
+        // Enough zeros that the record's typed size passes F times its length, with room: each
+        // adds two bytes and 24 typed bytes (16 in the vector, 8 in its reallocation).
+        let zeros =
+            2 * (factor as usize * reference.len()) / (24 - 2 * factor as usize) + 100_000;
         let body = inflated_v1(&reference, zeros);
         let typed = super::pooled_typed_bound_v1::typed_size_v1(&body, false);
         assert!(typed > factor * body.len() as u64);

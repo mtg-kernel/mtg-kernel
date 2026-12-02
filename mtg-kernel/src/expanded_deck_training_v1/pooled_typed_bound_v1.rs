@@ -698,7 +698,14 @@ mod tests {
                 let mut bytes = vec![0u8; length];
                 input.read_exact(&mut bytes).unwrap();
                 members += 1;
-                sender.send((name, bytes)).unwrap();
+                // Trajectories only: the stream also carries each batch's collection.json.
+                let base = name.rsplit('/').next().unwrap_or_default();
+                if !(base.starts_with("episode-") && base.ends_with(".json")) {
+                    continue;
+                }
+                if sender.send((name, bytes)).is_err() {
+                    panic!("every survey worker has stopped");
+                }
             }
             members
         });
@@ -730,6 +737,8 @@ mod tests {
                 })
             })
             .collect();
+        // Only the workers hold the receiver now: if they all stop, the reader's send fails.
+        drop(receiver);
         let members = reader.join().unwrap();
         for handle in handles {
             handle.join().unwrap();
