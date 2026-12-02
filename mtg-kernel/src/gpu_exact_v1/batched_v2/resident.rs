@@ -1529,7 +1529,22 @@ mod tests {
         }
         // The kept handle: created outside the root and written; a log under
         // the root is refused before any file is created.
-        let mut file = open_resident_log_v1(&base.join("resident.jsonl"), Some(&root)).unwrap();
+        let first = open_resident_log_v1(&base.join("resident.jsonl"), Some(&root));
+        // Linux without O_TMPFILE (another architecture, or a file system
+        // without it) refuses every log by design. The refusal names nothing,
+        // and the checks below that need an accepted log do not apply.
+        let no_tmpfile = cfg!(target_os = "linux")
+            && matches!(&first, Err(error) if error.contains("O_TMPFILE"));
+        if no_tmpfile {
+            let error = first.as_ref().unwrap_err();
+            assert!(!base.join("resident.jsonl").exists(), "{error}");
+            assert!(open_resident_log_v1(&root.join("y.jsonl"), Some(&root)).is_err());
+            assert!(!root.join("y.jsonl").exists());
+            eprintln!("no O_TMPFILE here, so the acceptance checks are skipped: {error}");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let mut file = first.unwrap();
         use std::io::Write;
         writeln!(file, "{{}}").unwrap();
         assert!(open_resident_log_v1(&root.join("y.jsonl"), Some(&root)).is_err());
