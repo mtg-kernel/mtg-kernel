@@ -983,7 +983,8 @@ pub(super) fn collect_parallel_v1(
         // The batch seals at exact coverage as its receipt is published, and waits for the
         // iteration's commit gate (§7.3).
         (Some(committer), Some(config)) => {
-            committer.seal_with_v1(|| publish_json(&output_directory, "collection.json", &result))?;
+            committer
+                .seal_with_v1(|| publish_json(&output_directory, "collection.json", &result))?;
             config.hold_sealed_v1(committer);
         }
         _ => {
@@ -1524,7 +1525,8 @@ mod tests {
         Vec<ExpandedEpisodeV1>,
     ) {
         let feature_identity = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V3;
-        let root = crate::test_temp_dir_v1::TempTestDir::new_v1(&format!("expanded-collect-{label}"));
+        let root =
+            crate::test_temp_dir_v1::TempTestDir::new_v1(&format!("expanded-collect-{label}"));
         let source_struct =
             fresh_initialization_source::write_synthetic_fresh_source_with_parameters_v1(
                 &root.join("source"),
@@ -1722,7 +1724,11 @@ mod tests {
             let error = pooled.unwrap_err();
             assert_eq!(in_process.unwrap_err(), error, "{label}");
             let name = format!("{label}-pooled");
-            assert_eq!(ledger(&format!("{label}-in-process")), ledger(&name), "{label}");
+            assert_eq!(
+                ledger(&format!("{label}-in-process")),
+                ledger(&name),
+                "{label}"
+            );
             assert_eq!(entries(&name), expected, "{label}");
             assert!(!dir(&name).join("collection.json").exists(), "{label}");
         }
@@ -1758,7 +1764,11 @@ mod tests {
                     C4InjectionV1::FailBefore | C4InjectionV1::FailAfter => "FAIL from generation",
                 };
                 assert!(error.contains(cause), "{name}: {error}");
-                assert_eq!(ledger(&name), expected_ledger, "{name}: the ledger by tolerance");
+                assert_eq!(
+                    ledger(&name),
+                    expected_ledger,
+                    "{name}: the ledger by tolerance"
+                );
                 let slot_two = fs::read(dir(&name).join("episode-0002.json")).ok();
                 match kind {
                     C4InjectionV1::ConflictAfter | C4InjectionV1::FailAfter => {

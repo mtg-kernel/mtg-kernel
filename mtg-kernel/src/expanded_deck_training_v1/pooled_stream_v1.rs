@@ -112,8 +112,7 @@ pub(crate) fn filesystem_class_v1(path: &Path) -> String {
         let existing = path
             .ancestors()
             .find_map(|ancestor| fs::canonicalize(ancestor).ok());
-        if let (Some(existing), Ok(table)) =
-            (existing, fs::read_to_string("/proc/self/mountinfo"))
+        if let (Some(existing), Ok(table)) = (existing, fs::read_to_string("/proc/self/mountinfo"))
         {
             if let Some(class) = filesystem_class_in_v1(&table, &existing) {
                 return class;
@@ -185,7 +184,10 @@ pub(crate) fn power_loss_claim_v1(filesystem_class: &str) -> &'static str {
     let guest = cfg!(target_os = "linux")
         && fs::read_to_string("/proc/sys/kernel/osrelease")
             .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft"));
-    match (cfg!(target_os = "linux") && filesystem_class == "ext4", guest) {
+    match (
+        cfg!(target_os = "linux") && filesystem_class == "ext4",
+        guest,
+    ) {
         (true, false) => "power loss: every new entry synced through its parent, on ext4",
         (true, true) => {
             "power loss: every new entry synced through its parent, on ext4 in the WSL guest, \

@@ -601,8 +601,11 @@ mod tests {
             committer.commit_with_v1(receipt("complete.json")).is_err(),
             "an open batch does not commit"
         );
-        let (replay, replay_bytes) =
-            record(1, b"{\"slot\":1}", SubmissionSourceV1::CrossCheck { worker: 1 });
+        let (replay, replay_bytes) = record(
+            1,
+            b"{\"slot\":1}",
+            SubmissionSourceV1::CrossCheck { worker: 1 },
+        );
         let outcome = committer
             .submit_v1(&replay, Some(&replay_bytes), None, Vec::new())
             .unwrap();
@@ -627,12 +630,16 @@ mod tests {
     fn a_conflict_after_the_seal_stops_the_run_before_complete() {
         let root = temp("sealed-conflict");
         let (committer, _) = committer(&root.0, 1);
-        let (zero, zero_bytes) = record(0, b"{\"slot\":0}", SubmissionSourceV1::Local { worker: 0 });
+        let (zero, zero_bytes) =
+            record(0, b"{\"slot\":0}", SubmissionSourceV1::Local { worker: 0 });
         committer
             .submit_v1(&zero, Some(&zero_bytes), None, Vec::new())
             .unwrap();
-        let (replay, replay_bytes) =
-            record(0, b"{\"slot\":0}", SubmissionSourceV1::CrossCheck { worker: 0 });
+        let (replay, replay_bytes) = record(
+            0,
+            b"{\"slot\":0}",
+            SubmissionSourceV1::CrossCheck { worker: 0 },
+        );
         committer
             .submit_v1(&replay, Some(&replay_bytes), None, Vec::new())
             .unwrap();
