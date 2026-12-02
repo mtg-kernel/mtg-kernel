@@ -2031,6 +2031,59 @@ fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &
     }
 }
 
+/// The run result for the committed iteration receipts `receipts`, which
+/// the writer publishes as completion.json once every planned iteration has
+/// committed: the receipt pins in order, the final source and identity, the
+/// plan's execution records, the claims (no playing-strength claim) and the
+/// engine that wrote it, and for a non-default archive its options, chain
+/// genesis, chain head `chain_head` and retained iterations. Writer recovery
+/// rebuilds it from the committed receipts and compares all of it with the
+/// saved completion, the engine aside (`adopt_saved_completion_engine_v1`),
+/// and so do the archive audits (`trajectory_archive_v1`).
+fn run_completion_v1(
+    config: &NativeExpandedTrainingRunV1,
+    receipts: &[PinnedFileV1],
+    source: &ExpandedModelSourceV1,
+    actual_identity: Value,
+    engine: Value,
+    chain_head: Option<&str>,
+    retained_iterations: &[usize],
+) -> Value {
+    let archive = &config.trajectory_archive;
+    let mut result = json!({"schema":SCHEMA,
+        "complete":receipts.len() == config.iterations.len(),
+        "completed_iterations":receipts.len(),"planned_iterations":config.iterations.len(),
+        "iterations":receipts,"source":source,"actual_identity":actual_identity,
+        "device":"cpu","gpu_ordinal":null,
+        "loss_identity":config.loss_selection.loss_identity_v1(),"strength_claim":false,
+        "engine":engine});
+    config.update_backend.record_run_execution_v1(&mut result);
+    record_loss_selection_execution(config, &mut result);
+    record_collection_execution(config, &mut result);
+    if let Some(head) = chain_head {
+        result["trajectory_archive"] = json!({"options":archive,
+            "chain_genesis":trajectory_archive_v1::chain_genesis_v1(archive.previous_iteration_v1()),
+            "chain":head,"retained_iterations":retained_iterations});
+    }
+    result
+}
+
+/// Makes a rebuilt run result name the engine its saved completion names (or
+/// none, as the saved one), before the two are compared. The completion
+/// names the engine that wrote it, outside every digest. run.json binds the
+/// commit and tracked tree, not the clean status, so a rerun by another build
+/// of the same plan keeps the saved engine rather than refusing on it.
+fn adopt_saved_completion_engine_v1(saved: &Value, result: &mut Value) {
+    match saved.get("engine") {
+        Some(recorded) => result["engine"] = recorded.clone(),
+        None => {
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("engine");
+            }
+        }
+    }
+}
+
 fn update_command(
     config: &NativeExpandedTrainingRunV1,
     index: usize,
@@ -3021,35 +3074,20 @@ fn run_native_expanded_training_observed_v1(
         );
     }
     let complete = receipts.len() == config.iterations.len();
-    let mut result = json!({"schema":SCHEMA,"complete":complete,"completed_iterations":receipts.len(),
-        "planned_iterations":config.iterations.len(),"iterations":receipts,"source":current,
-        "actual_identity":current_identity,"device":"cpu","gpu_ordinal":null,
-        "loss_identity":config.loss_selection.loss_identity_v1(),"strength_claim":false,
-        "engine":engine});
-    config.update_backend.record_run_execution_v1(&mut result);
-    record_loss_selection_execution(config, &mut result);
-    record_collection_execution(config, &mut result);
-    if let Some(head) = &chain {
-        result["trajectory_archive"] = json!({"options":archive,
-            "chain_genesis":trajectory_archive_v1::chain_genesis_v1(archive.previous_iteration_v1()),
-            "chain":head,"retained_iterations":retained_iterations});
-    }
+    let mut result = run_completion_v1(
+        config,
+        &receipts,
+        &current,
+        value(&current_identity)?,
+        engine,
+        chain.as_deref(),
+        &retained_iterations,
+    );
     let final_path = root.join("completion.json");
     if complete {
         if final_path.exists() {
             let saved = read_json(&final_path, SMALL_CAP)?;
-            // The completion names the engine that wrote it. run.json binds
-            // the commit and tracked tree, not the clean status, so a rerun by
-            // another build of the same plan keeps the saved engine rather
-            // than refusing on it.
-            match saved.get("engine") {
-                Some(recorded) => result["engine"] = recorded.clone(),
-                None => {
-                    if let Some(fields) = result.as_object_mut() {
-                        fields.remove("engine");
-                    }
-                }
-            }
+            adopt_saved_completion_engine_v1(&saved, &mut result);
             check(saved == result, "saved run completion differs")?;
         } else {
             publish(root, "completion.json", &result)?;

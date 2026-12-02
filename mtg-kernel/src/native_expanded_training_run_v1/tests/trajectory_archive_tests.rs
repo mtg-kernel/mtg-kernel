@@ -18,6 +18,15 @@
 //! resident reads, check the evidence writer recovery checks and a default
 //! full run's build pins, delete only regenerated files at their own scratch
 //! slots, and take an unreadable receipt for an error, never an absence.
+//!
+//! Round 4: under the lead's scope ruling (V1) both audits refuse a run of
+//! each class a light archive does not admit, by name and before any audit
+//! work (one test per class). Its direct fixes have one test each: an update
+//! resolves by regeneration only with its saved collection command, whose
+//! output directory binds; the audits apply the writer's trained-start rule;
+//! a completion must be the one writer recovery rebuilds; and the resident
+//! child changes a held transitive parameter file, which only the guarded
+//! load reads.
 
 use super::*;
 use crate::native_expanded_training_run_v1::trajectory_archive_v1::{
@@ -1926,10 +1935,15 @@ fn a_same_process_audit_reads_the_bytes_on_disk() {
 
 /// The child of `a_same_process_audit_reads_the_bytes_on_disk`: a light run
 /// with resident reads, after which this process holds verified bytes for an
-/// output checkpoint and an update receipt, then a one-bit change (same
-/// length) to each in turn. Both audits in this process refuse each change,
-/// where 3a11a154 took the held bytes for the file and passed. Skipped
-/// unless the parent set its environment variable.
+/// output checkpoint, an update receipt and the fresh import's parameter
+/// file, then a one-bit change (same length) to each in turn. Both audits in
+/// this process refuse each change, where 3a11a154 took the held bytes for
+/// the file and passed. The audits hash the checkpoint and the receipt
+/// themselves, with no cache; the parameter file (review round 4, the NIT)
+/// no audit pin check names, so only the start's load reads it, through the
+/// process's pinned readers: with the strict-reads guard removed that load
+/// takes the held bytes and both audits pass the change. Skipped unless the
+/// parent set its environment variable.
 #[test]
 #[ignore = "run by a_same_process_audit_reads_the_bytes_on_disk in a child process"]
 fn resident_audit_child_v1() {
@@ -1960,17 +1974,53 @@ fn resident_audit_child_v1() {
         .find(|update| held(&update.path, &update.sha256))
         .expect("this process holds an update receipt's bytes")
         .clone();
-    for (label, pin, message) in [
-        ("checkpoint", &checkpoint, "checkpoint differs from its pin"),
-        ("update", &update, "hash differs"),
+    // The parameter file the play import descriptor pins. Its verified bytes
+    // are recorded again here, as any read of it during training records
+    // them, so this process surely holds them however its memo evicted.
+    let descriptor = read_json(&config.initial_source.play_import.path, SMALL_CAP).unwrap();
+    let parameters = PinnedFileV1 {
+        path: PathBuf::from(descriptor["parameters"]["path"].as_str().unwrap()),
+        sha256: descriptor["parameters"]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    };
+    let bytes = fs::read(&parameters.path).unwrap();
+    assert_eq!(digest(&bytes), parameters.sha256);
+    cache.record_verified_v1(&parameters.path, &parameters.sha256, &bytes);
+    // Regeneration may first meet the parameter change in a collection's
+    // load, so only its refusal is required there.
+    for (label, pin, message, regenerate_message) in [
+        (
+            "checkpoint",
+            &checkpoint,
+            "checkpoint differs from its pin",
+            "checkpoint differs from its pin",
+        ),
+        ("update", &update, "hash differs", "hash differs"),
+        (
+            "parameters",
+            &parameters,
+            "initial source does not load",
+            "",
+        ),
     ] {
         assert!(held(&pin.path, &pin.sha256), "{label}");
         let original = flip_middle_byte_v1(&pin.path);
-        let error = verify_trajectory_archive_v1(&directory).unwrap_err();
+        let error = match verify_trajectory_archive_v1(&directory) {
+            Ok(audit) => panic!("verification must refuse the changed {label}: {audit}"),
+            Err(error) => error,
+        };
         assert!(error.contains(message), "{label}: {error}");
         let scratch = root.join(format!("scratch-{label}"));
-        let error = regenerate_trajectories_v1(&directory, 0, 3, &scratch, true).unwrap_err();
-        assert!(error.contains(message), "{label} regenerate: {error}");
+        let error = match regenerate_trajectories_v1(&directory, 0, 3, &scratch, true) {
+            Ok(record) => panic!("regeneration must refuse the changed {label}: {record}"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains(regenerate_message),
+            "{label} regenerate: {error}"
+        );
         fs::write(&pin.path, &original).unwrap();
     }
     verify_trajectory_archive_v1(&directory).unwrap();
@@ -1978,10 +2028,11 @@ fn resident_audit_child_v1() {
 
 /// Review round 3: verification checks the evidence writer recovery checks.
 /// An iteration receipt's own retry ledger pin must be its collection's (a
-/// partial run, so no completion pins the receipt); the plan's learning rate
-/// must be the one every checkpoint binds; and a default full E or SQ1 run's
-/// every update packet must open, with the receipt's copy of its record
-/// equal to the update's. 3a11a154 passed each of these.
+/// partial run, so no completion pins the receipt), and the plan's learning
+/// rate must be the one every checkpoint binds. 3a11a154 passed each of
+/// these. (Round 3's E and SQ1 cases are gone: under the lead's ruling V1
+/// the audits refuse those runs up front, `audits_refuse_an_e_run_up_front`
+/// and `audits_refuse_an_sq1_run_up_front`.)
 #[test]
 fn verification_checks_the_evidence_writer_recovery_checks() {
     let (_root, mut config) = archive_config_v1("recorded-evidence");
@@ -2016,44 +2067,6 @@ fn verification_checks_the_evidence_writer_recovery_checks() {
     );
     fs::write(&plan_path, &plan_bytes).unwrap();
     verify_trajectory_archive_v1(&directory).unwrap();
-
-    let (_e_root, e_config) = e_supported_run_config_v1("audit-e");
-    let (_sq_root, sq_config) = soft_q_run_config_v1("audit-sq1", SoftQArmV1::Treatment, 1);
-    for (label, config, member) in [
-        ("E", &e_config, "e_supported"),
-        ("SQ1", &sq_config, "soft_q"),
-    ] {
-        let directory = config.output_directory.clone();
-        let result = run_native_expanded_training_v1(config, None).unwrap();
-        verify_trajectory_archive_v1(&directory).unwrap();
-        let receipt = iteration_receipt_v1(&result, 0);
-        let packet = parse_pin(&receipt[member], "packet").unwrap();
-        let aside = packet.path.with_extension("aside");
-        fs::rename(&packet.path, &aside).unwrap();
-        let error = verify_trajectory_archive_v1(&directory).unwrap_err();
-        assert!(error.starts_with("iteration 0: "), "{label}: {error}");
-        fs::rename(&aside, &packet.path).unwrap();
-        // The receipt's copy of the update's packet record, with the
-        // completion re-pinned to the changed receipt.
-        let path = receipt_path_v1(&directory, 1);
-        let bytes = fs::read(&path).unwrap();
-        let mut altered: Value = serde_json::from_slice(&bytes).unwrap();
-        altered[member]["scheduled"] = json!(7);
-        write_json_v1(&path, &altered);
-        let completion_path = directory.join("completion.json");
-        let completion_bytes = fs::read(&completion_path).unwrap();
-        let mut completion: Value = serde_json::from_slice(&completion_bytes).unwrap();
-        completion["iterations"][1] = json!(pin(&path).unwrap());
-        write_json_v1(&completion_path, &completion);
-        let error = verify_trajectory_archive_v1(&directory).unwrap_err();
-        assert!(
-            error.contains("teacher packet record differs"),
-            "{label}: {error}"
-        );
-        fs::write(&path, &bytes).unwrap();
-        fs::write(&completion_path, &completion_bytes).unwrap();
-        verify_trajectory_archive_v1(&directory).unwrap();
-    }
 }
 
 /// Review round 3: verification of a default full run requires the build
@@ -2269,4 +2282,334 @@ fn a_refused_trained_start_publishes_no_plan_and_a_corrected_retry_starts() {
     let result = run_native_expanded_training_v1(&continuation, None).unwrap();
     assert_eq!(result["complete"], true);
     verify_trajectory_archive_v1(&continuation.output_directory).unwrap();
+}
+
+/// Review round 4, the lead's ruling V1: both audits refuse the run at
+/// `directory`, of a class a light archive does not admit, by name and
+/// before any audit work, so neither writes anything to `scratch`.
+fn assert_audits_refuse_the_run_class_v1(directory: &Path, scratch: &Path, class: &str) {
+    for (label, outcome) in [
+        ("verification", verify_trajectory_archive_v1(directory)),
+        (
+            "regeneration",
+            regenerate_trajectories_v1(directory, 0, 0, scratch, true),
+        ),
+    ] {
+        let error = match outcome {
+            Ok(record) => panic!("{label} must refuse a run with {class}: {record}"),
+            Err(error) => error,
+        };
+        assert!(
+            error.starts_with(
+                "the trajectory archive audits accept only the run classes a light archive \
+                 admits"
+            ) && error.ends_with(&format!("this run uses {class}")),
+            "{class} {label}: {error}"
+        );
+    }
+    assert!(!scratch.exists(), "{class}");
+}
+
+/// An ordinary default full run whose plan is then rewritten to use one more
+/// run class (`add`), as a run of that class records it in its plan. The
+/// audits read the class from the plan alone; the run itself verifies first.
+fn ordinary_run_with_class_v1(
+    label: &str,
+    add: impl FnOnce(&mut NativeExpandedTrainingRunV1),
+) -> (crate::test_temp_dir_v1::TempTestDir, PathBuf) {
+    let (root, config) = archive_config_v1(label);
+    let directory = config.output_directory.clone();
+    run_native_expanded_training_v1(&config, Some(1)).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+    let mut classed = config.clone();
+    add(&mut classed);
+    let plan_path = directory.join("run.json");
+    let mut plan = read_json(&plan_path, SMALL_CAP).unwrap();
+    plan["config"] = serde_json::to_value(&classed).unwrap();
+    write_json_v1(&plan_path, &plan);
+    (root, directory)
+}
+
+/// Review round 4, ruling V1, E: a default full E run. 6970c068 verified
+/// it, comparing the teacher options its packets record without loading the
+/// teacher (blocking 1), and took a `valid` count changed in both receipt
+/// copies (blocking 2).
+#[test]
+fn audits_refuse_an_e_run_up_front() {
+    let (root, config) = e_supported_run_config_v1("scope-e");
+    run_native_expanded_training_v1(&config, None).unwrap();
+    assert_audits_refuse_the_run_class_v1(&config.output_directory, &root.join("scratch"), "E");
+}
+
+/// Review round 4, ruling V1, SQ1: a default full SQ1 run. 6970c068
+/// verified it and took an `available` count changed in both receipt copies
+/// (blocking 2).
+#[test]
+fn audits_refuse_an_sq1_run_up_front() {
+    let (root, config) = soft_q_run_config_v1("scope-sq1", SoftQArmV1::Treatment, 1);
+    run_native_expanded_training_v1(&config, None).unwrap();
+    assert_audits_refuse_the_run_class_v1(&config.output_directory, &root.join("scratch"), "SQ1");
+}
+
+/// Review round 4, ruling V1, search targets: 6970c068 never opened a
+/// search-target run's bank specification or census (blocking 1).
+#[test]
+fn audits_refuse_a_search_target_run_up_front() {
+    let (_options_root, options) = search_targets_run_config_v1("scope-search-options");
+    let (root, directory) = ordinary_run_with_class_v1("scope-search", |config| {
+        config.search_targets = options.search_targets.clone();
+    });
+    assert_audits_refuse_the_run_class_v1(&directory, &root.join("scratch"), "search targets");
+}
+
+/// Review round 4, ruling V1, EX1/W5: 6970c068 never opened an EX1 run's
+/// per-episode files (blocking 1) or compared its update's receipt pin with
+/// the checkpoint's (blocking 2).
+#[test]
+fn audits_refuse_an_ex1_w5_run_up_front() {
+    let (root, directory) = ordinary_run_with_class_v1("scope-ex1", |config| {
+        config.ex1 = Some(Ex1RunOptionsV1 {
+            run: "w5/scope-test".into(),
+            update_offset: 0,
+            coefficient: 1.0,
+            cap: crate::expanded_deck_training_v1::search_targets_v1::SearchTargetCapV1::Ratio {
+                kappa: 2.0,
+            },
+            w5: Some(W5RunOptionsV1 {
+                budget: 1_500,
+                key_memo_mib: 512,
+            }),
+        });
+    });
+    assert_audits_refuse_the_run_class_v1(&directory, &root.join("scratch"), "EX1/W5");
+}
+
+/// Review round 4, ruling V1, encoder-refusal voids.
+#[test]
+fn audits_refuse_an_encoder_refusal_void_run_up_front() {
+    let (root, directory) = ordinary_run_with_class_v1("scope-voids", |config| {
+        config.encoder_refusal_voids = Some(EncoderRefusalVoidsV1 {
+            eligible_kinds: vec!["UnsupportedVisibleObservation".into()],
+            max_voided_slots_per_update: 1,
+            max_retry_affected_slots_per_update: 1,
+            max_run_void_fraction: 0.4,
+            min_run_slots_for_fraction: 4,
+        });
+    });
+    assert_audits_refuse_the_run_class_v1(
+        &directory,
+        &root.join("scratch"),
+        "encoder-refusal voids",
+    );
+}
+
+/// Review round 4, blocking 3: verification lists a pruned update as
+/// resolvable by regeneration only while regeneration's own prerequisite
+/// holds, the attempt's saved collection command, and that command's output
+/// directory binds: with the saved command of a pruned iteration deleted,
+/// verification is refused; with its output directory changed, both audits
+/// are. 6970c068 listed the first as resolvable and regenerated the second.
+#[test]
+fn a_pruned_update_resolves_by_regeneration_only_with_its_saved_command() {
+    let (root, mut config) = archive_config_v1("saved-command");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, None).unwrap();
+    let audit = verify_trajectory_archive_v1(&directory).unwrap();
+    assert_eq!(audit["resolve_by_regeneration"], json!([1, 2]));
+    let collection = parse_pin(&iteration_receipt_v1(&result, 1), "collection").unwrap();
+    let saved = collection
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("collect-command.json");
+    let saved_bytes = fs::read(&saved).unwrap();
+
+    fs::remove_file(&saved).unwrap();
+    let error = verify_trajectory_archive_v1(&directory)
+        .expect_err("verification must refuse a pruned update whose saved command is missing");
+    assert!(
+        error.starts_with("iteration 1: ")
+            && error.contains("cannot resolve by regeneration")
+            && error.contains("is missing"),
+        "{error}"
+    );
+    let error = regenerate_trajectories_v1(&directory, 1, 1, &root.join("scratch-missing"), true)
+        .expect_err("regeneration needs the saved command");
+    assert!(error.contains("saved collection command"), "{error}");
+    fs::write(&saved, &saved_bytes).unwrap();
+
+    let mut moved: Value = serde_json::from_slice(&saved_bytes).unwrap();
+    moved["output_directory"] = json!(root.join("elsewhere").join("collect"));
+    write_json_v1(&saved, &moved);
+    let error = regenerate_trajectories_v1(&directory, 1, 1, &root.join("scratch-moved"), true)
+        .expect_err("regeneration must refuse a saved command with another output directory");
+    assert!(
+        error.starts_with("iteration 1: ") && error.contains("saved collection command differs"),
+        "{error}"
+    );
+    let error = verify_trajectory_archive_v1(&directory)
+        .expect_err("verification must refuse a saved command with another output directory");
+    assert!(
+        error.starts_with("iteration 1: ") && error.contains("saved collection command differs"),
+        "{error}"
+    );
+    fs::write(&saved, &saved_bytes).unwrap();
+    let audit = verify_trajectory_archive_v1(&directory).unwrap();
+    assert_eq!(audit["resolve_by_regeneration"], json!([1, 2]));
+    let matched =
+        regenerate_trajectories_v1(&directory, 1, 1, &root.join("scratch-restored"), false)
+            .unwrap();
+    assert_eq!(matched["matched"], true);
+}
+
+/// A light continuation of a two-iteration light parent from the parent's
+/// last receipt, stopped before its own first receipt: its plan is
+/// published, its start checked, and nothing has committed, so verification
+/// reports a valid empty prefix. Returns the parent, the continuation's run
+/// directory and its plan bytes.
+fn stopped_continuation_v1(
+    label: &str,
+) -> (
+    crate::test_temp_dir_v1::TempTestDir,
+    NativeExpandedTrainingRunV1,
+    PathBuf,
+    Vec<u8>,
+) {
+    let (root, mut parent) = archive_config_v1(label);
+    parent.trajectory_archive = light_v1(2, 11);
+    run_native_expanded_training_v1(&parent, Some(2)).unwrap();
+    let continuation = continuation_from_v1(&parent, 1, root.join("continuation"));
+    let directory = continuation.output_directory.clone();
+    arm_fail_before_complete_for_test_v1(0);
+    let error = run_native_expanded_training_v1(&continuation, None).unwrap_err();
+    assert!(error.contains("failpoint: before complete.json"), "{error}");
+    assert!(!receipt_path_v1(&directory, 0).exists());
+    assert_eq!(
+        verify_trajectory_archive_v1(&directory).unwrap()["committed_iterations"],
+        0
+    );
+    let plan_bytes = fs::read(directory.join("run.json")).unwrap();
+    (root, parent, directory, plan_bytes)
+}
+
+/// Both audits refuse the run at `directory` with an error containing
+/// `message`.
+fn assert_audits_refuse_v1(directory: &Path, scratch: &Path, message: &str) {
+    for (label, outcome) in [
+        ("verification", verify_trajectory_archive_v1(directory)),
+        (
+            "regeneration",
+            regenerate_trajectories_v1(directory, 0, 0, scratch, true),
+        ),
+    ] {
+        let error = match outcome {
+            Ok(record) => panic!("{label} must refuse ({message}): {record}"),
+            Err(error) => error,
+        };
+        assert!(error.contains(message), "{label}: {error}");
+    }
+}
+
+/// Review round 4, blocking 4, the writer's trained-start rule: both audits
+/// load the start and apply the rule with no iteration committed. A light
+/// continuation stopped before its first receipt, with `previous_iteration`
+/// removed from both copies in its plan, starts from a trained checkpoint
+/// and names no receipt; both audits refuse it, as the writer does.
+/// 6970c068 reported a valid empty prefix.
+#[test]
+fn the_audits_refuse_a_trained_start_that_names_no_receipt() {
+    let (root, _parent, directory, plan_bytes) = stopped_continuation_v1("unpinned-audit");
+    let plan_path = directory.join("run.json");
+    let mut plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+    for archive in ["/config/trajectory_archive", "/trajectory_archive"] {
+        plan.pointer_mut(archive)
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .remove("previous_iteration")
+            .unwrap();
+    }
+    write_json_v1(&plan_path, &plan);
+    assert_audits_refuse_v1(&directory, &root.join("scratch"), "must pin the receipt");
+    fs::write(&plan_path, &plan_bytes).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 4, blocking 4, the complete identity: the receipt a
+/// continuation names must output exactly the loaded start, every member of
+/// its identity, as the writer requires. With the continued receipt's output
+/// identity changed in a member other than the checkpoint digest, state and
+/// step, and the receipt re-pinned in both copies in the plan, both audits
+/// refuse the stopped continuation. 6970c068 compared the checkpoint digest
+/// only (the state and step too once an iteration commits) and reported a
+/// valid empty prefix.
+#[test]
+fn the_audits_compare_the_complete_start_identity_with_the_continued_receipt() {
+    let (root, parent, directory, plan_bytes) = stopped_continuation_v1("identity-audit");
+    let plan_path = directory.join("run.json");
+    let receipt_path = receipt_path_v1(&parent.output_directory, 1);
+    let receipt_bytes = fs::read(&receipt_path).unwrap();
+    let mut receipt: Value = serde_json::from_slice(&receipt_bytes).unwrap();
+    assert_ne!(
+        receipt["output_identity"]["feature_registry_version"],
+        "altered"
+    );
+    receipt["output_identity"]["feature_registry_version"] = json!("altered");
+    write_json_v1(&receipt_path, &receipt);
+    let repinned = json!(pin(&receipt_path).unwrap());
+    let mut plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+    plan["config"]["trajectory_archive"]["previous_iteration"] = repinned.clone();
+    plan["trajectory_archive"]["previous_iteration"] = repinned;
+    write_json_v1(&plan_path, &plan);
+    assert_audits_refuse_v1(
+        &directory,
+        &root.join("scratch"),
+        "does not match the start checkpoint",
+    );
+    fs::write(&receipt_path, &receipt_bytes).unwrap();
+    fs::write(&plan_path, &plan_bytes).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 4, blocking 5: `completion_verified` certifies the whole
+/// completion: it must be exactly the one writer recovery rebuilds from the
+/// receipts. Changing only `strength_claim` to true is refused by both
+/// audits, as writer recovery refuses it. 6970c068 compared selected fields
+/// and certified it.
+#[test]
+fn a_completion_must_be_the_one_writer_recovery_rebuilds() {
+    let (root, mut config) = archive_config_v1("completion-claim");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    run_native_expanded_training_v1(&config, None).unwrap();
+    assert_eq!(
+        verify_trajectory_archive_v1(&directory).unwrap()["completion_verified"],
+        true
+    );
+    let path = directory.join("completion.json");
+    let bytes = fs::read(&path).unwrap();
+    let mut completion: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(completion["strength_claim"], false);
+    completion["strength_claim"] = json!(true);
+    write_json_v1(&path, &completion);
+    let error = verify_trajectory_archive_v1(&directory)
+        .expect_err("verification must refuse a completion that claims strength");
+    assert!(
+        error.contains("differs from the one writer recovery rebuilds"),
+        "{error}"
+    );
+    let error = regenerate_trajectories_v1(&directory, 0, 0, &root.join("scratch"), true)
+        .expect_err("regeneration must refuse a completion that claims strength");
+    assert!(
+        error.contains("differs from the one writer recovery rebuilds"),
+        "{error}"
+    );
+    let error = run_native_expanded_training_v1(&config, None).unwrap_err();
+    assert!(error.contains("saved run completion differs"), "{error}");
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        verify_trajectory_archive_v1(&directory).unwrap()["completion_verified"],
+        true
+    );
 }
