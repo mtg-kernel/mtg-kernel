@@ -5706,6 +5706,11 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
     // "other than this"), the same set its target decision will offer.
     let triggered = !new_triggers.is_empty();
     new_triggers.retain(|pending| {
+        // A drop receipt may be the crossing: no later target check or drop
+        // runs after it, and the queue is discarded below.
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return true;
+        }
         let keep = crate::engine::pending_trigger_targets_can_complete(pending, state);
         if !keep {
             crate::banishing_light_v1::discard_without_targets(state, pending);
@@ -5723,7 +5728,7 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
         }
         keep
     });
-    if state.engine.halted.is_some() {
+    if state.engine.halted.is_some() || crate::step_bound_v1::work_exceeded_v1(state) {
         return (Vec::new(), false, false);
     }
 

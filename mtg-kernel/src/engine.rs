@@ -18329,7 +18329,11 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                         }
                     }
                 }
-                if resolve_top_of_stack(state) == ResolutionProgress::Complete {
+                // A resolution that crossed grants no priority: the next pass
+                // returns the terminal.
+                if resolve_top_of_stack(state) == ResolutionProgress::Complete
+                    && crate::step_bound_v1::crossed_v1(state).is_ok()
+                {
                     collect_and_queue_triggers(state);
                     reset_priority(state);
                 }
@@ -26195,6 +26199,21 @@ type ResolutionOwnersV1<'a> = (
     Option<effect::NativeExecutionOwnerV1>,
 );
 
+/// A resolution whose receipts, program or owned execution may have crossed
+/// the bound stops at the crossing (`step_bound_v1`): no further receipt,
+/// finish hook, program, departure or priority reset follows it. The
+/// crossing settles with the resolving item's own source, which the stack no
+/// longer shows. Returns whether the resolution stopped.
+fn stop_crossed_resolution_v1(state: &mut GameState, item: &StackItem) -> bool {
+    match crate::step_bound_v1::crossed_v1(state) {
+        Ok(()) => false,
+        Err(crossed) => {
+            crossed.settle_at(state, item.source);
+            true
+        }
+    }
+}
+
 fn execute_resolving_program(
     state: &mut GameState,
     item: &StackItem,
@@ -26251,6 +26270,11 @@ fn execute_resolving_program_in_scope(
         } else {
             effect::execute(program, ctx, state);
         }
+        // A crossing in the program ends the resolution there: the caller's
+        // tail (receipts, finish hooks, departure) does not run.
+        if stop_crossed_resolution_v1(state, item) {
+            return ResolutionProgress::Suspended;
+        }
         return if state.engine.halted.is_some() {
             #[cfg(test)]
             if item.is_copy {
@@ -26301,6 +26325,10 @@ fn execute_resolving_program_in_scope(
                 *completed == *item
             } =>
         {
+            // A program that completed past a crossing ends there as well.
+            if stop_crossed_resolution_v1(state, item) {
+                return ResolutionProgress::Suspended;
+            }
             ResolutionProgress::Complete
         }
         Ok(effect::ResumableProgress::Suspended) => {
@@ -26930,6 +26958,11 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             target_legal: targets_legal,
         },
     );
+    // A crossing at a removal receipt ends the resolution: no owned
+    // dispatch or program runs after it.
+    if stop_crossed_resolution_v1(state, &item) {
+        return ResolutionProgress::Suspended;
+    }
     // Single-shot signal to the trigger-collection pass that always
     // immediately follows this resolution (`collect_and_queue_triggers`,
     // called right after by every caller of `resolve_top_of_stack`) --
@@ -27426,7 +27459,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             // This definition-owned leaf is atomic. The original removal loan
             // authenticates it while its actual row is absent from the stack.
             effect::execute(&effect, &ctx, state);
-            if state.engine.halted.is_some() {
+            if stop_crossed_resolution_v1(state, &item) || state.engine.halted.is_some() {
                 return ResolutionProgress::Suspended;
             }
             crate::banishing_light_v1::finish(state, &item);
@@ -27438,6 +27471,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             if crate::drakuseth_damage_source_v76::execute_owned(state, &effect, &ctx, owner)
                 .is_ok()
             {
+                if stop_crossed_resolution_v1(state, &item) {
+                    return ResolutionProgress::Suspended;
+                }
                 ResolutionProgress::Complete
             } else {
                 *state = before;
@@ -27449,6 +27485,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         } else if let Some(owner) = gorehorn_owner.as_ref().filter(|_| crystal_owner.is_none()) {
             let before = state.clone();
             if crate::gorehorn_damage_v1::execute_owned(state, &effect, &ctx, owner).is_ok() {
+                if stop_crossed_resolution_v1(state, &item) {
+                    return ResolutionProgress::Suspended;
+                }
                 ResolutionProgress::Complete
             } else {
                 *state = before;
@@ -27490,8 +27529,15 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                 )
                 .is_err()
             {
-                state.engine.halted =
-                    Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
+                // A receipt refused at a crossing settles it with this source.
+                if !stop_crossed_resolution_v1(state, &item) {
+                    state.engine.halted =
+                        Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
+                }
+                return ResolutionProgress::Suspended;
+            }
+            // A receipt may be the crossing: no finish hook follows it.
+            if stop_crossed_resolution_v1(state, &item) {
                 return ResolutionProgress::Suspended;
             }
             crate::banishing_light_v1::finish(state, &item);
@@ -27534,6 +27580,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
             crate::standard_keywords_v1::spree_mode_prelude(def.name, item.mode_chosen)
         {
             effect::execute(&prelude, &ctx, state);
+            if stop_crossed_resolution_v1(state, &item) {
+                return ResolutionProgress::Suspended;
+            }
         }
     }
     if let Some(owner) = temporal_owner {
@@ -35535,11 +35584,31 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                 return;
             }
             let declaration = state.engine.event_history.len() - 1;
-            crate::etali_primal_storm_receipts_v1::record_attack(state, source);
-            crate::effect::sphinx_lore_v1::record_attack(state, source);
-            crate::ashroot_dispatch_v2::record_attack(state, source);
-            crate::vampire_gourmand_dispatch_v2::capture_declaration(state, declaration);
-            crate::high_society_hunter_v1::capture_attack(state, declaration);
+            // Each capture may be the crossing: no later capture or trigger
+            // record runs after it.
+            let captures: [fn(&mut GameState, ObjectId, usize); 5] = [
+                |state, source, _| {
+                    crate::etali_primal_storm_receipts_v1::record_attack(state, source)
+                },
+                |state, source, _| crate::effect::sphinx_lore_v1::record_attack(state, source),
+                |state, source, _| crate::ashroot_dispatch_v2::record_attack(state, source),
+                |state, _, declaration| {
+                    crate::vampire_gourmand_dispatch_v2::capture_declaration(state, declaration)
+                },
+                |state, _, declaration| {
+                    crate::high_society_hunter_v1::capture_attack(state, declaration)
+                },
+            ];
+            for capture in captures {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "declaration capture");
+                capture(state, source, declaration);
+                if crate::step_bound_v1::crossed_v1(state).is_err() {
+                    return;
+                }
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "declaration capture");
             if let Err(halted_source) =
                 crate::full_text_v1::record_attack_trigger(state, declaration)
             {
@@ -37635,6 +37704,12 @@ fn finish_martyr_reveal_v1(state: &mut GameState) -> Result<(), String> {
         .source;
     let mut transaction = state.clone();
     finalize_activation(&mut transaction);
+    // A crossing in the payment ends the reveal with the transaction as it
+    // stood at the crossing; the boundary settles it.
+    if crate::step_bound_v1::work_exceeded_v1(&transaction) {
+        *state = transaction;
+        return Ok(());
+    }
     let item = transaction
         .stack
         .last()
@@ -37655,6 +37730,11 @@ fn finish_martyr_reveal_v1(state: &mut GameState) -> Result<(), String> {
 /// call `push_paid_activation` synchronously from `apply_discard`, so no
 /// serialized Boolean or vector can claim that payment already happened.
 fn finalize_activation(state: &mut GameState) {
+    // A crossed interval validates, pays and publishes nothing: the boundary
+    // settles it (`step_bound_v1`).
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let Some(staged) = state.engine.pending_activation.as_ref() else {
         return;
     };
@@ -37763,6 +37843,11 @@ fn finalize_activation(state: &mut GameState) {
             return;
         }
     };
+    // A crossing at a payment receipt plans and pays nothing after it.
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle_at(state, pending.source);
+        return;
+    }
     let ability = &ability;
     let mut discarded = Vec::new();
     if ability
@@ -37841,7 +37926,14 @@ fn finalize_activation(state: &mut GameState) {
                 *state = transaction;
                 true
             }
-            _ => false,
+            _ => {
+                // The staged payment's crossing is this interval's: keep the
+                // transaction as it stood at the crossing.
+                if crate::step_bound_v1::work_exceeded_v1(&transaction) {
+                    *state = transaction;
+                }
+                false
+            }
         }
     } else if let Some(owner) = fixed_payment_owner.as_ref() {
         if owner.donated() {
@@ -37863,7 +37955,13 @@ fn finalize_activation(state: &mut GameState) {
                     *state = transaction;
                     true
                 }
-                _ => false,
+                _ => {
+                    // As above: a crossing in the staged payment is kept.
+                    if crate::step_bound_v1::work_exceeded_v1(&transaction) {
+                        *state = transaction;
+                    }
+                    false
+                }
             }
         } else if owner.requires_tap()
             && !pay_cost_components_with_x(
@@ -37902,6 +38000,14 @@ fn finalize_activation(state: &mut GameState) {
             x_value,
         )
     };
+    // The payment stops at a crossing charge, and the activation stops with
+    // it: no halt, special action, stack object, receipt or ninjutsu record
+    // follows. The crossing settles with the activation's own source, which
+    // no stack object shows yet.
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle_at(state, pending.source);
+        return;
+    }
     if !paid {
         if effect::fiend_artisan_v1::ability(ability) {
             state.engine.pending_activation = Some(pending.clone());

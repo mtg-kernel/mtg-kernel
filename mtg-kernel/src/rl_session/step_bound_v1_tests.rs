@@ -853,6 +853,228 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
     );
 }
 
+/// The verdict of a scripted sweep: no interval ran on after its crossing.
+/// An interval that ended before its crossing charge (a saved-state
+/// validation on its own fresh budget stopping first under the lowered
+/// bound) did no work past it.
+#[allow(dead_code)] // Its users are feature-gated.
+fn assert_no_work_after_the_crossing(
+    swept: u64,
+    late: Vec<crate::step_bound_v1::sweep_v1::LateWorkV1>,
+) {
+    let (early, late): (Vec<_>, Vec<_>) = late
+        .into_iter()
+        .partition(|work| work.ended_at < work.crossing_charge);
+    assert!(early.iter().all(|work| work.appended_after.is_empty()
+        && work.sites.is_empty()
+        && work.late_fingerprints == 0
+        && work.late_writes.is_empty()));
+    assert!(
+        late.is_empty(),
+        "{} of {swept} crossings ran on after the crossing: {:?}",
+        late.len(),
+        late.iter().take(5).collect::<Vec<_>>()
+    );
+}
+
+/// A resolving ability's program may be the crossing (Mogg Fanatic's
+/// sacrifice ability, whose resolution records its removal receipt after
+/// the damage): the resolution ends there, with no receipt, finish hook,
+/// departure or priority reset after it. Every charge of the interval in
+/// which the ability resolves is made the crossing in turn, in both seats.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_crossing_in_a_resolving_program_runs_no_resolution_tail_after_it() {
+    use crate::engine::{self, Action, Decision};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::{Target, Zone};
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let opponent = actor.opponent();
+        let mut state = ready_state_for(actor);
+        let fanatic = put(&mut state, actor, "Mogg Fanatic", Zone::Battlefield);
+        // Activate, target the opponent and pass: the opponent's pass
+        // resolves the ability.
+        for action in [
+            Action::ActivateAbility(fanatic, 0),
+            Action::ChooseTarget(Target::Player(opponent)),
+            Action::Pass,
+        ] {
+            engine::advance_until_decision(&mut state);
+            engine::step(&mut state, action).unwrap();
+        }
+        let decision = engine::advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if player == opponent),
+            "{decision:?}"
+        );
+        assert_eq!(state.stack.len(), 1, "the paid ability waits on the stack");
+        let life = state.players[opponent.index()].life;
+        let mut resolved = state.clone();
+        engine::step(&mut resolved, Action::Pass).unwrap();
+        engine::advance_until_decision(&mut resolved);
+        assert!(resolved.stack.is_empty(), "the ability resolved");
+        assert_eq!(resolved.players[opponent.index()].life, life - 1);
+        let (count, found) =
+            crate::step_bound_v1::sweep_v1::sweep_scripted(state, &[Action::Pass], 1, 0);
+        swept += count;
+        late.extend(found);
+    }
+    assert!(swept >= 6, "{swept}");
+    assert_no_work_after_the_crossing(swept, late);
+}
+
+/// An activated ability's payment may be the crossing (Mogg Fanatic's
+/// sacrifice, with its departure capture): the activation ends there, with
+/// no stack object, paid receipt or halt written after it. Every charge of
+/// the announcement's interval and of the target answer's (which pays and
+/// publishes the ability) is made the crossing in turn, in both seats.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_crossing_in_an_activation_payment_publishes_nothing_after_it() {
+    use crate::engine::{self, Action};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::{Target, Zone};
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        let fanatic = put(&mut state, actor, "Mogg Fanatic", Zone::Battlefield);
+        let script = [
+            Action::ActivateAbility(fanatic, 0),
+            Action::ChooseTarget(Target::Player(actor.opponent())),
+        ];
+        let mut paid = state.clone();
+        for action in script.clone() {
+            engine::advance_until_decision(&mut paid);
+            engine::step(&mut paid, action).unwrap();
+        }
+        engine::advance_until_decision(&mut paid);
+        assert_eq!(paid.stack.len(), 1, "the paid ability is on the stack");
+        assert_eq!(
+            paid.objects.get(fanatic).zone,
+            Zone::Graveyard,
+            "its cost is paid"
+        );
+        let (count, found) = crate::step_bound_v1::sweep_v1::sweep_scripted(state, &script, 2, 0);
+        swept += count;
+        late.extend(found);
+    }
+    assert!(swept >= 6, "{swept}");
+    assert_no_work_after_the_crossing(swept, late);
+}
+
+/// A combat declaration's capture receipt may be the crossing (the capture
+/// Vampire Gourmand records when it is declared): no later capture or
+/// trigger record runs after it (`late_writes_v1` notes a capture site
+/// entered after a crossing). Every charge of the declaration's interval is
+/// made the crossing in turn, in both seats.
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn a_crossing_declaration_capture_runs_no_later_capture() {
+    use crate::engine::{self, Action, Decision};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::{Step, Zone};
+
+    let mut swept = 0u64;
+    let mut late = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        state.step = Step::DeclareAttackers;
+        let gourmand = put(&mut state, actor, "Vampire Gourmand", Zone::Battlefield);
+        let decision = engine::advance_until_decision(&mut state);
+        assert!(
+            matches!(&decision, Decision::DeclareAttackers { eligible, .. } if eligible.contains(&gourmand)),
+            "{decision:?}"
+        );
+        let declare = Action::DeclareAttackers(vec![gourmand]);
+        let mut declared = state.clone();
+        engine::step(&mut declared, declare.clone()).unwrap();
+        engine::advance_until_decision(&mut declared);
+        assert!(
+            declared.engine.event_history.iter().any(|event| matches!(
+                event,
+                crate::event::CommittedEvent::VampireGourmandAttackCaptureV2 { .. }
+            )),
+            "the declaration records the Gourmand's capture"
+        );
+        let (count, found) =
+            crate::step_bound_v1::sweep_v1::sweep_scripted(state, &[declare], 1, 0);
+        swept += count;
+        late.extend(found);
+    }
+    assert!(swept >= 4, "{swept}");
+    assert_no_work_after_the_crossing(swept, late);
+}
+
+/// Trigger placement drops a trigger whose targets cannot be chosen
+/// (603.3d), with its receipt. Two Banishing Lights enter together with no
+/// nonland permanent to exile, so both triggers are dropped: when the first
+/// drop receipt is the crossing, the second trigger is neither checked nor
+/// dropped, and placement keeps nothing. Both seats.
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn a_crossing_drop_receipt_ends_trigger_placement() {
+    use crate::event::{self, CommittedEvent, ProposedEvent};
+    use crate::policy_observation_v6::tests::{put, ready_state_for};
+    use crate::state::Zone;
+
+    fn dropped(state: &crate::state::GameState) -> usize {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| matches!(event, CommittedEvent::BanishingNoTargetsV1 { .. }))
+            .count()
+    }
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        for _ in 0..2 {
+            let light = put(&mut state, actor, "Banishing Light", Zone::Hand);
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(light, Zone::Battlefield),
+            );
+        }
+        let before = steps_since_decision_v1(&state);
+        let mut control = state.clone();
+        assert!(crate::trigger::collect_and_process(&mut control).is_empty());
+        assert!(control.engine.halted.is_none());
+        assert_eq!(
+            dropped(&control),
+            2,
+            "both triggers are dropped with receipts"
+        );
+        // The two drop receipts are the placement's last charges.
+        let after = steps_since_decision_v1(&control);
+        assert!(after >= before + 2, "{before} {after}");
+        assert!(control
+            .engine
+            .event_history
+            .iter()
+            .rev()
+            .take(2)
+            .all(|event| matches!(event, CommittedEvent::BanishingNoTargetsV1 { .. })));
+        // The first receipt is made the crossing.
+        let mut branch = state.clone();
+        with_bound_v1(after - 2, || {
+            assert!(crate::trigger::collect_and_process(&mut branch).is_empty());
+        });
+        assert_eq!(dropped(&branch), 1, "nothing is dropped after the crossing");
+        assert_eq!(steps_since_decision_v1(&branch), after - 1);
+    }
+}
+
 /// The same sweep through dredge: a draw instruction whose draws a
 /// graveyard card may replace (the dredge choice, its mill and return, the
 /// draws that follow) and the turn after it, in both seats. Every charge of
