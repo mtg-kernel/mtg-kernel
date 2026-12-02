@@ -1277,17 +1277,22 @@ fn flat_v9_cr_r3_partial_blocker_scan_holds_b21() {
 /// B41's historical authority, test-built: no pool card gives a face-down
 /// permanent an ability (manifest dread's 2/2 has none, and the pool has no
 /// cloak or disguise), so no natural record names a face-down source. The
-/// opponent's manifested creature is made the source of an outstanding
-/// activation (Mother of Runes' ability from a copy of the game, re-pointed
-/// to the manifest's incarnation), whose stack record then names a
-/// face-down incarnation. The non-looker, the actor, decides with that
-/// record on the stack.
+/// opponent manifests Mother of Runes, and the record is that card's own
+/// ability: activated in a copy of the game where the manifest is face up
+/// and able to tap, targeting itself, then put on the real game's stack
+/// with its source contract captured from the face-down incarnation. The
+/// engine resolves it from the card's printed ability, as any printed
+/// activation (an ability re-pointed to a card without one has no
+/// definition to resolve). No face-up Mother of Runes is in the real game.
+/// The non-looker, the actor, decides with that record on the stack.
 fn face_down_record_v1(actor: PlayerId) -> RunV1 {
     let opponent = actor.opponent();
-    let (mut state, manifested) = manifested_state_v1(actor, "Lightning Bolt");
-    let mother = put(&mut state, opponent, "Mother of Runes", Zone::Battlefield);
-    // The activation, in a copy of the game.
+    let (mut state, manifested) = manifested_state_v1(actor, "Mother of Runes");
+    // The activation, in a copy of the game where the manifest is face up.
     let mut activated = state.clone();
+    let object = activated.objects.get_mut(manifested);
+    object.v4.face_down_v1 = None;
+    object.summoning_sick = false;
     let mut done = false;
     drive_v1(&mut activated, |state, decision| match decision {
         Decision::CastSpellOrPass {
@@ -1299,13 +1304,13 @@ fn face_down_record_v1(actor: PlayerId) -> RunV1 {
             let (source, index) = activatable_abilities
                 .iter()
                 .copied()
-                .find(|(source, _)| *source == mother)
+                .find(|(source, _)| *source == manifested)
                 .expect("Mother of Runes' ability");
             Some(Action::ActivateAbility(source, index))
         }
-        Decision::ChooseTargets { .. } => {
-            Some(Action::ChooseTarget(crate::state::Target::Object(mother)))
-        }
+        Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(crate::state::Target::Object(
+            manifested,
+        ))),
         Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => None,
         Decision::CastSpellOrPass { .. } => Some(Action::Pass),
         other => panic!("Mother of Runes' activation: {other:?}"),
@@ -1313,12 +1318,11 @@ fn face_down_record_v1(actor: PlayerId) -> RunV1 {
     let mut ability = activated
         .stack
         .iter()
-        .find(|item| item.source == mother)
+        .find(|item| item.source == manifested)
         .cloned()
         .expect("the activation waits on the stack");
     // Test-built: the record names the face-down incarnation.
     let contract = crate::state::AbilitySourceContractV4::capture(&state, manifested);
-    ability.source = manifested;
     ability.v4.ability_source_contract = Some(contract);
     state.stack.push(ability);
     let mut run = RunV1::new(label_v1("cr-r-face-down-record", actor), actor, state);
@@ -1328,11 +1332,11 @@ fn face_down_record_v1(actor: PlayerId) -> RunV1 {
 
 /// B41: with a record naming the face-down incarnation on the stack, every
 /// decision of the non-looker encodes with the sentinel wherever the record
-/// shows (never the manifested Lightning Bolt's token); the looker's decisions keep
-/// base's outcome, refusal or success.
+/// shows (never the manifested Mother of Runes' token); the looker's
+/// decisions keep base's outcome, refusal or success.
 #[test]
 fn flat_v9_cr_r_face_down_record_keeps_its_registered_authority() {
-    let bolt = crate::card_def::card_id_by_name("Lightning Bolt").unwrap();
+    let mother = crate::card_def::card_id_by_name("Mother of Runes").unwrap();
     for actor in SEATS {
         let run = face_down_record_v1(actor);
         eprintln!("{}", run.text());
@@ -1348,7 +1352,7 @@ fn flat_v9_cr_r_face_down_record_keeps_its_registered_authority() {
                         .map(|token| token.as_u64().unwrap())
                         .collect();
                     assert!(
-                        !tokens.contains(&(u64::from(bolt) + 1)),
+                        !tokens.contains(&(u64::from(mother) + 1)),
                         "{field}: {tokens:?}"
                     );
                 }
