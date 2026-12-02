@@ -55,7 +55,10 @@ impl JournalV1 {
             .append(true)
             .open(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut journal = Self { path: path.to_path_buf(), file };
+        let mut journal = Self {
+            path: path.to_path_buf(),
+            file,
+        };
         let mut first = serde_json::Map::new();
         first.insert("schema".into(), Value::from(JOURNAL_SCHEMA_V1));
         first.insert("header".into(), header);
@@ -71,7 +74,10 @@ impl JournalV1 {
             .append(true)
             .open(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { path: path.to_path_buf(), file })
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
     }
 
     pub(crate) fn path_v1(&self) -> &Path {
@@ -113,7 +119,12 @@ pub(crate) fn read_journal_v1(path: &Path) -> Result<(Vec<Value>, bool), String>
             Ok(record) if !last || bytes.ends_with(b"\n") => records.push(record),
             Ok(_) | Err(_) if last => torn = true,
             Ok(_) => unreachable!("only the last line can lack its newline"),
-            Err(error) => return Err(format!("{}: malformed record before the end: {error}", path.display())),
+            Err(error) => {
+                return Err(format!(
+                    "{}: malformed record before the end: {error}",
+                    path.display()
+                ))
+            }
         }
     }
     match records.first() {
@@ -128,7 +139,8 @@ mod tests {
     use serde_json::json;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pooled-journal-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pooled-journal-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -139,9 +151,14 @@ mod tests {
         let dir = temp_dir("roundtrip");
         let path = dir.join("journal.jsonl");
         let mut journal = JournalV1::create_v1(&path, json!({"lineage": "x"})).unwrap();
-        journal.append_v1(&json!({"kind": "identity", "slot": 3})).unwrap();
         journal
-            .append_all_v1(&[json!({"kind": "identity", "slot": 4}), json!({"kind": "identity", "slot": 5})])
+            .append_v1(&json!({"kind": "identity", "slot": 3}))
+            .unwrap();
+        journal
+            .append_all_v1(&[
+                json!({"kind": "identity", "slot": 4}),
+                json!({"kind": "identity", "slot": 5}),
+            ])
             .unwrap();
         let (records, torn) = read_journal_v1(&path).unwrap();
         assert!(!torn);
@@ -168,7 +185,9 @@ mod tests {
         let dir = temp_dir("torn");
         let path = dir.join("journal.jsonl");
         let mut journal = JournalV1::create_v1(&path, json!({})).unwrap();
-        journal.append_v1(&json!({"kind": "identity", "slot": 0})).unwrap();
+        journal
+            .append_v1(&json!({"kind": "identity", "slot": 0}))
+            .unwrap();
         drop(journal);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend_from_slice(b"{\"kind\":\"identity\",\"sl");
@@ -177,7 +196,11 @@ mod tests {
         assert!(torn);
         assert_eq!(records.len(), 2);
         // A complete final record without its newline is also a torn append.
-        std::fs::write(&path, [&bytes[..bytes.len() - 22], b"{\"kind\":\"x\"}"].concat()).unwrap();
+        std::fs::write(
+            &path,
+            [&bytes[..bytes.len() - 22], b"{\"kind\":\"x\"}"].concat(),
+        )
+        .unwrap();
         assert!(read_journal_v1(&path).unwrap().1);
         // Damage before the last line is not a torn append.
         let mut damaged = std::fs::read(&path).unwrap();
