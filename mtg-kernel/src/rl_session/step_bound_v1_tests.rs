@@ -792,6 +792,8 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
             ("restricted", "Plaza of Heroes", ManaColor::W),
         ] {
             let mut state = ready_state_for(actor);
+            // Another object first: the land's id is not the fallback zero.
+            put(&mut state, actor.opponent(), "Island", Zone::Hand);
             if path == "granted" {
                 put(
                     &mut state,
@@ -801,6 +803,7 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
                 );
             }
             let source = put(&mut state, actor, land, Zone::Battlefield);
+            assert_ne!(source, crate::ids::ObjectId(0));
             let growth = put(&mut state, actor, "Wild Growth", Zone::Battlefield);
             attach(&mut state, growth, source);
             let decision = engine::advance_until_decision(&mut state);
@@ -1163,7 +1166,10 @@ fn a_crossing_declaration_capture_runs_no_later_capture() {
     ] {
         let mut state = ready_state_for(actor);
         state.step = Step::DeclareAttackers;
+        // Another object first: the attacker's id is not the fallback zero.
+        put(&mut state, actor.opponent(), "Island", Zone::Hand);
         let attacker = put(&mut state, actor, name, Zone::Battlefield);
+        assert_ne!(attacker, crate::ids::ObjectId(0));
         // Another creature the attack triggers can target, so no trigger is
         // dropped at placement: this test is about the declaration's captures.
         put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
@@ -1234,7 +1240,10 @@ fn a_crossing_drop_journal_row_ends_the_drop() {
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready_state_for(actor);
         state.step = Step::DeclareAttackers;
+        // Another object first: Ashroot Animist's id is not the fallback zero.
+        put(&mut state, actor.opponent(), "Island", Zone::Hand);
         let animist = put(&mut state, actor, "Ashroot Animist", Zone::Battlefield);
+        assert_ne!(animist, crate::ids::ObjectId(0));
         let decision = engine::advance_until_decision(&mut state);
         assert!(
             matches!(&decision, Decision::DeclareAttackers { eligible, .. } if eligible.contains(&animist)),
@@ -1373,7 +1382,10 @@ fn a_crossing_gemstone_mine_sacrifice_marker_moves_nothing_after_it() {
     let mut late = Vec::new();
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready_state_for(actor);
+        // Another object first: the Mine's id is not the fallback zero.
+        put(&mut state, actor.opponent(), "Island", Zone::Hand);
         let mine = put(&mut state, actor, "Gemstone Mine", Zone::Battlefield);
+        assert_ne!(mine, crate::ids::ObjectId(0));
         crate::eternal_premodern_p1a_v1::statics::apply_entry_counters(&mut state, mine);
         for entry in crate::eternal_premodern_p1a_v1::p1a_state(&mut state)
             .mining
@@ -1459,8 +1471,9 @@ fn a_crossing_gemstone_mine_sacrifice_marker_moves_nothing_after_it() {
 /// targets and its resolution are swept, every charge made the crossing in
 /// turn, in both seats, for each way the trigger reaches the stack: one
 /// target and then finishing (optional-target completion), and all three
-/// targets (ordinary placement). Uncrossed, its damage resolves: 4 to the
-/// opponent, and 3 to each other target. Drakuseth is an FDN card, so this
+/// targets (ordinary placement), the first a creature, so each logs a
+/// targeting marker. Uncrossed, its damage resolves: 4 to the Elves, and 3
+/// to each other target. Drakuseth is an FDN card, so this
 /// runs in the limited build.
 #[cfg(all(
     feature = "limited-fdn-fixtures",
@@ -1496,7 +1509,8 @@ fn a_crossing_drakuseth_damage_batch_scans_no_removal_history() {
         );
         let opponent = actor.opponent();
         let declare = Action::DeclareAttackers(vec![drakuseth]);
-        let first = Action::ChooseTarget(Target::Player(opponent));
+        // The Elves first: a creature target logs a targeting marker.
+        let first = Action::ChooseTarget(Target::Object(elves));
         // Optional-target completion (one target, then finish) and ordinary
         // placement (all three targets).
         for script in [
@@ -1508,7 +1522,7 @@ fn a_crossing_drakuseth_damage_batch_scans_no_removal_history() {
             vec![
                 declare.clone(),
                 first.clone(),
-                Action::ChooseTarget(Target::Object(elves)),
+                Action::ChooseTarget(Target::Player(opponent)),
                 Action::ChooseTarget(Target::Player(actor)),
             ],
         ] {
@@ -1535,16 +1549,14 @@ fn a_crossing_drakuseth_damage_batch_scans_no_removal_history() {
                 engine::step(&mut played, Action::Pass).unwrap();
             }
             assert!(played.stack.is_empty(), "the trigger resolved");
-            assert_eq!(
-                played.players[opponent.index()].life,
-                state.players[opponent.index()].life - 4
-            );
-            if script.len() == 4 {
+            // The Elves take 4 and die; each player target takes 3.
+            assert_eq!(played.objects.get(elves).zone, Zone::Graveyard);
+            let hit = if script.len() == 4 { 3 } else { 0 };
+            for player in [opponent, actor] {
                 assert_eq!(
-                    played.players[actor.index()].life,
-                    state.players[actor.index()].life - 3
+                    played.players[player.index()].life,
+                    state.players[player.index()].life - hit
                 );
-                assert_eq!(played.objects.get(elves).zone, Zone::Graveyard);
             }
             let (count, found) = crate::step_bound_v1::sweep_v1::sweep_scripted(
                 state.clone(),

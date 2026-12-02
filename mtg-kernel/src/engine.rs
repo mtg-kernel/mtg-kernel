@@ -15942,7 +15942,31 @@ fn activate_mana_ability_for(
     )
 }
 
+/// A mana ability is activated for its own source: a crossing anywhere in
+/// the activation (its tap and mana, its observers, replacement mana and
+/// the checkpoint's state-based actions) that names no source of its own
+/// names that source, not the spell on top of the stack.
 fn activate_mana_ability_for_with_checkpoint(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    choice: ManaColor,
+    cost_targets: &[ObjectId],
+    checkpoint: bool,
+) -> Result<(), String> {
+    crate::step_bound_v1::with_processing_source_v1(state, source, |state| {
+        activate_mana_ability_for_with_checkpoint_scoped(
+            state,
+            player,
+            source,
+            choice,
+            cost_targets,
+            checkpoint,
+        )
+    })
+}
+
+fn activate_mana_ability_for_with_checkpoint_scoped(
     state: &mut GameState,
     player: PlayerId,
     source: ObjectId,
@@ -23788,6 +23812,15 @@ fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(
     if stop_crossed_at_v1(state, t.source) {
         return Ok(());
     }
+    // A crossing in any publication hook ends the publication there, with
+    // the trigger's source: no later hook, queue drain or priority write.
+    macro_rules! stop_if_crossed {
+        () => {
+            if stop_crossed_at_v1(state, t.source) {
+                return Ok(());
+            }
+        };
+    }
     if matches!(
         state
             .stack
@@ -23798,6 +23831,7 @@ fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(
         let published = state.stack.last().expect("just published trigger").clone();
         crate::authority_of_the_consuls_v1::publish(state, &published)?;
     }
+    stop_if_crossed!();
     let finalized = state.stack.last().expect("trigger just published").clone();
     if !finalized.madness_offer {
         let capture_source = finalized
@@ -23821,30 +23855,54 @@ fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(
             );
         }
     }
+    stop_if_crossed!();
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::dungeons::occurrences::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::drake_hatcher_v1::custody::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::fake_your_own_death_v50::death_custody::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::faebloom_trick_v43::publish_trigger(state, &finalized)?;
+    stop_if_crossed!();
     crate::garruks_uprising_v1::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::arahbo_v1::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::fishing_pole_v39::lifecycle::publish_trigger(state, &finalized)?;
+    stop_if_crossed!();
     crate::ashroot_dispatch_v2::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::wildwood_capture_v1::publish(state, &finalized);
+    stop_if_crossed!();
     effect::frenzied_goblin_resolution_v1::publish(state)?;
+    stop_if_crossed!();
     let gourmand_item = state.stack.last().expect("trigger just published").clone();
     crate::vampire_gourmand_dispatch_v2::publish(state, &gourmand_item)?;
+    stop_if_crossed!();
     crate::high_society_hunter_custody_v45::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::fiendish_panda_v1::custody::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::bloodthirsty_conqueror_v49::custody::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::snack_wide_life_v59::custody::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::cerberus_capture_v1::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::banishing_light_v1::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::stromkirk_dispatch_v1::publish(state, &finalized)?;
+    stop_if_crossed!();
     crate::drakuseth_damage_source_v76::publish(state, stack_item_id)?;
+    stop_if_crossed!();
     crate::extra_turn_v1::record_trigger_publication(state, &finalized);
+    stop_if_crossed!();
     #[cfg(feature = "eternal-fixtures")]
     crate::copy_entry_v1::record_triggered_ability(state, &finalized)?;
+    stop_if_crossed!();
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "trigger publication tail");
     // Immediate capture hooks append to the queue. Preserve the exact
     // remaining batch and carry those captures into the next checkpoint.
     state
@@ -26281,11 +26339,20 @@ fn stop_crossed_resolution_v1(state: &mut GameState, item: &StackItem) -> bool {
 
 /// A crossing in work done for `source` settles with that source (the first
 /// source wins), and the caller stops: `true` once the interval has crossed.
+/// A crossing already settled is left as it is.
 pub(crate) fn stop_crossed_at_v1(state: &mut GameState, source: ObjectId) -> bool {
     match crate::step_bound_v1::crossed_v1(state) {
         Ok(()) => false,
         Err(crossed) => {
-            crossed.settle_at(state, source);
+            if state
+                .engine
+                .event_history
+                .step_budget_v1()
+                .halt_source
+                .is_none()
+            {
+                crossed.settle_at(state, source);
+            }
             true
         }
     }
@@ -32173,15 +32240,34 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) fn issue_and_step_for_test(state: &mut GameState, action: Action) -> Result<(), String> {
     use crate::step_bound_v1::{IssuanceV1, IssuedWorldV1};
-    let current = matches!(state.engine.event_history.issuance_v1(),
-        IssuanceV1::Issued(offer) if offer.world == IssuedWorldV1::of(state));
-    if !current {
+    let current = match state.engine.event_history.issuance_v1() {
+        IssuanceV1::Issued(offer) if offer.world == IssuedWorldV1::of(state) => {
+            Some(offer.decision.clone())
+        }
+        _ => None,
+    };
+    // An issued terminal admits no answer either.
+    if let Some(terminal @ (Decision::Halted { .. } | Decision::GameOver { .. })) = &current {
+        return Err(format!(
+            "the driver returned a terminal, which admits no answer: {terminal:?}"
+        ));
+    }
+    if current.is_none() {
         validate_step_world_v1(state)?;
         if let Some(pending) = &state.engine.pending_cast {
             validate_pending_cast(state, pending)?;
         }
         #[cfg(feature = "eternal-fixtures")]
         validate_pending_miracle_answer_v1(state, &action)?;
+        // A world already past its work bound halts at once: refused, and
+        // left as it is, before any copy of it is made.
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return Err(
+                "the driver returned a terminal, which admits no answer: Halted { mechanic: \
+                 StepBoundExceeded } (the world's work bound is already exceeded)"
+                    .into(),
+            );
+        }
         let mut advanced = state.clone();
         let decision = advance_until_decision(&mut advanced);
         if !matches!(decision, Decision::Halted { .. }) {
@@ -43683,6 +43769,52 @@ mod tests {
             ),
             "{terminal:?}"
         );
+        let before = restored.clone();
+        let refusal = issue_and_step_for_test(&mut restored, Action::Pass).unwrap_err();
+        assert!(
+            refusal.starts_with("the driver returned a terminal")
+                && refusal.contains("StepBoundExceeded"),
+            "{refusal}"
+        );
+        assert!(restored.engine.halted.is_none());
+        assert_eq!(restored, before);
+    }
+
+    /// An already-issued terminal (here the end of the game) admits no
+    /// answer either: the helper's refusal names it, and the world is left
+    /// as it was.
+    #[test]
+    fn the_test_helper_refuses_an_issued_terminal_by_name() {
+        let mut state = ready_game_in_main1(1);
+        state.players[1].life = 0;
+        let terminal = advance_until_decision(&mut state);
+        assert!(
+            matches!(terminal, Decision::GameOver { .. }),
+            "{terminal:?}"
+        );
+        let before = state.clone();
+        let refusal = issue_and_step_for_test(&mut state, Action::Pass).unwrap_err();
+        assert!(
+            refusal.starts_with("the driver returned a terminal") && refusal.contains("GameOver"),
+            "{refusal}"
+        );
+        assert_eq!(state, before);
+    }
+
+    /// A world already past its work bound halts at once: the helper refuses
+    /// with the bound halt named, and the world is left as it was.
+    #[test]
+    fn the_test_helper_refuses_a_world_past_its_bound_untouched() {
+        let mut state = ready_game_in_main1(1);
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut budget = restored.engine.event_history.step_budget_v1();
+        budget.steps = crate::step_bound_v1::STEP_BOUND_V1 + 1;
+        restored.engine.event_history.set_step_budget_v1(budget);
         let before = restored.clone();
         let refusal = issue_and_step_for_test(&mut restored, Action::Pass).unwrap_err();
         assert!(

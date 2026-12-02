@@ -534,8 +534,15 @@ fn step_bound_untap_turn_receipt_crossings_end_their_intervals() {
                     late_fingerprints_v1::take();
                     late_writes_v1::take();
                     let _ = engine::step(&mut branch, action.clone());
-                    engine::advance_until_decision(&mut branch);
+                    let terminal = engine::advance_until_decision(&mut branch);
                     let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    let halted = matches!(
+                        terminal,
+                        Decision::Halted {
+                            mechanic: crate::engine::UnsupportedMechanic::StepBoundExceeded,
+                            ..
+                        }
+                    );
                     let crossing = late_charges_v1::crossing_site().unwrap_or_default();
                     let sites = late_charges_v1::take();
                     let fingerprints = late_fingerprints_v1::take();
@@ -552,7 +559,11 @@ fn step_bound_untap_turn_receipt_crossings_end_their_intervals() {
                          late_fingerprints={fingerprints}"
                     );
                     found.push((pair, interval, k, crossing.contains("life_gain_turn_v1.rs")));
-                    if ended_at != k || !sites.is_empty() || !writes.is_empty() || fingerprints != 0
+                    if ended_at != k
+                        || !sites.is_empty()
+                        || !writes.is_empty()
+                        || fingerprints != 0
+                        || !halted
                     {
                         late.push((pair, interval, k, ended_at, sites, writes, fingerprints));
                     }

@@ -1228,6 +1228,10 @@ pub(crate) struct StepBudgetV1 {
     /// crossed the limit. History appends cannot establish an engine halt.
     pub(crate) halt_before_overrun:
         Option<(crate::engine::UnsupportedMechanic, crate::ids::ObjectId)>,
+    /// The source of the work being processed outside any stack item,
+    /// suspended effect or queued trigger (a mana ability's activation): a
+    /// crossing that names no source of its own names this one.
+    pub(crate) processing_source: Option<crate::ids::ObjectId>,
 }
 
 fn event_kind_index_v2(event: &CommittedEvent) -> usize {

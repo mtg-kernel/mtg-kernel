@@ -519,6 +519,7 @@ fn record_overrun_at(state: &mut GameState, active_source: Option<ObjectId>) -> 
                 return None;
             }
             active_source
+                .or(budget.processing_source)
                 .or_else(|| halt_source(state))
                 .unwrap_or(ObjectId(0))
         }
@@ -536,6 +537,24 @@ fn record_overrun_at(state: &mut GameState, active_source: Option<ObjectId>) -> 
     state.engine.event_history.record_step_bound_halt_v1(source);
     state.engine.halted = Some((UnsupportedMechanic::StepBoundExceeded, source));
     Some(source)
+}
+
+/// Runs `work` done for `source` outside any stack item, suspended effect
+/// or queued trigger (a mana ability's activation): a crossing inside it
+/// that names no source of its own names `source`, not the stack's top.
+pub(crate) fn with_processing_source_v1<T>(
+    state: &mut GameState,
+    source: ObjectId,
+    work: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    let mut budget = state.engine.event_history.step_budget_v1();
+    let previous = budget.processing_source.replace(source);
+    state.engine.event_history.set_step_budget_v1(budget);
+    let result = work(state);
+    let mut budget = state.engine.event_history.step_budget_v1();
+    budget.processing_source = previous;
+    state.engine.event_history.set_step_budget_v1(budget);
+    result
 }
 
 /// Event appends may cross the budget between two metered loop passes.
