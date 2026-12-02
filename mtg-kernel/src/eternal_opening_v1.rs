@@ -584,6 +584,7 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[test]
 fn kept_opening_receipt_stops_before_choosing_phase() {
+    use crate::engine::{advance_until_decision_in_driver_v1, UnsupportedMechanic};
     use crate::step_bound_v1::receipt_tests_v1::around_receipt;
 
     let island = crate::card_def::card_id_by_name("Island").unwrap();
@@ -603,12 +604,12 @@ fn kept_opening_receipt_stops_before_choosing_phase() {
     }
     assert!(crate::london_mulligan_v1::drain_or_decide(&mut state).unwrap().is_none());
 
-    let ((below, menu), (crossed, stopped)) = around_receipt(&state, drain_or_decide, |event| {
+    let ((below, menu), (crossed, stopped)) = around_receipt(&state, advance_until_decision_in_driver_v1, |event| {
         matches!(event, CommittedEvent::EternalOpeningV1 { record: RecordV1::Kept(_) })
     });
-    assert!(matches!(menu.unwrap(), Some(Decision::ChooseEternalOpeningV1 { .. })));
+    assert!(matches!(menu, Decision::ChooseEternalOpeningV1 { .. }));
     assert!(matches!(below.eternal_opening_v1.unwrap().phase, Phase::Choosing { .. }));
-    assert!(stopped.is_err());
+    assert_eq!(stopped, Decision::Halted { mechanic: UnsupportedMechanic::StepBoundExceeded, source: ObjectId(0) });
     assert_eq!(crossed.eternal_opening_v1.unwrap().phase, Phase::London);
 }
 
@@ -686,10 +687,18 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
         _ => return Err("only the original Eternal opening actions are legal".into()),
     };
     let finish = matches!(record, RecordV1::Finished(p) if p != state.starting_player);
+    let receipt_source = match &record {
+        RecordV1::Entered { source, .. } | RecordV1::Revealed(source) => Some(source.source),
+        _ => None,
+    };
     let at = match publish(&mut scene, record) {
         Ok(at) => at,
         Err(crossed) => {
-            crossed.settle(&mut scene);
+            if let Some(source) = receipt_source {
+                crossed.settle_at(&mut scene, source);
+            } else {
+                crossed.settle(&mut scene);
+            }
             *state = scene;
             return Ok(());
         }
@@ -703,7 +712,10 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             ..opening
         });
     }
-    validate(&scene)?;
+    if let Err(error) = validate(&scene) {
+        state.engine.event_history.set_step_budget_v1(scene.engine.event_history.step_budget_v1());
+        return Err(error);
+    }
     *state = scene;
     Ok(())
 }
