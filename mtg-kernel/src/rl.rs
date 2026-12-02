@@ -2169,18 +2169,29 @@ pub(crate) fn deal_validated_deck_pair_v1(
     let mut shuffle_rng = SplitMix64::seed(seed);
     let lib0 = shuffled(p0_deck, &mut shuffle_rng);
     let lib1 = shuffled(p1_deck, &mut shuffle_rng);
-    let mut state = GameState::new_from_libraries_with_starting_player_v1(
+    let state = GameState::new_from_libraries_with_starting_player_v1(
         &lib0,
         &lib1,
         card_name,
         seed,
         starting_player,
     );
-    for _ in 0..7 {
-        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P0));
-        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P1));
+    deal_opening_hands(state)
+}
+
+fn deal_opening_hands(mut state: GameState) -> GameState {
+    if let Err(crossed) = try_deal_opening_hands(&mut state) {
+        crossed.settle(&mut state);
     }
     state
+}
+
+fn try_deal_opening_hands(state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
+    for _ in 0..7 {
+        event::try_propose_and_commit(state, ProposedEvent::draw(PlayerId::P0))?;
+        event::try_propose_and_commit(state, ProposedEvent::draw(PlayerId::P1))?;
+    }
+    Ok(())
 }
 
 pub fn build_burn_mirror_state(seed: u64) -> GameState {
@@ -2283,18 +2294,14 @@ pub(crate) fn build_preflighted_deck_pair_environment_v2(
     .map_err(DeckPairBuildErrorV2::EnvironmentRandomization)?;
     let lib0 = env2::permutation_v2(p0_seed, p0_deck);
     let lib1 = env2::permutation_v2(p1_seed, p1_deck);
-    let mut state = GameState::new_from_libraries_environment_v2_with_starting_player_v1(
+    let state = GameState::new_from_libraries_environment_v2_with_starting_player_v1(
         &lib0,
         &lib1,
         card_name,
         pair_environment_seed,
         starting_player,
     );
-    for _ in 0..7 {
-        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P0));
-        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P1));
-    }
-    Ok(state)
+    Ok(deal_opening_hands(state))
 }
 
 pub fn derive_env_seed(base_seed: u64, episode_id: u64) -> u64 {
@@ -18001,3 +18008,7 @@ mod borrowed_common_observation_v42_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "rl/opening_deal_bound_tests.rs"]
+mod opening_bound_tests;

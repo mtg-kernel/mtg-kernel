@@ -77,6 +77,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1, StandardTriggerV1
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, ObjectStateV4, SpellCastRouteV4, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use targets::C8cTargetV1;
@@ -1740,11 +1741,23 @@ pub(crate) fn drive(
 /// Applies an answered C8c resolution choice.
 pub(crate) fn finish_selection(
     state: &mut GameState,
-    _continuation: &mut EffectContinuation,
+    continuation: &mut EffectContinuation,
     _choice: &E3ChoiceV1,
     kind: &C8cChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_selection(state, kind, bindings).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+    })
+}
+
+fn try_finish_selection(
+    state: &mut GameState,
+    kind: &C8cChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, BoundCrossedV1> {
+    crossed_v1(state)?;
     match kind {
         C8cChoiceV1::SpellbinderExileV1 => {
             let Some(chosen) = bindings.first().copied() else {
@@ -1759,10 +1772,10 @@ pub(crate) fn finish_selection(
                 return Ok(false);
             }
             let owner = live.owner;
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(chosen.object, Zone::Exile),
-            );
+            )?;
             let Some(after) = state.objects.try_get(chosen.object) else {
                 return Ok(false);
             };

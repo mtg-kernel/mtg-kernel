@@ -10,6 +10,7 @@ use crate::state::{
     GameState, ObjectLinkV4, StackItemKind, StackSourceContractV4, StackTargetContractV4, Target,
     Zone,
 };
+use crate::step_bound_v1::{classify_refusal_v1, crossed_v1, BoundCrossedV1, StopV1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -79,6 +80,26 @@ fn owned_arrivals(
 }
 
 pub(super) fn return_targets(state: &mut GameState, ctx: &ExecCtx) -> ReturnBatch {
+    match try_return_targets(state, ctx) {
+        Ok(returned) => returned,
+        Err(crossed) => {
+            crossed.settle_at(state, ctx.source);
+            // The synchronous dispatch only reads the arrival count.
+            let end = state.engine.event_history.len();
+            ReturnBatch {
+                start: end,
+                end,
+                arrivals: Vec::new(),
+            }
+        }
+    }
+}
+
+pub(super) fn try_return_targets(
+    state: &mut GameState,
+    ctx: &ExecCtx,
+) -> Result<ReturnBatch, BoundCrossedV1> {
+    crossed_v1(state)?;
     let start = state.engine.event_history.len();
     if let Some(spec) = state
         .objects
@@ -107,16 +128,16 @@ pub(super) fn return_targets(state: &mut GameState, ctx: &ExecCtx) -> ReturnBatc
             })
             .collect::<Vec<_>>();
         if !events.is_empty() {
-            event::propose_and_commit_batch(state, events);
+            event::try_propose_and_commit_batch(state, events)?;
         }
     }
     let end = state.engine.event_history.len();
     let arrivals = owned_arrivals(state, ctx, &state.engine.event_history[start..end]);
-    ReturnBatch {
+    Ok(ReturnBatch {
         start,
         end,
         arrivals,
-    }
+    })
 }
 
 pub(crate) fn spell_source(
@@ -184,6 +205,21 @@ pub(crate) fn begin(
     pending: &mut EffectContinuation,
     path: &[u16],
 ) -> Result<(), String> {
+    try_begin(state, pending, path).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, pending.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_begin(
+    state: &mut GameState,
+    pending: &mut EffectContinuation,
+    path: &[u16],
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     let source =
         spell_source(state, pending).ok_or("Paradoxical Outcome lost its original spell")?;
     if !path.is_empty()
@@ -193,8 +229,7 @@ pub(crate) fn begin(
         return Err("Paradoxical Outcome lost its original return stage".into());
     }
     owned_draws_v1::require_new_instruction(state, pending)?;
-    let returned = return_targets(state, &pending.ctx);
-    crate::step_bound_v1::crossed_native_v1(state)?;
+    let returned = try_return_targets(state, &pending.ctx)?;
     if state.engine.halted.is_some() {
         return Err("Paradoxical Outcome return batch halted".into());
     }
@@ -204,6 +239,7 @@ pub(crate) fn begin(
     let count = u32::try_from(returned.arrivals.len())
         .map_err(|_| "Paradoxical Outcome draw count overflow")?;
     owned_draws_v1::begin_outcome(state, pending, source, returned.start, count)
+        .map_err(|reason| classify_refusal_v1(state, reason))
 }
 
 fn progress<'a>(state: &'a GameState, pending: &EffectContinuation) -> Option<&'a DrawProgressV1> {

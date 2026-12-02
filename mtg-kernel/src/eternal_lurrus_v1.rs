@@ -27,6 +27,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{
     AbilitySourceContractV4, GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -398,13 +399,30 @@ pub(crate) fn put_companion_into_hand(
     player: PlayerId,
     source: ObjectId,
 ) -> Result<(), String> {
+    try_put_companion_into_hand(state, player, source).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_put_companion_into_hand(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     if companion_action(state, player) != Some(source) {
-        return Err("the companion special action is not available".to_string());
+        return Err("the companion special action is not available".into());
     }
-    if !crate::engine::pay_effect_mana(player, &[], 3, state) {
-        return Err("the companion's {3} is not payable".to_string());
+    let paid = crate::engine::pay_effect_mana(player, &[], 3, state);
+    crossed_v1(state)?;
+    if !paid {
+        return Err("the companion's {3} is not payable".into());
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Hand));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Hand))?;
     if state.objects.get(source).zone == Zone::Hand {
         // spellbench-public-reveal: hand card revealed by the card rules.
         state.reveal_distinct_hand_card(player.opponent(), player, source)?;
@@ -1599,6 +1617,20 @@ fn live_ability_source(ctx: &ExecCtx, state: &GameState) -> Option<ObjectId> {
         .then_some(contract.source)
 }
 
+fn exile_creature_and_gain_life(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
+    let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
+        return Ok(());
+    };
+    let controller = state.objects.get(object).controller;
+    let power = crate::engine::effective_power(state, object);
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))?;
+    if power > 0 {
+        event::try_propose_and_commit(state, ProposedEvent::life_gain(controller, power))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
         LurrusOpV1::LookAtTargetHandV1 => {
@@ -1620,14 +1652,8 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         LurrusOpV1::ExileTargetCreatureGainPowerV1 => {
-            let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
-                return;
-            };
-            let controller = state.objects.get(object).controller;
-            let power = crate::engine::effective_power(state, object);
-            event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
-            if power > 0 {
-                event::propose_and_commit(state, ProposedEvent::life_gain(controller, power));
+            if let Err(crossed) = exile_creature_and_gain_life(ctx, state) {
+                crossed.settle_at(state, ctx.source);
             }
         }
         LurrusOpV1::FlameOfAnorV1 {

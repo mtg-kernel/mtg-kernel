@@ -64,6 +64,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1, StandardTriggerV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -1397,7 +1398,8 @@ fn create_token_copy(
     donor: ObjectLinkV4,
     values: CopiableValuesV1,
     stack_item: Option<crate::ids::StackItemId>,
-) -> bool {
+) -> Result<bool, BoundCrossedV1> {
+    crossed_v1(state)?;
     let fallback_values = values.clone();
     let CopiableValuesV1 {
         card_def,
@@ -1429,7 +1431,7 @@ fn create_token_copy(
         .is_err()
     {
         halt(state, source);
-        return false;
+        return Ok(false);
     }
     let history_before = state.engine.event_history.len();
     if !mods.is_empty() {
@@ -1438,10 +1440,7 @@ fn create_token_copy(
     if prototyped {
         crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
     }
-    event::propose_and_commit_batch(state, vec![proposal]);
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return false;
-    }
+    event::try_propose_and_commit_batch(state, vec![proposal])?;
     if prototyped {
         crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, false);
     }
@@ -1464,7 +1463,7 @@ fn create_token_copy(
         for &(create_at, object) in &created {
             let applied = capture_battlefield_copiable_values(state, object)
                 .unwrap_or_else(|| fallback_values.clone());
-            if crate::copy_entry_v1::record_token_copy_created(
+            crate::copy_entry_v1::record_token_copy_created(
                 state,
                 ObjectLinkV4 {
                     object,
@@ -1475,14 +1474,10 @@ fn create_token_copy(
                 donor,
                 applied,
                 stack_item,
-            )
-            .is_err()
-            {
-                return true;
-            }
+            )?;
         }
     }
-    !created.is_empty()
+    Ok(!created.is_empty())
 }
 
 // ---- Resolution helpers -------------------------------------------------------------
@@ -1583,9 +1578,9 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
     }
 }
 
-fn resolve_vaultborn_death_copy(ctx: &ExecCtx, state: &mut GameState) {
+fn resolve_vaultborn_death_copy(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(contract) = ctx.ability_source_contract else {
-        return;
+        return Ok(());
     };
     let link = ObjectLinkV4 {
         object: contract.source,
@@ -1610,7 +1605,7 @@ fn resolve_vaultborn_death_copy(ctx: &ExecCtx, state: &mut GameState) {
                 .try_get(contract.source)
                 .is_some_and(|live| live.v4.is_token)
             {
-                return;
+                return Ok(());
             }
             (contract.card_def, 0, C8bCopyModsV1::default(), 0, false)
         }
@@ -1631,17 +1626,25 @@ fn resolve_vaultborn_death_copy(ctx: &ExecCtx, state: &mut GameState) {
             prototyped: false,
         },
         ctx.stack_item_id,
-    );
+    )
+    .map(|_| ())
 }
 
 // ---- Execution ----------------------------------------------------------------------
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+fn try_execute(op: &C8bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C8bOpV1::SacrificeSourceV1 => {
             let Some(source) = live_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             event::log_sacrifice(state, source);
             event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Graveyard));
@@ -1654,10 +1657,11 @@ pub(crate) fn execute(op: &C8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 );
             }
         }
-        C8bOpV1::VaultbornDeathCopyV1 => resolve_vaultborn_death_copy(ctx, state),
+        C8bOpV1::VaultbornDeathCopyV1 => return resolve_vaultborn_death_copy(ctx, state),
         C8bOpV1::SaheeliCopyV1 => resolve_saheeli_copy(ctx, state),
         C8bOpV1::SpringheartPayAndCopyV1 { host } => {
             let paid = crate::engine::pay_effect_mana(ctx.controller, &[ManaColor::G], 1, state);
+            crossed_v1(state)?;
             let created = if paid && link_live_in(state, *host, Zone::Battlefield) {
                 if let Some(values) = capture_battlefield_copiable_values(state, host.object) {
                     let producer = ctx
@@ -1671,17 +1675,14 @@ pub(crate) fn execute(op: &C8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         *host,
                         values,
                         ctx.stack_item_id,
-                    )
+                    )?
                 } else {
                     false
                 }
             } else {
                 false
             };
-            if !created
-                && state.engine.halted.is_none()
-                && !crate::step_bound_v1::work_exceeded_v1(state)
-            {
+            if !created && state.engine.halted.is_none() {
                 crate::effect::execute(&green_insect_op(), ctx, state);
             }
         }
@@ -1691,6 +1692,7 @@ pub(crate) fn execute(op: &C8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         // `SpringheartLandfallV1` runs in the resumable interpreter (`drive`).
         C8bOpV1::SpringheartLandfallV1 => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -1735,7 +1737,10 @@ pub(crate) fn drive(
             Ok(false)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+            })?;
             Ok(false)
         }
     }

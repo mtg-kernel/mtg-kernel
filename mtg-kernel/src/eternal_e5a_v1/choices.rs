@@ -9,6 +9,7 @@ use crate::eternal_cards_v1::e3::{E3ChoiceKindV1, E3ChoiceV1};
 use crate::event::{self, ProposedEvent};
 use crate::ids::PlayerId;
 use crate::state::{GameState, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, StopV1};
 use serde::{Deserialize, Serialize};
 
 /// What a wave E5a resolution choice decides.
@@ -282,6 +283,13 @@ pub(crate) fn drive(
             );
             Ok(true)
         }
+        E5aOpV1::OathRevealV1 { player } => {
+            super::execute::oath_reveal(state, *player).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+            })?;
+            Ok(false)
+        }
         other => {
             execute(other, &continuation.ctx, state);
             Ok(false)
@@ -409,6 +417,23 @@ pub(crate) fn finish(
     kind: &E5aChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish(state, continuation, choice, kind, bindings).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_finish(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    kind: &E5aChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     let player = choice.player;
     match kind {
         E5aChoiceV1::BeseechSearchV1 { bargained } => {
@@ -469,8 +494,7 @@ pub(crate) fn finish(
             event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change_to_battlefield_under_controller(card.object, player),
-            )
-            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+            )?;
             if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {
@@ -502,13 +526,13 @@ pub(crate) fn finish(
                 .filter(|card| binding_live(state, *card))
                 .collect::<Vec<_>>();
             if !cards.is_empty() {
-                event::propose_and_commit_batch(
+                event::try_propose_and_commit_batch(
                     state,
                     cards
                         .iter()
                         .map(|card| ProposedEvent::zone_change(card.object, Zone::Exile))
                         .collect(),
-                );
+                )?;
             }
             shuffle(state, player)?;
             for card in cards {

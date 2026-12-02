@@ -43,6 +43,7 @@ use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -853,6 +854,25 @@ pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
 
 // ---- Effect leaves ------------------------------------------------------------------
 
+fn resolve_wave_exile(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
+    let Some(creature) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
+        return Ok(());
+    };
+    let Some(wave) = ability_source_link(ctx) else {
+        return Ok(());
+    };
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(creature, Zone::Exile))?;
+    let live = state.objects.get(creature);
+    // A token ceases to exist in exile and never returns.
+    if live.zone != Zone::Exile || live.v4.is_token {
+        return Ok(());
+    }
+    let exiled = live_link(state, creature);
+    p1b_state(state).wave_exiles.push((wave, exiled));
+    Ok(())
+}
+
 pub(crate) fn execute(op: &P1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
         P1bOpV1::WrathOfGodV1 => {
@@ -972,20 +992,9 @@ pub(crate) fn execute(op: &P1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         P1bOpV1::WaveExileV1 => {
-            let Some(creature) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
-                return;
-            };
-            let Some(wave) = ability_source_link(ctx) else {
-                return;
-            };
-            event::propose_and_commit(state, ProposedEvent::zone_change(creature, Zone::Exile));
-            let live = state.objects.get(creature);
-            // A token ceases to exist in exile and never returns.
-            if live.zone != Zone::Exile || live.v4.is_token {
-                return;
+            if let Err(crossed) = resolve_wave_exile(ctx, state) {
+                crossed.settle_at(state, ctx.source);
             }
-            let exiled = live_link(state, creature);
-            p1b_state(state).wave_exiles.push((wave, exiled));
         }
         P1bOpV1::FadingUpkeepV1 => {
             let Some(wave) = live_ability_source(ctx, state) else {
@@ -1422,6 +1431,13 @@ pub(crate) fn drive(
                 rest,
                 path,
             )
+        }
+        P1bOpV1::WaveExileV1 => {
+            resolve_wave_exile(&continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+            })?;
+            Ok(false)
         }
         other => {
             execute(other, &continuation.ctx, state);

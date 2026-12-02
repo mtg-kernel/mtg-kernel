@@ -32,6 +32,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Step, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -2469,7 +2470,10 @@ pub(crate) fn drive(
             Ok(false)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+            })?;
             Ok(false)
         }
     }
@@ -2740,22 +2744,22 @@ fn ocelot_pride(ctx: &ExecCtx, state: &mut GameState) {
     }
 }
 
-fn phelia_exile_target(ctx: &ExecCtx, state: &mut GameState) {
+fn phelia_exile_target(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(object) = legal_object_target(
         ctx,
         state,
         0,
         TargetSpec::StandardV1(StandardTargetV1::UpToOneOtherNonlandPermanentV1),
     ) else {
-        return;
+        return Ok(());
     };
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))?;
     let live = state.objects.get(object);
     if live.zone != Zone::Exile || live.v4.is_token {
-        return;
+        return Ok(());
     }
     let Some(source) = ctx.ability_source_contract else {
-        return;
+        return Ok(());
     };
     let card = live_link(state, object);
     e5b_state(state).phelia_returns.push(PheliaReturnV1 {
@@ -2763,23 +2767,25 @@ fn phelia_exile_target(ctx: &ExecCtx, state: &mut GameState) {
         controller: ctx.controller,
         card,
     });
+    Ok(())
 }
 
-fn phelia_return(ctx: &ExecCtx, state: &mut GameState, card: ObjectLinkV4) {
+fn phelia_return(ctx: &ExecCtx, state: &mut GameState, card: ObjectLinkV4) -> ChargeV1 {
     if !link_live_in(state, card, Zone::Exile) {
-        return;
+        return Ok(());
     }
     let owner = state.objects.get(card.object).owner;
-    event::propose_and_commit(
+    event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change_to_battlefield_under_controller(card.object, owner),
-    );
+    )?;
     let returned = state.objects.get(card.object);
     if returned.zone == Zone::Battlefield && returned.controller == ctx.controller {
         if let Some(phelia) = live_ability_source(ctx, state) {
             add_plus_one_counters(state, ctx, phelia, 1);
         }
     }
+    crossed_v1(state)
 }
 
 fn phlage_sacrifice_unless_escaped(ctx: &ExecCtx, state: &mut GameState) {
@@ -2915,6 +2921,13 @@ fn eldrazi_confluence(ctx: &ExecCtx, state: &mut GameState, modes: [u8; 3]) {
 }
 
 pub(crate) fn execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     let controller = ctx.controller;
     match op {
         E5bOpV1::CounterTargetAbilityV1 => counter_target_ability(ctx, state),
@@ -2963,8 +2976,8 @@ pub(crate) fn execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         E5bOpV1::GuideAngelV1 => guide_angel(ctx, state),
         E5bOpV1::LinebreakerV1 => linebreaker_pump_target(ctx, state),
         E5bOpV1::OcelotPrideV1 => ocelot_pride(ctx, state),
-        E5bOpV1::PheliaExileV1 => phelia_exile_target(ctx, state),
-        E5bOpV1::PheliaReturnV1 { card } => phelia_return(ctx, state, *card),
+        E5bOpV1::PheliaExileV1 => return phelia_exile_target(ctx, state),
+        E5bOpV1::PheliaReturnV1 { card } => return phelia_return(ctx, state, *card),
         E5bOpV1::PhlageSacrificeUnlessEscapedV1 => phlage_sacrifice_unless_escaped(ctx, state),
         E5bOpV1::PayOneEnergyV1 => {
             if crate::eternal_cards_v1::pay_energy(state, controller, 1).is_none() {
@@ -3020,4 +3033,5 @@ pub(crate) fn execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         | E5bOpV1::HamletChooseNameV1
         | E5bOpV1::SandScoutSearchV1 => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }
