@@ -1,124 +1,212 @@
-//! Pooled collection (E3, design v5 §6, §7.2, §7.5, §8): the learner's side of remote play.
+//! Pooled collection (E3, design v5 §6-§8; M1b design revision 10 §4): the learner's side of
+//! remote play.
 //!
-//! - **Sessions.** A [`PeerSessionV1`] is one admitted actor (HELLO, identical build). Per
-//!   batch the learner sends a VERSION naming the batch's collect command and leases only after
-//!   the actor's VERSION_ACK carries the learner's own state digest.
-//! - **Leases.** During a batch, one pump per peer leases the earliest gaps to the peer (holder
-//!   `peer-<name>`), at most its worker count at a time, announces the gap (GAP) when it moves,
-//!   and revokes a peer's expired generation when the slot is reissued.
-//! - **Admission (§7.2 item 2).** The peer's reader admits frames at the transport: lineage,
-//!   epoch, build, schema and the lease binding (the batch's behavior digest and a slot inside
-//!   it). A binding mismatch ejects the session; a wire-digest mismatch drops the frame and
-//!   re-leases the slot. Any generation is admitted (§7.2 items 1 and 4).
-//! - **Verify and commit (§7.5).** Records go to R ordinary workers, and the gap's record to a
-//!   dedicated gap worker with its own reserve (§8.2). A worker reserves the decoded length,
-//!   opens and parses the record once, checks the leased episode and the retry identity, then
-//!   submits through the batch's commit path; the peer gets its ACK only after COMPLETE.
-//! - **Late frames.** A frame for a batch whose workers have ended (sealed, committed, or open
-//!   with every slot committed) is judged inline on the compare-only path, which never writes.
+//! - **S1 (§4.0).** Any ambiguous transport state closes the session. No frame of it is
+//!   admitted after the close, its readers paused at a closing gate are cancelled, its
+//!   admitted complete frames are still judged, and its live leases expire so their slots are
+//!   reissued locally.
+//! - **A2.** A binding is valid only on the session that issued it. A frame carrying another is
+//!   refused and counted, never judged, and closes the session.
+//! - **Admission (§4.3)** runs in the reader in stream order. Registering a header with its
+//!   batch's commit gate is part of admitting it (amendment A1), and waits while the gate
+//!   closes; the frame is admitted only if its session is open at that instant.
+//! - **Durability decides a RECORD's path.** A durable slot's body streams through a bounded
+//!   zstd decoder and is judged by its canonical digest, with no reservation. Any other body
+//!   needs its id's grant or the session's credit, and keeps its verification obligation.
+//! - **Transmission ids (§2).** Each id is awaiting GRANT, granted, admitted or answered, and
+//!   gets one outcome; a session's history of them is bounded.
+//! - **Memory (§4.9).** Each session's credits are carved from the receiver-wide budgets at
+//!   HELLO; grants use the rest, beside two gap reserves. A body's reservation, and its
+//!   outcome, wait for the last worker holding it.
+//! - **Verification** runs on R ordinary workers and two gap workers. Each gap worker serves one
+//!   job at a time: the GRANT reserve's, else, while no gap worker serves the current gap slot,
+//!   that slot's. A worker holds no lock and no claim while it verifies, and claims only to
+//!   publish. A body that fails verification is refused (RELEASE), and its session closes.
+//! - **Writes** go through one writer thread per session, which decides each send under the run
+//!   stop lock and writes outside it. A watchdog enforces deadlines on every read and write and
+//!   runs the sweep: reservations a durable slot no longer needs return, and overdue grants and
+//!   partial bodies holding a rolled-over GRANT reserve close their sessions.
 
-// The transport file's peers (this milestone) and the bin are the production callers.
+// The transport file's peers and the bin are the production callers.
 #![allow(dead_code)]
 
 use super::pooled_actor_v1::{
-    ledger_sha256_v1, own_build_v1, record_schema_v1, BatchVersionV1, LeaseBindingV1,
+    ledger_sha256_v1, own_build_v1, platform_v1, record_schema_v1, BatchVersionV1,
+    LeaseBindingV1,
 };
 use super::pooled_carrier_v1::{CarrierStreamV1, ChildGuardV1};
-use super::pooled_commit_v1::BatchCommitterV1;
+use super::pooled_commit_v1::{BatchCommitterV1, GateTicketV1, RetainedBatchV1, RunStopV1};
 use super::pooled_frames_v1::{
-    payload_digest_matches_v1, read_frame_v1, write_frame_v1, DecodedBudgetV1, FrameHeaderV1,
-    FrameV1, RecordIdentityV1, FRAME_SCHEMA_V1,
+    read_frame_body_v1, read_frame_head_v1, sha256_hex_v1, write_frame_v1, DecodedBudgetV1,
+    FrameHeadV1, FrameHeaderV1, RecordIdentityV1, FRAME_SCHEMA_V1,
 };
 use super::pooled_ingest_v1::{
-    BatchPhaseV1, IngestDecisionV1, SlotIdentityV1, SubmissionKindV1, SubmissionSourceV1,
+    IngestDecisionV1, LeaseClaimV1, SlotIdentityV1, SubmissionKindV1, SubmissionSourceV1,
     SubmissionV1,
 };
+use super::pooled_journal_v1::JournalV1;
+use super::record_envelope_v1;
 use super::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn default_receiver_workers() -> usize {
-    2
-}
+/// The durable path's zstd window bound (§4.3): 1 MiB, above level 1's 512 KiB.
+const DECODE_WINDOW_LOG_V1: u32 = 20;
 
-fn default_decoded_budget_bytes() -> u64 {
-    1 << 30
-}
+/// Ends a session's stream from another thread (§1).
+pub(crate) type InterruptV1 = Box<dyn Fn() + Send + Sync>;
 
-fn default_record_bound_bytes() -> u64 {
-    64 << 20
-}
-
-fn default_version_wait_ms() -> u64 {
-    600_000
-}
-
-/// The receiver's sizes (§8.1, §10.2): R ordinary workers, the decoded-memory budget shared by
-/// every connection, and the record bound, which is also the gap reserve (one record).
+/// The receiver's sizes and deadlines (§8.1, §10.2; revision 8 §4.9, §4.11).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub(crate) struct ReceiverSettingsV1 {
-    #[serde(default = "default_receiver_workers")]
     pub(crate) workers: usize,
-    #[serde(default = "default_decoded_budget_bytes")]
+    pub(crate) wire_budget_bytes: u64,
     pub(crate) decoded_budget_bytes: u64,
-    #[serde(default = "default_record_bound_bytes")]
+    /// The largest record, which is also each gap reserve and each worker's working set.
     pub(crate) record_bound_bytes: u64,
-    /// How long a batch waits for a peer's VERSION_ACK before leasing without that peer.
-    #[serde(default = "default_version_wait_ms")]
+    pub(crate) session_wire_credit_bytes: u64,
+    pub(crate) session_decoded_credit_bytes: u64,
+    /// The actor's byte limit for results not yet written (§3), sent in HELLO_L.
+    pub(crate) actor_limit_bytes: u64,
+    /// The most transmission ids one session may use (§4.9).
+    pub(crate) id_history_limit: usize,
+    pub(crate) outbox_frames: usize,
     pub(crate) version_wait_ms: u64,
+    pub(crate) deadline_base_ms: u64,
+    pub(crate) min_rate_bytes_per_second: u64,
 }
 
 impl Default for ReceiverSettingsV1 {
     fn default() -> Self {
         Self {
-            workers: default_receiver_workers(),
-            decoded_budget_bytes: default_decoded_budget_bytes(),
-            record_bound_bytes: default_record_bound_bytes(),
-            version_wait_ms: default_version_wait_ms(),
+            workers: 2,
+            wire_budget_bytes: 1 << 30,
+            decoded_budget_bytes: 2 << 30,
+            record_bound_bytes: 64 << 20,
+            session_wire_credit_bytes: 64 << 20,
+            session_decoded_credit_bytes: 256 << 20,
+            actor_limit_bytes: 1 << 30,
+            id_history_limit: 1 << 18,
+            outbox_frames: 4096,
+            version_wait_ms: 600_000,
+            deadline_base_ms: 30_000,
+            min_rate_bytes_per_second: 1 << 20,
         }
     }
 }
 
-/// Test hooks for P7's receiver case and its negative controls (§8.3).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ReceiverHooksV1 {
-    /// Ordinary workers take no job while set.
-    pub(crate) hold_ordinary_workers: bool,
-    /// The gap's record goes to the ordinary workers (a negative control).
-    pub(crate) gap_to_ordinary: bool,
-    /// No gap reserve (a negative control).
-    pub(crate) no_gap_reserve: bool,
-    /// Ordinary RTSs wait ungranted while set (P7's sender case); the gap's RTS does not.
-    pub(crate) hold_ordinary_grants: bool,
+impl ReceiverSettingsV1 {
+    fn deadline_v1(&self, bytes: u64) -> Duration {
+        Duration::from_millis(self.deadline_base_ms)
+            + Duration::from_secs_f64(bytes as f64 / self.min_rate_bytes_per_second.max(1) as f64)
+    }
 }
 
-/// The decoded memory a record holds while it is verified.
+/// Test hooks for P7, its negative controls and the coverage exit (§8.3); all off by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReceiverHooksV1 {
+    /// Ordinary workers block after taking a job, holding it (P7's receiver case).
+    pub(crate) block_ordinary_workers: bool,
+    /// The gap's record goes to the ordinary workers (a negative control).
+    pub(crate) gap_to_ordinary: bool,
+    /// No gap reserves (a negative control; fixed when the receiver is made).
+    pub(crate) no_gap_reserve: bool,
+    /// Ordinary RTSs wait ungranted (P7's sender case); the gap's RTS does not.
+    pub(crate) hold_ordinary_grants: bool,
+    /// Every verify worker waits before taking a job (the queued-verification exit).
+    pub(crate) hold_all_workers: bool,
+    /// The gap worker waits after verifying, before its claim (the claim exits).
+    pub(crate) hold_gap_before_claim: bool,
+}
+
+/// What a bound body holds until its last reference (revision 8 §4.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReservationV1 {
-    /// An in-credit body: its worker reserves before decoding.
-    None,
-    Ordinary(u64),
-    Gap,
+    InCredit { wire: u64, decoded: u64 },
+    Granted { wire: u64, decoded: u64 },
+    GapGrant,
+}
+
+/// (batch, slot, generation): a lease binding.
+type KeyV1 = (u64, u64, u64);
+
+/// A session id's state (§2).
+#[derive(Clone, Debug)]
+enum IdStateV1 {
+    AwaitingGrant(RecordIdentityV1),
+    Granted {
+        identity: RecordIdentityV1,
+        reservation: Option<ReservationV1>,
+        due: Instant,
+    },
+    Admitted(KeyV1),
+    Answered {
+        key: KeyV1,
+        ack: bool,
+    },
 }
 
 struct RecordJobV1 {
     peer: Arc<PeerSessionV1>,
     batch: Arc<RemoteBatchV1>,
     identity: RecordIdentityV1,
-    ledger: Vec<Value>,
-    body: Arc<Vec<u8>>,
-    reservation: ReservationV1,
+    transmission: u64,
+    entries: Vec<NonNaturalLedgerEntryV1>,
+    /// The canonical published bytes (§2).
+    canonical: Arc<Vec<u8>>,
+    reservation: Mutex<Option<ReservationV1>>,
+    ticket: Mutex<Option<GateTicketV1>>,
+    /// Exactly one worker claims a job's commit (§4.10).
+    claimed: AtomicBool,
+    /// Workers holding the job; its reservation and outcome wait for the last (revision 8
+    /// §4.9). Admission gives it one hold, which its first worker inherits.
+    holders: AtomicUsize,
+    /// The claimer's outcome, ACK when true, sent when the last holder lets go.
+    outcome: Mutex<Option<bool>>,
 }
 
-/// One batch as remote play sees it.
+impl RecordJobV1 {
+    fn key_v1(&self) -> KeyV1 {
+        (
+            self.identity.batch,
+            self.identity.slot,
+            self.identity.generation,
+        )
+    }
+}
+
+/// A batch past its commit, as retained for the learner epoch (§4.1).
+struct RetainedRemoteV1 {
+    retained: RetainedBatchV1,
+    episodes: Vec<ExpandedEpisodeV1>,
+    tolerance: f32,
+    schema: String,
+    envelope: RecordEnvelopeV1,
+}
+
+enum RoutableV1 {
+    Live(Arc<RemoteBatchV1>),
+    Retained(Arc<RetainedRemoteV1>),
+}
+
+impl RoutableV1 {
+    fn envelope_v1(&self) -> RecordEnvelopeV1 {
+        match self {
+            Self::Live(live) => live.envelope,
+            Self::Retained(retained) => retained.envelope,
+        }
+    }
+}
+
+/// One live batch as remote play sees it.
 pub(crate) struct RemoteBatchV1 {
     pub(crate) batch: u64,
     pub(crate) committer: Arc<BatchCommitterV1>,
@@ -126,13 +214,11 @@ pub(crate) struct RemoteBatchV1 {
     behavior_sha256: String,
     schema: String,
     tolerance: f32,
-    version: BatchVersionV1,
-    /// Remote holders by (slot, generation), to revoke an expired generation.
-    holders: Mutex<BTreeMap<(u64, u64), Arc<PeerSessionV1>>>,
-    failure: Mutex<Option<String>>,
-    /// Set while the batch's verify workers run; afterwards frames are judged inline.
+    envelope: RecordEnvelopeV1,
+    command: ExpandedTrainingCommandV1,
+    version: OnceLock<BatchVersionV1>,
+    diagnostics: Mutex<VecDeque<usize>>,
     workers_running: AtomicBool,
-    /// Set when the batch's collection call has returned.
     done: AtomicBool,
 }
 
@@ -153,17 +239,18 @@ impl RemoteBatchV1 {
             behavior_sha256,
             schema: record_schema_v1(trajectory_format, record_envelope)?,
             tolerance,
-            version: BatchVersionV1::new_v1(command)?,
-            holders: Mutex::new(BTreeMap::new()),
-            failure: Mutex::new(None),
+            envelope: *record_envelope,
+            command,
+            version: OnceLock::new(),
+            diagnostics: Mutex::new(VecDeque::new()),
             workers_running: AtomicBool::new(false),
             done: AtomicBool::new(false),
         })
     }
 
-    /// The batch's failure from a remote frame, if any.
+    /// Why the run stopped, if it did.
     pub(crate) fn failure_v1(&self) -> Option<String> {
-        lock(&self.failure).clone()
+        self.committer.run_stop_v1().reason_v1()
     }
 
     /// The batch's verify workers start: records are queued for them from now on.
@@ -171,38 +258,88 @@ impl RemoteBatchV1 {
         self.workers_running.store(true, Ordering::Release);
     }
 
-    fn fail_v1(&self, reason: String) {
-        lock(&self.failure).get_or_insert(reason);
+    /// The next slot a remote FAIL left for a local diagnostic replay (§7.3 rule 3).
+    pub(crate) fn next_diagnostic_v1(&self) -> Option<usize> {
+        lock(&self.diagnostics).pop_front()
     }
 }
 
-/// One admitted actor.
+/// A session's read or write in progress, with its deadline (§4.11).
+#[derive(Clone, Copy, Debug)]
+enum IoV1 {
+    Reading(Instant),
+    Writing(Instant),
+}
+
+/// An admitted frame whose body is still being read: retired if the session closes.
+struct PartialFrameV1 {
+    ticket: Option<GateTicketV1>,
+    reservation: Option<ReservationV1>,
+    key: KeyV1,
+}
+
+/// A durable slot's frame, judged on its streamed bytes (§4.3).
+struct DurableFrameV1 {
+    identity: RecordIdentityV1,
+    transmission: u64,
+    entries: Vec<NonNaturalLedgerEntryV1>,
+    body_length: u64,
+    ticket: Option<GateTicketV1>,
+    /// A second body's cached outcome (§2): ACK when true.
+    cached: Option<bool>,
+}
+
+/// An RTS waiting for its GRANT.
+struct PendingRtsV1 {
+    peer: Arc<PeerSessionV1>,
+    batch: Arc<RemoteBatchV1>,
+    identity: RecordIdentityV1,
+    transmission: u64,
+}
+
+/// One actor's session.
 pub(crate) struct PeerSessionV1 {
     pub(crate) name: String,
+    id: u64,
     holder: String,
-    workers: usize,
-    writer: Mutex<Box<dyn Write + Send>>,
     state: Mutex<PeerStateV1>,
     changed: Condvar,
+    outbox: Mutex<OutboxV1>,
+    outbox_changed: Condvar,
+    interrupt: Mutex<Option<InterruptV1>>,
     guard: Mutex<Option<ChildGuardV1>>,
 }
 
 #[derive(Default)]
 struct PeerStateV1 {
     alive: bool,
+    /// Leases the peer may hold: the smaller of the configured and the actor's workers.
+    workers: usize,
+    /// The actor's worker count from HELLO_A, which sets the RTS allowance.
+    actor_workers: usize,
     acked: Option<String>,
-    outstanding: BTreeSet<(u64, u64, u64)>,
+    outstanding: BTreeSet<KeyV1>,
+    issued: BTreeSet<KeyV1>,
     announced_gap: Option<(u64, u64)>,
     end: Option<String>,
+    /// The session's credits, carved from the budgets at HELLO, until they return.
+    carved: Option<(u64, u64)>,
+    wire_used: u64,
+    decoded_used: u64,
+    ids: BTreeMap<u64, IdStateV1>,
+    awaiting_grant: usize,
+    granted: BTreeSet<u64>,
+    io: Option<IoV1>,
+    partial: Option<PartialFrameV1>,
+}
+
+#[derive(Default)]
+struct OutboxV1 {
+    frames: VecDeque<FrameHeaderV1>,
+    closing: bool,
 }
 
 impl PeerSessionV1 {
-    fn send_v1(&self, header: &FrameHeaderV1) -> Result<(), String> {
-        let mut writer = lock(&self.writer);
-        write_frame_v1(&mut *writer, header, &[]).map_err(|e| e.to_string())?;
-        writer.flush().map_err(err)
-    }
-
     pub(crate) fn alive_v1(&self) -> bool {
         lock(&self.state).alive
     }
@@ -212,37 +349,77 @@ impl PeerSessionV1 {
         lock(&self.state).end.clone()
     }
 
-    fn forget_v1(&self, key: (u64, u64, u64)) {
+    fn forget_v1(&self, key: KeyV1) {
         lock(&self.state).outstanding.remove(&key);
         self.changed.notify_all();
     }
 
+    /// Queues `header` for the session's writer; a full outbox closes the session (S1).
+    fn queue_v1(&self, header: FrameHeaderV1, limit: usize) -> Result<(), String> {
+        let mut outbox = lock(&self.outbox);
+        if outbox.closing {
+            return Ok(());
+        }
+        if outbox.frames.len() >= limit {
+            return Err(format!("peer {}: the outbox is full", self.name));
+        }
+        outbox.frames.push_back(header);
+        self.outbox_changed.notify_all();
+        Ok(())
+    }
+
     /// Says BYE and waits up to `grace` for the actor to exit.
     pub(crate) fn close_v1(&self, grace: Duration) {
-        let _ = self.send_v1(&FrameHeaderV1::Bye {});
+        {
+            let mut outbox = lock(&self.outbox);
+            outbox.frames.push_back(FrameHeaderV1::Bye {});
+            outbox.closing = true;
+            self.outbox_changed.notify_all();
+        }
         if let Some(guard) = lock(&self.guard).take() {
             guard.finish_v1(grace);
         }
     }
+
+    fn interrupt_v1(&self) {
+        if let Some(interrupt) = lock(&self.interrupt).as_ref() {
+            interrupt();
+        }
+        if let Some(guard) = lock(&self.guard).take() {
+            guard.finish_v1(Duration::ZERO);
+        }
+    }
 }
 
-/// The learner's receiver: shared by every session and batch of the run.
+/// The learner's receiver, shared by every session and batch of the run.
 pub(crate) struct ReceiverV1 {
     pub(crate) settings: ReceiverSettingsV1,
     lineage: String,
     epoch: String,
     build: String,
+    platform: Value,
+    commands_dir: PathBuf,
+    journal: Arc<Mutex<JournalV1>>,
+    lease_term: Duration,
+    run_stop: Arc<RunStopV1>,
+    next_session: AtomicU64,
+    sessions: Mutex<Vec<Weak<PeerSessionV1>>>,
+    /// Frames refused for a binding not issued on their session (A2).
+    refused_bindings: AtomicU64,
     state: Mutex<ReceiverStateV1>,
     changed: Condvar,
 }
 
 struct ReceiverStateV1 {
-    budget: DecodedBudgetV1,
-    batches: BTreeMap<u64, Arc<RemoteBatchV1>>,
-    ordinary: VecDeque<RecordJobV1>,
-    gap_jobs: VecDeque<RecordJobV1>,
-    pending_rts: VecDeque<(Arc<PeerSessionV1>, Arc<RemoteBatchV1>, RecordIdentityV1)>,
-    grants: BTreeMap<(u64, u64, u64), ReservationV1>,
+    wire: DecodedBudgetV1,
+    decoded: DecodedBudgetV1,
+    /// The (batch, slot) each gap worker is serving (§4.10).
+    gap_serving: Vec<(u64, u64)>,
+    batches: BTreeMap<u64, RoutableV1>,
+    ordinary: VecDeque<Arc<RecordJobV1>>,
+    gap_jobs: VecDeque<Arc<RecordJobV1>>,
+    in_progress: Vec<Arc<RecordJobV1>>,
+    pending_rts: VecDeque<PendingRtsV1>,
     hooks: ReceiverHooksV1,
 }
 
@@ -250,16 +427,19 @@ impl ReceiverV1 {
     pub(crate) fn new_v1(
         settings: ReceiverSettingsV1,
         lineage: String,
+        journal: Arc<Mutex<JournalV1>>,
+        commands_dir: PathBuf,
+        lease_term: Duration,
         hooks: ReceiverHooksV1,
     ) -> Result<Arc<Self>, String> {
         ensure(
             settings.workers >= 1,
             "the receiver needs an ordinary worker",
         )?;
-        let budget = if hooks.no_gap_reserve {
-            DecodedBudgetV1::without_gap_reserve_for_test_v1(settings.decoded_budget_bytes)
+        let reserve = if hooks.no_gap_reserve {
+            0
         } else {
-            DecodedBudgetV1::new_v1(settings.decoded_budget_bytes, settings.record_bound_bytes)
+            settings.record_bound_bytes
         };
         let mut nonce = [0u8; 16];
         let seed = format!(
@@ -268,27 +448,52 @@ impl ReceiverV1 {
             std::time::SystemTime::now()
         );
         nonce.copy_from_slice(&Sha256::digest(seed.as_bytes())[..16]);
-        Ok(Arc::new(Self {
-            settings,
+        let receiver = Arc::new(Self {
+            settings: settings.clone(),
             lineage,
             epoch: hex(&nonce),
             build: own_build_v1()?,
+            platform: platform_v1(),
+            commands_dir,
+            journal,
+            lease_term,
+            run_stop: Arc::default(),
+            next_session: AtomicU64::new(0),
+            sessions: Mutex::new(Vec::new()),
+            refused_bindings: AtomicU64::new(0),
             state: Mutex::new(ReceiverStateV1 {
-                budget,
+                wire: DecodedBudgetV1::new_v1(settings.wire_budget_bytes, reserve),
+                decoded: DecodedBudgetV1::new_v1(settings.decoded_budget_bytes, reserve),
+                gap_serving: Vec::new(),
                 batches: BTreeMap::new(),
                 ordinary: VecDeque::new(),
                 gap_jobs: VecDeque::new(),
+                in_progress: Vec::new(),
                 pending_rts: VecDeque::new(),
-                grants: BTreeMap::new(),
                 hooks,
             }),
             changed: Condvar::new(),
-        }))
+        });
+        let watched = Arc::downgrade(&receiver);
+        std::thread::Builder::new()
+            .name("e3-receiver-watchdog".into())
+            .spawn(move || watchdog_v1(&watched))
+            .map_err(err)?;
+        Ok(receiver)
+    }
+
+    pub(crate) fn run_stop_v1(&self) -> Arc<RunStopV1> {
+        Arc::clone(&self.run_stop)
     }
 
     /// The learner process's epoch (a 128-bit nonce, §6.1).
     pub(crate) fn epoch_v1(&self) -> &str {
         &self.epoch
+    }
+
+    /// Frames refused for a binding not issued on their session (A2).
+    pub(crate) fn refused_bindings_v1(&self) -> u64 {
+        self.refused_bindings.load(Ordering::Acquire)
     }
 
     pub(crate) fn set_hooks_v1(&self, hooks: ReceiverHooksV1) {
@@ -297,61 +502,184 @@ impl ReceiverV1 {
         self.changed.notify_all();
     }
 
-    /// Opens a session over `stream`: HELLO_L, then HELLO_A with this learner's own build.
+    fn journal_v1(&self, record: &Value) {
+        if let Err(error) = lock(&self.journal).append_v1(record) {
+            eprintln!("e3 receiver: journal: {error}");
+        }
+    }
+
+    fn live_sessions_v1(&self) -> Vec<Arc<PeerSessionV1>> {
+        let mut sessions = lock(&self.sessions);
+        sessions.retain(|session| session.strong_count() > 0);
+        sessions.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Opens a session over `stream` (§1, §4.9): its credits are carved from the budgets, then
+    /// HELLO_L, then HELLO_A with this learner's build, platform tuple and executable digest,
+    /// under the HELLO deadline.
     pub(crate) fn open_session_v1(
         self: &Arc<Self>,
         name: &str,
         workers: usize,
-        credit_bytes: u64,
         stream: CarrierStreamV1,
+        interrupt: Option<InterruptV1>,
     ) -> Result<Arc<PeerSessionV1>, String> {
-        // A refused session's guard ends its actor when this returns early.
         let (mut reader, mut writer, guard) = stream.into_parts_v1();
+        let carve = (
+            self.settings.session_wire_credit_bytes,
+            self.settings.session_decoded_credit_bytes,
+        );
+        {
+            let mut state = lock(&self.state);
+            if !state.wire.try_reserve_v1(carve.0) {
+                return Err(format!("peer {name}: the wire budget cannot back its credit"));
+            }
+            if !state.decoded.try_reserve_v1(carve.1) {
+                state.wire.release_v1(carve.0);
+                return Err(format!(
+                    "peer {name}: the decoded budget cannot back its credit"
+                ));
+            }
+        }
+        let peer = Arc::new(PeerSessionV1 {
+            name: name.into(),
+            id: self.next_session.fetch_add(1, Ordering::Relaxed),
+            holder: format!("peer-{name}"),
+            state: Mutex::new(PeerStateV1 {
+                carved: Some(carve),
+                io: Some(IoV1::Reading(Instant::now() + self.settings.deadline_v1(0))),
+                ..PeerStateV1::default()
+            }),
+            changed: Condvar::new(),
+            outbox: Mutex::new(OutboxV1::default()),
+            outbox_changed: Condvar::new(),
+            interrupt: Mutex::new(interrupt),
+            guard: Mutex::new(Some(guard)),
+        });
+        lock(&self.sessions).push(Arc::downgrade(&peer));
         let hello = FrameHeaderV1::HelloL {
             lineage: self.lineage.clone(),
             epoch: self.epoch.clone(),
             schema: FRAME_SCHEMA_V1.into(),
             accepted_build: self.build.clone(),
-            credit_bytes,
+            credit_bytes: carve.0,
+            decoded_credit_bytes: carve.1,
+            actor_limit_bytes: self.settings.actor_limit_bytes,
         };
-        write_frame_v1(&mut writer, &hello, &[]).map_err(|e| format!("peer {name}: {e}"))?;
-        writer.flush().map_err(err)?;
-        let answer = read_frame_v1(&mut reader, 0)
-            .map_err(|e| format!("peer {name}: {e}"))?
-            .ok_or_else(|| format!("peer {name} closed before HELLO_A"))?;
-        let FrameHeaderV1::HelloA {
-            build,
-            workers: actor_workers,
-            ..
-        } = answer.header
-        else {
-            return Err(format!("peer {name}: expected HELLO_A"));
+        let opened = (|| -> Result<usize, String> {
+            write_frame_v1(&mut writer, &hello, &[]).map_err(|e| e.to_string())?;
+            writer.flush().map_err(err)?;
+            let head = read_frame_head_v1(&mut reader, 0)
+                .map_err(|e| e.to_string())?
+                .ok_or("the actor closed before HELLO_A")?;
+            let FrameHeaderV1::HelloA {
+                build,
+                platform,
+                workers: actor_workers,
+                admission,
+            } = head.header_v1().clone()
+            else {
+                return Err("the actor's first frame is not HELLO_A".to_string());
+            };
+            self.journal_v1(&json!({"kind": "session_hello", "peer": name, "build": build,
+                "platform": platform, "workers": actor_workers, "admission": admission}));
+            ensure(
+                build == self.build
+                    && platform == self.platform
+                    && admission["executable_sha256"] == json!(self.build),
+                "an actor whose build, platform or executable is not the learner's",
+            )?;
+            let actor_workers = usize::try_from(actor_workers).map_err(err)?;
+            ensure(actor_workers >= 1, "an actor with no workers")?;
+            Ok(actor_workers)
+        })();
+        let actor_workers = match opened {
+            Ok(actor_workers) => actor_workers,
+            Err(error) => {
+                self.close_session_v1(&peer, &error);
+                return Err(format!("peer {name}: {error}"));
+            }
         };
-        ensure(
-            build == self.build,
-            &format!("peer {name}: an actor of another build is not admitted"),
-        )?;
-        let peer = Arc::new(PeerSessionV1 {
-            name: name.into(),
-            holder: format!("peer-{name}"),
-            workers: workers
-                .min(usize::try_from(actor_workers).map_err(err)?)
-                .max(1),
-            writer: Mutex::new(writer),
-            state: Mutex::new(PeerStateV1 {
-                alive: true,
-                ..PeerStateV1::default()
-            }),
-            changed: Condvar::new(),
-            guard: Mutex::new(Some(guard)),
-        });
+        {
+            let mut state = lock(&peer.state);
+            if let Some(end) = &state.end {
+                return Err(format!("peer {name}: {end}"));
+            }
+            state.io = None;
+            state.alive = true;
+            state.workers = workers.max(1).min(actor_workers);
+            state.actor_workers = actor_workers;
+        }
         let receiver = Arc::clone(self);
         let reading = Arc::clone(&peer);
         std::thread::Builder::new()
             .name(format!("e3-peer-{name}"))
             .spawn(move || receiver.read_loop_v1(&reading, &mut reader))
             .map_err(err)?;
+        let receiver = Arc::clone(self);
+        let writing = Arc::clone(&peer);
+        std::thread::Builder::new()
+            .name(format!("e3-writer-{name}"))
+            .spawn(move || receiver.write_loop_v1(&writing, &mut writer))
+            .map_err(err)?;
         Ok(peer)
+    }
+
+    /// The session's writer: each send is decided under the run stop lock and written outside
+    /// it, under a deadline (§4.11). BYE and RELEASE are sent after a stop too.
+    fn write_loop_v1(&self, peer: &Arc<PeerSessionV1>, writer: &mut Box<dyn Write + Send>) {
+        loop {
+            let header = {
+                let mut outbox = lock(&peer.outbox);
+                loop {
+                    if let Some(header) = outbox.frames.pop_front() {
+                        break Some(header);
+                    }
+                    if outbox.closing || !peer.alive_v1() {
+                        break None;
+                    }
+                    outbox = peer
+                        .outbox_changed
+                        .wait_timeout(outbox, Duration::from_millis(50))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            };
+            let Some(header) = header else {
+                return;
+            };
+            let always = matches!(
+                header,
+                FrameHeaderV1::Bye {} | FrameHeaderV1::Release { .. }
+            );
+            if !always {
+                let run = self.run_stop.shared_v1();
+                if run.is_some() {
+                    continue;
+                }
+            }
+            lock(&peer.state).io = Some(IoV1::Writing(
+                Instant::now() + self.settings.deadline_v1(0),
+            ));
+            let written = write_frame_v1(writer, &header, &[])
+                .map_err(|e| e.to_string())
+                .and_then(|()| writer.flush().map_err(err));
+            lock(&peer.state).io = None;
+            if let Err(error) = written {
+                self.end_session_v1(peer, format!("write failed: {error}"));
+                return;
+            }
+            if matches!(header, FrameHeaderV1::Bye {}) {
+                return;
+            }
+        }
+    }
+
+    fn send_v1(&self, peer: &PeerSessionV1, header: FrameHeaderV1) {
+        if let Err(error) = peer.queue_v1(header, self.settings.outbox_frames) {
+            peer.interrupt_v1();
+            eprintln!("e3 receiver: {error}");
+        }
     }
 
     fn read_loop_v1(
@@ -360,117 +688,180 @@ impl ReceiverV1 {
         reader: &mut Box<dyn Read + Send>,
     ) {
         let end = loop {
-            let frame = match read_frame_v1(reader, self.settings.record_bound_bytes) {
-                Ok(Some(frame)) => frame,
+            // The next frame may be long in coming; once its first byte arrives, the rest of
+            // its header and its body read under deadlines.
+            let mut first = [0u8; 1];
+            match reader.read(&mut first) {
+                Ok(0) => break "the actor closed its stream".to_string(),
+                Ok(_) => {}
+                Err(error) => break format!("read failed: {error}"),
+            }
+            if !peer.alive_v1() {
+                break "the session closed".to_string();
+            }
+            lock(&peer.state).io = Some(IoV1::Reading(
+                Instant::now() + self.settings.deadline_v1(0),
+            ));
+            let mut chained = (&first[..]).chain(&mut *reader);
+            let head = match read_frame_head_v1(&mut chained, self.settings.record_bound_bytes) {
+                Ok(Some(head)) => head,
                 Ok(None) => break "the actor closed its stream".to_string(),
                 Err(error) => break error.to_string(),
             };
-            if let Err(error) = self.admit_v1(peer, frame) {
+            if let Err(error) = self.admit_v1(peer, head, &mut chained) {
                 break error;
             }
+            lock(&peer.state).io = None;
         };
-        self.end_session_v1(peer, end);
+        self.close_session_v1(peer, &end);
     }
 
-    /// A session that ended loses its leases at once: they are reissued (§7.6, actor lost).
+    /// Closes a session (S1) and interrupts its stream.
+    fn close_session_v1(&self, peer: &Arc<PeerSessionV1>, reason: &str) {
+        self.end_session_v1(peer, reason.to_string());
+        peer.interrupt_v1();
+    }
+
+    /// Ends a session (S1): nothing of it is admitted after this, its partial frame is retired,
+    /// its unused grants give their reservations back, its live leases expire so their slots
+    /// are reissued locally, and its admitted complete frames are still judged (§4.4).
     fn end_session_v1(&self, peer: &Arc<PeerSessionV1>, end: String) {
-        let outstanding = {
+        let (partial, grants, carve) = {
             let mut state = lock(&peer.state);
+            if state.end.is_some() {
+                return;
+            }
             state.alive = false;
-            state.end.get_or_insert(end);
-            std::mem::take(&mut state.outstanding)
+            state.end = Some(end);
+            state.outstanding.clear();
+            state.io = None;
+            let granted: Vec<u64> = std::mem::take(&mut state.granted).into_iter().collect();
+            let mut grants = Vec::new();
+            for transmission in granted {
+                if let Some(IdStateV1::Granted { reservation, .. }) =
+                    state.ids.get_mut(&transmission)
+                {
+                    grants.extend(reservation.take());
+                }
+            }
+            let partial = state.partial.take();
+            // The carve returns now if no in-credit body is in flight, else with the last one.
+            let carve = if state.wire_used == 0 && state.decoded_used == 0 {
+                state.carved.take()
+            } else {
+                None
+            };
+            (partial, grants, carve)
         };
+        if let Some(partial) = partial {
+            drop(partial.ticket);
+            if let Some(reservation) = partial.reservation {
+                self.release_v1(peer, reservation);
+            }
+        }
+        for reservation in grants {
+            self.release_v1(peer, reservation);
+        }
+        if let Some(carve) = carve {
+            self.return_carve_v1(carve);
+        }
+        {
+            let mut outbox = lock(&peer.outbox);
+            outbox.closing = true;
+            peer.outbox_changed.notify_all();
+        }
         peer.changed.notify_all();
-        let batches: Vec<_> = lock(&self.state).batches.values().cloned().collect();
-        for batch in batches {
+        let live: Vec<Arc<RemoteBatchV1>> = lock(&self.state)
+            .batches
+            .values()
+            .filter_map(|routable| match routable {
+                RoutableV1::Live(batch) => Some(Arc::clone(batch)),
+                RoutableV1::Retained(_) => None,
+            })
+            .collect();
+        for batch in live {
             batch
                 .committer
                 .with_table_v1(|table| table.expire_holder_v1(&peer.holder, Instant::now()));
         }
-        drop(outstanding);
+        lock(&self.state)
+            .pending_rts
+            .retain(|pending| pending.peer.id != peer.id);
         self.changed.notify_all();
     }
 
-    fn batch_v1(&self, batch: u64) -> Option<Arc<RemoteBatchV1>> {
-        lock(&self.state).batches.get(&batch).cloned()
+    fn return_carve_v1(&self, (wire, decoded): (u64, u64)) {
+        let mut state = lock(&self.state);
+        state.wire.release_v1(wire);
+        state.decoded.release_v1(decoded);
+        drop(state);
+        self.grant_waiting_v1();
     }
 
-    /// Transport admission of a record identity (§7.2 item 2). `Ok(None)` refuses the frame at
-    /// the transport (wrong lineage, epoch, build or schema, or a batch that is not routable);
-    /// an error, a record that does not match its lease binding, also ejects the session.
-    fn admit_identity_v1(
+    fn routable_v1(&self, batch: u64) -> Option<RoutableV1> {
+        lock(&self.state)
+            .batches
+            .get(&batch)
+            .map(|routable| match routable {
+                RoutableV1::Live(live) => RoutableV1::Live(Arc::clone(live)),
+                RoutableV1::Retained(retained) => RoutableV1::Retained(Arc::clone(retained)),
+            })
+    }
+
+    fn durable_key_v1(&self, (batch, slot, _): KeyV1) -> bool {
+        self.routable_v1(batch)
+            .is_some_and(|routable| durable_v1(&routable, slot))
+    }
+
+    /// Steps 6 and 7 (A1; revision 9 §4.3): waits for a live batch's gate, with no read
+    /// deadline and cancelled if the session closes, then registers and admits the frame in one
+    /// operation under the gate's lock and the session's lock. `admit` checks that the session
+    /// is open and moves the frame's id. A retained batch has no gate.
+    fn admit_at_gate_v1(
         &self,
-        identity: &RecordIdentityV1,
-    ) -> Result<Option<Arc<RemoteBatchV1>>, String> {
-        let Some(batch) = self.batch_v1(identity.batch) else {
-            return Ok(None);
-        };
-        if identity.lineage != self.lineage
-            || identity.epoch != self.epoch
-            || identity.actor_build != self.build
-            || identity.schema != batch.schema
-        {
-            return Ok(None);
+        peer: &PeerSessionV1,
+        routable: &RoutableV1,
+        admit: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<Option<GateTicketV1>, String> {
+        lock(&peer.state).io = None;
+        match routable {
+            RoutableV1::Live(live) => {
+                let open = || peer.alive_v1();
+                live.committer.register_with_v1(&open, admit).map(Some)
+            }
+            RoutableV1::Retained(_) => admit().map(|()| None),
         }
-        ensure(
-            identity.behavior_sha256 == batch.behavior_sha256
-                && (identity.slot as usize) < batch.episodes.len(),
-            "a record that does not match its lease binding",
-        )?;
-        Ok(Some(batch))
     }
 
-    fn admit_v1(self: &Arc<Self>, peer: &Arc<PeerSessionV1>, frame: FrameV1) -> Result<(), String> {
-        // An ejected session's later frames never reach ingest.
-        ensure(peer.alive_v1(), "the session was ejected")?;
-        match frame.header {
+    /// Admits one frame (§4.3), reading its body if it has one. An error closes the session.
+    fn admit_v1(
+        self: &Arc<Self>,
+        peer: &Arc<PeerSessionV1>,
+        head: FrameHeadV1,
+        reader: &mut impl Read,
+    ) -> Result<(), String> {
+        if !matches!(head.header_v1(), FrameHeaderV1::Record { .. }) {
+            ensure(
+                head.body_length_v1() == 0,
+                "a body on a frame that carries none",
+            )?;
+        }
+        match head.header_v1().clone() {
             FrameHeaderV1::VersionAck { behavior_sha256 } => {
                 lock(&peer.state).acked = Some(behavior_sha256);
                 peer.changed.notify_all();
                 Ok(())
             }
-            FrameHeaderV1::Rts { identity } => match self.admit_identity_v1(&identity)? {
-                Some(batch) => self.grant_or_hold_v1(peer, &batch, identity),
-                None => Ok(()),
-            },
-            FrameHeaderV1::Record { identity, ledger } => {
-                let Some(batch) = self.admit_identity_v1(&identity)? else {
-                    return Ok(());
-                };
-                let key = (identity.batch, identity.slot, identity.generation);
-                let reservation = lock(&self.state)
-                    .grants
-                    .remove(&key)
-                    .unwrap_or(ReservationV1::None);
-                if !payload_digest_matches_v1(&identity, &frame.body) {
-                    // A wire-digest refusal: dropped at the transport, and the slot re-leased.
-                    self.release_v1(reservation);
-                    self.drop_lease_v1(peer, &batch, key);
-                    return Ok(());
-                }
-                let job = RecordJobV1 {
-                    peer: Arc::clone(peer),
-                    batch: Arc::clone(&batch),
-                    identity,
-                    ledger,
-                    body: Arc::new(frame.body),
-                    reservation,
-                };
-                let Some(job) = self.enqueue_v1(job) else {
-                    return Ok(());
-                };
-                // The compare-only path (§7.2 item 4), judged inline.
-                let reservation = job.reservation;
-                let judged = self.judge_v1(&job);
-                self.release_v1(reservation);
-                if let Err(error) = judged {
-                    eprintln!(
-                        "e3 receiver: a late record from {} refused: {error}",
-                        peer.name
-                    );
-                }
-                Ok(())
-            }
+            FrameHeaderV1::Progress { .. } => Ok(()),
+            FrameHeaderV1::Rts {
+                identity,
+                transmission,
+            } => self.admit_rts_v1(peer, identity, transmission),
+            FrameHeaderV1::Record {
+                identity,
+                ledger,
+                transmission,
+            } => self.admit_record_v1(peer, identity, ledger, transmission, head, reader),
             FrameHeaderV1::Fail {
                 epoch,
                 batch,
@@ -478,198 +869,628 @@ impl ReceiverV1 {
                 generation,
                 ledger,
                 reason,
-            } => {
-                let Some(remote) = self.batch_v1(batch).filter(|_| epoch == self.epoch) else {
-                    return Ok(());
-                };
-                ensure(
-                    (slot as usize) < remote.episodes.len(),
-                    "a FAIL that does not match its lease binding",
-                )?;
-                let entries = parse_ledger_v1(&ledger)?;
-                let submission = SubmissionV1 {
-                    slot: slot as usize,
-                    generation,
-                    source: SubmissionSourceV1::Remote {
-                        host: peer.name.clone(),
-                    },
-                    kind: SubmissionKindV1::Fail {
-                        ledger_sha256: ledger_sha256_v1(&entries)?,
-                        reason,
-                    },
-                };
-                let outcome = remote
-                    .committer
-                    .submit_v1(&submission, None, None, entries)?;
-                peer.forget_v1((batch, slot, generation));
-                self.note_decision_v1(&remote, outcome.decision);
-                Ok(())
-            }
+            } => self.admit_fail_v1(peer, &epoch, (batch, slot, generation), ledger, reason),
             FrameHeaderV1::Refuse {
+                epoch,
                 batch,
                 slot,
                 generation,
                 ..
             } => {
-                if let Some(remote) = self.batch_v1(batch) {
-                    self.drop_lease_v1(peer, &remote, (batch, slot, generation));
+                let key = (batch, slot, generation);
+                self.issued_v1(peer, key, &epoch)?;
+                peer.forget_v1(key);
+                if let Some(RoutableV1::Live(live)) = self.routable_v1(batch) {
+                    end_lease_if_current_v1(&live, slot as usize, generation);
                 }
                 Ok(())
             }
-            FrameHeaderV1::Progress { .. } => Ok(()),
             other => Err(format!("a learner does not accept {}", other.kind_v1())),
         }
     }
 
-    /// Ends `peer`'s lease at once so the slot is reissued.
-    fn drop_lease_v1(&self, peer: &PeerSessionV1, batch: &RemoteBatchV1, key: (u64, u64, u64)) {
-        peer.forget_v1(key);
-        batch
-            .committer
-            .with_table_v1(|table| table.expire_lease_v1(key.1 as usize, key.2, Instant::now()));
-        self.changed.notify_all();
-    }
-
-    fn note_decision_v1(&self, batch: &RemoteBatchV1, decision: IngestDecisionV1) {
-        match decision {
-            IngestDecisionV1::FailBatch { reason }
-            | IngestDecisionV1::StopBeforeComplete { reason }
-            | IngestDecisionV1::HaltCommitted { reason } => batch.fail_v1(reason),
-            _ => {}
+    /// A2: a binding is valid only on the session that issued it. Another session's binding,
+    /// or another epoch's, is refused and counted, never judged, and closes the session.
+    fn issued_v1(&self, peer: &PeerSessionV1, key: KeyV1, epoch: &str) -> Result<(), String> {
+        if epoch == self.epoch && lock(&peer.state).issued.contains(&key) {
+            return Ok(());
         }
-        self.changed.notify_all();
+        self.refused_bindings.fetch_add(1, Ordering::AcqRel);
+        self.journal_v1(&json!({"kind": "binding_refused", "peer": peer.name,
+            "batch": key.0, "slot": key.1, "generation": key.2, "epoch": epoch}));
+        Err("a binding not issued on this session".into())
     }
 
-    fn is_gap_v1(batch: &RemoteBatchV1, slot: u64) -> bool {
-        batch.committer.with_table_v1(|table| table.gap_v1()) == Some(slot as usize)
+    /// The binding checks a RECORD or RTS passes, in stream order (§4.3): a binding issued on
+    /// this session (A2), lineage and build, the behavior digest, the schema, the slot and the
+    /// record bound.
+    fn bind_v1(
+        &self,
+        peer: &PeerSessionV1,
+        identity: &RecordIdentityV1,
+    ) -> Result<RoutableV1, String> {
+        let key = (identity.batch, identity.slot, identity.generation);
+        self.issued_v1(peer, key, &identity.epoch)?;
+        ensure(
+            identity.lineage == self.lineage && identity.actor_build == self.build,
+            "a record from another lineage or build",
+        )?;
+        let routable = self
+            .routable_v1(identity.batch)
+            .ok_or("a record for a batch that is not routable")?;
+        let (behavior, schema, slots) = match &routable {
+            RoutableV1::Live(live) => (
+                live.behavior_sha256.clone(),
+                live.schema.clone(),
+                live.episodes.len(),
+            ),
+            RoutableV1::Retained(retained) => (
+                retained.retained.behavior_sha256.clone(),
+                retained.schema.clone(),
+                retained.episodes.len(),
+            ),
+        };
+        ensure(
+            identity.behavior_sha256 == behavior
+                && identity.schema == schema
+                && (identity.slot as usize) < slots,
+            "a record that does not match its lease binding",
+        )?;
+        ensure(
+            identity.decoded_length <= self.settings.record_bound_bytes
+                && identity.wire_length <= self.settings.record_bound_bytes,
+            "a record above the record bound",
+        )?;
+        Ok(routable)
     }
 
-    /// RTS (§8.1-§8.2): the gap's RTS is granted at once from the gap reserve; an ordinary RTS
-    /// when the decoded budget allows, otherwise it waits in arrival order.
-    fn grant_or_hold_v1(
+    fn admit_rts_v1(
         &self,
         peer: &Arc<PeerSessionV1>,
-        batch: &Arc<RemoteBatchV1>,
         identity: RecordIdentityV1,
+        transmission: u64,
     ) -> Result<(), String> {
-        let key = (identity.batch, identity.slot, identity.generation);
-        let reservation = {
-            let mut state = lock(&self.state);
-            let gap = Self::is_gap_v1(batch, identity.slot);
-            if gap && state.budget.try_reserve_gap_v1(identity.decoded_length) {
-                Some(ReservationV1::Gap)
-            } else if state.pending_rts.is_empty()
-                && !state.hooks.hold_ordinary_grants
-                && state.budget.try_reserve_v1(identity.decoded_length)
-            {
-                Some(ReservationV1::Ordinary(identity.decoded_length))
-            } else {
-                state.pending_rts.push_back((
-                    Arc::clone(peer),
-                    Arc::clone(batch),
-                    identity.clone(),
-                ));
-                None
+        let routable = self.bind_v1(peer, &identity)?;
+        {
+            let mut state = lock(&peer.state);
+            ensure(!state.ids.contains_key(&transmission), "a repeated RTS")?;
+            ensure(
+                state.ids.len() < self.settings.id_history_limit,
+                "the session's id history limit",
+            )?;
+            ensure(
+                state.awaiting_grant < 2 * state.actor_workers,
+                "the RTS allowance is full",
+            )?;
+            state.awaiting_grant += 1;
+            state
+                .ids
+                .insert(transmission, IdStateV1::AwaitingGrant(identity.clone()));
+        }
+        if durable_v1(&routable, identity.slot) {
+            // A durable slot needs no memory: its GRANT goes at once (§4.9).
+            self.grant_v1(peer, transmission, None);
+            return Ok(());
+        }
+        let RoutableV1::Live(batch) = routable else {
+            return Err("a retained batch is always durable".into());
+        };
+        lock(&self.state).pending_rts.push_back(PendingRtsV1 {
+            peer: Arc::clone(peer),
+            batch,
+            identity,
+            transmission,
+        });
+        self.grant_waiting_v1();
+        Ok(())
+    }
+
+    /// Moves `transmission` from awaiting GRANT to granted, holding `reservation`, and sends
+    /// its GRANT. An id no longer awaiting, or a closed session, gives the reservation back.
+    fn grant_v1(&self, peer: &PeerSessionV1, transmission: u64, reservation: Option<ReservationV1>) {
+        let granted = {
+            let mut state = lock(&peer.state);
+            let identity = match state.ids.get(&transmission) {
+                Some(IdStateV1::AwaitingGrant(identity)) if state.alive => Some(identity.clone()),
+                _ => None,
+            };
+            match identity {
+                Some(identity) => {
+                    state.awaiting_grant = state.awaiting_grant.saturating_sub(1);
+                    state.granted.insert(transmission);
+                    let key = (identity.batch, identity.slot, identity.generation);
+                    state.ids.insert(
+                        transmission,
+                        IdStateV1::Granted {
+                            identity,
+                            reservation,
+                            due: Instant::now() + self.lease_term,
+                        },
+                    );
+                    Ok(key)
+                }
+                None => Err(reservation),
             }
         };
-        if let Some(reservation) = reservation {
-            lock(&self.state).grants.insert(key, reservation);
-            peer.send_v1(&FrameHeaderV1::Grant {
-                batch: key.0,
-                slot: key.1,
-                generation: key.2,
-            })?;
+        match granted {
+            Ok((batch, slot, generation)) => self.send_v1(
+                peer,
+                FrameHeaderV1::Grant {
+                    batch,
+                    slot,
+                    generation,
+                    transmission,
+                },
+            ),
+            Err(Some(reservation)) => self.release_v1(peer, reservation),
+            Err(None) => {}
+        }
+    }
+
+    /// Grants waiting RTSs: the gap's first, from the GRANT reserve, then ordinary ones in
+    /// order while the budgets allow (§8.2; §4.9, §4.10).
+    fn grant_waiting_v1(&self) {
+        loop {
+            let picked = {
+                let mut guard = lock(&self.state);
+                let state = &mut *guard;
+                state.pending_rts.retain(|pending| pending.peer.alive_v1());
+                let gap = state
+                    .pending_rts
+                    .iter()
+                    .position(|pending| is_gap_v1(&pending.batch, pending.identity.slot));
+                let gap = gap.filter(|&position| {
+                    let (wire, decoded) = {
+                        let identity = &state.pending_rts[position].identity;
+                        (identity.wire_length, identity.decoded_length)
+                    };
+                    if !state.wire.try_reserve_gap_v1(wire) {
+                        return false;
+                    }
+                    if state.decoded.try_reserve_gap_v1(decoded) {
+                        return true;
+                    }
+                    state.wire.release_gap_v1();
+                    false
+                });
+                let pick = match gap {
+                    Some(position) => Some((position, ReservationV1::GapGrant)),
+                    None if state.hooks.hold_ordinary_grants => None,
+                    None => match state.pending_rts.front() {
+                        Some(front) => {
+                            let (wire, decoded) =
+                                (front.identity.wire_length, front.identity.decoded_length);
+                            if state.wire.try_reserve_v1(wire) {
+                                if state.decoded.try_reserve_v1(decoded) {
+                                    Some((0, ReservationV1::Granted { wire, decoded }))
+                                } else {
+                                    state.wire.release_v1(wire);
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    },
+                };
+                pick.and_then(|(position, reservation)| {
+                    state
+                        .pending_rts
+                        .remove(position)
+                        .map(|pending| (pending, reservation))
+                })
+            };
+            let Some((pending, reservation)) = picked else {
+                return;
+            };
+            self.grant_v1(&pending.peer, pending.transmission, Some(reservation));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_record_v1(
+        self: &Arc<Self>,
+        peer: &Arc<PeerSessionV1>,
+        identity: RecordIdentityV1,
+        ledger: Vec<Value>,
+        transmission: u64,
+        head: FrameHeadV1,
+        reader: &mut impl Read,
+    ) -> Result<(), String> {
+        let routable = self.bind_v1(peer, &identity)?;
+        let body_length = head.body_length_v1();
+        ensure(
+            body_length == identity.wire_length,
+            "a body whose length differs from its identity",
+        )?;
+        let key = (identity.batch, identity.slot, identity.generation);
+        let slot = identity.slot as usize;
+        // The header's retry identity, against the schedule (§4.3).
+        let entries = parse_ledger_v1(&ledger)?;
+        match &routable {
+            RoutableV1::Live(live) => {
+                verify_retry_identity_v1(&live.episodes[slot], slot, &entries, live.tolerance)?
+            }
+            RoutableV1::Retained(retained) => verify_retry_identity_v1(
+                &retained.episodes[slot],
+                slot,
+                &entries,
+                retained.tolerance,
+            )?,
+        }
+        ensure(
+            ledger_sha256_v1(&entries)? == identity.ledger_sha256
+                && entries.len() == identity.attempt as usize,
+            "the record's ledger does not match its identity",
+        )?;
+        // The id's state (§2), checked before registration.
+        let cached = {
+            let state = lock(&peer.state);
+            match state.ids.get(&transmission) {
+                None => {
+                    ensure(
+                        state.ids.len() < self.settings.id_history_limit,
+                        "the session's id history limit",
+                    )?;
+                    None
+                }
+                Some(IdStateV1::Granted {
+                    identity: granted, ..
+                }) => {
+                    ensure(
+                        *granted == identity,
+                        "a granted body that differs from its RTS",
+                    )?;
+                    None
+                }
+                Some(IdStateV1::Answered { key: answered, ack }) => {
+                    ensure(*answered == key, "a second body naming another binding")?;
+                    Some(*ack)
+                }
+                Some(_) => return Err("a body its id's state does not admit".into()),
+            }
+        };
+        // Steps 6 and 7 (§4.3): wait for the gate, then register and admit in one operation
+        // under the gate's lock and the session's lock. A first body's id becomes admitted,
+        // taking its grant's reservation; a second body's id stays answered.
+        let mut granted: Option<Option<ReservationV1>> = None;
+        let mut admit = || -> Result<(), String> {
+            let mut state = lock(&peer.state);
+            ensure(state.alive, "the session closed")?;
+            if cached.is_none() {
+                granted = match state.ids.get_mut(&transmission) {
+                    Some(IdStateV1::Granted { reservation, .. }) => Some(reservation.take()),
+                    None => None,
+                    Some(_) => return Err("a body its id's state does not admit".into()),
+                };
+                state.granted.remove(&transmission);
+                state.ids.insert(transmission, IdStateV1::Admitted(key));
+            }
+            Ok(())
+        };
+        let ticket = self.admit_at_gate_v1(peer, &routable, &mut admit)?;
+        let durable = durable_v1(&routable, identity.slot);
+        if let Some(ack) = cached {
+            ensure(durable, "a second body on a slot that is not durable")?;
+            let frame = DurableFrameV1 {
+                identity,
+                transmission,
+                entries,
+                body_length,
+                ticket,
+                cached: Some(ack),
+            };
+            return self.judge_durable_v1(peer, &routable, frame, reader);
+        }
+        if durable {
+            if let Some(Some(reservation)) = granted {
+                self.release_v1(peer, reservation);
+            }
+            let frame = DurableFrameV1 {
+                identity,
+                transmission,
+                entries,
+                body_length,
+                ticket,
+                cached: None,
+            };
+            return self.judge_durable_v1(peer, &routable, frame, reader);
+        }
+        let RoutableV1::Live(batch) = routable else {
+            return Err("a retained batch is always durable".into());
+        };
+        let reservation = match granted {
+            Some(Some(reservation)) => reservation,
+            Some(None) => return Err("a granted body with no reservation for a live slot".into()),
+            None => self.charge_credit_v1(peer, &identity)?,
+        };
+        {
+            let mut state = lock(&peer.state);
+            state.partial = Some(PartialFrameV1 {
+                ticket,
+                reservation: Some(reservation),
+                key,
+            });
+            state.io = Some(IoV1::Reading(
+                Instant::now() + self.settings.deadline_v1(body_length),
+            ));
+        }
+        let wire = Arc::new(read_frame_body_v1(reader, head).map_err(|e| e.to_string())?);
+        let Some(partial) = lock(&peer.state).partial.take() else {
+            return Err("the session closed while its body was read".into());
+        };
+        // The canonical bytes and their digest (§2): a mismatch is a corrupt frame (S1).
+        let canonical = canonical_v1(batch.envelope, &wire, identity.decoded_length).and_then(
+            |canonical| {
+                ensure(
+                    sha256_hex_v1(&canonical) == identity.payload_sha256,
+                    "a body whose canonical bytes do not match its digest",
+                )?;
+                Ok(canonical)
+            },
+        );
+        let canonical = match canonical {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                drop(partial.ticket);
+                if let Some(reservation) = partial.reservation {
+                    self.release_v1(peer, reservation);
+                }
+                return Err(error);
+            }
+        };
+        drop(wire);
+        let job = Arc::new(RecordJobV1 {
+            peer: Arc::clone(peer),
+            batch,
+            identity,
+            transmission,
+            entries,
+            canonical,
+            reservation: Mutex::new(partial.reservation),
+            ticket: Mutex::new(partial.ticket),
+            claimed: AtomicBool::new(false),
+            holders: AtomicUsize::new(1),
+            outcome: Mutex::new(None),
+        });
+        if let Some(job) = self.enqueue_v1(job) {
+            self.judge_v1(&job, false);
         }
         Ok(())
     }
 
-    /// Grants waiting RTSs, in order, while the budget allows.
-    fn grant_waiting_v1(&self) {
-        loop {
-            let granted = {
-                let mut guard = lock(&self.state);
-                // Disjoint borrows of the waiting requests and the budget.
-                let state = &mut *guard;
-                // The gap's RTS goes ahead of every waiting request, from the gap reserve, even
-                // when it arrived before its slot became the gap (§8.2).
-                let gap = state
-                    .pending_rts
-                    .iter()
-                    .position(|(_, batch, identity)| Self::is_gap_v1(batch, identity.slot));
-                let gap = gap.filter(|&position| {
-                    let bytes = state.pending_rts[position].2.decoded_length;
-                    state.budget.try_reserve_gap_v1(bytes)
-                });
-                if let Some(position) = gap {
-                    let (peer, _, identity) =
-                        state.pending_rts.remove(position).expect("found above");
-                    let key = (identity.batch, identity.slot, identity.generation);
-                    state.grants.insert(key, ReservationV1::Gap);
-                    Some((peer, key))
-                } else if state.hooks.hold_ordinary_grants {
-                    None
-                } else {
-                    match state.pending_rts.front() {
-                        Some((_, _, identity))
-                            if state.budget.try_reserve_v1(identity.decoded_length) =>
-                        {
-                            let bytes = identity.decoded_length;
-                            let (peer, _, identity) =
-                                state.pending_rts.pop_front().expect("checked above");
-                            let key = (identity.batch, identity.slot, identity.generation);
-                            state.grants.insert(key, ReservationV1::Ordinary(bytes));
-                            Some((peer, key))
-                        }
-                        _ => None,
-                    }
-                }
-            };
-            let Some(granted) = granted else {
-                return;
-            };
-            let (peer, key) = granted;
-            let _ = peer.send_v1(&FrameHeaderV1::Grant {
-                batch: key.0,
-                slot: key.1,
-                generation: key.2,
-            });
-        }
+    /// Charges a body with an unused id to the session's credit (§4.9); a body that does not
+    /// fit closes the session (S1), before anything is allocated.
+    fn charge_credit_v1(
+        &self,
+        peer: &PeerSessionV1,
+        identity: &RecordIdentityV1,
+    ) -> Result<ReservationV1, String> {
+        let mut state = lock(&peer.state);
+        let (wire, decoded) = (identity.wire_length, identity.decoded_length);
+        let (wire_credit, decoded_credit) = state.carved.unwrap_or((0, 0));
+        ensure(
+            state.wire_used + wire <= wire_credit && state.decoded_used + decoded <= decoded_credit,
+            "a body bound to neither a grant nor the session's credit",
+        )?;
+        state.wire_used += wire;
+        state.decoded_used += decoded;
+        Ok(ReservationV1::InCredit { wire, decoded })
     }
 
-    fn release_v1(&self, reservation: ReservationV1) {
-        {
-            let mut state = lock(&self.state);
-            match reservation {
-                ReservationV1::None => {}
-                ReservationV1::Ordinary(bytes) => state.budget.release_v1(bytes),
-                ReservationV1::Gap => state.budget.release_gap_v1(),
+    fn release_v1(&self, peer: &PeerSessionV1, reservation: ReservationV1) {
+        match reservation {
+            ReservationV1::InCredit { wire, decoded } => {
+                let carve = {
+                    let mut state = lock(&peer.state);
+                    state.wire_used = state.wire_used.saturating_sub(wire);
+                    state.decoded_used = state.decoded_used.saturating_sub(decoded);
+                    // A closed session's carve returns with its last in-credit body (§4.9).
+                    if state.end.is_some() && state.wire_used == 0 && state.decoded_used == 0 {
+                        state.carved.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(carve) = carve {
+                    self.return_carve_v1(carve);
+                }
+            }
+            ReservationV1::Granted { wire, decoded } => {
+                let mut state = lock(&self.state);
+                state.wire.release_v1(wire);
+                state.decoded.release_v1(decoded);
+            }
+            ReservationV1::GapGrant => {
+                let mut state = lock(&self.state);
+                state.wire.release_gap_v1();
+                state.decoded.release_gap_v1();
             }
         }
         self.grant_waiting_v1();
         self.changed.notify_all();
     }
 
-    /// The batch's collection call has returned: later records are judged inline, then the
-    /// pumps and verify workers stop once the queued records are judged. Both flags change
-    /// under the receiver's lock, so no record is left queued after its workers end.
-    pub(crate) fn close_batch_v1(&self, batch: &RemoteBatchV1) {
-        {
-            let _state = lock(&self.state);
-            batch.workers_running.store(false, Ordering::Release);
-            batch.done.store(true, Ordering::Release);
+    /// Judges a durable slot's body on its streamed bytes, in constant memory (§4.3).
+    fn judge_durable_v1(
+        &self,
+        peer: &Arc<PeerSessionV1>,
+        routable: &RoutableV1,
+        frame: DurableFrameV1,
+        reader: &mut impl Read,
+    ) -> Result<(), String> {
+        let DurableFrameV1 {
+            identity,
+            transmission,
+            entries,
+            body_length,
+            ticket,
+            cached,
+        } = frame;
+        lock(&peer.state).io = Some(IoV1::Reading(
+            Instant::now() + self.settings.deadline_v1(body_length),
+        ));
+        let digest = stream_canonical_digest_v1(
+            reader,
+            body_length,
+            routable.envelope_v1(),
+            identity.decoded_length,
+        )?;
+        ensure(
+            digest == identity.payload_sha256,
+            "a body whose canonical bytes do not match its digest",
+        )?;
+        let submission = submission_v1(peer, &identity);
+        let key = (identity.batch, identity.slot, identity.generation);
+        let decision = match routable {
+            RoutableV1::Live(live) => {
+                match live.committer.submit_v1(&submission, None, None, entries) {
+                    Ok(outcome) => outcome.decision,
+                    Err(error) => {
+                        self.journal_v1(&json!({"kind": "local_error", "batch": key.0,
+                            "slot": key.1, "generation": key.2, "reason": error}));
+                        IngestDecisionV1::EvidenceOnly
+                    }
+                }
+            }
+            RoutableV1::Retained(retained) => {
+                let decision = retained.retained.judge_v1(&submission);
+                if let IngestDecisionV1::HaltCommitted { reason } = &decision {
+                    self.halt_committed_v1(identity.batch, reason, &submission);
+                }
+                decision
+            }
+        };
+        drop(ticket);
+        match cached {
+            None => self.outcome_v1(peer, transmission, key, acked_v1(&decision)),
+            // A second body (§2): identical gets the cached outcome, with no credit; a
+            // conflict was applied by its judgment, and nothing more is sent.
+            Some(ack) => {
+                if decision == IngestDecisionV1::AlreadyCommitted {
+                    self.send_outcome_v1(peer, transmission, key, ack);
+                }
+            }
         }
-        self.changed.notify_all();
+        Ok(())
     }
 
-    /// Queues `job` for the batch's verify workers, or hands it back when they have ended.
-    fn enqueue_v1(&self, job: RecordJobV1) -> Option<RecordJobV1> {
+    /// A conflict against a committed batch halts the run, with the implicated range (§7.4).
+    fn halt_committed_v1(&self, batch: u64, reason: &str, submission: &SubmissionV1) {
+        let through = lock(&self.state)
+            .batches
+            .keys()
+            .max()
+            .copied()
+            .unwrap_or(batch);
+        self.run_stop.stop_v1(reason);
+        self.journal_v1(&json!({"kind": "run_halted", "batch": batch, "slot": submission.slot,
+            "reason": reason, "source": format!("{:?}", submission.source),
+            "implicated": {"from": batch, "through": through}}));
+    }
+
+    /// Decides an id's one outcome (§2) and sends it.
+    fn outcome_v1(&self, peer: &PeerSessionV1, transmission: u64, key: KeyV1, ack: bool) {
+        {
+            let mut state = lock(&peer.state);
+            state
+                .ids
+                .insert(transmission, IdStateV1::Answered { key, ack });
+            state.outstanding.remove(&key);
+        }
+        peer.changed.notify_all();
+        self.send_outcome_v1(peer, transmission, key, ack);
+    }
+
+    fn send_outcome_v1(&self, peer: &PeerSessionV1, transmission: u64, key: KeyV1, ack: bool) {
+        let (batch, slot, generation) = key;
+        let header = if ack {
+            FrameHeaderV1::Ack {
+                batch,
+                slot,
+                generation,
+                transmission,
+            }
+        } else {
+            FrameHeaderV1::Release {
+                batch,
+                slot,
+                generation,
+                transmission,
+            }
+        };
+        self.send_v1(peer, header);
+    }
+
+    fn admit_fail_v1(
+        &self,
+        peer: &Arc<PeerSessionV1>,
+        epoch: &str,
+        key: KeyV1,
+        ledger: Vec<Value>,
+        reason: String,
+    ) -> Result<(), String> {
+        self.issued_v1(peer, key, epoch)?;
+        let (batch, slot, generation) = key;
+        let slot = usize::try_from(slot).map_err(err)?;
+        let entries = parse_ledger_v1(&ledger)?;
+        let submission = SubmissionV1 {
+            slot,
+            generation,
+            source: SubmissionSourceV1::Remote {
+                host: peer.name.clone(),
+            },
+            kind: SubmissionKindV1::Fail {
+                ledger_sha256: ledger_sha256_v1(&entries)?,
+                reason,
+            },
+        };
+        let routable = self
+            .routable_v1(batch)
+            .ok_or("a FAIL for a batch that is not routable")?;
+        if let RoutableV1::Live(live) = &routable {
+            ensure(
+                slot < live.episodes.len(),
+                "a FAIL outside its lease binding",
+            )?;
+            verify_fail_retries_v1(&live.episodes[slot], slot, &entries, live.tolerance)?;
+        }
+        let mut admit = || ensure(peer.alive_v1(), "the session closed");
+        let ticket = self.admit_at_gate_v1(peer, &routable, &mut admit)?;
+        match routable {
+            RoutableV1::Live(live) => {
+                let outcome = live.committer.submit_v1(&submission, None, None, entries);
+                drop(ticket);
+                peer.forget_v1(key);
+                if let Ok(outcome) = outcome {
+                    if matches!(outcome.decision, IngestDecisionV1::FailBatch { .. }) {
+                        lock(&live.diagnostics).push_back(slot);
+                    }
+                }
+            }
+            RoutableV1::Retained(retained) => {
+                if let IngestDecisionV1::HaltCommitted { reason } =
+                    retained.retained.judge_v1(&submission)
+                {
+                    self.halt_committed_v1(batch, &reason, &submission);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues `job` for the batch's verify workers, or hands it back for inline judgment when
+    /// they have ended.
+    fn enqueue_v1(&self, job: Arc<RecordJobV1>) -> Option<Arc<RecordJobV1>> {
         let mut state = lock(&self.state);
         if !job.batch.workers_running.load(Ordering::Acquire) {
             return Some(job);
         }
+        // Only the job holding the GRANT reserve is the gap worker's alone (§4.10); any other
+        // job, the gap slot's in-credit ones included, is ordinary.
         let gap = !state.hooks.gap_to_ordinary
-            && (job.reservation == ReservationV1::Gap
-                || Self::is_gap_v1(&job.batch, job.identity.slot));
+            && *lock(&job.reservation) == Some(ReservationV1::GapGrant);
         if gap {
             state.gap_jobs.push_back(job);
         } else {
@@ -679,26 +1500,33 @@ impl ReceiverV1 {
         None
     }
 
-    /// One verify worker: the gap worker takes only gap jobs (§8.2), an ordinary worker only
-    /// ordinary ones. It returns when `batch` is done and no job of it is left.
+    /// One verify worker (§8.2; revision 10 §4.10). A worker taking a job from a queue inherits
+    /// its hold. Each of the two gap workers serves one job at a time, in order: the GRANT
+    /// reserve's job; else, while no gap worker serves the current gap slot, a queued job for
+    /// it; else, under the same condition, a takeover of a started one, which adds a hold and
+    /// decodes again under this worker's takeover reserve, its own working set.
     pub(crate) fn verify_loop_v1(&self, batch: &RemoteBatchV1, gap_worker: bool) {
         loop {
-            let job = {
+            let (job, takeover) = {
                 let mut state = lock(&self.state);
                 loop {
-                    let held = !gap_worker && state.hooks.hold_ordinary_workers;
-                    let queue = if gap_worker {
-                        &mut state.gap_jobs
-                    } else {
-                        &mut state.ordinary
-                    };
-                    if !held {
-                        if let Some(job) = queue.pop_front() {
-                            break Some(job);
+                    let hooks = state.hooks;
+                    if !hooks.hold_all_workers {
+                        if gap_worker {
+                            let picked = self.pick_gap_job_v1(&mut state, hooks);
+                            if let Some((job, takeover)) = picked {
+                                state
+                                    .gap_serving
+                                    .push((job.identity.batch, job.identity.slot));
+                                break (Some(job), takeover);
+                            }
+                        } else if let Some(job) = state.ordinary.pop_front() {
+                            state.in_progress.push(Arc::clone(&job));
+                            break (Some(job), false);
                         }
                     }
-                    if batch.done.load(Ordering::Acquire) {
-                        break None;
+                    if batch.done.load(Ordering::Acquire) && !hooks.hold_all_workers {
+                        break (None, false);
                     }
                     state = self
                         .changed
@@ -707,159 +1535,224 @@ impl ReceiverV1 {
                         .0;
                 }
             };
-            let Some(mut job) = job else {
+            let Some(job) = job else {
                 return;
             };
-            if job.reservation == ReservationV1::None {
-                job.reservation = self.reserve_for_v1(&job, gap_worker);
+            if !gap_worker {
+                // P7's receiver case: block holding the job.
+                let mut state = lock(&self.state);
+                while state.hooks.block_ordinary_workers && !batch.done.load(Ordering::Acquire) {
+                    state = self
+                        .changed
+                        .wait_timeout(state, Duration::from_millis(20))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
             }
-            let reservation = job.reservation;
-            if let Err(error) = self.judge_v1(&job) {
-                // A record that fails verification does not match its lease binding (the
-                // leased episode, the retry rule, one open and parse): it never reaches ingest,
-                // its slot is re-leased, and the session is ejected (§7.2).
-                let end = format!(
-                    "ejected: batch {} slot {}: {error}",
-                    job.identity.batch, job.identity.slot
-                );
-                eprintln!("e3 receiver: peer {}: {end}", job.peer.name);
-                let key = (
-                    job.identity.batch,
-                    job.identity.slot,
-                    job.identity.generation,
-                );
-                self.drop_lease_v1(&job.peer, &job.batch, key);
-                self.end_session_v1(&job.peer, end);
+            self.judge_v1(&job, gap_worker);
+            let mut state = lock(&self.state);
+            if !takeover {
+                state.in_progress.retain(|other| !Arc::ptr_eq(other, &job));
             }
-            self.release_v1(reservation);
+            if gap_worker {
+                let served = (job.identity.batch, job.identity.slot);
+                if let Some(position) = state.gap_serving.iter().position(|s| *s == served) {
+                    state.gap_serving.remove(position);
+                }
+            }
+            drop(state);
+            self.changed.notify_all();
         }
     }
 
-    /// Reserves an in-credit body's decoded length, waiting for the budget (never the reader).
-    fn reserve_for_v1(&self, job: &RecordJobV1, gap_worker: bool) -> ReservationV1 {
-        let bytes = job.identity.decoded_length;
-        let mut state = lock(&self.state);
-        loop {
-            if gap_worker && state.budget.try_reserve_gap_v1(bytes) {
-                return ReservationV1::Gap;
+    /// A gap worker's next job (§4.10): the GRANT reserve's; else, while no gap worker serves
+    /// the current gap slot, a queued job for it; else, under the same condition, a takeover
+    /// of a started one. Returns the job and whether it is a takeover.
+    fn pick_gap_job_v1(
+        &self,
+        state: &mut ReceiverStateV1,
+        hooks: ReceiverHooksV1,
+    ) -> Option<(Arc<RecordJobV1>, bool)> {
+        if let Some(job) = state.gap_jobs.pop_front() {
+            return Some((job, false));
+        }
+        if hooks.gap_to_ordinary {
+            return None;
+        }
+        let serving = &state.gap_serving;
+        let current = |job: &RecordJobV1| {
+            is_gap_v1(&job.batch, job.identity.slot)
+                && !serving.contains(&(job.identity.batch, job.identity.slot))
+        };
+        if let Some(position) = state.ordinary.iter().position(|job| current(job)) {
+            return state.ordinary.remove(position).map(|job| (job, false));
+        }
+        if hooks.no_gap_reserve {
+            return None;
+        }
+        let started = state
+            .in_progress
+            .iter()
+            .find(|job| !job.claimed.load(Ordering::Acquire) && current(job))
+            .cloned()?;
+        started.holders.fetch_add(1, Ordering::AcqRel);
+        Some((started, true))
+    }
+
+    /// Verifies and judges a job, as one of its holders (§7.5 item 2; revision 9 §4.3, §4.9,
+    /// §4.10). It holds no lock and no claim while it verifies, and every pause lies before
+    /// its claim; a holder that finds the commit claimed skips its decode. The claimer goes
+    /// straight to publication, which takes the slot and batch locks and waits on no worker.
+    /// It decides the outcome: a verification failure refuses the record and closes its
+    /// session; a local failure blames no one; either way the transmission gets RELEASE, and
+    /// its generation's lease ends if current. The reservation and the outcome wait for the
+    /// last holder.
+    fn judge_v1(&self, job: &Arc<RecordJobV1>, gap_worker: bool) {
+        if job.claimed.load(Ordering::Acquire) {
+            self.let_go_v1(job);
+            return;
+        }
+        // The job keeps its verification obligation, even if its slot became durable since
+        // its admission: its header is never trusted in place of its bytes.
+        let verified = self.verify_v1(job);
+        if gap_worker {
+            // The claim exits: the gap worker held after verifying, before its claim.
+            let mut state = lock(&self.state);
+            while state.hooks.hold_gap_before_claim && !job.batch.done.load(Ordering::Acquire) {
+                state = self
+                    .changed
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
-            if state.budget.try_reserve_v1(bytes) {
-                return ReservationV1::Ordinary(bytes);
+        }
+        if job.claimed.swap(true, Ordering::AcqRel) {
+            self.let_go_v1(job);
+            return;
+        }
+        let key = job.key_v1();
+        let slot = job.identity.slot as usize;
+        let mut refused = false;
+        let decision = match verified {
+            Err(error) => {
+                self.journal_v1(&json!({"kind": "record_refused", "batch": key.0,
+                    "slot": key.1, "generation": key.2, "peer": job.peer.name,
+                    "reason": error}));
+                end_lease_if_current_v1(&job.batch, slot, key.2);
+                refused = true;
+                IngestDecisionV1::EvidenceOnly
             }
-            state = self
-                .changed
-                .wait_timeout(state, Duration::from_millis(20))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            Ok(trajectory) => {
+                let submission = submission_v1(&job.peer, &job.identity);
+                match job.batch.committer.submit_v1(
+                    &submission,
+                    Some(&job.canonical),
+                    Some(trajectory),
+                    job.entries.clone(),
+                ) {
+                    Ok(outcome) => outcome.decision,
+                    Err(error) => {
+                        self.journal_v1(&json!({"kind": "local_error", "batch": key.0,
+                            "slot": key.1, "generation": key.2, "reason": error}));
+                        end_lease_if_current_v1(&job.batch, slot, key.2);
+                        IngestDecisionV1::EvidenceOnly
+                    }
+                }
+            }
+        };
+        *lock(&job.outcome) = Some(acked_v1(&decision));
+        drop(lock(&job.ticket).take());
+        self.let_go_v1(job);
+        if refused {
+            self.close_session_v1(&job.peer, "a record failed verification");
         }
     }
 
-    /// Verifies a record (§7.5 item 2) and submits it; ACK only after COMPLETE (item 5).
-    fn judge_v1(&self, job: &RecordJobV1) -> Result<(), String> {
+    /// A holder lets go of a job; the last one returns its reservation and sends its outcome
+    /// (revision 8 §4.9), so the actor's credit returns only when no worker holds the bytes.
+    fn let_go_v1(&self, job: &RecordJobV1) {
+        if job.holders.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        if let Some(reservation) = lock(&job.reservation).take() {
+            self.release_v1(&job.peer, reservation);
+        }
+        drop(lock(&job.ticket).take());
+        if let Some(ack) = lock(&job.outcome).take() {
+            self.outcome_v1(&job.peer, job.transmission, job.key_v1(), ack);
+        }
+    }
+
+    /// One parse of the canonical bytes, the leased episode and the behavior (§7.5 item 2).
+    fn verify_v1(&self, job: &RecordJobV1) -> Result<ExpandedTrajectoryV1, String> {
         let identity = &job.identity;
-        let batch = &job.batch;
         let slot = identity.slot as usize;
-        // A record that could still commit is verified in full first (§7.5 item 2). Against a
-        // committed slot, or a sealed or committed batch, the identity decides: an identical
-        // record is a no-op and a different one is a conflict (§7.3), whatever its contents.
-        let verify = batch.committer.with_table_v1(|table| {
-            table.phase_v1() == BatchPhaseV1::Open && !table.committed_v1(slot)
-        });
-        let entries = parse_ledger_v1(&job.ledger)?;
+        let bound = self.settings.record_bound_bytes;
         ensure(
-            ledger_sha256_v1(&entries)? == identity.ledger_sha256
-                && entries.len() == identity.attempt as usize,
-            "the ledger does not match the record's identity",
+            trajectory_container_v1::record_length_v1(&job.canonical, bound)?
+                == identity.decoded_length,
+            "the decoded length differs from the record's",
         )?;
-        let trajectory = if verify {
-            let bound = self.settings.record_bound_bytes;
-            ensure(
-                trajectory_container_v1::record_length_v1(&job.body, bound)?
-                    == identity.decoded_length,
-                "the decoded length differs from the record's",
-            )?;
-            let trajectory = trajectory_container_v1::decode_any_v1(&job.body, bound)?;
-            let episode = &batch.episodes[slot];
-            verify_retry_identity_v1(episode, slot, &entries, batch.tolerance)?;
-            let mut expected = episode.clone();
-            if identity.attempt > 0 {
-                expected.seed = derived_retry_seed_v1(&episode.id, episode.seed, identity.attempt);
-            }
-            ensure(
-                trajectory.episode == expected
-                    && trajectory.behavior_state_sha256 == batch.behavior_sha256,
-                "the record is not the leased episode on the batch's behavior",
-            )?;
-            Some(trajectory)
-        } else {
-            None
-        };
-        let submission = SubmissionV1 {
-            slot,
-            generation: identity.generation,
-            source: SubmissionSourceV1::Remote {
-                host: job.peer.name.clone(),
-            },
-            kind: SubmissionKindV1::Record(SlotIdentityV1 {
-                behavior_sha256: identity.behavior_sha256.clone(),
-                payload_sha256: identity.payload_sha256.clone(),
-                attempt: identity.attempt,
-                ledger_sha256: identity.ledger_sha256.clone(),
-            }),
-        };
-        let outcome =
-            batch
-                .committer
-                .submit_v1(&submission, Some(&job.body), trajectory, entries)?;
-        let key = (identity.batch, identity.slot, identity.generation);
-        match &outcome.decision {
-            IngestDecisionV1::Publish | IngestDecisionV1::AlreadyCommitted => {
-                job.peer.forget_v1(key);
-                let _ = job.peer.send_v1(&FrameHeaderV1::Ack {
-                    batch: key.0,
-                    slot: key.1,
-                    generation: key.2,
-                });
-            }
-            _ => job.peer.forget_v1(key),
+        let trajectory = trajectory_container_v1::decode_any_v1(&job.canonical, bound)?;
+        let episode = &job.batch.episodes[slot];
+        let mut expected = episode.clone();
+        if identity.attempt > 0 {
+            expected.seed = derived_retry_seed_v1(&episode.id, episode.seed, identity.attempt);
         }
-        self.note_decision_v1(batch, outcome.decision);
-        Ok(())
+        ensure(
+            trajectory.episode == expected
+                && trajectory.behavior_state_sha256 == job.batch.behavior_sha256,
+            "the record is not the leased episode on the batch's behavior",
+        )?;
+        Ok(trajectory)
     }
 
-    /// Registers `batch` for routing, sends each live peer its VERSION and waits for the
-    /// matching VERSION_ACK. Returns the peers that may lease in this batch.
+    /// Registers `batch` for routing, writes its pinned command once, sends each open session
+    /// its VERSION and waits for the matching VERSION_ACK. Returns the sessions that may lease;
+    /// one that does not confirm is closed (S1).
     pub(crate) fn open_batch_v1(
         &self,
         batch: &Arc<RemoteBatchV1>,
         peers: &[Arc<PeerSessionV1>],
     ) -> Result<Vec<Arc<PeerSessionV1>>, String> {
-        {
-            let mut state = lock(&self.state);
-            state.batches.insert(batch.batch, Arc::clone(batch));
-            // At most the batch before and this one stay routable (L0).
-            while state.batches.len() > 2 {
-                state.batches.pop_first();
-            }
+        if let Some(reason) = self.run_stop.reason_v1() {
+            return Err(format!("the run stopped: {reason}"));
         }
-        let checkpoint = serde_json::to_value(&batch.version).map_err(err)?;
-        let mut ready = Vec::new();
+        let version = match batch.version.get() {
+            Some(version) => version.clone(),
+            None => {
+                let bytes = serde_json::to_vec(&batch.command).map_err(err)?;
+                let sha256 = sha256_hex_v1(&bytes);
+                super::pooled_commit_v1::create_durable_directories_v1(&self.commands_dir)?;
+                let name = format!("{sha256}.json");
+                let path = self.commands_dir.join(&name);
+                if !path.exists() {
+                    publish_json_shared_v1(&self.commands_dir, &name, &Arc::new(bytes))?;
+                }
+                let version = BatchVersionV1::new_v1(PinnedFileV1 { path, sha256 });
+                let _ = batch.version.set(version.clone());
+                version
+            }
+        };
+        lock(&self.state)
+            .batches
+            .insert(batch.batch, RoutableV1::Live(Arc::clone(batch)));
+        let checkpoint = serde_json::to_value(&version).map_err(err)?;
+        let mut asked = Vec::new();
         for peer in peers.iter().filter(|peer| peer.alive_v1()) {
             lock(&peer.state).acked = None;
-            if peer
-                .send_v1(&FrameHeaderV1::Version {
+            self.send_v1(
+                peer,
+                FrameHeaderV1::Version {
                     behavior_sha256: batch.behavior_sha256.clone(),
                     checkpoint: checkpoint.clone(),
-                })
-                .is_err()
-            {
-                continue;
-            }
-            ready.push(Arc::clone(peer));
+                },
+            );
+            asked.push(Arc::clone(peer));
         }
         let deadline = Instant::now() + Duration::from_millis(self.settings.version_wait_ms);
         let mut admitted = Vec::new();
-        for peer in ready {
+        for peer in asked {
             let mut state = lock(&peer.state);
             while state.alive && state.acked.is_none() && Instant::now() < deadline {
                 state = peer
@@ -868,23 +1761,89 @@ impl ReceiverV1 {
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
-            if state.acked.as_deref() == Some(batch.behavior_sha256.as_str()) {
-                drop(state);
+            let confirmed = state.acked.as_deref() == Some(batch.behavior_sha256.as_str());
+            drop(state);
+            if confirmed {
                 admitted.push(peer);
-            } else if state.alive {
-                drop(state);
-                eprintln!(
-                    "e3 receiver: peer {} did not confirm the batch's behavior",
-                    peer.name
-                );
+            } else if peer.alive_v1() {
+                self.close_session_v1(&peer, "the batch's behavior was not confirmed");
             }
         }
         Ok(admitted)
     }
 
-    /// One peer's lease pump for `batch` (§7.1, §8.2). It returns when the batch is done or the
-    /// session ends.
-    pub(crate) fn pump_v1(
+    /// The batch committed: it is retained for the learner epoch (§4.1).
+    pub(crate) fn retire_batch_v1(&self, batch: u64) {
+        let mut state = lock(&self.state);
+        let retained = match state.batches.get(&batch) {
+            Some(RoutableV1::Live(live)) => Arc::new(RetainedRemoteV1 {
+                retained: live.committer.retained_v1(&live.behavior_sha256),
+                episodes: live.episodes.clone(),
+                tolerance: live.tolerance,
+                schema: live.schema.clone(),
+                envelope: live.envelope,
+            }),
+            _ => return,
+        };
+        state
+            .batches
+            .insert(batch, RoutableV1::Retained(retained));
+    }
+
+    /// The local workers' lease claim (§4.11): any slot with local play on or with no open
+    /// session left; otherwise only expired slots.
+    pub(crate) fn claim_v1(
+        &self,
+        admitted: &[Arc<PeerSessionV1>],
+        local_play: bool,
+    ) -> LeaseClaimV1 {
+        if local_play || !admitted.iter().any(|peer| peer.alive_v1()) {
+            LeaseClaimV1::Local
+        } else {
+            LeaseClaimV1::LocalExpiredOnly
+        }
+    }
+
+    /// Sends REVOKE to the remote holder of a replaced generation (§4.5).
+    pub(crate) fn revoke_v1(&self, batch: &RemoteBatchV1, slot: u64, holder: &str, generation: u64) {
+        let key = (batch.batch, slot, generation);
+        for peer in self.live_sessions_v1() {
+            if peer.holder == holder && peer.alive_v1() {
+                peer.forget_v1(key);
+                self.send_v1(
+                    &peer,
+                    FrameHeaderV1::Revoke {
+                        batch: key.0,
+                        slot: key.1,
+                        generation: key.2,
+                    },
+                );
+            }
+        }
+    }
+
+    /// The batch's collection call has returned: later records are judged inline, and the
+    /// pumps and verify workers stop once the queued records are judged.
+    pub(crate) fn close_batch_v1(&self, batch: &RemoteBatchV1) {
+        {
+            let _state = lock(&self.state);
+            batch.workers_running.store(false, Ordering::Release);
+            batch.done.store(true, Ordering::Release);
+        }
+        self.changed.notify_all();
+    }
+
+    /// One session's lease pump for `batch` (§7.1, §8.2): at most its capacity in live leases,
+    /// earliest gaps first (never an expired slot), GAP when the gap moves, REVOKE to a remote
+    /// holder it replaces. It ends with the batch, the run or the session; a pump that fails
+    /// closes its session (S1, §4.11).
+    pub(crate) fn pump_v1(&self, peer: &Arc<PeerSessionV1>, batch: &RemoteBatchV1, lease_term: Duration) {
+        if let Err(error) = self.pump_leases_v1(peer, batch, lease_term) {
+            self.close_session_v1(peer, &format!("the lease pump failed: {error}"));
+        }
+    }
+
+    fn pump_leases_v1(
         &self,
         peer: &Arc<PeerSessionV1>,
         batch: &RemoteBatchV1,
@@ -893,14 +1852,17 @@ impl ReceiverV1 {
         let binding = serde_json::to_value(LeaseBindingV1 {
             lineage: self.lineage.clone(),
             epoch: self.epoch.clone(),
-            command_sha256: batch.version.command_sha256.clone(),
+            command_sha256: batch
+                .version
+                .get()
+                .map(|version| version.command_sha256.clone())
+                .unwrap_or_default(),
             behavior_sha256: batch.behavior_sha256.clone(),
+            lease_term_ms: u64::try_from(lease_term.as_millis()).map_err(err)?,
         })
         .map_err(err)?;
         loop {
-            if batch.done.load(Ordering::Acquire)
-                || batch.failure_v1().is_some()
-                || !peer.alive_v1()
+            if batch.done.load(Ordering::Acquire) || self.run_stop.stopped_v1() || !peer.alive_v1()
             {
                 return Ok(());
             }
@@ -918,20 +1880,31 @@ impl ReceiverV1 {
                 }
             };
             if let Some((gap_batch, gap_slot)) = announce {
-                peer.send_v1(&FrameHeaderV1::Gap {
-                    batch: gap_batch,
-                    slot: gap_slot,
-                })?;
+                self.send_v1(
+                    peer,
+                    FrameHeaderV1::Gap {
+                        batch: gap_batch,
+                        slot: gap_slot,
+                    },
+                );
             }
-            let room = lock(&peer.state).outstanding.len() < peer.workers;
-            let lease = room
-                .then(|| {
-                    batch.committer.with_table_v1(|table| {
-                        table.lease_v1(&peer.holder, Instant::now(), lease_term)
-                    })
+            let room = {
+                let state = lock(&peer.state);
+                state.outstanding.len() < state.workers
+            };
+            let grant = if room {
+                batch.committer.with_table_v1(|table| {
+                    table.lease_v1(
+                        &peer.holder,
+                        Instant::now(),
+                        lease_term,
+                        LeaseClaimV1::Remote,
+                    )
                 })
-                .flatten();
-            let Some((slot, generation)) = lease else {
+            } else {
+                None
+            };
+            let Some(grant) = grant else {
                 let state = lock(&peer.state);
                 let _ = peer
                     .changed
@@ -939,29 +1912,258 @@ impl ReceiverV1 {
                     .unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
-            let slot = slot as u64;
-            if generation > 0 {
-                let previous = lock(&batch.holders).remove(&(slot, generation - 1));
-                if let Some(previous) = previous {
-                    previous.forget_v1((batch.batch, slot, generation - 1));
-                    let _ = previous.send_v1(&FrameHeaderV1::Revoke {
-                        batch: batch.batch,
-                        slot,
-                        generation: generation - 1,
-                    });
+            if let Some((replaced, previous)) = &grant.replaced {
+                self.revoke_v1(batch, grant.slot as u64, replaced, *previous);
+            }
+            let key = (batch.batch, grant.slot as u64, grant.generation);
+            {
+                let mut state = lock(&peer.state);
+                state.issued.insert(key);
+                state.outstanding.insert(key);
+            }
+            self.send_v1(
+                peer,
+                FrameHeaderV1::Lease {
+                    batch: key.0,
+                    slot: key.1,
+                    generation: key.2,
+                    binding: binding.clone(),
+                },
+            );
+        }
+    }
+
+    /// The sweep (§4.9, §4.10), every 50 ms from the watchdog: a durable slot needs no memory,
+    /// so waiting RTSs for one are granted at once and unused grants for one give their
+    /// reservations back. An unused grant past its term, or a partial body holding the GRANT
+    /// reserve of a slot that has become durable, closes its session (S1).
+    fn sweep_v1(&self) {
+        let durable_pending: Vec<PendingRtsV1> = {
+            let mut state = lock(&self.state);
+            let (durable, waiting): (Vec<PendingRtsV1>, Vec<PendingRtsV1>) =
+                state.pending_rts.drain(..).partition(|pending| {
+                    let slot = pending.identity.slot as usize;
+                    pending
+                        .batch
+                        .committer
+                        .with_table_v1(|table| table.committed_identity_v1(slot).is_some())
+                });
+            state.pending_rts = waiting.into();
+            durable
+        };
+        for pending in durable_pending {
+            self.grant_v1(&pending.peer, pending.transmission, None);
+        }
+        let now = Instant::now();
+        for peer in self.live_sessions_v1() {
+            let (granted, gap_partial) = {
+                let state = lock(&peer.state);
+                if !state.alive {
+                    continue;
+                }
+                let granted: Vec<(u64, KeyV1, Instant, bool)> = state
+                    .granted
+                    .iter()
+                    .filter_map(|transmission| match state.ids.get(transmission) {
+                        Some(IdStateV1::Granted {
+                            identity,
+                            reservation,
+                            due,
+                        }) => Some((
+                            *transmission,
+                            (identity.batch, identity.slot, identity.generation),
+                            *due,
+                            reservation.is_some(),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                let gap_partial = state.partial.as_ref().and_then(|partial| {
+                    (partial.reservation == Some(ReservationV1::GapGrant)).then_some(partial.key)
+                });
+                (granted, gap_partial)
+            };
+            if granted.iter().any(|(_, _, due, _)| *due <= now) {
+                self.close_session_v1(&peer, "an unused grant passed its term");
+                continue;
+            }
+            if gap_partial.is_some_and(|key| self.durable_key_v1(key)) {
+                self.close_session_v1(
+                    &peer,
+                    "a partial body held the GRANT reserve of a slot that became durable",
+                );
+                continue;
+            }
+            for (transmission, key, _, held) in granted {
+                if held && self.durable_key_v1(key) {
+                    let released = match lock(&peer.state).ids.get_mut(&transmission) {
+                        Some(IdStateV1::Granted { reservation, .. }) => reservation.take(),
+                        _ => None,
+                    };
+                    if let Some(reservation) = released {
+                        self.release_v1(&peer, reservation);
+                    }
                 }
             }
-            lock(&batch.holders).insert((slot, generation), Arc::clone(peer));
-            lock(&peer.state)
-                .outstanding
-                .insert((batch.batch, slot, generation));
-            peer.send_v1(&FrameHeaderV1::Lease {
-                batch: batch.batch,
-                slot,
-                generation,
-                binding: binding.clone(),
-            })?;
         }
+    }
+}
+
+/// Whether a routable batch's slot is durable: every slot of a retained batch is.
+fn durable_v1(routable: &RoutableV1, slot: u64) -> bool {
+    match routable {
+        RoutableV1::Retained(_) => true,
+        RoutableV1::Live(live) => live
+            .committer
+            .with_table_v1(|table| table.committed_identity_v1(slot as usize).is_some()),
+    }
+}
+
+fn acked_v1(decision: &IngestDecisionV1) -> bool {
+    matches!(
+        decision,
+        IngestDecisionV1::Publish | IngestDecisionV1::AlreadyCommitted
+    )
+}
+
+/// Ends a lease generation only if it is still the slot's current one (§4.3).
+fn end_lease_if_current_v1(batch: &RemoteBatchV1, slot: usize, generation: u64) {
+    batch
+        .committer
+        .with_table_v1(|table| table.expire_lease_v1(slot, generation, Instant::now()));
+}
+
+/// The watchdog (§4.11): a session past its read or write deadline is closed and interrupted,
+/// and the sweep runs. It stops when the receiver is gone.
+fn watchdog_v1(receiver: &Weak<ReceiverV1>) {
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let Some(receiver) = receiver.upgrade() else {
+            return;
+        };
+        let now = Instant::now();
+        for peer in receiver.live_sessions_v1() {
+            let overdue = matches!(
+                lock(&peer.state).io,
+                Some(IoV1::Reading(deadline) | IoV1::Writing(deadline)) if deadline <= now
+            );
+            if overdue {
+                receiver.close_session_v1(&peer, "a read or write missed its deadline");
+            }
+        }
+        receiver.sweep_v1();
+    }
+}
+
+/// The canonical published bytes of a wire body (§2): the frame itself for envelope `zstd1`,
+/// its content for `none`. The frame must declare `decoded_length`.
+fn canonical_v1(
+    envelope: RecordEnvelopeV1,
+    wire: &Arc<Vec<u8>>,
+    decoded_length: u64,
+) -> Result<Arc<Vec<u8>>, String> {
+    ensure(
+        record_envelope_v1::is_sealed_v1(wire),
+        "a record body that is not a zstd1 frame",
+    )?;
+    ensure(
+        record_envelope_v1::record_length_v1(wire, decoded_length)? == decoded_length,
+        "the frame's content size differs from the record's decoded length",
+    )?;
+    match envelope {
+        RecordEnvelopeV1::Zstd1 => Ok(Arc::clone(wire)),
+        RecordEnvelopeV1::None => Ok(Arc::new(
+            record_envelope_v1::open_v1(wire, decoded_length)?.into_owned(),
+        )),
+    }
+}
+
+/// A reader that hashes what passes through it.
+struct HashingReaderV1<'a, R> {
+    inner: R,
+    hasher: &'a mut Sha256,
+}
+
+impl<R: Read> Read for HashingReaderV1<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.hasher.update(&buffer[..read]);
+        Ok(read)
+    }
+}
+
+/// Streams a durable slot's body (§4.3): one zstd frame through a decoder with a bounded
+/// window, its content counted against `decoded_length`, nothing after it. Returns SHA-256 over
+/// the canonical bytes: the content for envelope `none`, the frame for `zstd1`.
+fn stream_canonical_digest_v1(
+    reader: &mut impl Read,
+    wire_length: u64,
+    envelope: RecordEnvelopeV1,
+    decoded_length: u64,
+) -> Result<String, String> {
+    let mut frame_hasher = Sha256::new();
+    let mut content_hasher = Sha256::new();
+    {
+        let tee = HashingReaderV1 {
+            inner: reader.take(wire_length),
+            hasher: &mut frame_hasher,
+        };
+        let mut decoder = zstd::stream::read::Decoder::new(tee)
+            .map_err(err)?
+            .single_frame();
+        decoder
+            .window_log_max(DECODE_WINDOW_LOG_V1)
+            .map_err(err)?;
+        let mut content = 0u64;
+        let mut buffer = vec![0u8; 64 << 10];
+        loop {
+            let read = decoder
+                .read(&mut buffer)
+                .map_err(|e| format!("a durable body that is not one zstd1 frame: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            content += read as u64;
+            ensure(
+                content <= decoded_length,
+                "a durable body longer than its decoded length",
+            )?;
+            content_hasher.update(&buffer[..read]);
+        }
+        ensure(
+            content == decoded_length,
+            "a durable body shorter than its decoded length",
+        )?;
+        let mut rest = decoder.finish();
+        let mut trailing = [0u8; 1];
+        ensure(
+            rest.read(&mut trailing).map_err(err)? == 0,
+            "bytes after the record's zstd frame",
+        )?;
+    }
+    Ok(match envelope {
+        RecordEnvelopeV1::Zstd1 => hex(&frame_hasher.finalize()),
+        RecordEnvelopeV1::None => hex(&content_hasher.finalize()),
+    })
+}
+
+fn is_gap_v1(batch: &RemoteBatchV1, slot: u64) -> bool {
+    batch.committer.with_table_v1(|table| table.gap_v1()) == Some(slot as usize)
+}
+
+fn submission_v1(peer: &PeerSessionV1, identity: &RecordIdentityV1) -> SubmissionV1 {
+    SubmissionV1 {
+        slot: identity.slot as usize,
+        generation: identity.generation,
+        source: SubmissionSourceV1::Remote {
+            host: peer.name.clone(),
+        },
+        kind: SubmissionKindV1::Record(SlotIdentityV1 {
+            behavior_sha256: identity.behavior_sha256.clone(),
+            payload_sha256: identity.payload_sha256.clone(),
+            attempt: identity.attempt,
+            ledger_sha256: identity.ledger_sha256.clone(),
+        }),
     }
 }
 
@@ -972,10 +2174,8 @@ fn parse_ledger_v1(ledger: &[Value]) -> Result<Vec<NonNaturalLedgerEntryV1>, Str
         .collect()
 }
 
-/// The retry identity of one remote record (§7.5 item 2): its ledger entries are the slot's,
-/// re-derive from the schedule, run contiguously from the first attempt, and number fewer than
-/// the retry limit; at tolerance zero there are none. The rules are
-/// `ledgered_retry_seed_overrides_v1`'s, for one slot.
+/// A record's retry identity (§7.5 item 2): fewer entries than the retry limit, re-deriving
+/// from the schedule.
 fn verify_retry_identity_v1(
     episode: &ExpandedEpisodeV1,
     slot: usize,
@@ -983,12 +2183,37 @@ fn verify_retry_identity_v1(
     tolerance: f32,
 ) -> Result<(), String> {
     ensure(
-        tolerance > 0.0 || entries.is_empty(),
-        "a retried record at tolerance zero",
-    )?;
-    ensure(
         (entries.len() as u32) < NON_NATURAL_RETRY_LIMIT,
         "a record whose slot exhausted its retry budget",
+    )?;
+    verify_entries_v1(episode, slot, entries, tolerance)
+}
+
+/// A FAIL's retry entries: at most the retry limit, re-deriving like a record's.
+fn verify_fail_retries_v1(
+    episode: &ExpandedEpisodeV1,
+    slot: usize,
+    entries: &[NonNaturalLedgerEntryV1],
+    tolerance: f32,
+) -> Result<(), String> {
+    ensure(
+        (entries.len() as u32) <= NON_NATURAL_RETRY_LIMIT,
+        "a FAIL with more attempts than the retry limit",
+    )?;
+    verify_entries_v1(episode, slot, entries, tolerance)
+}
+
+/// Entries that re-derive from the schedule, contiguous from the first attempt; none at
+/// tolerance zero (`ledgered_retry_seed_overrides_v1`'s rules for one slot).
+fn verify_entries_v1(
+    episode: &ExpandedEpisodeV1,
+    slot: usize,
+    entries: &[NonNaturalLedgerEntryV1],
+    tolerance: f32,
+) -> Result<(), String> {
+    ensure(
+        tolerance > 0.0 || entries.is_empty(),
+        "retried attempts at tolerance zero",
     )?;
     for (index, entry) in entries.iter().enumerate() {
         let attempt = index as u32 + 1;
@@ -1008,7 +2233,7 @@ fn verify_retry_identity_v1(
                     ]
                 && entry.starting_player == episode.starting_player
                 && entry.seed == expected_seed,
-            "the record's ledger does not re-derive from the schedule",
+            "ledger entries that do not re-derive from the schedule",
         )?;
     }
     Ok(())

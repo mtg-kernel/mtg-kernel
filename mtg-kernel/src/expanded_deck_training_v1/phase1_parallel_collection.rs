@@ -906,16 +906,12 @@ pub(super) fn collect_parallel_v1(
             if let Some((remote, batch, admitted)) = &remote {
                 batch.start_workers_v1();
                 let workers = remote.receiver.settings.workers;
-                for gap_worker in std::iter::repeat_n(false, workers).chain([true]) {
+                // R ordinary workers and two gap workers (M1b design revision 10 §4.10).
+                for gap_worker in std::iter::repeat_n(false, workers).chain([true, true]) {
                     scope.spawn(move || remote.receiver.verify_loop_v1(batch, gap_worker));
                 }
                 for peer in admitted {
-                    scope.spawn(move || {
-                        if let Err(error) = remote.receiver.pump_v1(peer, batch, config.lease_term)
-                        {
-                            eprintln!("e3 receiver: peer {}: {error}", peer.name);
-                        }
-                    });
+                    scope.spawn(move || remote.receiver.pump_v1(peer, batch, config.lease_term));
                 }
             }
             let played = pooled_parallel_jobs_v1(
@@ -1553,7 +1549,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
 mod tests {
     use super::*;
     use super::super::pooled_test_support_v1::{
-        loopback_peer_v1, pooled_fixture_v1, pooled_test_config_v1,
+        loopback_peer_v1, pooled_fixture_v1, pooled_test_config_v1, test_receiver_v1,
     };
     use std::sync::{Arc, Barrier};
 
@@ -2091,7 +2087,6 @@ mod tests {
     #[test]
     fn pooled_collection_with_a_loopback_actor_matches_the_in_process_collection() {
         use super::super::pooled_journal_v1::read_journal_v1;
-        use super::super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1, ReceiverV1};
         use super::super::pooled_stream_v1::{PooledConfigV1, RemotePlayV1};
         use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
         let (root, source, episodes) = pooled_fixture_v1("pooled-loopback", 6, 2_026_120_400);
@@ -2117,12 +2112,7 @@ mod tests {
         for (label, local_play) in [("half", true), ("all", false)] {
             let (config, journal) =
                 pooled_test_config_v1(&root.join(format!("{label}.journal")), "pooled-loopback");
-            let receiver = ReceiverV1::new_v1(
-                ReceiverSettingsV1::default(),
-                "pooled-loopback".into(),
-                ReceiverHooksV1::default(),
-            )
-            .unwrap();
+            let receiver = test_receiver_v1(&config, &root.join(format!("{label}.journal")));
             let peer = loopback_peer_v1(&receiver, label, 2);
             let config = config.with_remote_v1(RemotePlayV1 {
                 receiver,

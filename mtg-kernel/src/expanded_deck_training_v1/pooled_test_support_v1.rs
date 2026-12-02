@@ -1,18 +1,23 @@
 //! Shared fixtures for the pooled backend's tests (E3): a small real collection, a pooled
 //! configuration whose journal lies outside every store, and actors that run as threads of the
-//! test process over OS pipes (the identical executable, so HELLO admits them), optionally behind
-//! the frame relay in either direction. A scripted session lets a test play the actor itself, to
-//! deliver recorded frames late.
+//! test process (the identical executable, so HELLO admits them) over loopback sockets, so the
+//! receiver's watchdog can interrupt them (M1b design §1), optionally behind the frame relay in
+//! either direction. A scripted session lets a test play the actor itself.
 
-use super::pooled_actor_v1::{own_build_v1, platform_v1, run_actor_with_hooks_v1, ActorHooksV1};
+use super::pooled_actor_v1::{
+    admission_v1, own_build_v1, platform_v1, run_actor_with_hooks_v1, ActorHooksV1,
+};
 use super::pooled_carrier_v1::CarrierStreamV1;
 use super::pooled_frame_relay_v1::{relay_v1, RelayPlanV1};
 use super::pooled_frames_v1::{write_frame_v1, FrameHeaderV1, FrameV1};
 use super::pooled_journal_v1::JournalV1;
-use super::pooled_receiver_v1::{PeerSessionV1, ReceiverHooksV1, ReceiverSettingsV1, ReceiverV1};
+use super::pooled_receiver_v1::{
+    InterruptV1, PeerSessionV1, ReceiverHooksV1, ReceiverSettingsV1, ReceiverV1,
+};
 use super::pooled_stream_v1::PooledConfigV1;
 use super::*;
-use std::io::{PipeReader, PipeWriter, Write};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -107,24 +112,66 @@ pub(super) fn pooled_test_config_with_term_v1(
     fs::create_dir_all(directory).unwrap();
     let journal_path = directory.join("pooled-journal.jsonl");
     let journal = JournalV1::create_v1(&journal_path, json!({"test": true})).unwrap();
-    let config = PooledConfigV1::new_v1(lineage.into(), lease_term, journal);
+    let config = PooledConfigV1::new_v1(lineage.into(), lease_term, Arc::new(Mutex::new(journal)));
     (config, journal_path)
 }
 
-/// A receiver with the default settings, waiting at most 10 s for a VERSION_ACK.
-pub(super) fn test_receiver_v1(lineage: &str) -> Arc<ReceiverV1> {
-    ReceiverV1::new_v1(
+/// A receiver sharing `config`'s lineage, journal and lease term, writing each batch's pinned
+/// command under `directory`, with the default settings and a 10 s VERSION wait.
+pub(super) fn test_receiver_v1(config: &PooledConfigV1, directory: &Path) -> Arc<ReceiverV1> {
+    test_receiver_with_v1(
+        config,
+        directory,
         ReceiverSettingsV1 {
             version_wait_ms: 10_000,
             ..ReceiverSettingsV1::default()
         },
-        lineage.into(),
         ReceiverHooksV1::default(),
+    )
+}
+
+/// [`test_receiver_v1`] with `settings` and `hooks`.
+pub(super) fn test_receiver_with_v1(
+    config: &PooledConfigV1,
+    directory: &Path,
+    settings: ReceiverSettingsV1,
+    hooks: ReceiverHooksV1,
+) -> Arc<ReceiverV1> {
+    ReceiverV1::new_v1(
+        settings,
+        config.lineage.clone(),
+        Arc::clone(&config.journal),
+        directory.join("commands"),
+        config.lease_term,
+        hooks,
     )
     .unwrap()
 }
 
-/// An actor in this process over OS pipes.
+/// A connected loopback socket pair: the learner's end and the far end. The listener closes
+/// once the pair is made.
+fn socket_pair_v1() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let far = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (near, _) = listener.accept().unwrap();
+    drop(listener);
+    near.set_nodelay(true).unwrap();
+    far.set_nodelay(true).unwrap();
+    (near, far)
+}
+
+/// The learner's end of a socket as a carrier stream, with an interrupt that shuts it down.
+fn learner_stream_v1(socket: TcpStream) -> (CarrierStreamV1, InterruptV1) {
+    let reader = socket.try_clone().unwrap();
+    let handle = socket.try_clone().unwrap();
+    let stream = CarrierStreamV1::from_parts_v1(Box::new(reader), Box::new(socket));
+    let interrupt: InterruptV1 = Box::new(move || {
+        let _ = handle.shutdown(Shutdown::Both);
+    });
+    (stream, interrupt)
+}
+
+/// An actor in this process over a loopback socket.
 pub(super) fn loopback_peer_v1(
     receiver: &Arc<ReceiverV1>,
     name: &str,
@@ -133,29 +180,29 @@ pub(super) fn loopback_peer_v1(
     relayed_peer_v1(receiver, name, workers, ActorHooksV1::default(), None, None).peer
 }
 
-/// A session with its relays' recorded frames and the actor's hooks.
+/// A session with its relays' recorded frames.
 pub(super) struct RelayedPeerV1 {
     pub(super) peer: Arc<PeerSessionV1>,
-    /// Frames the learner sent, as the relay read them (only with a relay toward the actor).
-    pub(super) to_actor: Arc<Mutex<Vec<FrameV1>>>,
     /// Frames the actor sent, as the relay read them (only with a relay toward the learner).
     pub(super) to_learner: Arc<Mutex<Vec<FrameV1>>>,
-    pub(super) hooks: ActorHooksV1,
 }
 
+/// Relays frames from `from` to `to` under `plan`. When the relay ends, `far` is shut down, as
+/// for a killed peer: the learner sees the stream end, and the actor's other half fails.
 fn relay_thread_v1(
     name: String,
-    mut from: PipeReader,
-    mut to: PipeWriter,
+    mut from: impl Read + Send + 'static,
+    mut to: impl Write + Send + 'static,
     mut plan: Box<dyn RelayPlanV1>,
     recorded: Arc<Mutex<Vec<FrameV1>>>,
+    far: TcpStream,
 ) {
     std::thread::spawn(move || {
         match relay_v1(&mut from, &mut to, &mut *plan, &recorded, RELAY_BODY_LIMIT_V1) {
             Ok(end) => eprintln!("relay {name}: {end:?}"),
             Err(error) => eprintln!("relay {name}: {error}"),
         }
-        // Dropping both ends closes the stream downstream and upstream (a killed peer).
+        let _ = far.shutdown(Shutdown::Both);
     });
 }
 
@@ -170,76 +217,226 @@ pub(super) fn relayed_peer_v1(
 ) -> RelayedPeerV1 {
     let to_actor = Arc::new(Mutex::new(Vec::new()));
     let to_learner = Arc::new(Mutex::new(Vec::new()));
-    let (mut actor_reader, learner_writer) = std::io::pipe().unwrap();
+    let (near, far) = socket_pair_v1();
+    let mut actor_reader: Box<dyn Read + Send> = Box::new(far.try_clone().unwrap());
     if let Some(plan) = to_actor_plan {
         let (relayed_reader, relay_writer) = std::io::pipe().unwrap();
         relay_thread_v1(
             format!("{name} to actor"),
-            actor_reader,
+            far.try_clone().unwrap(),
             relay_writer,
             plan,
             Arc::clone(&to_actor),
+            far.try_clone().unwrap(),
         );
-        actor_reader = relayed_reader;
+        actor_reader = Box::new(relayed_reader);
     }
-    let (mut learner_reader, mut actor_writer) = std::io::pipe().unwrap();
+    let mut actor_writer: Box<dyn Write + Send> = Box::new(far.try_clone().unwrap());
     if let Some(plan) = to_learner_plan {
-        let (relayed_reader, relay_writer) = std::io::pipe().unwrap();
+        let (relay_reader, relayed_writer) = std::io::pipe().unwrap();
         relay_thread_v1(
             format!("{name} to learner"),
-            learner_reader,
-            relay_writer,
+            relay_reader,
+            far.try_clone().unwrap(),
             plan,
             Arc::clone(&to_learner),
+            far.try_clone().unwrap(),
         );
-        learner_reader = relayed_reader;
+        actor_writer = Box::new(relayed_writer);
     }
+    drop(far);
     let label = name.to_string();
-    let actor_hooks = hooks.clone();
     std::thread::spawn(move || {
         if let Err(error) =
-            run_actor_with_hooks_v1(&mut actor_reader, &mut actor_writer, workers, actor_hooks)
+            run_actor_with_hooks_v1(&mut actor_reader, &mut actor_writer, workers, hooks)
         {
             eprintln!("loopback actor {label}: {error}");
         }
     });
-    let stream = CarrierStreamV1::from_parts_v1(Box::new(learner_reader), Box::new(learner_writer));
+    let (stream, interrupt) = learner_stream_v1(near);
     let peer = receiver
-        .open_session_v1(name, workers, 64 << 20, stream)
+        .open_session_v1(name, workers, stream, Some(interrupt))
         .unwrap();
-    RelayedPeerV1 {
-        peer,
-        to_actor,
-        to_learner,
-        hooks,
-    }
+    RelayedPeerV1 { peer, to_learner }
 }
 
 /// A session whose actor is the test itself: HELLO_A is written ahead, the returned writer
 /// delivers frames to the learner, and the returned reader carries the learner's replies (its
-/// HELLO_L first). Such a session is not one of the run's peers, so it gets no VERSION or LEASE.
+/// HELLO_L first). Such a session is not one of the run's peers, so it is issued no binding:
+/// any record it presents is refused under A2.
 pub(super) fn scripted_peer_v1(
     receiver: &Arc<ReceiverV1>,
     name: &str,
-) -> (Arc<PeerSessionV1>, PipeWriter, PipeReader) {
-    let (replies, learner_writer) = std::io::pipe().unwrap();
-    let (learner_reader, mut script) = std::io::pipe().unwrap();
+) -> (Arc<PeerSessionV1>, TcpStream, TcpStream) {
+    let (near, far) = socket_pair_v1();
+    let build = own_build_v1().unwrap();
     let hello = FrameHeaderV1::HelloA {
-        build: own_build_v1().unwrap(),
+        build: build.clone(),
         platform: platform_v1(),
         workers: 1,
-        admission: json!({"scripted": true}),
+        admission: admission_v1(&build, "", ""),
     };
+    let mut script = far.try_clone().unwrap();
     write_frame_v1(&mut script, &hello, &[]).unwrap();
     script.flush().unwrap();
-    let stream = CarrierStreamV1::from_parts_v1(Box::new(learner_reader), Box::new(learner_writer));
-    let peer = receiver.open_session_v1(name, 1, 64 << 20, stream).unwrap();
-    (peer, script, replies)
+    let (stream, interrupt) = learner_stream_v1(near);
+    let peer = receiver
+        .open_session_v1(name, 1, stream, Some(interrupt))
+        .unwrap();
+    (peer, script, far)
+}
+
+/// A live session the test drives as its actor (the M1b exits): HELLO and VERSION are answered
+/// for it, each LEASE it is issued is handed to the test, and the test sends the frames it
+/// chooses under those bindings, on the binding's own session (A2).
+pub(super) struct LivePeerV1 {
+    pub(super) peer: Arc<PeerSessionV1>,
+    writer: Arc<Mutex<TcpStream>>,
+    /// Each LEASE issued, as (batch, slot, generation), in order.
+    leases: Mutex<std::sync::mpsc::Receiver<(u64, u64, u64)>>,
+    /// Every other frame the learner sends: GRANT, ACK, RELEASE, GAP, REVOKE, WATERMARK, BYE.
+    replies: Mutex<std::sync::mpsc::Receiver<FrameHeaderV1>>,
+    /// The behavior digest of the last VERSION.
+    behavior: Arc<Mutex<Option<String>>>,
+}
+
+impl LivePeerV1 {
+    /// Sends one whole frame to the learner.
+    pub(super) fn send_v1(&self, frame: &FrameV1) {
+        super::pooled_frame_relay_v1::deliver_v1(&mut *self.writer.lock().unwrap(), frame).unwrap();
+    }
+
+    /// The behavior digest of the last VERSION.
+    pub(super) fn behavior_v1(&self) -> String {
+        self.behavior.lock().unwrap().clone().expect("a VERSION")
+    }
+
+    /// The next LEASE, as (batch, slot, generation).
+    pub(super) fn next_lease_v1(&self, timeout: Duration) -> (u64, u64, u64) {
+        self.leases.lock().unwrap().recv_timeout(timeout).expect("a LEASE in time")
+    }
+
+    /// The next other frame from the learner, if one comes within `timeout`.
+    pub(super) fn next_reply_v1(&self, timeout: Duration) -> Option<FrameHeaderV1> {
+        self.replies.lock().unwrap().recv_timeout(timeout).ok()
+    }
+}
+
+/// Opens a [`LivePeerV1`] named `name` with `workers` lease capacity.
+pub(super) fn live_peer_v1(receiver: &Arc<ReceiverV1>, name: &str, workers: u64) -> LivePeerV1 {
+    let (near, far) = socket_pair_v1();
+    let build = own_build_v1().unwrap();
+    let hello = FrameHeaderV1::HelloA {
+        build: build.clone(),
+        platform: platform_v1(),
+        workers,
+        admission: admission_v1(&build, "", ""),
+    };
+    let mut script = far.try_clone().unwrap();
+    write_frame_v1(&mut script, &hello, &[]).unwrap();
+    script.flush().unwrap();
+    let (stream, interrupt) = learner_stream_v1(near);
+    let peer = receiver
+        .open_session_v1(name, workers as usize, stream, Some(interrupt))
+        .unwrap();
+    let writer = Arc::new(Mutex::new(script));
+    let behavior = Arc::new(Mutex::new(None));
+    let (lease_sender, leases) = std::sync::mpsc::channel();
+    let (reply_sender, replies) = std::sync::mpsc::channel();
+    {
+        let writer = Arc::clone(&writer);
+        let behavior = Arc::clone(&behavior);
+        let mut reader = far;
+        std::thread::spawn(move || loop {
+            let Ok(Some(frame)) = super::pooled_frames_v1::read_frame_v1(&mut reader, 0) else {
+                return;
+            };
+            match frame.header {
+                FrameHeaderV1::HelloL { .. } => {}
+                FrameHeaderV1::Version {
+                    behavior_sha256, ..
+                } => {
+                    *behavior.lock().unwrap() = Some(behavior_sha256.clone());
+                    let ack = FrameHeaderV1::VersionAck { behavior_sha256 };
+                    let mut writer = writer.lock().unwrap();
+                    if write_frame_v1(&mut *writer, &ack, &[]).is_err() {
+                        return;
+                    }
+                    let _ = writer.flush();
+                }
+                FrameHeaderV1::Lease {
+                    batch,
+                    slot,
+                    generation,
+                    ..
+                } => {
+                    let _ = lease_sender.send((batch, slot, generation));
+                }
+                other => {
+                    let _ = reply_sender.send(other);
+                }
+            }
+        });
+    }
+    LivePeerV1 {
+        peer,
+        writer,
+        leases: Mutex::new(leases),
+        replies: Mutex::new(replies),
+        behavior,
+    }
+}
+
+/// A RECORD frame for `key` carrying `canonical`, a slot's canonical bytes at attempt 0 with no
+/// retries, as the fixtures' collections publish them (envelope `none`): its wire body is the
+/// `zstd1` seal (M1b design §2).
+pub(super) fn record_frame_v1(
+    receiver: &ReceiverV1,
+    lineage: &str,
+    behavior: &str,
+    key: (u64, u64, u64),
+    canonical: &[u8],
+    transmission: u64,
+) -> FrameV1 {
+    use super::pooled_frames_v1::{sha256_hex_v1, PayloadKindV1, RecordIdentityV1};
+    let envelope = RecordEnvelopeV1::default();
+    let body = RecordEnvelopeV1::Zstd1
+        .seal_v1(canonical)
+        .unwrap()
+        .into_owned();
+    let identity = RecordIdentityV1 {
+        lineage: lineage.into(),
+        epoch: receiver.epoch_v1().into(),
+        batch: key.0,
+        slot: key.1,
+        generation: key.2,
+        attempt: 0,
+        behavior_sha256: behavior.into(),
+        schema: super::pooled_actor_v1::record_schema_v1(
+            TrajectoryRecordFormatV1::default(),
+            &envelope,
+        )
+        .unwrap(),
+        payload_sha256: sha256_hex_v1(canonical),
+        ledger_sha256: super::pooled_actor_v1::ledger_sha256_v1(&[]).unwrap(),
+        actor_build: own_build_v1().unwrap(),
+        payload_kind: PayloadKindV1::SealedJson,
+        wire_length: body.len() as u64,
+        decoded_length: canonical.len() as u64,
+    };
+    FrameV1 {
+        header: FrameHeaderV1::Record {
+            identity,
+            ledger: Vec::new(),
+            transmission,
+        },
+        body,
+    }
 }
 
 /// Reads the learner's replies until a frame `wanted` accepts, or fails after `timeout`.
 pub(super) fn await_reply_v1(
-    replies: PipeReader,
+    replies: impl Read + Send + 'static,
     wanted: impl Fn(&FrameHeaderV1) -> bool + Send + 'static,
     timeout: Duration,
 ) -> Result<FrameHeaderV1, String> {

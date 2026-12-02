@@ -5,7 +5,7 @@
 //! bytes. The option's transport file, the build and the power-loss claim go to the external
 //! journal's header, which is the launch receipt; the journal lives outside the run store.
 
-use super::pooled_carrier_v1::{CarrierV1, ProcessCarrierV1};
+use super::pooled_carrier_v1::{CarrierV1, LearnerExecutableCarrierV1};
 use super::pooled_commit_v1::{BatchCommitterV1, RunStopV1};
 use super::pooled_journal_v1::JournalV1;
 use super::pooled_receiver_v1::{PeerSessionV1, ReceiverHooksV1, ReceiverSettingsV1, ReceiverV1};
@@ -46,11 +46,15 @@ pub(super) struct RemotePlayV1 {
 }
 
 impl PooledConfigV1 {
-    pub(crate) fn new_v1(lineage: String, lease_term: Duration, journal: JournalV1) -> Self {
+    pub(crate) fn new_v1(
+        lineage: String,
+        lease_term: Duration,
+        journal: Arc<Mutex<JournalV1>>,
+    ) -> Self {
         Self {
             lineage,
             lease_term,
-            journal: Arc::new(Mutex::new(journal)),
+            journal,
             sealed: Arc::default(),
             remote: None,
             run_stop: Arc::default(),
@@ -149,44 +153,41 @@ pub(crate) struct PeerConfigV1 {
     pub(crate) carrier: CarrierConfigV1,
     /// Leases the actor holds at a time (its workers).
     pub(crate) workers: usize,
-    /// The connection's wire credit (§8.1).
-    pub(crate) credit_bytes: u64,
 }
 
-/// How the learner reaches an actor (build plan ruling 1: Linux OpenSSH, or a local process).
+/// How the learner reaches an actor (M1b design revision 6 §1): the learner's own executable as
+/// a local process, or Linux OpenSSH.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum CarrierConfigV1 {
-    Process {
-        program: PathBuf,
-        args: Vec<String>,
-    },
+    LearnerExecutable {},
     Ssh {
         host: String,
         control_path: PathBuf,
         control_persist_seconds: u64,
         remote_command: Vec<String>,
+        #[serde(default = "super::pooled_carrier_v1::default_ssh_client_v1")]
+        client: PathBuf,
     },
 }
 
 impl CarrierConfigV1 {
-    fn carrier_v1(&self) -> Result<Box<dyn CarrierV1>, String> {
+    fn carrier_v1(&self, workers: usize) -> Result<Box<dyn CarrierV1>, String> {
         match self {
-            Self::Process { program, args } => Ok(Box::new(ProcessCarrierV1 {
-                program: program.clone(),
-                args: args.clone(),
-            })),
+            Self::LearnerExecutable {} => Ok(Box::new(LearnerExecutableCarrierV1 { workers })),
             #[cfg(target_os = "linux")]
             Self::Ssh {
                 host,
                 control_path,
                 control_persist_seconds,
                 remote_command,
+                client,
             } => Ok(Box::new(super::pooled_carrier_v1::SshCarrierV1 {
                 host: host.clone(),
                 control_path: control_path.clone(),
                 control_persist_seconds: *control_persist_seconds,
                 remote_command: remote_command.clone(),
+                client: client.clone(),
             })),
             #[cfg(not(target_os = "linux"))]
             Self::Ssh { .. } => Err(
@@ -196,22 +197,30 @@ impl CarrierConfigV1 {
     }
 }
 
-/// Opens every peer of the transport: a session per actor, admitted only with this build.
-fn open_remote_v1(transport: &TransportFileV1) -> Result<Option<RemotePlayV1>, String> {
+/// Opens every peer of the transport: a session per actor, admitted only with this build. Each
+/// batch's pinned command is written under the journal directory, outside the store.
+fn open_remote_v1(
+    transport: &TransportFileV1,
+    journal: &Arc<Mutex<JournalV1>>,
+) -> Result<Option<RemotePlayV1>, String> {
     if transport.peers.is_empty() {
         return Ok(None);
     }
     let receiver = ReceiverV1::new_v1(
         transport.receiver.clone(),
         transport.lineage.clone(),
+        Arc::clone(journal),
+        transport.journal_directory.join("commands"),
+        Duration::from_millis(transport.lease_term_ms),
         ReceiverHooksV1::default(),
     )?;
     let peers = transport
         .peers
         .iter()
         .map(|peer| {
-            let stream = peer.carrier.carrier_v1()?.open_v1()?;
-            receiver.open_session_v1(&peer.name, peer.workers, peer.credit_bytes, stream)
+            let stream = peer.carrier.carrier_v1(peer.workers)?.open_v1()?;
+            // A carrier stream ends through its child's handle, which the session owns.
+            receiver.open_session_v1(&peer.name, peer.workers, stream, None)
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(Some(RemotePlayV1 {
@@ -360,23 +369,26 @@ pub(crate) fn configure_v1(
         "power_loss_claim": power_loss_claim_v1(&filesystem_class),
         "run_output_root": run_output_root,
     });
-    let mut journal = if path.exists() {
+    let journal = Arc::new(Mutex::new(if path.exists() {
         let mut journal = JournalV1::reopen_v1(&path)?;
         journal.append_v1(&json!({"kind": "restart", "launch_receipt": receipt}))?;
         journal
     } else {
         JournalV1::create_v1(&path, receipt)?
-    };
+    }));
     // Sessions open at launch; their epoch and admitted actors are part of the receipt.
-    let remote = open_remote_v1(&transport)?;
+    let remote = open_remote_v1(&transport, &journal)?;
     if let Some(remote) = &remote {
         let peers: Vec<Value> = remote
             .peers
             .iter()
             .map(|peer| json!({"name": peer.name}))
             .collect();
-        journal.append_v1(&json!({"kind": "sessions",
-            "epoch": remote.receiver.epoch_v1(), "peers": peers}))?;
+        journal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .append_v1(&json!({"kind": "sessions",
+                "epoch": remote.receiver.epoch_v1(), "peers": peers}))?;
     }
     let mut config = PooledConfigV1::new_v1(
         transport.lineage,

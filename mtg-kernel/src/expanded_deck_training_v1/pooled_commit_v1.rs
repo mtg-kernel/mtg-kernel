@@ -81,10 +81,12 @@ impl RunStopV1 {
 }
 
 /// The commit gate's registrations (amendment A1): frames received for the batch and not yet
-/// judged.
+/// judged. The gate is open, closing or closed (revision 7 §4.2).
 #[derive(Default)]
 struct GateStateV1 {
     registered: usize,
+    /// New registrations wait while the gate closes, so the drain cannot be starved.
+    closing: bool,
     closed: bool,
 }
 
@@ -92,6 +94,16 @@ struct GateStateV1 {
 struct CommitGateV1 {
     state: Mutex<GateStateV1>,
     changed: Condvar,
+}
+
+/// Ends the gate's closing state however the commit ends, so paused admissions resume.
+struct ClosingV1<'a>(&'a CommitGateV1);
+
+impl Drop for ClosingV1<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).closing = false;
+        self.0.changed.notify_all();
+    }
 }
 
 /// One received frame's registration with its batch's commit gate; dropping it, once the frame
@@ -168,10 +180,15 @@ pub(crate) struct BatchCommitterV1 {
     known_entries: Mutex<Vec<NonNaturalLedgerEntryV1>>,
     /// The batch's tolerance (`max_non_natural_episode_fraction`): above zero it has a ledger.
     tolerance: f32,
-    /// Set once either transition has published the batch's ledger.
-    ledger_published: std::sync::atomic::AtomicBool,
+    /// Set once either transition has attempted the ledger path, whatever the result: it is
+    /// attempted at most once per batch (revision 6 §4.8).
+    ledger_attempted: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_journal_for_test: Mutex<BTreeSet<usize>>,
+    /// The ledger-visibility hook: the ledger's publication reports an error after its file is
+    /// visible, as a failed directory sync or readback would.
+    #[cfg(test)]
+    fail_ledger_after_link_for_test: std::sync::atomic::AtomicBool,
 }
 
 /// Syncs a directory so a new entry in it survives power loss (Unix; elsewhere a no-op, and the
@@ -230,6 +247,14 @@ fn is_stop_v1(decision: &IngestDecisionV1) -> bool {
     )
 }
 
+/// A failure's reason with its ledger publication's error, when there was one.
+fn with_ledger_error_v1(reason: &str, ledger_error: Option<String>) -> String {
+    match ledger_error {
+        Some(error) => format!("{reason}; the ledger's publication failed: {error}"),
+        None => reason.to_string(),
+    }
+}
+
 fn stop_reason_v1(decision: &IngestDecisionV1) -> Option<&str> {
     match decision {
         IngestDecisionV1::FailBatch { reason }
@@ -274,9 +299,11 @@ impl BatchCommitterV1 {
             committed_entries: Mutex::new(vec![None; slots]),
             known_entries: Mutex::new(Vec::new()),
             tolerance,
-            ledger_published: std::sync::atomic::AtomicBool::new(false),
+            ledger_attempted: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_journal_for_test: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            fail_ledger_after_link_for_test: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -293,13 +320,50 @@ impl BatchCommitterV1 {
         body(&mut lock(&self.table))
     }
 
-    /// Registers a received frame with the commit gate (amendment A1). The registration ends when
-    /// the ticket is dropped, after the frame's judgment.
+    /// Registers a received frame with the commit gate (amendment A1). While the gate is closing
+    /// this waits, holding nothing else, until the close has ended either way (revision 7 §4.2).
+    /// The registration ends when the ticket is dropped, after the frame's judgment.
     pub(crate) fn register_v1(&self) -> GateTicketV1 {
-        lock(&self.gate.state).registered += 1;
+        let mut state = lock(&self.gate.state);
+        while state.closing {
+            state = self
+                .gate
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.registered += 1;
         GateTicketV1 {
             gate: Arc::clone(&self.gate),
         }
+    }
+
+    /// Registration as one operation with the frame's admission (M1b design revision 9 §4.3
+    /// steps 6 and 7). It waits while the gate closes, and is cancelled once `open` turns false.
+    /// Then, under the gate's lock, `admit` takes the session's lock and admits the frame only
+    /// if its session is open at that instant; the frame registers only if it is admitted.
+    pub(crate) fn register_with_v1(
+        &self,
+        open: &dyn Fn() -> bool,
+        admit: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<GateTicketV1, String> {
+        let mut state = lock(&self.gate.state);
+        while state.closing {
+            if !open() {
+                return Err("the session closed while the gate was closing".into());
+            }
+            state = self
+                .gate
+                .changed
+                .wait_timeout(state, Duration::from_millis(20))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        admit()?;
+        state.registered += 1;
+        Ok(GateTicketV1 {
+            gate: Arc::clone(&self.gate),
+        })
     }
 
     /// The P3 hook: the next identity append for `slot` fails.
@@ -308,11 +372,20 @@ impl BatchCommitterV1 {
         lock(&self.fail_journal_for_test).insert(slot);
     }
 
+    /// The ledger-visibility hook (revision 6 §6).
+    #[cfg(test)]
+    pub(crate) fn fail_ledger_after_link_for_test_v1(&self) {
+        self.fail_ledger_after_link_for_test
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Submits a slot's sealed record or its FAIL (§7.2-§7.5). `sealed` holds the record's exact
     /// published bytes, and `trajectory`, when given, is the one they were serialized from; it is
     /// offered to parse-ahead after publication, as the in-process worker does. `entries` are the
-    /// slot's ledger entries. An error is local (the journal, a publication, the disk): the slot
-    /// is not complete and its sender is not blamed (revision 2 §4.7).
+    /// slot's ledger entries. A record for a durable slot may come without its bytes: its
+    /// streamed digest was checked, and its identity decides (revision 6 §4.3). An error is
+    /// local (the journal, a publication, the disk): the slot is not complete and its sender is
+    /// not blamed (revision 2 §4.7).
     pub(crate) fn submit_v1(
         &self,
         submission: &SubmissionV1,
@@ -324,11 +397,19 @@ impl BatchCommitterV1 {
         ensure(slot < self.slot_locks.len(), "a submission outside the batch")?;
         let _slot_lock = lock(&self.slot_locks[slot]);
         if let SubmissionKindV1::Record(identity) = &submission.kind {
-            let bytes = sealed.ok_or("a record submission carries its sealed bytes")?;
-            if hex(&Sha256::digest(bytes.as_slice())) != identity.payload_sha256 {
-                return Err(format!(
-                    "slot {slot}: payload digest does not match the submitted bytes"
-                ));
+            match sealed {
+                Some(bytes) => {
+                    if hex(&Sha256::digest(bytes.as_slice())) != identity.payload_sha256 {
+                        return Err(format!(
+                            "slot {slot}: payload digest does not match the submitted bytes"
+                        ));
+                    }
+                }
+                // A committed slot stays committed, so this holds through the judgment.
+                None => ensure(
+                    lock(&self.table).committed_identity_v1(slot).is_some(),
+                    "a record submission carries its sealed bytes unless its slot is durable",
+                )?,
             }
         }
         let mut exclusive = false;
@@ -375,7 +456,7 @@ impl BatchCommitterV1 {
                 let SubmissionKindV1::Record(identity) = &submission.kind else {
                     unreachable!("only records publish")
                 };
-                let bytes = sealed.expect("checked above");
+                let bytes = sealed.ok_or("a record that would publish carries its bytes")?;
                 let name = format!("episode-{slot:04}.json");
                 // The run stop held shared across the publication (revision 3 §4.1).
                 let run = self.run_stop.shared_v1();
@@ -397,12 +478,16 @@ impl BatchCommitterV1 {
                         .unwrap_or_else(PoisonError::into_inner);
                     let reason = format!("slot {slot}: {name} exists with different bytes");
                     lock(&self.known_entries).extend(entries);
-                    {
+                    let ledger_error = {
                         let mut run = self.run_stop.exclusive_v1();
                         let mut table = lock(&self.table);
-                        self.fail_transition_v1(&mut run, &mut table, &reason)?;
-                    }
-                    self.journal_evidence_v1(submission, "conflict_with_existing_file", &reason)?;
+                        self.fail_transition_v1(&mut run, &mut table, &reason)
+                    };
+                    self.journal_evidence_v1(
+                        submission,
+                        "conflict_with_existing_file",
+                        &with_ledger_error_v1(&reason, ledger_error),
+                    )?;
                     return Ok(CommitOutcomeV1 {
                         decision: IngestDecisionV1::FailBatch { reason },
                         pin: None,
@@ -444,16 +529,16 @@ impl BatchCommitterV1 {
                 // last the frozen ledger takes.
                 let evidence_entries = entries.clone();
                 lock(&self.known_entries).extend(entries);
-                {
+                let ledger_error = {
                     let mut run = self.run_stop.exclusive_v1();
                     let mut table = lock(&self.table);
                     table.judge_v1(submission);
-                    self.fail_transition_v1(&mut run, &mut table, reason)?;
-                }
+                    self.fail_transition_v1(&mut run, &mut table, reason)
+                };
                 self.journal_evidence_with_entries_v1(
                     submission,
                     "batch_failed",
-                    reason,
+                    &with_ledger_error_v1(reason, ledger_error),
                     &evidence_entries,
                 )?;
                 Ok(CommitOutcomeV1 {
@@ -617,14 +702,16 @@ impl BatchCommitterV1 {
         ledger
     }
 
-    /// Publishes `entries` as the batch's `non-natural.json`, once.
+    /// Attempts the batch's `non-natural.json` at positive tolerance. The path is attempted at
+    /// most once per batch, whatever the result (revision 6 §4.8): an error may come after the
+    /// file is visible, so no later transition writes it again.
     fn publish_ledger_v1(
         &self,
         entries: Vec<NonNaturalLedgerEntryV1>,
     ) -> Result<Option<PinnedFileV1>, String> {
         if self.tolerance <= 0.0
             || self
-                .ledger_published
+                .ledger_attempted
                 .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             return Ok(None);
@@ -633,25 +720,49 @@ impl BatchCommitterV1 {
             schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
             entries,
         };
-        publish_json(&self.collect_dir, "non-natural.json", &document).map(Some)
+        let pin = publish_json(&self.collect_dir, "non-natural.json", &document)?;
+        #[cfg(test)]
+        if self
+            .fail_ledger_after_link_for_test
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("non-natural.json: the directory sync failed after the link (test hook)"
+                .into());
+        }
+        Ok(Some(pin))
     }
 
-    /// The failure transition (revision 4 §4.8), with the run stop and the table held: unless
-    /// the run has already stopped, the open batch fails, its ledger is frozen and published at
-    /// positive tolerance, and the run stop is set, in that order and in one hold.
+    /// The ledger path's observed state, for a failure receipt: the digest of the file there,
+    /// or its absence (revision 6 §4.8).
+    fn observed_ledger_v1(&self) -> Value {
+        let path = self.collect_dir.join("non-natural.json");
+        match fs::read(&path) {
+            Ok(bytes) => json!({"path": path, "sha256": hex(&Sha256::digest(&bytes))}),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                json!({"path": path, "absent": true})
+            }
+            Err(error) => json!({"path": path, "unreadable": error.to_string()}),
+        }
+    }
+
+    /// The failure transition (revision 6 §4.8), with the run stop and the table held: unless
+    /// the run has already stopped, the open batch fails, its ledger is frozen and its
+    /// publication attempted at positive tolerance (unless the path was attempted), and the run
+    /// stop is set whatever that publication's result. Returns the publication's error, for the
+    /// failure's receipt.
     fn fail_transition_v1(
         &self,
         run: &mut std::sync::RwLockWriteGuard<'_, Option<String>>,
         table: &mut std::sync::MutexGuard<'_, SlotTableV1>,
         reason: &str,
-    ) -> Result<(), String> {
+    ) -> Option<String> {
         if run.is_some() {
-            return Ok(());
+            return None;
         }
         table.fail_v1();
-        self.publish_ledger_v1(self.frozen_ledger_v1())?;
+        let published = self.publish_ledger_v1(self.frozen_ledger_v1());
         **run = Some(reason.to_string());
-        Ok(())
+        published.err()
     }
 
     /// Fails the open batch through the failure transition, for an error the commit path did not
@@ -663,11 +774,11 @@ impl BatchCommitterV1 {
             .unwrap_or_else(PoisonError::into_inner);
         let mut run = self.run_stop.exclusive_v1();
         let mut table = lock(&self.table);
-        self.fail_transition_v1(&mut run, &mut table, reason)?;
+        let ledger_error = self.fail_transition_v1(&mut run, &mut table, reason);
         drop(table);
         drop(run);
         self.journal_v1(&json!({"kind": "batch_failed_locally", "batch": self.batch,
-            "reason": reason}))
+            "reason": reason, "ledger_error": ledger_error, "ledger": self.observed_ledger_v1()}))
     }
 
     /// Every slot's pin in slot order, once every slot is complete.
@@ -679,12 +790,14 @@ impl BatchCommitterV1 {
         self.batch
     }
 
-    /// The seal transition (§7.3 rule 4; revision 4 §4.8), holding the batch's lock and the run
+    /// The seal transition (§7.3 rule 4; revision 6 §4.8), holding the batch's lock and the run
     /// stop exclusively throughout: the batch must be open at exact coverage with its
     /// cross-checks matched; at positive tolerance the winner-only ledger is published and the
-    /// fraction cap checked (a cap exceeded is the failure transition, with that ledger); then
-    /// `publish` writes `collection.json`, given the ledger's pin, and the batch seals. A late
-    /// submission is judged against the open batch or the sealed one, never between.
+    /// fraction cap checked; then `publish` writes `collection.json`, given the ledger's pin, and
+    /// the batch seals. A cap exceeded, or an error in either publication before or after its
+    /// file is visible, is the terminal failure transition under the same locks: the ledger path
+    /// is not written again, and the run stops. A late submission is judged against the open
+    /// batch or the sealed one, never between.
     pub(crate) fn seal_with_v1<T>(
         &self,
         publish: impl FnOnce(Option<PinnedFileV1>) -> Result<T, String>,
@@ -708,47 +821,70 @@ impl BatchCommitterV1 {
         let ledger = self.winner_ledger_v1();
         let failed_slots: BTreeSet<usize> = ledger.iter().map(|entry| entry.slot).collect();
         let failed_fraction = failed_slots.len() as f32 / self.slot_locks.len() as f32;
-        let ledger_pin = self.publish_ledger_v1(ledger)?;
-        if self.tolerance > 0.0 && failed_fraction > self.tolerance {
-            let reason = format!(
-                "non-natural episode fraction {failed_fraction} exceeds the configured maximum \
-                 {}",
-                self.tolerance
-            );
-            self.fail_transition_v1(&mut run, &mut table, &reason)?;
-            drop(table);
-            drop(run);
-            self.journal_v1(&json!({"kind": "batch_failed", "batch": self.batch,
-                "reason": reason}))?;
-            return Err(reason);
+        let attempted = (|| {
+            let ledger_pin = self.publish_ledger_v1(ledger)?;
+            if self.tolerance > 0.0 && failed_fraction > self.tolerance {
+                return Err(format!(
+                    "non-natural episode fraction {failed_fraction} exceeds the configured \
+                     maximum {}",
+                    self.tolerance
+                ));
+            }
+            publish(ledger_pin)
+        })();
+        match attempted {
+            Ok(published) => {
+                table.seal_v1();
+                drop(table);
+                drop(run);
+                lock(&self.journal)
+                    .append_v1(&json!({"kind": "batch_sealed", "batch": self.batch}))?;
+                Ok(published)
+            }
+            Err(reason) => {
+                let ledger_error = self.fail_transition_v1(&mut run, &mut table, &reason);
+                let observed = self.observed_ledger_v1();
+                drop(table);
+                drop(run);
+                self.journal_v1(&json!({"kind": "batch_failed", "batch": self.batch,
+                    "reason": reason, "ledger_error": ledger_error, "ledger": observed}))?;
+                Err(reason)
+            }
         }
-        let published = publish(ledger_pin)?;
-        table.seal_v1();
-        drop(table);
-        drop(run);
-        lock(&self.journal).append_v1(&json!({"kind": "batch_sealed", "batch": self.batch}))?;
-        Ok(published)
     }
 
-    /// The commit gate (§7.3 rule 5; amendment A1). It first waits, up to `wait`, until every
-    /// frame registered with it has been judged, and closes; later frames are judged against
-    /// the committed batch. Then `publish` writes the iteration's `complete.json` only while the
-    /// batch is sealed and the run has not stopped, with the stop lock exclusive and the table
-    /// locked, and the batch commits with it.
+    /// The commit gate (§7.3 rule 5; amendment A1; revision 7 §4.2), in order:
+    /// 1. closing: new registrations pause;
+    /// 2. draining: holding no lock a judgment needs, until no registered frame remains;
+    /// 3. closed: under the batch's lock held exclusively and the run stop held shared, `publish`
+    ///    writes the iteration's `complete.json`, only while the batch is sealed and the run has
+    ///    not stopped, and the batch commits with it;
+    /// 4. resuming: paused admissions register, and are judged once the batch lock is released.
+    ///
+    /// A `complete.json` error, before or after the file is visible, stops the run: the batch
+    /// lock is kept while the shared run stop guard is traded for the exclusive one. A drain that
+    /// outlasts `wait` also stops the run.
     pub(crate) fn commit_with_v1<T>(
         &self,
         wait: Duration,
         publish: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
+        lock(&self.gate.state).closing = true;
+        let _closing = ClosingV1(&self.gate);
+        let deadline = Instant::now() + wait;
         {
-            let deadline = Instant::now() + wait;
             let mut gate = lock(&self.gate.state);
             while gate.registered > 0 {
                 if Instant::now() >= deadline {
-                    return Err(format!(
+                    let reason = format!(
                         "pooled batch {}: {} received frames were not judged in time",
                         self.batch, gate.registered
-                    ));
+                    );
+                    drop(gate);
+                    self.run_stop.stop_v1(&reason);
+                    let _ = self.journal_v1(&json!({"kind": "commit_failed",
+                        "batch": self.batch, "reason": reason}));
+                    return Err(reason);
                 }
                 gate = self
                     .gate
@@ -757,9 +893,8 @@ impl BatchCommitterV1 {
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             }
-            gate.closed = true;
         }
-        let _exclusive = self
+        let exclusive = self
             .stop_lock
             .write()
             .unwrap_or_else(PoisonError::into_inner);
@@ -770,6 +905,11 @@ impl BatchCommitterV1 {
                 self.batch
             ));
         }
+        {
+            let mut gate = lock(&self.gate.state);
+            debug_assert_eq!(gate.registered, 0, "registrations pause while the gate closes");
+            gate.closed = true;
+        }
         let mut table = lock(&self.table);
         if table.phase_v1() != BatchPhaseV1::Sealed {
             return Err(format!(
@@ -778,8 +918,23 @@ impl BatchCommitterV1 {
                 table.phase_v1()
             ));
         }
-        let published = publish()?;
+        let published = match publish() {
+            Ok(published) => published,
+            Err(error) => {
+                drop(table);
+                drop(run);
+                let reason = format!("pooled batch {}: complete.json: {error}", self.batch);
+                self.run_stop.stop_v1(&reason);
+                drop(exclusive);
+                let _ = self.journal_v1(&json!({"kind": "commit_failed",
+                    "batch": self.batch, "reason": reason}));
+                return Err(reason);
+            }
+        };
         table.commit_v1();
+        drop(table);
+        drop(run);
+        drop(exclusive);
         lock(&self.journal).append_v1(&json!({"kind": "batch_committed", "batch": self.batch}))?;
         Ok(published)
     }
@@ -829,16 +984,199 @@ mod tests {
     }
 
     fn committer(root: &Path, slots: usize) -> (BatchCommitterV1, PathBuf) {
+        committer_at(root, slots, 0.0)
+    }
+
+    fn committer_at(root: &Path, slots: usize, tolerance: f32) -> (BatchCommitterV1, PathBuf) {
         let journal_path = root.join("journal.jsonl");
         let journal = Arc::new(Mutex::new(
             JournalV1::create_v1(&journal_path, json!({"test": true})).unwrap(),
         ));
         let collect = root.join("run/iterations/000003/attempt-000000/collect");
         (
-            BatchCommitterV1::open_v1(3, &collect, slots, slots - 1, journal, Arc::default(), 0.0)
-                .unwrap(),
+            BatchCommitterV1::open_v1(
+                3,
+                &collect,
+                slots,
+                slots - 1,
+                journal,
+                Arc::default(),
+                tolerance,
+            )
+            .unwrap(),
             journal_path,
         )
+    }
+
+    /// One slot, committed locally and cross-checked: ready to seal.
+    fn ready_one_slot(committer: &BatchCommitterV1) {
+        let (zero, bytes) = record(0, b"{\"slot\":0}", SubmissionSourceV1::Local { worker: 0 });
+        committer
+            .submit_v1(&zero, Some(&bytes), None, Vec::new())
+            .unwrap();
+        let (check, check_bytes) = record(
+            0,
+            b"{\"slot\":0}",
+            SubmissionSourceV1::CrossCheck { worker: 0 },
+        );
+        let outcome = committer
+            .submit_v1(&check, Some(&check_bytes), None, Vec::new())
+            .unwrap();
+        assert_eq!(outcome.decision, IngestDecisionV1::AlreadyCommitted);
+    }
+
+    fn late_fail() -> SubmissionV1 {
+        SubmissionV1 {
+            slot: 0,
+            generation: 1,
+            source: remote(),
+            kind: SubmissionKindV1::Fail {
+                ledger_sha256: "late".into(),
+                reason: "a stale FAIL".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_ledger_error_after_its_link_is_terminal_and_the_path_is_never_written_again() {
+        let root = temp("ledger-visible");
+        let (committer, journal) = committer_at(&root.0, 1, 0.5);
+        ready_one_slot(&committer);
+        committer.fail_ledger_after_link_for_test_v1();
+        let mut collection_written = false;
+        assert!(committer
+            .seal_with_v1(|_| {
+                collection_written = true;
+                Ok(())
+            })
+            .is_err());
+        assert!(!collection_written, "collection.json is not attempted");
+        assert_eq!(committer.phase_v1(), BatchPhaseV1::Failed);
+        assert!(committer.run_stop_v1().stopped_v1());
+        let ledger = root
+            .0
+            .join("run/iterations/000003/attempt-000000/collect/non-natural.json");
+        let bytes = fs::read(&ledger).unwrap();
+        let (records, _) = read_journal_v1(&journal).unwrap();
+        let failed = records
+            .iter()
+            .find(|r| r["kind"] == "batch_failed")
+            .unwrap();
+        assert_eq!(failed["ledger"]["sha256"], hex(&Sha256::digest(&bytes)));
+        let outcome = committer
+            .submit_v1(&late_fail(), None, None, Vec::new())
+            .unwrap();
+        assert_eq!(outcome.decision, IngestDecisionV1::EvidenceOnly);
+        assert_eq!(fs::read(&ledger).unwrap(), bytes, "the ledger path is never rewritten");
+        assert!(committer
+            .commit_with_v1(Duration::from_secs(5), || Ok(()))
+            .is_err());
+    }
+
+    #[test]
+    fn a_collection_error_after_the_ledger_is_terminal_under_the_same_locks() {
+        let root = temp("collection-visible");
+        let (committer, journal) = committer_at(&root.0, 1, 0.5);
+        ready_one_slot(&committer);
+        let error = committer
+            .seal_with_v1(|pin: Option<PinnedFileV1>| -> Result<(), String> {
+                assert!(pin.is_some(), "the ledger was published first");
+                Err("collection.json: the readback failed after the link".into())
+            })
+            .unwrap_err();
+        assert!(error.contains("readback"));
+        assert_eq!(committer.phase_v1(), BatchPhaseV1::Failed);
+        assert!(committer.run_stop_v1().stopped_v1());
+        let (records, _) = read_journal_v1(&journal).unwrap();
+        let failed = records
+            .iter()
+            .find(|r| r["kind"] == "batch_failed")
+            .unwrap();
+        assert!(failed["ledger"]["sha256"].is_string());
+        assert!(failed["ledger_error"].is_null(), "the failure did not write the ledger");
+    }
+
+    #[test]
+    fn registrations_pause_while_the_gate_closes_so_alternating_frames_cannot_starve_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = temp("gate-drain");
+        let (committer, journal) = committer(&root.0, 1);
+        ready_one_slot(&committer);
+        committer.seal_with_v1(|_| Ok(())).unwrap();
+        let committer = Arc::new(committer);
+        let stop = Arc::new(AtomicBool::new(false));
+        // Two readers whose registrations overlap, as two sessions alternating durable replays.
+        let readers: Vec<_> = [0u64, 2]
+            .into_iter()
+            .map(|offset| {
+                let committer = Arc::clone(&committer);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(offset));
+                    let mut after_commit = 0usize;
+                    while !stop.load(Ordering::Acquire) {
+                        let ticket = committer.register_v1();
+                        if committer.phase_v1() == BatchPhaseV1::Committed {
+                            after_commit += 1;
+                        }
+                        std::thread::sleep(Duration::from_millis(4));
+                        drop(ticket);
+                    }
+                    after_commit
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(30));
+        committer
+            .commit_with_v1(Duration::from_secs(20), || Ok(()))
+            .unwrap();
+        assert_eq!(committer.phase_v1(), BatchPhaseV1::Committed);
+        std::thread::sleep(Duration::from_millis(30));
+        stop.store(true, Ordering::Release);
+        let resumed: usize = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(resumed > 0, "paused admissions resume after the close");
+        let (records, _) = read_journal_v1(&journal).unwrap();
+        assert!(records.iter().any(|r| r["kind"] == "batch_committed"));
+    }
+
+    #[test]
+    fn a_complete_error_stops_the_run() {
+        let root = temp("complete-error");
+        let (committer, _) = committer(&root.0, 1);
+        ready_one_slot(&committer);
+        committer.seal_with_v1(|_| Ok(())).unwrap();
+        assert!(committer
+            .commit_with_v1(Duration::from_secs(5), || -> Result<(), String> {
+                Err("complete.json: the directory sync failed".into())
+            })
+            .is_err());
+        assert!(committer.run_stop_v1().stopped_v1());
+        assert_eq!(committer.phase_v1(), BatchPhaseV1::Sealed);
+    }
+
+    #[test]
+    fn a_durable_slot_is_judged_by_identity_without_its_bytes() {
+        let root = temp("durable");
+        let (committer, _) = committer(&root.0, 2);
+        let (pending, _) = record(1, b"{\"slot\":1}", remote());
+        assert!(
+            committer.submit_v1(&pending, None, None, Vec::new()).is_err(),
+            "a slot that is not durable needs the bytes"
+        );
+        let (zero, bytes) = record(0, b"{\"slot\":0}", SubmissionSourceV1::Local { worker: 0 });
+        committer
+            .submit_v1(&zero, Some(&bytes), None, Vec::new())
+            .unwrap();
+        let (same, _) = record(0, b"{\"slot\":0}", remote());
+        let outcome = committer
+            .submit_v1(&same, None, None, Vec::new())
+            .unwrap();
+        assert_eq!(outcome.decision, IngestDecisionV1::AlreadyCommitted);
+        let (other, _) = record(0, b"{\"slot\":\"other\"}", remote());
+        let outcome = committer
+            .submit_v1(&other, None, None, Vec::new())
+            .unwrap();
+        assert!(matches!(outcome.decision, IngestDecisionV1::FailBatch { .. }));
     }
 
     fn record(

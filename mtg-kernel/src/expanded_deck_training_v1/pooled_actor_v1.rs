@@ -1706,7 +1706,18 @@ fn serve_lease_v1(
                 setup.trajectory_format,
                 setup.record_envelope,
             )?;
-            let decoded_length = trajectory_container_v1::record_length_v1(&bytes, u64::MAX)?;
+            // The wire body is the record's `zstd1` seal (M1b design §2; v5 §6.3): the
+            // canonical bytes themselves for envelope `zstd1`, sealed here for `none`. The
+            // digest stays over the canonical bytes, and the decoded length is the frame's
+            // declared content size.
+            let payload_sha256 = sha256_hex_v1(&bytes);
+            let body = match setup.record_envelope {
+                RecordEnvelopeV1::None => {
+                    Arc::new(RecordEnvelopeV1::Zstd1.seal_v1(&bytes)?.into_owned())
+                }
+                RecordEnvelopeV1::Zstd1 => bytes,
+            };
+            let decoded_length = super::record_envelope_v1::record_length_v1(&body, u64::MAX)?;
             let identity = RecordIdentityV1 {
                 lineage: session.lineage.clone(),
                 epoch: session.epoch.clone(),
@@ -1716,17 +1727,17 @@ fn serve_lease_v1(
                 attempt: u32::try_from(entries.len()).map_err(err)?,
                 behavior_sha256: setup.state_hash.clone(),
                 schema: setup.schema.clone(),
-                payload_sha256: sha256_hex_v1(&bytes),
+                payload_sha256,
                 ledger_sha256: ledger_sha256_v1(&entries)?,
                 actor_build: session.build.clone(),
                 payload_kind: PayloadKindV1::SealedJson,
-                wire_length: bytes.len() as u64,
+                wire_length: body.len() as u64,
                 decoded_length,
             };
             shared.offer_result_v1(Box::new(HeldResultV1 {
                 identity,
                 ledger: ledger_values_v1(&entries)?,
-                body: bytes,
+                body,
                 term: Duration::from_millis(lease.binding.lease_term_ms),
             }))
         }
