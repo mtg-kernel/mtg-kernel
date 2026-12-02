@@ -180,6 +180,7 @@ pub(crate) mod pooled_receiver_v1;
 pub(crate) mod pooled_stream_v1;
 #[cfg(test)]
 pub(crate) mod pooled_test_support_v1;
+mod pooled_typed_bound_v1;
 
 /// Selects the pooled collection backend for this process (E3, design v5 §4): a process
 /// option, never a run-config member, so `run.json` and every command keep their bytes. The

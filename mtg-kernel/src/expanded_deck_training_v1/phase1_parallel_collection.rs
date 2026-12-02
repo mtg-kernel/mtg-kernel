@@ -728,6 +728,12 @@ pub(super) fn collect_parallel_v1(
             encoder_refusal_voids.is_none(),
             "the pooled backend refuses encoder refusal voids",
         )?;
+        // M1 keeps sealed JSON (2026-12-01): the receiver's typed bound sizes JSON records
+        // (M1b design revision 14 §4.12).
+        ensure(
+            trajectory_format.is_json(),
+            "the pooled backend decodes JSON trajectory records only",
+        )?;
     }
     if pooled.is_some_and(|config| config.remote.is_some()) {
         ensure(

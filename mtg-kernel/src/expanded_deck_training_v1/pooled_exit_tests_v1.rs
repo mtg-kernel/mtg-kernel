@@ -12,7 +12,7 @@ use super::pooled_ingest_v1::{
 use super::pooled_journal_v1::read_journal_v1;
 use super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1};
 use super::pooled_test_support_v1::{
-    live_peer_v1, record_frame_v1, scripted_peer_v1, LivePeerV1, RigV1,
+    live_peer_v1, record_frame_v1, scripted_peer_v1, try_live_peer_v1, LivePeerV1, RigV1,
 };
 use super::*;
 use std::collections::BTreeSet;
@@ -263,6 +263,214 @@ fn a_wrong_lease_second_body_on_an_answered_id_is_refused_with_no_second_credit(
         .iter()
         .any(|r| r["slot"].as_u64() == Some(a.1) && r["durable"] == true));
     assert!(!rig.receiver.run_stop_v1().stopped_v1());
+    rig.close_v1();
+}
+
+/// B1 (revision 14): a body owns its reservation until its last reference is released, whatever
+/// its id's cached outcome. A second body with another payload on an answered id binds the
+/// session's credit and is held in its inline verification while its session closes and a
+/// replacement opens. The closed session still holds its carve and its reader allowance: the
+/// budgets show both sessions' carves, and a third session is refused at the session limit.
+/// When the reader lets go, the old carve returns exactly once, no outcome is sent again, and
+/// no second credit.
+#[test]
+fn an_answered_ids_second_body_keeps_its_reservation_across_a_close_and_reopen() {
+    let mut rig = RigV1::new_v1(
+        "pooled-exit-b1",
+        4,
+        2_026_120_400,
+        Duration::from_secs(600),
+        ReceiverSettingsV1 {
+            max_sessions: 2,
+            ..ReceiverSettingsV1::default()
+        },
+        ReceiverHooksV1::default(),
+    );
+    let settings = rig.receiver.settings.clone();
+    let carve = (
+        settings.session_wire_credit_bytes,
+        settings.session_decoded_credit_bytes,
+    );
+    let live = live_peer_v1(&rig.receiver, "b1-first", 1);
+    rig.open_v1(&[&live]);
+    let a = live.next_lease_v1(WAIT_V1);
+    live.send_v1(&rig.record_v1(a, 1));
+    assert!(
+        reply_within_v1(&live, WAIT_V1, |header| {
+            matches!(
+                header,
+                FrameHeaderV1::Ack {
+                    transmission: 1,
+                    ..
+                }
+            )
+        })
+        .is_some(),
+        "the first body is acknowledged"
+    );
+    assert!(rig.durable_v1(a.1));
+    eventually_v1("the first body's charge returns", || {
+        live.peer.credit_used_v1() == (0, 0)
+    });
+    let (wire_free, decoded_free, held) = rig.receiver.budgets_v1();
+    assert_eq!(held, 1);
+    rig.receiver.set_hooks_v1(ReceiverHooksV1 {
+        hold_inline_verification: true,
+        ..ReceiverHooksV1::default()
+    });
+    let other_slot = (0..rig.episodes.len() as u64)
+        .find(|slot| *slot != a.1)
+        .unwrap();
+    let second = record_frame_v1(
+        &rig.receiver,
+        &rig.lineage,
+        &rig.behavior,
+        a,
+        &rig.reference_v1(other_slot),
+        1,
+    );
+    let charge = charge_of_v1(&second);
+    live.send_v1(&second);
+    eventually_v1("the reader holds the second body at its verification", || {
+        rig.receiver.inline_held_v1() == 1
+    });
+    assert_eq!(
+        live.peer.credit_used_v1(),
+        charge,
+        "the second body is charged to the session's credit"
+    );
+    // Its reader now holds the body in its inline verification. The session closes meanwhile.
+    rig.receiver
+        .close_session_for_test_v1(&live.peer, "the B1 exit closes the session");
+    assert!(live.peer.end_v1().is_some());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        live.peer.credit_used_v1(),
+        charge,
+        "the body keeps its charge after its session closes"
+    );
+    assert_eq!(live.peer.carve_returns_v1(), 0);
+    assert!(!live.peer.reader_exited_v1());
+    assert_eq!(
+        rig.receiver.budgets_v1(),
+        (wire_free, decoded_free, 1),
+        "the closed session's carve and reader allowance are still held"
+    );
+    // The replacement session carves its own credit beside the held one.
+    let replacement = live_peer_v1(&rig.receiver, "b1-replacement", 1);
+    assert_eq!(
+        rig.receiver.budgets_v1(),
+        (wire_free - carve.0, decoded_free - carve.1, 2),
+        "both sessions' carves are counted"
+    );
+    let refused = try_live_peer_v1(&rig.receiver, "b1-third", 1).err().unwrap();
+    assert!(refused.contains("reader allowance"), "{refused}");
+    // The reader lets go: it refuses the wrong-lease body, then exits.
+    rig.receiver.set_hooks_v1(ReceiverHooksV1::default());
+    eventually_v1("the closed session's last release", || {
+        live.peer.carve_returns_v1() == 1 && live.peer.reader_exited_v1()
+    });
+    assert_eq!(live.peer.credit_used_v1(), (0, 0));
+    assert_eq!(
+        rig.receiver.budgets_v1(),
+        (wire_free, decoded_free, 1),
+        "the old carve returned, once, and the replacement's stays"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(live.peer.carve_returns_v1(), 1, "exactly once");
+    assert!(
+        reply_within_v1(&live, Duration::from_millis(500), |header| {
+            matches!(
+                header,
+                FrameHeaderV1::Ack {
+                    transmission: 1,
+                    ..
+                } | FrameHeaderV1::Release {
+                    transmission: 1,
+                    ..
+                }
+            )
+        })
+        .is_none(),
+        "no outcome is sent again for the answered id"
+    );
+    assert!(journal_kinds_v1(&rig, "record_refused")
+        .iter()
+        .any(|r| r["slot"].as_u64() == Some(a.1) && r["durable"] == true));
+    assert!(!rig.receiver.run_stop_v1().stopped_v1(), "no conflict");
+    replacement.peer.close_v1(Duration::from_secs(5));
+    rig.close_v1();
+}
+
+/// The reference's bytes for a slot with one tensor index array replaced by `zeros` zeros:
+/// two bytes each in JSON, eight in the vector and sixteen with its growth room. Its episode and
+/// behavior still verify.
+fn inflated_v1(reference: &[u8], zeros: usize) -> Vec<u8> {
+    let mut record: Value = serde_json::from_slice(reference).unwrap();
+    record["decisions"][0]["tensor"]["object_card_ids"] = json!(vec![0; zeros]);
+    serde_json::to_vec(&record).unwrap()
+}
+
+/// B2 (revision 14): a record that passes the length checks but exceeds its typed bound is
+/// refused before its parse, on both sides of durability: journaled with the bound as its
+/// reason, its session closed, and no conflict. Its episode and behavior would verify, so on the
+/// durable side it is otherwise a verified same-lease divergent record, and on the other side a
+/// submission that commits.
+#[test]
+fn a_record_above_its_typed_bound_is_refused_on_both_sides_of_durability() {
+    let mut rig = RigV1::new_v1(
+        "pooled-exit-b2",
+        4,
+        2_026_120_300,
+        Duration::from_secs(600),
+        ReceiverSettingsV1::default(),
+        ReceiverHooksV1::default(),
+    );
+    let factor = rig.receiver.settings.typed_bound_factor;
+    assert!(
+        factor < 12,
+        "zeros in an index array reach twelve typed bytes per byte"
+    );
+    let before = live_peer_v1(&rig.receiver, "b2-before", 1);
+    let after = live_peer_v1(&rig.receiver, "b2-after", 1);
+    rig.open_v1(&[&before, &after]);
+    let open_key = before.next_lease_v1(WAIT_V1);
+    let durable_key = after.next_lease_v1(WAIT_V1);
+    assert_eq!(
+        rig.commit_locally_v1(durable_key.1),
+        IngestDecisionV1::Publish
+    );
+    for (live, key) in [(&before, open_key), (&after, durable_key)] {
+        let durable = rig.durable_v1(key.1);
+        let reference = rig.reference_v1(key.1);
+        // Enough zeros that the record's typed size passes F times its length.
+        let zeros = (factor as usize * reference.len()) / (24 - 2 * factor as usize) + 100_000;
+        let body = inflated_v1(&reference, zeros);
+        let typed = super::pooled_typed_bound_v1::typed_size_v1(&body, false);
+        assert!(typed > factor * body.len() as u64);
+        assert!(body.len() as u64 <= rig.receiver.settings.record_bound_bytes);
+        let frame = record_frame_v1(&rig.receiver, &rig.lineage, &rig.behavior, key, &body, 1);
+        live.send_v1(&frame);
+        eventually_v1("the over-bound body's session closes", || {
+            live.peer.end_v1().is_some()
+        });
+        let refused = journal_kinds_v1(&rig, "record_refused");
+        assert!(
+            refused.iter().any(|r| {
+                r["slot"].as_u64() == Some(key.1)
+                    && r["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("above its typed bound"))
+            }),
+            "durable {durable}: {refused:?}"
+        );
+        assert!(
+            !rig.receiver.run_stop_v1().stopped_v1(),
+            "no conflict, durable {durable}"
+        );
+        assert_eq!(rig.durable_v1(key.1), durable, "nothing commits");
+    }
+    assert_eq!(rig.committer.phase_v1(), BatchPhaseV1::Open);
     rig.close_v1();
 }
 

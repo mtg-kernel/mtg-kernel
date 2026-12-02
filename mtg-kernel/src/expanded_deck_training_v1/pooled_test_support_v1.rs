@@ -357,6 +357,15 @@ pub(super) fn silent_peer_v1(
 
 /// Opens a [`LivePeerV1`] named `name` with `workers` lease capacity.
 pub(super) fn live_peer_v1(receiver: &Arc<ReceiverV1>, name: &str, workers: u64) -> LivePeerV1 {
+    try_live_peer_v1(receiver, name, workers).unwrap()
+}
+
+/// Opens a [`LivePeerV1`], or returns why the receiver did not admit its session.
+pub(super) fn try_live_peer_v1(
+    receiver: &Arc<ReceiverV1>,
+    name: &str,
+    workers: u64,
+) -> Result<LivePeerV1, String> {
     let (near, far) = socket_pair_v1();
     let build = own_build_v1().unwrap();
     let hello = FrameHeaderV1::HelloA {
@@ -369,9 +378,7 @@ pub(super) fn live_peer_v1(receiver: &Arc<ReceiverV1>, name: &str, workers: u64)
     write_frame_v1(&mut script, &hello, &[]).unwrap();
     script.flush().unwrap();
     let (stream, interrupt) = learner_stream_v1(near);
-    let peer = receiver
-        .open_session_v1(name, workers as usize, stream, Some(interrupt))
-        .unwrap();
+    let peer = receiver.open_session_v1(name, workers as usize, stream, Some(interrupt))?;
     let writer = Arc::new(Mutex::new(script));
     let behavior = Arc::new(Mutex::new(None));
     let (lease_sender, leases) = std::sync::mpsc::channel();
@@ -411,13 +418,13 @@ pub(super) fn live_peer_v1(receiver: &Arc<ReceiverV1>, name: &str, workers: u64)
             }
         });
     }
-    LivePeerV1 {
+    Ok(LivePeerV1 {
         peer,
         writer,
         leases: Mutex::new(leases),
         replies: Mutex::new(replies),
         behavior,
-    }
+    })
 }
 
 /// A RECORD frame for `key` carrying `canonical`, a slot's canonical bytes at attempt 0 with no

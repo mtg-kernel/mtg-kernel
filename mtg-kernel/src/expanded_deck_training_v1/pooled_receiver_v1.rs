@@ -64,6 +64,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The durable path's zstd window bound (§4.3): 1 MiB, above level 1's 512 KiB.
 const DECODE_WINDOW_LOG_V1: u32 = 20;
 
+/// F, the typed bound's factor (revision 14 §4.12): the archive's largest typed size per decoded
+/// byte, with a margin.
+pub(crate) const TYPED_BOUND_FACTOR_V1: u64 = 8;
+
 /// Ends a session's stream from another thread (§1).
 pub(crate) type InterruptV1 = Box<dyn Fn() + Send + Sync>;
 
@@ -82,6 +86,13 @@ pub(crate) struct ReceiverSettingsV1 {
     pub(crate) actor_limit_bytes: u64,
     /// The most transmission ids one session may use (§4.9).
     pub(crate) id_history_limit: usize,
+    /// F (revision 14 §4.12): a record's typed size may be at most this many times its decoded
+    /// length. One typed bound, F times the record bound, is each verify worker's working set
+    /// and each session reader's inline working set.
+    pub(crate) typed_bound_factor: u64,
+    /// The most sessions holding a reader allowance at once (revision 14 §4.9): a session holds
+    /// one from HELLO until its last release, open or closing.
+    pub(crate) max_sessions: usize,
     pub(crate) outbox_frames: usize,
     pub(crate) version_wait_ms: u64,
     pub(crate) deadline_base_ms: u64,
@@ -99,6 +110,8 @@ impl Default for ReceiverSettingsV1 {
             session_decoded_credit_bytes: 256 << 20,
             actor_limit_bytes: 1 << 30,
             id_history_limit: 1 << 18,
+            typed_bound_factor: TYPED_BOUND_FACTOR_V1,
+            max_sessions: 8,
             outbox_frames: 4096,
             version_wait_ms: 600_000,
             deadline_base_ms: 30_000,
@@ -132,6 +145,9 @@ pub(crate) struct ReceiverHooksV1 {
     /// Each session's writer stalls inside its write, once the send is decided, until the hook
     /// clears or the session ends (the stalled-writer exit, §6).
     pub(crate) stall_writes: bool,
+    /// A reader waits before verifying a durable slot's other payload inline, until the hook
+    /// clears, whether or not its session has closed meanwhile (the B1 exit, revision 14 §6).
+    pub(crate) hold_inline_verification: bool,
     /// The measured-shares hook (§5): each batch opened leases by slot affinity, (modulus,
     /// remainder): the remote slots are those with `slot % modulus == remainder`.
     pub(crate) slot_affinity: Option<(u64, u64)>,
@@ -170,14 +186,16 @@ struct RecordJobV1 {
     identity: RecordIdentityV1,
     transmission: u64,
     entries: Vec<NonNaturalLedgerEntryV1>,
-    /// The canonical published bytes (§2).
-    canonical: Arc<Vec<u8>>,
+    /// The canonical published bytes (§2), until the last holder lets go: it drops the job's
+    /// reference before the reservation returns (revision 14 §4.9, B1). Each holder works on a
+    /// reference of its own, dropped before it lets go.
+    canonical: Mutex<Option<Arc<Vec<u8>>>>,
     reservation: Mutex<Option<ReservationV1>>,
     ticket: Mutex<Option<GateTicketV1>>,
     /// Exactly one worker claims a job's commit (§4.10).
     claimed: AtomicBool,
-    /// Workers holding the job; its reservation and outcome wait for the last (revision 8
-    /// §4.9). Admission gives it one hold, which its first worker inherits.
+    /// Workers holding the job; its bytes, its reservation and its outcome wait for the last
+    /// (revision 8 §4.9). Admission gives it one hold, which its first worker inherits.
     holders: AtomicUsize,
     /// The claimer's outcome, ACK when true, sent when the last holder lets go.
     outcome: Mutex<Option<bool>>,
@@ -281,11 +299,14 @@ enum IoV1 {
     Writing(Instant),
 }
 
-/// An admitted frame whose body is still being read: retired if the session closes.
+/// An admitted frame whose body is still being read. A close retires it: its registration ends
+/// at once, and its reservation stays with its reader, which returns it once it has let go of
+/// the body's bytes (revision 14 §4.4, B1).
 struct PartialFrameV1 {
     ticket: Option<GateTicketV1>,
     reservation: Option<ReservationV1>,
     key: KeyV1,
+    retired: bool,
 }
 
 /// A durable slot's frame, judged on its streamed bytes (§4.3).
@@ -332,8 +353,14 @@ struct PeerStateV1 {
     issued: BTreeSet<KeyV1>,
     announced_gap: Option<(u64, u64)>,
     end: Option<String>,
-    /// The session's credits, carved from the budgets at HELLO, until they return.
+    /// The session's credits, carved from the budgets at HELLO, with its reader allowance, until
+    /// its last release (revision 14 §4.9, B1).
     carved: Option<(u64, u64)>,
+    /// Whether the session's reader has exited, having let go of every body it read. A session
+    /// whose reader never started counts as exited.
+    reader_exited: bool,
+    /// How many times the session's carve has returned: once, at its last release.
+    carve_returns: u32,
     wire_used: u64,
     decoded_used: u64,
     ids: BTreeMap<u64, IdStateV1>,
@@ -341,6 +368,19 @@ struct PeerStateV1 {
     granted: BTreeSet<u64>,
     io: Option<IoV1>,
     partial: Option<PartialFrameV1>,
+}
+
+/// A session's last release (revision 14 §4.9, B1): once it has closed, its reader has exited and
+/// every body charged to its credit has let go, its carve (its credits, and with it its reader
+/// allowance) is taken to return, exactly once.
+fn last_release_v1(state: &mut PeerStateV1) -> Option<(u64, u64)> {
+    if state.end.is_none() || !state.reader_exited || state.wire_used != 0 || state.decoded_used != 0
+    {
+        return None;
+    }
+    let carve = state.carved.take()?;
+    state.carve_returns += 1;
+    Some(carve)
 }
 
 #[derive(Default)]
@@ -363,6 +403,16 @@ impl PeerSessionV1 {
     pub(crate) fn credit_used_v1(&self) -> (u64, u64) {
         let state = lock(&self.state);
         (state.wire_used, state.decoded_used)
+    }
+
+    /// How many times the session's carve has returned (B1's exit: exactly once).
+    pub(crate) fn carve_returns_v1(&self) -> u32 {
+        lock(&self.state).carve_returns
+    }
+
+    /// Whether the session's reader has exited.
+    pub(crate) fn reader_exited_v1(&self) -> bool {
+        lock(&self.state).reader_exited
     }
 
     fn forget_v1(&self, key: KeyV1) {
@@ -432,6 +482,10 @@ struct ReceiverStateV1 {
     /// Whether a gap worker holds the one gap service outside the GRANT reserve (revision 11
     /// §4.10): taken at dispatch, held until that service finishes, across gap changes.
     extra_gap_service: bool,
+    /// Sessions holding a reader allowance: from HELLO until their last release (B1).
+    sessions_held: usize,
+    /// Readers waiting at the B1 exit's hold, each with its body.
+    inline_held: usize,
     batches: BTreeMap<u64, RoutableV1>,
     ordinary: VecDeque<Arc<RecordJobV1>>,
     gap_jobs: VecDeque<Arc<RecordJobV1>>,
@@ -482,6 +536,8 @@ impl ReceiverV1 {
                 wire: DecodedBudgetV1::new_v1(settings.wire_budget_bytes, reserve),
                 decoded: DecodedBudgetV1::new_v1(settings.decoded_budget_bytes, reserve),
                 extra_gap_service: false,
+                sessions_held: 0,
+                inline_held: 0,
                 batches: BTreeMap::new(),
                 ordinary: VecDeque::new(),
                 gap_jobs: VecDeque::new(),
@@ -547,7 +603,15 @@ impl ReceiverV1 {
             self.settings.session_decoded_credit_bytes,
         );
         {
+            // B1: a reader allowance is held from here until the session's last release, so
+            // sessions that have closed but not yet let go count too.
             let mut state = lock(&self.state);
+            if state.sessions_held >= self.settings.max_sessions {
+                return Err(format!(
+                    "peer {name}: {} sessions already hold a reader allowance",
+                    state.sessions_held
+                ));
+            }
             if !state.wire.try_reserve_v1(carve.0) {
                 return Err(format!(
                     "peer {name}: the wire budget cannot back its credit"
@@ -559,6 +623,7 @@ impl ReceiverV1 {
                     "peer {name}: the decoded budget cannot back its credit"
                 ));
             }
+            state.sessions_held += 1;
         }
         let peer = Arc::new(PeerSessionV1 {
             name: name.into(),
@@ -566,6 +631,7 @@ impl ReceiverV1 {
             holder: format!("peer-{name}"),
             state: Mutex::new(PeerStateV1 {
                 carved: Some(carve),
+                reader_exited: true,
                 io: Some(IoV1::Reading(Instant::now() + self.settings.deadline_v1(0))),
                 ..PeerStateV1::default()
             }),
@@ -630,19 +696,27 @@ impl ReceiverV1 {
             state.alive = true;
             state.workers = workers.max(1).min(actor_workers);
             state.actor_workers = actor_workers;
+            state.reader_exited = false;
         }
         let receiver = Arc::clone(self);
         let reading = Arc::clone(&peer);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("e3-peer-{name}"))
-            .spawn(move || receiver.read_loop_v1(&reading, &mut reader))
-            .map_err(err)?;
+            .spawn(move || receiver.read_loop_v1(&reading, &mut reader));
+        if let Err(error) = spawned {
+            lock(&peer.state).reader_exited = true;
+            self.close_session_v1(&peer, "its reader did not start");
+            return Err(format!("peer {name}: {error}"));
+        }
         let receiver = Arc::clone(self);
         let writing = Arc::clone(&peer);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("e3-writer-{name}"))
-            .spawn(move || receiver.write_loop_v1(&writing, &mut writer))
-            .map_err(err)?;
+            .spawn(move || receiver.write_loop_v1(&writing, &mut writer));
+        if let Err(error) = spawned {
+            self.close_session_v1(&peer, "its writer did not start");
+            return Err(format!("peer {name}: {error}"));
+        }
         Ok(peer)
     }
 
@@ -737,6 +811,17 @@ impl ReceiverV1 {
             lock(&peer.state).io = None;
         };
         self.close_session_v1(peer, &end);
+        // The reader has let go of every body it read: it was the last holder of each it judged
+        // inline, and of its partial frame. Its session's last release may be now (B1).
+        let carve = {
+            let mut state = lock(&peer.state);
+            state.reader_exited = true;
+            last_release_v1(&mut state)
+        };
+        if let Some(carve) = carve {
+            self.return_carve_v1(carve);
+        }
+        peer.changed.notify_all();
     }
 
     /// Closes a session (S1) and interrupts its stream.
@@ -747,9 +832,11 @@ impl ReceiverV1 {
 
     /// Ends a session (S1): nothing of it is admitted after this, its partial frame is retired,
     /// its unused grants give their reservations back, its live leases expire so their slots
-    /// are reissued locally, and its admitted complete frames are still judged (§4.4).
+    /// are reissued locally, and its admitted complete frames are still judged (§4.4). Its
+    /// carve returns at its last release, which is now only if its reader has exited and no
+    /// body charged to its credit is held (B1).
     fn end_session_v1(&self, peer: &Arc<PeerSessionV1>, end: String) {
-        let (partial, grants, carve) = {
+        let (ticket, grants, carve) = {
             let mut state = lock(&peer.state);
             if state.end.is_some() {
                 return;
@@ -767,21 +854,15 @@ impl ReceiverV1 {
                     grants.extend(reservation.take());
                 }
             }
-            let partial = state.partial.take();
-            // The carve returns now if no in-credit body is in flight, else with the last one.
-            let carve = if state.wire_used == 0 && state.decoded_used == 0 {
-                state.carved.take()
-            } else {
-                None
-            };
-            (partial, grants, carve)
+            // The partial frame is retired: its registration ends now, and its reservation
+            // stays with its reader until the reader has let go of the body's bytes.
+            let ticket = state.partial.as_mut().and_then(|partial| {
+                partial.retired = true;
+                partial.ticket.take()
+            });
+            (ticket, grants, last_release_v1(&mut state))
         };
-        if let Some(partial) = partial {
-            drop(partial.ticket);
-            if let Some(reservation) = partial.reservation {
-                self.release_v1(peer, reservation);
-            }
-        }
+        drop(ticket);
         for reservation in grants {
             self.release_v1(peer, reservation);
         }
@@ -813,12 +894,33 @@ impl ReceiverV1 {
         self.changed.notify_all();
     }
 
+    /// A session's last release (B1): its credits return to the budgets and its reader
+    /// allowance to the pool, together and once.
     fn return_carve_v1(&self, (wire, decoded): (u64, u64)) {
         let mut state = lock(&self.state);
         state.wire.release_v1(wire);
         state.decoded.release_v1(decoded);
+        state.sessions_held = state.sessions_held.saturating_sub(1);
         drop(state);
         self.grant_waiting_v1();
+        self.changed.notify_all();
+    }
+
+    /// The ordinary budgets' free bytes, as (wire, decoded), and the sessions holding a reader
+    /// allowance: the B1 exit's budget checks.
+    pub(crate) fn budgets_v1(&self) -> (u64, u64, usize) {
+        let state = lock(&self.state);
+        (
+            state.wire.available_v1(),
+            state.decoded.available_v1(),
+            state.sessions_held,
+        )
+    }
+
+    /// Closes a session from a test, as any S1 close does (the B1 exit).
+    #[cfg(test)]
+    pub(crate) fn close_session_for_test_v1(&self, peer: &Arc<PeerSessionV1>, reason: &str) {
+        self.close_session_v1(peer, reason);
     }
 
     fn routable_v1(&self, batch: u64) -> Option<RoutableV1> {
@@ -1248,21 +1350,17 @@ impl ReceiverV1 {
             Some(None) => return Err("a granted body with no reservation for a live slot".into()),
             None => self.charge_credit_v1(peer, &identity)?,
         };
-        {
-            let mut state = lock(&peer.state);
-            state.partial = Some(PartialFrameV1 {
+        let (partial, wire) = self.read_partial_body_v1(
+            peer,
+            PartialFrameV1 {
                 ticket,
                 reservation: Some(reservation),
                 key,
-            });
-            state.io = Some(IoV1::Reading(
-                Instant::now() + self.settings.deadline_v1(body_length),
-            ));
-        }
-        let wire = Arc::new(read_frame_body_v1(reader, head).map_err(|e| e.to_string())?);
-        let Some(partial) = lock(&peer.state).partial.take() else {
-            return Err("the session closed while its body was read".into());
-        };
+                retired: false,
+            },
+            head,
+            reader,
+        )?;
         // The canonical bytes and their digest (§2): a mismatch is a corrupt frame (S1).
         let canonical =
             canonical_v1(batch.envelope, &wire, identity.decoded_length).and_then(|canonical| {
@@ -1272,24 +1370,21 @@ impl ReceiverV1 {
                 )?;
                 Ok(canonical)
             });
+        drop(wire);
         let canonical = match canonical {
             Ok(canonical) => canonical,
             Err(error) => {
-                drop(partial.ticket);
-                if let Some(reservation) = partial.reservation {
-                    self.release_v1(peer, reservation);
-                }
+                self.finish_partial_v1(peer, partial);
                 return Err(error);
             }
         };
-        drop(wire);
         let job = Arc::new(RecordJobV1 {
             peer: Arc::clone(peer),
             batch,
             identity,
             transmission,
             entries,
-            canonical,
+            canonical: Mutex::new(Some(canonical)),
             reservation: Mutex::new(partial.reservation),
             ticket: Mutex::new(partial.ticket),
             claimed: AtomicBool::new(false),
@@ -1300,6 +1395,59 @@ impl ReceiverV1 {
             self.judge_v1(&job, false);
         }
         Ok(())
+    }
+
+    /// Reads a bound body as the session's partial frame (§4.4). The reader gets its partial
+    /// frame back whatever happens: if the read fails, or the session closed and retired the
+    /// frame meanwhile, the body's bytes are dropped first and then its reservation returns
+    /// (B1). The body's deadline ends with its read: no deadline runs while it is judged.
+    fn read_partial_body_v1(
+        &self,
+        peer: &PeerSessionV1,
+        partial: PartialFrameV1,
+        head: FrameHeadV1,
+        reader: &mut impl Read,
+    ) -> Result<(PartialFrameV1, Arc<Vec<u8>>), String> {
+        let body_length = head.body_length_v1();
+        {
+            let mut state = lock(&peer.state);
+            state.partial = Some(partial);
+            state.io = Some(IoV1::Reading(
+                Instant::now() + self.settings.deadline_v1(body_length),
+            ));
+        }
+        let read = read_frame_body_v1(reader, head).map_err(|e| e.to_string());
+        let partial = {
+            let mut state = lock(&peer.state);
+            state.io = None;
+            state.partial.take()
+        };
+        let Some(partial) = partial else {
+            return Err("a partial frame its reader no longer holds".into());
+        };
+        match read {
+            Ok(wire) if !partial.retired => Ok((partial, Arc::new(wire))),
+            read => {
+                let error = match read {
+                    Ok(wire) => {
+                        drop(wire);
+                        "the session closed while its body was read".to_string()
+                    }
+                    Err(error) => error,
+                };
+                self.finish_partial_v1(peer, partial);
+                Err(error)
+            }
+        }
+    }
+
+    /// A reader lets go of its partial frame: its registration ends, then its reservation
+    /// returns. The caller has dropped the body's bytes.
+    fn finish_partial_v1(&self, peer: &PeerSessionV1, partial: PartialFrameV1) {
+        drop(partial.ticket);
+        if let Some(reservation) = partial.reservation {
+            self.release_v1(peer, reservation);
+        }
     }
 
     /// Charges a body with an unused id to the session's credit (§4.9); a body that does not
@@ -1328,12 +1476,8 @@ impl ReceiverV1 {
                     let mut state = lock(&peer.state);
                     state.wire_used = state.wire_used.saturating_sub(wire);
                     state.decoded_used = state.decoded_used.saturating_sub(decoded);
-                    // A closed session's carve returns with its last in-credit body (§4.9).
-                    if state.end.is_some() && state.wire_used == 0 && state.decoded_used == 0 {
-                        state.carved.take()
-                    } else {
-                        None
-                    }
+                    // This body may be the session's last release (B1).
+                    last_release_v1(&mut state)
                 };
                 if let Some(carve) = carve {
                     self.return_carve_v1(carve);
@@ -1381,6 +1525,7 @@ impl ReceiverV1 {
             routable.envelope_v1(),
             identity.decoded_length,
         )?;
+        lock(&peer.state).io = None;
         ensure(
             digest == identity.payload_sha256,
             "a body whose canonical bytes do not match its digest",
@@ -1411,7 +1556,7 @@ impl ReceiverV1 {
             identity,
             transmission,
             entries,
-            body_length,
+            body_length: _,
             ticket,
             cached,
         } = frame;
@@ -1425,27 +1570,17 @@ impl ReceiverV1 {
                 })?,
             },
         };
-        {
-            let mut state = lock(&peer.state);
-            state.partial = Some(PartialFrameV1 {
+        let (partial, wire) = self.read_partial_body_v1(
+            peer,
+            PartialFrameV1 {
                 ticket,
                 reservation: Some(reservation),
                 key,
-            });
-            state.io = Some(IoV1::Reading(
-                Instant::now() + self.settings.deadline_v1(body_length),
-            ));
-        }
-        let wire = Arc::new(read_frame_body_v1(reader, head).map_err(|e| e.to_string())?);
-        let Some(partial) = lock(&peer.state).partial.take() else {
-            return Err("the session closed while its body was read".into());
-        };
-        let finish = |partial: PartialFrameV1| {
-            drop(partial.ticket);
-            if let Some(reservation) = partial.reservation {
-                self.release_v1(peer, reservation);
-            }
-        };
+                retired: false,
+            },
+            head,
+            reader,
+        )?;
         let canonical = canonical_v1(routable.envelope_v1(), &wire, identity.decoded_length)
             .and_then(|canonical| {
                 ensure(
@@ -1454,14 +1589,14 @@ impl ReceiverV1 {
                 )?;
                 Ok(canonical)
             });
+        drop(wire);
         let canonical = match canonical {
             Ok(canonical) => canonical,
             Err(error) => {
-                finish(partial);
+                self.finish_partial_v1(peer, partial);
                 return Err(error);
             }
         };
-        drop(wire);
         let (episodes, behavior) = match routable {
             RoutableV1::Live(live) => (&live.episodes, live.behavior_sha256.as_str()),
             RoutableV1::Retained(retained) => (
@@ -1469,29 +1604,69 @@ impl ReceiverV1 {
                 retained.retained.behavior_sha256.as_str(),
             ),
         };
-        // The same full verification as before durability (S3).
+        // The B1 exit holds the reader here, with the body, whatever becomes of its session.
+        self.hold_inline_verification_v1();
+        // The same full verification as before durability (S3), within the typed bound (B2).
+        // The body keeps its reservation through it, even if its session closes meanwhile, and
+        // its bytes are dropped before the reservation returns (B1).
         let verified = verify_record_v1(
             &canonical,
             &identity,
             &episodes[identity.slot as usize],
             behavior,
             self.settings.record_bound_bytes,
+            self.settings.typed_bound_factor,
         );
-        if let Err(error) = verified {
-            self.journal_v1(&json!({"kind": "record_refused", "batch": key.0,
-                "slot": key.1, "generation": key.2, "peer": peer.name, "reason": error,
-                "durable": true}));
-            finish(partial);
-            if cached.is_none() {
-                self.outcome_v1(peer, transmission, key, false);
+        match verified {
+            Err(error) => {
+                self.journal_v1(&json!({"kind": "record_refused", "batch": key.0,
+                    "slot": key.1, "generation": key.2, "peer": peer.name, "reason": error,
+                    "durable": true}));
+                drop(canonical);
+                self.finish_partial_v1(peer, partial);
+                if cached.is_none() {
+                    self.outcome_v1(peer, transmission, key, false);
+                }
+                Err(error)
             }
-            return Err(error);
+            Ok(trajectory) => {
+                drop(trajectory);
+                let decision = self.judge_durable_identity_v1(
+                    peer,
+                    routable,
+                    &identity,
+                    Some(&canonical),
+                    entries,
+                );
+                drop(canonical);
+                self.finish_partial_v1(peer, partial);
+                self.answer_durable_v1(peer, transmission, key, cached, &decision);
+                Ok(())
+            }
         }
-        let decision =
-            self.judge_durable_identity_v1(peer, routable, &identity, Some(&canonical), entries);
-        finish(partial);
-        self.answer_durable_v1(peer, transmission, key, cached, &decision);
-        Ok(())
+    }
+
+    /// The B1 exit's hold: a reader about to verify a durable slot's other payload waits while
+    /// the hook is set, holding the body.
+    fn hold_inline_verification_v1(&self) {
+        let mut state = lock(&self.state);
+        if !state.hooks.hold_inline_verification {
+            return;
+        }
+        state.inline_held += 1;
+        while state.hooks.hold_inline_verification {
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(20))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        state.inline_held -= 1;
+    }
+
+    /// Readers waiting at the B1 exit's hold.
+    pub(crate) fn inline_held_v1(&self) -> usize {
+        lock(&self.state).inline_held
     }
 
     /// Judges a durable slot's identity: against the live batch's committer, or the retained
@@ -1830,12 +2005,19 @@ impl ReceiverV1 {
             }
             Ok(trajectory) => {
                 let submission = submission_v1(&job.peer, &job.identity);
-                match job.batch.committer.submit_v1(
-                    &submission,
-                    Some(&job.canonical),
-                    Some(trajectory),
-                    job.entries.clone(),
-                ) {
+                // This holder's own reference to the bytes, dropped before it lets go (B1).
+                let canonical = lock(&job.canonical).clone();
+                let submitted = match &canonical {
+                    Some(canonical) => job.batch.committer.submit_v1(
+                        &submission,
+                        Some(canonical),
+                        Some(trajectory),
+                        job.entries.clone(),
+                    ),
+                    None => Err("a job whose bytes were released before its claim".to_string()),
+                };
+                drop(canonical);
+                match submitted {
                     Ok(outcome) => outcome.decision,
                     Err(error) => {
                         self.journal_v1(&json!({"kind": "local_error", "batch": key.0,
@@ -1854,12 +2036,15 @@ impl ReceiverV1 {
         }
     }
 
-    /// A holder lets go of a job; the last one returns its reservation and sends its outcome
-    /// (revision 8 §4.9), so the actor's credit returns only when no worker holds the bytes.
+    /// A holder lets go of a job; the last one drops the job's bytes, then returns its
+    /// reservation and sends its outcome (revision 8 §4.9; revision 14, B1), so the actor's
+    /// credit returns only when no worker holds the bytes. Bytes published to the parse-ahead
+    /// store stay there, counted against its own bound.
     fn let_go_v1(&self, job: &RecordJobV1) {
         if job.holders.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
+        drop(lock(&job.canonical).take());
         if let Some(reservation) = lock(&job.reservation).take() {
             self.release_v1(&job.peer, reservation);
         }
@@ -1869,14 +2054,19 @@ impl ReceiverV1 {
         }
     }
 
-    /// A job's full verification (§7.5 item 2), the same code as after durability (S3).
+    /// A job's full verification (§7.5 item 2), the same code as after durability (S3), within
+    /// the typed bound (B2), on this holder's own reference to the bytes.
     fn verify_v1(&self, job: &RecordJobV1) -> Result<ExpandedTrajectoryV1, String> {
+        let canonical = lock(&job.canonical)
+            .clone()
+            .ok_or("a job whose bytes were released before its verification")?;
         verify_record_v1(
-            &job.canonical,
+            &canonical,
             &job.identity,
             &job.batch.episodes[job.identity.slot as usize],
             &job.batch.behavior_sha256,
             self.settings.record_bound_bytes,
+            self.settings.typed_bound_factor,
         )
     }
 
@@ -2379,20 +2569,27 @@ fn identical_v1(routable: &RoutableV1, identity: &RecordIdentityV1) -> bool {
 }
 
 /// The full verification of a record's canonical bytes (§7.5 item 2), the same before and after
-/// durability (S3): the decoded length, one typed parse, the leased episode at the record's
-/// attempt, and the batch's behavior.
+/// durability (S3): the decoded length, one typed parse within the typed bound (B2: a record
+/// whose typed size exceeds `factor` times its decoded length is refused before the parse), the
+/// leased episode at the record's attempt, and the batch's behavior.
 fn verify_record_v1(
     canonical: &[u8],
     identity: &RecordIdentityV1,
     episode: &ExpandedEpisodeV1,
     behavior: &str,
     bound: u64,
+    factor: u64,
 ) -> Result<ExpandedTrajectoryV1, String> {
     ensure(
         trajectory_container_v1::record_length_v1(canonical, bound)? == identity.decoded_length,
         "the decoded length differs from the record's",
     )?;
-    let trajectory = trajectory_container_v1::decode_any_v1(canonical, bound)?;
+    let trajectory = super::pooled_typed_bound_v1::decode_within_bound_v1(
+        canonical,
+        identity.decoded_length,
+        bound,
+        factor,
+    )?;
     let expected = expected_episode_v1(episode, identity.attempt);
     ensure(
         trajectory.episode == expected && trajectory.behavior_state_sha256 == behavior,
