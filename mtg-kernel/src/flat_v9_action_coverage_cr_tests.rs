@@ -1494,6 +1494,12 @@ fn swift_crew_manifest_v1(actor: PlayerId, card: &str, remove: bool) -> RunV1 {
 /// the ping waits, and the ping resolves from its record and deals its
 /// damage: B41's historical authority, reached naturally.
 fn cauldron_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
+    cauldron_manifest_activation_v1(actor, card).0
+}
+
+/// `cauldron_manifest_v1`'s run, with the step of the opponent's decision
+/// that activates the granted ping.
+fn cauldron_manifest_activation_v1(actor: PlayerId, card: &str) -> (RunV1, u64) {
     let opponent = actor.opponent();
     let (mut state, manifested) = manifested_state_v1(actor, card);
     let cauldron = put(
@@ -1539,6 +1545,7 @@ fn cauldron_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
         "the Cauldron's counter is the manifest's only one"
     );
     run.take("remove the counter to ping", granted);
+    let activation = run.visits.last().unwrap().step;
     run.take("ping the actor", player_target_v1(actor));
     let record = face_down_record_on_top_v1(&run, manifested);
     assert!(!record.v4.cauldron_grant.is_empty(), "{}", run.text());
@@ -1558,7 +1565,7 @@ fn cauldron_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
         "the ping resolved from its record and dealt its 1 damage\n{}",
         run.text()
     );
-    run
+    (run, activation)
 }
 
 /// B41 on a natural face-down record: every decision of the non-looker, the
@@ -1640,27 +1647,117 @@ fn flat_v9_cr_r_swift_crew_names_the_face_down_source() {
     }
 }
 
+/// The Cauldron line's manifested cards: Lightning Bolt has no printed
+/// activated ability and Mother of Runes has one.
+const CAULDRON_CARDS_V1: [&str; 2] = ["Lightning Bolt", "Mother of Runes"];
+
+/// The non-looker's decisions of `run` from step `from` on keep base
+/// FlatV9's bytes: each is a base FlatV9 success in the B3 base matrix and
+/// its rebuilt tensors have the base's digest. (While the corpus is being
+/// recorded the matrix is not read.)
+fn assert_non_looker_keeps_base_bytes_from_v1(run: &RunV1, from: u64) {
+    if b3_corpus_dir_v1().is_some() {
+        return;
+    }
+    let expected = b3_base_matrix_v1()["runs"]
+        .get(&run.label)
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("{}: not in the B3 base matrix", run.label));
+    assert_eq!(expected.len(), run.visits.len(), "{}: visits", run.label);
+    let mut checked = 0;
+    for (visit, entry) in run.visits.iter().zip(expected) {
+        if visit.seat != "actor" || visit.step < from {
+            continue;
+        }
+        assert_eq!(entry["step"].as_u64(), Some(visit.step), "{}", run.label);
+        assert_eq!(
+            entry["outcomes"][0],
+            "Encodes",
+            "{} step {}: a base FlatV9 success\n{}",
+            run.label,
+            visit.step,
+            run.text()
+        );
+        assert_eq!(
+            visit
+                .rebuilt
+                .as_ref()
+                .and_then(|(_, digest)| digest.as_deref()),
+            entry["v9_digest"].as_str(),
+            "{} step {}: the non-looker keeps base FlatV9's bytes (#1116)\n{}",
+            run.label,
+            visit.step,
+            run.text()
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 2,
+        "{}: the non-looker decides while the ping waits and after it resolves\n{}",
+        run.label,
+        run.text()
+    );
+}
+
 /// B41's second natural line, a Cauldron-granted ability of a manifest, for
-/// both seats: the runs hold the B3 base matrix and B21, the record keeps
-/// its registered authority, and a manifested card with a printed
-/// activated ability (Mother of Runes) leaves the non-looker's decisions
-/// byte-identical to one without (Lightning Bolt), though the granted
-/// ability's engine index follows the host card's printed abilities.
+/// both seats, with Lightning Bolt and with Mother of Runes manifested. Every
+/// run holds the B3 base matrix and B21, and its record keeps its registered
+/// authority: every decision of the non-looker encodes and never carries the
+/// hidden card's token. Until the opponent activates the granted ping, the
+/// non-looker's decisions are byte-identical for the two cards. From the
+/// activation on they are not: the Cauldron numbers its granted abilities
+/// after the host card's printed ones, and base FlatV9's bytes there already
+/// distinguish the two hosts (#1116, a known base behavior), so each run's
+/// decisions from the activation on are held to base's bytes instead.
 #[test]
 fn flat_v9_cr_r_cauldron_grant_names_the_face_down_source() {
-    let runs: Vec<_> = SEATS
-        .into_iter()
-        .map(|actor| cauldron_manifest_v1(actor, "Lightning Bolt"))
-        .collect();
-    assert_renumbering_invariant_v1(&runs);
-    for run in &runs {
-        assert_face_down_record_v1(run, "Lightning Bolt");
+    let mut runs = Vec::new();
+    let mut activations = Vec::new();
+    for actor in SEATS {
+        for card in CAULDRON_CARDS_V1 {
+            let (run, activation) = cauldron_manifest_activation_v1(actor, card);
+            runs.push(run);
+            activations.push(activation);
+        }
     }
-    assert_face_down_substitution_between_v1(
-        cauldron_manifest_v1,
-        "Lightning Bolt",
-        "Mother of Runes",
-    );
+    assert_renumbering_invariant_v1(&runs);
+    for ((run, card), &activation) in runs
+        .iter()
+        .zip(CAULDRON_CARDS_V1.into_iter().cycle())
+        .zip(&activations)
+    {
+        assert_face_down_record_v1(run, card);
+        assert_non_looker_keeps_base_bytes_from_v1(run, activation);
+    }
+    for (pair, activation) in runs.chunks(2).zip(activations.chunks(2)) {
+        let [bolt, mother] = pair else {
+            unreachable!("two cards for each seat")
+        };
+        assert_eq!(
+            activation[0], activation[1],
+            "both lines activate the ping at one step"
+        );
+        let before = |run: &RunV1| -> Vec<(String, Option<String>)> {
+            run.visits
+                .iter()
+                .filter(|visit| visit.seat == "actor" && visit.step < activation[0])
+                .map(|visit| (visit.menu.clone(), visit.digest.clone()))
+                .collect()
+        };
+        assert!(!before(bolt).is_empty(), "{}", bolt.text());
+        assert_eq!(
+            before(bolt),
+            before(mother),
+            "{}\n{}",
+            bolt.text(),
+            mother.text()
+        );
+        assert_ne!(
+            seat_digests_v1(bolt, "opponent"),
+            seat_digests_v1(mother, "opponent"),
+            "the controller looks at its manifested card"
+        );
+    }
 }
 
 // ---- IR: an inherited copy target whose controller changed (key u66/j12/s0) -------
@@ -2274,6 +2371,7 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
         swift_crew_manifest_v1(actor, "Lightning Bolt", false),
         swift_crew_manifest_v1(actor, "Lightning Bolt", true),
         cauldron_manifest_v1(actor, "Lightning Bolt"),
+        cauldron_manifest_v1(actor, "Mother of Runes"),
         dack_chain_lightning_v1(actor, "Myr Enforcer", true),
         dack_chain_lightning_v1(actor, "Gingerbrute Token", false),
         dack_oculus_v1(actor, true),
