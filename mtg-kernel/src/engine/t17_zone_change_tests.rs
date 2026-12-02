@@ -5,11 +5,20 @@ use crate::step_bound_v1::{late_writes_v1, receipt_tests_v1::around_receipt};
 fn world() -> GameState {
     let mut state = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 17);
     state.step = Step::Main1;
+    put(&mut state, PlayerId::P1, "Island", Zone::Library);
     state
 }
 
 #[test]
 fn elk_departure_marker_stops_before_moving_the_permanent() {
+    let (state, elk) = elk_fixture();
+    assert_get_lost_boundary(state, elk, |event| {
+        matches!(event, CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { object, .. }
+            if *object == elk)
+    });
+}
+
+fn elk_fixture() -> (GameState, ObjectId) {
     let mut state = world();
     let oko = put(
         &mut state,
@@ -27,10 +36,38 @@ fn elk_departure_marker_stops_before_moving_the_permanent() {
     crate::eternal_e5a_v1::execute(&crate::eternal_e5a_v1::E5aOpV1::OkoElkV1, &ctx, &mut state);
     assert!(!crate::continuous_characteristics_v1::printed_abilities_active(&state, permanent));
 
-    assert_get_lost_boundary(state, permanent, |event| {
+    (state, permanent)
+}
+
+#[test]
+fn oust_stops_at_elk_departure_before_life_gain() {
+    let (mut state, elk) = elk_fixture();
+    let life = state.players[1].life;
+    let oust = put(&mut state, PlayerId::P0, "Oust", Zone::Hand);
+    assert_ne!(oust, ObjectId(0));
+    state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+    begin_cast(&mut state, PlayerId::P0, oust);
+    apply_choose_target(&mut state, Target::Object(elk)).unwrap();
+    finalize_cast(&mut state, Vec::new()).unwrap();
+    let mut control = state.clone();
+    assert_eq!(
+        resolve_top_of_stack(&mut control),
+        ResolutionProgress::Complete
+    );
+    assert_eq!(control.players[1].life, life + 3);
+    late_writes_v1::take();
+    let ((_, _), (crossed, stopped)) = around_receipt(&state, resolve_top_of_stack, |event| {
         matches!(event, CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { object, .. }
-            if *object == permanent)
+            if *object == elk)
     });
+    assert_eq!(stopped, ResolutionProgress::Suspended);
+    assert_eq!(crossed.objects.get(elk).zone, Zone::Battlefield);
+    assert_eq!(crossed.players[1].life, life);
+    assert!(!late_writes_v1::take().contains(&"Oust life gain"));
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, oust))
+    );
 }
 
 #[test]
@@ -58,6 +95,14 @@ fn enduring_innocence_marker_stops_before_descend_and_zone_move() {
 
 #[test]
 fn bombardment_departure_capture_stops_get_lost_before_the_move_and_maps() {
+    let (state, bombardment) = bombardment_fixture();
+    assert_get_lost_boundary(state, bombardment, |event| {
+        matches!(event, CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source }
+            if damage_source.source.source == bombardment)
+    });
+}
+
+fn bombardment_fixture() -> (GameState, ObjectId) {
     let mut state = world();
     let bombardment = put(
         &mut state,
@@ -77,10 +122,70 @@ fn bombardment_departure_capture_stops_get_lost_before_the_move_and_maps() {
     finalize_activation(&mut state);
     assert!(!state.stack.last().unwrap().v4.bombardment_lki_v1.is_empty());
 
-    assert_get_lost_boundary(state, bombardment, |event| {
+    (state, bombardment)
+}
+
+#[test]
+fn pest_infestation_stops_at_bombardment_departure_before_tokens() {
+    let (state, bombardment) = bombardment_fixture();
+    assert_pest_boundary(state, bombardment, |event| {
         matches!(event, CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source }
             if damage_source.source.source == bombardment)
     });
+}
+
+#[test]
+fn pest_infestation_stops_at_innocence_departure_before_tokens() {
+    let mut state = world();
+    let innocence = put(
+        &mut state,
+        PlayerId::P1,
+        "Enduring Innocence",
+        Zone::Battlefield,
+    );
+    assert_pest_boundary(state, innocence, |event| {
+        matches!(event, CommittedEvent::WasCreatureBeforeLeavingBattlefield { object, .. }
+            if *object == innocence)
+    });
+}
+
+fn assert_pest_boundary(
+    mut state: GameState,
+    object: ObjectId,
+    receipt: impl Fn(&CommittedEvent) -> bool,
+) {
+    let pest = put(&mut state, PlayerId::P0, "Pest Infestation", Zone::Hand);
+    assert_ne!(pest, ObjectId(0));
+    state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+    begin_cast(&mut state, PlayerId::P0, pest);
+    apply_pending_cast_effect_option(&mut state, 1).unwrap();
+    apply_choose_target(&mut state, Target::Object(object)).unwrap();
+    finalize_cast(&mut state, Vec::new()).unwrap();
+    let pest_token = card_def::card_id_by_name("Pest Token").unwrap();
+    let tokens = |state: &GameState| {
+        state
+            .objects
+            .iter()
+            .filter(|(_, object)| object.zone == Zone::Battlefield && object.card_def == pest_token)
+            .count()
+    };
+    let mut control = state.clone();
+    assert_eq!(
+        resolve_top_of_stack(&mut control),
+        ResolutionProgress::Complete
+    );
+    assert_eq!(tokens(&control), 2);
+    late_writes_v1::take();
+    let ((_, _), (crossed, stopped)) = around_receipt(&state, resolve_top_of_stack, receipt);
+    assert_eq!(stopped, ResolutionProgress::Suspended);
+    assert_eq!(crossed.objects.get(object).zone, Zone::Battlefield);
+    assert_eq!(tokens(&crossed), 0);
+    assert!(!late_writes_v1::take().contains(&"Pest Infestation token setup"));
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, pest))
+    );
 }
 
 fn assert_get_lost_boundary(

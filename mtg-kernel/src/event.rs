@@ -3967,6 +3967,7 @@ pub(crate) fn try_propose_and_commit(
     state: &mut GameState,
     event: ProposedEvent,
 ) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     #[cfg(test)]
     let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
     propose_event(state, event, false);
@@ -7712,6 +7713,7 @@ pub(crate) fn try_propose_and_commit_batch(
     state: &mut GameState,
     events: Vec<ProposedEvent>,
 ) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     #[cfg(test)]
     let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
     propose_and_commit_batch_unaudited(state, events);

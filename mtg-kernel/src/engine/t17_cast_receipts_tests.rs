@@ -8,6 +8,7 @@ fn world() -> GameState {
     state.step = Step::Main1;
     state.active_player = PlayerId::P0;
     state.priority_player = PlayerId::P0;
+    put(&mut state, PlayerId::P1, "Island", Zone::Library);
     state
 }
 

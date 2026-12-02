@@ -526,15 +526,23 @@ fn pest_infestation_resolves(ctx: &ExecCtx, state: &mut GameState) {
         }
     }
     let destroyed = crate::effect::without_regenerated_v1(state, victims);
-    if !destroyed.is_empty() {
-        crate::event::propose_and_commit_batch(
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
+    if !destroyed.is_empty()
+        && crate::event::try_propose_and_commit_batch(
             state,
             destroyed
                 .into_iter()
                 .map(|object| crate::event::ProposedEvent::zone_change(object, Zone::Graveyard))
                 .collect(),
-        );
+        )
+        .is_err()
+    {
+        return;
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Pest Infestation token setup");
     let Some(token_def) = crate::card_def::card_id_by_name(PEST_TOKEN) else {
         halt(state, ctx.source);
         return;
@@ -548,6 +556,9 @@ fn pest_infestation_resolves(ctx: &ExecCtx, state: &mut GameState) {
             ctx,
             state,
         );
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return;
+        }
     }
 }
 

@@ -587,10 +587,16 @@ pub(crate) fn execute(op: &C1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let controller = state.objects.get(object).controller;
-            event::propose_and_commit(
+            if event::try_propose_and_commit(
                 state,
                 ProposedEvent::public_library_insert(object, LibraryPlacement::SecondFromTop),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Oust life gain");
             event::propose_and_commit(state, ProposedEvent::life_gain(controller, 3));
         }
         C1aOpV1::DamnOverloadV1 => destroy_all_creatures_no_regeneration(state),

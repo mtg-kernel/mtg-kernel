@@ -4161,7 +4161,7 @@ mod tests {
     use crate::state::{Step, Target, Zone};
 
     fn offered_copy_state(player: PlayerId, donor_name: &str) -> (GameState, ObjectId, ObjectId) {
-        let cards = ["Reanimate", "Phyrexian Metamorph", donor_name, "Island"]
+        let cards = ["Island", "Reanimate", "Phyrexian Metamorph", donor_name]
             .map(|name| card_id_by_name(name).unwrap());
         let mut state = GameState::new_from_libraries(
             &cards,
@@ -4259,6 +4259,7 @@ mod tests {
 
         let (state, entrant, donor) = offered_copy_state(PlayerId::P0, "Mind Stone");
         let reanimate = state.stack.last().expect("Reanimate still resolving").source;
+        assert_ne!(reanimate, ObjectId(0));
         let life = state.players[0].life;
         crate::step_bound_v1::late_writes_v1::take();
         let ((below, _), (crossed, _)) = around_receipt(

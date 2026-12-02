@@ -7,6 +7,7 @@ fn world() -> GameState {
     state.step = Step::Main1;
     state.active_player = PlayerId::P0;
     state.priority_player = PlayerId::P0;
+    put(&mut state, PlayerId::P1, "Island", Zone::Library);
     state
 }
 
@@ -108,5 +109,71 @@ fn spider_man_copy_receipt_stops_before_the_reflexive_trigger() {
     assert_eq!(
         crossed.engine.halted,
         Some((UnsupportedMechanic::StepBoundExceeded, spider))
+    );
+}
+
+#[test]
+fn oath_metamorph_prepared_receipt_stops_before_milling_revealed_prefix() {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    use crate::step_bound_v1::late_writes_v1;
+
+    let mut state = world();
+    state.step = Step::Upkeep;
+    let oath = put(
+        &mut state,
+        PlayerId::P0,
+        "Oath of Druids",
+        Zone::Battlefield,
+    );
+    assert_ne!(oath, ObjectId(0));
+    put(
+        &mut state,
+        PlayerId::P1,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let donor = put(&mut state, PlayerId::P0, "Mind Stone", Zone::Battlefield);
+    let prefix = put(&mut state, PlayerId::P0, "Island", Zone::Library);
+    let metamorph = put(
+        &mut state,
+        PlayerId::P0,
+        "Phyrexian Metamorph",
+        Zone::Library,
+    );
+    assert_eq!(state.players[0].library, vec![prefix, metamorph]);
+    let upkeep = CommittedEvent::UpkeepBegan {
+        player: PlayerId::P0,
+    };
+    state.engine.event_history.push(upkeep.clone()).unwrap();
+    state.engine.event_log.push(upkeep);
+    collect_and_queue_triggers(&mut state);
+    assert!(drain_pending_triggers_or_decide(&mut state).is_none());
+    assert_eq!(
+        resolve_top_of_stack(&mut state),
+        ResolutionProgress::Suspended
+    );
+    issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
+    assert!(
+        matches!(advance_until_decision(&mut state), Decision::ChooseEffectTargets { source, .. } if source == metamorph)
+    );
+
+    let donor_answer =
+        |state: &mut GameState| step(state, Action::ChooseEffectTarget(Target::Object(donor)));
+    let mut control = state.clone();
+    donor_answer(&mut control).unwrap();
+    assert_eq!(control.objects.get(prefix).zone, Zone::Graveyard);
+    assert_eq!(control.objects.get(metamorph).zone, Zone::Battlefield);
+    late_writes_v1::take();
+    let ((_, _), (crossed, stopped)) = around_receipt(&state, donor_answer, |event| {
+        matches!(event, CommittedEvent::MeddlingMageEntryV1 { journal }
+            if matches!(journal.as_ref(), JournalV1::NoncastCopyPrepared { copy }
+                if copy.physical.source == metamorph))
+    });
+    stopped.unwrap();
+    assert_eq!(crossed.objects.get(prefix).zone, Zone::Library);
+    assert!(!late_writes_v1::take().contains(&"Oath revealed prefix"));
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, oath))
     );
 }
