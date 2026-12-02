@@ -1274,12 +1274,15 @@ fn flat_v9_cr_r3_partial_blocker_scan_holds_b21() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// B41's historical authority, test-built: no pool card gives a face-down
-/// permanent an ability (manifest dread's 2/2 has none, and the pool has no
-/// cloak or disguise), so no natural record names a face-down source. The
-/// opponent manifests Mother of Runes, and the record is that card's own
-/// ability: activated in a copy of the game where the manifest is face up
-/// and able to tap, targeting itself, then put on the real game's stack
+/// B41's historical authority, test-built: no pool card turns a face-up
+/// permanent face down, and the pool has no cloak or disguise, so a
+/// permanent's own printed activation never waits on the stack with a
+/// face-down source. (A granted ability can: Swift Reconfiguration on a
+/// manifest gives it Crew 5, whose activation names the face-down source;
+/// no fixture plays that line.) The opponent manifests Mother of Runes, and
+/// the record is that card's own ability: activated in a copy of the game
+/// where the manifest is face up and able to tap, targeting itself, then
+/// put on the real game's stack
 /// with its source contract captured from the face-down incarnation. The
 /// engine resolves it from the card's printed ability, as any printed
 /// activation (an ability re-pointed to a card without one has no
