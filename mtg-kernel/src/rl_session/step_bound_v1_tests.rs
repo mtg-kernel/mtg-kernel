@@ -801,8 +801,15 @@ fn a_crossing_at_a_mana_tap_observer_writes_no_activation_after_it() {
             let source = put(&mut state, actor, land, Zone::Battlefield);
             let growth = put(&mut state, actor, "Wild Growth", Zone::Battlefield);
             attach(&mut state, growth, source);
-            engine::advance_until_decision(&mut state);
-            let action = Action::ActivateManaAbilityChoice(source, color);
+            let decision = engine::advance_until_decision(&mut state);
+            // A source with a single mana choice is answered without one.
+            let action = [
+                Action::ActivateManaAbilityChoice(source, color),
+                Action::ActivateManaAbility(source),
+            ]
+            .into_iter()
+            .find(|action| engine::decision_offers_v1(&state, &decision, action))
+            .unwrap_or_else(|| panic!("{path}: no mana answer offered: {decision:?}"));
             // The activation's own charges (its tap, its mana and the
             // observer's mana), then the advance after it.
             let mut answered = state.clone();
