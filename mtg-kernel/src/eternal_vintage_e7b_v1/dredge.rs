@@ -304,9 +304,12 @@ pub(crate) fn drive_draws(
         {
             crate::effect::enter_printed_choice(state, continuation, &choice);
             stop(state, continuation.ctx.source)?;
-            crate::effect::record_draw_replacement_choice(state, continuation, &choice, false);
             // The choice's receipt may be the crossing: it is not published.
-            stop(state, continuation.ctx.source)?;
+            if crate::effect::record_draw_replacement_choice(state, continuation, &choice, false)
+                .is_err()
+            {
+                stop(state, continuation.ctx.source)?;
+            }
         }
         crate::eternal_cards_v1::e3::offer(continuation, choice);
         return Ok(true);
@@ -611,17 +614,27 @@ pub(crate) fn finish_jace_or_hullbreacher(
     choice: &E3ChoiceV1,
     chosen: Option<EffectObjectBinding>,
 ) -> Result<(), String> {
+    use crate::step_bound_v1::crossed_native_v1;
+    #[cfg(feature = "eternal-fixtures")]
+    use crate::step_bound_v1::{BoundCrossedV1, StopV1};
+    #[cfg(feature = "eternal-fixtures")]
+    let native_error = |crossed: BoundCrossedV1| StopV1::Crossed(crossed).into_native_v1();
+
+    crossed_native_v1(state)?;
     validate_jace_choice(state, pending, choice, &pending.frames)?;
     #[cfg(feature = "eternal-fixtures")]
-    crate::effect::retain_legacy_draw_offer(state, pending, choice);
+    crate::effect::retain_legacy_draw_offer(state, pending, choice).map_err(native_error)?;
     owned_draws_v1::staged::note_attempt(state, pending, &choice.path, choice.player);
+    crossed_native_v1(state)?;
     #[cfg(feature = "eternal-fixtures")]
-    crate::effect::record_draw_replacement_choice(state, pending, choice, true);
+    crate::effect::record_draw_replacement_choice(state, pending, choice, true)
+        .map_err(native_error)?;
     let player = choice.player;
     if chosen.is_some() {
         // The chooser selected the other replacement. The ordinary commit
         // applies Jace instead of running Hullbreacher's proposal hook.
         event::commit(state, ProposedEvent::draw(player));
+        crossed_native_v1(state)?;
         let opponent = player.opponent();
         if state.players[opponent.index()].has_lost
             && !crate::game_outcome_protection_v1::cannot_lose(state, opponent)
@@ -634,7 +647,7 @@ pub(crate) fn finish_jace_or_hullbreacher(
     } else {
         commit_resolution_draw(state, pending, player, &choice.path);
     }
-    Ok(())
+    crossed_native_v1(state)
 }
 
 pub(crate) fn deferring_captures(state: &GameState) -> bool {

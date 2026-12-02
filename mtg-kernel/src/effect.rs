@@ -10676,11 +10676,12 @@ pub(crate) fn record_draw_replacement_choice(
     pending: &EffectContinuation,
     choice: &crate::eternal_cards_v1::e3::E3ChoiceV1,
     answered: bool,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     if state.eternal_owned_draw_progress_v1.is_some()
         || !definition_has_nonterminal_discard(state, pending)
     {
-        return;
+        return Ok(());
     }
     let stack_item_id = pending.resolving_item.v4.stack_item_id;
     let path = choice.path.clone();
@@ -10700,7 +10701,6 @@ pub(crate) fn record_draw_replacement_choice(
                 path,
             }
         })
-        .defer_crossing_v1();
 }
 
 /// The attempts of its draw a replacement choice leaves, counting its own:
@@ -14293,7 +14293,9 @@ fn drive_resumable_inner_with_native_row_v1(
     let enclosing = crate::eternal_premodern_p3d_v1::enter_pending_resolution(state);
     let result = drive_resumable_in_departure_scope_v1(state, supplied_owner);
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
+    if !crate::step_bound_v1::work_exceeded_v1(state) {
+        crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
+    }
     result
 }
 
@@ -18821,14 +18823,17 @@ fn drive_resumable_in_departure_scope_v1(
                             &path,
                             continuation.frames.is_empty(),
                         ) {
-                            state.engine.event_history.push(
+                            if let Err(crossed) = state.engine.event_history.push(
                                 event::CommittedEvent::ResolutionDiscardWaitsV1 {
                                     stack_item_id: continuation.resolving_item.v4.stack_item_id,
                                     path: path.clone(),
                                     player,
                                     hand: hand_links(&original_hand),
                                 },
-                            ).defer_crossing_v1();
+                            ) {
+                                crossed.settle_at(state, continuation.ctx.source);
+                                return Err("effect continuation halted".into());
+                            }
                         }
                         continuation.frames.push(EffectFrame::Program {
                             op: leaf.clone(),
