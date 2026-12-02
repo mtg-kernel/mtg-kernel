@@ -4,6 +4,95 @@ use crate::extra_turn_v1::RemovalV1;
 use crate::policy_observation_v6::tests::put;
 use crate::step_bound_v1::{late_writes_v1, receipt_tests_v1::around_receipt};
 
+#[test]
+fn tidebinder_stops_at_springheart_counter_receipt_before_suppression() {
+    use crate::copy_entry_v1::{CounteredAbilityKindV1, ProvenanceV1};
+
+    let island = card_def::card_id_by_name("Island").unwrap();
+    let mut state =
+        GameState::new_from_libraries(&[island; 4], &[island; 4], crate::rl::card_name, 17);
+    state.step = Step::Main1;
+    let source = put(
+        &mut state,
+        PlayerId::P0,
+        "Springheart Nantuko",
+        Zone::Battlefield,
+    );
+    let land = put(&mut state, PlayerId::P0, "Forest", Zone::Hand);
+    issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
+    assert!(drain_pending_triggers_or_decide(&mut state).is_none());
+    let target = state.stack.last().unwrap().v4.stack_item_id;
+    let (below, crossed) = assert_tidebinder_receipt_boundary(state, target, |event| {
+        matches!(event, CommittedEvent::CopyEntryProvenanceV1 { journal }
+            if matches!(journal.as_ref(), ProvenanceV1::AbilityCountered { stack_item, kind: CounteredAbilityKindV1::SpringheartLandfall { .. } } if *stack_item == target))
+    });
+    let suppressed = |state: &GameState| {
+        state
+            .objects
+            .get(source)
+            .v4
+            .creature_upgrade
+            .as_ref()
+            .is_some_and(|upgrade| !upgrade.suppressed_by.is_empty())
+    };
+    assert!(suppressed(&below));
+    assert!(!suppressed(&crossed));
+}
+
+#[test]
+fn tidebinder_stops_at_emrakul_counter_receipt_before_scanning_stack() {
+    let (mut state, emrakul) = paid_spell(PlayerId::P0, "Emrakul, the Aeons Torn", 0, 15);
+    assert!(drain_pending_triggers_or_decide(&mut state).is_none());
+    let target = state.stack.last().unwrap().v4.stack_item_id;
+    let (_, crossed) = assert_tidebinder_receipt_boundary(state, target, |event| {
+        matches!(event, CommittedEvent::ExtraTurnOwnerRemovedV1 { item, outcome: RemovalV1::Countered }
+            if item.v4.stack_item_id == target)
+    });
+    assert!(crossed
+        .stack
+        .iter()
+        .any(|item| item.source == emrakul && item.kind == StackItemKind::Spell));
+}
+
+fn assert_tidebinder_receipt_boundary(
+    mut state: GameState,
+    target: StackItemId,
+    receipt: impl Fn(&CommittedEvent) -> bool,
+) -> (GameState, GameState) {
+    let player = PlayerId::P1;
+    let tidebinder = put(&mut state, player, "Tishana's Tidebinder", Zone::Hand);
+    assert_ne!(tidebinder, ObjectId(0));
+    state.priority_player = player;
+    state.players[player.index()].mana_pool[ManaColor::U.pool_index()] = 1;
+    state.players[player.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+    begin_cast(&mut state, player, tidebinder);
+    finalize_cast(&mut state, Vec::new()).unwrap();
+    assert_eq!(
+        resolve_top_of_stack(&mut state),
+        ResolutionProgress::Complete
+    );
+    collect_and_queue_triggers(&mut state);
+    assert!(
+        matches!(drain_pending_triggers_or_decide(&mut state), Some(Decision::ChooseTargets { spell, .. }) if spell == tidebinder)
+    );
+    apply_choose_target(&mut state, Target::StackItem(target)).unwrap();
+    assert!(drain_pending_triggers_or_decide(&mut state).is_none());
+
+    late_writes_v1::take();
+    let ((below, _), (crossed, stopped)) = around_receipt(&state, resolve_top_of_stack, receipt);
+    assert_eq!(stopped, ResolutionProgress::Suspended);
+    assert!(!crossed
+        .stack
+        .iter()
+        .any(|item| item.v4.stack_item_id == target));
+    assert!(!late_writes_v1::take().contains(&"Tidebinder stack scan"));
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, tidebinder))
+    );
+    (below, crossed)
+}
+
 fn paid_spell(caster: PlayerId, name: &str, blue: u8, generic: u8) -> (GameState, ObjectId) {
     let island = card_def::card_id_by_name("Island").unwrap();
     let mut state = GameState::new_from_libraries_with_starting_player_v1(

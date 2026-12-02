@@ -664,13 +664,19 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         let permanent = ability.v4.ability_source_contract;
-        if crate::engine::counter_stack_item_by_id(state, target).is_err() {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
-            return;
+        match crate::engine::counter_stack_item_by_id(state, target) {
+            Err(crate::step_bound_v1::StopV1::Crossed(_)) => return,
+            Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ctx.source,
+                ));
+                return;
+            }
+            Ok(_) => {}
         }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Tidebinder stack scan");
         if state
             .stack
             .iter()

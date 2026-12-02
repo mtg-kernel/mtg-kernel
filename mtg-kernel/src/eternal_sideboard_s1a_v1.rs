@@ -697,7 +697,7 @@ fn counter_spell_item(state: &mut GameState, item: StackItemId, source: ObjectId
     if uncounterable {
         return;
     }
-    if crate::engine::counter_stack_item_by_id(state, item).is_err() {
+    if let Err(crate::step_bound_v1::StopV1::Refused(_)) = crate::engine::counter_stack_item_by_id(state, item) {
         halt(state, source);
     }
 }

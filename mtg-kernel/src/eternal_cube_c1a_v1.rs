@@ -617,14 +617,18 @@ pub(crate) fn execute(op: &C1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::pay_plan(state, payer, &plan);
                 }
                 None => {
-                    if crate::engine::counter_stack_item_by_id(state, *spell).is_err() {
+                    if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                        crate::engine::counter_stack_item_by_id(state, *spell)
+                    {
                         halt(state, ctx.source);
                     }
                 }
             }
         }
         C1aOpV1::MysticCounterV1 { spell } => {
-            if crate::engine::counter_stack_item_by_id(state, *spell).is_err() {
+            if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                crate::engine::counter_stack_item_by_id(state, *spell)
+            {
                 halt(state, ctx.source);
             }
         }
@@ -809,9 +813,12 @@ pub(crate) fn drive(
                     }
                     let id = item.v4.stack_item_id;
                     if crate::mana::can_pay(&THREE, 0, item.controller, state).is_none() {
-                        if crate::engine::counter_stack_item_by_id(state, id).is_err() {
-                            return Err("Mystic Confluence could not counter its target".into());
-                        }
+                        crate::engine::counter_stack_item_by_id(state, id).map_err(|stop| {
+                            match stop {
+                                crate::step_bound_v1::StopV1::Crossed(crossed) => crossed.into_native_v1(),
+                                crate::step_bound_v1::StopV1::Refused(_) => "Mystic Confluence could not counter its target".into(),
+                            }
+                        })?;
                         return Ok(false);
                     }
                     push(

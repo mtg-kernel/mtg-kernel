@@ -25734,7 +25734,7 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
 pub(crate) fn counter_stack_item_by_id(
     state: &mut GameState,
     stack_item_id: StackItemId,
-) -> Result<Option<StackItem>, String> {
+) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
     counter_stack_item_by_id_to_zone(state, stack_item_id, Zone::Graveyard)
 }
 
@@ -25745,10 +25745,20 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     state: &mut GameState,
     stack_item_id: StackItemId,
     counter_zone: Zone,
-) -> Result<Option<StackItem>, String> {
+) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
+    let countered = counter_stack_item_in_zone(state, stack_item_id, counter_zone);
+    crate::step_bound_v1::crossed_v1(state)?;
+    countered
+}
+
+fn counter_stack_item_in_zone(
+    state: &mut GameState,
+    stack_item_id: StackItemId,
+    counter_zone: Zone,
+) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
     // Its enclosing replays are work of this interval.
-    crate::step_bound_v1::validate_metered_v1(state, crate::drake_hatcher_v1::custody::validate)
-        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
+    crate::step_bound_v1::validate_metered_v1(state, crate::drake_hatcher_v1::custody::validate)?;
     if crate::drake_hatcher_v1::custody::relevant(state)
         && !crate::linked_aura_operation_v1::locally_owned(state)
     {
@@ -25767,7 +25777,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     crate::krenko_v1::validate_state(state)?;
     crate::fishing_pole_v39::lifecycle::validate_state(state)?;
     if stack_item_id == StackItemId::default() {
-        return Err("cannot counter an unstamped stack incarnation".to_string());
+        return Err("cannot counter an unstamped stack incarnation".into());
     }
     let positions = state
         .stack
@@ -25778,7 +25788,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     let position = match positions.as_slice() {
         [] => return Ok(None),
         [position] => *position,
-        _ => return Err("duplicate private stack-incarnation ids".to_string()),
+        _ => return Err("duplicate private stack-incarnation ids".into()),
     };
     let item = state.stack[position].clone();
     let hunter_counter_owner =
@@ -25853,9 +25863,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     if temporal_owner.is_some() && item.is_copy {
         if let Some(plan) = departure.take() {
             let departed = apply_spell_departure(state, plan);
-            if crate::step_bound_v1::work_exceeded_v1(state) {
-                return Ok(None);
-            }
+            crate::step_bound_v1::crossed_v1(state)?;
             departed?;
         }
     } else {
@@ -25863,9 +25871,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
         #[cfg(feature = "eternal-fixtures")]
-        if crate::copy_entry_v1::record_ability_countered_if_relevant(state, &item).is_err() {
-            return Ok(None);
-        }
+        crate::copy_entry_v1::record_ability_countered_if_relevant(state, &item)?;
         crate::fiend_artisan_receipts_v1::record_countered(state, &item);
         crate::etali_primal_storm_receipts_v1::record_countered(state, &item);
     }
@@ -25964,9 +25970,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
             crate::fake_your_own_death_v50::spell_custody::RemovalV50::Countered,
         )?;
     }
-    if crate::extra_turn_v1::record_countered(state, temporal_owner).is_err() {
-        return Ok(None);
-    }
+    crate::extra_turn_v1::record_countered(state, temporal_owner)?;
     crate::banishing_light_v1::record_removed(
         state,
         banishing_owner,

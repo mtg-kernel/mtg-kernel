@@ -963,7 +963,8 @@ fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decis
             Ok(None)
         }
         OperationV1::DrakeCounterStackV1 { stack_item_id } => {
-            crate::engine::counter_stack_item_by_id(state, *stack_item_id)?;
+            crate::engine::counter_stack_item_by_id(state, *stack_item_id)
+                .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
             Ok(None)
         }
         OperationV1::Step(action) => {

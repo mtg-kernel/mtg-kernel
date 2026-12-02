@@ -14912,7 +14912,8 @@ fn drive_resumable_in_departure_scope_v1(
                             crate::mana::can_pay(&generic_mana_cost(generic), 0, player, state)
                                 .ok_or("the accepted Ward payment became unpayable")?;
                         crate::engine::pay_plan(state, player, &plan);
-                    } else if crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
+                    } else if crate::engine::counter_stack_item_by_id(state, targeting_stack_item)
+                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
                         .is_none()
                     {
                         return Err(
@@ -14961,7 +14962,8 @@ fn drive_resumable_in_departure_scope_v1(
                             state,
                             event::ProposedEvent::life_payment(player, i32::from(life)),
                         );
-                    } else if crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
+                    } else if crate::engine::counter_stack_item_by_id(state, targeting_stack_item)
+                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
                         .is_none()
                     {
                         return Err(
@@ -15020,7 +15022,8 @@ fn drive_resumable_in_departure_scope_v1(
                             state,
                             target_stack_item,
                             counter_zone,
-                        )?
+                        )
+                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
                         .is_none()
                         {
                             return Err(
@@ -17204,7 +17207,8 @@ fn drive_resumable_in_departure_scope_v1(
                 };
                 let player = bound.controller;
                 if crate::mana::can_pay(&generic_mana_cost(generic), 0, player, state).is_none() {
-                    crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
+                    crate::engine::counter_stack_item_by_id(state, targeting_stack_item)
+                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
                         .ok_or("the unpayable Ward binding disappeared during resolution")?;
                     continue;
                 }
@@ -17274,7 +17278,8 @@ fn drive_resumable_in_departure_scope_v1(
                     i32::from(life),
                     state.players[player.index()].life,
                 ) {
-                    crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
+                    crate::engine::counter_stack_item_by_id(state, targeting_stack_item)
+                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
                         .ok_or("the unpayable Ward binding disappeared during resolution")?;
                     continue;
                 }
@@ -17358,13 +17363,13 @@ fn drive_resumable_in_departure_scope_v1(
                         state,
                         continuation.resolving_item.source,
                     );
-                    let countered = crate::engine::counter_stack_item_by_id_to_zone(
+                    crate::engine::counter_stack_item_by_id_to_zone(
                         state,
                         target_stack_item,
                         counter_zone,
-                    );
-                    crate::step_bound_v1::crossed_native_v1(state)?;
-                    countered?.ok_or("the unpayable counter-unless-pay target disappeared")?;
+                    )
+                    .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
+                    .ok_or("the unpayable counter-unless-pay target disappeared")?;
                     continue;
                 }
                 validate_counter_target_unless_pays_binding(
@@ -23582,7 +23587,8 @@ fn execute_in_departure_scope_v1(
                     state,
                     event::ProposedEvent::zone_change(card, Zone::Graveyard),
                 );
-            } else if crate::engine::counter_stack_item_by_id(state, *targeting_stack_item).is_err()
+            } else if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                crate::engine::counter_stack_item_by_id(state, *targeting_stack_item)
             {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -23943,7 +23949,8 @@ fn execute_in_departure_scope_v1(
                     state,
                     event::ProposedEvent::life_loss(payer, i32::from(*life)),
                 );
-            } else if crate::engine::counter_stack_item_by_id(state, *targeting_stack_item).is_err()
+            } else if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                crate::engine::counter_stack_item_by_id(state, *targeting_stack_item)
             {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -24024,8 +24031,8 @@ fn execute_in_departure_scope_v1(
                         }
                     }
                     None => {
-                        if crate::engine::counter_stack_item_by_id(state, *targeting_stack_item)
-                            .is_err()
+                        if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                            crate::engine::counter_stack_item_by_id(state, *targeting_stack_item)
                         {
                             state.engine.halted = Some((
                                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
