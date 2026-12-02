@@ -432,75 +432,116 @@ fn under_v1(path: &Path, root: &Path) -> bool {
     path.len() >= root.len() && path[..root.len()] == root[..]
 }
 
-/// Creates the resident log and keeps the handle (Astra round 3, finding 1).
-/// The log is always a new file: an existing one is refused, so the log can
-/// never be another name (a hard link) of a file already written. A
-/// destination under the run root is refused twice: on the pathname before
-/// anything is created (the run root resolved through its longest existing
-/// ancestor, so this holds before the run directory exists), and on the
-/// created file itself, located from its open handle (its final path, not
-/// any pathname). When the second check refuses, or cannot locate the file,
-/// that file, created by this call, is deleted through the same handle.
+/// Creates the resident log and keeps the handle (Astra rounds 3 and 4,
+/// finding 1). The log is always a new file: an existing name is refused, so
+/// the log can never be another name (a hard link) of a file already
+/// written. A destination under the run root is refused twice: on the
+/// pathname before anything is created (the run root resolved through its
+/// longest existing ancestor, so this holds before the run directory
+/// exists), and by what an open handle names (`create_validated_v1`). No
+/// file is ever removed by path.
 fn open_resident_log_v1(log: &Path, run_root: Option<&Path>) -> Result<std::fs::File, String> {
     if let Some(root) = run_root {
         resident_log_outside_v1(log, root)?;
     }
-    let file = create_log_v1(log).map_err(|e| {
-        format!(
-            "MTG_GPU_BATCHED_RESIDENT_LOG {}: {e} (the resident log must be a new file)",
-            log.display()
-        )
-    })?;
-    match run_root {
-        Some(root) => accept_log_handle_v1(file, root),
-        None => Ok(file),
-    }
+    create_validated_v1(log, run_root)
 }
 
-/// Creates `log` as a new file (create-new: never an existing file) for
-/// appending. On Windows the handle also carries DELETE access, for the
-/// deletion through the handle on refusal, and other handles may read and
-/// write the file but not rename or delete it while this one is open.
-fn create_log_v1(log: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.append(true).create_new(true);
-    #[cfg(windows)]
+#[cfg(test)]
+thread_local! {
+    /// Tests: the next location lookup by handle on this thread fails.
+    static FAIL_LOOKUP_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test asked this thread's next lookup by handle to fail.
+fn lookup_fails_for_test_v1() -> bool {
+    #[cfg(test)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_GENERIC_WRITE without FILE_WRITE_DATA (append only, as std's
-        // append mode), FILE_READ_ATTRIBUTES, and DELETE.
-        const APPEND_ONLY: u32 = 0x0012_0114;
-        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
-        const DELETE: u32 = 0x0001_0000;
-        // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE).
-        const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
-        options
-            .access_mode(APPEND_ONLY | FILE_READ_ATTRIBUTES | DELETE)
-            .share_mode(SHARE_READ_WRITE);
+        FAIL_LOOKUP_FOR_TEST.with(|fail| fail.replace(false))
     }
-    options.open(log)
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
-/// The created log judged by its own location: its final path from the open
-/// handle, refused under the run root `root`. On refusal (or when the handle
-/// cannot be located) the file is deleted through the same handle.
-fn accept_log_handle_v1(file: std::fs::File, root: &Path) -> Result<std::fs::File, String> {
-    let located = handle_path_v1(&file);
-    let verdict = match &located {
-        Ok(real) => final_path_outside_v1(real, root),
-        Err(error) => Err(error.clone()),
+/// Windows: the file is created new (`CREATE_NEW`) with append access and
+/// DELETE; other handles may read and write it, but not rename or delete it,
+/// while this one is open. It is marked delete-on-close at once, before
+/// anything else can fail. Its location is then read from the handle
+/// (`GetFinalPathNameByHandleW`) and judged, and only an accepted file has
+/// the mark cleared: a refusal, a failed lookup or a failed clearing leaves
+/// the mark, so the file goes with its handle.
+#[cfg(windows)]
+fn create_validated_v1(log: &Path, run_root: Option<&Path>) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_GENERIC_WRITE without FILE_WRITE_DATA (append only, as std's
+    // append mode), FILE_READ_ATTRIBUTES, and DELETE.
+    const APPEND_ONLY: u32 = 0x0012_0114;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const DELETE: u32 = 0x0001_0000;
+    // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE).
+    const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    let what = |detail: String| format!("MTG_GPU_BATCHED_RESIDENT_LOG {}: {detail}", log.display());
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .access_mode(APPEND_ONLY | FILE_READ_ATTRIBUTES | DELETE)
+        .share_mode(SHARE_READ_WRITE)
+        .open(log)
+        .map_err(|e| what(format!("{e} (the resident log must be a new file)")))?;
+    if let Err(e) = delete_on_close_v1(&file, true) {
+        return Err(what(format!(
+            "the new file could not be marked delete-on-close ({e}); it remains"
+        )));
+    }
+    let verdict = match run_root {
+        None => Ok(()),
+        Some(root) => handle_path_v1(&file).and_then(|real| final_path_outside_v1(&real, root)),
     };
-    match verdict {
+    let accepted = verdict.and_then(|()| {
+        delete_on_close_v1(&file, false).map_err(|e| what(format!("clearing delete-on-close: {e}")))
+    });
+    match accepted {
         Ok(()) => Ok(file),
         Err(error) => {
-            let deleted = delete_created_v1(&file, located.as_ref().ok().map(PathBuf::as_path));
             drop(file);
-            Err(match deleted {
-                Ok(()) => format!("{error}; the new file was deleted"),
-                Err(why) => format!("{error}; the new file could not be deleted: {why}"),
-            })
+            Err(format!("{error}; the new file was deleted with its handle"))
         }
     }
+}
+
+/// Sets or clears the delete-on-close mark of an open file
+/// (FileDispositionInfo: the file goes when its last handle closes).
+#[cfg(windows)]
+fn delete_on_close_v1(file: &std::fs::File, delete: bool) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            class: i32,
+            info: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
+    // FILE_DISPOSITION_INFO { DeleteFile }.
+    let flag = u8::from(delete);
+    // SAFETY: the handle is open with DELETE access, and `info` points to a
+    // one-byte FILE_DISPOSITION_INFO for the call.
+    let done = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FILE_DISPOSITION_INFO_CLASS,
+            (&raw const flag).cast(),
+            1,
+        )
+    };
+    if done == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 /// The open file's final path, from its handle (`GetFinalPathNameByHandleW`,
@@ -518,6 +559,11 @@ fn handle_path_v1(file: &std::fs::File) -> Result<PathBuf, String> {
             flags: u32,
         ) -> u32;
     }
+    if lookup_fails_for_test_v1() {
+        return Err(
+            "MTG_GPU_BATCHED_RESIDENT_LOG: the path by handle: lookup failed (test)".into(),
+        );
+    }
     let mut buffer = vec![0u16; 512];
     loop {
         let capacity = u32::try_from(buffer.len()).map_err(|e| e.to_string())?;
@@ -528,7 +574,7 @@ fn handle_path_v1(file: &std::fs::File) -> Result<PathBuf, String> {
         };
         if written == 0 {
             return Err(format!(
-                "MTG_GPU_BATCHED_RESIDENT_LOG: the created file's path by handle: {}",
+                "MTG_GPU_BATCHED_RESIDENT_LOG: the path by handle: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -542,71 +588,137 @@ fn handle_path_v1(file: &std::fs::File) -> Result<PathBuf, String> {
     }
 }
 
-/// The open file's path, from its handle (the `/proc/self/fd` link).
-#[cfg(not(windows))]
+/// Linux: the directory of `log` is opened and held by fd, and its location,
+/// read from that fd (the `/proc/self/fd` link), is judged before anything is
+/// created. The file is then created unnamed in that directory (`O_TMPFILE`)
+/// and named only after the check (`linkat`, which fails on an existing name:
+/// create-new). On every refusal nothing was ever named, so nothing is
+/// removed by path: the unnamed file goes with its descriptor. Without
+/// `O_TMPFILE` (another architecture, or a file system without it) the
+/// resident log is refused.
+#[cfg(target_os = "linux")]
+fn create_validated_v1(log: &Path, run_root: Option<&Path>) -> Result<std::fs::File, String> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    const AT_FDCWD: c_int = -100;
+    const AT_SYMLINK_FOLLOW: c_int = 0x400;
+    const O_WRONLY: c_int = 1;
+    const O_CLOEXEC: c_int = 0x8_0000;
+    // O_TMPFILE is __O_TMPFILE | O_DIRECTORY, whose value is per architecture
+    // (libc 0.2.186).
+    #[cfg(target_arch = "x86_64")]
+    const O_TMPFILE: Option<c_int> = Some(0x40_0000 | 0x1_0000);
+    #[cfg(target_arch = "aarch64")]
+    const O_TMPFILE: Option<c_int> = Some(0x40_0000 | 0x4000);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const O_TMPFILE: Option<c_int> = None;
+    unsafe extern "C" {
+        fn openat(directory: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+        fn linkat(
+            old_directory: c_int,
+            old_path: *const c_char,
+            new_directory: c_int,
+            new_path: *const c_char,
+            flags: c_int,
+        ) -> c_int;
+    }
+    let what = |detail: String| format!("MTG_GPU_BATCHED_RESIDENT_LOG {}: {detail}", log.display());
+    let o_tmpfile = O_TMPFILE.ok_or_else(|| {
+        what("O_TMPFILE is not known on this architecture; the resident log is refused".into())
+    })?;
+    let absolute = std::path::absolute(log).map_err(|e| what(e.to_string()))?;
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        return Err(what("no directory and file name".into()));
+    };
+    // The directory, held by fd, and its location read from that fd.
+    let directory = std::fs::File::open(parent).map_err(|e| what(format!("its directory: {e}")))?;
+    if !directory
+        .metadata()
+        .map_err(|e| what(e.to_string()))?
+        .is_dir()
+    {
+        return Err(what("its parent is not a directory".into()));
+    }
+    let real = handle_path_v1(&directory)?;
+    if let Some(root) = run_root {
+        final_path_outside_v1(&real.join(name), root)?;
+    }
+    // An unnamed file in that directory.
+    let here = CString::new(".").map_err(|e| what(e.to_string()))?;
+    let mode: c_uint = 0o644;
+    // SAFETY: the directory descriptor is open, `here` is NUL-terminated and
+    // lives for the call, and `mode` is the variadic mode_t openat reads.
+    let fd = unsafe {
+        openat(
+            directory.as_raw_fd(),
+            here.as_ptr(),
+            o_tmpfile | O_WRONLY | O_CLOEXEC,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(what(format!(
+            "O_TMPFILE in {}: {} (the resident log is refused)",
+            real.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    // Named only now, create-new: linkat fails on an existing name.
+    let source = CString::new(format!("/proc/self/fd/{fd}")).map_err(|e| what(e.to_string()))?;
+    let target = CString::new(name.as_bytes()).map_err(|e| what(e.to_string()))?;
+    // SAFETY: both strings are NUL-terminated and live for the call, the
+    // descriptors are open, and AT_SYMLINK_FOLLOW resolves the /proc link to
+    // the unnamed file.
+    let linked = unsafe {
+        linkat(
+            AT_FDCWD,
+            source.as_ptr(),
+            directory.as_raw_fd(),
+            target.as_ptr(),
+            AT_SYMLINK_FOLLOW,
+        )
+    };
+    if linked != 0 {
+        return Err(what(format!(
+            "{} (the resident log must be a new file; nothing was named)",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(file)
+}
+
+/// An open file's path, from its descriptor (the `/proc/self/fd` link).
+#[cfg(target_os = "linux")]
 fn handle_path_v1(file: &std::fs::File) -> Result<PathBuf, String> {
     use std::os::unix::io::AsRawFd;
+    if lookup_fails_for_test_v1() {
+        return Err(
+            "MTG_GPU_BATCHED_RESIDENT_LOG: the path by handle: lookup failed (test)".into(),
+        );
+    }
     let link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-    let path = std::fs::read_link(&link).map_err(|e| {
-        format!("MTG_GPU_BATCHED_RESIDENT_LOG: the created file's path by handle: {e}")
-    })?;
+    let path = std::fs::read_link(&link)
+        .map_err(|e| format!("MTG_GPU_BATCHED_RESIDENT_LOG: the path by handle: {e}"))?;
     if !path.is_absolute() || path.to_string_lossy().ends_with(" (deleted)") {
         return Err(format!(
-            "MTG_GPU_BATCHED_RESIDENT_LOG: the created file has no path by handle ({})",
+            "MTG_GPU_BATCHED_RESIDENT_LOG: no path by handle ({})",
             path.display()
         ));
     }
     Ok(path)
 }
 
-/// Deletes the file this call created, through its handle: it is removed
-/// when the handle closes (FileDispositionInfo).
-#[cfg(windows)]
-fn delete_created_v1(file: &std::fs::File, _located: Option<&Path>) -> Result<(), String> {
-    use std::os::windows::io::AsRawHandle;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetFileInformationByHandle(
-            file: *mut std::ffi::c_void,
-            class: i32,
-            info: *const std::ffi::c_void,
-            size: u32,
-        ) -> i32;
-    }
-    const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
-    // FILE_DISPOSITION_INFO { DeleteFile: TRUE }.
-    let delete: u8 = 1;
-    // SAFETY: the handle is open with DELETE access, and `info` points to a
-    // one-byte FILE_DISPOSITION_INFO for the call.
-    let done = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FILE_DISPOSITION_INFO_CLASS,
-            (&raw const delete).cast(),
-            1,
-        )
-    };
-    if done == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    Ok(())
-}
-
-/// Linux cannot delete through a handle: the path located from the handle is
-/// removed only while it still names the held file (same device and inode).
-#[cfg(not(windows))]
-fn delete_created_v1(file: &std::fs::File, located: Option<&Path>) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    let path = located.ok_or("the file has no path by handle")?;
-    let held = file.metadata().map_err(|e| e.to_string())?;
-    let named = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-        return Err(format!(
-            "{} no longer names the created file",
-            path.display()
-        ));
-    }
-    std::fs::remove_file(path).map_err(|e| e.to_string())
+/// Other systems: no resident log (fail closed).
+#[cfg(not(any(windows, target_os = "linux")))]
+fn create_validated_v1(log: &Path, _run_root: Option<&Path>) -> Result<std::fs::File, String> {
+    let _ = lookup_fails_for_test_v1();
+    Err(format!(
+        "MTG_GPU_BATCHED_RESIDENT_LOG {}: the resident log needs Windows or Linux",
+        log.display()
+    ))
 }
 
 /// `path` as an absolute path whose longest existing ancestor is
@@ -1390,12 +1502,12 @@ mod tests {
         assert!(check_owner_v1("after").is_err());
     }
 
-    /// M1 exit review, finding 5, and Astra round 3, finding 1: a resident
-    /// log under the run root is refused, also through `..` and before the
-    /// root exists; outside it is accepted; the log is always a new file
-    /// (never an existing file or another name of one); and a created file
-    /// that its handle locates under the root is refused and deleted through
-    /// that handle.
+    /// M1 exit review, finding 5, and Astra rounds 3 and 4, finding 1: a
+    /// resident log under the run root is refused, also through `..` and
+    /// before the root exists; outside it is accepted; the log is always a
+    /// new file (never an existing file or another name of one); a log that
+    /// its handle places under the root is refused and no file remains; and
+    /// a failed lookup by handle refuses the log and leaves no file.
     #[test]
     fn a_resident_log_under_the_run_root_is_refused() {
         let base = std::env::temp_dir().join(format!("m1-resident-log-{}", std::process::id()));
@@ -1433,16 +1545,21 @@ mod tests {
         assert!(open_resident_log_v1(&base.join("alias.jsonl"), Some(&root)).is_err());
         assert_eq!(std::fs::read(root.join("committed.json")).unwrap(), b"{}");
         assert_eq!(std::fs::read(base.join("resident.jsonl")).unwrap(), b"{}\n");
-        // The handle check by itself (what a link changed after the pathname
-        // check would leave): a file created under the root is located by
-        // its handle, refused, and deleted through that handle; one created
-        // outside the root is accepted.
-        let inside = create_log_v1(&root.join("z.jsonl")).unwrap();
-        let refused = accept_log_handle_v1(inside, &root).unwrap_err();
-        assert!(refused.ends_with("the new file was deleted"), "{refused}");
+        // The check by handle by itself (what a link changed after the
+        // pathname check would leave): a log under the root is refused, and no
+        // file remains there (Windows: deleted with its handle; Linux: never
+        // named).
+        assert!(create_validated_v1(&root.join("z.jsonl"), Some(&root)).is_err());
         assert!(!root.join("z.jsonl").exists());
-        let outside = create_log_v1(&base.join("w.jsonl")).unwrap();
-        assert!(accept_log_handle_v1(outside, &root).is_ok());
+        // A lookup by handle that fails refuses the log, and no file remains.
+        FAIL_LOOKUP_FOR_TEST.with(|fail| fail.set(true));
+        let refused = create_validated_v1(&base.join("q.jsonl"), Some(&root)).unwrap_err();
+        assert!(refused.contains("lookup failed (test)"), "{refused}");
+        assert!(!base.join("q.jsonl").exists(), "{refused}");
+        // Outside the root the log is accepted, and the file stays.
+        let outside = create_validated_v1(&base.join("w.jsonl"), Some(&root)).unwrap();
+        drop(outside);
+        assert!(base.join("w.jsonl").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

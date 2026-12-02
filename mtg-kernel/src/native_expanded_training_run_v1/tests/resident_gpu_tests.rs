@@ -106,24 +106,82 @@ fn wide_config_v1(label: &str, iterations: usize) -> NativeExpandedTrainingRunV1
 
 // ------------------------------------------------------------ comparison
 
-fn replace_attempt_numbers(bytes: &[u8]) -> Vec<u8> {
-    const KEY: &[u8] = b"attempt-";
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(KEY)
-            && bytes.len() >= i + KEY.len() + 6
-            && bytes[i + KEY.len()..i + KEY.len() + 6]
-                .iter()
-                .all(u8::is_ascii_digit)
-        {
-            out.extend_from_slice(b"attempt-N");
-            i += KEY.len() + 6;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+/// `NNNNNN` when `part` is exactly an attempt directory's name,
+/// `attempt-NNNNNN` (six digits).
+fn attempt_number_v1(part: &str) -> Option<&str> {
+    let number = part.strip_prefix("attempt-")?;
+    (number.len() == 6 && number.bytes().all(|b| b.is_ascii_digit())).then_some(number)
+}
+
+/// A run-relative path's comparison key, and its iteration and attempt when
+/// it lies in an iteration's attempt directory, `iterations/<n>/attempt-NNNNNN/...`
+/// (the attempt directory directly under an iteration directory). Only those
+/// merge (rule 1): their key names the attempt `attempt-N`. Any other path is
+/// its own key, verbatim, whatever `attempt-` text it holds (Astra round 4,
+/// finding 4).
+fn attempt_key_v1(relative: &Path) -> (String, Option<(String, String)>) {
+    let parts: Vec<String> = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    let in_iteration = parts.len() >= 4
+        && parts[0] == "iterations"
+        && !parts[1].is_empty()
+        && parts[1].bytes().all(|b| b.is_ascii_digit());
+    if in_iteration {
+        if let Some(number) = attempt_number_v1(parts[2].as_str()) {
+            let place = (parts[..2].join(sep), number.to_owned());
+            let mut key = parts.clone();
+            key[2] = "attempt-N".to_owned();
+            return (key.join(sep), Some(place));
         }
     }
+    (parts.join(sep), None)
+}
+
+/// Text (a JSON string or key) with the attempt directories of the paths it
+/// holds named `attempt-N`: `iterations<sep><n><sep>attempt-NNNNNN` followed
+/// by a separator or the end, with `iterations` a whole word (not after a
+/// letter, digit or `_`); separators are `/` and `\`. Other `attempt-` text
+/// stays verbatim.
+fn normalize_attempt_paths_v1(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let is_sep = |b: u8| b == b'/' || b == b'\\';
+    let back = |mut j: usize, pick: &dyn Fn(u8) -> bool| {
+        while j > 0 && pick(bytes[j - 1]) {
+            j -= 1;
+        }
+        j
+    };
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut search) = (0, 0);
+    while let Some(found) = text[search..].find("attempt-") {
+        let at = search + found;
+        search = at + 1;
+        let end = at + 14;
+        let digits = bytes.len() >= end && bytes[at + 8..end].iter().all(u8::is_ascii_digit);
+        let bounded = end == bytes.len() || (end < bytes.len() && is_sep(bytes[end]));
+        if !digits || !bounded {
+            continue;
+        }
+        // Back from the attempt directory: separators, the iteration number,
+        // separators, then `iterations` as a whole word.
+        let a = back(at, &is_sep);
+        let b = back(a, &|c: u8| c.is_ascii_digit());
+        let c = back(b, &is_sep);
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let named =
+            text[..c].ends_with("iterations") && (c == 10 || (c > 10 && !word(bytes[c - 11])));
+        if a == at || b == a || c == b || !named {
+            continue;
+        }
+        out.push_str(&text[copied..at + 8]);
+        out.push('N');
+        copied = end;
+        search = end;
+    }
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -138,12 +196,16 @@ fn timing_key(key: &str) -> bool {
 //
 // Every normalization, what it neutralizes and why (each affected file's
 // content is still compared directly):
-// 1. merged attempt view: an iteration's attempts merge under `attempt-N`,
-//    the highest attempt's copy winning (a resumed iteration may reuse an
-//    earlier attempt's collection);
+// 1. merged attempt view: copies of one file in an iteration's attempt
+//    directories (`iterations/<n>/attempt-NNNNNN/...`, the attempt directory
+//    directly under an iteration directory) merge under `attempt-N`, the
+//    highest attempt's copy winning (a resumed iteration may reuse an
+//    earlier attempt's collection); `attempt-` text anywhere else (another
+//    directory, a file name) is compared verbatim (Astra round 4, finding 4);
 // 2. the run directory, in its plain and canonical (`\\?\`) forms, becomes
-//    `<RUN>` inside JSON string fields; attempt numbers become `attempt-N`
-//    in file names and in JSON string fields and keys;
+//    `<RUN>` inside JSON string fields; in JSON string fields and keys, the
+//    attempt directory of a path (`iterations<sep><n><sep>attempt-NNNNNN`)
+//    becomes `attempt-N`, by the same rule;
 // 3. any 64-hex string that is the sha256 of a file in the run (a pin's
 //    digest, or a loose field such as `output_identity.checkpoint_sha256`)
 //    becomes `<FILE:normalized name>`: such digests differ only through
@@ -166,7 +228,7 @@ fn timing_key(key: &str) -> bool {
 // Keys (Astra round 3, finding 4): a container's sections are keyed in a
 // namespace of their own (`EntryV1::Section`), which no file entry
 // (`EntryV1::File`) can take. Two names that normalize to one key (two JSON
-// keys of one object, or two files of one attempt) are a collision: no value
+// keys of one object naming one attempt directory) are a collision: no value
 // overwrites another, and each collision counts as a difference, so a
 // comparison involving one never passes. Rule 1's merge of an iteration's
 // attempts (different attempt numbers) is the only intended merge.
@@ -265,19 +327,18 @@ fn normalize_json(
                 }
             }
             if text.contains("attempt-") {
-                *text = String::from_utf8(replace_attempt_numbers(text.as_bytes())).unwrap();
+                *text = normalize_attempt_paths_v1(text);
             }
         }
         Value::Object(map) => {
             map.retain(|key, _| !timing_key(key));
-            // Attempt numbers in keys too (maps keyed by a path). A key that
+            // Attempt directories in keys too (maps keyed by a path). A key that
             // normalizes to one already present is a collision: recorded,
             // never written over the first.
             if map.keys().any(|key| key.contains("attempt-")) {
                 let entries = std::mem::take(map);
                 for (key, item) in entries {
-                    let normalized =
-                        String::from_utf8(replace_attempt_numbers(key.as_bytes())).unwrap();
+                    let normalized = normalize_attempt_paths_v1(&key);
                     if map.contains_key(&normalized) {
                         collisions.push(format!("{file}: JSON key {key} normalizes to the key {normalized} already present"));
                     } else {
@@ -312,12 +373,7 @@ fn normalized_run_v1(directory: &Path) -> (RunViewV1, usize) {
     let all = files_under_v1(directory);
     let files: BTreeMap<String, String> = all
         .iter()
-        .map(|(path, bytes)| {
-            let name =
-                String::from_utf8(replace_attempt_numbers(path.to_string_lossy().as_bytes()))
-                    .unwrap();
-            (digest(bytes), name)
-        })
+        .map(|(path, bytes)| (digest(bytes), attempt_key_v1(path).0))
         .collect();
     let mut chosen: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
     let mut multi = std::collections::BTreeSet::new();
@@ -330,24 +386,24 @@ fn normalized_run_v1(directory: &Path) -> (RunViewV1, usize) {
         {
             continue;
         }
-        let text = path.to_string_lossy().to_string();
-        let attempt = text
-            .find("attempt-")
-            .map(|i| text[i + 8..i + 14].to_owned())
-            .unwrap_or_default();
-        if let Some(i) = text.find("attempt-") {
-            if attempt != "000000" {
-                multi.insert(text[..i].to_owned());
+        let (key, place) = attempt_key_v1(path);
+        let attempt = match place {
+            Some((iteration, number)) => {
+                if number != "000000" {
+                    multi.insert(iteration);
+                }
+                number
             }
-        }
-        let key = String::from_utf8(replace_attempt_numbers(text.as_bytes())).unwrap();
+            None => String::new(),
+        };
         match chosen.get(&key) {
             // Rule 1: a higher attempt's copy of the same file wins.
             Some((existing, _)) if existing.as_str() < attempt.as_str() => {
                 chosen.insert(key, (attempt, path.clone()));
             }
             Some((existing, _)) if existing.as_str() > attempt.as_str() => {}
-            // Two files of one attempt with one normalized name.
+            // Two files of one attempt with one key (not reachable with
+            // structural keys; kept as a collision).
             Some((_, other)) => collisions.push(format!(
                 "files {} and {} normalize to the name {key}",
                 other.display(),
@@ -772,8 +828,7 @@ fn m1_resident_in_process_matrix() {
         fs::write(directory.join(&target), &bytes).unwrap();
         let (files, _) = normalized_run_v1(&directory);
         let differences = run_differences_v1(&gpu_files, &files);
-        let key = String::from_utf8(replace_attempt_numbers(target.to_string_lossy().as_bytes()))
-            .unwrap();
+        let key = attempt_key_v1(&target).0;
         let altered_reported = differences.iter().any(|d| {
             *d == format!("differs {}", EntryV1::File(key.clone()))
                 || ["head", "table", "tensors"].into_iter().any(|section| {
@@ -1162,11 +1217,15 @@ fn m1_resident_child_run() {
     );
 }
 
-/// Astra round 3, finding 4 (no GPU): the recovery comparator's keys. A
-/// container's sections never share a key with a file, even one named like
-/// the old synthetic keys; a normalized-key collision (two JSON keys of one
-/// object, or two files of one attempt) is a difference, even against the
-/// same view; rule 1's merge of two attempts is not a collision.
+/// Astra rounds 3 and 4, finding 4 (no GPU): the recovery comparator's
+/// keys. A container's sections never share a key with a file, even one
+/// named like the old synthetic keys; only copies of one file in an
+/// iteration's attempt directories merge (the higher attempt wins);
+/// `attempt-` text anywhere else is compared verbatim, so run-root files
+/// `attempt-000001.json` and `attempt-000002.json` are two entries and an
+/// extra one is reported; and two JSON keys of one object naming one
+/// attempt directory are a collision, a difference even against the same
+/// view.
 #[test]
 fn the_comparator_keeps_sections_apart_and_fails_on_collisions() {
     let base = std::env::temp_dir().join(format!("m1-comparator-keys-{}", std::process::id()));
@@ -1189,15 +1248,16 @@ fn the_comparator_keeps_sections_apart_and_fails_on_collisions() {
     container.extend_from_slice(b"tensor bytes");
     write("c.json", &container);
     write("c.json#head", b"a file, not a section");
-    // Rule 1: two attempts of one file merge (the higher attempt wins).
-    write("it/attempt-000000/x.json", br#"{"v":0}"#);
-    write("it/attempt-000001/x.json", br#"{"v":1}"#);
+    // Rule 1: copies of one file in two attempt directories of an iteration
+    // merge (the higher attempt wins).
+    write("iterations/000000/attempt-000000/x.json", br#"{"v":0}"#);
+    write("iterations/000000/attempt-000001/x.json", br#"{"v":1}"#);
     let (view, incomplete) = normalized_run_v1(&base);
     assert!(view.collisions.is_empty(), "{:?}", view.collisions);
     assert_eq!(incomplete, 1);
     let sep = std::path::MAIN_SEPARATOR;
     assert_eq!(
-        view.entries[&EntryV1::File(format!("it{sep}attempt-N{sep}x.json"))],
+        view.entries[&EntryV1::File(format!("iterations{sep}000000{sep}attempt-N{sep}x.json"))],
         br#"{"v":1}"#.to_vec()
     );
     assert_eq!(
@@ -1222,20 +1282,60 @@ fn the_comparator_keeps_sections_apart_and_fails_on_collisions() {
         run_differences_v1(&view, &changed),
         vec!["differs c.json#head".to_owned()]
     );
-    // Two JSON keys of one object with one normalized key.
+    write("c.json#head", b"a file, not a section");
+    // Astra round 4: run-root files attempt-000001.json and attempt-000002.json
+    // are two entries, and against a reference holding only the second, the
+    // first is reported.
+    write("attempt-000002.json", b"2");
+    let (reference, _) = normalized_run_v1(&base);
+    write("attempt-000001.json", b"1");
+    let (candidate, _) = normalized_run_v1(&base);
+    for name in ["attempt-000001.json", "attempt-000002.json"] {
+        assert!(
+            candidate.entries.contains_key(&EntryV1::File(name.into())),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        run_differences_v1(&reference, &candidate),
+        vec!["extra attempt-000001.json".to_owned()]
+    );
+    // Attempt-like file names inside an attempt directory, and attempt-like
+    // directories outside an iteration, are verbatim too: no merge, no
+    // collision.
+    write("iterations/000000/attempt-000001/attempt-000001.json", b"1");
+    write("iterations/000000/attempt-000001/attempt-000002.json", b"2");
+    write("other/attempt-000000/y.json", b"0");
+    write("other/attempt-000001/y.json", b"1");
+    let (names, _) = normalized_run_v1(&base);
+    assert!(names.collisions.is_empty(), "{:?}", names.collisions);
+    for name in [
+        format!("iterations{sep}000000{sep}attempt-N{sep}attempt-000001.json"),
+        format!("iterations{sep}000000{sep}attempt-N{sep}attempt-000002.json"),
+        format!("other{sep}attempt-000000{sep}y.json"),
+        format!("other{sep}attempt-000001{sep}y.json"),
+    ] {
+        assert!(
+            names.entries.contains_key(&EntryV1::File(name.clone())),
+            "{name}"
+        );
+    }
+    // In JSON text only a path's attempt directory is normalized, and two
+    // keys naming one attempt directory are a collision.
     write(
         "keys.json",
-        br#"{"p/attempt-000000/f": 1, "p/attempt-000001/f": 2}"#,
+        br#"{"iterations/000001/attempt-000000/f": 1, "iterations/000001/attempt-000001/f": 2, "p/attempt-000000/f": 3, "p/attempt-000001/f": 4, "s": "iterations/000001/attempt-000003/update.json and attempt-000003"}"#,
     );
     let (keys, _) = normalized_run_v1(&base);
     assert_eq!(keys.collisions.len(), 1, "{:?}", keys.collisions);
     assert!(!run_differences_v1(&keys, &keys).is_empty());
-    fs::remove_file(base.join("keys.json")).unwrap();
-    // Two files of one attempt with one normalized name.
-    write("it/attempt-000001/attempt-000001.json", b"1");
-    write("it/attempt-000001/attempt-000002.json", b"2");
-    let (files, _) = normalized_run_v1(&base);
-    assert_eq!(files.collisions.len(), 1, "{:?}", files.collisions);
-    assert!(!run_differences_v1(&files, &files).is_empty());
+    let normalized: Value =
+        serde_json::from_slice(&keys.entries[&EntryV1::File("keys.json".into())]).unwrap();
+    assert_eq!(
+        normalized["s"],
+        json!("iterations/000001/attempt-N/update.json and attempt-000003")
+    );
+    assert!(normalized.get("p/attempt-000000/f").is_some());
+    assert!(normalized.get("p/attempt-000001/f").is_some());
     let _ = fs::remove_dir_all(&base);
 }

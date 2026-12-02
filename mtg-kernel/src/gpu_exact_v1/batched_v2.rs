@@ -377,7 +377,6 @@ pub(crate) fn nvrtc_build_v1(ptx: &str) -> String {
 /// One qualified CUBIN (lead ruling for the M1 exit): the program, on this
 /// device architecture, driver (API version and release) and NVRTC build,
 /// gives this CUBIN.
-#[allow(dead_code)] // built only by the approved table, once tuples are pinned
 pub(crate) struct ApprovedCubinV1 {
     pub(crate) what: &'static str,
     pub(crate) arch: &'static str,
@@ -388,18 +387,84 @@ pub(crate) struct ApprovedCubinV1 {
     pub(crate) cubin_sha256: &'static str,
 }
 
-/// The approved CUBIN tuples. Empty until the lead approves the tuples of a
-/// qualification run of the production build (`cubin-qualify`, with the
-/// device loss on, at each width): until then cubin mode refuses every
-/// image. The default PTX mode does not use this table.
-pub(crate) const APPROVED_CUBINS_V1: &[ApprovedCubinV1] = &[];
+impl ApprovedCubinV1 {
+    /// Whether `tuple` is this approved tuple: every field equal.
+    fn matches_v1(&self, tuple: &CubinTupleV1<'_>) -> bool {
+        self.what == tuple.what
+            && self.arch == tuple.arch
+            && self.driver_version == tuple.driver_version
+            && self.driver_release == tuple.driver_release
+            && self.nvrtc_build == tuple.nvrtc_build
+            && self.program_sha256 == tuple.program_sha256
+            && self.cubin_sha256 == tuple.cubin_sha256
+    }
+}
+
+/// A CUBIN image's complete tuple, as it is about to load.
+#[derive(Clone, Copy)]
+pub(crate) struct CubinTupleV1<'a> {
+    pub(crate) what: &'a str,
+    pub(crate) arch: &'a str,
+    pub(crate) driver_version: i32,
+    pub(crate) driver_release: &'a str,
+    pub(crate) nvrtc_build: &'a str,
+    pub(crate) program_sha256: &'a str,
+    pub(crate) cubin_sha256: &'a str,
+}
+
+/// The NVRTC identity of the approved tuples.
+const NVRTC_12_8_61_V1: &str =
+    "Compiler Build ID: CL-35404655; Cuda compilation tools, release 12.8, V12.8.61";
+
+/// The approved CUBIN tuples (the lead's ruling R7-3, 2026-12-02): exactly the
+/// four of the production qualification run at 6b7ed985
+/// (`runs/cubin-qualify-6b7ed985/RESULT-r1.json`, 847b89ef: both widths, the
+/// device loss on, both runs ending on the CPU v2 states, fault cases not
+/// compiled). Cubin mode loads only these; the default PTX mode does not use
+/// this table.
+pub(crate) const APPROVED_CUBINS_V1: &[ApprovedCubinV1] = &[
+    ApprovedCubinV1 {
+        what: "resident helper",
+        arch: "sm_89",
+        driver_version: 13030,
+        driver_release: "610.88",
+        nvrtc_build: NVRTC_12_8_61_V1,
+        program_sha256: "2e6885ee4b08eba167cad546a35d140dae8bfa4beaed78513622a191442187bf",
+        cubin_sha256: "4727c9b16226f62cb621369230a05858a9c882ee8f5af370e47ee6e4f9fecf75",
+    },
+    ApprovedCubinV1 {
+        what: "learner hidden 64",
+        arch: "sm_89",
+        driver_version: 13030,
+        driver_release: "610.88",
+        nvrtc_build: NVRTC_12_8_61_V1,
+        program_sha256: "8d089dccc9344f33844f6e6950b60a7991756dcbbe3bc9ee27d837d51d235b9c",
+        cubin_sha256: "d826088979fa78334b9d7db91661144ab42c9d1a1c74d657fcd8c061cd0770ff",
+    },
+    ApprovedCubinV1 {
+        what: "learner hidden 128",
+        arch: "sm_89",
+        driver_version: 13030,
+        driver_release: "610.88",
+        nvrtc_build: NVRTC_12_8_61_V1,
+        program_sha256: "12f8a53f17be872e6d4bd8132b99e243a5fb0dbdd465d92bb92bd3abe07278eb",
+        cubin_sha256: "0f07a3f3c79eb90e61b021b18e51ae4a94b0a99003881744cb030716141eacaa",
+    },
+    ApprovedCubinV1 {
+        what: "device loss",
+        arch: "sm_89",
+        driver_version: 13030,
+        driver_release: "610.88",
+        nvrtc_build: NVRTC_12_8_61_V1,
+        program_sha256: "02222c5ba45f386b0e09384ce29e2e7946ec451be78178d81c4c5ff0fca8ddba",
+        cubin_sha256: "704fc73ffa3ec786dfe7c1d9d6e5766fab8896f03f2998665ae9f72f1e629c14",
+    },
+];
 
 /// Checks a CUBIN's complete tuple (architecture, driver API version and
-/// release, NVRTC build, program, CUBIN) before it loads. In `cubin` mode
-/// only approved tuples load; in `cubin-qualify` every complete tuple,
-/// approved or not, is recorded (`cubin-qualification`, with `approved`)
-/// for approval. Either way an incomplete NVRTC identity or an unknown
-/// driver release refuses the image.
+/// release, NVRTC build, program, CUBIN) before it loads. An incomplete NVRTC
+/// identity or an unknown driver release refuses the image before the mode
+/// is read; the mode then decides (`cubin_decision_v1`).
 pub(crate) fn check_cubin_v1(
     what: &str,
     program_sha256: &str,
@@ -411,23 +476,33 @@ pub(crate) fn check_cubin_v1(
     complete_nvrtc_build_v1(nvrtc_build)?;
     let driver_release = driver_release_v1()?;
     let arch = format!("sm_{}{}", cc.0, cc.1);
-    let approved = APPROVED_CUBINS_V1.iter().any(|a| {
-        a.what == what
-            && a.arch == arch
-            && a.driver_version == driver_version
-            && a.driver_release == driver_release
-            && a.nvrtc_build == nvrtc_build
-            && a.program_sha256 == program_sha256
-            && a.cubin_sha256 == cubin_sha256
-    });
-    let tuple = serde_json::json!({"what": what, "arch": arch, "driver_version": driver_version,
-        "driver_release": driver_release, "nvrtc_build": nvrtc_build, "program_sha256": program_sha256,
-        "cubin_sha256": cubin_sha256, "fault_cases_compiled": cfg!(any(test, feature = "gpu-exact-fault-injection-v1"))});
-    // A qualification run records every image's tuple, approved or not.
-    if code_mode_v1()? == "cubin-qualify" {
+    let tuple = CubinTupleV1 {
+        what,
+        arch: &arch,
+        driver_version,
+        driver_release: &driver_release,
+        nvrtc_build,
+        program_sha256,
+        cubin_sha256,
+    };
+    cubin_decision_v1(code_mode_v1()?, &tuple)
+}
+
+/// The decision on one complete tuple in `mode`. In `cubin-qualify` every
+/// tuple, approved or not, is recorded (`cubin-qualification`, with
+/// `approved`) and loads; in `cubin` only an approved tuple (every field
+/// equal) loads, and any other is refused.
+fn cubin_decision_v1(mode: &str, tuple: &CubinTupleV1<'_>) -> Result<(), String> {
+    let approved = APPROVED_CUBINS_V1.iter().any(|a| a.matches_v1(tuple));
+    let record = serde_json::json!({"what": tuple.what, "arch": tuple.arch,
+        "driver_version": tuple.driver_version, "driver_release": tuple.driver_release,
+        "nvrtc_build": tuple.nvrtc_build, "program_sha256": tuple.program_sha256,
+        "cubin_sha256": tuple.cubin_sha256,
+        "fault_cases_compiled": cfg!(any(test, feature = "gpu-exact-fault-injection-v1"))});
+    if mode == "cubin-qualify" {
         resident::event(
             "cubin-qualification",
-            serde_json::json!({"tuple": tuple, "approved": approved}),
+            serde_json::json!({"tuple": record, "approved": approved}),
         );
         return Ok(());
     }
@@ -435,7 +510,7 @@ pub(crate) fn check_cubin_v1(
         return Ok(());
     }
     Err(format!(
-        "MTG_GPU_BATCHED_CODE=cubin: this CUBIN tuple is not approved: {tuple}"
+        "MTG_GPU_BATCHED_CODE=cubin: this CUBIN tuple is not approved: {record}"
     ))
 }
 
@@ -3811,6 +3886,91 @@ mod identity_tests_v1 {
                 check_cubin_v1("x", "p", (8, 9), bad, 13030, "c").is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    /// The lead's ruling R7-3: the approved table holds exactly the four
+    /// production tuples (847b89ef); cubin mode accepts each, and refuses
+    /// each with any one field changed.
+    #[test]
+    fn cubin_mode_accepts_exactly_the_approved_tuples() {
+        let names: Vec<&str> = APPROVED_CUBINS_V1.iter().map(|a| a.what).collect();
+        assert_eq!(
+            names,
+            [
+                "resident helper",
+                "learner hidden 64",
+                "learner hidden 128",
+                "device loss"
+            ]
+        );
+        let changed = |hex: &str| {
+            let mut out = hex[..hex.len() - 1].to_owned();
+            out.push(if hex.ends_with('0') { '1' } else { '0' });
+            out
+        };
+        for a in APPROVED_CUBINS_V1 {
+            assert!(
+                version_shaped_v1(a.driver_release)
+                    && complete_nvrtc_build_v1(a.nvrtc_build).is_ok()
+            );
+            for hex in [a.program_sha256, a.cubin_sha256] {
+                assert!(
+                    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{hex}"
+                );
+            }
+            let tuple = CubinTupleV1 {
+                what: a.what,
+                arch: a.arch,
+                driver_version: a.driver_version,
+                driver_release: a.driver_release,
+                nvrtc_build: a.nvrtc_build,
+                program_sha256: a.program_sha256,
+                cubin_sha256: a.cubin_sha256,
+            };
+            assert!(cubin_decision_v1("cubin", &tuple).is_ok(), "{}", a.what);
+            let what = format!("{} (changed)", a.what);
+            let (program, cubin) = (changed(a.program_sha256), changed(a.cubin_sha256));
+            let nvrtc =
+                "Compiler Build ID: CL-35404656; Cuda compilation tools, release 12.8, V12.8.61";
+            let variants = [
+                CubinTupleV1 {
+                    what: &what,
+                    ..tuple
+                },
+                CubinTupleV1 {
+                    arch: "sm_90",
+                    ..tuple
+                },
+                CubinTupleV1 {
+                    driver_version: a.driver_version + 1,
+                    ..tuple
+                },
+                CubinTupleV1 {
+                    driver_release: "610.89",
+                    ..tuple
+                },
+                CubinTupleV1 {
+                    nvrtc_build: nvrtc,
+                    ..tuple
+                },
+                CubinTupleV1 {
+                    program_sha256: &program,
+                    ..tuple
+                },
+                CubinTupleV1 {
+                    cubin_sha256: &cubin,
+                    ..tuple
+                },
+            ];
+            for (field, variant) in variants.iter().enumerate() {
+                assert!(
+                    cubin_decision_v1("cubin", variant).is_err(),
+                    "{} field {field}",
+                    a.what
+                );
+            }
         }
     }
 }
