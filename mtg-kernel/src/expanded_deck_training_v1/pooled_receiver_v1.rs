@@ -418,6 +418,8 @@ impl ReceiverV1 {
     }
 
     fn admit_v1(self: &Arc<Self>, peer: &Arc<PeerSessionV1>, frame: FrameV1) -> Result<(), String> {
+        // An ejected session's later frames never reach ingest.
+        ensure(peer.alive_v1(), "the session was ejected")?;
         match frame.header {
             FrameHeaderV1::VersionAck { behavior_sha256 } => {
                 lock(&peer.state).acked = Some(behavior_sha256);
@@ -687,17 +689,21 @@ impl ReceiverV1 {
             }
             let reservation = job.reservation;
             if let Err(error) = self.judge_v1(&job, true) {
-                // A record that fails verification is refused: dropped, and the slot re-leased.
-                eprintln!(
-                    "e3 receiver: peer {} batch {} slot {}: {error}",
-                    job.peer.name, job.identity.batch, job.identity.slot
+                // A record that fails verification does not match its lease binding (the
+                // leased episode, the retry rule, one open and parse): it never reaches ingest,
+                // its slot is re-leased, and the session is ejected (§7.2).
+                let end = format!(
+                    "ejected: batch {} slot {}: {error}",
+                    job.identity.batch, job.identity.slot
                 );
+                eprintln!("e3 receiver: peer {}: {end}", job.peer.name);
                 let key = (
                     job.identity.batch,
                     job.identity.slot,
                     job.identity.generation,
                 );
                 self.drop_lease_v1(&job.peer, &job.batch, key);
+                self.end_session_v1(&job.peer, end);
             }
             self.release_v1(reservation);
         }
