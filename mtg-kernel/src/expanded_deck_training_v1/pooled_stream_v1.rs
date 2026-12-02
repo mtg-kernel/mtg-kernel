@@ -6,7 +6,7 @@
 //! journal's header, which is the launch receipt; the journal lives outside the run store.
 
 use super::pooled_carrier_v1::{CarrierV1, ProcessCarrierV1};
-use super::pooled_commit_v1::BatchCommitterV1;
+use super::pooled_commit_v1::{BatchCommitterV1, RunStopV1};
 use super::pooled_journal_v1::JournalV1;
 use super::pooled_receiver_v1::{PeerSessionV1, ReceiverHooksV1, ReceiverSettingsV1, ReceiverV1};
 use super::*;
@@ -29,6 +29,10 @@ pub(crate) struct PooledConfigV1 {
     pub(super) sealed: Arc<Mutex<BTreeMap<u64, Arc<BatchCommitterV1>>>>,
     /// The receiver and its admitted peers, when the transport names any (M1b).
     pub(super) remote: Option<RemotePlayV1>,
+    /// The run-wide stop (amendment A1), shared by every committer and the receiver.
+    pub(super) run_stop: Arc<RunStopV1>,
+    /// How long the commit gate waits for received frames to be judged.
+    pub(super) gate_wait: Duration,
 }
 
 /// Remote play for a run: the receiver, its sessions and whether local workers also play.
@@ -49,11 +53,14 @@ impl PooledConfigV1 {
             journal: Arc::new(Mutex::new(journal)),
             sealed: Arc::default(),
             remote: None,
+            run_stop: Arc::default(),
+            gate_wait: Duration::from_secs(600),
         }
     }
 
-    /// The same configuration with remote play.
+    /// The same configuration with remote play; the receiver shares the run's stop.
     pub(super) fn with_remote_v1(mut self, remote: RemotePlayV1) -> Self {
+        self.run_stop = remote.receiver.run_stop_v1();
         self.remote = Some(remote);
         self
     }
@@ -85,7 +92,13 @@ impl PooledConfigV1 {
                      not written without pooled recovery"
                 )
             })?;
-        committer.commit_with_v1(publish)
+        let published = committer.commit_with_v1(self.gate_wait, publish)?;
+        // Committed: the batch's identities are retained for the learner epoch (revision 2
+        // §4.1), so every late frame is still judged.
+        if let Some(remote) = &self.remote {
+            remote.receiver.retire_batch_v1(batch);
+        }
+        Ok(published)
     }
 }
 

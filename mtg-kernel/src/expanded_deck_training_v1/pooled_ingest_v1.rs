@@ -140,6 +140,25 @@ pub(crate) enum CrossCheckV1 {
     StaleCommit,
 }
 
+/// Who asks for a lease (M1b revision 3 §4.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseClaimV1 {
+    /// A remote peer: never a slot whose lease expired.
+    Remote,
+    /// A local worker with local play on: any free or expired slot.
+    Local,
+    /// A local worker with local play off: only a slot whose lease expired.
+    LocalExpiredOnly,
+}
+
+/// A granted lease: the slot, its generation, and the holder and generation it replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LeaseGrantV1 {
+    pub(crate) slot: usize,
+    pub(crate) generation: u64,
+    pub(crate) replaced: Option<(String, u64)>,
+}
+
 #[derive(Clone, Debug)]
 struct LeaseV1 {
     holder: String,
@@ -186,21 +205,33 @@ impl SlotTableV1 {
         self.phase = BatchPhaseV1::Open;
     }
 
-    /// Leases the lowest slot that is neither committed nor under a live lease (earliest gap
-    /// first). An expired lease is replaced, and the slot's generation advances.
+    /// Leases the lowest slot `claim` may take (earliest gap first). A slot whose lease expired
+    /// is local work only (M1b revision 3 §4.11): a remote peer never takes it, so a blackholed
+    /// peer cannot reacquire it, and local workers with local play off take only such slots. A
+    /// replaced lease advances the slot's generation and is returned, so its holder can be sent
+    /// REVOKE.
     pub(crate) fn lease_v1(
         &mut self,
         holder: &str,
         now: Instant,
         term: Duration,
-    ) -> Option<(usize, u64)> {
+        claim: LeaseClaimV1,
+    ) -> Option<LeaseGrantV1> {
         if self.phase != BatchPhaseV1::Open {
             return None;
         }
         let index = self.slots.iter().position(|slot| {
-            slot.committed.is_none() && slot.lease.as_ref().is_none_or(|lease| lease.expires <= now)
+            slot.committed.is_none()
+                && match &slot.lease {
+                    None => claim != LeaseClaimV1::LocalExpiredOnly,
+                    Some(lease) => lease.expires <= now && claim != LeaseClaimV1::Remote,
+                }
         })?;
         let slot = &mut self.slots[index];
+        let replaced = slot
+            .lease
+            .as_ref()
+            .map(|lease| (lease.holder.clone(), lease.generation));
         if slot.lease.is_some() {
             slot.generation += 1;
         }
@@ -209,7 +240,11 @@ impl SlotTableV1 {
             generation: slot.generation,
             expires: now + term,
         });
-        Some((index, slot.generation))
+        Some(LeaseGrantV1 {
+            slot: index,
+            generation: slot.generation,
+            replaced,
+        })
     }
 
     /// Ends every live lease of `holder` (its session ended), so each slot is reissued at once
@@ -242,6 +277,11 @@ impl SlotTableV1 {
     /// Whether a slot holds a committed record.
     pub(crate) fn committed_v1(&self, slot: usize) -> bool {
         self.slots[slot].committed.is_some()
+    }
+
+    /// The identity a slot committed, if any.
+    pub(crate) fn committed_identity_v1(&self, slot: usize) -> Option<SlotIdentityV1> {
+        self.slots.get(slot).and_then(|slot| slot.committed.clone())
     }
 
     /// The decision a submission would get, with no change to the table. The commit path peeks
@@ -282,7 +322,11 @@ impl SlotTableV1 {
                 let slot = &mut self.slots[submission.slot];
                 slot.committed = Some(identity.clone());
                 slot.committed_from_remote = remote;
-                slot.lease = None;
+                // A stale winner leaves the current holder in place, never revoked, so its
+                // bytes are compared (§7.2 item 3; revision 3 §4.5).
+                if !stale {
+                    slot.lease = None;
+                }
                 if remote && ledgered {
                     slot.cross_checks.push(CrossCheckV1::LedgeredRemote);
                 }
@@ -294,8 +338,19 @@ impl SlotTableV1 {
                 }
             }
             IngestDecisionV1::AlreadyCommitted => {
-                if matches!(submission.source, SubmissionSourceV1::CrossCheck { .. }) {
-                    self.slots[submission.slot].cross_check_matched = true;
+                let slot = &mut self.slots[submission.slot];
+                let current_holder = slot
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.generation == submission.generation);
+                let stale_commit = slot.cross_checks.contains(&CrossCheckV1::StaleCommit);
+                if matches!(submission.source, SubmissionSourceV1::CrossCheck { .. })
+                    || (stale_commit && current_holder)
+                {
+                    slot.cross_check_matched = true;
+                }
+                if current_holder {
+                    slot.lease = None;
                 }
             }
             IngestDecisionV1::FailBatch { .. } => self.phase = BatchPhaseV1::Failed,
@@ -306,14 +361,27 @@ impl SlotTableV1 {
         decision
     }
 
-    /// Slots whose cross-check replay the learner host still owes, with the reasons.
-    pub(crate) fn pending_cross_checks_v1(&self) -> Vec<(usize, Vec<CrossCheckV1>)> {
+    /// Slots whose cross-check a local worker may replay now, with the reasons. A stale
+    /// commit's check belongs to its current holder until that holder is lost (its lease ended
+    /// or expired; revision 3 §4.5).
+    pub(crate) fn pending_cross_checks_v1(&self, now: Instant) -> Vec<(usize, Vec<CrossCheckV1>)> {
         self.slots
             .iter()
             .enumerate()
             .filter(|(_, slot)| !slot.cross_checks.is_empty() && !slot.cross_check_matched)
+            .filter(|(_, slot)| {
+                !slot.cross_checks.contains(&CrossCheckV1::StaleCommit)
+                    || slot.lease.as_ref().is_none_or(|lease| lease.expires <= now)
+            })
             .map(|(index, slot)| (index, slot.cross_checks.clone()))
             .collect()
+    }
+
+    /// Whether any owed cross-check has not matched.
+    fn cross_checks_owed_v1(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| !slot.cross_checks.is_empty() && !slot.cross_check_matched)
     }
 
     /// The batch seals only at exact coverage with every mandatory cross-check arrived and
@@ -321,7 +389,7 @@ impl SlotTableV1 {
     pub(crate) fn ready_to_seal_v1(&self) -> bool {
         self.phase == BatchPhaseV1::Open
             && self.slots.iter().all(|slot| slot.committed.is_some())
-            && self.pending_cross_checks_v1().is_empty()
+            && !self.cross_checks_owed_v1()
     }
 
     pub(crate) fn seal_v1(&mut self) {
@@ -568,31 +636,65 @@ mod tests {
         let mut table = open_table(3);
         let now = Instant::now();
         let term = Duration::from_secs(2);
-        assert_eq!(table.lease_v1("peer", now, term), Some((0, 0)));
-        assert_eq!(table.lease_v1("peer", now, term), Some((1, 0)));
+        let lease = |table: &mut SlotTableV1, holder: &str, at: Instant, claim| {
+            table
+                .lease_v1(holder, at, term, claim)
+                .map(|grant| (grant.slot, grant.generation))
+        };
+        assert_eq!(
+            lease(&mut table, "peer", now, LeaseClaimV1::Remote),
+            Some((0, 0))
+        );
+        assert_eq!(
+            lease(&mut table, "peer", now, LeaseClaimV1::Remote),
+            Some((1, 0))
+        );
         assert_eq!(
             table.judge_v1(&record(1, 0, remote(), "a")),
             IngestDecisionV1::Publish
         );
         assert_eq!(table.gap_v1(), Some(0));
-        assert_eq!(table.lease_v1("local", now, term), Some((2, 0)));
         assert_eq!(
-            table.lease_v1("local", now, term),
+            lease(&mut table, "local", now, LeaseClaimV1::Local),
+            Some((2, 0))
+        );
+        assert_eq!(
+            lease(&mut table, "local", now, LeaseClaimV1::Local),
             None,
             "every open slot is under a live lease"
         );
-        // Slot 0's lease expires; the reissue advances its generation.
-        assert_eq!(table.lease_v1("local", now + term, term), Some((0, 1)));
+        // Slot 0's lease expires: it is local work only, and the reissue advances its
+        // generation and names the replaced holder.
+        assert_eq!(
+            lease(&mut table, "peer", now + term, LeaseClaimV1::Remote),
+            None
+        );
+        assert_eq!(
+            table.lease_v1("local", now + term, term, LeaseClaimV1::LocalExpiredOnly),
+            Some(LeaseGrantV1 {
+                slot: 0,
+                generation: 1,
+                replaced: Some(("peer".into(), 0)),
+            })
+        );
         // The expired holder's record still reaches ingest and commits first; the slot owes a
         // stale-commit cross-check.
         assert_eq!(
             table.judge_v1(&record(0, 0, remote(), "a")),
             IngestDecisionV1::Publish
         );
+        // The current holder (generation 1) keeps the slot: while it lives its check is not a
+        // local replay's, and its own identical submission meets it.
+        assert!(table.pending_cross_checks_v1(now + term).is_empty());
         assert!(table
-            .pending_cross_checks_v1()
+            .pending_cross_checks_v1(now + term + term)
             .iter()
             .any(|(slot, why)| *slot == 0 && why.contains(&CrossCheckV1::StaleCommit)));
+        assert_eq!(
+            table.judge_v1(&record(0, 1, local(), "a")),
+            IngestDecisionV1::AlreadyCommitted
+        );
+        assert!(table.pending_cross_checks_v1(now + term + term).is_empty());
     }
 
     #[test]
@@ -610,7 +712,7 @@ mod tests {
         assert!(!table.ready_to_seal_v1(), "slot 2 is missing");
         table.judge_v1(&record(2, 0, local(), "c"));
         let pending: Vec<usize> = table
-            .pending_cross_checks_v1()
+            .pending_cross_checks_v1(Instant::now())
             .into_iter()
             .map(|(slot, _)| slot)
             .collect();

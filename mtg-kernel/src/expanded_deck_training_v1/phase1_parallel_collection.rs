@@ -383,6 +383,30 @@ pub(super) enum SlotPurposeV1 {
     Play,
     /// Replay a committed slot and submit the replay for comparison (design v5 §9).
     CrossCheck,
+    /// Replay a slot a remote FAIL failed, for the failure receipt only (§7.3 rule 3).
+    Diagnostic,
+}
+
+/// What remote play gives the pooled runner (M1b revision 4): the local workers' lease claim, the
+/// stop, the REVOKE of a remote holder a local reissue replaced, and the remote FAILs' diagnostic
+/// replays.
+pub(super) struct PooledRunnerRemoteV1<'a> {
+    pub(super) claim: &'a (dyn Fn() -> super::pooled_ingest_v1::LeaseClaimV1 + Sync),
+    pub(super) stop: &'a (dyn Fn() -> Option<String> + Sync),
+    pub(super) on_reissue: &'a (dyn Fn(usize, &str, u64) + Sync),
+    pub(super) diagnostic: &'a (dyn Fn() -> Option<usize> + Sync),
+}
+
+impl PooledRunnerRemoteV1<'static> {
+    /// No remote play: local workers take any slot, nothing stops them from outside.
+    pub(super) fn local_only_v1() -> Self {
+        Self {
+            claim: &|| super::pooled_ingest_v1::LeaseClaimV1::Local,
+            stop: &|| None,
+            on_reissue: &|_, _, _| {},
+            diagnostic: &|| None,
+        }
+    }
 }
 
 /// The pooled backend's job runner (E3, design v5 §7). Local workers lease the earliest gap
@@ -404,8 +428,7 @@ pub(super) fn pooled_parallel_jobs_v1<C, T, F, I>(
     lease_term: std::time::Duration,
     work: F,
     on_idle: I,
-    may_play: &(dyn Fn() -> bool + Sync),
-    stop: &(dyn Fn() -> Option<String> + Sync),
+    remote: &PooledRunnerRemoteV1<'_>,
 ) -> Result<(Vec<Option<T>>, Vec<WorkerTimingV1>), String>
 where
     C: Send,
@@ -439,19 +462,30 @@ where
                     let mut episode_seconds = Vec::new();
                     let mut idle_called = false;
                     while !cancelled.load(Ordering::Acquire) {
-                        if let Some(reason) = stop() {
+                        if let Some(reason) = (remote.stop)() {
+                            // A remote FAIL's diagnostic replay runs before the runner stops; it
+                            // never reverses the failure (§7.3 rule 3).
+                            while let Some(slot) = (remote.diagnostic)() {
+                                let _ = catch_unwind(AssertUnwindSafe(|| {
+                                    work(&mut context, worker, slot, 0, SlotPurposeV1::Diagnostic)
+                                }));
+                            }
                             cancelled.store(true, Ordering::Release);
                             return Err(reason);
                         }
-                        let lease = if may_play() {
-                            committer.with_table_v1(|table| {
-                                table.lease_v1(&holder, Instant::now(), lease_term)
-                            })
-                        } else {
-                            None
-                        };
+                        let claim = (remote.claim)();
+                        let lease = committer.with_table_v1(|table| {
+                            table.lease_v1(&holder, Instant::now(), lease_term, claim)
+                        });
                         let (index, generation, purpose) = match lease {
-                            Some((index, generation)) => (index, generation, SlotPurposeV1::Play),
+                            Some(grant) => {
+                                // Every reissue revokes a remote replaced holder (revision 4
+                                // §4.5).
+                                if let Some((replaced, previous)) = &grant.replaced {
+                                    (remote.on_reissue)(grant.slot, replaced, *previous);
+                                }
+                                (grant.slot, grant.generation, SlotPurposeV1::Play)
+                            }
                             None => {
                                 if !idle_called {
                                     on_idle();
@@ -460,7 +494,7 @@ where
                                 let (pending, every_slot_committed) =
                                     committer.with_table_v1(|table| {
                                         let pending: Vec<usize> = table
-                                            .pending_cross_checks_v1()
+                                            .pending_cross_checks_v1(Instant::now())
                                             .into_iter()
                                             .map(|(slot, _)| slot)
                                             .filter(|slot| table.committed_v1(*slot))
@@ -740,6 +774,8 @@ pub(super) fn collect_parallel_v1(
                     episodes.len(),
                     audit,
                     std::sync::Arc::clone(&config.journal),
+                    std::sync::Arc::clone(&config.run_stop),
+                    max_non_natural_episode_fraction,
                 )?,
             ))
         }
@@ -842,12 +878,29 @@ pub(super) fn collect_parallel_v1(
             }
             None => None,
         };
-        let stop = || remote.as_ref().and_then(|(_, batch, _)| batch.failure_v1());
-        let may_play = || match &remote {
-            Some((remote, _, admitted)) => {
-                remote.local_play || admitted.iter().all(|peer| !peer.alive_v1())
+        // Any stop of the run, local or remote, stops the local workers (revision 4 §4.1).
+        let stop = || committer.run_stop_v1().reason_v1();
+        let claim = || match &remote {
+            Some((remote, _, admitted)) => remote.receiver.claim_v1(admitted, remote.local_play),
+            None => super::pooled_ingest_v1::LeaseClaimV1::Local,
+        };
+        let on_reissue = |slot: usize, holder: &str, generation: u64| {
+            if let Some((remote, batch, _)) = &remote {
+                remote
+                    .receiver
+                    .revoke_v1(batch, slot as u64, holder, generation);
             }
-            None => true,
+        };
+        let diagnostic = || {
+            remote
+                .as_ref()
+                .and_then(|(_, batch, _)| batch.next_diagnostic_v1())
+        };
+        let runner_remote = PooledRunnerRemoteV1 {
+            claim: &claim,
+            stop: &stop,
+            on_reissue: &on_reissue,
+            diagnostic: &diagnostic,
         };
         let played = std::thread::scope(|scope| {
             if let Some((remote, batch, admitted)) = &remote {
@@ -887,13 +940,37 @@ pub(super) fn collect_parallel_v1(
                             ""
                         }
                     );
+                    if purpose == SlotPurposeV1::Diagnostic {
+                        // Evidence only: the replay's outcome goes to the failure receipt.
+                        let outcome = match play_slot_v1(collector, &play, index) {
+                            Ok((trajectory, entries, _)) => match seal_slot_record_v1(
+                                collector,
+                                &trajectory,
+                                index,
+                                trajectory_format,
+                                record_envelope,
+                            ) {
+                                Ok(sealed) => json!({"outcome": "record",
+                                    "payload_sha256": hex(&Sha256::digest(sealed.bytes.as_slice())),
+                                    "attempt": entries.len(), "ledger": entries}),
+                                Err(error) => json!({"outcome": "error", "error": error}),
+                            },
+                            Err((reason, entries)) => {
+                                json!({"outcome": "fail", "reason": reason, "ledger": entries})
+                            }
+                        };
+                        committer.journal_v1(&json!({"kind": "diagnostic_replay",
+                            "batch": committer.batch_v1(), "slot": index, "outcome": outcome}))?;
+                        return Ok(None);
+                    }
                     let source = match purpose {
-                        SlotPurposeV1::Play => SubmissionSourceV1::Local { worker },
                         SlotPurposeV1::CrossCheck => SubmissionSourceV1::CrossCheck { worker },
+                        _ => SubmissionSourceV1::Local { worker },
                     };
                     // A replay never adds to the ledger: the slot's entries arrived with its play.
                     let record_ledger = |entries: &[NonNaturalLedgerEntryV1]| {
                         if purpose == SlotPurposeV1::Play {
+                            committer.note_local_play_v1(entries);
                             ledger
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -915,7 +992,7 @@ pub(super) fn collect_parallel_v1(
                                         reason: collection_error.clone(),
                                     },
                                 };
-                                let _ = committer.submit_v1(&fail, None, None, Vec::new());
+                                let _ = committer.submit_v1(&fail, None, None, entries);
                                 return Err(collection_error);
                             }
                         };
@@ -952,7 +1029,7 @@ pub(super) fn collect_parallel_v1(
                         _ => None,
                     };
                     let outcome =
-                        committer.submit_v1(&submission, Some(&bytes), offered, Vec::new())?;
+                        committer.submit_v1(&submission, Some(&bytes), offered, entries)?;
                     #[cfg(test)]
                     if let Some(kind) = fault.filter(|kind| !kind.before_v1()) {
                         fault_failure = kind.submit_v1(committer, &submission, &bytes)?;
@@ -974,8 +1051,7 @@ pub(super) fn collect_parallel_v1(
                     }
                 },
                 trajectory_parse_ahead_v1::start_helper_v1,
-                &may_play,
-                &stop,
+                &runner_remote,
             );
             if let Some((remote, batch, _)) = &remote {
                 remote.receiver.close_batch_v1(batch);
@@ -1058,22 +1134,79 @@ pub(super) fn collect_parallel_v1(
             trajectory_parse_ahead_v1::start_helper_v1,
         )
     };
-    let mut ledger_entries = ledger
+    let local_entries = ledger
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Remote records and FAILs bring their entries through the commit path (M1b); an entry a
-    // local worker also recorded appears once.
-    if let Some(committer) = &committer {
-        let mut known: BTreeSet<Vec<u8>> = ledger_entries
-            .iter()
-            .filter_map(|entry| serde_json::to_vec(entry).ok())
+    // The collection receipt, given the outputs and the ledger's pin (both backends).
+    let receipt = |outputs: Vec<(
+        PinnedFileV1,
+        Option<PinnedFileV1>,
+        Option<crate::encoder_checked_uniform_v1::UniformSelectionCountsV1>,
+    )>,
+                   worker_timings: Vec<WorkerTimingV1>,
+                   ledger_pin: Option<PinnedFileV1>|
+     -> Result<Value, String> {
+        let mut ex1_outputs: Vec<Option<PinnedFileV1>> = Vec::with_capacity(outputs.len());
+        let mut uniform_outputs = Vec::with_capacity(outputs.len());
+        let outputs: Vec<PinnedFileV1> = outputs
+            .into_iter()
+            .map(|(pin, ex1_pin, uniform)| {
+                ex1_outputs.push(ex1_pin);
+                uniform_outputs.push(uniform);
+                pin
+            })
             .collect();
-        for entry in committer.ledger_v1() {
-            if serde_json::to_vec(&entry).is_ok_and(|bytes| known.insert(bytes)) {
-                ledger_entries.push(entry);
-            }
+        let mut result = json!({
+            "schema":"mtg-kernel-expanded-deck-collection/v1",
+            "complete":true,
+            "source":source,
+            "behavior_state_sha256":state_hash,
+            "trajectories":outputs,
+            "collection_backend":"native-cpu-parallel-episodes-v1",
+            "collection_workers_requested":workers,
+            "collection_workers_started":worker_count,
+            "collection_initialization_seconds":initialization_seconds,
+            "collection_elapsed_seconds":started.elapsed().as_secs_f64(),
+            "collection_worker_timings":worker_timings,
+        });
+        collection_sampler.record_v1(&mut result);
+        if collection_sampler.is_encoder_checked_uniform_v1() {
+            result["uniform_selection"] = uniform_selection_record_v1(uniform_outputs)?;
         }
+        training_math.record_v1(&mut result);
+        if let Some(record) = &input_contract {
+            result["input_contract"] = json!(record);
+        }
+        if let Some(pin) = ledger_pin {
+            result["non_natural_ledger"] = json!(pin);
+        }
+        if let Some(options) = &ex1 {
+            let episodes: Vec<PinnedFileV1> = ex1_outputs.into_iter().flatten().collect();
+            result["ex1"] = json!({"options":options,"episodes":episodes});
+        }
+        Ok(result)
+    };
+    if let (Some(committer), Some(config)) = (committer, pooled) {
+        // Pooled (M1b revision 4 §4.8): the batch's ledger is published by exactly one of the
+        // committer's two transitions. A failure goes through the failure transition (frozen
+        // ledger, then the stop); success through the seal transition (ledger, fraction cap,
+        // `collection.json`, seal), after which the batch waits for its commit gate (§7.3).
+        let (outputs, worker_timings) = match collection_result {
+            Ok(done) => done,
+            Err(error) => {
+                committer.fail_with_v1(&error)?;
+                return Err(error);
+            }
+        };
+        let result = committer.seal_with_v1(|ledger_pin| {
+            let result = receipt(outputs, worker_timings, ledger_pin)?;
+            publish_json(&output_directory, "collection.json", &result)?;
+            Ok(result)
+        })?;
+        config.hold_sealed_v1(committer);
+        return Ok(result);
     }
+    let mut ledger_entries = local_entries;
     ledger_entries.sort_by_key(|entry| (entry.slot, entry.attempt));
     let failed_slots: BTreeSet<usize> = ledger_entries.iter().map(|entry| entry.slot).collect();
     let failed_fraction = failed_slots.len() as f32 / episodes.len() as f32;
@@ -1091,16 +1224,6 @@ pub(super) fn collect_parallel_v1(
         None
     };
     let (outputs, worker_timings) = collection_result?;
-    let mut ex1_outputs: Vec<Option<PinnedFileV1>> = Vec::with_capacity(outputs.len());
-    let mut uniform_outputs = Vec::with_capacity(outputs.len());
-    let outputs: Vec<PinnedFileV1> = outputs
-        .into_iter()
-        .map(|(pin, ex1_pin, uniform)| {
-            ex1_outputs.push(ex1_pin);
-            uniform_outputs.push(uniform);
-            pin
-        })
-        .collect();
     if max_non_natural_episode_fraction > 0.0 {
         ensure(
             failed_fraction <= max_non_natural_episode_fraction,
@@ -1110,46 +1233,8 @@ pub(super) fn collect_parallel_v1(
             ),
         )?;
     }
-    let mut result = json!({
-        "schema":"mtg-kernel-expanded-deck-collection/v1",
-        "complete":true,
-        "source":source,
-        "behavior_state_sha256":state_hash,
-        "trajectories":outputs,
-        "collection_backend":"native-cpu-parallel-episodes-v1",
-        "collection_workers_requested":workers,
-        "collection_workers_started":worker_count,
-        "collection_initialization_seconds":initialization_seconds,
-        "collection_elapsed_seconds":started.elapsed().as_secs_f64(),
-        "collection_worker_timings":worker_timings,
-    });
-    collection_sampler.record_v1(&mut result);
-    if collection_sampler.is_encoder_checked_uniform_v1() {
-        result["uniform_selection"] = uniform_selection_record_v1(uniform_outputs)?;
-    }
-    training_math.record_v1(&mut result);
-    if let Some(record) = &input_contract {
-        result["input_contract"] = json!(record);
-    }
-    if let Some(pin) = non_natural_ledger_pin {
-        result["non_natural_ledger"] = json!(pin);
-    }
-    if let Some(options) = &ex1 {
-        let episodes: Vec<PinnedFileV1> = ex1_outputs.into_iter().flatten().collect();
-        result["ex1"] = json!({"options":options,"episodes":episodes});
-    }
-    match (committer, pooled) {
-        // The batch seals at exact coverage as its receipt is published, and waits for the
-        // iteration's commit gate (§7.3).
-        (Some(committer), Some(config)) => {
-            committer
-                .seal_with_v1(|| publish_json(&output_directory, "collection.json", &result))?;
-            config.hold_sealed_v1(committer);
-        }
-        _ => {
-            publish_json(&output_directory, "collection.json", &result)?;
-        }
-    }
+    let result = receipt(outputs, worker_timings, non_natural_ledger_pin)?;
+    publish_json(&output_directory, "collection.json", &result)?;
     Ok(result)
 }
 
@@ -1872,6 +1957,8 @@ mod tests {
             8,
             7,
             std::sync::Arc::clone(&config.journal),
+            std::sync::Arc::clone(&config.run_stop),
+            0.0,
         )
         .unwrap();
         let played = Mutex::new(Vec::new());
@@ -1893,8 +1980,7 @@ mod tests {
                 Ok(None::<()>)
             },
             || {},
-            &|| true,
-            &|| None,
+            &PooledRunnerRemoteV1::local_only_v1(),
         );
         let error = result.unwrap_err();
         assert!(error.contains("episode 2: slot 2 failed"), "{error}");
