@@ -24672,6 +24672,11 @@ fn execute_in_departure_scope_v1(
                 state,
                 native_row,
             );
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Get Lost token setup");
             if crate::doubling_season_v48::requires_successor(state) {
                 if state.engine.halted.is_none() {
                     event::propose_and_commit_batch(
@@ -24684,10 +24689,14 @@ fn execute_in_departure_scope_v1(
                 return;
             }
             for _ in 0..*count {
-                event::propose_and_commit(
+                if event::try_propose_and_commit(
                     state,
                     event::ProposedEvent::create_token(*token_def, controller),
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
         }
         EffectOp::DamageEachCreatureWithoutSubtype {
