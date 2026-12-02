@@ -176,10 +176,10 @@ mod pooled_frame_relay_v1;
 mod pooled_frames_v1;
 mod pooled_ingest_v1;
 mod pooled_journal_v1;
-mod pooled_receiver_v1;
+pub(crate) mod pooled_receiver_v1;
 pub(crate) mod pooled_stream_v1;
 #[cfg(test)]
-mod pooled_test_support_v1;
+pub(crate) mod pooled_test_support_v1;
 
 /// Selects the pooled collection backend for this process (E3, design v5 §4): a process
 /// option, never a run-config member, so `run.json` and every command keep their bytes. The

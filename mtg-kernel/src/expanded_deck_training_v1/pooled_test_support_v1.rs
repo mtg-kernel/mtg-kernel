@@ -101,12 +101,12 @@ pub(super) fn pooled_fixture_v1(
 
 /// A pooled configuration whose journal is `directory/pooled-journal.jsonl`, outside every
 /// store, with a 600 s lease.
-pub(super) fn pooled_test_config_v1(directory: &Path, lineage: &str) -> (PooledConfigV1, PathBuf) {
+pub(crate) fn pooled_test_config_v1(directory: &Path, lineage: &str) -> (PooledConfigV1, PathBuf) {
     pooled_test_config_with_term_v1(directory, lineage, Duration::from_secs(600))
 }
 
 /// [`pooled_test_config_v1`] with another lease term.
-pub(super) fn pooled_test_config_with_term_v1(
+pub(crate) fn pooled_test_config_with_term_v1(
     directory: &Path,
     lineage: &str,
     lease_term: Duration,
@@ -133,7 +133,7 @@ pub(super) fn test_receiver_v1(config: &PooledConfigV1, directory: &Path) -> Arc
 }
 
 /// [`test_receiver_v1`] with `settings` and `hooks`.
-pub(super) fn test_receiver_with_v1(
+pub(crate) fn test_receiver_with_v1(
     config: &PooledConfigV1,
     directory: &Path,
     settings: ReceiverSettingsV1,
@@ -174,7 +174,7 @@ fn learner_stream_v1(socket: TcpStream) -> (CarrierStreamV1, InterruptV1) {
 }
 
 /// An actor in this process over a loopback socket.
-pub(super) fn loopback_peer_v1(
+pub(crate) fn loopback_peer_v1(
     receiver: &Arc<ReceiverV1>,
     name: &str,
     workers: usize,

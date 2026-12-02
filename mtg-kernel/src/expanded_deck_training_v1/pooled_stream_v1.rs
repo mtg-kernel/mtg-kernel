@@ -37,12 +37,12 @@ pub(crate) struct PooledConfigV1 {
 
 /// Remote play for a run: the receiver, its sessions and whether local workers also play.
 #[derive(Clone)]
-pub(super) struct RemotePlayV1 {
-    pub(super) receiver: Arc<ReceiverV1>,
-    pub(super) peers: Vec<Arc<PeerSessionV1>>,
+pub(crate) struct RemotePlayV1 {
+    pub(crate) receiver: Arc<ReceiverV1>,
+    pub(crate) peers: Vec<Arc<PeerSessionV1>>,
     /// Off: local workers play only while no peer is alive, and otherwise run the cross-checks
     /// (the 100% remote case).
-    pub(super) local_play: bool,
+    pub(crate) local_play: bool,
 }
 
 impl PooledConfigV1 {
@@ -63,7 +63,7 @@ impl PooledConfigV1 {
     }
 
     /// The same configuration with remote play; the receiver shares the run's stop.
-    pub(super) fn with_remote_v1(mut self, remote: RemotePlayV1) -> Self {
+    pub(crate) fn with_remote_v1(mut self, remote: RemotePlayV1) -> Self {
         self.run_stop = remote.receiver.run_stop_v1();
         self.remote = Some(remote);
         self
