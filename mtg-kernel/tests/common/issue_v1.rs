@@ -5,18 +5,18 @@
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::state::GameState;
 
-/// The driver first issues the decision this world stands at (its advance is
-/// adopted unless the driver refuses the world with a halt, which leaves the
-/// world as it is); `engine::step` then admits the answer only if that
+/// The driver first advances this world to the decision it issues, and the
+/// world keeps exactly what the driver left, whatever it returns. A terminal
+/// (a halt or the end of the game) is offered to no answer: the world stays
+/// at that terminal and the answer is refused, as no driver caller answers
+/// one. Otherwise `engine::step` admits the answer only if the issued
 /// decision offers it. Tests of refusals on altered or restored worlds keep
 /// calling `engine::step` directly.
 pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
-    let mut issued = state.clone();
-    if !matches!(
-        engine::advance_until_decision(&mut issued),
-        Decision::Halted { .. }
-    ) {
-        *state = issued;
+    match engine::advance_until_decision(state) {
+        terminal @ (Decision::Halted { .. } | Decision::GameOver { .. }) => Err(format!(
+            "the driver returned a terminal, which admits no answer: {terminal:?}"
+        )),
+        _ => engine::step(state, action),
     }
-    engine::step(state, action)
 }
