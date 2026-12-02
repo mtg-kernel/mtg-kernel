@@ -274,6 +274,26 @@ fn tinker_copy_receipt_keeps_tinkers_source_before_shuffling_or_publishing_the_m
         menu.act(Action::ChooseCostTarget(fodder));
         menu.reach_donor();
         let (control, below, crossed) = menu.boundary();
+        if nested_preview {
+            let restored =
+                serde_json::from_slice(&serde_json::to_vec(&menu.state).unwrap()).unwrap();
+            let mut restored_menu = CopyMenu {
+                state: restored,
+                producer: menu.producer,
+                entrant: menu.entrant,
+                donor: menu.donor,
+            };
+            restored_menu.reach_donor();
+            let (restored_control, _, restored_crossed) = restored_menu.boundary();
+            assert_eq!(
+                restored_control.diagnostic_state_hash(),
+                control.diagnostic_state_hash()
+            );
+            assert_eq!(
+                restored_crossed.diagnostic_state_hash(),
+                crossed.diagnostic_state_hash()
+            );
+        }
         let ordinal = |state: &GameState| {
             state
                 .environment_randomization_v2()

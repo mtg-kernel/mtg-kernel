@@ -716,7 +716,10 @@ impl BoundCrossedV1 {
                 {
                     return None;
                 }
-                halt_source(world).unwrap_or(ObjectId(0))
+                budget
+                    .staged_effect_source
+                    .or_else(|| halt_source(world))
+                    .unwrap_or(ObjectId(0))
             }
             None => return None,
         };
