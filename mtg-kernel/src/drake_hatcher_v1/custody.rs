@@ -3121,6 +3121,8 @@ fn check_row(
                             let restore = || {
                                 #[cfg(test)]
                                 metered_probes_v1::note_if_late(state);
+                                // A crossed frame restores nothing.
+                                crate::step_bound_v1::frame_crossed_native_v1(state)?;
                                 restore_world(
                                     original,
                                     &state.engine.event_history,

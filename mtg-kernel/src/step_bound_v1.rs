@@ -826,6 +826,17 @@ pub(crate) fn validation_frame_crossed_v1(state: &GameState) -> bool {
     frame_meter_v1(state).is_some_and(|meter| budget_crossed_v1(meter).is_err())
 }
 
+/// Refuses with [`RECONSTRUCTION_CROSSED_V1`] when the frame that meters
+/// `state` already crossed: a reconstruction checks it before it restores
+/// its saved world, so no restore, replay or comparison follows a crossing.
+pub(crate) fn frame_crossed_native_v1(state: &GameState) -> Result<(), String> {
+    if validation_frame_crossed_v1(state) {
+        Err(RECONSTRUCTION_CROSSED_V1.into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Runs `validate` on `state` with every reconstruction it runs charged to
 /// `state`'s interval (see [`ValidationFrameV1`]). An interval that already
 /// crossed runs nothing. The work counts on every outcome: a refusal keeps

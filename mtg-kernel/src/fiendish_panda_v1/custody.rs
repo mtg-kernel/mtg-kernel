@@ -574,6 +574,8 @@ fn validate_operation(state: &GameState, operation: u64) -> Result<(), String> {
     if world.history_count != *input {
         return Err("Panda operation input lost its exact world/history boundary".into());
     }
+    // A crossed frame restores nothing (`step_bound_v1`).
+    crate::step_bound_v1::frame_crossed_native_v1(state)?;
     let mut replay = world.restore(state, *input)?;
     let object = match item
         .inline_effect
