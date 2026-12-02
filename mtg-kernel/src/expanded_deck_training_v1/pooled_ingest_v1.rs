@@ -684,17 +684,21 @@ mod tests {
             IngestDecisionV1::Publish
         );
         // The current holder (generation 1) keeps the slot: while it lives its check is not a
-        // local replay's, and its own identical submission meets it.
-        assert!(table.pending_cross_checks_v1(now + term).is_empty());
-        assert!(table
-            .pending_cross_checks_v1(now + term + term)
-            .iter()
-            .any(|(slot, why)| *slot == 0 && why.contains(&CrossCheckV1::StaleCommit)));
+        // local replay's, and its own identical submission meets it. (Slot 2, the audit slot,
+        // owes its own check throughout.)
+        let slot_zero_owed = |table: &SlotTableV1, at: Instant| {
+            table
+                .pending_cross_checks_v1(at)
+                .iter()
+                .any(|(slot, why)| *slot == 0 && why.contains(&CrossCheckV1::StaleCommit))
+        };
+        assert!(!slot_zero_owed(&table, now + term));
+        assert!(slot_zero_owed(&table, now + term + term));
         assert_eq!(
             table.judge_v1(&record(0, 1, local(), "a")),
             IngestDecisionV1::AlreadyCommitted
         );
-        assert!(table.pending_cross_checks_v1(now + term + term).is_empty());
+        assert!(!slot_zero_owed(&table, now + term + term));
     }
 
     #[test]

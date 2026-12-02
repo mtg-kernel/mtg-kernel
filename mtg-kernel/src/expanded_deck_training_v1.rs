@@ -166,6 +166,8 @@ mod pooled_actor_v1;
 mod pooled_carrier_v1;
 mod pooled_commit_v1;
 #[cfg(test)]
+mod pooled_exit_tests_v1;
+#[cfg(test)]
 mod pooled_fault_tests_v1;
 #[cfg(test)]
 mod pooled_frame_relay_v1;

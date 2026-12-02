@@ -446,6 +446,194 @@ pub(super) fn record_frame_v1(
     }
 }
 
+/// A receiver-level rig for the M1b exits (design revision 11 §6): a real batch's committer and
+/// its remote batch, the receiver with chosen settings and hooks, R ordinary and two gap verify
+/// workers, and a pump per live peer. A "local winner" is the uninterrupted reference's bytes
+/// submitted for a slot as a local worker's, so no game is played after the reference.
+pub(super) struct RigV1 {
+    pub(super) root: crate::test_temp_dir_v1::TempTestDir,
+    pub(super) episodes: Vec<ExpandedEpisodeV1>,
+    /// The batch's behavior digest, as the reference trajectories carry it.
+    pub(super) behavior: String,
+    pub(super) lineage: String,
+    pub(super) journal: PathBuf,
+    pub(super) receiver: Arc<ReceiverV1>,
+    pub(super) committer: Arc<super::pooled_commit_v1::BatchCommitterV1>,
+    pub(super) batch: Arc<super::pooled_receiver_v1::RemoteBatchV1>,
+    lease_term: Duration,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl RigV1 {
+    /// A fixture of `count` episodes and its reference collection, a committer for batch 0 at
+    /// tolerance zero, and the receiver. Nothing is leased until [`Self::open_v1`].
+    pub(super) fn new_v1(
+        label: &str,
+        count: u64,
+        seed_base: u64,
+        lease_term: Duration,
+        settings: ReceiverSettingsV1,
+        hooks: ReceiverHooksV1,
+    ) -> Self {
+        let (root, source, episodes) = pooled_fixture_v1(label, count, seed_base);
+        super::phase1_parallel_collection::collect_parallel_v1(
+            source.clone(),
+            episodes.clone(),
+            2,
+            0.0,
+            CollectionSamplerV1::Legacy,
+            TrainingMathV1::PlatformLibm,
+            None,
+            Default::default(),
+            Default::default(),
+            None,
+            root.join("reference"),
+            None,
+            None,
+        )
+        .unwrap();
+        let first: Value =
+            serde_json::from_slice(&fs::read(root.join("reference/episode-0000.json")).unwrap())
+                .unwrap();
+        let behavior = first["behavior_state_sha256"]
+            .as_str()
+            .expect("the reference's behavior digest")
+            .to_string();
+        let directory = root.join(format!("{label}.journal"));
+        let (config, journal) = pooled_test_config_with_term_v1(&directory, label, lease_term);
+        let receiver = test_receiver_with_v1(&config, &directory, settings, hooks);
+        let collect = root.join("rig/iterations/000000/attempt-000000/collect");
+        let committer = Arc::new(
+            super::pooled_commit_v1::BatchCommitterV1::open_v1(
+                0,
+                &collect,
+                episodes.len(),
+                episodes.len() - 1,
+                Arc::clone(&config.journal),
+                receiver.run_stop_v1(),
+                0.0,
+            )
+            .unwrap(),
+        );
+        let command = ExpandedTrainingCommandV1::CollectParallel {
+            source,
+            episodes: episodes.clone(),
+            workers: 2,
+            max_non_natural_episode_fraction: 0.0,
+            collection_sampler: CollectionSamplerV1::Legacy,
+            training_math: TrainingMathV1::PlatformLibm,
+            ex1: None,
+            record_envelope: Default::default(),
+            trajectory_format: Default::default(),
+            encoder_refusal_voids: None,
+            output_directory: collect,
+        };
+        let batch = Arc::new(
+            super::pooled_receiver_v1::RemoteBatchV1::new_v1(
+                Arc::clone(&committer),
+                episodes.clone(),
+                behavior.clone(),
+                0.0,
+                command,
+                Default::default(),
+                &Default::default(),
+            )
+            .unwrap(),
+        );
+        Self {
+            root,
+            episodes,
+            behavior,
+            lineage: label.into(),
+            journal,
+            receiver,
+            committer,
+            batch,
+            lease_term,
+            threads: Vec::new(),
+        }
+    }
+
+    /// Opens the batch for `peers` (VERSION, then their VERSION_ACKs), starts R ordinary and two
+    /// gap verify workers, and a lease pump per admitted peer.
+    pub(super) fn open_v1(&mut self, peers: &[&LivePeerV1]) {
+        let sessions: Vec<Arc<PeerSessionV1>> =
+            peers.iter().map(|live| Arc::clone(&live.peer)).collect();
+        let admitted = self.receiver.open_batch_v1(&self.batch, &sessions).unwrap();
+        assert_eq!(admitted.len(), sessions.len(), "every live peer confirms its VERSION");
+        self.batch.start_workers_v1();
+        let workers = self.receiver.settings.workers;
+        for gap_worker in std::iter::repeat_n(false, workers).chain([true, true]) {
+            let receiver = Arc::clone(&self.receiver);
+            let batch = Arc::clone(&self.batch);
+            self.threads.push(std::thread::spawn(move || {
+                receiver.verify_loop_v1(&batch, gap_worker)
+            }));
+        }
+        for peer in admitted {
+            let receiver = Arc::clone(&self.receiver);
+            let batch = Arc::clone(&self.batch);
+            let term = self.lease_term;
+            self.threads
+                .push(std::thread::spawn(move || receiver.pump_v1(&peer, &batch, term)));
+        }
+    }
+
+    /// The reference's canonical bytes for `slot`.
+    pub(super) fn reference_v1(&self, slot: u64) -> Vec<u8> {
+        fs::read(self.root.join(format!("reference/episode-{slot:04}.json"))).unwrap()
+    }
+
+    /// A RECORD of the reference's bytes for `key`, under `transmission`.
+    pub(super) fn record_v1(&self, key: (u64, u64, u64), transmission: u64) -> FrameV1 {
+        record_frame_v1(
+            &self.receiver,
+            &self.lineage,
+            &self.behavior,
+            key,
+            &self.reference_v1(key.1),
+            transmission,
+        )
+    }
+
+    /// A local winner: the reference's bytes for `slot`, submitted as a local worker's.
+    pub(super) fn commit_locally_v1(&self, slot: u64) -> super::pooled_ingest_v1::IngestDecisionV1 {
+        use super::pooled_ingest_v1::{
+            SlotIdentityV1, SubmissionKindV1, SubmissionSourceV1, SubmissionV1,
+        };
+        let bytes = Arc::new(self.reference_v1(slot));
+        let submission = SubmissionV1 {
+            slot: slot as usize,
+            generation: 0,
+            source: SubmissionSourceV1::Local { worker: 0 },
+            kind: SubmissionKindV1::Record(SlotIdentityV1 {
+                behavior_sha256: self.behavior.clone(),
+                payload_sha256: super::pooled_frames_v1::sha256_hex_v1(&bytes),
+                attempt: 0,
+                ledger_sha256: super::pooled_actor_v1::ledger_sha256_v1(&[]).unwrap(),
+            }),
+        };
+        self.committer
+            .submit_v1(&submission, Some(&bytes), None, Vec::new())
+            .unwrap()
+            .decision
+    }
+
+    /// Whether `slot` is durably committed.
+    pub(super) fn durable_v1(&self, slot: u64) -> bool {
+        self.committer
+            .with_table_v1(|table| table.committed_identity_v1(slot as usize).is_some())
+    }
+
+    /// Ends the batch: the pumps and verify workers stop once queued work is judged.
+    pub(super) fn close_v1(mut self) {
+        self.receiver.close_batch_v1(&self.batch);
+        for thread in self.threads.drain(..) {
+            thread.join().unwrap();
+        }
+    }
+}
+
 /// Reads the learner's replies until a frame `wanted` accepts, or fails after `timeout`.
 pub(super) fn await_reply_v1(
     replies: impl Read + Send + 'static,

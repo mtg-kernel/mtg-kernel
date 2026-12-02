@@ -1,4 +1,4 @@
-//! Pooled collection (E3, design v5 §6-§8; M1b design revision 11 §4): the learner's side of
+//! Pooled collection (E3, design v5 §6-§8; M1b design revision 13 §4): the learner's side of
 //! remote play.
 //!
 //! - **S1 (§4.0).** Any ambiguous transport state closes the session. No frame of it is
@@ -10,9 +10,13 @@
 //! - **Admission (§4.3)** runs in the reader in stream order. Registering a header with its
 //!   batch's commit gate is part of admitting it (amendment A1), and waits while the gate
 //!   closes; the frame is admitted only if its session is open at that instant.
-//! - **Durability decides a RECORD's path.** A durable slot's body streams through a bounded
-//!   zstd decoder and is judged by its canonical digest, with no reservation. Any other body
-//!   needs its id's grant or the session's credit, and keeps its verification obligation.
+//! - **Durability decides a RECORD's path.** A durable slot's body identical to the committed
+//!   identity streams through a bounded zstd decoder and is judged by its canonical digest, with
+//!   no reservation. Any other payload (S3) binds an ordinary reservation at once, or its session
+//!   closes, and is given the same full verification as before durability: one that fails it is
+//!   refused, and only a verified same-lease divergent record is a conflict. A body for a slot
+//!   that is not durable needs its id's grant or the session's credit, and keeps its
+//!   verification obligation.
 //! - **Transmission ids (§2).** Each id is awaiting GRANT, granted, admitted or answered, and
 //!   gets one outcome; a session's history of them is bounded.
 //! - **Memory (§4.9).** Each session's credits are carved from the receiver-wide budgets at
@@ -1179,6 +1183,8 @@ impl ReceiverV1 {
         };
         let ticket = self.admit_at_gate_v1(peer, &routable, &mut admit)?;
         let durable = durable_v1(&routable, identity.slot);
+        // A durable slot: the fast path for its committed identity, else S3 (§4.3).
+        let identical = durable && identical_v1(&routable, &identity);
         if let Some(ack) = cached {
             ensure(durable, "a second body on a slot that is not durable")?;
             let frame = DurableFrameV1 {
@@ -1189,12 +1195,12 @@ impl ReceiverV1 {
                 ticket,
                 cached: Some(ack),
             };
-            return self.judge_durable_v1(peer, &routable, frame, reader);
+            if identical {
+                return self.judge_durable_v1(peer, &routable, frame, reader);
+            }
+            return self.judge_other_payload_v1(peer, &routable, frame, None, head, reader);
         }
         if durable {
-            if let Some(Some(reservation)) = granted {
-                self.release_v1(peer, reservation);
-            }
             let frame = DurableFrameV1 {
                 identity,
                 transmission,
@@ -1203,7 +1209,20 @@ impl ReceiverV1 {
                 ticket,
                 cached: None,
             };
-            return self.judge_durable_v1(peer, &routable, frame, reader);
+            if identical {
+                if let Some(Some(reservation)) = granted {
+                    self.release_v1(peer, reservation);
+                }
+                return self.judge_durable_v1(peer, &routable, frame, reader);
+            }
+            return self.judge_other_payload_v1(
+                peer,
+                &routable,
+                frame,
+                granted.flatten(),
+                head,
+                reader,
+            );
         }
         let RoutableV1::Live(batch) = routable else {
             return Err("a retained batch is always durable".into());
@@ -1319,7 +1338,9 @@ impl ReceiverV1 {
         self.changed.notify_all();
     }
 
-    /// Judges a durable slot's body on its streamed bytes, in constant memory (§4.3).
+    /// The fast path for a durable slot (revision 13 §4.3): a body whose header identity equals
+    /// the committed one streams through its digest, in constant memory, and is identical once
+    /// its bytes match.
     fn judge_durable_v1(
         &self,
         peer: &Arc<PeerSessionV1>,
@@ -1348,15 +1369,134 @@ impl ReceiverV1 {
             digest == identity.payload_sha256,
             "a body whose canonical bytes do not match its digest",
         )?;
-        let submission = submission_v1(peer, &identity);
+        let decision = self.judge_durable_identity_v1(peer, routable, &identity, None, entries);
+        drop(ticket);
         let key = (identity.batch, identity.slot, identity.generation);
-        let decision = match routable {
+        self.answer_durable_v1(peer, transmission, key, cached, &decision);
+        Ok(())
+    }
+
+    /// A durable slot's body with another payload (revision 13 §4.3, S3). It binds an ordinary
+    /// reservation at once (its grant's, else the session's credit, else one from the budgets),
+    /// or its session closes with no conflict declared. It is read, opened and checked against
+    /// its digest, then given the same full verification as before durability, in the reader,
+    /// since nothing can commit to the slot. One that fails it is refused and closes its
+    /// session; only a verified same-lease divergent record is judged, as the §7.3 conflict.
+    fn judge_other_payload_v1(
+        &self,
+        peer: &Arc<PeerSessionV1>,
+        routable: &RoutableV1,
+        frame: DurableFrameV1,
+        granted: Option<ReservationV1>,
+        head: FrameHeadV1,
+        reader: &mut impl Read,
+    ) -> Result<(), String> {
+        let DurableFrameV1 {
+            identity,
+            transmission,
+            entries,
+            body_length,
+            ticket,
+            cached,
+        } = frame;
+        let key = (identity.batch, identity.slot, identity.generation);
+        let reservation = match granted {
+            Some(reservation) => reservation,
+            None => match self.charge_credit_v1(peer, &identity) {
+                Ok(reservation) => reservation,
+                Err(_) => self.reserve_at_once_v1(&identity).ok_or_else(|| {
+                    "a durable slot's other payload found no reservation at once".to_string()
+                })?,
+            },
+        };
+        {
+            let mut state = lock(&peer.state);
+            state.partial = Some(PartialFrameV1 {
+                ticket,
+                reservation: Some(reservation),
+                key,
+            });
+            state.io = Some(IoV1::Reading(
+                Instant::now() + self.settings.deadline_v1(body_length),
+            ));
+        }
+        let wire = Arc::new(read_frame_body_v1(reader, head).map_err(|e| e.to_string())?);
+        let Some(partial) = lock(&peer.state).partial.take() else {
+            return Err("the session closed while its body was read".into());
+        };
+        let finish = |partial: PartialFrameV1| {
+            drop(partial.ticket);
+            if let Some(reservation) = partial.reservation {
+                self.release_v1(peer, reservation);
+            }
+        };
+        let canonical = canonical_v1(routable.envelope_v1(), &wire, identity.decoded_length)
+            .and_then(|canonical| {
+                ensure(
+                    sha256_hex_v1(&canonical) == identity.payload_sha256,
+                    "a body whose canonical bytes do not match its digest",
+                )?;
+                Ok(canonical)
+            });
+        let canonical = match canonical {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                finish(partial);
+                return Err(error);
+            }
+        };
+        drop(wire);
+        let (episodes, behavior) = match routable {
+            RoutableV1::Live(live) => (&live.episodes, live.behavior_sha256.as_str()),
+            RoutableV1::Retained(retained) => (
+                &retained.episodes,
+                retained.retained.behavior_sha256.as_str(),
+            ),
+        };
+        // The same full verification as before durability (S3).
+        let verified = verify_record_v1(
+            &canonical,
+            &identity,
+            &episodes[identity.slot as usize],
+            behavior,
+            self.settings.record_bound_bytes,
+        );
+        if let Err(error) = verified {
+            self.journal_v1(&json!({"kind": "record_refused", "batch": key.0,
+                "slot": key.1, "generation": key.2, "peer": peer.name, "reason": error,
+                "durable": true}));
+            finish(partial);
+            if cached.is_none() {
+                self.outcome_v1(peer, transmission, key, false);
+            }
+            return Err(error);
+        }
+        let decision =
+            self.judge_durable_identity_v1(peer, routable, &identity, Some(&canonical), entries);
+        finish(partial);
+        self.answer_durable_v1(peer, transmission, key, cached, &decision);
+        Ok(())
+    }
+
+    /// Judges a durable slot's identity: against the live batch's committer, or the retained
+    /// batch, whose conflict halts the run. A local error is evidence only.
+    fn judge_durable_identity_v1(
+        &self,
+        peer: &PeerSessionV1,
+        routable: &RoutableV1,
+        identity: &RecordIdentityV1,
+        canonical: Option<&Arc<Vec<u8>>>,
+        entries: Vec<NonNaturalLedgerEntryV1>,
+    ) -> IngestDecisionV1 {
+        let submission = submission_v1(peer, identity);
+        match routable {
             RoutableV1::Live(live) => {
-                match live.committer.submit_v1(&submission, None, None, entries) {
+                match live.committer.submit_v1(&submission, canonical, None, entries) {
                     Ok(outcome) => outcome.decision,
                     Err(error) => {
-                        self.journal_v1(&json!({"kind": "local_error", "batch": key.0,
-                            "slot": key.1, "generation": key.2, "reason": error}));
+                        self.journal_v1(&json!({"kind": "local_error", "batch": identity.batch,
+                            "slot": identity.slot, "generation": identity.generation,
+                            "reason": error}));
                         IngestDecisionV1::EvidenceOnly
                     }
                 }
@@ -1368,19 +1508,43 @@ impl ReceiverV1 {
                 }
                 decision
             }
-        };
-        drop(ticket);
+        }
+    }
+
+    /// A durable slot's answer (§2): a first body's one outcome, or a second body's cached one
+    /// when it is identical, with no credit. A conflict was applied by its judgment, and a
+    /// second body gets nothing more.
+    fn answer_durable_v1(
+        &self,
+        peer: &PeerSessionV1,
+        transmission: u64,
+        key: KeyV1,
+        cached: Option<bool>,
+        decision: &IngestDecisionV1,
+    ) {
         match cached {
-            None => self.outcome_v1(peer, transmission, key, acked_v1(&decision)),
-            // A second body (§2): identical gets the cached outcome, with no credit; a
-            // conflict was applied by its judgment, and nothing more is sent.
+            None => self.outcome_v1(peer, transmission, key, acked_v1(decision)),
             Some(ack) => {
-                if decision == IngestDecisionV1::AlreadyCommitted {
+                if *decision == IngestDecisionV1::AlreadyCommitted {
                     self.send_outcome_v1(peer, transmission, key, ack);
                 }
             }
         }
-        Ok(())
+    }
+
+    /// An ordinary reservation of a body's wire and decoded lengths, taken at once from the
+    /// budgets, if they allow it.
+    fn reserve_at_once_v1(&self, identity: &RecordIdentityV1) -> Option<ReservationV1> {
+        let mut state = lock(&self.state);
+        let (wire, decoded) = (identity.wire_length, identity.decoded_length);
+        if !state.wire.try_reserve_v1(wire) {
+            return None;
+        }
+        if !state.decoded.try_reserve_v1(decoded) {
+            state.wire.release_v1(wire);
+            return None;
+        }
+        Some(ReservationV1::Granted { wire, decoded })
     }
 
     /// A conflict against a committed batch halts the run, with the implicated range (§7.4).
@@ -1686,28 +1850,15 @@ impl ReceiverV1 {
         }
     }
 
-    /// One parse of the canonical bytes, the leased episode and the behavior (§7.5 item 2).
+    /// A job's full verification (§7.5 item 2), the same code as after durability (S3).
     fn verify_v1(&self, job: &RecordJobV1) -> Result<ExpandedTrajectoryV1, String> {
-        let identity = &job.identity;
-        let slot = identity.slot as usize;
-        let bound = self.settings.record_bound_bytes;
-        ensure(
-            trajectory_container_v1::record_length_v1(&job.canonical, bound)?
-                == identity.decoded_length,
-            "the decoded length differs from the record's",
-        )?;
-        let trajectory = trajectory_container_v1::decode_any_v1(&job.canonical, bound)?;
-        let episode = &job.batch.episodes[slot];
-        let mut expected = episode.clone();
-        if identity.attempt > 0 {
-            expected.seed = derived_retry_seed_v1(&episode.id, episode.seed, identity.attempt);
-        }
-        ensure(
-            trajectory.episode == expected
-                && trajectory.behavior_state_sha256 == job.batch.behavior_sha256,
-            "the record is not the leased episode on the batch's behavior",
-        )?;
-        Ok(trajectory)
+        verify_record_v1(
+            &job.canonical,
+            &job.identity,
+            &job.batch.episodes[job.identity.slot as usize],
+            &job.batch.behavior_sha256,
+            self.settings.record_bound_bytes,
+        )
     }
 
     /// Registers `batch` for routing, writes its pinned command once, sends each open session
@@ -2155,6 +2306,69 @@ fn stream_canonical_digest_v1(
         RecordEnvelopeV1::Zstd1 => hex(&frame_hasher.finalize()),
         RecordEnvelopeV1::None => hex(&content_hasher.finalize()),
     })
+}
+
+/// The leased episode at `attempt`: its seed derived for a retry (§7.5 item 2).
+fn expected_episode_v1(episode: &ExpandedEpisodeV1, attempt: u32) -> ExpandedEpisodeV1 {
+    let mut expected = episode.clone();
+    if attempt > 0 {
+        expected.seed = derived_retry_seed_v1(&episode.id, episode.seed, attempt);
+    }
+    expected
+}
+
+/// Whether a durable slot's frame carries the committed identity (revision 13 §4.3's fast
+/// path): the batch's behavior, and the committed payload, ledger and attempt.
+fn identical_v1(routable: &RoutableV1, identity: &RecordIdentityV1) -> bool {
+    let slot = identity.slot as usize;
+    match routable {
+        RoutableV1::Live(live) => {
+            identity.behavior_sha256 == live.behavior_sha256
+                && live.committer.with_table_v1(|table| {
+                    table.committed_identity_v1(slot).is_some_and(|committed| {
+                        committed.payload_sha256 == identity.payload_sha256
+                            && committed.ledger_sha256 == identity.ledger_sha256
+                            && committed.attempt == identity.attempt
+                    })
+                })
+        }
+        RoutableV1::Retained(retained) => {
+            identity.behavior_sha256 == retained.retained.behavior_sha256
+                && retained
+                    .retained
+                    .slots
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|committed| {
+                        committed.payload_sha256 == identity.payload_sha256
+                            && committed.ledger_sha256 == identity.ledger_sha256
+                            && committed.attempt == identity.attempt
+                    })
+        }
+    }
+}
+
+/// The full verification of a record's canonical bytes (§7.5 item 2), the same before and after
+/// durability (S3): the decoded length, one typed parse, the leased episode at the record's
+/// attempt, and the batch's behavior.
+fn verify_record_v1(
+    canonical: &[u8],
+    identity: &RecordIdentityV1,
+    episode: &ExpandedEpisodeV1,
+    behavior: &str,
+    bound: u64,
+) -> Result<ExpandedTrajectoryV1, String> {
+    ensure(
+        trajectory_container_v1::record_length_v1(canonical, bound)? == identity.decoded_length,
+        "the decoded length differs from the record's",
+    )?;
+    let trajectory = trajectory_container_v1::decode_any_v1(canonical, bound)?;
+    let expected = expected_episode_v1(episode, identity.attempt);
+    ensure(
+        trajectory.episode == expected && trajectory.behavior_state_sha256 == behavior,
+        "the record is not the leased episode on the batch's behavior",
+    )?;
+    Ok(trajectory)
 }
 
 fn is_gap_v1(batch: &RemoteBatchV1, slot: u64) -> bool {
