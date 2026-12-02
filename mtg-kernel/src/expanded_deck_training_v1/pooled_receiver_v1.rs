@@ -374,7 +374,10 @@ struct PeerStateV1 {
 /// every body charged to its credit has let go, its carve (its credits, and with it its reader
 /// allowance) is taken to return, exactly once.
 fn last_release_v1(state: &mut PeerStateV1) -> Option<(u64, u64)> {
-    if state.end.is_none() || !state.reader_exited || state.wire_used != 0 || state.decoded_used != 0
+    if state.end.is_none()
+        || !state.reader_exited
+        || state.wire_used != 0
+        || state.decoded_used != 0
     {
         return None;
     }

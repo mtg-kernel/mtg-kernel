@@ -249,8 +249,7 @@ impl ScanV1 {
                     self.charge_v1(frame.count.saturating_mul(GENERIC_ELEMENT_V1), false)
                 }
                 (ShapeV1::Generic, false) => self.charge_v1(
-                    GENERIC_OBJECT_V1
-                        .saturating_add(frame.count.saturating_mul(GENERIC_MEMBER_V1)),
+                    GENERIC_OBJECT_V1.saturating_add(frame.count.saturating_mul(GENERIC_MEMBER_V1)),
                     false,
                 ),
                 // The trajectory, a decision and a tensor are structs: their fields are inline.
@@ -354,7 +353,16 @@ pub(super) fn scan_json_v1(bytes: &[u8]) -> TypedScanV1 {
                 while at < bytes.len()
                     && !matches!(
                         bytes[at],
-                        b' ' | b'\t' | b'\n' | b'\r' | b',' | b':' | b'{' | b'}' | b'[' | b']' | b'"'
+                        b' ' | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | b','
+                            | b':'
+                            | b'{'
+                            | b'}'
+                            | b'['
+                            | b']'
+                            | b'"'
                     )
                 {
                     at += 1;

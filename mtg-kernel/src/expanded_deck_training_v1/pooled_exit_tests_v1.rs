@@ -331,9 +331,10 @@ fn an_answered_ids_second_body_keeps_its_reservation_across_a_close_and_reopen()
     );
     let charge = charge_of_v1(&second);
     live.send_v1(&second);
-    eventually_v1("the reader holds the second body at its verification", || {
-        rig.receiver.inline_held_v1() == 1
-    });
+    eventually_v1(
+        "the reader holds the second body at its verification",
+        || rig.receiver.inline_held_v1() == 1,
+    );
     assert_eq!(
         live.peer.credit_used_v1(),
         charge,
@@ -363,7 +364,9 @@ fn an_answered_ids_second_body_keeps_its_reservation_across_a_close_and_reopen()
         (wire_free - carve.0, decoded_free - carve.1, 2),
         "both sessions' carves are counted"
     );
-    let refused = try_live_peer_v1(&rig.receiver, "b1-third", 1).err().unwrap();
+    let refused = try_live_peer_v1(&rig.receiver, "b1-third", 1)
+        .err()
+        .unwrap();
     assert!(refused.contains("reader allowance"), "{refused}");
     // The reader lets go: it refuses the wrong-lease body, then exits.
     rig.receiver.set_hooks_v1(ReceiverHooksV1::default());
