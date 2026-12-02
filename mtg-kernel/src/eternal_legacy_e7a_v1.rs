@@ -2926,8 +2926,16 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
     if live.zone != Zone::Battlefield {
         return None;
     }
+    let dress_down = active_dress_down_timestamp(state, Some(object))?;
     let is_creature =
         crate::continuous_characteristics_v1::crew_adds_type(state, object, CardType::Creature)
+            || (crate::standard_cards_v1::has_resolved_crew_animation(state, object)
+                && crate::eternal_sideboard_s1e_v1::scream_type_timestamp(
+                    state,
+                    object,
+                    CardType::Creature,
+                )
+                .is_some())
             || match crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
                 state,
                 object,
@@ -2946,10 +2954,7 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
                             .is_some()
                 }
             };
-    if !is_creature {
-        return None;
-    }
-    active_dress_down_timestamp(state, Some(object))
+    is_creature.then_some(dress_down)
 }
 
 /// Existing Dress Down effects also apply to a prospective creature entry

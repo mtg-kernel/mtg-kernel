@@ -1733,6 +1733,53 @@ fn later_oko_removes_screams_artifact_and_toy_from_a_crewed_manifest() {
     assert_elk_types(&restored);
 }
 
+#[test]
+fn coating_before_and_after_oko_orders_artifact_on_a_crewed_manifest() {
+    for coating_after_oko in [false, true] {
+        let mut state = plains();
+        let pilot = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+        let host = oculus_manifest(&mut state);
+        resolve_swift_crew_after_disenchant(&mut state, host, pilot);
+        enchant_with_scream(&mut state, host);
+        let coating = put(&mut state, P0, "Liquimetal Coating", Zone::Battlefield);
+        if !coating_after_oko {
+            activate(&mut state, coating, 0, &[Target::Object(host)]);
+            settled(&mut state);
+        }
+        oko_makes_elk(&mut state, host);
+        assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+        if coating_after_oko {
+            activate(&mut state, coating, 0, &[Target::Object(host)]);
+            settled(&mut state);
+        }
+
+        let mut restored =
+            serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(
+            engine::object_has_type(&restored, host, CardType::Artifact),
+            coating_after_oko
+        );
+        assert!(!engine::has_effective_subtype(
+            &restored,
+            host,
+            Subtype::Toy
+        ));
+        let disenchant = put(&mut restored, P0, "Disenchant", Zone::Hand);
+        pool(&mut restored, P0, &[ManaColor::W], 1);
+        assert_eq!(
+            cast_targets(&restored, disenchant).contains(&Target::Object(host)),
+            coating_after_oko
+        );
+        state.objects.get_mut(host).v4.liquimetal_coating_timestamp =
+            Some(state.engine.next_effect_timestamp);
+        let error =
+            serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("invalid Liquimetal Coating timestamp"));
+    }
+}
+
 fn animated_bladewheel_chariot() -> (GameState, ObjectId) {
     let mut state = plains();
     let chariot = put(&mut state, P0, "Spring-Loaded Sawblades", Zone::Battlefield);
@@ -1775,6 +1822,36 @@ fn dress_down_suppresses_crew_on_chariot_animated_by_artifacts() {
     settled(&mut state);
     assert!(engine::object_has_type(&state, chariot, CardType::Creature));
     assert!(!activatable(&mut state, chariot, 1));
+}
+
+#[test]
+fn dress_down_still_suppresses_shadowspear_after_cleanup_on_an_animated_chariot() {
+    let (mut state, chariot) = animated_bladewheel_chariot();
+    let scream = enchant_with_scream(&mut state, chariot);
+    let spear = put(&mut state, P0, "Shadowspear", Zone::Battlefield);
+    let equip = u8::try_from(def("Shadowspear").activated_abilities.len() - 1).unwrap();
+    pool(&mut state, P0, &[], 2);
+    activate(&mut state, spear, equip, &[Target::Object(chariot)]);
+    settled(&mut state);
+    assert!(keyword(&state, chariot, Keywords::TRAMPLE));
+    assert!(keyword(&state, chariot, Keywords::LIFELINK));
+
+    pass_until(&mut state, |s| s.step == Step::End);
+    let dress = put(&mut state, P1, "Dress Down", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::U], 1);
+    act(&mut state, Action::Pass);
+    cast(&mut state, dress, &[]);
+    settled(&mut state);
+    assert!(!keyword(&state, chariot, Keywords::TRAMPLE));
+    assert!(!keyword(&state, chariot, Keywords::LIFELINK));
+
+    pass_to_player_main1(&mut state, P1);
+    assert_eq!(zone(&state, scream), Zone::Battlefield);
+    assert_eq!(zone(&state, dress), Zone::Battlefield);
+    assert!(state.objects.get(chariot).v4.crew_timestamp.is_none());
+    assert!(engine::object_has_type(&state, chariot, CardType::Creature));
+    assert!(!keyword(&state, chariot, Keywords::TRAMPLE));
+    assert!(!keyword(&state, chariot, Keywords::LIFELINK));
 }
 
 #[test]
