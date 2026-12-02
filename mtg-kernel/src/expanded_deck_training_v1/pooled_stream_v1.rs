@@ -60,12 +60,26 @@ pub(crate) fn power_loss_claim_v1() -> &'static str {
 /// Selects the pooled backend for the rest of the process: reads the transport file, refuses a
 /// journal inside the run store, opens the run's journal and writes the launch receipt as its
 /// header (or a restart record when the journal already exists).
-pub(crate) fn configure_v1(transport_path: &Path, run_output_root: &Path, build: Value) -> Result<(), String> {
-    ensure(transport_path.is_absolute(), "--pooled-stream-v1 needs an absolute transport path")?;
-    let bytes = fs::read(transport_path).map_err(|e| format!("{}: {e}", transport_path.display()))?;
+pub(crate) fn configure_v1(
+    transport_path: &Path,
+    run_output_root: &Path,
+    build: Value,
+) -> Result<(), String> {
+    ensure(
+        transport_path.is_absolute(),
+        "--pooled-stream-v1 needs an absolute transport path",
+    )?;
+    let bytes =
+        fs::read(transport_path).map_err(|e| format!("{}: {e}", transport_path.display()))?;
     let transport: TransportFileV1 = serde_json::from_slice(&bytes).map_err(err)?;
-    ensure(transport.schema == TRANSPORT_SCHEMA_V1, "unknown pooled transport schema")?;
-    ensure(transport.journal_directory.is_absolute(), "the journal directory must be absolute")?;
+    ensure(
+        transport.schema == TRANSPORT_SCHEMA_V1,
+        "unknown pooled transport schema",
+    )?;
+    ensure(
+        transport.journal_directory.is_absolute(),
+        "the journal directory must be absolute",
+    )?;
     ensure(
         !transport.journal_directory.starts_with(run_output_root),
         "the pooled journal must lie outside the run store",

@@ -322,8 +322,9 @@ where
                     let mut episode_seconds = Vec::new();
                     let mut idle_called = false;
                     while !cancelled.load(Ordering::Acquire) {
-                        let lease = committer
-                            .with_table_v1(|table| table.lease_v1(&holder, Instant::now(), lease_term));
+                        let lease = committer.with_table_v1(|table| {
+                            table.lease_v1(&holder, Instant::now(), lease_term)
+                        });
                         let (index, generation, purpose) = match lease {
                             Some((index, generation)) => (index, generation, SlotPurposeV1::Play),
                             None => {
@@ -331,15 +332,16 @@ where
                                     on_idle();
                                     idle_called = true;
                                 }
-                                let (pending, every_slot_committed) = committer.with_table_v1(|table| {
-                                    let pending: Vec<usize> = table
-                                        .pending_cross_checks_v1()
-                                        .into_iter()
-                                        .map(|(slot, _)| slot)
-                                        .filter(|slot| table.committed_v1(*slot))
-                                        .collect();
-                                    (pending, table.gap_v1().is_none())
-                                });
+                                let (pending, every_slot_committed) =
+                                    committer.with_table_v1(|table| {
+                                        let pending: Vec<usize> = table
+                                            .pending_cross_checks_v1()
+                                            .into_iter()
+                                            .map(|(slot, _)| slot)
+                                            .filter(|slot| table.committed_v1(*slot))
+                                            .collect();
+                                        (pending, table.gap_v1().is_none())
+                                    });
                                 let check = {
                                     let mut claimed = claimed_checks
                                         .lock()
@@ -369,7 +371,9 @@ where
                             Ok(Ok(None)) => {}
                             Ok(Err(error)) => {
                                 cancelled.store(true, Ordering::Release);
-                                return Err(format!("collector {worker}, episode {index}: {error}"));
+                                return Err(format!(
+                                    "collector {worker}, episode {index}: {error}"
+                                ));
                             }
                             Err(_) => {
                                 cancelled.store(true, Ordering::Release);
@@ -480,7 +484,10 @@ pub(super) fn collect_parallel_v1(
     validate_max_non_natural_episode_fraction_v1(max_non_natural_episode_fraction)?;
     if pooled.is_some() {
         // The pooled backend's scope (design v5 §14): no EX1 or W5 search, no refusal voids.
-        ensure(ex1.is_none(), "the pooled backend refuses EX1 and W5 search collection")?;
+        ensure(
+            ex1.is_none(),
+            "the pooled backend refuses EX1 and W5 search collection",
+        )?;
         ensure(
             encoder_refusal_voids.is_none(),
             "the pooled backend refuses encoder refusal voids",
@@ -549,7 +556,8 @@ pub(super) fn collect_parallel_v1(
     let committer = match pooled {
         Some(config) => {
             let batch = super::pooled_stream_v1::batch_of_collect_dir_v1(&output_directory);
-            let audit = super::pooled_ingest_v1::audit_slot_v1(&config.lineage, batch, episodes.len());
+            let audit =
+                super::pooled_ingest_v1::audit_slot_v1(&config.lineage, batch, episodes.len());
             Some(super::pooled_commit_v1::BatchCommitterV1::open_v1(
                 batch,
                 &output_directory,
@@ -623,7 +631,9 @@ pub(super) fn collect_parallel_v1(
     let collection_result = if let Some(committer) = &committer {
         let config = pooled.expect("a committer has its configuration");
         let ledger_sha256 = |entries: &[NonNaturalLedgerEntryV1]| {
-            hex(&Sha256::digest(serde_json::to_vec(entries).unwrap_or_default()))
+            hex(&Sha256::digest(
+                serde_json::to_vec(entries).unwrap_or_default(),
+            ))
         };
         pooled_parallel_jobs_v1(
             contexts,
@@ -641,7 +651,11 @@ pub(super) fn collect_parallel_v1(
                     index + 1,
                     episodes.len(),
                     episode.id,
-                    if purpose == SlotPurposeV1::CrossCheck { " (cross-check)" } else { "" }
+                    if purpose == SlotPurposeV1::CrossCheck {
+                        " (cross-check)"
+                    } else {
+                        ""
+                    }
                 );
                 let source = match purpose {
                     SlotPurposeV1::Play => SubmissionSourceV1::Local { worker },
@@ -656,7 +670,8 @@ pub(super) fn collect_parallel_v1(
                             .extend(entries.iter().cloned());
                     }
                 };
-                let (trajectory, entries, _ex1_record) = match play_slot_v1(collector, &play, index) {
+                let (trajectory, entries, _ex1_record) = match play_slot_v1(collector, &play, index)
+                {
                     Ok(played) => played,
                     Err((collection_error, entries)) => {
                         record_ledger(&entries);
@@ -695,7 +710,8 @@ pub(super) fn collect_parallel_v1(
                     kind: SubmissionKindV1::Record(identity),
                 };
                 let offered = (purpose == SlotPurposeV1::Play).then_some(trajectory);
-                let outcome = committer.submit_v1(&submission, Some(&bytes), offered, Vec::new())?;
+                let outcome =
+                    committer.submit_v1(&submission, Some(&bytes), offered, Vec::new())?;
                 match outcome.decision {
                     IngestDecisionV1::Publish => Ok(Some((
                         outcome.pin.ok_or("a published slot has its pin")?,
@@ -720,8 +736,8 @@ pub(super) fn collect_parallel_v1(
                     episodes.len(),
                     episode.id
                 );
-                let (trajectory, entries, ex1_record) =
-                    play_slot_v1(collector, &play, index).map_err(|(collection_error, entries)| {
+                let (trajectory, entries, ex1_record) = play_slot_v1(collector, &play, index)
+                    .map_err(|(collection_error, entries)| {
                         ledger
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -755,7 +771,8 @@ pub(super) fn collect_parallel_v1(
                     .map(|record| {
                         let ex1_name = format!("ex1-{index:04}.json");
                         let ex1_bytes = std::sync::Arc::new(
-                            record_envelope.seal_owned_v1(serialize_json_v1(&ex1_name, &record)?)?,
+                            record_envelope
+                                .seal_owned_v1(serialize_json_v1(&ex1_name, &record)?)?,
                         );
                         publish_json_shared_v1(&output_directory, &ex1_name, &ex1_bytes)
                     })
@@ -1365,7 +1382,8 @@ mod tests {
         use super::super::pooled_stream_v1::PooledConfigV1;
         use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
         let feature_identity = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V3;
-        let root = crate::test_temp_dir_v1::TempTestDir::new_v1("expanded-collect-pooled-zero-remote");
+        let root =
+            crate::test_temp_dir_v1::TempTestDir::new_v1("expanded-collect-pooled-zero-remote");
         let source_struct =
             fresh_initialization_source::write_synthetic_fresh_source_with_parameters_v1(
                 &root.join("source"),
@@ -1458,18 +1476,33 @@ mod tests {
         };
         run(Some(&config));
         let comparison = compare_stores_v1(
-            &StoreV1 { directory: reference, provenance: None },
-            &StoreV1 { directory: collect.clone(), provenance: None },
+            &StoreV1 {
+                directory: reference,
+                provenance: None,
+            },
+            &StoreV1 {
+                directory: collect.clone(),
+                provenance: None,
+            },
             &collect,
         )
         .unwrap();
         assert!(comparison.passed(), "{:?}", comparison.differences);
-        assert!(comparison.files_compared >= 6, "five episodes and the collection receipt");
-        assert!(comparison.pins_resolved >= 10, "every trajectory pin, in both stores");
+        assert!(
+            comparison.files_compared >= 6,
+            "five episodes and the collection receipt"
+        );
+        assert!(
+            comparison.pins_resolved >= 10,
+            "every trajectory pin, in both stores"
+        );
         let (records, torn) = read_journal_v1(&journal_path).unwrap();
         assert!(!torn);
         let identities = records.iter().filter(|r| r["kind"] == "identity").count();
-        assert_eq!(identities, 5, "one identity per slot; the audit replay matched and wrote none");
+        assert_eq!(
+            identities, 5,
+            "one identity per slot; the audit replay matched and wrote none"
+        );
     }
 
     /// Parse-ahead end to end: every trajectory a parallel collection
