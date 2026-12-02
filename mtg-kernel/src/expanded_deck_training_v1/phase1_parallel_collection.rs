@@ -1467,6 +1467,9 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::pooled_test_support_v1::{
+        loopback_peer_v1, pooled_fixture_v1, pooled_test_config_v1,
+    };
     use std::sync::{Arc, Barrier};
 
     #[test]
@@ -1670,103 +1673,6 @@ mod tests {
         .unwrap();
         let pins = serde_json::from_value(result["trajectories"].clone()).unwrap();
         (root, pins)
-    }
-
-    /// A small real collection for the pooled backend's tests: a synthetic fresh source and
-    /// `count` Affinity-against-Terror episodes from `seed_base`.
-    fn pooled_fixture_v1(
-        label: &str,
-        count: u64,
-        seed_base: u64,
-    ) -> (
-        crate::test_temp_dir_v1::TempTestDir,
-        ExpandedModelSourceV1,
-        Vec<ExpandedEpisodeV1>,
-    ) {
-        let feature_identity = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V3;
-        let root =
-            crate::test_temp_dir_v1::TempTestDir::new_v1(&format!("expanded-collect-{label}"));
-        let source_struct =
-            fresh_initialization_source::write_synthetic_fresh_source_with_parameters_v1(
-                &root.join("source"),
-                feature_identity,
-                |_parameters| {},
-            );
-        let descriptor_path = root.join("descriptor.json");
-        let descriptor_bytes = serde_json::to_vec(&source_struct).unwrap();
-        fs::write(&descriptor_path, &descriptor_bytes).unwrap();
-        let source = ExpandedModelSourceV1 {
-            play_import: PinnedFileV1 {
-                path: descriptor_path.canonicalize().unwrap(),
-                sha256: sha(&descriptor_bytes),
-            },
-            feature_transfer: FrozenPlayObservationTransferV3 {
-                expected_feature_contract_digest: feature_identity.feature_contract_digest.into(),
-                expected_feature_encoding_digest: feature_identity.feature_encoding_digest.into(),
-            },
-            checkpoint: None,
-            s_learner: None,
-            w_learner: None,
-        };
-        let deck = |id: &str| {
-            let registration =
-                crate::sideboard::checked_in_pauper_registered_deck_by_id_v1(id).unwrap();
-            let cards = registration.registered_configuration();
-            ExpandedDeckListV1 {
-                label: id.into(),
-                mainboard: cards.mainboard().to_vec(),
-                sideboard: cards.sideboard().to_vec(),
-            }
-        };
-        let decks = [deck("Affinity"), deck("Terror")];
-        let episodes = (0..count)
-            .map(|index| ExpandedEpisodeV1 {
-                id: format!("{label}-{index}"),
-                seed: seed_base + index,
-                starting_player: (index % 2) as u8,
-                learner_seat: 0,
-                opponent: None,
-                opponent_kind: None,
-                opponent_search: None,
-                registered: decks.clone(),
-                selected: decks.clone(),
-                postboard: false,
-                max_physical_decisions: 100_000,
-                max_policy_steps: 1_000_000,
-                cube_flat_action_contract: false,
-                flat_v9: false,
-                max_stack_objects: None,
-                runtime_rules: None,
-                reset: None,
-                opening: None,
-                mulligan_modes: None,
-                priority_windows: None,
-                london_keep_offset: None,
-                deck_format: None,
-            })
-            .collect();
-        (root, source, episodes)
-    }
-
-    /// A pooled configuration whose journal is `directory/pooled-journal.jsonl`, outside every
-    /// store.
-    fn pooled_test_config_v1(
-        directory: &Path,
-        lineage: &str,
-    ) -> (super::super::pooled_stream_v1::PooledConfigV1, PathBuf) {
-        fs::create_dir_all(directory).unwrap();
-        let journal_path = directory.join("pooled-journal.jsonl");
-        let journal = super::super::pooled_journal_v1::JournalV1::create_v1(
-            &journal_path,
-            json!({"test": true}),
-        )
-        .unwrap();
-        let config = super::super::pooled_stream_v1::PooledConfigV1::new_v1(
-            lineage.into(),
-            std::time::Duration::from_secs(600),
-            journal,
-        );
-        (config, journal_path)
     }
 
     /// C4 through the pooled backend (E3 design v5 §7.4, §7.8): every open-batch failure
@@ -2091,33 +1997,6 @@ mod tests {
             .filter(|kind| kind.starts_with("batch_"))
             .collect();
         assert_eq!(phases, ["batch_open", "batch_sealed", "batch_committed"]);
-    }
-
-    /// An actor in this process, over OS pipes: the identical executable, so HELLO admits it.
-    fn loopback_peer_v1(
-        receiver: &std::sync::Arc<super::super::pooled_receiver_v1::ReceiverV1>,
-        name: &str,
-        workers: usize,
-    ) -> std::sync::Arc<super::super::pooled_receiver_v1::PeerSessionV1> {
-        let (mut actor_reader, learner_writer) = std::io::pipe().unwrap();
-        let (learner_reader, mut actor_writer) = std::io::pipe().unwrap();
-        let label = name.to_string();
-        std::thread::spawn(move || {
-            if let Err(error) = super::super::pooled_actor_v1::run_actor_v1(
-                &mut actor_reader,
-                &mut actor_writer,
-                workers,
-            ) {
-                eprintln!("loopback actor {label}: {error}");
-            }
-        });
-        let stream = super::super::pooled_carrier_v1::CarrierStreamV1::from_parts_v1(
-            Box::new(learner_reader),
-            Box::new(learner_writer),
-        );
-        receiver
-            .open_session_v1(name, workers, 64 << 20, stream)
-            .unwrap()
     }
 
     /// The M1b exit on loopback (E3 design v5 §5.2): with an actor in this process over pipes,
