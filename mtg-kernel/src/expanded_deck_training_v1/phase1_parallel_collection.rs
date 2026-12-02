@@ -1700,7 +1700,9 @@ mod tests {
         };
         // Which worker played the failing slot is scheduling, not identity.
         let cause = |error: String| match error.strip_prefix("collector ") {
-            Some(rest) => rest.split_once(", ").map_or(error.clone(), |(_, tail)| tail.into()),
+            Some(rest) => rest
+                .split_once(", ")
+                .map_or(error.clone(), |(_, tail)| tail.into()),
             None => error,
         };
         // Admitted: the pooled store is the in-process one, sealed and committed by the gate.
