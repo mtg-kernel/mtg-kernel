@@ -2196,7 +2196,11 @@ mod tests {
             let count = count as usize;
             eprintln!("{label} {share}: {remote} of {count} slots played by the actor");
             if local_play {
-                assert_eq!(remote, count / 2, "{share}: exactly the actor's affinity slots");
+                assert_eq!(
+                    remote,
+                    count / 2,
+                    "{share}: exactly the actor's affinity slots"
+                );
             } else {
                 assert_eq!(remote, count, "{share}: every slot is the actor's");
             }
