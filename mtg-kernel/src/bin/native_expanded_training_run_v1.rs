@@ -395,7 +395,7 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     let mut ordinal = None;
     let mut batched = None;
     let mut resident: Option<usize> = None;
-    let mut seen = [false; 5];
+    let mut seen = [false; 6];
     while let Some(flag) = args.next() {
         let value = args
             .next()
