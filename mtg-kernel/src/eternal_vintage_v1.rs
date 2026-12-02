@@ -752,7 +752,11 @@ fn vintage_state(state: &mut GameState) -> &mut VintageStateV1 {
 
 pub(crate) fn finish_coveted_jewel_transfer(ctx: &ExecCtx, state: &mut GameState) {
     if let Some(jewel) = live_ability_source(ctx, state) {
-        crate::standard_cards_v1::gain_control(state, jewel, ctx.controller.opponent());
+        if crate::standard_cards_v1::try_gain_control(state, jewel, ctx.controller.opponent())
+            .is_err()
+        {
+            return;
+        }
         crate::engine::attempt_untap(state, jewel);
     }
 }

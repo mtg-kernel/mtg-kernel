@@ -335,8 +335,7 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if first == second || first_controller == second_controller {
                 return;
             }
-            crate::standard_cards_v1::gain_control(state, first, second_controller);
-            if crate::step_bound_v1::work_exceeded_v1(state) {
+            if crate::standard_cards_v1::try_gain_control(state, first, second_controller).is_err() {
                 return;
             }
             crate::standard_cards_v1::gain_control(state, second, first_controller);

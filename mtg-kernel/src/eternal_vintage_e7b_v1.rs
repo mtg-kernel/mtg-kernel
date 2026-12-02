@@ -1597,8 +1597,10 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7bOpV1::GainControlOfPermanentsV1 { permanents } => {
             for permanent in permanents {
-                if link_live_in(state, *permanent, Zone::Battlefield) {
-                    crate::standard_cards_v1::gain_control(state, permanent.object, ctx.controller);
+                if link_live_in(state, *permanent, Zone::Battlefield)
+                    && crate::standard_cards_v1::try_gain_control(state, permanent.object, ctx.controller).is_err()
+                {
+                    return;
                 }
             }
         }

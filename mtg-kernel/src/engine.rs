@@ -50960,3 +50960,7 @@ mod t17_zone_change_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_draw_continuation_tests.rs"]
 mod t17_draw_continuation_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_control_change_tests.rs"]
+mod t17_control_change_tests;
