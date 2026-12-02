@@ -217,6 +217,25 @@ impl SlotTableV1 {
         self.slots.iter().position(|slot| slot.committed.is_none())
     }
 
+    /// The decision a submission would get, with no change to the table. The commit path peeks
+    /// under the slot's lock, publishes and journals for `Publish`, then calls
+    /// [`Self::judge_v1`], which under the same lock reaches the same decision and records it.
+    pub(crate) fn peek_v1(&self, submission: &SubmissionV1) -> IngestDecisionV1 {
+        decide_v1(
+            self.phase,
+            self.slots[submission.slot].committed.as_ref(),
+            submission,
+        )
+    }
+
+    /// Fails an open batch for a conflict found outside the table: a file already at a slot's
+    /// name whose bytes differ from the submission (§7.5 item 3).
+    pub(crate) fn fail_v1(&mut self) {
+        if self.phase == BatchPhaseV1::Open {
+            self.phase = BatchPhaseV1::Failed;
+        }
+    }
+
     /// Judges a submission and, for `Publish`, records the identity as committed. The caller has
     /// published the bytes and journaled the identity before it acknowledges (§7.5).
     pub(crate) fn judge_v1(&mut self, submission: &SubmissionV1) -> IngestDecisionV1 {
