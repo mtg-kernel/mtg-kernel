@@ -28,9 +28,104 @@ pub(super) struct WorkerTimingV1 {
     episode_seconds: Vec<(usize, f64)>,
 }
 
-struct CollectorV1 {
-    policy: FrozenPlayPolicyV1,
-    opponent_cache: OpponentCacheV1,
+pub(super) struct CollectorV1 {
+    pub(super) policy: FrozenPlayPolicyV1,
+    pub(super) opponent_cache: OpponentCacheV1,
+}
+
+/// What playing one slot needs besides a worker's own policy and opponent
+/// cache. In-process workers and pooled actors build it from the same collect
+/// command, so a slot plays the same game whichever worker plays it.
+pub(super) struct SlotPlayV1<'a> {
+    pub(super) source: &'a ExpandedModelSourceV1,
+    pub(super) learner: &'a ExpandedSeatBehaviorV1,
+    pub(super) episodes: &'a [ExpandedEpisodeV1],
+    pub(super) max_non_natural_episode_fraction: f32,
+    pub(super) ex1: Option<&'a super::ex1_collect_v1::Ex1CollectOptionsV1>,
+    pub(super) trajectory_format: TrajectoryRecordFormatV1,
+}
+
+/// Plays slot `index` on `collector`: the current-self opponent, the opponent
+/// load and the tolerant collection, as the in-process worker always has.
+/// Every attempt's ledger entries come back on success and on failure.
+pub(super) fn play_slot_v1(
+    collector: &mut CollectorV1,
+    play: &SlotPlayV1<'_>,
+    index: usize,
+) -> Result<TolerantCollectionV1, (String, Vec<NonNaturalLedgerEntryV1>)> {
+    let episode = &play.episodes[index];
+    // Current-self opponents need a private policy, but not another
+    // disk parse and validation of the same learner checkpoint.
+    if episode.opponent.as_ref() == Some(play.source)
+        && !collector.opponent_cache.contains(play.source)
+    {
+        // A frozen opponent keeps its production sampler even when
+        // it shares the learner's source (for example `initial`
+        // at the first update), exactly as the serial loader does.
+        let policy = collector
+            .policy
+            .fork_for_collection_v3()
+            .map_err(|error| (error, Vec::new()))?
+            .with_legacy_collection_sampler_v1();
+        collector.opponent_cache.insert(LoadedOpponentV1 {
+            policy,
+            behavior: play.learner.clone(),
+        });
+    }
+    let opponent = episode
+        .opponent
+        .as_ref()
+        .map(|opponent| collector.opponent_cache.load(opponent))
+        .transpose()
+        .map_err(|error| (error, Vec::new()))?;
+    collect_episode_tolerant_with_options_v1(
+        &mut collector.policy,
+        play.learner,
+        opponent,
+        episode,
+        index,
+        play.max_non_natural_episode_fraction,
+        play.ex1,
+        play.trajectory_format.omits_opponent_tensors(),
+    )
+}
+
+/// The sealed record a played slot publishes: the encoder-checked uniform
+/// counts are checked against the trajectory's rows, then the record is
+/// serialized in the run's format and sealed in its envelope. These are the
+/// exact bytes the slot's file holds, wherever the slot was played.
+pub(super) fn seal_slot_record_v1(
+    collector: &CollectorV1,
+    trajectory: &ExpandedTrajectoryV1,
+    index: usize,
+    trajectory_format: TrajectoryRecordFormatV1,
+    record_envelope: RecordEnvelopeV1,
+) -> Result<SealedSlotRecordV1, String> {
+    // Encoder-checked uniform collection: the published game's own
+    // counts by chair, which must equal its stored rows by actor.
+    let uniform = collector.policy.uniform_selection_counts_v1().transpose()?;
+    if let Some(counts) = &uniform {
+        counts.matches_rows_v1(trajectory.decisions.iter().map(|row| row.actor))?;
+    }
+    let name = format!("episode-{index:04}.json");
+    let raw_bytes = if trajectory_format.is_binary() {
+        super::trajectory_container_v1::encode_v1(trajectory, trajectory_format)?
+    } else {
+        serialize_json_v1(&name, trajectory)?
+    };
+    let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
+    Ok(SealedSlotRecordV1 {
+        name,
+        bytes,
+        uniform,
+    })
+}
+
+/// One slot's file name, sealed bytes and encoder-checked uniform counts.
+pub(super) struct SealedSlotRecordV1 {
+    pub(super) name: String,
+    pub(super) bytes: std::sync::Arc<Vec<u8>>,
+    pub(super) uniform: Option<crate::encoder_checked_uniform_v1::UniformSelectionCountsV1>,
 }
 
 /// Bounded dynamic scheduling with no shared model lock and no worker left
@@ -331,6 +426,14 @@ pub(super) fn collect_parallel_v1(
         });
     }
     let ledger: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
+    let play = SlotPlayV1 {
+        source: &source,
+        learner: &learner,
+        episodes: &episodes,
+        max_non_natural_episode_fraction,
+        ex1: ex1.as_ref(),
+        trajectory_format,
+    };
     let collection_result = ordered_parallel_jobs_scheduled_v1(
         contexts,
         &schedule,
@@ -342,67 +445,35 @@ pub(super) fn collect_parallel_v1(
                 episodes.len(),
                 episode.id
             );
-            // Current-self opponents need a private policy, but not another
-            // disk parse and validation of the same learner checkpoint.
-            if episode.opponent.as_ref() == Some(&source)
-                && !collector.opponent_cache.contains(&source)
-            {
-                // A frozen opponent keeps its production sampler even when
-                // it shares the learner's source (for example `initial`
-                // at the first update), exactly as the serial loader does.
-                collector.opponent_cache.insert(LoadedOpponentV1 {
-                    policy: collector
-                        .policy
-                        .fork_for_collection_v3()?
-                        .with_legacy_collection_sampler_v1(),
-                    behavior: learner.clone(),
-                });
-            }
-            let opponent = episode
-                .opponent
-                .as_ref()
-                .map(|opponent| collector.opponent_cache.load(opponent))
-                .transpose()?;
-            let (trajectory, entries, ex1_record) = collect_episode_tolerant_with_options_v1(
-                &mut collector.policy,
-                &learner,
-                opponent,
-                episode,
-                index,
-                max_non_natural_episode_fraction,
-                ex1.as_ref(),
-                trajectory_format.omits_opponent_tensors(),
-            )
-            .map_err(|(collection_error, entries)| {
-                ledger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend(entries);
-                collection_error
-            })?;
+            let (trajectory, entries, ex1_record) = play_slot_v1(collector, &play, index)
+                .map_err(|(collection_error, entries)| {
+                    ledger
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(entries);
+                    collection_error
+                })?;
             ledger
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(entries);
-            // Encoder-checked uniform collection: the published game's own
-            // counts by chair, which must equal its stored rows by actor.
-            let uniform = collector.policy.uniform_selection_counts_v1().transpose()?;
-            if let Some(counts) = &uniform {
-                counts.matches_rows_v1(trajectory.decisions.iter().map(|row| row.actor))?;
-            }
             // Publish directly from each private worker. The published bytes,
             // at most one batch of them, are kept with the trajectory they were
             // serialized from for validation and the update
             // (`trajectory_parse_ahead_v1`). A record envelope seals exactly
             // the serialized bytes (`record_envelope_v1`), and the sealed
             // bytes are the published and offered ones.
-            let name = format!("episode-{index:04}.json");
-            let raw_bytes = if trajectory_format.is_binary() {
-                super::trajectory_container_v1::encode_v1(&trajectory, trajectory_format)?
-            } else {
-                serialize_json_v1(&name, &trajectory)?
-            };
-            let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
+            let SealedSlotRecordV1 {
+                name,
+                bytes,
+                uniform,
+            } = seal_slot_record_v1(
+                collector,
+                &trajectory,
+                index,
+                trajectory_format,
+                record_envelope,
+            )?;
             let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
             trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
             let ex1_pin = ex1_record
