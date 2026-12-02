@@ -27885,6 +27885,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         obj.damage = 0;
         obj.v4.deathtouch_damage = false;
         obj.v4.temporary_base_pt_v1 = None;
+        obj.v4.crew_timestamp = None;
         obj.v4.skrelv_grants_v1 = None;
         obj.v4.melira_protection_v1 = None;
         // Only effects with an explicit duration expire at cleanup.
@@ -28326,6 +28327,9 @@ fn bestow_host_counter_bonus(state: &GameState, host: ObjectId) -> i128 {
 /// Effective card-type query for one live object face. Nonbattlefield cards
 /// are always front-face objects because every zone change resets the face.
 pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> bool {
+    if crate::continuous_characteristics_v1::crew_adds_type(state, id, card_type) {
+        return true;
+    }
     if let Some(timestamp) = crate::continuous_characteristics_v1::land_type_timestamp(state, id) {
         #[cfg(feature = "eternal-fixtures")]
         let overridden_by_swift_reconfig =
@@ -28390,9 +28394,7 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
         return answer;
     }
     if let Some(face) = state.objects.get(id).v4.face_down_v1 {
-        return (face.disguised && card_type == CardType::Creature)
-            || (card_type == CardType::Artifact
-                && crate::standard_cards_v1::is_crewed_creature(state, id));
+        return face.disguised && card_type == CardType::Creature;
     }
     #[cfg(feature = "eternal-fixtures")]
     if let Some(answer) = crate::eternal_vintage_v1::has_type_override(state, id, card_type) {
@@ -28466,11 +28468,6 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
     }
     if crate::continuous_characteristics_v1::creature_override(state, id).is_some() {
         return card_type == CardType::Creature;
-    }
-    if matches!(card_type, CardType::Creature | CardType::Artifact)
-        && crate::standard_cards_v1::is_crewed_creature(state, id)
-    {
-        return true;
     }
     // An animated land keeps its printed types and gains Creature (and
     // Artifact for Mishra's Foundry).

@@ -1572,51 +1572,63 @@ fn swift_reconfiguration_types_subtypes_devoted_druid_sba_and_crew_5() {
     assert_eq!(mana(&state, P0, ManaColor::G), 3);
 }
 
+fn oculus_manifest(state: &mut GameState) -> ObjectId {
+    pass_to_player_main1(state, P1);
+    let manifest = state.players[P0.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| state.objects.get(object).v4.face_down_v1.is_some())
+        .expect("Oculus manifested a card");
+    pass_to_player_main1(state, P0);
+    manifest
+}
+
+fn resolve_swift_crew_after_disenchant(state: &mut GameState, host: ObjectId, pilot: ObjectId) {
+    let reconfig = put(state, P0, "Swift Reconfiguration", Zone::Hand);
+    pool(state, P0, &[ManaColor::W], 0);
+    cast(state, reconfig, &[Target::Object(host)]);
+    settled(state);
+    assert!(engine::has_effective_subtype(state, host, Subtype::Vehicle));
+    assert!(engine::object_has_type(state, host, CardType::Artifact));
+    assert!(!engine::object_has_type(state, host, CardType::Creature));
+
+    crew_with(state, host, 253, &[pilot]);
+    let disenchant = put(state, P1, "Disenchant", Zone::Hand);
+    pool(state, P1, &[ManaColor::W], 1);
+    assert!(matches!(
+        next(state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    act(state, Action::Pass);
+    cast(state, disenchant, &[Target::Object(reconfig)]);
+    pass_until(state, |s| zone(s, reconfig) == Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1, "Crew is still on the stack");
+    assert!(engine::object_has_type(state, host, CardType::Creature));
+    assert!(!engine::object_has_type(state, host, CardType::Artifact));
+    settled(state);
+}
+
+fn oko_makes_elk(state: &mut GameState, target: ObjectId) {
+    let oko = put(state, P0, "Oko, Thief of Crowns", Zone::Hand);
+    pool(state, P0, &[ManaColor::U, ManaColor::G], 1);
+    cast(state, oko, &[]);
+    settled(state);
+    activate(state, oko, 1, &[Target::Object(target)]);
+    settled(state);
+}
+
 #[test]
 fn swift_reconfiguration_crew_grants_artifact_after_the_aura_is_destroyed() {
     for face_down in [false, true] {
         let mut state = plains();
         let oculus = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
         let host = if face_down {
-            pass_to_player_main1(&mut state, P1);
-            let manifest = state.players[P0.index()]
-                .battlefield
-                .iter()
-                .copied()
-                .find(|&object| state.objects.get(object).v4.face_down_v1.is_some())
-                .expect("Oculus manifested a card");
-            pass_to_player_main1(&mut state, P0);
-            manifest
+            oculus_manifest(&mut state)
         } else {
             put(&mut state, P0, "Elvish Mystic", Zone::Battlefield)
         };
-        let reconfig = put(&mut state, P0, "Swift Reconfiguration", Zone::Hand);
-        pool(&mut state, P0, &[ManaColor::W], 0);
-        cast(&mut state, reconfig, &[Target::Object(host)]);
-        settled(&mut state);
-        assert!(engine::has_effective_subtype(
-            &state,
-            host,
-            Subtype::Vehicle
-        ));
-        assert!(engine::object_has_type(&state, host, CardType::Artifact));
-        assert!(!engine::object_has_type(&state, host, CardType::Creature));
-
-        crew_with(&mut state, host, 253, &[oculus]);
-        let disenchant = put(&mut state, P1, "Disenchant", Zone::Hand);
-        pool(&mut state, P1, &[ManaColor::W], 1);
-        assert!(matches!(
-            next(&mut state),
-            Decision::CastSpellOrPass { player: P0, .. }
-        ));
-        act(&mut state, Action::Pass);
-        cast(&mut state, disenchant, &[Target::Object(reconfig)]);
-        pass_until(&mut state, |s| zone(s, reconfig) == Zone::Graveyard);
-        assert_eq!(state.stack.len(), 1, "Crew is still on the stack");
-        assert!(engine::object_has_type(&state, host, CardType::Creature));
-        assert!(!engine::object_has_type(&state, host, CardType::Artifact));
-
-        settled(&mut state);
+        resolve_swift_crew_after_disenchant(&mut state, host, oculus);
         assert!(engine::object_has_type(&state, host, CardType::Artifact));
         assert!(engine::object_has_type(&state, host, CardType::Creature));
         assert!(!engine::object_has_type(&state, host, CardType::Land));
@@ -1631,6 +1643,74 @@ fn swift_reconfiguration_crew_grants_artifact_after_the_aura_is_destroyed() {
         assert!(engine::object_has_type(&state, host, CardType::Creature));
         assert!(!engine::object_has_type(&state, host, CardType::Artifact));
     }
+}
+
+#[test]
+fn oko_after_crew_removes_artifact_from_a_face_down_elk() {
+    let mut state = plains();
+    let oculus = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let host = oculus_manifest(&mut state);
+    resolve_swift_crew_after_disenchant(&mut state, host, oculus);
+    assert!(engine::object_has_type(&state, host, CardType::Artifact));
+
+    oko_makes_elk(&mut state, host);
+    assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+    assert!(engine::object_has_type(&state, host, CardType::Creature));
+    assert!(!engine::object_has_type(&state, host, CardType::Land));
+    assert_eq!(
+        engine::effective_subtype_ids(&state, host),
+        vec![Subtype::Elk.stable_id()]
+    );
+    assert!(state.objects.get(host).v4.face_down_v1.is_some());
+}
+
+#[test]
+fn crew_after_oko_adds_artifact_to_an_elk() {
+    let mut state = plains();
+    let host = put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    let oculus = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    oko_makes_elk(&mut state, host);
+
+    resolve_swift_crew_after_disenchant(&mut state, host, oculus);
+    assert!(engine::object_has_type(&state, host, CardType::Artifact));
+    assert!(engine::object_has_type(&state, host, CardType::Creature));
+    assert_eq!(
+        engine::effective_subtype_ids(&state, host),
+        vec![Subtype::Elk.stable_id()]
+    );
+
+    pass_to_player_main1(&mut state, P1);
+    assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+    assert!(engine::has_effective_subtype(&state, host, Subtype::Elk));
+}
+
+#[test]
+fn crew_after_kaitos_creature_effect_adds_artifact() {
+    let mut state = plains();
+    let oculus = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let kaito = put(&mut state, P0, "Kaito, Bane of Nightmares", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U, ManaColor::B], 2);
+    cast(&mut state, kaito, &[]);
+    settled(&mut state);
+    assert!(engine::object_has_type(&state, kaito, CardType::Creature));
+    assert!(!engine::object_has_type(&state, kaito, CardType::Artifact));
+
+    resolve_swift_crew_after_disenchant(&mut state, kaito, oculus);
+    assert!(engine::object_has_type(&state, kaito, CardType::Artifact));
+    assert!(engine::object_has_type(&state, kaito, CardType::Creature));
+    assert!(!engine::object_has_type(
+        &state,
+        kaito,
+        CardType::Planeswalker
+    ));
+
+    pass_to_player_main1(&mut state, P1);
+    assert!(!engine::object_has_type(&state, kaito, CardType::Artifact));
+    assert!(engine::object_has_type(
+        &state,
+        kaito,
+        CardType::Planeswalker
+    ));
 }
 
 #[test]

@@ -50,9 +50,8 @@
 //!   creature and other card-type subtypes, CR 205.1a/205.3d) while keeping
 //!   printed power/toughness and abilities; attaching removes a former creature
 //!   from combat (CR 506.4). Layer 6 grants `Crew 5` at dedicated index
-//!   `SWIFT_RECONFIGURATION_CREW_INDEX`; crewing records a later Layer 4
-//!   timestamp in `C9bStateV1::crewed_after_reconfig` so the enchanted
-//!   permanent becomes an Artifact Creature - Vehicle until end of turn.
+//!   `SWIFT_RECONFIGURATION_CREW_INDEX`; Crew's Layer 4 effect makes it an
+//!   Artifact Creature - Vehicle when Crew has the later timestamp.
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{
@@ -233,6 +232,7 @@ pub struct C9bStateV1 {
     pub serra_granted_dies: Vec<SerraGrantedDiesV1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub serra_queued_dies: Vec<SerraQueuedDiesV1>,
+    /// Crew timestamps saved by earlier versions while Swift was attached.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crewed_after_reconfig: Vec<(ObjectLinkV4, u64)>,
 }
@@ -683,22 +683,12 @@ pub(crate) fn swift_reconfiguration_timestamp(state: &GameState, host: ObjectId)
         .max()
 }
 
-fn crewed_after_timestamp(state: &GameState, object: ObjectId, timestamp: u64) -> bool {
-    if !crate::standard_cards_v1::is_crewed_creature(state, object) {
-        return false;
-    }
-    let Some(c9b) = read_state(state) else {
-        return false;
-    };
-    if c9b.crewed_after_reconfig.is_empty() {
-        return false;
-    }
-    let Some(host) = battlefield_link(state, object) else {
-        return false;
-    };
+pub(crate) fn legacy_crew_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
+    let c9b = read_state(state)?;
+    let host = battlefield_link(state, object)?;
     c9b.crewed_after_reconfig
         .iter()
-        .any(|&(link, crew_ts)| link == host && crew_ts > timestamp)
+        .find_map(|&(link, timestamp)| (link == host).then_some(timestamp))
 }
 
 /// Layer 4 card-type override for Swift Reconfiguration:
@@ -732,9 +722,8 @@ pub(crate) fn swift_reconfiguration_type_override(
         return Some(true);
     }
     if card_type == CardType::Creature {
-        let later_creature = crewed_after_timestamp(state, object, sr_ts)
-            || crate::continuous_characteristics_v1::animation(state, object)
-                .is_some_and(|(_, other)| other > sr_ts)
+        let later_creature = crate::continuous_characteristics_v1::animation(state, object)
+            .is_some_and(|(_, other)| other > sr_ts)
             || crate::continuous_characteristics_v1::later_land_animation(state, object, sr_ts)
             || crate::eternal_sideboard_s1e_v1::scream_timestamp(state, object)
                 .is_some_and(|other| other > sr_ts)
@@ -757,6 +746,15 @@ pub(crate) fn adjust_subtypes(
     replacement_timestamp: &mut Option<u64>,
 ) {
     let elk_ts = crate::eternal_e5a_v1::statics::elk_timestamp(state, id);
+    // Oko's public Elk subtype applies above face-down characteristics.
+    if let Some(ts) = elk_ts.filter(|&ts| {
+        state.objects.get(id).v4.face_down_v1.is_some()
+            && replacement_timestamp.is_none_or(|other| ts > other)
+    }) {
+        subtype_ids.clear();
+        subtype_ids.push(Subtype::Elk.stable_id());
+        *replacement_timestamp = Some(ts);
+    }
     let sr_ts = swift_reconfiguration_timestamp(state, id)
         .filter(|&ts| elk_ts.is_none_or(|oko| ts > oko))
         .filter(|&ts| replacement_timestamp.is_none_or(|other| ts > other));
@@ -853,22 +851,6 @@ pub(crate) fn granted_crew_ability(
     let sr_ts = swift_reconfiguration_timestamp(state, object)?;
     crate::continuous_characteristics_v1::granted_ability_survives(state, object, sr_ts)
         .then(swift_reconfiguration_crew_ability)
-}
-
-/// Records the Layer 4 timestamp when a permanent enchanted by Swift
-/// Reconfiguration is crewed, so Crew's later timestamp overrides Swift
-/// Reconfiguration's type-removal until end of turn.
-pub(crate) fn note_crewed(state: &mut GameState, object: ObjectId) {
-    if swift_reconfiguration_timestamp(state, object).is_none() {
-        return;
-    }
-    let Some(host) = battlefield_link(state, object) else {
-        return;
-    };
-    let timestamp = crate::engine::next_timestamp(state);
-    let entries = &mut c9b_state(state).crewed_after_reconfig;
-    entries.retain(|&(link, _)| link != host);
-    entries.push((host, timestamp));
 }
 
 /// CR 506.4: when attaching an Aura (such as Swift Reconfiguration) causes an
@@ -1617,7 +1599,7 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     }
 }
 
-/// Clears end-of-turn crew timestamps for Swift Reconfiguration at cleanup.
+/// Clears legacy Crew timestamps at cleanup.
 pub(crate) fn begin_cleanup(state: &mut GameState) {
     if let Some(eternal) = state.eternal_v1.as_mut() {
         eternal.c9b.crewed_after_reconfig.clear();

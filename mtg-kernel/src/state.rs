@@ -331,6 +331,9 @@ pub struct ObjectStateV4 {
     /// (every animation lasts until end of turn) and by every zone change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation_timestamp: Option<u64>,
+    /// Latest Crew resolution for this incarnation, until cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew_timestamp: Option<u64>,
     /// Latest layer-7b base setting until cleanup, kept on this incarnation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_base_pt_v1: Option<(i16, i16, u64)>,
@@ -431,6 +434,10 @@ impl Hash for ObjectStateV4 {
             "animation_timestamp/v1".hash(state);
             timestamp.hash(state);
         }
+        if let Some(timestamp) = self.crew_timestamp {
+            "crew_timestamp/v1".hash(state);
+            timestamp.hash(state);
+        }
         if let Some(upgrade) = &self.creature_upgrade {
             "creature_upgrade/v1".hash(state);
             upgrade.hash(state);
@@ -517,6 +524,7 @@ impl ObjectStateV4 {
             time_counters_v1: 0,
             enduring_enchantment_v1: false,
             animation_timestamp: None,
+            crew_timestamp: None,
             temporary_base_pt_v1: None,
             creature_upgrade: None,
             skrelv_grants_v1: None,
