@@ -17355,12 +17355,13 @@ fn drive_resumable_in_departure_scope_v1(
                         state,
                         continuation.resolving_item.source,
                     );
-                    crate::engine::counter_stack_item_by_id_to_zone(
+                    let countered = crate::engine::counter_stack_item_by_id_to_zone(
                         state,
                         target_stack_item,
                         counter_zone,
-                    )?
-                    .ok_or("the unpayable counter-unless-pay target disappeared")?;
+                    );
+                    crate::step_bound_v1::crossed_native_v1(state)?;
+                    countered?.ok_or("the unpayable counter-unless-pay target disappeared")?;
                     continue;
                 }
                 validate_counter_target_unless_pays_binding(
@@ -18597,7 +18598,9 @@ fn drive_resumable_in_departure_scope_v1(
             EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(op))
                 if op.drives_in_resumable() =>
             {
-                if crate::eternal_cards_v1::e3::drive(state, &mut continuation, &op, path)? {
+                let suspended = crate::eternal_cards_v1::e3::drive(state, &mut continuation, &op, path)?;
+                crate::step_bound_v1::crossed_native_v1(state)?;
+                if suspended {
                     state.engine.pending_effect = Some(continuation);
                     return Ok(ResumableProgress::Suspended);
                 }
@@ -23322,6 +23325,9 @@ fn execute_in_departure_scope_v1(
                     Ok(true) => return,
                     Ok(false) => {}
                     Err(_) => {
+                        if crate::step_bound_v1::work_exceeded_v1(state) {
+                            return;
+                        }
                         state.engine.halted = Some((
                             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                             object,

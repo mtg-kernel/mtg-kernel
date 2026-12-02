@@ -780,6 +780,7 @@ pub(crate) fn drive(
                     targets.clone(),
                     contracts.clone(),
                 );
+                crate::step_bound_v1::crossed_native_v1(state)?;
                 return Ok(false);
             }
             let step = |target: Target, contract: StackTargetContractV4| {

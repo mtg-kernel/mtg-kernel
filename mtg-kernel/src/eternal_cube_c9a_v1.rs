@@ -1331,7 +1331,9 @@ pub(crate) fn execute(op: &C9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     if crate::engine::apply_live_stack_spell_departure(state, target, Zone::Exile)
                         .is_err()
                     {
-                        halt(state, ctx.source);
+                        if !crate::step_bound_v1::work_exceeded_v1(state) {
+                            halt(state, ctx.source);
+                        }
                         return;
                     }
                 }

@@ -1432,7 +1432,9 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 if crate::engine::apply_live_stack_spell_departure(state, spell, Zone::Exile)
                     .is_err()
                 {
-                    halt(state, ctx.source);
+                    if !crate::step_bound_v1::work_exceeded_v1(state) {
+                        halt(state, ctx.source);
+                    }
                     return;
                 }
                 if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -1555,7 +1557,9 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             )
             .is_err()
             {
-                halt(state, ctx.source);
+                if !crate::step_bound_v1::work_exceeded_v1(state) {
+                    halt(state, ctx.source);
+                }
             }
         }
         E7bOpV1::UroSacrificeUnlessEscapedV1 => {

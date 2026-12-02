@@ -25698,7 +25698,10 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
                     Ok(false) => {
                         return Err("the virtual spell copy could not cease to exist".to_string());
                     }
-                    Err(_crossed) => return Ok(()),
+                    Err(crossed) => {
+                        crossed.settle_at(state, source);
+                        return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+                    }
                 }
             }
             crate::eternal_vintage_e7b_v1::forget_prepare_copy(state, source);
@@ -25849,10 +25852,11 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     )?;
     if temporal_owner.is_some() && item.is_copy {
         if let Some(plan) = departure.take() {
-            apply_spell_departure(state, plan)?;
+            let departed = apply_spell_departure(state, plan);
             if crate::step_bound_v1::work_exceeded_v1(state) {
                 return Ok(None);
             }
+            departed?;
         }
     } else {
         state.stack.remove(position);
@@ -27793,6 +27797,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                     && state.engine.pending_optional_cost.is_none() =>
             {
                 if finish_resolved_stack_item(state, &item).is_err() {
+                    if stop_crossed_resolution_v1(state, &item) {
+                        return ResolutionProgress::Suspended;
+                    }
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                     return ResolutionProgress::Suspended;
