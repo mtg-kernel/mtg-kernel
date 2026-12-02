@@ -1,8 +1,8 @@
-//! Pooled collection (E3, design v5 §4, §6, §8.2; M1b design revision 3 §1 to §3): the actor.
+//! Pooled collection (E3, design v5 §4, §6, §8.2; M1b design revision 6 §1 to §3): the actor.
 //!
 //! The actor is the learner's own executable in actor mode (`--pooled-actor-v1 WORKERS`); in M1b
-//! it lives for one learner session. On its stream it answers HELLO_L with HELLO_A (its build,
-//! its platform tuple and its admission receipt), then per batch:
+//! it lives for one learner session, and a session that closes ends it. On its stream it answers
+//! HELLO_L with HELLO_A (its build, its platform tuple and its admission receipt), then per batch:
 //! - **VERSION** carries a pinned reference to the batch's collect command. The actor reads the
 //!   file, checks its SHA-256, rebuilds the batch's collection setup from it exactly as
 //!   `collect_parallel_v1` does, and answers VERSION_ACK with the state digest it computed,
@@ -11,16 +11,19 @@
 //!   session epoch, a batch above the WATERMARK fence, a key never revoked, and a generation
 //!   above any earlier one for its slot. A worker plays it through the in-process worker body
 //!   (`play_slot_v1`, then `seal_slot_record_v1`), so its sealed bytes are the bytes the
-//!   learner's own worker would publish, and queues the result only if, under the same lock,
-//!   its key is still accepted.
-//! - **Results** go out through the send queue: RECORD when the body's wire and decoded lengths
-//!   both fit the session's credits, otherwise RTS and the body after GRANT; FAIL for a slot's
-//!   ordinary fatal outcome; REFUSE for a lease the actor cannot serve. GAP promotes the gap
-//!   slot's frames (§8.2).
-//! - **Retention.** Every record stays in the actor's buffer until its ACK (committed or
-//!   identical) or RELEASE (freed without commit), and its credit returns then. A REVOKE or
-//!   WATERMARK returns credit only for a record it discards before transmission: a transmitted
-//!   copy may still hold the receiver's memory. There is no resend within a session.
+//!   learner's own worker would publish.
+//! - **Results.** A worker queues its sealed result only while its key is still accepted, and
+//!   only within the byte limit, or into the gap place if it is the gap's result; otherwise it
+//!   waits holding it. A queued result goes as a RECORD when its wire and decoded lengths both
+//!   fit the session's credits, and otherwise as an RTS within the RTS allowance, with its
+//!   RECORD after GRANT. A slot's ordinary fatal outcome goes as FAIL, and a lease the actor
+//!   cannot serve is answered with REFUSE. GAP promotes the gap slot's frames (§8.2).
+//! - **Transmission ids.** Each RTS and each in-credit RECORD gets a fresh per-session id, and
+//!   a granted RECORD repeats its RTS's. GRANT, ACK and RELEASE name the id they answer.
+//! - **No retention (A2).** Once a RECORD is written the actor keeps no copy of it: only its id,
+//!   and its credit charge if it was sent in credit, wait for its outcome, which is due within
+//!   its lease's term. An overdue outcome, or a GRANT or outcome for an id never sent, closes
+//!   the session.
 //!
 //! Everything the actor writes to stdout is a frame; its diagnostics go to stderr.
 
@@ -41,6 +44,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The process option that runs the executable as an actor on stdin and stdout.
 pub(crate) const ACTOR_FLAG_V1: &str = "--pooled-actor-v1";
@@ -259,6 +263,8 @@ pub(crate) struct LeaseBindingV1 {
     pub(crate) command_sha256: String,
     /// The batch's behavior digest.
     pub(crate) behavior_sha256: String,
+    /// The lease's term, in milliseconds: a written RECORD's outcome is due within it.
+    pub(crate) lease_term_ms: u64,
 }
 
 /// One batch's setup on the actor, built from its collect command.
@@ -436,17 +442,24 @@ impl FencesV1 {
     }
 }
 
-/// The session's two credits from HELLO_L (M1b design revision 3 §2, §3): wire bytes and decoded
-/// bytes. A body is in-credit only if both of its lengths fit what remains. Its charge is held
-/// under its key and returned exactly once.
+/// A credit charge. It is neither `Copy` nor `Clone`, so returning it to the session's credits
+/// consumes it: a charge returns exactly once.
+#[derive(Debug, PartialEq, Eq)]
+struct ChargeV1 {
+    /// Wire bytes charged.
+    wire: u64,
+    /// Decoded bytes charged.
+    decoded: u64,
+}
+
+/// The session's two credits from HELLO_L (M1b design §2, §3): wire bytes and decoded bytes. A
+/// body is in credit only if both of its lengths fit what remains.
 #[derive(Debug)]
 struct SessionCreditV1 {
     /// Wire bytes not charged.
     wire_remaining: u64,
     /// Decoded bytes not charged.
     decoded_remaining: u64,
-    /// Every charge held, as (wire, decoded) bytes, by key.
-    held: BTreeMap<LeaseKeyV1, (u64, u64)>,
 }
 
 impl SessionCreditV1 {
@@ -455,31 +468,28 @@ impl SessionCreditV1 {
         Self {
             wire_remaining: wire,
             decoded_remaining: decoded,
-            held: BTreeMap::new(),
         }
     }
 
-    /// Charges `key` with a body's wire and decoded lengths, if both fit and the key holds no
-    /// charge. Returns whether it did.
-    fn try_charge_v1(&mut self, key: LeaseKeyV1, wire: u64, decoded: u64) -> bool {
-        if wire > self.wire_remaining
-            || decoded > self.decoded_remaining
-            || self.held.contains_key(&key)
-        {
-            return false;
+    /// Whether a body's wire and decoded lengths both fit the remaining credits.
+    fn fits_v1(&self, wire: u64, decoded: u64) -> bool {
+        wire <= self.wire_remaining && decoded <= self.decoded_remaining
+    }
+
+    /// Charges a body's lengths if both fit.
+    fn try_charge_v1(&mut self, wire: u64, decoded: u64) -> Option<ChargeV1> {
+        if !self.fits_v1(wire, decoded) {
+            return None;
         }
         self.wire_remaining -= wire;
         self.decoded_remaining -= decoded;
-        self.held.insert(key, (wire, decoded));
-        true
+        Some(ChargeV1 { wire, decoded })
     }
 
-    /// Returns `key`'s charge, if it holds one; a second call returns nothing.
-    fn release_v1(&mut self, key: LeaseKeyV1) -> Option<(u64, u64)> {
-        let (wire, decoded) = self.held.remove(&key)?;
-        self.wire_remaining += wire;
-        self.decoded_remaining += decoded;
-        Some((wire, decoded))
+    /// Returns a charge to the credits.
+    fn release_v1(&mut self, charge: ChargeV1) {
+        self.wire_remaining = self.wire_remaining.saturating_add(charge.wire);
+        self.decoded_remaining = self.decoded_remaining.saturating_add(charge.decoded);
     }
 
     /// The wire and decoded bytes not charged.
@@ -488,38 +498,117 @@ impl SessionCreditV1 {
     }
 }
 
-/// Where a retained record stands.
+/// Where a result's memory is counted until its RECORD is written (M1b design §3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecordStageV1 {
-    /// In-credit and charged: its body is queued, not yet transmitted.
-    Queued,
-    /// Over a credit: its RTS is queued or sent, and its body waits for GRANT.
-    AwaitingGrant,
-    /// Granted: its body is permitted and holds no credit, not yet transmitted.
-    Granted,
-    /// Transmitted: retained, with any charge, until its ACK or RELEASE.
-    Transmitted,
+enum PlaceV1 {
+    /// Under the byte limit.
+    Limit,
+    /// The gap place: one result outside the limit, used only by the current gap's result.
+    GapPlace,
 }
 
-/// A played record, retained from its creation until its ACK or RELEASE.
-struct RecordEntryV1 {
-    /// The record's identity, which its RTS and RECORD carry.
+/// The room an offered result took: its memory's place, and whether its body goes in credit or
+/// after its RTS's GRANT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RoomV1 {
+    /// Where its memory is counted.
+    place: PlaceV1,
+    /// In credit: its RECORD goes unsolicited. Otherwise its RTS goes first.
+    in_credit: bool,
+}
+
+/// Where a queued result stands. The first two are not yet announced (no RTS written, no RECORD
+/// taken), so REVOKE and WATERMARK discard them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultStageV1 {
+    /// In credit and charged: its body is queued.
+    Queued,
+    /// Its RTS is queued, holding a place of the RTS allowance.
+    RtsQueued,
+    /// Its RTS was taken for writing with this id, and its body waits for GRANT.
+    AwaitingGrant(u64),
+    /// Its GRANT for this id arrived, and its body is queued.
+    Granted(u64),
+}
+
+/// A played slot's sealed result, from its worker until its RECORD is taken for writing.
+#[derive(Debug)]
+struct HeldResultV1 {
+    /// The record's identity.
     identity: RecordIdentityV1,
-    /// The slot's ledger entries, which its RECORD carries.
+    /// The slot's ledger entries.
     ledger: Vec<Value>,
-    /// The sealed bytes; sending encodes a copy.
+    /// The sealed bytes.
     body: Arc<Vec<u8>>,
-    /// Where the record stands.
-    stage: RecordStageV1,
+    /// The lease's term: once the RECORD is written, its outcome is due within it.
+    term: Duration,
+}
+
+impl HeldResultV1 {
+    /// The result's lease key.
+    fn key_v1(&self) -> LeaseKeyV1 {
+        (
+            self.identity.batch,
+            self.identity.slot,
+            self.identity.generation,
+        )
+    }
+}
+
+/// A result in the outbox.
+struct HeldV1 {
+    /// The result.
+    result: Box<HeldResultV1>,
+    /// Where its memory is counted.
+    place: PlaceV1,
+    /// Its credit charge, when it was decided in credit.
+    charge: Option<ChargeV1>,
+    /// Where it stands.
+    stage: ResultStageV1,
+}
+
+/// A RECORD taken for writing and waiting for its outcome. Its bytes are gone (A2): only its
+/// credit charge, if it was sent in credit, and the outcome's deadline remain, under its id.
+#[derive(Debug)]
+struct AwaitedOutcomeV1 {
+    /// The charge its outcome returns.
+    charge: Option<ChargeV1>,
+    /// Set when its write completes: the outcome is due by then.
+    deadline: Option<Instant>,
+}
+
+/// What a RECORD's completed write gives back to the outbox: its memory, and its outcome's
+/// deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WrittenV1 {
+    /// The RECORD's id.
+    id: u64,
+    /// Its wire length, counted where `place` says.
+    size: u64,
+    /// Where its memory was counted.
+    place: PlaceV1,
+    /// Its lease's term.
+    term: Duration,
+}
+
+/// How a GRANT or an outcome (ACK or RELEASE) was taken (M1b design §2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdVerdictV1 {
+    /// It applied to a transmission waiting for it.
+    Applied,
+    /// A repeat, or an id that needs nothing more: ignored.
+    Ignored,
+    /// An id this actor never sent: the session closes.
+    NeverSent,
 }
 
 /// What a queued item sends.
 enum OutboundKindV1 {
     /// A control frame, encoded when queued: VERSION_ACK, FAIL or REFUSE.
     Encoded(Vec<u8>),
-    /// The RTS of the record under the item's key, encoded when sent.
+    /// The RTS of the result under the item's key, encoded when sent.
     Rts,
-    /// The body of the record under the item's key, encoded when sent.
+    /// The RECORD of the result under the item's key, encoded when sent.
     Body,
 }
 
@@ -540,8 +629,7 @@ impl OutboundV1 {
 
 /// The actor's send queue (design v5 §8.2): control, then gap traffic, then bodies, then RTSs,
 /// FIFO within each class. GAP promotes its slot's queued bodies and RTSs to the gap class. With
-/// the FIFO hook, every item shares one queue in arrival order and nothing is promoted. Items are
-/// removed by key when a REVOKE, WATERMARK, ACK or RELEASE discards them.
+/// the FIFO hook, every item shares one queue in arrival order and nothing is promoted.
 struct ActorQueueV1 {
     /// Items by class, from the highest priority to the lowest.
     classes: [VecDeque<OutboundV1>; 4],
@@ -592,60 +680,105 @@ impl ActorQueueV1 {
         gap.len() - before
     }
 
-    /// Removes every queued item whose key `selected` picks.
-    fn discard_v1(&mut self, selected: impl Fn(LeaseKeyV1) -> bool) {
+    /// Keeps only the queued items `keep` accepts.
+    fn retain_v1(&mut self, keep: impl Fn(&OutboundV1) -> bool) {
         for class in &mut self.classes {
-            class.retain(|item| !item.key.is_some_and(&selected));
+            class.retain(&keep);
         }
     }
 }
 
-/// A frame the sender writes: taken from the outbox under the lock and encoded outside it.
+/// A frame the sender writes: taken from the outbox under the lock, encoded outside it.
 enum SendV1 {
     /// A control frame, encoded when it was queued.
     Encoded(Vec<u8>),
-    /// A header to encode with a record's retained body, or with no body.
-    Frame(Box<FrameHeaderV1>, Option<Arc<Vec<u8>>>),
+    /// An RTS, encoded when sent.
+    Rts(Box<FrameHeaderV1>),
+    /// A RECORD with its result's body, and what its completed write gives back.
+    Record(Box<FrameHeaderV1>, Arc<Vec<u8>>, WrittenV1),
 }
 
 impl SendV1 {
-    /// The frame's bytes. A body is encoded as a copy; its record keeps the original.
-    fn encode_v1(self) -> Result<Vec<u8>, String> {
-        let encoded = match self {
-            Self::Encoded(bytes) => return Ok(bytes),
-            Self::Frame(header, Some(body)) => encode_frame_v1(&header, &body),
-            Self::Frame(header, None) => encode_frame_v1(&header, &[]),
-        };
-        encoded.map_err(|e| e.to_string())
+    /// The frame's bytes and, for a RECORD, what its completed write gives back. A RECORD's
+    /// frame is a copy of its body, and the body itself is dropped here, so the frame is the
+    /// only copy while it is written (A2).
+    fn encode_v1(self) -> Result<(Vec<u8>, Option<WrittenV1>), String> {
+        match self {
+            Self::Encoded(bytes) => Ok((bytes, None)),
+            Self::Rts(header) => encode_frame_v1(&header, &[])
+                .map(|bytes| (bytes, None))
+                .map_err(|e| e.to_string()),
+            Self::Record(header, body, written) => encode_frame_v1(&header, &body)
+                .map(|bytes| (bytes, Some(written)))
+                .map_err(|e| e.to_string()),
+        }
     }
 }
 
-/// Everything the actor owes the learner (M1b design revision 3 §3): the played records,
-/// retained until their ACK or RELEASE, the credit they hold, and the send queue. It plays and
-/// writes nothing itself, so its accounting is tested without either.
+/// Everything the actor owes the learner (M1b design revision 6 §2, §3): its results until their
+/// RECORDs are written, the ids that wait for a GRANT or an outcome, the session's credits, the
+/// byte limit with its gap place, the RTS allowance, and the send queue. It plays and writes
+/// nothing itself, so its accounting is tested without either.
+///
+/// **Memory.** Results queued, awaiting GRANT or being written count against the byte limit,
+/// except the one in the gap place, and a worker whose result finds no room waits holding it.
+/// So the actor's memory for results is bounded by the limit, plus one record for the gap place,
+/// plus one record per worker, plus, while it is encoded, a second copy of the one record the
+/// sender is writing.
 struct OutboxV1 {
     /// The session's credits.
     credit: SessionCreditV1,
-    /// Every record created and not yet acknowledged or released, by key.
-    records: BTreeMap<LeaseKeyV1, RecordEntryV1>,
+    /// The byte limit from HELLO_L.
+    limit_bytes: u64,
+    /// Bytes counted against the limit.
+    used_bytes: u64,
+    /// The result in the gap place, until its RECORD is written. A new GAP does not evict it.
+    gap_place: Option<LeaseKeyV1>,
+    /// RTSs queued or awaiting GRANT may number at most this (`2 * workers`), and only the
+    /// gap's result takes the last place.
+    rts_allowance: usize,
+    /// RTSs queued or awaiting GRANT.
+    rts_held: usize,
+    /// Results not yet taken for writing, by lease key.
+    held: BTreeMap<LeaseKeyV1, HeldV1>,
+    /// Each RTS taken for writing, by id, until its RECORD is taken or an outcome drops it.
+    rts_ids: BTreeMap<u64, LeaseKeyV1>,
+    /// Each RECORD taken for writing, by id, until its outcome.
+    outcomes: BTreeMap<u64, AwaitedOutcomeV1>,
+    /// The next transmission id: every smaller one was sent.
+    next_id: u64,
     /// What waits to be sent.
     queue: ActorQueueV1,
     /// The slot the last GAP named.
     gap: Option<(u64, u64)>,
-    /// With the FIFO hook: the record whose RTS was sent last, whose GRANT the line waits for.
-    blocked_on: Option<LeaseKeyV1>,
+    /// With the FIFO hook: the RTS whose GRANT the line waits for.
+    blocked_on: Option<u64>,
 }
 
 impl OutboxV1 {
-    /// An empty outbox with the session's credits; `fifo` is the FIFO hook.
-    fn new_v1(credit: SessionCreditV1, fifo: bool) -> Self {
+    /// An empty outbox: the session's credits, the actor's byte limit, the RTS allowance, and
+    /// the FIFO hook.
+    fn new_v1(credit: SessionCreditV1, limit_bytes: u64, rts_allowance: usize, fifo: bool) -> Self {
         Self {
             credit,
-            records: BTreeMap::new(),
+            limit_bytes,
+            used_bytes: 0,
+            gap_place: None,
+            rts_allowance,
+            rts_held: 0,
+            held: BTreeMap::new(),
+            rts_ids: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
+            next_id: 0,
             queue: ActorQueueV1::new_v1(fifo),
             gap: None,
             blocked_on: None,
         }
+    }
+
+    /// Whether a result for `key` is held and not yet taken for writing.
+    fn holds_v1(&self, key: LeaseKeyV1) -> bool {
+        self.held.contains_key(&key)
     }
 
     /// The class for a body or RTS of `key`: the gap class while its slot is the gap.
@@ -670,39 +803,61 @@ impl OutboxV1 {
         );
     }
 
-    /// Retains a played record and queues it. When its wire and decoded lengths both fit the
-    /// remaining credits, they are charged now and its body is queued; otherwise its RTS is,
-    /// and the body waits for GRANT. Returns whether it was in credit.
-    fn offer_record_v1(
-        &mut self,
-        identity: RecordIdentityV1,
-        ledger: Vec<Value>,
-        body: Arc<Vec<u8>>,
-    ) -> Result<bool, String> {
-        let key = (identity.batch, identity.slot, identity.generation);
-        if self.records.contains_key(&key) {
-            return Err(format!(
-                "a second record for batch {} slot {} generation {}",
-                key.0, key.1, key.2
-            ));
-        }
-        let in_credit =
-            self.credit.try_charge_v1(key, identity.wire_length, identity.decoded_length);
-        let (stage, class, kind) = if in_credit {
-            (RecordStageV1::Queued, SendClassV1::Body, OutboundKindV1::Body)
+    /// The room a result would take now, if any. Its memory goes under the byte limit, or else
+    /// into the free gap place if it is the gap's result. Its body goes in credit if both of its
+    /// lengths fit, or else through an RTS within the allowance, whose last place only the
+    /// gap's result takes.
+    fn room_v1(&self, identity: &RecordIdentityV1) -> Option<RoomV1> {
+        let gaps = self.gap == Some((identity.batch, identity.slot));
+        let place = if self.used_bytes.saturating_add(identity.wire_length) <= self.limit_bytes {
+            PlaceV1::Limit
+        } else if gaps && self.gap_place.is_none() {
+            PlaceV1::GapPlace
         } else {
-            (RecordStageV1::AwaitingGrant, SendClassV1::Rts, OutboundKindV1::Rts)
+            return None;
         };
-        self.records.insert(
+        let in_credit = self
+            .credit
+            .fits_v1(identity.wire_length, identity.decoded_length);
+        let kept_for_gap = usize::from(!gaps);
+        let rts_room = self.rts_held + kept_for_gap < self.rts_allowance;
+        (in_credit || rts_room).then_some(RoomV1 { place, in_credit })
+    }
+
+    /// Queues a result in the room `room_v1` finds: in credit, charged now, with its RECORD
+    /// queued; or else with its RTS queued. Without room, the result is handed back, and its
+    /// worker waits holding it.
+    fn offer_v1(&mut self, result: Box<HeldResultV1>) -> Result<RoomV1, Box<HeldResultV1>> {
+        let Some(room) = self.room_v1(&result.identity) else {
+            return Err(result);
+        };
+        let key = result.key_v1();
+        let (wire, decoded) = (result.identity.wire_length, result.identity.decoded_length);
+        let charge = if room.in_credit {
+            self.credit.try_charge_v1(wire, decoded)
+        } else {
+            None
+        };
+        let (stage, class, kind) = if charge.is_some() {
+            (ResultStageV1::Queued, SendClassV1::Body, OutboundKindV1::Body)
+        } else {
+            self.rts_held += 1;
+            (ResultStageV1::RtsQueued, SendClassV1::Rts, OutboundKindV1::Rts)
+        };
+        match room.place {
+            PlaceV1::Limit => self.used_bytes = self.used_bytes.saturating_add(wire),
+            PlaceV1::GapPlace => self.gap_place = Some(key),
+        }
+        let class = self.class_v1(class, key);
+        self.held.insert(
             key,
-            RecordEntryV1 {
-                identity,
-                ledger,
-                body,
+            HeldV1 {
+                result,
+                place: room.place,
+                charge,
                 stage,
             },
         );
-        let class = self.class_v1(class, key);
         self.queue.push_v1(
             class,
             OutboundV1 {
@@ -710,126 +865,257 @@ impl OutboxV1 {
                 kind,
             },
         );
-        Ok(in_credit)
+        Ok(RoomV1 {
+            place: room.place,
+            in_credit: stage == ResultStageV1::Queued,
+        })
     }
 
-    /// GRANT: an awaiting record's body is now permitted, and holds no credit. It is queued as
-    /// a body, except with the FIFO hook, whose line, blocked on this record, sends it next.
-    /// Returns whether the GRANT applied; a duplicate or late one does nothing.
-    fn grant_v1(&mut self, key: LeaseKeyV1) -> bool {
-        let Some(entry) = self.records.get_mut(&key) else {
-            return false;
+    /// GRANT for `id`: a result whose RTS awaits it gets its RECORD queued, and its RTS place
+    /// returns. With the FIFO hook, the line blocked on this RTS sends that RECORD next. A
+    /// repeated GRANT is ignored, and one for an id never sent closes the session.
+    fn grant_v1(&mut self, id: u64) -> IdVerdictV1 {
+        if id >= self.next_id {
+            return IdVerdictV1::NeverSent;
+        }
+        let Some(&key) = self.rts_ids.get(&id) else {
+            return IdVerdictV1::Ignored;
         };
-        if entry.stage != RecordStageV1::AwaitingGrant {
-            return false;
+        let Some(held) = self.held.get_mut(&key) else {
+            return IdVerdictV1::Ignored;
+        };
+        if held.stage != ResultStageV1::AwaitingGrant(id) {
+            return IdVerdictV1::Ignored;
         }
-        entry.stage = RecordStageV1::Granted;
-        if !self.queue.fifo {
-            let class = self.class_v1(SendClassV1::Body, key);
-            self.queue.push_v1(
-                class,
-                OutboundV1 {
-                    key: Some(key),
-                    kind: OutboundKindV1::Body,
-                },
-            );
-        }
-        true
+        held.stage = ResultStageV1::Granted(id);
+        self.rts_held = self.rts_held.saturating_sub(1);
+        let class = self.class_v1(SendClassV1::Body, key);
+        self.queue.push_v1(
+            class,
+            OutboundV1 {
+                key: Some(key),
+                kind: OutboundKindV1::Body,
+            },
+        );
+        IdVerdictV1::Applied
     }
 
-    /// ACK or RELEASE: the record is dropped whatever its stage, with any queued item of its
-    /// key, and its charge, if it holds one, is returned (exactly once).
-    fn settle_v1(&mut self, key: LeaseKeyV1) -> Option<(u64, u64)> {
-        self.records.remove(&key);
-        self.queue.discard_v1(|queued| queued == key);
-        self.credit.release_v1(key)
+    /// An outcome (ACK or RELEASE) for `id`. For a RECORD taken for writing, its charge, if it
+    /// has one, returns and the id is forgotten. For an RTS whose RECORD is not yet taken, the
+    /// result is dropped. A repeated outcome is ignored, and one for an id never sent closes
+    /// the session.
+    fn outcome_v1(&mut self, id: u64) -> IdVerdictV1 {
+        if id >= self.next_id {
+            return IdVerdictV1::NeverSent;
+        }
+        if let Some(awaited) = self.outcomes.remove(&id) {
+            if let Some(charge) = awaited.charge {
+                self.credit.release_v1(charge);
+            }
+            return IdVerdictV1::Applied;
+        }
+        match self.rts_ids.get(&id).copied() {
+            Some(key) => {
+                self.drop_held_v1(key);
+                IdVerdictV1::Applied
+            }
+            None => IdVerdictV1::Ignored,
+        }
     }
 
-    /// REVOKE or WATERMARK: every untransmitted record and queued item whose key `selected`
-    /// picks is dropped, and the dropped records' charges are returned. A transmitted record
-    /// stays, holding its charge, until its ACK or RELEASE. Returns how many records were
-    /// dropped.
+    /// Drops a held result. Its memory, its charge, and its RTS place while its RTS is queued or
+    /// awaits GRANT return at once, and its queued RTS or RECORD goes.
+    fn drop_held_v1(&mut self, key: LeaseKeyV1) {
+        let Some(held) = self.held.remove(&key) else {
+            return;
+        };
+        match held.place {
+            PlaceV1::Limit => {
+                let size = held.result.identity.wire_length;
+                self.used_bytes = self.used_bytes.saturating_sub(size);
+            }
+            PlaceV1::GapPlace => self.gap_place = None,
+        }
+        match held.stage {
+            ResultStageV1::Queued => {}
+            ResultStageV1::RtsQueued => self.rts_held = self.rts_held.saturating_sub(1),
+            ResultStageV1::AwaitingGrant(id) => {
+                self.rts_held = self.rts_held.saturating_sub(1);
+                self.rts_ids.remove(&id);
+            }
+            ResultStageV1::Granted(id) => {
+                self.rts_ids.remove(&id);
+            }
+        }
+        if let Some(charge) = held.charge {
+            self.credit.release_v1(charge);
+        }
+        self.queue.retain_v1(|item| {
+            item.key != Some(key) || matches!(item.kind, OutboundKindV1::Encoded(_))
+        });
+    }
+
+    /// REVOKE or WATERMARK: every result `selected` picks that is not yet announced (no RTS
+    /// written, no RECORD taken) is dropped, its memory and credit returned at once, and so is
+    /// every queued FAIL or REFUSE of a picked key. A result whose RTS is outstanding stays, and
+    /// is sent when granted. Returns how many results were dropped.
     fn discard_v1(&mut self, selected: impl Fn(LeaseKeyV1) -> bool) -> usize {
-        let dropped: Vec<LeaseKeyV1> = self
-            .records
+        let unannounced: Vec<LeaseKeyV1> = self
+            .held
             .iter()
-            .filter(|(key, entry)| selected(**key) && entry.stage != RecordStageV1::Transmitted)
+            .filter(|(key, held)| {
+                selected(**key)
+                    && matches!(held.stage, ResultStageV1::Queued | ResultStageV1::RtsQueued)
+            })
             .map(|(key, _)| *key)
             .collect();
-        for key in &dropped {
-            self.records.remove(key);
-            self.credit.release_v1(*key);
+        for key in &unannounced {
+            self.drop_held_v1(*key);
         }
-        self.queue.discard_v1(&selected);
-        dropped.len()
+        self.queue.retain_v1(|item| {
+            !(matches!(item.kind, OutboundKindV1::Encoded(_)) && item.key.is_some_and(&selected))
+        });
+        unannounced.len()
     }
 
-    /// GAP: the slot's queued bodies and RTSs move to the gap class, and its later ones go
-    /// there. Returns how many moved.
+    /// GAP: the slot's queued bodies and RTSs move to the gap class, its later ones go there,
+    /// and its result may take the gap place once that is free. Returns how many items moved.
     fn gap_v1(&mut self, slot: (u64, u64)) -> usize {
         self.gap = Some(slot);
         self.queue.promote_v1(slot)
     }
 
-    /// The next frame to write, in send order; a body is marked transmitted as it is taken.
-    /// Items whose record was discarded, settled or already transmitted are skipped. With the
-    /// FIFO hook, after an RTS nothing is taken until that record's GRANT arrives, when its body
-    /// goes next, or until the record is gone.
+    /// The next frame to write, in send order. Taking an RTS gives it a fresh id. Taking a
+    /// RECORD gives an in-credit one a fresh id and a granted one its RTS's, and hands its body
+    /// to the sender, so the outbox keeps no copy (A2). With the FIFO hook, after an RTS nothing
+    /// is taken until its GRANT arrives, when its RECORD goes next, or an outcome drops it.
     fn next_v1(&mut self) -> Option<SendV1> {
-        if let Some(key) = self.blocked_on {
-            match self.records.get(&key).map(|entry| entry.stage) {
-                Some(RecordStageV1::AwaitingGrant) => return None,
-                Some(RecordStageV1::Granted) => {
+        if let Some(id) = self.blocked_on {
+            let waiting = self.rts_ids.get(&id).copied();
+            let stage = waiting
+                .and_then(|key| self.held.get(&key))
+                .map(|held| held.stage);
+            match (waiting, stage) {
+                (Some(_), Some(ResultStageV1::AwaitingGrant(_))) => return None,
+                (Some(key), Some(ResultStageV1::Granted(_))) => {
                     self.blocked_on = None;
-                    return self.transmit_v1(key);
+                    return self.take_record_v1(key);
                 }
                 _ => self.blocked_on = None,
             }
         }
         while let Some(OutboundV1 { key, kind }) = self.queue.pop_v1() {
             let stage = key
-                .and_then(|key| self.records.get(&key))
-                .map(|entry| entry.stage);
-            match (kind, key, stage) {
+                .and_then(|key| self.held.get(&key))
+                .map(|held| held.stage);
+            let taken = match (kind, key, stage) {
                 (OutboundKindV1::Encoded(bytes), _, _) => return Some(SendV1::Encoded(bytes)),
-                (OutboundKindV1::Rts, Some(key), Some(RecordStageV1::AwaitingGrant)) => {
-                    if self.queue.fifo {
-                        self.blocked_on = Some(key);
-                    }
-                    if let Some(entry) = self.records.get(&key) {
-                        let header = FrameHeaderV1::Rts {
-                            identity: entry.identity.clone(),
-                        };
-                        return Some(SendV1::Frame(Box::new(header), None));
-                    }
+                (OutboundKindV1::Rts, Some(key), Some(ResultStageV1::RtsQueued)) => {
+                    self.take_rts_v1(key)
                 }
                 (
-                    OutboundKindV1::Rts | OutboundKindV1::Body,
+                    OutboundKindV1::Body,
                     Some(key),
-                    Some(RecordStageV1::Queued | RecordStageV1::Granted),
-                ) => {
-                    if let Some(send) = self.transmit_v1(key) {
-                        return Some(send);
-                    }
-                }
-                // A discarded or settled record, one already transmitted, or a body that still
-                // waits for its GRANT.
-                _ => {}
+                    Some(ResultStageV1::Queued | ResultStageV1::Granted(_)),
+                ) => self.take_record_v1(key),
+                // A dropped result, or an item its result no longer needs.
+                _ => None,
+            };
+            if taken.is_some() {
+                return taken;
             }
         }
         None
     }
 
-    /// Takes a record's body for sending: its RECORD header and its retained bytes. The record
-    /// counts as transmitted from now on.
-    fn transmit_v1(&mut self, key: LeaseKeyV1) -> Option<SendV1> {
-        let entry = self.records.get_mut(&key)?;
-        entry.stage = RecordStageV1::Transmitted;
-        let header = FrameHeaderV1::Record {
-            identity: entry.identity.clone(),
-            ledger: entry.ledger.clone(),
+    /// Takes a queued RTS for writing, with a fresh id.
+    fn take_rts_v1(&mut self, key: LeaseKeyV1) -> Option<SendV1> {
+        let id = self.next_id;
+        let held = self.held.get_mut(&key)?;
+        held.stage = ResultStageV1::AwaitingGrant(id);
+        let header = FrameHeaderV1::Rts {
+            identity: held.result.identity.clone(),
+            transmission: id,
         };
-        Some(SendV1::Frame(Box::new(header), Some(Arc::clone(&entry.body))))
+        self.next_id += 1;
+        self.rts_ids.insert(id, key);
+        if self.queue.fifo {
+            self.blocked_on = Some(id);
+        }
+        Some(SendV1::Rts(Box::new(header)))
+    }
+
+    /// Takes a result's RECORD for writing. The result leaves the outbox with its body; its id
+    /// waits for the outcome with its charge, and its memory stays counted until the write
+    /// completes (`written_v1`).
+    fn take_record_v1(&mut self, key: LeaseKeyV1) -> Option<SendV1> {
+        let stage = self.held.get(&key)?.stage;
+        let id = match stage {
+            ResultStageV1::Queued => {
+                let id = self.next_id;
+                self.next_id += 1;
+                id
+            }
+            ResultStageV1::Granted(id) => {
+                self.rts_ids.remove(&id);
+                id
+            }
+            ResultStageV1::RtsQueued | ResultStageV1::AwaitingGrant(_) => return None,
+        };
+        let held = self.held.remove(&key)?;
+        let HeldResultV1 {
+            identity,
+            ledger,
+            body,
+            term,
+        } = *held.result;
+        let written = WrittenV1 {
+            id,
+            size: identity.wire_length,
+            place: held.place,
+            term,
+        };
+        self.outcomes.insert(
+            id,
+            AwaitedOutcomeV1 {
+                charge: held.charge,
+                deadline: None,
+            },
+        );
+        let header = FrameHeaderV1::Record {
+            identity,
+            ledger,
+            transmission: id,
+        };
+        Some(SendV1::Record(Box::new(header), body, written))
+    }
+
+    /// A RECORD's write completed at `now`: its memory returns, and its outcome is due within
+    /// its lease's term from then.
+    fn written_v1(&mut self, written: WrittenV1, now: Instant) {
+        match written.place {
+            PlaceV1::Limit => self.used_bytes = self.used_bytes.saturating_sub(written.size),
+            PlaceV1::GapPlace => self.gap_place = None,
+        }
+        if let Some(awaited) = self.outcomes.get_mut(&written.id) {
+            awaited.deadline = now.checked_add(written.term);
+        }
+    }
+
+    /// A written RECORD whose outcome is overdue at `now`, if any.
+    fn overdue_v1(&self, now: Instant) -> Option<u64> {
+        self.outcomes
+            .iter()
+            .find(|(_, awaited)| awaited.deadline.is_some_and(|deadline| now > deadline))
+            .map(|(id, _)| *id)
+    }
+
+    /// The earliest outcome deadline, for the sender's wait.
+    fn next_deadline_v1(&self) -> Option<Instant> {
+        self.outcomes
+            .values()
+            .filter_map(|awaited| awaited.deadline)
+            .min()
     }
 }
 
@@ -849,11 +1135,11 @@ struct ActorStateV1 {
     leases: VecDeque<ActorLeaseV1>,
     /// The fences every LEASE and every worker's result pass.
     fences: FencesV1,
-    /// The retained records, their credit and the send queue.
+    /// The results, ids, credits, byte limit, RTS allowance and send queue.
     outbox: OutboxV1,
     /// The current batch's setup, by its command digest.
     setups: BTreeMap<String, Arc<BatchSetupV1>>,
-    /// Set once the actor stops: BYE, the end of the stream, or a failure.
+    /// Set once the actor stops: BYE, the end of the stream, a closed session or a failure.
     stopping: bool,
     /// The first failure, which the actor returns.
     failure: Option<String>,
@@ -867,6 +1153,9 @@ struct SharedV1 {
     leases_ready: Condvar,
     /// Notified when the outbox changes or the actor stops.
     frames_ready: Condvar,
+    /// Notified when memory, credit or an RTS place returns, GAP changes, the fences move or
+    /// the actor stops: a worker waiting for room rechecks.
+    room_ready: Condvar,
     /// The test hooks.
     hooks: ActorHooksV1,
 }
@@ -878,8 +1167,8 @@ pub(crate) struct ActorHooksV1 {
     /// 0", P7), with the condition variable a test notifies when it changes the set.
     pub(crate) held_slots: Arc<(Mutex<BTreeSet<u64>>, Condvar)>,
     /// One FIFO across the send classes, with no promotion and head-of-line blocking: after an
-    /// RTS nothing more is sent until that record's GRANT arrives (its body goes next), the
-    /// record is revoked or fenced, or the actor stops (a P7 negative control).
+    /// RTS nothing more is sent until its GRANT arrives (its RECORD goes next), an outcome drops
+    /// its result, or the actor stops (a P7 negative control).
     pub(crate) fifo_send_queue: bool,
 }
 
@@ -902,7 +1191,7 @@ impl ActorHooksV1 {
         let mut held = slots.lock().unwrap_or_else(PoisonError::into_inner);
         while held.contains(&slot) && !stopping() {
             held = changed
-                .wait_timeout(held, std::time::Duration::from_millis(20))
+                .wait_timeout(held, Duration::from_millis(20))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -924,6 +1213,14 @@ impl SharedV1 {
         }
         self.leases_ready.notify_all();
         self.frames_ready.notify_all();
+        self.room_ready.notify_all();
+    }
+
+    /// Wakes the sender and every worker waiting for room, after the outbox or the fences
+    /// changed.
+    fn changed_v1(&self) {
+        self.frames_ready.notify_all();
+        self.room_ready.notify_all();
     }
 
     /// Queues a session frame (VERSION_ACK).
@@ -946,22 +1243,35 @@ impl SharedV1 {
         Ok(())
     }
 
-    /// Retains and queues a played record if, under the fences' lock, its key is still
-    /// accepted; otherwise the record is discarded and nothing is queued.
-    fn offer_record_v1(
-        &self,
-        identity: RecordIdentityV1,
-        ledger: Vec<Value>,
-        body: Arc<Vec<u8>>,
-    ) -> Result<(), String> {
-        let key = (identity.batch, identity.slot, identity.generation);
+    /// Queues a played result once it has room (M1b design §3), if its key is still accepted
+    /// then, under the fences' lock. Without room the worker waits holding the result, and
+    /// rechecks whenever memory, credit or an RTS place returns or GAP changes. A result whose
+    /// key is revoked or fenced while it waits is discarded.
+    fn offer_result_v1(&self, mut result: Box<HeldResultV1>) -> Result<(), String> {
+        let key = result.key_v1();
         let mut state = lock_v1(self);
-        if state.stopping || !state.fences.live_v1(key) {
-            return Ok(());
+        if state.outbox.holds_v1(key) {
+            return Err(format!(
+                "a second result for batch {} slot {} generation {}",
+                key.0, key.1, key.2
+            ));
         }
-        state.outbox.offer_record_v1(identity, ledger, body)?;
-        self.frames_ready.notify_all();
-        Ok(())
+        loop {
+            if state.stopping || !state.fences.live_v1(key) {
+                return Ok(());
+            }
+            match state.outbox.offer_v1(result) {
+                Ok(_) => {
+                    self.frames_ready.notify_all();
+                    return Ok(());
+                }
+                Err(back) => result = back,
+            }
+            state = self
+                .room_ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
@@ -996,6 +1306,7 @@ pub(crate) fn run_actor_with_hooks_v1(
         accepted_build,
         credit_bytes,
         decoded_credit_bytes,
+        actor_limit_bytes,
     } = hello.header
     else {
         return Err("the learner's first frame is not HELLO_L".into());
@@ -1020,6 +1331,8 @@ pub(crate) fn run_actor_with_hooks_v1(
             fences: FencesV1::new_v1(epoch.clone()),
             outbox: OutboxV1::new_v1(
                 SessionCreditV1::new_v1(credit_bytes, decoded_credit_bytes),
+                actor_limit_bytes,
+                2 * workers,
                 hooks.fifo_send_queue,
             ),
             setups: BTreeMap::new(),
@@ -1028,6 +1341,7 @@ pub(crate) fn run_actor_with_hooks_v1(
         }),
         leases_ready: Condvar::new(),
         frames_ready: Condvar::new(),
+        room_ready: Condvar::new(),
         hooks,
     };
     let session = SessionV1 {
@@ -1060,7 +1374,8 @@ pub(crate) fn run_actor_with_hooks_v1(
     }
 }
 
-/// Reads the learner's frames until BYE or the end of the stream.
+/// Reads the learner's frames until BYE, the end of the stream or the session's close. A frame
+/// read after the actor stopped ends the loop.
 fn read_loop_v1(shared: &SharedV1, reader: &mut impl Read, workers: usize) -> Result<(), String> {
     loop {
         let Some(frame) =
@@ -1068,6 +1383,10 @@ fn read_loop_v1(shared: &SharedV1, reader: &mut impl Read, workers: usize) -> Re
         else {
             return Ok(());
         };
+        if lock_v1(shared).stopping {
+            return Ok(());
+        }
+        let kind = frame.header.kind_v1();
         match frame.header {
             FrameHeaderV1::Version {
                 behavior_sha256,
@@ -1133,27 +1452,14 @@ fn read_loop_v1(shared: &SharedV1, reader: &mut impl Read, workers: usize) -> Re
                     );
                 }
             }
-            FrameHeaderV1::Grant {
-                batch,
-                slot,
-                generation,
-            } => {
-                if lock_v1(shared).outbox.grant_v1((batch, slot, generation)) {
-                    shared.frames_ready.notify_all();
-                }
+            FrameHeaderV1::Grant { transmission, .. } => {
+                let verdict = lock_v1(shared).outbox.grant_v1(transmission);
+                take_verdict_v1(shared, verdict, kind, transmission)?;
             }
-            FrameHeaderV1::Ack {
-                batch,
-                slot,
-                generation,
-            }
-            | FrameHeaderV1::Release {
-                batch,
-                slot,
-                generation,
-            } => {
-                lock_v1(shared).outbox.settle_v1((batch, slot, generation));
-                shared.frames_ready.notify_all();
+            FrameHeaderV1::Ack { transmission, .. }
+            | FrameHeaderV1::Release { transmission, .. } => {
+                let verdict = lock_v1(shared).outbox.outcome_v1(transmission);
+                take_verdict_v1(shared, verdict, kind, transmission)?;
             }
             FrameHeaderV1::Revoke {
                 batch,
@@ -1166,11 +1472,11 @@ fn read_loop_v1(shared: &SharedV1, reader: &mut impl Read, workers: usize) -> Re
                 state.fences.revoke_v1(key);
                 state.leases.retain(|lease| lease.key_v1() != key);
                 state.outbox.discard_v1(|queued| queued == key);
-                shared.frames_ready.notify_all();
+                shared.changed_v1();
             }
             FrameHeaderV1::Gap { batch, slot } => {
                 lock_v1(shared).outbox.gap_v1((batch, slot));
-                shared.frames_ready.notify_all();
+                shared.changed_v1();
             }
             FrameHeaderV1::Watermark {
                 batch,
@@ -1186,47 +1492,109 @@ fn read_loop_v1(shared: &SharedV1, reader: &mut impl Read, workers: usize) -> Re
                     state
                         .outbox
                         .discard_v1(|queued| fences.fenced_v1(queued.0));
-                    shared.frames_ready.notify_all();
+                    shared.changed_v1();
                 }
             }
             FrameHeaderV1::Bye {} => return Ok(()),
-            other => return Err(format!("an actor does not accept {}", other.kind_v1())),
+            _ => return Err(format!("an actor does not accept {kind}")),
         }
     }
 }
 
-/// Writes frames in send order until the actor stops or the stream fails. Frames still queued
-/// when the actor stops are not sent.
+/// Acts on how a GRANT or an outcome was taken: an applied one wakes the sender and the waiting
+/// workers, and one for an id this actor never sent closes the session (M1b design §2).
+fn take_verdict_v1(
+    shared: &SharedV1,
+    verdict: IdVerdictV1,
+    kind: &str,
+    transmission: u64,
+) -> Result<(), String> {
+    match verdict {
+        IdVerdictV1::Applied => {
+            shared.changed_v1();
+            Ok(())
+        }
+        IdVerdictV1::Ignored => Ok(()),
+        IdVerdictV1::NeverSent => Err(format!(
+            "e3 actor: {kind} for transmission {transmission}, which this actor never sent; \
+             the session closes"
+        )),
+    }
+}
+
+/// What the sender does next.
+enum SenderStepV1 {
+    /// Write this frame.
+    Send(SendV1),
+    /// The outcome of this written RECORD is overdue: the session closes.
+    Overdue(u64),
+    /// The actor stopped.
+    Stop,
+}
+
+/// Writes frames in send order until the actor stops, the stream fails, or a written RECORD's
+/// outcome is overdue, which closes the session. Frames still queued when the actor stops are
+/// not sent. Once a RECORD's write completes its memory returns to the outbox.
 fn send_loop_v1(shared: &SharedV1, writer: &mut impl Write) {
     loop {
-        let next = {
+        let step = {
             let mut state = lock_v1(shared);
             loop {
                 if state.stopping {
-                    break None;
+                    break SenderStepV1::Stop;
+                }
+                let now = Instant::now();
+                if let Some(id) = state.outbox.overdue_v1(now) {
+                    break SenderStepV1::Overdue(id);
                 }
                 if let Some(send) = state.outbox.next_v1() {
-                    break Some(send);
+                    break SenderStepV1::Send(send);
                 }
-                state = shared
-                    .frames_ready
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                let deadline = state.outbox.next_deadline_v1();
+                state = match deadline {
+                    Some(deadline) => {
+                        shared
+                            .frames_ready
+                            .wait_timeout(state, deadline.saturating_duration_since(now))
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0
+                    }
+                    None => shared
+                        .frames_ready
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner),
+                };
             }
         };
-        let Some(send) = next else {
-            let _ = writer.flush();
-            return;
+        let send = match step {
+            SenderStepV1::Send(send) => send,
+            SenderStepV1::Overdue(id) => {
+                shared.stop_v1(Some(format!(
+                    "e3 actor: the outcome of transmission {id} is overdue; the session closes"
+                )));
+                let _ = writer.flush();
+                return;
+            }
+            SenderStepV1::Stop => {
+                let _ = writer.flush();
+                return;
+            }
         };
-        let written = send.encode_v1().and_then(|bytes| {
-            writer
-                .write_all(&bytes)
-                .and_then(|()| writer.flush())
-                .map_err(|error| format!("the stream closed: {error}"))
-        });
-        if let Err(error) = written {
-            shared.stop_v1(Some(format!("e3 actor: {error}")));
+        let (bytes, written) = match send.encode_v1() {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                shared.stop_v1(Some(format!("e3 actor: {error}")));
+                return;
+            }
+        };
+        if let Err(error) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+            shared.stop_v1(Some(format!("e3 actor: the stream closed: {error}")));
             return;
+        }
+        drop(bytes);
+        if let Some(written) = written {
+            lock_v1(shared).outbox.written_v1(written, Instant::now());
+            shared.room_ready.notify_all();
         }
     }
 }
@@ -1355,7 +1723,12 @@ fn serve_lease_v1(
                 wire_length: bytes.len() as u64,
                 decoded_length,
             };
-            shared.offer_record_v1(identity, ledger_values_v1(&entries)?, bytes)
+            shared.offer_result_v1(Box::new(HeldResultV1 {
+                identity,
+                ledger: ledger_values_v1(&entries)?,
+                body: bytes,
+                term: Duration::from_millis(lease.binding.lease_term_ms),
+            }))
         }
         Err((reason, entries)) => shared.queue_lease_frame_v1(
             key,
@@ -1371,15 +1744,18 @@ fn serve_lease_v1(
     }
 }
 
-/// Unit tests for the actor's fences, credit, retention and send order, its platform tuple and
-/// VERSION pin, and its HELLO and fences over a stream; none plays a game.
+/// Unit tests for the actor's fences, credit, ids, byte limit, gap place, RTS allowance, outcome
+/// deadline and send order, its platform tuple and VERSION pin, and its HELLO, fences and id
+/// checks over a stream; none plays a game.
 #[cfg(test)]
 mod tests {
     use super::super::pooled_frames_v1::write_frame_v1;
     use super::*;
     use std::io::Cursor;
     use std::sync::mpsc::Receiver;
-    use std::time::Duration;
+
+    /// A frame the sender took: its kind, its lease key and its transmission id.
+    type SentV1 = (&'static str, Option<LeaseKeyV1>, Option<u64>);
 
     /// A record identity for `key` with `body` and the given decoded length.
     fn identity_v1(key: LeaseKeyV1, body: &[u8], decoded_length: u64) -> RecordIdentityV1 {
@@ -1401,26 +1777,49 @@ mod tests {
         }
     }
 
-    /// Offers a record for `key` of `wire` body bytes and `decoded` decoded bytes; returns
-    /// whether it was in credit.
-    fn offer_v1(outbox: &mut OutboxV1, key: LeaseKeyV1, wire: usize, decoded: u64) -> bool {
+    /// A sealed result for `key`: `wire` body bytes, `decoded` decoded bytes, a one-minute term.
+    fn result_v1(key: LeaseKeyV1, wire: usize, decoded: u64) -> Box<HeldResultV1> {
         let body = vec![7u8; wire];
-        outbox
-            .offer_record_v1(identity_v1(key, &body, decoded), Vec::new(), Arc::new(body))
-            .unwrap()
+        Box::new(HeldResultV1 {
+            identity: identity_v1(key, &body, decoded),
+            ledger: Vec::new(),
+            body: Arc::new(body),
+            term: Duration::from_secs(60),
+        })
     }
 
-    /// The kind and lease key of the next frame the outbox gives the sender, if any.
-    fn next_v1(outbox: &mut OutboxV1) -> Option<(&'static str, Option<LeaseKeyV1>)> {
-        let bytes = outbox.next_v1()?.encode_v1().unwrap();
+    /// An outbox with these (wire, decoded) credits and byte limit, for `workers` workers.
+    fn outbox_v1(credit: (u64, u64), limit: u64, workers: usize, fifo: bool) -> OutboxV1 {
+        let credit = SessionCreditV1::new_v1(credit.0, credit.1);
+        OutboxV1::new_v1(credit, limit, 2 * workers, fifo)
+    }
+
+    /// Offers a result that must find room; returns whether it went in credit.
+    fn offer_v1(outbox: &mut OutboxV1, key: LeaseKeyV1, wire: usize, decoded: u64) -> bool {
+        outbox.offer_v1(result_v1(key, wire, decoded)).unwrap().in_credit
+    }
+
+    /// Takes the next frame without completing its write: what it is, and for a RECORD what its
+    /// completed write gives back.
+    fn take_v1(outbox: &mut OutboxV1) -> Option<(SentV1, Option<WrittenV1>)> {
+        let (bytes, written) = outbox.next_v1()?.encode_v1().unwrap();
         let header = read_frame_v1(&mut Cursor::new(bytes), u64::MAX)
             .unwrap()
             .unwrap()
             .header;
-        let key = match &header {
-            FrameHeaderV1::Record { identity, .. } | FrameHeaderV1::Rts { identity } => {
-                Some((identity.batch, identity.slot, identity.generation))
+        let (key, transmission) = match &header {
+            FrameHeaderV1::Record {
+                identity,
+                transmission,
+                ..
             }
+            | FrameHeaderV1::Rts {
+                identity,
+                transmission,
+            } => (
+                Some((identity.batch, identity.slot, identity.generation)),
+                Some(*transmission),
+            ),
             FrameHeaderV1::Fail {
                 batch,
                 slot,
@@ -1432,10 +1831,19 @@ mod tests {
                 slot,
                 generation,
                 ..
-            } => Some((*batch, *slot, *generation)),
-            _ => None,
+            } => (Some((*batch, *slot, *generation)), None),
+            _ => (None, None),
         };
-        Some((header.kind_v1(), key))
+        Some(((header.kind_v1(), key, transmission), written))
+    }
+
+    /// Takes the next frame and completes its write at once.
+    fn send_v1(outbox: &mut OutboxV1) -> Option<SentV1> {
+        let (sent, written) = take_v1(outbox)?;
+        if let Some(written) = written {
+            outbox.written_v1(written, Instant::now());
+        }
+        Some(sent)
     }
 
     /// An encoded VERSION_ACK.
@@ -1495,132 +1903,227 @@ mod tests {
         assert!(fences.leased.keys().all(|&(batch, _)| batch > 2));
     }
 
-    /// A body is in credit only if both of its lengths fit, and its charge returns once.
+    /// A body is in credit only if both of its lengths fit, and a charge returns by value.
     #[test]
     fn a_body_is_in_credit_only_if_both_lengths_fit_and_its_charge_returns_once() {
         let mut credit = SessionCreditV1::new_v1(10, 100);
-        assert!(!credit.try_charge_v1((1, 0, 0), 11, 1), "over the wire credit");
-        assert!(!credit.try_charge_v1((1, 0, 0), 1, 101), "over the decoded credit");
-        assert!(credit.try_charge_v1((1, 0, 0), 6, 60));
-        assert!(!credit.try_charge_v1((1, 0, 0), 1, 1), "one charge per key");
-        assert!(!credit.try_charge_v1((1, 1, 0), 4, 41));
-        assert!(credit.try_charge_v1((1, 1, 0), 4, 40));
+        assert!(credit.try_charge_v1(11, 1).is_none(), "over the wire credit");
+        assert!(credit.try_charge_v1(1, 101).is_none(), "over the decoded credit");
+        let first = credit.try_charge_v1(6, 60).unwrap();
+        assert!(credit.try_charge_v1(4, 41).is_none());
+        let second = credit.try_charge_v1(4, 40).unwrap();
         assert_eq!(credit.remaining_v1(), (0, 0));
-        assert_eq!(credit.release_v1((1, 0, 0)), Some((6, 60)));
-        assert_eq!(credit.release_v1((1, 0, 0)), None);
+        credit.release_v1(first);
         assert_eq!(credit.remaining_v1(), (6, 60));
+        credit.release_v1(second);
+        assert_eq!(credit.remaining_v1(), (10, 100));
     }
 
-    /// An in-credit body is charged at the decision and keeps its charge once transmitted, even
-    /// past a REVOKE, until its ACK returns it, once.
+    /// Each RTS and each in-credit RECORD gets a fresh id, and a granted RECORD repeats its
+    /// RTS's. A repeated GRANT or outcome is ignored; one for an id never sent closes.
     #[test]
-    fn an_in_credit_body_keeps_its_credit_until_its_ack_even_past_a_revoke() {
-        let mut outbox = OutboxV1::new_v1(SessionCreditV1::new_v1(100, 1_000), false);
-        let key = (1, 0, 0);
-        assert!(offer_v1(&mut outbox, key, 10, 400));
-        assert_eq!(outbox.credit.remaining_v1(), (90, 600));
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some(key))));
-        assert_eq!(next_v1(&mut outbox), None);
-        assert_eq!(outbox.discard_v1(|queued| queued == key), 0);
-        assert_eq!(outbox.credit.remaining_v1(), (90, 600));
-        assert!(outbox.records.contains_key(&key), "retained until its ACK");
-        assert_eq!(outbox.settle_v1(key), Some((10, 400)));
-        assert_eq!(outbox.settle_v1(key), None);
-        assert_eq!(outbox.credit.remaining_v1(), (100, 1_000));
-        assert!(outbox.records.is_empty());
-    }
-
-    /// A body over either credit goes as an RTS, then once after its GRANT, holding no credit.
-    #[test]
-    fn a_body_over_either_credit_is_sent_once_after_its_grant_and_holds_no_credit() {
-        let mut outbox = OutboxV1::new_v1(SessionCreditV1::new_v1(100, 50), false);
-        let (decoded_over, wire_over) = ((1, 0, 0), (1, 1, 0));
-        assert!(!offer_v1(&mut outbox, decoded_over, 10, 60));
-        assert!(!offer_v1(&mut outbox, wire_over, 101, 10));
-        assert_eq!(outbox.credit.remaining_v1(), (100, 50));
-        assert_eq!(next_v1(&mut outbox), Some(("RTS", Some(decoded_over))));
-        assert_eq!(next_v1(&mut outbox), Some(("RTS", Some(wire_over))));
-        assert_eq!(next_v1(&mut outbox), None);
-        assert!(outbox.grant_v1(decoded_over));
-        assert!(!outbox.grant_v1(decoded_over), "a duplicate GRANT does nothing");
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some(decoded_over))));
-        assert!(!outbox.grant_v1(decoded_over), "nor does a late one");
-        assert_eq!(next_v1(&mut outbox), None, "a body is never sent twice");
-        assert_eq!(outbox.credit.remaining_v1(), (100, 50));
-        assert_eq!(outbox.settle_v1(decoded_over), None, "RELEASE: nothing was charged");
-        assert!(!outbox.records.contains_key(&decoded_over));
-        assert!(outbox.records.contains_key(&wire_over));
-    }
-
-    /// REVOKE and WATERMARK drop only untransmitted items, returning their credit at once.
-    #[test]
-    fn a_revoke_or_watermark_drops_only_untransmitted_items_and_returns_their_credit() {
-        let mut outbox = OutboxV1::new_v1(SessionCreditV1::new_v1(100, 100), false);
+    fn ids_name_transmissions_and_repeated_or_unknown_ids_are_judged() {
+        let mut outbox = outbox_v1((100, 100), 1_000, 2, false);
         assert!(offer_v1(&mut outbox, (1, 0, 0), 10, 10));
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)))));
-        assert!(offer_v1(&mut outbox, (1, 1, 0), 20, 20));
-        assert!(!offer_v1(&mut outbox, (1, 2, 0), 200, 20));
-        assert!(offer_v1(&mut outbox, (2, 0, 0), 30, 30));
-        outbox.push_frame_v1(Some((1, 3, 0)), fail_v1((1, 3, 0)));
-        outbox.push_frame_v1(None, version_ack_v1());
-        assert_eq!(outbox.credit.remaining_v1(), (40, 40));
-        // REVOKE of a queued body: dropped, and its credit back at once.
-        assert_eq!(outbox.discard_v1(|queued| queued == (1, 1, 0)), 1);
-        assert_eq!(outbox.credit.remaining_v1(), (60, 60));
-        // WATERMARK 1: batch 1's RTS and FAIL go; its transmitted record stays.
-        assert_eq!(outbox.discard_v1(|queued| queued.0 <= 1), 1);
-        assert_eq!(outbox.credit.remaining_v1(), (60, 60));
-        assert!(outbox.records.contains_key(&(1, 0, 0)));
-        assert_eq!(next_v1(&mut outbox), Some(("VERSION_ACK", None)));
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some((2, 0, 0)))));
-        assert_eq!(next_v1(&mut outbox), None);
-        assert_eq!(outbox.settle_v1((1, 0, 0)), Some((10, 10)));
-        assert_eq!(outbox.settle_v1((2, 0, 0)), Some((30, 30)));
+        assert!(!offer_v1(&mut outbox, (1, 1, 0), 200, 10));
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(0))));
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)), Some(1))));
+        assert_eq!(outbox.grant_v1(2), IdVerdictV1::NeverSent);
+        assert_eq!(outbox.outcome_v1(2), IdVerdictV1::NeverSent);
+        assert_eq!(outbox.grant_v1(0), IdVerdictV1::Ignored, "an in-credit id has no RTS");
+        assert_eq!(outbox.grant_v1(1), IdVerdictV1::Applied);
+        assert_eq!(outbox.grant_v1(1), IdVerdictV1::Ignored, "a repeated GRANT");
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 1, 0)), Some(1))));
+        assert_eq!(send_v1(&mut outbox), None, "a body is sent once");
+        assert_eq!(outbox.credit.remaining_v1(), (90, 90));
+        assert_eq!(outbox.outcome_v1(0), IdVerdictV1::Applied);
+        assert_eq!(outbox.credit.remaining_v1(), (100, 100));
+        assert_eq!(outbox.outcome_v1(0), IdVerdictV1::Ignored, "a repeated outcome");
+        assert_eq!(outbox.outcome_v1(1), IdVerdictV1::Applied);
+        assert_eq!(outbox.credit.remaining_v1(), (100, 100), "a granted body held no credit");
+        assert_eq!(outbox.grant_v1(1), IdVerdictV1::Ignored, "a GRANT after the outcome");
+        assert!(outbox.outcomes.is_empty() && outbox.rts_ids.is_empty());
+    }
+
+    /// Once its RECORD is taken for writing, the actor keeps no copy of a result: only its id
+    /// and its charge wait for the outcome. Its memory returns when the write completes, and a
+    /// REVOKE then returns nothing.
+    #[test]
+    fn a_written_record_leaves_only_its_id_and_its_charge() {
+        let mut outbox = outbox_v1((100, 100), 1_000, 1, false);
+        let result = result_v1((1, 0, 0), 10, 40);
+        let body = Arc::clone(&result.body);
+        assert!(outbox.offer_v1(result).unwrap().in_credit);
+        assert_eq!(outbox.used_bytes, 10);
+        let (sent, written) = take_v1(&mut outbox).unwrap();
+        assert_eq!(sent, ("RECORD", Some((1, 0, 0)), Some(0)));
+        assert_eq!(Arc::strong_count(&body), 1, "the actor holds no copy");
+        assert!(outbox.held.is_empty());
+        assert_eq!(outbox.used_bytes, 10, "counted until the write completes");
+        outbox.written_v1(written.unwrap(), Instant::now());
+        assert_eq!(outbox.used_bytes, 0);
+        assert_eq!(outbox.discard_v1(|key| key == (1, 0, 0)), 0);
+        assert_eq!(outbox.credit.remaining_v1(), (90, 60));
+        assert_eq!(
+            outbox.outcomes[&0].charge,
+            Some(ChargeV1 {
+                wire: 10,
+                decoded: 40
+            })
+        );
+        assert_eq!(outbox.outcome_v1(0), IdVerdictV1::Applied);
         assert_eq!(outbox.credit.remaining_v1(), (100, 100));
     }
 
-    /// GAP sends its slot's RTS and body ahead of ordinary bodies and RTSs, including a body
-    /// granted after an ordinary one and a record offered after the GAP.
+    /// A written RECORD's outcome is due within its lease's term from the write's completion,
+    /// and its outcome ends the wait.
+    #[test]
+    fn an_outcome_is_overdue_only_past_its_lease_term() {
+        let term = Duration::from_secs(10);
+        let mut outbox = outbox_v1((100, 100), 1_000, 1, false);
+        let mut result = result_v1((1, 0, 0), 10, 10);
+        result.term = term;
+        assert!(outbox.offer_v1(result).is_ok());
+        let (_, written) = take_v1(&mut outbox).unwrap();
+        assert_eq!(outbox.next_deadline_v1(), None, "due only once written");
+        let start = Instant::now();
+        outbox.written_v1(written.unwrap(), start);
+        assert_eq!(outbox.next_deadline_v1(), Some(start + term));
+        assert_eq!(outbox.overdue_v1(start + term), None);
+        assert_eq!(
+            outbox.overdue_v1(start + term + Duration::from_millis(1)),
+            Some(0)
+        );
+        assert_eq!(outbox.outcome_v1(0), IdVerdictV1::Applied);
+        assert_eq!(outbox.overdue_v1(start + 2 * term), None);
+        assert_eq!(outbox.next_deadline_v1(), None);
+    }
+
+    /// At most `2 * workers` RTSs are queued or await GRANT, and the last place is kept for the
+    /// gap's result.
+    #[test]
+    fn the_last_rts_place_is_kept_for_the_gap_result() {
+        let mut outbox = outbox_v1((0, 0), 1_000, 1, false);
+        assert!(!offer_v1(&mut outbox, (1, 0, 0), 5, 5));
+        let waiting = outbox.offer_v1(result_v1((1, 1, 0), 5, 5)).unwrap_err();
+        outbox.gap_v1((1, 2));
+        assert!(!offer_v1(&mut outbox, (1, 2, 0), 5, 5), "the gap's result takes it");
+        let waiting = outbox.offer_v1(waiting).unwrap_err();
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 2, 0)), Some(0))));
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 0, 0)), Some(1))));
+        assert_eq!(outbox.grant_v1(1), IdVerdictV1::Applied);
+        let waiting = outbox.offer_v1(waiting).unwrap_err();
+        assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
+        assert!(!outbox.offer_v1(waiting).unwrap().in_credit);
+        assert_eq!(outbox.rts_held, 1);
+    }
+
+    /// A result over the byte limit waits, unless it is the gap's and the gap place is free: a
+    /// GAP naming its slot lets the waiting result in. The limit's room returns once a RECORD's
+    /// write completes.
+    #[test]
+    fn a_result_over_the_limit_waits_until_it_is_the_gap_result() {
+        let mut outbox = outbox_v1((1_000, 1_000), 10, 1, false);
+        assert!(offer_v1(&mut outbox, (1, 0, 0), 10, 10));
+        let waiting = outbox.offer_v1(result_v1((1, 1, 0), 5, 5)).unwrap_err();
+        assert_eq!(outbox.gap_v1((1, 1)), 0);
+        assert_eq!(outbox.offer_v1(waiting).unwrap().place, PlaceV1::GapPlace);
+        assert_eq!(outbox.gap_place, Some((1, 1, 0)));
+        let other = outbox.offer_v1(result_v1((1, 2, 0), 5, 5)).unwrap_err();
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 1, 0)), Some(0))));
+        assert_eq!(outbox.gap_place, None);
+        let other = outbox.offer_v1(other).unwrap_err();
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(1))));
+        assert_eq!(outbox.offer_v1(other).unwrap().place, PlaceV1::Limit);
+    }
+
+    /// Rollover: the old gap's result keeps the gap place while GAP moves, its RTS is granted
+    /// at once, and the new gap's result takes the place once that RECORD's write completes.
+    #[test]
+    fn rollover_passes_the_gap_place_once_the_old_gap_result_is_written() {
+        let mut outbox = outbox_v1((0, 0), 0, 1, false);
+        outbox.gap_v1((1, 0));
+        let room = outbox.offer_v1(result_v1((1, 0, 0), 5, 5)).unwrap();
+        assert_eq!(room.place, PlaceV1::GapPlace);
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 0, 0)), Some(0))));
+        outbox.gap_v1((1, 1));
+        let waiting = outbox.offer_v1(result_v1((1, 1, 0), 5, 5)).unwrap_err();
+        assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
+        let (sent, written) = take_v1(&mut outbox).unwrap();
+        assert_eq!(sent, ("RECORD", Some((1, 0, 0)), Some(0)));
+        let waiting = outbox.offer_v1(waiting).unwrap_err();
+        outbox.written_v1(written.unwrap(), Instant::now());
+        assert_eq!(outbox.offer_v1(waiting).unwrap().place, PlaceV1::GapPlace);
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)), Some(1))));
+    }
+
+    /// REVOKE and WATERMARK drop only results not yet announced, with their queued FAILs, and
+    /// return their memory and credit at once; a result whose RTS is outstanding stays, and is
+    /// sent when granted.
+    #[test]
+    fn a_revoke_keeps_a_result_whose_rts_is_outstanding() {
+        let mut outbox = outbox_v1((10, 10), 1_000, 2, false);
+        assert!(!offer_v1(&mut outbox, (1, 0, 0), 20, 5));
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 0, 0)), Some(0))));
+        assert!(offer_v1(&mut outbox, (1, 1, 0), 10, 5));
+        assert!(!offer_v1(&mut outbox, (1, 2, 0), 20, 5));
+        outbox.push_frame_v1(Some((1, 3, 0)), fail_v1((1, 3, 0)));
+        outbox.push_frame_v1(None, version_ack_v1());
+        assert_eq!((outbox.used_bytes, outbox.rts_held), (50, 2));
+        assert_eq!(outbox.discard_v1(|key| key.0 == 1), 2);
+        assert_eq!(outbox.credit.remaining_v1(), (10, 10));
+        assert_eq!((outbox.used_bytes, outbox.rts_held), (20, 1));
+        assert_eq!(send_v1(&mut outbox), Some(("VERSION_ACK", None, None)));
+        assert_eq!(send_v1(&mut outbox), None);
+        assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(0))));
+    }
+
+    /// GAP sends its slot's RTS and RECORD ahead of ordinary bodies and RTSs, including a body
+    /// granted after an ordinary one and a result offered after the GAP.
     #[test]
     fn gap_sends_its_slot_ahead_of_ordinary_bodies_and_rts() {
-        let mut outbox = OutboxV1::new_v1(SessionCreditV1::new_v1(15, 100), false);
+        let mut outbox = outbox_v1((15, 100), 1_000, 2, false);
         assert!(offer_v1(&mut outbox, (1, 0, 0), 10, 10));
         assert!(!offer_v1(&mut outbox, (1, 1, 0), 10, 10));
         assert!(!offer_v1(&mut outbox, (1, 2, 0), 10, 10));
         assert_eq!(outbox.gap_v1((1, 2)), 1);
-        assert_eq!(next_v1(&mut outbox), Some(("RTS", Some((1, 2, 0)))));
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)))));
-        assert_eq!(next_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)))));
-        assert!(outbox.grant_v1((1, 1, 0)));
-        assert!(outbox.grant_v1((1, 2, 0)));
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some((1, 2, 0)))));
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some((1, 1, 0)))));
-        assert_eq!(outbox.settle_v1((1, 0, 0)), Some((10, 10)));
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 2, 0)), Some(0))));
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(1))));
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)), Some(2))));
+        assert_eq!(outbox.grant_v1(2), IdVerdictV1::Applied);
+        assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 2, 0)), Some(0))));
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 1, 0)), Some(2))));
+        assert_eq!(outbox.outcome_v1(1), IdVerdictV1::Applied);
         assert_eq!(outbox.gap_v1((1, 4)), 0);
         assert!(offer_v1(&mut outbox, (1, 3, 0), 5, 5));
         assert!(offer_v1(&mut outbox, (1, 4, 0), 5, 5));
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some((1, 4, 0)))));
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some((1, 3, 0)))));
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 4, 0)), Some(3))));
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 3, 0)), Some(4))));
     }
 
-    /// The FIFO hook blocks the line behind an RTS until its GRANT (its body goes next) or its
-    /// discard, with control frames waiting behind it, and promotes nothing.
+    /// The FIFO hook blocks the line behind an RTS until its GRANT, when its RECORD goes next,
+    /// or an outcome that drops its result; a REVOKE leaves the announced result in place, and
+    /// nothing is promoted.
     #[test]
-    fn the_fifo_hook_blocks_the_line_behind_an_rts_until_its_grant_or_its_discard() {
-        let mut outbox = OutboxV1::new_v1(SessionCreditV1::new_v1(0, 0), true);
+    fn the_fifo_hook_blocks_the_line_behind_an_rts() {
+        let mut outbox = outbox_v1((0, 0), 1_000, 2, true);
         assert!(!offer_v1(&mut outbox, (1, 0, 0), 1, 1));
         assert!(!offer_v1(&mut outbox, (1, 1, 0), 1, 1));
         outbox.push_frame_v1(None, version_ack_v1());
         assert_eq!(outbox.gap_v1((1, 1)), 0);
-        assert_eq!(next_v1(&mut outbox), Some(("RTS", Some((1, 0, 0)))));
-        assert_eq!(next_v1(&mut outbox), None);
-        assert!(outbox.grant_v1((1, 0, 0)));
-        assert_eq!(next_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)))));
-        assert_eq!(next_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)))));
-        assert_eq!(next_v1(&mut outbox), None);
-        assert_eq!(outbox.discard_v1(|queued| queued == (1, 1, 0)), 1);
-        assert_eq!(next_v1(&mut outbox), Some(("VERSION_ACK", None)));
-        assert_eq!(next_v1(&mut outbox), None);
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 0, 0)), Some(0))));
+        assert_eq!(send_v1(&mut outbox), None);
+        assert_eq!(outbox.grant_v1(0), IdVerdictV1::Applied);
+        assert_eq!(send_v1(&mut outbox), Some(("RECORD", Some((1, 0, 0)), Some(0))));
+        assert_eq!(send_v1(&mut outbox), Some(("RTS", Some((1, 1, 0)), Some(1))));
+        assert_eq!(send_v1(&mut outbox), None);
+        assert_eq!(outbox.discard_v1(|key| key == (1, 1, 0)), 0);
+        assert_eq!(send_v1(&mut outbox), None);
+        assert_eq!(outbox.outcome_v1(1), IdVerdictV1::Applied);
+        assert_eq!(send_v1(&mut outbox), Some(("VERSION_ACK", None, None)));
+        assert_eq!(send_v1(&mut outbox), None);
     }
 
     /// The platform tuple names every member and is the same at every call.
@@ -1713,9 +2216,9 @@ mod tests {
 
     /// Over a stream: HELLO_A carries the build, the platform tuple and the admission receipt;
     /// every LEASE the fences refuse is ignored; an accepted one with no VERSION is refused by
-    /// its worker, once; BYE ends the actor.
+    /// its worker, once; and a GRANT for a transmission never sent closes the session.
     #[test]
-    fn an_actor_admits_itself_and_ignores_every_lease_its_fences_refuse() {
+    fn an_actor_admits_itself_ignores_fenced_leases_and_closes_on_an_unknown_id() {
         let (mut actor_reader, mut to_actor) = std::io::pipe().unwrap();
         let (from_actor, mut actor_writer) = std::io::pipe().unwrap();
         let actor = std::thread::spawn(move || {
@@ -1741,6 +2244,7 @@ mod tests {
             accepted_build: build.clone(),
             credit_bytes: 1 << 20,
             decoded_credit_bytes: 1 << 20,
+            actor_limit_bytes: 1 << 24,
         });
         let Some(FrameHeaderV1::HelloA {
             build: actor_build,
@@ -1764,6 +2268,7 @@ mod tests {
                 epoch: epoch.into(),
                 command_sha256: "command".into(),
                 behavior_sha256: "behavior".into(),
+                lease_term_ms: 60_000,
             })
             .unwrap(),
         };
@@ -1795,8 +2300,17 @@ mod tests {
             ),
             "{refused:?}"
         );
-        send(FrameHeaderV1::Bye {});
-        assert_eq!(actor.join().unwrap(), Ok(()));
+        send(FrameHeaderV1::Grant {
+            batch: 5,
+            slot: 3,
+            generation: 0,
+            transmission: 0,
+        });
+        let ended = actor.join().unwrap();
+        assert!(
+            ended.as_ref().is_err_and(|error| error.contains("never sent")),
+            "{ended:?}"
+        );
         assert_eq!(next(), None, "nothing else was sent");
     }
 }
