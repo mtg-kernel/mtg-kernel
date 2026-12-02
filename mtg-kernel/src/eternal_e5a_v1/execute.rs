@@ -340,7 +340,10 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if crate::standard_cards_v1::try_gain_control(state, first, second_controller).is_err() {
                 return;
             }
-            crate::standard_cards_v1::gain_control(state, second, first_controller);
+            let Ok(()) = crate::standard_cards_v1::try_gain_control(state, second, first_controller)
+            else {
+                return;
+            };
         }
         E5aOpV1::SuplexDamageV1 => {
             let Some(object) = legal_permanent(ctx, state, 0, TargetSpec::Creature) else {

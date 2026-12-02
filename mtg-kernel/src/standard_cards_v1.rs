@@ -2909,8 +2909,9 @@ fn mana_value(state: &GameState, object: ObjectId) -> u16 {
 /// `player` gains control of `object` indefinitely (until it leaves the
 /// battlefield). It is summoning sick for its new controller, and leaves
 /// combat (506.4).
+#[cfg(test)]
 pub(crate) fn gain_control(state: &mut GameState, object: ObjectId, player: PlayerId) {
-    let _ = try_gain_control(state, object, player);
+    try_gain_control(state, object, player).expect("fixture control transfer fits the step bound");
 }
 
 pub(crate) fn try_gain_control(

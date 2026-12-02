@@ -24803,7 +24803,10 @@ fn execute_in_departure_scope_v1(
             event::propose_and_commit(state, event::ProposedEvent::tap(object));
         }
         EffectOp::GainControlOfTargetCreatureUntilEndOfTurn { target_index } => {
-            temporary_control_v1::gain_control(ctx, usize::from(*target_index), state);
+            let Ok(()) = temporary_control_v1::gain_control(ctx, usize::from(*target_index), state)
+            else {
+                return;
+            };
         }
         EffectOp::UntapObject { object } => {
             let object = ctx.resolve_object(*object);

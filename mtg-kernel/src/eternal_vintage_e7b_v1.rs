@@ -1586,10 +1586,15 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             event::propose_and_commit(state, ProposedEvent::mana_add(ctx.controller, vec![*color]));
         }
         E7bOpV1::GainControlOfTargetV1 => {
-            if let Some(artifact) = bound_target_in(ctx, state, 0, Zone::Battlefield) {
-                if crate::engine::object_has_type(state, artifact, CardType::Artifact) {
-                    crate::standard_cards_v1::gain_control(state, artifact, ctx.controller);
-                }
+            let Some(artifact) = bound_target_in(ctx, state, 0, Zone::Battlefield) else {
+                return;
+            };
+            if crate::engine::object_has_type(state, artifact, CardType::Artifact) {
+                let Ok(()) =
+                    crate::standard_cards_v1::try_gain_control(state, artifact, ctx.controller)
+                else {
+                    return;
+                };
             }
         }
         E7bOpV1::DackEmblemV1 => {
