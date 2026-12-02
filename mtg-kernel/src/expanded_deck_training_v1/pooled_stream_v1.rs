@@ -104,13 +104,94 @@ pub(crate) fn configured_v1() -> Option<&'static PooledConfigV1> {
     CONFIGURED.get()
 }
 
-/// The power-loss claim in force (§7.7): ext4 on Unix targets; elsewhere process-crash
-/// consistency only.
-pub(crate) fn power_loss_claim_v1() -> &'static str {
-    if cfg!(unix) {
-        "unix: directory entries synced through their parents (ext4 data mounts and the Linux guest)"
-    } else {
-        "process-crash consistency only: no portable directory sync on this target"
+/// The filesystem class of `path` (§7.7): on Linux, the type of the mount holding its nearest
+/// existing ancestor, from `/proc/self/mountinfo`; `unknown` elsewhere or when unreadable.
+pub(crate) fn filesystem_class_v1(path: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let existing = path
+            .ancestors()
+            .find_map(|ancestor| fs::canonicalize(ancestor).ok());
+        if let (Some(existing), Ok(table)) =
+            (existing, fs::read_to_string("/proc/self/mountinfo"))
+        {
+            if let Some(class) = filesystem_class_in_v1(&table, &existing) {
+                return class;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+    "unknown".into()
+}
+
+/// The filesystem type in a mountinfo `table` of the mount whose mount point is the longest one
+/// containing `path`. A later line at the same mount point shadows an earlier one.
+#[cfg(any(target_os = "linux", test))]
+fn filesystem_class_in_v1(table: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for line in table.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let Some(separator) = fields.iter().position(|field| *field == "-") else {
+            continue;
+        };
+        let (Some(mount_point), Some(class)) = (fields.get(4), fields.get(separator + 1)) else {
+            continue;
+        };
+        let mount_point = unescape_mountinfo_v1(mount_point);
+        let mount_point = Path::new(&mount_point);
+        if path.starts_with(mount_point) {
+            let depth = mount_point.components().count();
+            if best.as_ref().is_none_or(|(deepest, _)| depth >= *deepest) {
+                best = Some((depth, (*class).to_string()));
+            }
+        }
+    }
+    best.map(|(_, class)| class)
+}
+
+/// Undoes mountinfo's octal escapes (`\040` for a space, and so on).
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo_v1(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escape = bytes.get(index + 1..index + 4).filter(|digits| {
+            bytes[index] == b'\\' && digits.iter().all(|digit| (b'0'..=b'7').contains(digit))
+        });
+        match escape {
+            Some(digits) => {
+                out.push(
+                    digits
+                        .iter()
+                        .fold(0u8, |value, digit| value.wrapping_mul(8) + (digit - b'0')),
+                );
+                index += 4;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The power-loss claim in force (§7.7): survival through the durability boundary only on ext4
+/// under Linux (in the WSL guest, also assuming the host honors guest flushes); everywhere else,
+/// process-crash consistency only.
+pub(crate) fn power_loss_claim_v1(filesystem_class: &str) -> &'static str {
+    let guest = cfg!(target_os = "linux")
+        && fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft"));
+    match (cfg!(target_os = "linux") && filesystem_class == "ext4", guest) {
+        (true, false) => "power loss: every new entry synced through its parent, on ext4",
+        (true, true) => {
+            "power loss: every new entry synced through its parent, on ext4 in the WSL guest, \
+             assuming the host honors guest flushes (untested)"
+        }
+        (false, _) => "process-crash consistency only",
     }
 }
 
@@ -126,6 +207,8 @@ pub(crate) fn configure_v1(
         transport_path.is_absolute(),
         "--pooled-stream-v1 needs an absolute transport path",
     )?;
+    // Absolute, so the journal-outside-the-store check below compares like with like.
+    let run_output_root = &std::path::absolute(run_output_root).map_err(err)?;
     let bytes =
         fs::read(transport_path).map_err(|e| format!("{}: {e}", transport_path.display()))?;
     let transport: TransportFileV1 = serde_json::from_slice(&bytes).map_err(err)?;
@@ -141,11 +224,14 @@ pub(crate) fn configure_v1(
         !transport.journal_directory.starts_with(run_output_root),
         "the pooled journal must lie outside the run store",
     )?;
-    fs::create_dir_all(&transport.journal_directory).map_err(err)?;
+    // Every new level synced through its parent (§7.5 item 4), before the journal's own entry.
+    super::pooled_commit_v1::create_durable_directories_v1(&transport.journal_directory)?;
     let path = transport.journal_directory.join("pooled-journal.jsonl");
+    let filesystem_class = filesystem_class_v1(run_output_root);
     let receipt = json!({
         "option": "--pooled-stream-v1", "transport_sha256": hex(&Sha256::digest(&bytes)),
-        "transport": transport, "build": build, "power_loss_claim": power_loss_claim_v1(),
+        "transport": transport, "build": build, "filesystem_class": filesystem_class,
+        "power_loss_claim": power_loss_claim_v1(&filesystem_class),
         "run_output_root": run_output_root,
     });
     let journal = if path.exists() {
@@ -175,4 +261,57 @@ pub(crate) fn batch_of_collect_dir_v1(collect: &Path) -> u64 {
         .and_then(|name| name.to_str())
         .and_then(|name| name.parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_filesystem_class_is_the_deepest_mount_holding_the_path() {
+        let table = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+30 22 0:26 / /srv rw,relatime shared:2 - xfs /dev/sdb1 rw
+31 30 0:27 / /srv/work rw,relatime shared:3 - ext4 /dev/sdc1 rw
+32 22 0:28 / /mnt/with\\040space rw - tmpfs tmpfs rw
+33 31 0:29 / /srv/work rw,relatime shared:4 - btrfs /dev/sdd1 rw
+";
+        let class = |path: &str| filesystem_class_in_v1(table, Path::new(path));
+        assert_eq!(class("/home/run").as_deref(), Some("ext4"));
+        assert_eq!(class("/srv/other").as_deref(), Some("xfs"));
+        assert_eq!(
+            class("/srv/work/run").as_deref(),
+            Some("btrfs"),
+            "a later mount shadows"
+        );
+        assert_eq!(
+            class("/srv/workshop").as_deref(),
+            Some("xfs"),
+            "whole components only"
+        );
+        assert_eq!(class("/mnt/with space/run").as_deref(), Some("tmpfs"));
+        assert_eq!(filesystem_class_in_v1("", Path::new("/x")), None);
+    }
+
+    #[test]
+    fn power_loss_is_claimed_only_on_linux_ext4() {
+        assert_eq!(power_loss_claim_v1("xfs"), "process-crash consistency only");
+        assert_eq!(
+            power_loss_claim_v1("unknown"),
+            "process-crash consistency only"
+        );
+        assert_eq!(
+            power_loss_claim_v1("ext4").starts_with("power loss"),
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[test]
+    fn a_collect_directory_names_its_batch() {
+        assert_eq!(
+            batch_of_collect_dir_v1(Path::new("/run/iterations/000017/attempt-000000/collect")),
+            17
+        );
+        assert_eq!(batch_of_collect_dir_v1(Path::new("/tmp/collect")), 0);
+    }
 }
