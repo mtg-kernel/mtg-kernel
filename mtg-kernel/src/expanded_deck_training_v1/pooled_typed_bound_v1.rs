@@ -772,10 +772,18 @@ mod tests {
             .filter(|r| r["decisions_heap"].as_u64() > r["decisions_share"].as_u64())
             .collect();
         let mut by_ratio = records.clone();
-        by_ratio.sort_by(|a, b| b["ratio"].as_f64().partial_cmp(&a["ratio"].as_f64()).unwrap());
+        by_ratio.sort_by(|a, b| {
+            b["ratio"]
+                .as_f64()
+                .partial_cmp(&a["ratio"].as_f64())
+                .unwrap()
+        });
         let mut by_size = records.clone();
         by_size.sort_by_key(|r| std::cmp::Reverse(r["decoded"].as_u64()));
-        let ratios: Vec<f64> = by_ratio.iter().map(|r| r["ratio"].as_f64().unwrap()).collect();
+        let ratios: Vec<f64> = by_ratio
+            .iter()
+            .map(|r| r["ratio"].as_f64().unwrap())
+            .collect();
         let quantile = |q: f64| ratios[((ratios.len() as f64 - 1.0) * (1.0 - q)) as usize];
         let summary = serde_json::json!({
             "members": members, "distinct": records.len(),
@@ -789,7 +797,10 @@ mod tests {
             "wall_s": started.elapsed().as_secs_f64(), "workers": workers,
         });
         println!("{}", serde_json::to_string_pretty(&summary).unwrap());
-        assert!(under.is_empty(), "the scan's decisions share is below their heap");
+        assert!(
+            under.is_empty(),
+            "the scan's decisions share is below their heap"
+        );
     }
 
     /// A sealed record's opened bytes count, and a record above F times its decoded length is
