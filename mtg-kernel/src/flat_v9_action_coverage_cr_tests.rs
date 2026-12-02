@@ -1141,7 +1141,10 @@ fn flat_v9_cr_r2_face_down_target_encodes_for_the_non_looker() {
 /// Its own record of object 25 is face down, looked at only by its
 /// controller P0, and entered the battlefield from the library (manifest
 /// dread), among the two declared attackers. That is the shape
-/// `manifest_attacker_v1` plays.
+/// `manifest_attacker_v1` plays. The source member is committed byte for
+/// byte beside the extract (`r3_capture_u58_j70_s0.source.json`, round 7):
+/// its SHA-256 is the one the extract records, and every extracted field
+/// derives from it.
 #[test]
 fn flat_v9_cr_r3_capture_has_attacker_25_face_down() {
     let path = concat!(
@@ -1150,6 +1153,72 @@ fn flat_v9_cr_r3_capture_has_attacker_25_face_down() {
     );
     let extract: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let capture = &extract["capture"];
+    let source_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../data/flat_policy_v9/r3_capture_u58_j70_s0.source.json"
+    );
+    let raw = std::fs::read(source_path).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&raw));
+    assert_eq!(
+        digest,
+        "2b1e82e99e1eeab1c21d889288dabb760bb19d4077f3bbc445ac6f982243ea9a"
+    );
+    assert_eq!(
+        extract["source"],
+        serde_json::json!({
+            "archive": "r3-attacker-history.tar",
+            "member": "diagnostic-replays/invalid-blocker.capture.json",
+            "sha256": digest,
+        })
+    );
+    let source: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let copied = [
+        "schema",
+        "stage",
+        "decision_kind",
+        "actor",
+        "policy_step",
+        "environment_revision",
+        "physical_decision_id",
+        "turn",
+        "step",
+        "detail",
+        "origin_debug",
+    ];
+    let mut keys: Vec<&str> = capture
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    let mut wanted: Vec<&str> = copied.iter().copied().chain(["candidates"]).collect();
+    wanted.sort_unstable();
+    assert_eq!(keys, wanted);
+    for key in copied {
+        assert_eq!(capture[key], source[key], "{key}");
+    }
+    let semantics: Vec<_> = source["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["semantic"].clone())
+        .collect();
+    assert_eq!(capture["candidates"], serde_json::Value::Array(semantics));
+    let history = &source["flat_v9_refusal_detail_v1"]["detail"]["r3_history"];
+    assert_eq!(extract["attacker"], history["object"]);
+    assert_eq!(extract["combat"], history["combat"]);
+    let events: Vec<_> = history["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event.as_str().unwrap().contains("ObjectId(25)"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        extract["attacker_history"],
+        serde_json::Value::Array(events)
+    );
     assert_eq!(extract["key"], "u58/j70/s0");
     assert_eq!(capture["policy_step"], 843);
     assert_eq!(capture["actor"], 1);
@@ -1548,7 +1617,7 @@ fn face_down_record_on_top_v1(run: &RunV1, manifested: ObjectId) -> crate::state
 /// before the crew ability resolves; the ability still resolves from its
 /// own record (CR 113.7a).
 fn swift_crew_manifest_v1(actor: PlayerId, card: &str, remove: bool) -> RunV1 {
-    swift_crew_manifest_in_v1(actor, card, remove, false)
+    swift_crew_manifest_in_v1(actor, card, remove, None)
 }
 
 /// Final review, finding 1: `swift_crew_manifest_v1`'s line, with the actor
@@ -1557,10 +1626,24 @@ fn swift_crew_manifest_v1(actor: PlayerId, card: &str, remove: bool) -> RunV1 {
 /// is the manifest) and counters it. While the trigger waits, the looker's
 /// decisions carry the stack-target edge to the manifest's existing row.
 fn swift_crew_tidebinder_v1(actor: PlayerId, card: &str) -> RunV1 {
-    swift_crew_manifest_in_v1(actor, card, false, true)
+    swift_crew_manifest_in_v1(actor, card, false, Some(actor))
 }
 
-fn swift_crew_manifest_in_v1(actor: PlayerId, card: &str, remove: bool, tidebinder: bool) -> RunV1 {
+/// Round 7, finding 1 (the looker's side): `swift_crew_manifest_v1`'s line,
+/// with the opponent, the looker, answering its own crew ability with
+/// Tishana's Tidebinder, so the looker holds the trigger's target menu.
+fn swift_crew_looker_tidebinder_v1(actor: PlayerId, card: &str) -> RunV1 {
+    swift_crew_manifest_in_v1(actor, card, false, Some(actor.opponent()))
+}
+
+/// `tidebinder`: the seat that answers the crew ability with Tishana's
+/// Tidebinder, if any.
+fn swift_crew_manifest_in_v1(
+    actor: PlayerId,
+    card: &str,
+    remove: bool,
+    tidebinder: Option<PlayerId>,
+) -> RunV1 {
     let opponent = actor.opponent();
     let (mut state, manifested) = manifested_state_v1(actor, card);
     let oculus = oculus_v1(&state, opponent);
@@ -1570,15 +1653,16 @@ fn swift_crew_manifest_in_v1(actor: PlayerId, card: &str, remove: bool, tidebind
         add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
         put(&mut state, actor, "Boseiju, Who Endures", Zone::Hand)
     });
-    let tidebinder = tidebinder.then(|| {
-        add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
-        put(&mut state, actor, "Tishana's Tidebinder", Zone::Hand)
-    });
-    let name = match (remove, tidebinder.is_some()) {
+    let name = match (remove, tidebinder) {
         (true, _) => "cr-r-swift-crew-removed",
-        (false, true) => "cr-r-swift-crew-tidebinder",
-        (false, false) => "cr-r-swift-crew",
+        (false, Some(holder)) if holder == actor => "cr-r-swift-crew-tidebinder",
+        (false, Some(_)) => "cr-r-swift-crew-looker-tidebinder",
+        (false, None) => "cr-r-swift-crew",
     };
+    let tidebinder = tidebinder.map(|holder| {
+        add_mana_v1(&mut state, holder, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+        put(&mut state, holder, "Tishana's Tidebinder", Zone::Hand)
+    });
     let mut run = RunV1::new(manifest_label_v1(name, card, actor), actor, state);
     let crew = crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX;
     run.pass_until("Swift Reconfiguration on offer", |menu| {
@@ -2055,6 +2139,58 @@ fn flat_v9_cr_r_looker_views_of_a_manifest_encode() {
     );
 }
 
+/// Round 7, finding 1 (the looker's side): the looker answers its own crew
+/// ability with Tishana's Tidebinder and holds the trigger's target menu.
+/// The menu's StackItem row names the crew record's public source, the
+/// face-down sentinel, while the looker's row of that source carries the
+/// card it looked at, so FlatV9 refuses the menu with the scorer's
+/// `InvalidReference` (base refuses every S menu), as the Python reference
+/// must. Every other decision encodes, the non-looker's never carrying the
+/// card.
+#[test]
+fn flat_v9_cr_r_looker_targeting_its_own_crew_refuses() {
+    let runs: Vec<_> = SEATS
+        .into_iter()
+        .map(|actor| swift_crew_looker_tidebinder_v1(actor, "Lightning Bolt"))
+        .collect();
+    assert_renumbering_invariant_v1(&runs);
+    for run in &runs {
+        eprintln!("{}", run.text());
+        assert_face_down_record_v1(run, "Lightning Bolt");
+        let refused: Vec<_> = run
+            .visits
+            .iter()
+            .filter(|visit| visit.outcome != OutcomeV1::Encodes)
+            .collect();
+        let [visit] = refused.as_slice() else {
+            panic!("one refusal, the looker's target menu\n{}", run.text());
+        };
+        assert_eq!(
+            (visit.seat, visit.outcome),
+            (
+                "opponent",
+                OutcomeV1::Refuses(FlatDecisionErrorV2::InvalidReference)
+            ),
+            "{}",
+            run.text()
+        );
+        let export = visit.export.as_ref().expect("a refusal exports");
+        assert!(
+            export["legal_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|action| action["semantic"]["target"]["target_kind"] == "stack_item"),
+            "the looker's StackItem target menu: {}",
+            export["menu"]
+        );
+        assert!(
+            !export["observation"].is_null(),
+            "the Python reference reads it"
+        );
+    }
+}
+
 // ---- IR: an inherited copy target whose controller changed (key u66/j12/s0) -------
 
 /// Gives `actor` Dack Fayden's emblem through a real -6 at its main phase in
@@ -2462,6 +2598,110 @@ fn flat_v9_cr_ir_outstanding_old_controller_stays_a_base_success() {
 
 // ---- P: face-down knowledge (B42) ---------------------------------------------------
 
+/// Round 7, finding 2: Nadu, Winged Wisdom grants its targeting trigger to
+/// `actor`'s face-down manifest, which `actor` looked at (manifest dread on
+/// the opponent's upkeep makes `actor` its controller). The opponent's
+/// Lightning Bolt at the manifest, cast in a copy of the game before Nadu
+/// enters, is the targeting that queues Nadu's trigger with the face-down
+/// manifest as its source, beside the nine Guide of Souls triggers of a
+/// batch of Elvish Mystics: a group of ten, above the seven-trigger cap,
+/// which a Cube (limited40) session orders one occurrence at a time. The
+/// row of Nadu's trigger names the manifest, whose card `actor` knows:
+/// native's ordinary action object carries that card (B41), as the
+/// looker's object row and canonical form do (B42).
+pub(super) fn staged_granted_manifest_source_v1(actor: PlayerId) -> FastActorSessionV1 {
+    let opponent = actor.opponent();
+    let (mut state, manifested) = manifested_state_v1(opponent, "Lightning Bolt");
+    assert_eq!(state.objects.get(manifested).controller, actor);
+    let mut cast = state.clone();
+    let bolt = put(&mut cast, opponent, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut cast, opponent, &[(ManaColor::R, 1)]);
+    let mut setup = RunV1::new(
+        label_v1("p-staged-granted-manifest-source-setup", actor),
+        actor,
+        cast,
+    );
+    setup.pass_until("Lightning Bolt on offer", |menu| {
+        menu.iter().any(cast_v1(bolt))
+    });
+    setup.take("cast Lightning Bolt", cast_v1(bolt));
+    setup.take("target the manifest", object_target_v1(manifested));
+    let item = setup
+        .state()
+        .stack
+        .iter()
+        .find(|item| item.source == bolt)
+        .cloned()
+        .unwrap_or_else(|| panic!("the Bolt waits on the stack\n{}", setup.text()));
+    assert_eq!(item.targets, [crate::state::Target::Object(manifested)]);
+    put(&mut state, actor, "Nadu, Winged Wisdom", Zone::Battlefield);
+    put(&mut state, actor, "Guide of Souls", Zone::Battlefield);
+    let mystics: Vec<_> = (0..9)
+        .map(|_| put(&mut state, actor, "Elvish Mystic", Zone::Hand))
+        .collect();
+    state.engine.event_log.clear();
+    propose_and_commit_batch(
+        &mut state,
+        mystics
+            .iter()
+            .map(|&mystic| ProposedEvent::zone_change(mystic, Zone::Battlefield))
+            .collect(),
+    );
+    let triggers = crate::trigger::collect_and_process(&mut state);
+    assert_eq!(triggers.len(), 9);
+    state.engine.pending_triggers.extend(triggers);
+    crate::eternal_cube_c9b_v1::note_targeting(&mut state, &item);
+    let pending = &state.engine.pending_triggers;
+    assert_eq!(pending.len(), 10, "Nadu's trigger joined the group");
+    assert_eq!(pending[9].source, manifested);
+    assert_eq!(pending[9].controller, actor);
+    assert!(state.objects.get(manifested).v4.face_down_v1.is_some());
+    state.engine.event_log.clear();
+    let session = FastActorSessionV1::from_cube_v1_limited40_fixture_state(state);
+    assert_eq!(
+        player_of_v1(decision_v1(&session).acting_player),
+        actor,
+        "the trigger's controller orders the group"
+    );
+    let menu = session.diagnostic_current_action_semantics().unwrap();
+    assert!(
+        menu.len() == 10
+            && menu
+                .iter()
+                .all(|row| matches!(row, ActionSemanticV1::ChooseTriggerOrderNext { .. })),
+        "{menu:#?}"
+    );
+    session
+}
+
+/// Round 7, finding 2: the staged order whose group holds Nadu's trigger
+/// from the actor's face-down manifest encodes for its looker, with B21, and
+/// the row of that trigger carries the card the looker knows, never the
+/// face-down sentinel.
+#[test]
+fn flat_v9_cr_p_staged_granted_manifest_source_encodes() {
+    let bolt = crate::card_def::card_id_by_name("Lightning Bolt").unwrap();
+    let sentinel = crate::card_def::card_id_by_name("Face-down creature").unwrap();
+    for actor in SEATS {
+        let label = label_v1("p-staged-granted-manifest-source", actor);
+        let session = staged_granted_manifest_source_v1(actor);
+        assert_encodes_v1(&label, &session);
+        let (tensor, _) = encode_v1(&session).unwrap();
+        assert!(
+            tensor.action_ref_card_ids.contains(&(i64::from(bolt) + 1)),
+            "{label}: {:?}",
+            tensor.action_ref_card_ids
+        );
+        assert!(
+            !tensor
+                .action_ref_card_ids
+                .contains(&(i64::from(sentinel) + 1)),
+            "{label}: {:?}",
+            tensor.action_ref_card_ids
+        );
+    }
+}
+
 /// The face-down grants of a visit's exported observation.
 fn grants_v1(visit: &VisitV1) -> Vec<serde_json::Value> {
     visit
@@ -2669,6 +2909,7 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
         swift_crew_tidebinder_v1(actor, "Lightning Bolt"),
         flash_image_manifest_v1(actor, "Lightning Bolt"),
         flash_metamorph_manifest_v1(actor, "Lightning Bolt"),
+        swift_crew_looker_tidebinder_v1(actor, "Lightning Bolt"),
         dack_chain_lightning_v1(actor, "Myr Enforcer", true),
         dack_chain_lightning_v1(actor, "Gingerbrute Token", false),
         dack_oculus_v1(actor, true),

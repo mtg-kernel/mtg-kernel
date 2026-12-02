@@ -2649,6 +2649,10 @@ fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
             label_v1("p-staged-hidden-stack-target", actor),
             staged_hidden_sources_above_a_stack_target_v1(actor),
         ),
+        (
+            label_v1("p-staged-granted-manifest-source", actor),
+            cr::staged_granted_manifest_source_v1(actor),
+        ),
     ]
 }
 
@@ -4234,8 +4238,10 @@ fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
 /// (`substeps`: a partially selected trigger order or a combat inclusion
 /// prefix, empty at its first substep), `substep_index` and `menu_sha256_v1`
 /// of its menu. A London pregame visit (`pregame`, the recorder's) is
-/// counted and not rebuilt: B21's rebuild path does not carry the London
-/// manager, and a pregame decision is never one only FlatV9 admits.
+/// counted and not rebuilt, once its state is a London pregame decision and
+/// its substep index is the number of its earlier answers: B21's rebuild
+/// path does not carry the London manager, and a pregame decision is never
+/// one only FlatV9 admits.
 ///
 /// Each other visit is rebuilt from its state through B21's rebuild path with its
 /// record's session settings, and its substeps are replayed within one
@@ -4430,6 +4436,17 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
                 continue;
             }
             if pregame {
+                // Not rebuilt, so its recorded substep index is checked here,
+                // before it is counted (round 7): the recorder writes the
+                // number of answers given earlier within its physical
+                // decision.
+                if usize::try_from(recorded_substep).ok() != Some(substeps.len()) {
+                    report.failures.push(format!(
+                        "{at}: pregame substep index {recorded_substep} after {} answers",
+                        substeps.len()
+                    ));
+                    continue;
+                }
                 report.pregame += 1;
                 continue;
             }
@@ -4851,6 +4868,61 @@ fn flat_v9_b21_reader_checks_the_pregame_flag() {
             "{name}: {:?}",
             report.failures
         );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Round 7 (both reviews): a genuine London pregame visit, the first
+/// decision of the T13 panel's session, reads back as pregame with no
+/// failure, and the same visit with another substep index fails before it
+/// is counted.
+#[test]
+fn flat_v9_b21_reader_counts_a_london_pregame_visit() {
+    let root = std::env::temp_dir().join(format!(
+        "mtg-kernel-flat-v9-b21-london-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let kind = crate::flat_policy_v6::recorder_v1::SESSION_T13_V1;
+    let session = recorded_template_v1(kind).unwrap();
+    assert!(matches!(
+        crate::rl_session::pauper_london_v1::london_pregame_view_v1(session.game_state()),
+        Ok(Some(_))
+    ));
+    let mut genuine = recorded_visit_v1(&session, 0, &[], None);
+    genuine["pregame"] = true.into();
+    let mut moved = genuine.clone();
+    moved["substep_index"] = (genuine["substep_index"].as_u64().unwrap() + 1).into();
+    for (name, visit, pregame, wanted) in [
+        ("genuine", &genuine, 1, None),
+        ("moved", &moved, 0, Some("pregame substep index")),
+    ] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = recorded_record_v1("london", kind, std::slice::from_ref(visit));
+        std::fs::write(
+            dir.join("record.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let report = read_recorded_states_v1(&dir);
+        assert_eq!(
+            (report.visits, report.pregame),
+            (1, pregame),
+            "{name}: {:?}",
+            report.failures
+        );
+        match wanted {
+            None => assert_eq!(report.failures, Vec::<String>::new(), "{name}"),
+            Some(wanted) => assert!(
+                report
+                    .failures
+                    .iter()
+                    .any(|failure| failure.contains(wanted)),
+                "{name}: {:?}",
+                report.failures
+            ),
+        }
     }
     let _ = std::fs::remove_dir_all(&root);
 }
