@@ -14,6 +14,7 @@ from fixtures import legal_actions
 from mtg_kernel_rl import features_v10 as v10, features_v12 as v12, features_v13 as v13
 from test_features_v10 import TENSORS, in_game, pregame
 from test_features_v12 import with_extension
+from test_features_v12_action_coverage import RECORDED_SCHEMA
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -120,6 +121,31 @@ class SuccessorTests(unittest.TestCase):
         action["semantic"]["source"] = borrowed
         with self.assertRaisesRegex(v13.FeatureSchemaError, "exact prefix or occurrence"):
             v13.encode_decision(observation, actions)
+
+    def test_staged_hidden_sources_above_a_stack_target_match_native_and_v12(self):
+        path = os.environ.get("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT")
+        if not path:
+            self.skipTest("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT is not set")
+        fixture = json.loads(Path(path).read_text())
+        if fixture["schema"] == RECORDED_SCHEMA:
+            self.skipTest("the recorded-state export holds no fixture cases")
+        for seat in ("p0", "p1"):
+            run = f"p-staged-hidden-stack-target-{seat}"
+            cases = [case for case in fixture["encoded"] if case["label"].split("/", 1)[0] == run]
+            self.assertTrue(cases, run)
+            for case in cases:
+                observation, actions = case["observation"], case["legal_actions"]
+                encoded = v13.encode_decision(observation, actions)
+                in_v12 = v12.encode_decision(observation, actions)
+                for name in (*TENSORS, "pairing_node_indices"):
+                    with self.subTest(case=case["label"], tensor=name):
+                        actual = getattr(encoded, name)
+                        native = torch.tensor(case["tensor"][name], dtype=actual.dtype)
+                        prior = getattr(in_v12, name)
+                        self.assertEqual(actual.shape, prior.shape)
+                        self.assertEqual(actual.dtype, prior.dtype)
+                        self.assertEqual(actual.numpy().tobytes(), native.numpy().tobytes())
+                        self.assertEqual(actual.numpy().tobytes(), prior.numpy().tobytes())
 
     def test_known_library_source_requires_exact_occurrence_and_live_known_row(self):
         obs, actions = staged(8, [])

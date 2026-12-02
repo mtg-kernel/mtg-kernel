@@ -40,11 +40,13 @@ FlatV8 observation bit for bit.
 """
 from __future__ import annotations
 
-import contextlib
 import copy
 import hashlib
 import json
 from dataclasses import dataclass, replace
+from functools import cache
+from pathlib import Path
+from types import FunctionType
 from typing import Any
 
 import torch
@@ -717,14 +719,14 @@ def _encode_unstaged_nodes(observation: dict[str, Any], legal_actions: list[dict
     rows, state = columns(raw, extension)
     admission = replace(_admission(raw, extension, legal_actions), inherited_rewrite=controller is not None)
     relaxed = sanitize_observation(raw, extension.get("departed_hideaway_links"))
-    menu, grants = _legacy_action_menu(legal_actions)
+    public_menu, grants = _legacy_action_menu(legal_actions)
     # B42: every reference to a granted incarnation carries the real card, in
     # the observation and the menu alike, as the native private key gives a
     # looker's rows, tokens and canonical forms.
     relaxed = _with_granted_cards(relaxed, face_down)
-    menu = _with_granted_cards(menu, face_down)
-    with _inherited_target_resolution():
-        encoded, registry, base, nodes = _encode_flat_v8(relaxed, raw, extension, menu, admission)
+    menu = _with_granted_cards(public_menu, face_down)
+    encoded, registry, base, nodes = _encode_flat_v8(
+        relaxed, raw, extension, menu, admission, public_menu, face_down)
     objects = encoded.object_features
     extra = torch.zeros((objects.shape[0], OBJECT_EXTRA_DIM), dtype=torch.float32)
     if rows and base is None:
@@ -943,6 +945,15 @@ CARD_REF_KEYS = frozenset({"arena_id", "card_db_id", "owner", "controller", "zon
 public reference shows (pinned by the Rust fixture)."""
 
 
+@cache
+def _cube_card_count() -> int:
+    # build.rs concatenates these catalogs for eternal-fixtures and gives
+    # each card its zero-based index in the resulting CARD_DEFS array.
+    data = Path(__file__).resolve().parents[2] / "data"
+    catalogs = ("cards_v1.json", "standard/magezero_v1/cards_v1.json", "eternal_v1/cards_v1.json")
+    return sum(len(json.loads((data / path).read_text(encoding="utf-8"))["cards"]) for path in catalogs)
+
+
 def _validate_face_down_grants(observation: dict[str, Any], grants: Any) -> None:
     """B42: the native actor-specific grant is the authority (looker bits are
     never cleared), so Python checks only its binding: each grant names the
@@ -956,7 +967,7 @@ def _validate_face_down_grants(observation: dict[str, Any], grants: Any) -> None
     seen: list[dict[str, Any]] = []
     for grant in grants:
         if (not isinstance(grant, dict) or set(grant) != {"object", "card_db_id", "card_name"}
-                or type(grant["card_db_id"]) is not int or not 0 <= grant["card_db_id"] <= frozen_v4.U16
+                or type(grant["card_db_id"]) is not int or not 0 <= grant["card_db_id"] < _cube_card_count()
                 or grant["card_db_id"] in FACE_DOWN_SENTINEL_IDS or not isinstance(grant["card_name"], str)):
             raise FeatureSchemaError("a face-down grant names its object and a real card")
         _validate_card_ref(grant["object"], ("known_face_down_cards", "object"))
@@ -1041,28 +1052,26 @@ def _with_granted_cards(value: Any, pairs: list[tuple[dict[str, Any], int]]) -> 
     return walk(value)
 
 
-@contextlib.contextmanager
-def _inherited_target_resolution():
+class _InheritedTargetRegistry(frozen_v4._NodeRegistry):
     """B44 (h): an inherited copy target whose exact reference, controller
     included, is a historical record's source resolves through that record's
     own row (``resolve_historical_source_v7``), as Rust's exact lookup does
     (``flat_policy_v2.rs`` ``resolve_reference``). The record's row differs
     from the live one only when the controller does."""
-    frozen = frozen_v4._NodeRegistry.resolve_context_ref_node
-
-    def resolve(self: Any, ref: dict[str, Any], group: str, order: int, source_kind: str,
-                path: tuple[str, ...]) -> int:
+    def resolve_context_ref_node(self, ref: dict[str, Any], group: str, order: int, source_kind: str,
+                                 path: tuple[str, ...]) -> int:
         if path == ("pending_spell_copy", "inherited_target", "object"):
             node = self._historical_source_nodes_v7.get(frozen_v4._historical_source_key_v7(ref))
             if node is not None:
                 return node
-        return frozen(self, ref, group, order, source_kind, path)
+        return super().resolve_context_ref_node(ref, group, order, source_kind, path)
 
-    frozen_v4._NodeRegistry.resolve_context_ref_node = resolve
-    try:
-        yield
-    finally:
-        frozen_v4._NodeRegistry.resolve_context_ref_node = frozen
+
+# V7's frozen object builder constructs its registry internally. Give the
+# V12 variant its own constructor binding, with a fresh registry on each call.
+_objects_with_inherited_target = FunctionType(
+    frozen_v4._objects.__code__, {**frozen_v4._objects.__globals__, "_NodeRegistry": _InheritedTargetRegistry},
+)
 
 
 # -- R1: departed hideaway links (C/R addendum v3 B40) -----------------------------
@@ -1714,7 +1723,8 @@ def _validate_legal_actions_v12(actions: Any, actor: str) -> list[str]:
 
 
 def _validate_decision_contract_v12(observation: dict[str, Any], actions: list[dict[str, Any]],
-                                    admission: _AdmissionV12) -> list[str]:
+                                    admission: _AdmissionV12, raw: dict[str, Any],
+                                    public_actions: list[dict[str, Any]]) -> list[str]:
     """B27: features_v7.py's ``validate_decision_contract``; for a marked
     decision, the B25 binding replaces the pending-effect menu check."""
     actor = observation["acting_player"]
@@ -1740,11 +1750,13 @@ def _validate_decision_contract_v12(observation: dict[str, Any], actions: list[d
         # check (B27); an option step's rows carry the donor.
         if admission.marker is not None:
             raise FeatureSchemaError("a copy-entry decision carries no interposed marker")
-        _validate_copy_entry_menu(observation, actions, admission.copy_entry)
+        # Rust exports the marker, its candidates and their legal actions as
+        # public references. Check the evidence before applying private ids.
+        _validate_copy_entry_menu(raw, public_actions, admission.copy_entry)
         if admission.copy_entry["step"] == "option":
             kinds = ["copy_option"] * len(kinds)
     elif admission.marker is not None:
-        _validate_interposed_menu(observation, actions, admission.marker)
+        _validate_interposed_menu(raw, public_actions, admission.marker)
     else:
         frozen_v4._validate_pending_effect_legal_actions(observation, actions)
     _validate_policy_surface_v12(observation, actions)
@@ -1922,7 +1934,8 @@ def _historical_target_ordinals(observation: dict[str, Any], registry: Any, rows
 
 
 def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[str, Any],
-                    actions: list[dict[str, Any]], admission: _AdmissionV12) -> tuple[Any, Any]:
+                    actions: list[dict[str, Any]], admission: _AdmissionV12, public_actions: list[dict[str, Any]],
+                    face_down: list[tuple[dict[str, Any], int]]) -> tuple[Any, Any]:
     """features_v10.py's in-game path (features_v7.py's encoder) with V12's
     validator, contract and rows. Returns the FlatV7 decision and its node
     registry."""
@@ -1933,15 +1946,19 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
     _validate_observation_semantics_v12(base, admission)
     if base["schema_version"] != 6:
         raise FeatureSchemaError("observation schema mismatch")
-    kinds = _validate_decision_contract_v12(base, actions, admission)
+    kinds = _validate_decision_contract_v12(base, actions, admission, raw, public_actions)
     hidden = _pending_trigger_records_v12(base)
     actor = base["acting_player"]
     # The producer's records, pending triggers included, enter the state hash
     # (policy_observation_v7.rs); their rows follow every frozen row.
     state = frozen_v4._state_features(base)
     stripped = _without_pending_trigger_records(base)
+    pending_copy = stripped["projection"]["engine_context"]["pending_spell_copy"]
+    objects = frozen_v4._objects
+    if pending_copy is not None and pending_copy["inherited_target"]["target_kind"] == "object":
+        objects = _objects_with_inherited_target
     registry, object_rows, object_tokens, object_groups, object_node_ids, edge_rows, edge_sources, edge_targets = (
-        frozen_v4._objects(stripped))
+        objects(stripped))
     tables = {"rows": object_rows, "tokens": object_tokens, "groups": object_groups, "node_ids": object_node_ids,
               "edge_rows": edge_rows, "edge_sources": edge_sources, "edge_targets": edge_targets}
     if admission.stack_targets:
@@ -1957,8 +1974,8 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
                    - int(ext.get("pending_ward_payment") is not None))
         new_edges, new_nodes = [], []
         for offset, (position, source) in enumerate(hidden.items()):
-            # One unlinked row per record, even for one incarnation
-            # (features_v13.py, _encode_pending_trigger_nodes).
+            # One unlinked row per record, even for one incarnation, in
+            # historical record order, as Rust appends them.
             row, token = frozen_v4._card_public_features(
                 frozen_v4._blank_public_from_ref(source, "pending"), actor, ordinal_base + position, "pending",
             )
@@ -2014,7 +2031,7 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
     # The V9 additions follow every FlatV8 edge: stack-item targets (S),
     # life Ward (W), then legend members (L), as the Rust V9 tensorizer
     # appends them (flat_policy_v6/additions_v1.rs).
-    stack_edges, v9_rows = _stack_target_edges(base, _stack_targets(raw), registry, rule_h, tables)
+    stack_edges, v9_rows = _stack_target_edges(raw, registry, rule_h, face_down)
     additions = (stack_edges + _ward_life_edges(base, extension.get("ward_life_payments"), rule_h)
                  + _legend_edges(base, admission, registry))
     for row, source, target in additions:
@@ -2073,7 +2090,8 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
 
 
 def _encode_flat_v8(relaxed: dict[str, Any], raw: dict[str, Any], extension: dict[str, Any],
-                    actions: list[dict[str, Any]], admission: _AdmissionV12,
+                    actions: list[dict[str, Any]], admission: _AdmissionV12, public_actions: list[dict[str, Any]],
+                    face_down: list[tuple[dict[str, Any], int]],
                     ) -> tuple[Any, Any, dict[str, Any] | None, _NodesV12]:
     """features_v11.py's encoder (FlatV8) over V12's in-game path. Returns
     the decision, the node registry, the V4 observation (None for a pregame
@@ -2084,7 +2102,7 @@ def _encode_flat_v8(relaxed: dict[str, Any], raw: dict[str, Any], extension: dic
         if admission != _AdmissionV12():
             raise FeatureSchemaError("a pregame decision carries no FlatV9 action coverage")
         return predecessor.encode_decision(relaxed, actions), None, None, _NodesV12(trigger={}, remap={})
-    encoded, registry, nodes = _encode_in_game(base, raw, extension, actions, admission)
+    encoded, registry, nodes = _encode_in_game(base, raw, extension, actions, admission, public_actions, face_down)
     bits = torch.tensor(predecessor.include_bits(actions), dtype=torch.float32).reshape(-1, 1)
     if bits.shape[0] != encoded.action_features.shape[0]:
         raise FeatureSchemaError("one include bit per action row")
@@ -2361,24 +2379,28 @@ def _stack_target_row(action: dict[str, Any], actor: str, registry: Any, base: d
     return _hashed_row(_action_columns(pseudo, actor), canonical), rows, tokens, nodes
 
 
-def _linkable_node(base: dict[str, Any], registry: Any, captured: dict[str, Any]) -> int | None:
+def _linkable_node(raw: dict[str, Any], registry: Any, captured: dict[str, Any],
+                   face_down: list[tuple[dict[str, Any], int]]) -> int | None:
     """B20 visible sources: a public card row of the exact incarnation, or one
     of the actor's own hand rows."""
-    projection = base["projection"]
+    projection = raw["projection"]
     cards = [card["stable"] for zone in projection["battlefield"] + projection["graveyards"] + [projection["exile"]]
-             for card in zone] + [card["stable"] for card in base["own_hand"]]
-    return registry.resolve(captured) if captured in cards else None
+             for card in zone] + [card["stable"] for card in raw["own_hand"]]
+    return registry.resolve(_with_granted_cards(captured, face_down)) if captured in cards else None
 
 
-def _stack_target_edges(base: dict[str, Any], slots: list[tuple[int, int, dict[str, Any]]], registry: Any,
-                        rule_h: _RuleH, tables: dict[str, list]) -> tuple[list[tuple[list[float], int, int]], list[int]]:
+def _stack_target_edges(raw: dict[str, Any], registry: Any, rule_h: _RuleH,
+                        face_down: list[tuple[dict[str, Any], int]],
+                        ) -> tuple[list[tuple[list[float], int, int]], list[int]]:
     """B19, B20: one StackTarget edge per StackItem slot, and the appended
     detached rows of departed or divergent captured sources."""
-    actor = base["acting_player"]
-    stack = base["projection"]["stack"]
+    actor = raw["acting_player"]
+    # Both references come from the public stack. Rule H resolves the selected
+    # entry's source to the encoded node, which carries the looker's card token.
+    stack = raw["projection"]["stack"]
     edges, appended_rows = [], []
     appended: dict[int, int] = {}
-    for targeting, slot, target in slots:
+    for targeting, slot, target in _stack_targets(raw):
         captured = target["source"]
         live = "stack_index" in target
         hidden = _hidden_from(captured, actor)
@@ -2386,7 +2408,7 @@ def _stack_target_edges(base: dict[str, Any], slots: list[tuple[int, int, dict[s
         if live and (hidden or not differs):
             node = rule_h.stack_source_node(target["stack_index"])
         else:
-            node = None if hidden else _linkable_node(base, registry, captured)
+            node = None if hidden else _linkable_node(raw, registry, captured, face_down)
             if node is None:
                 node = appended.get(target["stack_item_id"])
             if node is None:

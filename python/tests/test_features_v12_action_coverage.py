@@ -22,8 +22,11 @@ import contextlib
 import copy
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -83,22 +86,36 @@ V7_COEXISTENCE_REFUSALS = frozenset(
 #   refuses where Rust encodes: the crew activation's cost selection on
 #   Swift Reconfiguration's line once Abhorrent Oculus is chosen to tap.
 #   A reviewed validator extension is tracked in mtg-kernel/mtg-kernel#1122.
-# Each "differs" case must match once its difference is applied. Any other
-# difference fails.
+# Tensor differences are pinned as (flat index, Rust value, Python value),
+# using the bit patterns as signed integers for float32. Each case must also
+# match after its stated correction. The entries apply to both seats.
 RELATION_ERROR = "object relation endpoints must resolve to observed object nodes"
 OBJECT_COST_ERROR = ("observation.projection.engine_context.pending_activation fields mismatch: "
                      "missing=[] extra=['object_cost_chosen']")
 BASE_DIFFERENCES = {
-    f"{name}-{seat}/{role}/step-{step}": kind
-    for seat in ("p0", "p1")
-    for name, role, step, kind in (("cr-r1-shelldock-departed", "actor", 5, "relation"),
-                                   ("cr-r1-sculler-countered", "actor", 19, "relation"),
-                                   ("cr-r1-sculler-countered", "actor", 6, "known hand order"),
-                                   ("cr-r1-sculler-countered", "actor", 7, "known hand order"),
-                                   ("cr-r1-shelldock-departed-with-ability", "actor", 6, "target ordinal"),
-                                   ("cr-r-swift-crew-lightning-bolt", "opponent", 8, "object cost"),
-                                   ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 8, "object cost"),
-                                   ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 14, "target ordinal"))
+    f"{name}-{seat}/{role}/step-{step}": (kind, expected)
+    for seat in SEATS
+    for name, role, step, kind, expected in (
+        ("cr-r1-shelldock-departed", "actor", 5, "relation", "refuses: " + RELATION_ERROR),
+        ("cr-r1-sculler-countered", "actor", 19, "relation", "refuses: " + RELATION_ERROR),
+        # The revealed hand rotates three node references and hand edges, swapping two card tokens.
+        ("cr-r1-sculler-countered", "actor", 6, "known hand order",
+         "differs: action_ref_node_indices [(1, 1, 0), (3, 2, 1), (5, 0, 2)], "
+         "edge_source_indices [(4, 1, 0), (5, 2, 1), (6, 0, 2)], "
+         "edge_target_indices [(4, 1, 0), (5, 2, 1), (6, 0, 2)], "
+         "object_card_ids [(0, 440, 67), (2, 67, 440)]"),
+        # Once Sculler has chosen a card, only the two remaining card tokens swap.
+        ("cr-r1-sculler-countered", "actor", 7, "known hand order",
+         "differs: object_card_ids [(0, 440, 67), (1, 67, 440)]"),
+        # Boseiju's departed Isle target above the Isle's ability: 1024.0 vs 0.0.
+        ("cr-r1-shelldock-departed-with-ability", "actor", 6, "target ordinal",
+         "differs: object_features [(490, 1149239296, 0)]"),
+        ("cr-r-swift-crew-lightning-bolt", "opponent", 8, "object cost", "refuses: " + OBJECT_COST_ERROR),
+        ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 8, "object cost", "refuses: " + OBJECT_COST_ERROR),
+        # Boseiju's departed Aura target above its granted Crew ability: 1024.0 vs 0.0.
+        ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 14, "target ordinal",
+         "differs: object_features [(1538, 1149239296, 0)]"),
+    )
 }
 # Rust refusals the reference encodes: the test-built face-down record (B41's
 # control for a printed ability, which no pool line reaches). While Mother of
@@ -143,20 +160,18 @@ def rust_target_ordinals():
 
 def explained_base_difference(case: dict, result: str) -> bool:
     """Whether ``result`` is exactly the pinned base difference of ``case``."""
-    kind = BASE_DIFFERENCES[case["label"]]
-    if kind == "relation":
-        return result == "refuses: " + RELATION_ERROR
-    if kind == "object cost":
-        return result == "refuses: " + OBJECT_COST_ERROR
-    if not result.startswith("differs: "):
+    kind, expected = BASE_DIFFERENCES[case["label"]]
+    if result != expected:
         return False
+    if kind in ("relation", "object cost"):
+        return True
     if kind == "known hand order":
         return outcome(with_canonical_known_hands(case)) == "matches"
     with rust_target_ordinals():
         return outcome(case) == "matches"
 
 
-def outcome(case: dict) -> str:
+def outcome(case: dict, *, detail_differences: bool = False) -> str:
     """``refuses: <message>``, ``raises <type>: <message>``, ``differs: <tensors>``,
     ``encodes`` (a case with no Rust tensors) or ``matches``."""
     try:
@@ -175,10 +190,18 @@ def outcome(case: dict) -> str:
             differs.append(f"{name} {tuple(actual.shape)} vs {want.numel()} values")
             continue
         want = want.reshape(actual.shape)
-        same = (torch.equal(actual.view(torch.int32), want.view(torch.int32))
-                if actual.dtype == torch.float32 else torch.equal(actual, want))
-        if not same:
-            differs.append(name)
+        if actual.dtype == torch.float32:
+            actual, want = actual.view(torch.int32), want.view(torch.int32)
+        if not torch.equal(actual, want):
+            if detail_differences:
+                actual, want = actual.flatten(), want.flatten()
+                positions = (actual != want).nonzero(as_tuple=True)[0]
+                values = list(zip(positions.tolist(), want[positions].tolist(), actual[positions].tolist()))
+                differs.append(f"{name} {values}")
+            else:
+                differs.append(name)
+    if detail_differences:
+        differs.sort()
     return f"differs: {', '.join(differs)}" if differs else "matches"
 
 
@@ -214,18 +237,19 @@ class ActionCoverageParityTests(unittest.TestCase):
         kept_refusals = 0
         base_differences = 0
         for case in self.fixture["encoded"]:
-            result = outcome(case)
+            label = case["label"]
+            pinned = label in BASE_DIFFERENCES
+            result = outcome(case, detail_differences=pinned)
             if result != "matches":
-                print(f"{case['label']}: {result}")
-            name = case["label"].rsplit("-", 1)[0]
+                print(f"{label}: {result}")
+            name = label.rsplit("-", 1)[0]
             if name in UNREACHABLE:
                 continue
-            if case["label"] in BASE_DIFFERENCES:
-                # Pinned with its explanation (see BASE_DIFFERENCES).
-                self.assertEqual(case.get("admitted"), False, case["label"])
-                if explained_base_difference(case, result):
-                    base_differences += 1
-                    continue
+            if pinned:
+                self.assertEqual(case.get("admitted"), False, label)
+                self.assertTrue(explained_base_difference(case, result), (label, result))
+                base_differences += 1
+                continue
             if case["label"] in V7_COEXISTENCE_REFUSALS:
                 # B26 keeps V7's coexistence refusal for exactly these base
                 # successes (see V7_COEXISTENCE_REFUSALS); they must still
@@ -246,6 +270,71 @@ class ActionCoverageParityTests(unittest.TestCase):
     def marked_cases(self) -> list[dict]:
         return [case for case in self.fixture["encoded"]
                 if "interposed_effect_choice" in case["observation"]["extensions"]["flat_v9"]]
+
+    def test_inherited_target_resolution_is_local_to_each_encode(self):
+        self.fixture_only()
+        from test_features_v10 import TENSORS
+
+        frozen = v12.frozen_v4
+        by_label = {case["label"]: case for case in self.fixture["encoded"]}
+        runs = [f"cr-ir-outstanding-old-controller-{seat}/actor" for seat in SEATS]
+        payments = [by_label[f"{run}/step-0"] for run in runs]
+        passes = [by_label[f"{run}/step-1"] for run in runs]
+
+        def encode_payment(case: dict):
+            return v12.encode_decision(case["observation"], case["legal_actions"])
+
+        def encode_pass(case: dict):
+            raw, _ = v12.split_extension(case["observation"])
+            base = v12.predecessor._base_observation(v12.sanitize_observation(raw))
+            return frozen.encode_decision(base, case["legal_actions"])
+
+        def tensor_bytes(encoded, names):
+            tensors = [getattr(encoded, name) for name in names]
+            return [(tensor.dtype, tensor.shape, tensor.numpy().tobytes()) for tensor in tensors]
+
+        payment_names = (*TENSORS, "pairing_node_indices")
+        serial_payment = [tensor_bytes(encode_payment(case), payment_names) for case in payments]
+        serial_pass = [tensor_bytes(encode_pass(case), TENSORS) for case in passes]
+        resolver = frozen._NodeRegistry.resolve_context_ref_node
+        state_features = frozen._state_features
+        waiting = {seat: Event() for seat in SEATS}
+        resume = {seat: Event() for seat in SEATS}
+        seen_by_frozen = []
+
+        def interleave(observation: dict):
+            pending = observation["projection"]["engine_context"]["pending_spell_copy"]
+            if pending is None:
+                seen_by_frozen.append(frozen._NodeRegistry.resolve_context_ref_node)
+            else:
+                seat = observation["acting_player"]
+                waiting[seat].set()
+                if not resume[seat].wait(10):
+                    raise TimeoutError(f"did not resume the {seat} Wishclaw encode")
+            return state_features(observation)
+
+        with patch.object(frozen, "_state_features", interleave), ThreadPoolExecutor(max_workers=4) as pool:
+            try:
+                # Pause both V12 calls just before building their registry.
+                # Let the first finish before the second reaches its lookup.
+                first = pool.submit(encode_payment, payments[0])
+                self.assertTrue(waiting["p0"].wait(10))
+                second = pool.submit(encode_payment, payments[1])
+                self.assertTrue(waiting["p1"].wait(10))
+                frozen_futures = [pool.submit(encode_pass, case) for case in passes]
+                for future, expected in zip(frozen_futures, serial_pass):
+                    self.assertEqual(tensor_bytes(future.result(timeout=10), TENSORS), expected)
+                resume["p0"].set()
+                self.assertEqual(tensor_bytes(first.result(timeout=10), payment_names), serial_payment[0])
+            finally:
+                for event in resume.values():
+                    event.set()
+
+        with self.subTest(encode="overlapping Wishclaw payment"):
+            self.assertEqual(tensor_bytes(second.result(), payment_names), serial_payment[1])
+        with self.subTest(encode="frozen V7 during and after V12"):
+            self.assertEqual(seen_by_frozen, [resolver, resolver])
+            self.assertIs(frozen._NodeRegistry.resolve_context_ref_node, resolver)
 
     def test_pending_trigger_records_reach_the_reference(self):
         """B6, B21: the ordinary export carries V7 history; without its
@@ -422,6 +511,50 @@ class ActionCoverageParityTests(unittest.TestCase):
         return [case for case in self.fixture["encoded"]
                 if case["observation"].get("known_face_down_cards") and case["label"] not in BASE_DIFFERENCES]
 
+    def test_face_down_grant_requires_a_registered_card(self):
+        self.fixture_only()
+        case = next(case for case in self.granted_cases()
+                    if case["label"] == "cr-r-swift-crew-lightning-bolt-p0/opponent/step-9")
+        observation = copy.deepcopy(case["observation"])
+        actions = case["legal_actions"]
+        grant = observation["known_face_down_cards"][0]
+        encoded = v12.encode_decision(observation, actions)
+        self.assertIn(grant["card_db_id"] + 1, encoded.object_card_ids.tolist())
+        self.assertEqual(outcome(case), "matches")
+        grant["card_db_id"] = 65535
+        with self.assertRaisesRegex(v12.FeatureSchemaError, "a face-down grant names its object and a real card"):
+            v12.encode_decision(observation, actions)
+
+    def test_stack_target_edges_bind_a_granted_manifest(self):
+        self.fixture_only()
+        frozen = v12.frozen_v4
+        by_label = {case["label"]: case for case in self.granted_cases()}
+        for seat in SEATS:
+            case = by_label[f"cr-r-swift-crew-removed-lightning-bolt-{seat}/opponent/step-13"]
+            for live in (True, False):
+                with self.subTest(seat=seat, live=live):
+                    observation = copy.deepcopy(case["observation"])
+                    crew, targeter = observation["projection"]["stack"]
+                    grant = observation["known_face_down_cards"][0]
+                    self.assertEqual(crew["source"], grant["object"])
+                    self.assertIn(crew["source"]["card_db_id"], v12.FACE_DOWN_SENTINEL_IDS)
+                    capture = {"target_kind": "stack_item", "stack_item_id": 1000, "source": crew["source"],
+                               "controller": crew["controller"], "kind": crew["stack_item_kind"]}
+                    if live:
+                        capture["stack_index"] = 0
+                    slot = len(targeter["targets"])
+                    targeter["targets"].append(capture)
+                    encoded = v12.encode_decision(observation, case["legal_actions"])
+                    edge = frozen._edge_row("stack_target", 1, slot, int(live),
+                                            [1.0, float(live), 0.0, 1.0, 0.0, 1.0, 0.0, 0.0])
+                    rows = encoded.edge_features.tolist()
+                    self.assertEqual(rows[-1], edge)
+                    crew_record = rows.index(frozen._edge_row("pending_context", 0, 35))
+                    crew_node = encoded.edge_target_indices[crew_record].item()
+                    self.assertEqual(encoded.edge_target_indices[-1].item(), crew_node)
+                    self.assertEqual(encoded.object_card_ids[crew_node].item(), grant["card_db_id"] + 1)
+                    self.assertNotIn(crew["source"]["card_db_id"] + 1, encoded.object_card_ids.tolist())
+
     def test_face_down_grants_bind_exactly(self):
         """C/R addendum v3 B42: every exported grant binds and matches Rust
         bit for bit; a grant naming no live face-down reference (another
@@ -454,6 +587,48 @@ class ActionCoverageParityTests(unittest.TestCase):
     def copy_entry_cases(self, step: str) -> list[dict]:
         return [case for case in self.fixture["encoded"]
                 if case["observation"]["extensions"]["flat_v9"].get("copy_entry_choice", {}).get("step") == step]
+
+    def test_face_down_copy_candidates_match_public_evidence(self):
+        self.fixture_only()
+        from test_features_v10 import TENSORS
+
+        def candidates(observation: dict, marker_key: str) -> list[dict]:
+            marker = observation["extensions"]["flat_v9"][marker_key]
+            if marker_key == "interposed_effect_choice":
+                return marker["evidence"]["cards"]
+            return marker["candidates"]
+
+        by_label = {case["label"]: case for case in self.fixture["encoded"]}
+        cases = (("flash-image-painter-p0/actor/step-8", "interposed_effect_choice", 0),
+                 ("cr-c-reanimate-copy-p0/actor/step-4", "copy_entry_choice", 1))
+        for label, marker_key, index in cases:
+            with self.subTest(case=label):
+                case = by_label[label]
+                original, legal_actions = case["observation"], case["legal_actions"]
+                candidate = candidates(original, marker_key)[index]
+                # Give the candidate the public face-down reference everywhere.
+                # With a grant the private tensor inputs are the original ones.
+                sentinel = 417
+                changes = [(candidate, sentinel)]
+                observation = v12._with_granted_cards(original, changes)
+                actions = v12._with_granted_cards(legal_actions, changes)
+                observation["known_face_down_cards"] = [
+                    {"object": {**candidate, "card_db_id": sentinel}, "card_db_id": candidate["card_db_id"],
+                     "card_name": ""},
+                ]
+                encoded = v12.encode_decision(observation, actions)
+                expected = v12.encode_decision(original, legal_actions)
+                for name in (*TENSORS, "pairing_node_indices"):
+                    self.assertEqual(getattr(encoded, name).numpy().tobytes(),
+                                     getattr(expected, name).numpy().tobytes(), name)
+                if marker_key == "copy_entry_choice":
+                    bad_actions = copy.deepcopy(actions)
+                    bad_actions[index]["semantic"]["target"]["object"] = candidate
+                    with self.assertRaisesRegex(v12.FeatureSchemaError, "copy-entry rows are one target per candidate"):
+                        v12.encode_decision(observation, bad_actions)
+                candidates(observation, marker_key)[index] = candidate
+                with self.assertRaises(v12.FeatureSchemaError):
+                    v12.encode_decision(observation, actions)
 
     def test_copy_entry_markers_bind_their_menus(self):
         """B38, B39: every marked copy and option step matches Rust bit for
