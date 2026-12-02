@@ -376,9 +376,15 @@ class RustParityTests(unittest.TestCase):
         self.assert_rust_matches(fixture)
 
     def assert_rust_matches(self, fixture):
+        from test_features_v10 import TENSORS
+
         self.assertEqual(fixture["feature_contract_digest"], v12.feature_contract_fingerprint())
         self.assertTrue(fixture["cases"])
         for index, case in enumerate(fixture["cases"]):
+            # Every tensor and the pairing, never only the names a case
+            # supplies (round 7 pre-review, finding 3).
+            self.assertEqual(sorted(case["tensor"]), sorted((*TENSORS, "pairing_node_indices")),
+                             f"case {index}: the exported tensors")
             encoded = v12.encode_decision(case["observation"], case["legal_actions"])
             for name, expected in case["tensor"].items():
                 actual = getattr(encoded, name)

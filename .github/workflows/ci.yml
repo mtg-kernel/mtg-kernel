@@ -1343,6 +1343,23 @@ jobs:
         if: matrix.group == 'limited'
         run: cargo test --release --locked -p mtg-kernel --features limited-fdn-fixtures --lib rules_vector_v1::tests
 
+      # The staged trigger order's raw production decisions (256 and 255
+      # remaining occurrences, hidden and known library sources, nonempty
+      # prefixes): the Limited producer writes them, and V13 must equal them
+      # bit for bit, with the export required.
+      - name: Check staged trigger order Rust to Python parity
+        if: matrix.group == 'limited' && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          export MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT="$PWD/staged-trigger-parity.json"
+          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures rl_session::trigger_order_next_v1::tests::the_native_scorer_accepts_a_group_of_256_occurrences
+          test -s "$MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT"
+          python -m pip install --disable-pip-version-check uv==0.11.29
+          uv sync --locked --extra test
+          export MTG_KERNEL_FLAT_V9_REQUIRE_EXPORTS=1
+          PYTHONPATH=python:python/tests uv run --no-sync python -m unittest -v \
+            test_features_v13.SuccessorTests.test_raw_production_flat_v9_staged_decisions_match_native_bit_for_bit
+
       # The V1-V4 and V6-V8 protocol checks share one job (limited-protocols):
       # as seven jobs they ran 2 to 5 minutes each, about half of it setup and
       # the shared-build download (2026-11-21). Each check is its own step and

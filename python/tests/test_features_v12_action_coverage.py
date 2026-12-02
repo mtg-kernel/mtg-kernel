@@ -193,6 +193,14 @@ def outcome(case: dict, *, detail_differences: bool = False) -> str:
         return f"raises {type(error).__name__}: {error}"
     if "tensor" not in case:
         return "encodes"
+    from test_features_v10 import TENSORS
+
+    # Every tensor and the pairing, never only the names a case supplies
+    # (round 7 pre-review, finding 3).
+    names = set(case["tensor"])
+    wanted = {*TENSORS, "pairing_node_indices"}
+    if names != wanted:
+        return f"differs: tensor names, missing {sorted(wanted - names)}, extra {sorted(names - wanted)}"
     differs = []
     for name, expected in case["tensor"].items():
         actual = getattr(encoded, name)
@@ -221,10 +229,15 @@ class ActionCoverageParityTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from flat_v9_exports import export_path
+        from flat_v9_exports import export_path, exports_required
 
         cls.fixture = json.loads(Path(export_path("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT")).read_text())
         cls.recorded = cls.fixture["schema"] == RECORDED_SCHEMA
+        if cls.recorded and exports_required():
+            # Round 7 pre-review, finding 3: with every export required (CI),
+            # the fixture checks must not skip on a recorded-state export.
+            raise AssertionError("MTG_KERNEL_FLAT_V9_REQUIRE_EXPORTS=1 requires the fixture export, "
+                                 "not a recorded-state export")
 
     def fixture_only(self) -> None:
         """Skip a check that needs the fixtures' own cases on a recorded-state
@@ -780,6 +793,50 @@ class ActionCoverageParityTests(unittest.TestCase):
                 self.assertTrue(case["observation"]["known_face_down_cards"])
                 self.assertTrue(any(v12._is_stack_target_row(action) for action in case["legal_actions"]))
                 self.assertEqual(outcome(case), "refuses: " + v12.STACK_TARGET_CARD_ERROR)
+
+
+    def test_a_case_without_its_tensors_never_matches(self):
+        """Round 7 pre-review, finding 3: a comparison checks the expected
+        tensor names and the pairing first, so a case whose tensor map is
+        empty or partial fails instead of matching vacuously, here and in the
+        ordinary parity test."""
+        self.fixture_only()
+        from test_features_v12 import RustParityTests
+
+        case = next(case for case in self.fixture["encoded"] if case.get("admitted"))
+        partial = {name: values for name, values in case["tensor"].items() if name != "pairing_node_indices"}
+        for tensors in ({}, partial):
+            hollow = {**case, "tensor": tensors}
+            with self.subTest(names=len(tensors)):
+                self.assertTrue(outcome(hollow).startswith("differs: tensor names"), outcome(hollow))
+                with self.assertRaises(AssertionError):
+                    RustParityTests().assert_rust_matches(
+                        {"feature_contract_digest": v12.feature_contract_fingerprint(), "cases": [hollow]})
+
+
+class ExportRequirementTests(unittest.TestCase):
+    """Round 7 pre-review, finding 3: with every export required (CI's
+    parity step), the coverage path must hold the fixtures' export; a
+    recorded-state export there fails instead of skipping the fixture
+    checks, while it still replays standalone."""
+
+    def test_required_exports_refuse_a_recorded_export(self):
+        class Probe(ActionCoverageParityTests):
+            pass
+
+        recorded = {"schema": RECORDED_SCHEMA, "feature_contract_digest": v12.feature_contract_fingerprint(),
+                    "encoded": [], "refused": []}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "recorded.json")
+            path.write_text(json.dumps(recorded), encoding="utf-8")
+            with patch.dict(os.environ, {"MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT": str(path),
+                                         "MTG_KERNEL_FLAT_V9_REQUIRE_EXPORTS": "1"}):
+                with self.assertRaisesRegex(AssertionError, "requires the fixture export"):
+                    Probe.setUpClass()
+            with patch.dict(os.environ, {"MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT": str(path),
+                                         "MTG_KERNEL_FLAT_V9_REQUIRE_EXPORTS": "0"}):
+                Probe.setUpClass()
+                self.assertTrue(Probe.recorded)
 
 
 def face_down_grant(card_db_id: int) -> tuple[dict, list[dict]]:
