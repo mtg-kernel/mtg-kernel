@@ -75,19 +75,39 @@ V7_COEXISTENCE_REFUSALS = frozenset(
 #   Rust's ordinal, 65536 times the stack index plus the slot, and the
 #   frozen reference's running count (features_v12.py,
 #   _historical_target_ordinals, applied only to S decisions): Boseiju's
-#   target above the Isle's own ability.
+#   target above the Isle's own ability, and Boseiju's target, Swift
+#   Reconfiguration, above the crew ability it granted.
+# - "object cost": V7's validator, which V12's copy equals here (B26), does
+#   not know a pending activation's chosen object cost (`object_cost_chosen`,
+#   a base field of rl.rs's pending-activation view), so the reference
+#   refuses where Rust encodes: the crew activation's cost selection on
+#   Swift Reconfiguration's line once Abhorrent Oculus is chosen to tap.
+#   A reviewed validator extension is tracked in mtg-kernel/mtg-kernel#1122.
 # Each "differs" case must match once its difference is applied. Any other
 # difference fails.
 RELATION_ERROR = "object relation endpoints must resolve to observed object nodes"
+OBJECT_COST_ERROR = ("observation.projection.engine_context.pending_activation fields mismatch: "
+                     "missing=[] extra=['object_cost_chosen']")
 BASE_DIFFERENCES = {
-    f"{name}-{seat}/actor/step-{step}": kind
+    f"{name}-{seat}/{role}/step-{step}": kind
     for seat in ("p0", "p1")
-    for name, step, kind in (("cr-r1-shelldock-departed", 5, "relation"),
-                             ("cr-r1-sculler-countered", 19, "relation"),
-                             ("cr-r1-sculler-countered", 6, "known hand order"),
-                             ("cr-r1-sculler-countered", 7, "known hand order"),
-                             ("cr-r1-shelldock-departed-with-ability", 6, "target ordinal"))
+    for name, role, step, kind in (("cr-r1-shelldock-departed", "actor", 5, "relation"),
+                                   ("cr-r1-sculler-countered", "actor", 19, "relation"),
+                                   ("cr-r1-sculler-countered", "actor", 6, "known hand order"),
+                                   ("cr-r1-sculler-countered", "actor", 7, "known hand order"),
+                                   ("cr-r1-shelldock-departed-with-ability", "actor", 6, "target ordinal"),
+                                   ("cr-r-swift-crew-lightning-bolt", "opponent", 8, "object cost"),
+                                   ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 8, "object cost"),
+                                   ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 14, "target ordinal"))
 }
+# Rust refusals the reference encodes: the test-built face-down record (B41's
+# control for a printed ability, which no pool line reaches). While Mother of
+# Runes' ability resolves from its record, every Rust scorer refuses the
+# looker's color choice at base with InvalidReference and this change keeps
+# that refusal (the looker keeps base's outcome); the reference does not make
+# that reference check and encodes it (mtg-kernel/mtg-kernel#1121). Any other
+# encoded Rust refusal fails.
+ENCODED_RUST_REFUSALS = frozenset(f"cr-r-face-down-record-{seat}/opponent/step-2" for seat in ("p0", "p1"))
 
 
 def with_canonical_known_hands(case: dict) -> dict:
@@ -126,6 +146,8 @@ def explained_base_difference(case: dict, result: str) -> bool:
     kind = BASE_DIFFERENCES[case["label"]]
     if kind == "relation":
         return result == "refuses: " + RELATION_ERROR
+    if kind == "object cost":
+        return result == "refuses: " + OBJECT_COST_ERROR
     if not result.startswith("differs: "):
         return False
     if kind == "known hand order":
@@ -521,14 +543,22 @@ class ActionCoverageParityTests(unittest.TestCase):
 
     def test_the_reference_refuses_every_rust_refusal_it_can_read(self):
         unreadable = []
+        encoded = 0
         for case in self.fixture["refused"]:
             if case["observation"] is None:
                 unreadable.append(case["label"])
                 continue
             result = outcome(case)
             with self.subTest(case=case["label"]):
+                if case["label"] in ENCODED_RUST_REFUSALS:
+                    # Pinned (see ENCODED_RUST_REFUSALS).
+                    self.assertEqual((case["rust"], result), ("Refuses(InvalidReference)", "encodes"))
+                    encoded += 1
+                    continue
                 self.assertTrue(result.startswith(("refuses", "raises")), result)
         print(f"{len(unreadable)} refusals without an observation")
+        if not self.recorded:
+            self.assertEqual(encoded, len(ENCODED_RUST_REFUSALS))
 
 
 if __name__ == "__main__":
