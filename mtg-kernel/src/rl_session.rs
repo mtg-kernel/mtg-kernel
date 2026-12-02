@@ -6326,6 +6326,10 @@ impl FastActorSessionV1 {
     /// (old arena id to new), as `import_infoset_with_surface_v1` carries a
     /// payload's. With this session's own state it presents this session's
     /// decision; the infoset import instead starts from the default surface.
+    /// A staged trigger order the rebuild opens takes no context, as the live
+    /// session's carries none (`infoset_context_with_combat_v1`): a context
+    /// from a decision with no order open would switch off the order's
+    /// opt-in.
     #[cfg(all(test, feature = "eternal-fixtures"))]
     pub(crate) fn rebuilt_with_state_v1(
         &self,
@@ -6385,7 +6389,8 @@ impl FastActorSessionV1 {
             terminal: None,
         };
         session.advance_to_decision_or_terminal();
-        if let Some(context) = context {
+        let order_open = session.surface.has_hunter_order_v45();
+        if let Some(context) = context.filter(|_| !order_open) {
             session.surface.set_infoset_context_v1(context);
         }
         session
