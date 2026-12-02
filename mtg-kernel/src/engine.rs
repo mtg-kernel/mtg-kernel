@@ -43291,6 +43291,44 @@ mod tests {
         (state, p0, p1)
     }
 
+    /// A restored checkpoint whose pending cast is inconsistent keeps the
+    /// exact refusal the cast's own check gives, with the world and its meter
+    /// untouched, before any reissue; the driver then halts on it.
+    #[test]
+    fn a_restored_inconsistent_pending_cast_keeps_its_exact_refusal() {
+        let mut state = ready_game_in_main1(1);
+        let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseTargets { .. }
+        ));
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        restored.engine.pending_cast.as_mut().unwrap().kicked = None;
+        let expected =
+            validate_pending_cast(&restored, restored.engine.pending_cast.as_ref().unwrap())
+                .unwrap_err();
+        let before = restored.clone();
+        assert_eq!(
+            step(
+                &mut restored,
+                Action::ChooseTarget(Target::Player(PlayerId::P1))
+            )
+            .unwrap_err(),
+            expected
+        );
+        assert_eq!(restored, before);
+        assert_eq!(crate::step_bound_v1::steps_since_decision_v1(&restored), 0);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn storm_pending_placement_authenticates_its_trigger_and_live_producer() {
         let mut state = ready_game_in_main1(0);
