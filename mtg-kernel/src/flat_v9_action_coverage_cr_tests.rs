@@ -1959,9 +1959,20 @@ fn flash_image_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
     run.take("put Phantasmal Image", object_target_v1(image));
     run.finish_if_offered();
     run.visit();
+    // The copy menu, in its options form: decline, then one option per
+    // creature, the opponent's Oculus and its own manifest (the interposed
+    // marker's candidates name each by public reference, B25).
     assert!(
-        run.menu().iter().any(object_target_v1(manifested)),
-        "the copy menu offers the manifest\n{}",
+        options_of_v1(&run.menu(), image, 3),
+        "the copy menu offers Oculus and the manifest\n{}",
+        run.text()
+    );
+    let candidates = run.visits.last().unwrap().export.as_ref().unwrap()["observation"]
+        ["extensions"]["flat_v9"]["interposed_effect_choice"]
+        .to_string();
+    assert!(
+        candidates.contains(&format!("\"arena_id\":{},", manifested.0)),
+        "the manifest is a candidate: {candidates}\n{}",
         run.text()
     );
     choose_copy_v1(&mut run, image, oculus);
