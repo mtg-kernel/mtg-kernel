@@ -1135,6 +1135,55 @@ impl Clone for PrefixSlotV1 {
     }
 }
 
+/// One copy's own metered checked prefix (Drake custody, round-10 decisions
+/// item 1): the history position before which every enclosing journal row
+/// passed its replay in a complete, uncrossed metered validation of this
+/// copy, and the position its collection may start from. Each game state
+/// carries its own: a clone copies a snapshot at the fork, and after the fork
+/// each copy advances only its own. A world restored from bytes and a
+/// historical prefix start cold. Transient like the step budget: never
+/// serialized, hashed, compared or printed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MeteredPrefixV1 {
+    /// Enclosing rows before this history position need no replay.
+    pub(crate) covered: usize,
+    /// Every capture before this position already has its collection.
+    pub(crate) collection_from: usize,
+}
+
+#[derive(Default)]
+struct MeteredPrefixSlotV1(Mutex<MeteredPrefixV1>);
+
+impl MeteredPrefixSlotV1 {
+    fn get(&self) -> MeteredPrefixV1 {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn set(&self, prefix: MeteredPrefixV1) {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = prefix;
+    }
+
+    /// An edit at history position `at`: an edit to covered history keeps
+    /// the proof only for rows strictly before `at`, and collection starts
+    /// at zero until the next publication.
+    fn edit_at(&mut self, at: usize) {
+        let prefix = self
+            .0
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if at < prefix.covered {
+            prefix.covered = at;
+            prefix.collection_from = 0;
+        }
+    }
+}
+
+impl Clone for MeteredPrefixSlotV1 {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(self.get()))
+    }
+}
+
 thread_local! {
     /// The address of the one history that serializes as `[]`, while the v2
     /// origin digest writes the rest of its state.
@@ -1151,6 +1200,8 @@ pub struct EventHistoryV1 {
     stale: bool,
     chain: ChainV2,
     prefix: PrefixSlotV1,
+    /// This copy's own metered checked prefix (Drake custody).
+    metered_prefix: MeteredPrefixSlotV1,
     /// The current decision-driver call's work budget (`step_bound_v1`). Not
     /// serialized, hashed, compared or printed; copied by a clone, empty after
     /// deserialization.
@@ -1314,7 +1365,7 @@ impl EventHistoryIndexV2 for usize {
         history.events.get(self)
     }
     fn get_mut(self, history: &mut EventHistoryV1) -> Option<&mut Self::Output> {
-        history.deref_mut().get_mut(self)
+        history.edit_from_v1(self).get_mut(self)
     }
 }
 
@@ -1326,7 +1377,12 @@ macro_rules! contiguous_history_index_v2 {
                 history.events.as_vec().get(self)
             }
             fn get_mut(self, history: &mut EventHistoryV1) -> Option<&mut Self::Output> {
-                history.deref_mut().get_mut(self)
+                let from = match std::ops::RangeBounds::<usize>::start_bound(&self) {
+                    Bound::Included(&start) => start,
+                    Bound::Excluded(&start) => start.saturating_add(1),
+                    Bound::Unbounded => 0,
+                };
+                history.edit_from_v1(from).get_mut(self)
             }
         }
     )*};
@@ -1363,6 +1419,7 @@ impl EventHistoryV1 {
             stale: false,
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
+            metered_prefix: MeteredPrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
             issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
         }
@@ -1506,6 +1563,7 @@ impl EventHistoryV1 {
         self.settle();
         self.chain.keep(index);
         self.prefix.keep(index);
+        self.metered_prefix.edit_at(index);
         let kind = event.kind_v1();
         self.events.as_mut_vec().insert(index, event);
         self.events.repack();
@@ -1575,10 +1633,47 @@ impl EventHistoryV1 {
         self.issuance_v1 = issuance;
     }
 
+    /// This copy's own metered checked prefix (Drake custody).
+    #[inline]
+    pub(crate) fn metered_prefix_v1(&self) -> MeteredPrefixV1 {
+        self.metered_prefix.get()
+    }
+
+    /// Drops the validators' prefix memo and proofs only, keeping the events
+    /// and this copy's metered prefix (tests only).
+    #[cfg(test)]
+    #[allow(dead_code)] // Its users are feature-gated tests.
+    pub(crate) fn forget_prefix_memo_for_test(&mut self) {
+        self.prefix.forget();
+    }
+
+    /// Publishes this copy's metered prefix through the current end, after a
+    /// complete, uncrossed metered validation of these exact events.
+    pub(crate) fn publish_metered_prefix_v1(&self) {
+        let len = self.events.len();
+        self.metered_prefix.set(MeteredPrefixV1 {
+            covered: len,
+            collection_from: len,
+        });
+    }
+
+    /// Unrestricted mutable access to the events from position `from` on
+    /// (every position when unknown): the counts go stale, the chain and the
+    /// prefix memo are dropped, and the metered proof is kept only before
+    /// `from`.
+    fn edit_from_v1(&mut self, from: usize) -> &mut Vec<CommittedEvent> {
+        self.stale = true;
+        self.chain.forget();
+        self.prefix.forget();
+        self.metered_prefix.edit_at(from);
+        self.events.as_mut_vec()
+    }
+
     pub fn remove(&mut self, index: usize) -> CommittedEvent {
         self.settle();
         self.chain.keep(index);
         self.prefix.keep(index);
+        self.metered_prefix.edit_at(index);
         let event = self.events.as_mut_vec().remove(index);
         self.events.repack();
         self.counts[event.kind_v1() as usize] -= 1;
@@ -1592,6 +1687,7 @@ impl EventHistoryV1 {
         self.events.truncate(len);
         self.chain.keep(self.events.len());
         self.prefix.keep(self.events.len());
+        self.metered_prefix.edit_at(len);
         self.counts[event.kind_v1() as usize] -= 1;
         Some(event)
     }
@@ -1601,20 +1697,28 @@ impl EventHistoryV1 {
         self.chain.forget();
         self.prefix.forget();
         let Self { events, counts, .. } = self;
+        let mut position = 0;
+        let mut first_removed = None;
         events.as_mut_vec().retain(|event| {
             let kept = keep(event);
             if !kept {
                 counts[event.kind_v1() as usize] -= 1;
+                first_removed.get_or_insert(position);
             }
+            position += 1;
             kept
         });
         events.repack();
+        if let Some(first) = first_removed {
+            self.metered_prefix.edit_at(first);
+        }
     }
 
     pub fn truncate(&mut self, len: usize) {
         self.settle();
         self.chain.keep(len);
         self.prefix.keep(len);
+        self.metered_prefix.edit_at(len);
         self.events.truncate(len);
         self.counts = self.events.counts();
     }
@@ -1632,6 +1736,8 @@ impl EventHistoryV1 {
             stale: false,
             chain: self.chain.clone(),
             prefix: self.prefix.clone(),
+            // A historical prefix is an independent proof input: cold.
+            metered_prefix: MeteredPrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
             issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
         };
@@ -1740,6 +1846,7 @@ impl EventHistoryV1 {
         self.stale = false;
         self.chain.forget();
         self.prefix.forget();
+        self.metered_prefix.edit_at(0);
     }
 
     /// The v2 hash chain over every event: SHA-256 of a domain tag, then of
@@ -1822,6 +1929,7 @@ impl From<Vec<CommittedEvent>> for EventHistoryV1 {
             stale: false,
             chain: ChainV2::default(),
             prefix: PrefixSlotV1::default(),
+            metered_prefix: MeteredPrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
             issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
         }
@@ -1840,10 +1948,8 @@ impl Deref for EventHistoryV1 {
 /// the v2 chain and the prefix memo.
 impl DerefMut for EventHistoryV1 {
     fn deref_mut(&mut self) -> &mut Vec<CommittedEvent> {
-        self.stale = true;
-        self.chain.forget();
-        self.prefix.forget();
-        self.events.as_mut_vec()
+        // The edited position is unknown: no metered proof is kept.
+        self.edit_from_v1(0)
     }
 }
 

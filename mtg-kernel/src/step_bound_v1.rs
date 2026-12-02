@@ -820,6 +820,12 @@ pub(crate) fn validation_metered_v1(state: &GameState) -> bool {
     frame_meter_v1(state).is_some()
 }
 
+/// Whether the frame that meters validations of `state` has crossed: a
+/// validation that returns under a crossed frame publishes nothing.
+pub(crate) fn validation_frame_crossed_v1(state: &GameState) -> bool {
+    frame_meter_v1(state).is_some_and(|meter| budget_crossed_v1(meter).is_err())
+}
+
 /// Runs `validate` on `state` with every reconstruction it runs charged to
 /// `state`'s interval (see [`ValidationFrameV1`]). An interval that already
 /// crossed runs nothing. The work counts on every outcome: a refusal keeps

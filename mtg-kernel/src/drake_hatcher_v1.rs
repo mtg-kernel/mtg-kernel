@@ -14,6 +14,12 @@ pub mod custody;
     not(feature = "standard-magezero-fixtures")
 ))]
 mod prefix_memo_tests;
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+mod metered_prefix_tests;
 
 /// Exact source counter family, separate from net/charge and distributed costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1564,7 +1570,11 @@ mod tests {
                 None => engine::advance_until_decision(world),
             };
             let mut outcomes = Vec::new();
-            for warm in [true, false] {
+            // Both copies carry the same metered prefix (round-10 decisions
+            // item 1); only the memos differ: warm, or the unmetered checked
+            // prefix and the replay memo cold. A world restored from bytes
+            // starts cold and recovers (item 2), checked separately below.
+            for warm in [true, false, false] {
                 let mut world = if warm {
                     let world = state.clone();
                     // Leaves the checked prefix and the replay memo warm.
@@ -1572,7 +1582,13 @@ mod tests {
                     world
                 } else {
                     custody::reset_replay_memo_for_test();
-                    restored(&state)
+                    let mut world = state.clone();
+                    if outcomes.len() == 1 {
+                        world.engine.event_history.forget_prefix_memo_for_test();
+                    } else {
+                        world = restored(&state);
+                    }
+                    world
                 };
                 let mut unbounded = world.clone();
                 // The bounded call first, while a cold memo is still cold.
@@ -1583,6 +1599,17 @@ mod tests {
                 outcomes.push((decision, counts, halted));
             }
             assert_eq!(outcomes[0], outcomes[1], "warm and cold memos");
+            // The restored world reaches the same decision; its first call
+            // recovers its family history, charged to that call.
+            assert_eq!(outcomes[2].0, outcomes[0].0, "restored");
+            assert!(outcomes[2].1[0] >= outcomes[0].1[0], "{outcomes:?}");
+            assert!(matches!(
+                outcomes[2].2,
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                }
+            ));
             let (decision, _, halted) = &outcomes[0];
             assert!(
                 matches!(decision, Decision::CastSpellOrPass { .. }),

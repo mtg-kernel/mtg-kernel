@@ -26196,6 +26196,11 @@ fn execute_in_departure_scope_v1(
             }
         }
         EffectOp::ImpulseDraw { count, duration } => {
+            // An interval that already crossed does no loop work
+            // (`step_bound_v1`); the enclosing boundary settles it.
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
             for _ in 0..*count {
                 let Some(&top) = state.players[ctx.controller.index()].library.first() else {
                     break; // library ran dry partway through -- not a draw, no loss condition
@@ -26214,10 +26219,17 @@ fn execute_in_departure_scope_v1(
                         state.engine.priority_round,
                     );
                 }
-                event::propose_and_commit(
+                // The exile may be the crossing: it stays, and neither its
+                // play permission nor the next card follows it. The latch
+                // stops the enclosing sequence, and its boundary settles.
+                if event::try_propose_and_commit(
                     state,
                     event::ProposedEvent::zone_change(top, Zone::Exile),
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
                 let expiry = match duration {
                     ImpulseDuration::EndOfTurn => crate::engine::PlayPermissionExpiry::EndOfTurn,
                     ImpulseDuration::UntilOwnersNextEndStep => {
@@ -28808,6 +28820,107 @@ mod tests {
             &ctx,
             &mut state,
         );
+    }
+
+    /// T17 (round-10 decisions item 4): each ImpulseDraw exile in turn is made
+    /// the charge that reaches the bound (65,536: the permission follows as
+    /// usual) and the one past it (65,537: that exile stays, the earlier
+    /// permissions survive, and no later permission or exile happens). An
+    /// interval that already crossed does no loop work at all.
+    #[test]
+    fn impulse_draw_stops_at_a_crossing_exile_and_does_nothing_once_crossed() {
+        use crate::step_bound_v1::{steps_since_decision_v1, DeferCrossingV1 as _, STEP_BOUND_V1};
+        const COUNT: u8 = 3;
+        let bolt = crate::card_def::card_id_by_name("Lightning Bolt").unwrap();
+        let fresh = || {
+            let mut state = GameState::new_from_libraries(
+                &[bolt; 5],
+                &[],
+                |card_def| {
+                    crate::card_def::CARD_DEFS[card_def as usize]
+                        .name
+                        .to_string()
+                },
+                1,
+            );
+            state.engine.event_history.take_step_budget_v1();
+            state
+        };
+        let op = |count: u8| EffectOp::ImpulseDraw {
+            count,
+            duration: ImpulseDuration::EndOfTurn,
+        };
+        let pad = |state: &mut GameState, steps: u64| {
+            for _ in 0..steps {
+                state
+                    .engine
+                    .event_history
+                    .note_step_v1()
+                    .defer_crossing_v1();
+            }
+        };
+        let library = fresh().players[0].library.clone();
+        let source = library[4];
+        let ctx = ExecCtx::no_targets(source, PlayerId::P0);
+        // The cumulative charge through each exile: the charge of a
+        // `count`-card ImpulseDraw (its permissions charge nothing).
+        let through = (1..=COUNT)
+            .map(|count| {
+                let mut state = fresh();
+                execute(&op(count), &ctx, &mut state);
+                assert_eq!(state.engine.exile_play_permissions.len(), usize::from(count));
+                steps_since_decision_v1(&state)
+            })
+            .collect::<Vec<_>>();
+        assert!(through.windows(2).all(|pair| pair[0] < pair[1]), "{through:?}");
+        for (position, &charge) in through.iter().enumerate() {
+            // This exile charges exactly 65,536: its permission follows.
+            let mut at_bound = fresh();
+            pad(&mut at_bound, STEP_BOUND_V1 - charge);
+            execute(&op(COUNT), &ctx, &mut at_bound);
+            assert_eq!(
+                at_bound.objects.get(library[position]).zone,
+                Zone::Exile,
+                "exile {position} at the bound"
+            );
+            assert!(
+                at_bound
+                    .engine
+                    .exile_play_permissions
+                    .iter()
+                    .any(|permission| permission.object == library[position]),
+                "exile {position} at the bound keeps its permission"
+            );
+            // This exile charges 65,537: it stays, the earlier permissions
+            // survive, and nothing follows it.
+            let mut past = fresh();
+            pad(&mut past, STEP_BOUND_V1 - charge + 1);
+            execute(&op(COUNT), &ctx, &mut past);
+            assert_eq!(steps_since_decision_v1(&past), STEP_BOUND_V1 + 1);
+            assert_eq!(past.objects.get(library[position]).zone, Zone::Exile);
+            let permitted = past
+                .engine
+                .exile_play_permissions
+                .iter()
+                .map(|permission| permission.object)
+                .collect::<Vec<_>>();
+            assert_eq!(permitted, library[..position].to_vec(), "exile {position} crossing");
+            for later in position + 1..usize::from(COUNT) {
+                assert_eq!(
+                    past.objects.get(library[later]).zone,
+                    Zone::Library,
+                    "exile {position} crossing: card {later} stays"
+                );
+            }
+        }
+        // Entered already crossed: no exile, no permission, no charge.
+        let mut crossed = fresh();
+        pad(&mut crossed, STEP_BOUND_V1 + 1);
+        let before = crossed.clone();
+        execute(&op(COUNT), &ctx, &mut crossed);
+        assert_eq!(crossed, before);
+        assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
+        assert!(crossed.engine.exile_play_permissions.is_empty());
     }
 
     #[test]
