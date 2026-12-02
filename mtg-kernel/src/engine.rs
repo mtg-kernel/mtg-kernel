@@ -66,6 +66,7 @@ use crate::state::{
 };
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{self, BoundCrossedV1, StopV1};
 use crate::trigger::{self, PendingTrigger};
 use serde::{Deserialize, Serialize};
 use std::hash::Hash;
@@ -9548,6 +9549,7 @@ fn can_pay_components(
 /// activations use their incarnation-bound object-cost field. The cast field
 /// name is a frozen compatibility alias. Pass `&[]` for a component list
 /// statically known not to contain any family.
+#[cfg(test)]
 fn pay_cost_components(
     state: &mut GameState,
     player: PlayerId,
@@ -9555,26 +9557,8 @@ fn pay_cost_components(
     components: &[CostComponent],
     object_cost_chosen: &[ObjectId],
 ) -> bool {
-    pay_cost_components_with_x(state, player, source, components, object_cost_chosen, 0)
-}
-
-fn pay_cost_components_with_x(
-    state: &mut GameState,
-    player: PlayerId,
-    source: ObjectId,
-    components: &[CostComponent],
-    object_cost_chosen: &[ObjectId],
-    x_value: u8,
-) -> bool {
-    pay_cost_components_spending_mana(
-        state,
-        player,
-        source,
-        components,
-        object_cost_chosen,
-        x_value,
-    )
-    .is_some()
+    pay_cost_components_spending_mana(state, player, source, components, object_cost_chosen, 0)
+        .is_some()
 }
 
 /// Validate selected component objects without deriving mana or changing state.
@@ -10029,6 +10013,7 @@ fn validate_cost_component_choices_v1(
 
 /// Pays a component cost like `pay_cost_components_with_x`, returning the
 /// mana it spent on success.
+#[cfg(test)]
 fn pay_cost_components_spending_mana(
     state: &mut GameState,
     player: PlayerId,
@@ -10037,6 +10022,26 @@ fn pay_cost_components_spending_mana(
     object_cost_chosen: &[ObjectId],
     x_value: u8,
 ) -> Option<u16> {
+    try_pay_cost_components_spending_mana(
+        state,
+        player,
+        source,
+        components,
+        object_cost_chosen,
+        x_value,
+    )
+    .expect("test cost payment stays within the work bound")
+}
+
+fn try_pay_cost_components_spending_mana(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    components: &[CostComponent],
+    object_cost_chosen: &[ObjectId],
+    x_value: u8,
+) -> Result<Option<u16>, BoundCrossedV1> {
+    step_bound_v1::crossed_v1(state)?;
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "cost planning");
     let printed_components = components;
@@ -10048,8 +10053,11 @@ fn pay_cost_components_spending_mana(
         })
         .collect();
     let components = concrete.as_slice();
-    let reserved =
-        validate_cost_component_choices_v1(state, player, source, components, object_cost_chosen)?;
+    let Some(reserved) =
+        validate_cost_component_choices_v1(state, player, source, components, object_cost_chosen)
+    else {
+        return Ok(None);
+    };
     // Derive the sole mana plan before applying any state-changing component.
     // This keeps a restored or forward-generated unaffordable shape from
     // partially paying life/discard-adjacent components before failing.
@@ -10061,10 +10069,10 @@ fn pay_cost_components_spending_mana(
         mana::plan_activation_mana_v1(&cost, x_value, player, state, source, &reserved)
     });
     if mana_plan.as_ref().is_some_and(Option::is_none) {
-        return None;
+        return Ok(None);
     }
     let mana_plan = mana_plan.flatten();
-    commit_cost_components_from_plan_v1(
+    try_commit_cost_components_from_plan_v1(
         state,
         player,
         source,
@@ -10085,6 +10093,33 @@ fn commit_cost_components_from_plan_v1(
     object_cost_chosen: &[ObjectId],
     mana_plan: Option<&mana::PaymentPlan>,
 ) -> Option<u16> {
+    match try_commit_cost_components_from_plan_v1(
+        state,
+        player,
+        source,
+        components,
+        object_cost_chosen,
+        mana_plan,
+    ) {
+        Ok(spent) => spent,
+        Err(crossed) => {
+            // The two native spell callers supply prevalidated nonmana groups
+            // and expect zero mana. The enclosing owner can inspect the latch.
+            crossed.settle_at(state, source);
+            Some(0)
+        }
+    }
+}
+
+fn try_commit_cost_components_from_plan_v1(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    components: &[CostComponent],
+    object_cost_chosen: &[ObjectId],
+    mana_plan: Option<&mana::PaymentPlan>,
+) -> Result<Option<u16>, BoundCrossedV1> {
+    step_bound_v1::crossed_v1(state)?;
     let lathril_payment = crate::lathril_receipts_v1::payment_owner(state, source, components);
     let fiend_payment = crate::fiend_artisan_receipts_v1::payment_owner(state, source, components);
     let mut mana_spent = 0;
@@ -10105,24 +10140,24 @@ fn commit_cost_components_from_plan_v1(
     for c in components {
         // Each component may be the crossing: the payment stops there and
         // the caller stops at the same latch (`step_bound_v1`).
-        if crate::step_bound_v1::crossed_v1(state).is_err() {
-            return Some(mana_spent);
-        }
+        step_bound_v1::crossed_v1(state)?;
         match c {
-            CostComponent::Tap => event::propose_and_commit(
+            CostComponent::Tap => event::try_propose_and_commit(
                 state,
                 crate::lathril_receipts_v1::owned_proposal(
                     ProposedEvent::tap(source),
                     lathril_payment,
                 ),
-            ),
+            )?,
             CostComponent::SacrificeSelf => commit_sacrifice(state, &[source]),
-            CostComponent::ExileSelf => {
-                event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
-            }
-            CostComponent::ReturnSelfToOwnersHandV1 => {
-                event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Hand))
-            }
+            CostComponent::ExileSelf => event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(source, Zone::Exile),
+            )?,
+            CostComponent::ReturnSelfToOwnersHandV1 => event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(source, Zone::Hand),
+            )?,
             CostComponent::DiscardSelf => {
                 // Cycling discards its card (Hollow One counts it; Gempalm
                 // Incinerator's cycle trigger sees it).
@@ -10140,10 +10175,12 @@ fn commit_cost_components_from_plan_v1(
                 crate::eternal_cube_c7a_v1::note_discards(state, &[source]);
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_premodern_p1a_v1::note_cycled(state, source);
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::zone_change(source, Zone::Graveyard),
-                );
+                )?;
+                #[cfg(test)]
+                step_bound_v1::late_writes_v1::note_if_crossed(state, "cost discard observer");
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_resolution_effect_discards(
                     state,
@@ -10166,13 +10203,13 @@ fn commit_cost_components_from_plan_v1(
             CostComponent::TapControlled { count, .. } => {
                 debug_assert_eq!(object_cost_chosen.len(), usize::from(*count));
                 for &object in object_cost_chosen {
-                    event::propose_and_commit(
+                    event::try_propose_and_commit(
                         state,
                         crate::lathril_receipts_v1::owned_proposal(
                             ProposedEvent::tap(object),
                             lathril_payment,
                         ),
-                    );
+                    )?;
                 }
             }
             CostComponent::ExileOtherCardsFromOwnGraveyard(n) => {
@@ -10191,13 +10228,21 @@ fn commit_cost_components_from_plan_v1(
             // Phyrexian Devourer (Premodern wave P2c).
             CostComponent::ExileTopCardOfLibraryV1 => {
                 if let Some(&top) = state.players[player.index()].library.first() {
-                    event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+                    event::try_propose_and_commit(
+                        state,
+                        ProposedEvent::zone_change(top, Zone::Exile),
+                    )?;
                 }
             }
             CostComponent::ReturnControlledPermanentToOwnersHand(_) => {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::zone_change(object_cost_chosen[0], Zone::Hand),
+                )?;
+                #[cfg(test)]
+                step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "returned cost combat removal",
                 );
                 // 506.4, same reasoning and same defect class as the sibling
                 // arm just below: this cost's own candidate list
@@ -10218,9 +10263,14 @@ fn commit_cost_components_from_plan_v1(
                     .retain(|&attacker| attacker != object_cost_chosen[0]);
             }
             CostComponent::ReturnControlledUnblockedAttackerToOwnersHand => {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::zone_change(object_cost_chosen[0], Zone::Hand),
+                )?;
+                #[cfg(test)]
+                step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "returned cost combat removal",
                 );
                 // 506.4: a permanent removed from the battlefield leaves combat.
                 // Without this, the returned attacker's id survives as a stale
@@ -10251,22 +10301,22 @@ fn commit_cost_components_from_plan_v1(
                     ),
                 );
             }
-            CostComponent::PayLife(amount) => event::propose_and_commit(
+            CostComponent::PayLife(amount) => event::try_propose_and_commit(
                 state,
                 ProposedEvent::life_payment(player, i32::from(*amount)),
-            ),
+            )?,
             CostComponent::DiscardCards(_) => {}
             CostComponent::TapOtherUntappedControlledPermanentWithSubtype(_)
             | CostComponent::TapFishingPoleAttachedToSource
             | CostComponent::TapOtherUntappedControlledCreatureV1 => {
-                event::propose_and_commit(state, ProposedEvent::tap(object_cost_chosen[0]));
+                event::try_propose_and_commit(state, ProposedEvent::tap(object_cost_chosen[0]))?;
             }
             CostComponent::TapUntappedControlledPermanent(_) => {
-                event::propose_and_commit(state, ProposedEvent::tap(object_cost_chosen[0]));
+                event::try_propose_and_commit(state, ProposedEvent::tap(object_cost_chosen[0]))?;
             }
             CostComponent::TapUntappedControlledPermanentsV1 { .. } => {
                 for &object in object_cost_chosen {
-                    event::propose_and_commit(state, ProposedEvent::tap(object));
+                    event::try_propose_and_commit(state, ProposedEvent::tap(object))?;
                 }
             }
             CostComponent::RemovePlusOneCountersFromControlledCreatures(amount) => {
@@ -10278,19 +10328,23 @@ fn commit_cost_components_from_plan_v1(
             CostComponent::ConvokeMana(cost) => {
                 #[cfg(feature = "standard-magezero-fixtures")]
                 {
-                    let (creatures, plan) =
-                        crate::standard_keywords_v1::convoke_plan(cost, player, state)?;
+                    let Some((creatures, plan)) =
+                        crate::standard_keywords_v1::convoke_plan(cost, player, state)
+                    else {
+                        return Ok(None);
+                    };
                     for &creature in &creatures {
-                        event::propose_and_commit(state, ProposedEvent::tap(creature));
+                        event::try_propose_and_commit(state, ProposedEvent::tap(creature))?;
                     }
                     mana_spent = pay_plan(state, player, &plan);
+                    step_bound_v1::crossed_v1(state)?;
                     state.objects.get_mut(source).v4.convoked_creatures_v1 =
                         u8::try_from(creatures.len()).unwrap_or(u8::MAX);
                 }
                 #[cfg(not(feature = "standard-magezero-fixtures"))]
                 {
                     let _ = cost;
-                    return None;
+                    return Ok(None);
                 }
             }
             CostComponent::RevealHandIfNoCardsWithType(_) => {
@@ -10304,18 +10358,18 @@ fn commit_cost_components_from_plan_v1(
             CostComponent::Loyalty(delta) => {
                 crate::planeswalker_v1::pay_loyalty_cost(state, source, *delta);
             }
-            CostComponent::SacrificeCreatureOrPayMana(_) => return None,
-            CostComponent::LoyaltyX => return None, // resolved to a concrete cost before payment
+            CostComponent::SacrificeCreatureOrPayMana(_) => return Ok(None),
+            CostComponent::LoyaltyX => return Ok(None), // resolved to a concrete cost before payment
             CostComponent::Crew(_) => {
                 crate::standard_cards_v1::record_crew(state, source, object_cost_chosen);
                 for &object in object_cost_chosen {
-                    event::propose_and_commit(state, ProposedEvent::tap(object));
+                    event::try_propose_and_commit(state, ProposedEvent::tap(object))?;
                 }
             }
-            CostComponent::ExileCraftArtifactMaterial => event::propose_and_commit(
+            CostComponent::ExileCraftArtifactMaterial => event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(object_cost_chosen[0], Zone::Exile),
-            ),
+            )?,
             CostComponent::RemoveNetCounterFromSelf => {
                 crate::standard_cards_v1::remove_net_counter(state, source);
             }
@@ -10326,18 +10380,26 @@ fn commit_cost_components_from_plan_v1(
                 state.objects.get_mut(source).counters.plus1_plus1 -= 1;
             }
             CostComponent::RemoveSourceCountersV1 { kind, count } => {
-                crate::drake_hatcher_v1::pay(state, source, *kind, *count)?;
+                let paid = crate::drake_hatcher_v1::pay(state, source, *kind, *count);
+                step_bound_v1::crossed_v1(state)?;
+                if paid.is_none() {
+                    return Ok(None);
+                }
             }
             CostComponent::PayEnergyV1(amount) => {
-                crate::eternal_cards_v1::pay_energy(state, player, *amount)?;
+                if crate::eternal_cards_v1::pay_energy(state, player, *amount).is_none() {
+                    return Ok(None);
+                }
             }
             CostComponent::ExileCardFromHandWithColorV1(_) => {
                 #[cfg(feature = "eternal-fixtures")]
                 let history_before = state.engine.event_history.len();
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::zone_change(object_cost_chosen[0], Zone::Exile),
-                );
+                )?;
+                #[cfg(test)]
+                step_bound_v1::late_writes_v1::note_if_crossed(state, "cost discard observer");
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_resolution_effect_discards(
                     state,
@@ -10347,13 +10409,15 @@ fn commit_cost_components_from_plan_v1(
             CostComponent::ExileCardsFromHandWithColorV1 { .. } => {
                 #[cfg(feature = "eternal-fixtures")]
                 let history_before = state.engine.event_history.len();
-                event::propose_and_commit_batch(
+                event::try_propose_and_commit_batch(
                     state,
                     object_cost_chosen
                         .iter()
                         .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
                         .collect(),
-                );
+                )?;
+                #[cfg(test)]
+                step_bound_v1::late_writes_v1::note_if_crossed(state, "cost discard observer");
                 #[cfg(feature = "eternal-fixtures")]
                 crate::eternal_sideboard_s1b_v1::meddling_mage_entry::note_resolution_effect_discards(
                     state,
@@ -10366,6 +10430,7 @@ fn commit_cost_components_from_plan_v1(
                 } else {
                     for &card in object_cost_chosen {
                         commit_discarded_cards_inner(state, &[card], false);
+                        step_bound_v1::crossed_v1(state)?;
                     }
                 }
             }
@@ -10379,14 +10444,20 @@ fn commit_cost_components_from_plan_v1(
                 } else {
                     for &card in object_cost_chosen {
                         commit_discarded_cards_inner(state, &[card], false);
+                        step_bound_v1::crossed_v1(state)?;
                     }
                 }
             }
             CostComponent::ReturnControlledPermanentsToOwnersHandV1 { .. } => {
                 for &object in object_cost_chosen {
-                    event::propose_and_commit(
+                    event::try_propose_and_commit(
                         state,
                         ProposedEvent::zone_change(object, Zone::Hand),
+                    )?;
+                    #[cfg(test)]
+                    step_bound_v1::late_writes_v1::note_if_crossed(
+                        state,
+                        "returned cost combat removal",
                     );
                     // 506.4: a permanent removed from the battlefield leaves
                     // combat.
@@ -10399,7 +10470,8 @@ fn commit_cost_components_from_plan_v1(
             }
         }
     }
-    Some(mana_spent)
+    step_bound_v1::crossed_v1(state)?;
+    Ok(Some(mana_spent))
 }
 
 /// Zone-changes exactly `chosen` to the graveyard -- the actual payment
@@ -19147,13 +19219,20 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
                 .iter()
                 .map(|binding| binding.object)
                 .collect::<Vec<_>>();
-            let paid = pay_cost_components(
+            let paid = match try_pay_cost_components_spending_mana(
                 state,
                 p.controller,
                 p.source,
                 ability.cost,
                 &object_cost_ids,
-            );
+                0,
+            ) {
+                Ok(spent) => spent.is_some(),
+                Err(crossed) => {
+                    crossed.settle_at(state, p.source);
+                    return;
+                }
+            };
             if !paid {
                 state.engine.pending_activation = None;
                 state.engine.halted =
@@ -31625,12 +31704,34 @@ pub(crate) fn put_ninjutsu_source_onto_battlefield_attacking(
     controller: PlayerId,
     expected_source: Option<ObjectLinkV4>,
 ) -> Result<(), String> {
+    match try_put_ninjutsu_source_onto_battlefield_attacking(
+        state,
+        source,
+        controller,
+        expected_source,
+    ) {
+        Ok(()) => Ok(()),
+        Err(StopV1::Refused(reason)) => Err(reason),
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle_at(state, source);
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn try_put_ninjutsu_source_onto_battlefield_attacking(
+    state: &mut GameState,
+    source: ObjectId,
+    controller: PlayerId,
+    expected_source: Option<ObjectLinkV4>,
+) -> Result<(), StopV1> {
+    step_bound_v1::crossed_v1(state)?;
     if !ninjutsu_resolution_window_ok(controller, state) {
-        return Err("ninjutsu resolved outside its post-blockers combat window".to_string());
+        return Err("ninjutsu resolved outside its post-blockers combat window".into());
     }
     let expected_source = expected_source.ok_or("ninjutsu effect lost its hand source binding")?;
     if expected_source.object != source {
-        return Err("ninjutsu effect source binding changed".to_string());
+        return Err("ninjutsu effect source binding changed".into());
     }
     let object = state
         .objects
@@ -31643,7 +31744,7 @@ pub(crate) fn put_ninjutsu_source_onto_battlefield_attacking(
         || (!definition.has_type(CardType::Creature)
             && definition.name != "Kaito, Bane of Nightmares")
     {
-        return Err("ninjutsu source definition or owner changed".to_string());
+        return Err("ninjutsu source definition or owner changed".into());
     }
     // Mage's NinjutsuEffect returns without moving a source that left the
     // exact revealed hand incarnation. The ability remains valid and simply
@@ -31671,7 +31772,7 @@ pub(crate) fn put_ninjutsu_source_onto_battlefield_attacking(
         .combat
         .blocked_by
         .retain(|(attacker, _)| *attacker != source);
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Battlefield));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Battlefield))?;
     state.objects.get_mut(source).tapped = true;
     state.engine.combat.attackers.push(source);
     Ok(())
@@ -32709,11 +32810,18 @@ pub(crate) fn step_without_linked_aura_v1(
             }
             #[cfg(feature = "eternal-fixtures")]
             if crate::eternal_cards_v1::e3::playable_land_back_face(state, id) {
-                crate::eternal_cards_v1::e3::play_land_back_face(state, p, id);
+                if let Err(crossed) = crate::eternal_cards_v1::e3::play_land_back_face(state, p, id) {
+                    crossed.settle_at(state, id);
+                    return Ok(());
+                }
                 state.players[p.index()].lands_played_this_turn += 1;
                 crate::eternal_cards_v1::e3::note_land_played(state, p, id);
                 crate::eternal_e5a_v1::note_land_played(state, p);
                 collect_and_queue_triggers(state);
+                if let Err(crossed) = step_bound_v1::crossed_v1(state) {
+                    crossed.settle_at(state, id);
+                    return Ok(());
+                }
                 state.engine.priority_passes = [false, false];
                 state.priority_player = p;
                 return Ok(());
@@ -32813,10 +32921,27 @@ pub(crate) fn step_without_linked_aura_v1(
                 state.priority_player = p;
                 return Ok(());
             }
-            if crate::standard_legends_v1::activate_gwenna_mana(state,p,source,index)?
-                || crate::standard_cards_v1::activate_cauldron_mana(state,p,source,index) {
+            let gwenna = crate::standard_legends_v1::activate_gwenna_mana(state, p, source, index)?;
+            if let Err(crossed) = step_bound_v1::crossed_v1(state) {
+                crossed.settle_at(state, source);
+                return Ok(());
+            }
+            let mana_ability = if gwenna {
+                true
+            } else {
+                match crate::standard_cards_v1::activate_cauldron_mana(state, p, source, index) {
+                    Ok(activated) => activated,
+                    Err(crossed) => {
+                        crossed.settle_at(state, source);
+                        return Ok(());
+                    }
+                }
+            };
+            if mana_ability {
                 collect_and_queue_triggers(state);
-            } else { begin_activation(state, p, source, index); }
+            } else {
+                begin_activation(state, p, source, index);
+            }
             Ok(())
         }
         Action::CastSpell(id) => {
@@ -36186,6 +36311,24 @@ fn play_land(
     chosen_color: Option<ManaColor>,
     owned_resolution_parent: bool,
 ) -> Result<(), String> {
+    match try_play_land(state, player, id, chosen_color, owned_resolution_parent) {
+        Ok(()) => Ok(()),
+        Err(StopV1::Refused(reason)) => Err(reason),
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle_at(state, id);
+            Err(step_bound_v1::RECONSTRUCTION_CROSSED_V1.into())
+        }
+    }
+}
+
+fn try_play_land(
+    state: &mut GameState,
+    player: PlayerId,
+    id: ObjectId,
+    chosen_color: Option<ManaColor>,
+    owned_resolution_parent: bool,
+) -> Result<(), StopV1> {
+    step_bound_v1::crossed_v1(state)?;
     resolution_cast_v1::validate_child(state, id, player, true, owned_resolution_parent)?;
     let muldrotha_land = muldrotha_v1::land_input(state, id, player)?;
     #[cfg(feature = "eternal-fixtures")]
@@ -36208,7 +36351,7 @@ fn play_land(
         if let ProposedEvent::ZoneChange(change) = &mut event {
             change.counter_origin_v48 = Some(crate::doubling_season_v48::CounterOriginV48::Rule);
         }
-        event::propose_and_commit(state, event);
+        event::try_propose_and_commit(state, event)?;
     } else if tinybones_land.is_some()
         || resolution_cast_v1::permit(state, id).is_some_and(|p| p.land)
         || (state.objects.get(id).zone == Zone::Exile
@@ -36219,10 +36362,10 @@ fn play_land(
         // A land played from exile enters under its player's control (CR 305.2),
         // even when the permission lets that player use an opponent's card.
         // A player's own exiled land keeps the ordinary move below.
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change_to_battlefield_under_controller(id, player),
-        );
+        )?;
     } else {
         effect::execute(
             &EffectOp::MoveObject {
@@ -36232,11 +36375,14 @@ fn play_land(
             &ctx,
             state,
         );
+        step_bound_v1::crossed_v1(state)?;
     }
     muldrotha_v1::record_land(state, muldrotha_land);
+    step_bound_v1::crossed_v1(state)?;
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c9b_v1::finish_graveyard_land_play(state, serra_land, id);
     tinybones_v72::record_land(state, tinybones_land, id);
+    step_bound_v1::crossed_v1(state)?;
     state.objects.get_mut(id).v4.chosen_color = chosen_color;
     state.players[player.index()].lands_played_this_turn = next_land_count;
     #[cfg(feature = "eternal-fixtures")]
@@ -36246,7 +36392,9 @@ fn play_land(
     if resolution_cast_v1::finish_child(state)? {
         return Ok(());
     }
+    step_bound_v1::crossed_v1(state)?;
     collect_and_queue_triggers(state);
+    step_bound_v1::crossed_v1(state)?;
     state.engine.priority_passes = [false, false];
     state.priority_player = player;
     Ok(())
@@ -38055,6 +38203,22 @@ fn finalize_activation(state: &mut GameState) {
                 .and_then(|id| crate::attack_target_v1::attacked_planeswalker(state, *id))
         })
         .flatten();
+    let pay = |world: &mut GameState, components: &[CostComponent], picks: &[ObjectId]| {
+        match try_pay_cost_components_spending_mana(
+            world,
+            pending.controller,
+            pending.source,
+            components,
+            picks,
+            x_value,
+        ) {
+            Ok(spent) => spent.is_some(),
+            Err(crossed) => {
+                crossed.settle_at(world, pending.source);
+                false
+            }
+        }
+    };
     let paid = if crate::eternal_sideboard_s1d_v1::martyr::ability(ability) {
         // Martyr enters here only through its transaction-owned Finish.
         let revealed = crate::eternal_sideboard_s1d_v1::martyr::reveal(state, &pending);
@@ -38064,16 +38228,7 @@ fn finalize_activation(state: &mut GameState) {
             true
         } else {
             match revealed {
-                Ok(revealed)
-                    if pay_cost_components_with_x(
-                        state,
-                        pending.controller,
-                        pending.source,
-                        ability.cost,
-                        &[],
-                        x_value,
-                    ) && state.engine.halted.is_none() =>
-                {
+                Ok(revealed) if pay(state, ability.cost, &[]) && state.engine.halted.is_none() => {
                     frozen.martyr_revealed = Some(revealed);
                     true
                 }
@@ -38095,14 +38250,8 @@ fn finalize_activation(state: &mut GameState) {
         } else {
             match input {
                 Ok(index)
-                    if pay_cost_components_with_x(
-                        &mut transaction,
-                        pending.controller,
-                        pending.source,
-                        ability.cost,
-                        &object_cost_ids,
-                        x_value,
-                    ) && transaction.engine.halted.is_none() =>
+                    if pay(&mut transaction, ability.cost, &object_cost_ids)
+                        && transaction.engine.halted.is_none() =>
                 {
                     frozen.fiend_input = index;
                     *state = transaction;
@@ -38134,14 +38283,8 @@ fn finalize_activation(state: &mut GameState) {
             } else {
                 match departure {
                     Ok(index)
-                        if pay_cost_components_with_x(
-                            &mut transaction,
-                            pending.controller,
-                            pending.source,
-                            ability.cost,
-                            &object_cost_ids,
-                            x_value,
-                        ) && transaction.engine.halted.is_none() =>
+                        if pay(&mut transaction, ability.cost, &object_cost_ids)
+                            && transaction.engine.halted.is_none() =>
                     {
                         frozen.fixed_departure = Some(index);
                         *state = transaction;
@@ -38156,16 +38299,7 @@ fn finalize_activation(state: &mut GameState) {
                     }
                 }
             }
-        } else if owner.requires_tap()
-            && !pay_cost_components_with_x(
-                state,
-                pending.controller,
-                pending.source,
-                &[CostComponent::Tap],
-                &object_cost_ids,
-                x_value,
-            )
-        {
+        } else if owner.requires_tap() && !pay(state, &[CostComponent::Tap], &object_cost_ids) {
             false
         } else if crate::step_bound_v1::work_exceeded_v1(state) {
             // The tap was the crossing: no departure receipt or sacrifice
@@ -38177,27 +38311,13 @@ fn finalize_activation(state: &mut GameState) {
                 Ok(_) if crate::step_bound_v1::work_exceeded_v1(state) => true,
                 Ok(index) => {
                     frozen.fixed_departure = Some(index);
-                    pay_cost_components_with_x(
-                        state,
-                        pending.controller,
-                        pending.source,
-                        &[owner.sacrifice_cost()],
-                        &object_cost_ids,
-                        x_value,
-                    )
+                    pay(state, &[owner.sacrifice_cost()], &object_cost_ids)
                 }
                 Err(_) => false,
             }
         }
     } else {
-        pay_cost_components_with_x(
-            state,
-            pending.controller,
-            pending.source,
-            ability.cost,
-            &object_cost_ids,
-            x_value,
-        )
+        pay(state, ability.cost, &object_cost_ids)
     };
     // The payment stops at a crossing charge, and the activation stops with
     // it: no halt, special action, stack object, receipt or ninjutsu record
@@ -50996,3 +51116,7 @@ mod t17_draw_continuation_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_control_change_tests.rs"]
 mod t17_control_change_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_event_adapter_tests/mod.rs"]
+mod t17_event_adapter_tests;

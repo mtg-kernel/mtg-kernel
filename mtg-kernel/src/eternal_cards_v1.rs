@@ -26,6 +26,7 @@ use crate::standard_cards_v1::{
     StandardChosenActionV1, StandardOpV1, StandardPermanentFilterV1, StandardTriggerV1,
 };
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{self, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -1716,7 +1717,8 @@ pub fn campfire_shuffle_graveyard() -> EffectOp {
     ))
 }
 
-pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    step_bound_v1::crossed_v1(state)?;
     match op {
         EternalOpV1::VintageV1(op) => crate::eternal_vintage_v1::execute(op, ctx, state),
         EternalOpV1::LurrusV1(op) => crate::eternal_lurrus_v1::execute(op, ctx, state),
@@ -1725,9 +1727,9 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         EternalOpV1::E5aV1(op) => crate::eternal_e5a_v1::execute(op, ctx, state),
         EternalOpV1::E6bV1(op) => crate::eternal_pauper_e6b_v1::execute(op, ctx, state),
         EternalOpV1::E7aV1(op) => crate::eternal_legacy_e7a_v1::execute(op, ctx, state),
-        EternalOpV1::E7bV1(op) => crate::eternal_vintage_e7b_v1::execute(op, ctx, state),
+        EternalOpV1::E7bV1(op) => return crate::eternal_vintage_e7b_v1::execute(op, ctx, state),
         EternalOpV1::E8bV1(op) => crate::eternal_pauper_e8b_v1::execute(op, ctx, state),
-        EternalOpV1::E8aV1(op) => crate::eternal_legacy_e8a_v1::execute(op, ctx, state),
+        EternalOpV1::E8aV1(op) => return crate::eternal_legacy_e8a_v1::execute(op, ctx, state),
         EternalOpV1::E9bV1(op) => crate::eternal_e9b_v1::execute(op, ctx, state),
         EternalOpV1::S1dV1(op) => crate::eternal_sideboard_s1d_v1::execute(op, ctx, state),
         EternalOpV1::S1bV1(op) => crate::eternal_sideboard_s1b_v1::execute(op, ctx, state),
@@ -1802,12 +1804,12 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .try_get(ctx.source)
                 .and_then(|source| CARD_DEFS.get(source.card_def as usize))
             else {
-                return;
+                return Ok(());
             };
             let spec = def.target_spec;
             for (index, &(power, toughness)) in pumps.iter().enumerate() {
                 let Ok(slot) = u8::try_from(index) else {
-                    return;
+                    return Ok(());
                 };
                 if !ctx.target_incarnation_matches(index, state)
                     || !crate::engine::effect_target_is_legal(
@@ -1854,13 +1856,13 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let player = ctx.controller;
             let cards = state.players[player.index()].graveyard.clone();
             if !cards.is_empty() {
-                event::propose_and_commit_batch(
+                event::try_propose_and_commit_batch(
                     state,
                     cards
                         .into_iter()
                         .map(|card| ProposedEvent::zone_change(card, Zone::Library))
                         .collect(),
-                );
+                )?;
             }
             if state.shuffle_library(player).is_err() {
                 state.engine.halted = Some((
@@ -1871,12 +1873,12 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         EternalOpV1::DestroyTargetCreatureManaValueAtMostRevoltV1 { normal, revolt } => {
             let Some(Target::Object(object)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || state.objects.get(object).zone != Zone::Battlefield
             {
-                return;
+                return Ok(());
             }
             let maximum = if permanent_left_battlefield_this_turn(state, ctx.controller) {
                 *revolt
@@ -1935,7 +1937,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         EternalOpV1::LookAtRandomCardInTargetHandV1 => {
             let Some(Target::Player(player)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             match state.random_hand_card_v1(player) {
                 Ok(Some(card)) => {
@@ -1965,7 +1967,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             state
                 .eternal_v1
@@ -1990,14 +1992,14 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .iter()
                 .any(|&object| crate::engine::has_effective_subtype(state, object, Subtype::Army));
             if controls_army {
-                return;
+                return Ok(());
             }
             let Some(token_def) = card_id_by_name(ORC_ARMY_TOKEN) else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             crate::effect::execute(
                 &EffectOp::CreateToken {
@@ -2014,10 +2016,10 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let Some(live) = state.objects.try_get(contract.source) else {
-                return;
+                return Ok(());
             };
             if live.zone != Zone::Battlefield
                 || live.zone_change_count != contract.zone_change_count
@@ -2026,16 +2028,16 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     .get(usize::from(live.card_def))
                     .is_none_or(|def| def.transform_face.is_none())
             {
-                return;
+                return Ok(());
             }
             let owner = live.owner;
             let Some(exile_generation) = live.zone_change_count.checked_add(1) else {
-                return;
+                return Ok(());
             };
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(contract.source, Zone::Exile),
-            );
+            )?;
             // Leaving the battlefield may clear a copied definition. Only this
             // exile incarnation, with a permanent back face, can return (712.11a).
             if state.engine.halted.is_none()
@@ -2050,10 +2052,10 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                             && event::battlefield_back_face_v1(exiled.card_def).is_some()
                     })
             {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::transformed_battlefield_return(contract.source, 1, owner),
-                );
+                )?;
             }
         }
         EternalOpV1::ShrinkAttackersUntilYourNextTurnV1 => {
@@ -2062,7 +2064,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             state
                 .eternal_v1
@@ -2075,7 +2077,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         EternalOpV1::ShrinkAttackerV1 { attacker } => {
             let Some(live) = state.objects.try_get(attacker.object) else {
-                return;
+                return Ok(());
             };
             if live.zone == Zone::Battlefield
                 && live.zone_change_count == attacker.zone_change_count
@@ -2137,10 +2139,10 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         | EternalOpV1::AcererakAttacksV1 => e3::execute(op, ctx, state),
         EternalOpV1::RemoveMinusOneCounterFromSourceV1 => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let Some(live) = state.objects.try_get(contract.source) else {
-                return;
+                return Ok(());
             };
             if live.zone == Zone::Battlefield
                 && live.zone_change_count == contract.zone_change_count
@@ -2154,6 +2156,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
     }
+    step_bound_v1::crossed_v1(state)
 }
 
 /// The number of distinct card types among `cards` (delirium, Nethergoyf).

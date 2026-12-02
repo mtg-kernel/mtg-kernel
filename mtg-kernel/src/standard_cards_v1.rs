@@ -13,6 +13,7 @@ use crate::mana::ManaColor;
 use crate::state::{GameState, Target, Zone};
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{self, BoundCrossedV1, ChargeV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -2275,8 +2276,15 @@ pub(crate) fn register_reflection_delayed_sacrifice(
 }
 
 pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    step_bound_v1::crossed_v1(state)?;
     match op {
-        StandardOpV1::EternalV1(op) => crate::eternal_cards_v1::execute(op, ctx, state),
+        StandardOpV1::EternalV1(op) => return crate::eternal_cards_v1::execute(op, ctx, state),
         StandardOpV1::VivienReidEmblemV1 => {
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -2355,7 +2363,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
 
         StandardOpV1::BankbusterAfterDraw => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let charge = if source_incarnation_live(ctx, state) {
                 state.objects.get(ctx.source).counters.charge
@@ -2419,7 +2427,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         StandardOpV1::RoomEnters => room_enters(ctx, state),
-        StandardOpV1::AuraEnters => aura_enters_battlefield(ctx, state),
+        StandardOpV1::AuraEnters => return aura_enters_battlefield(ctx, state),
         StandardOpV1::OpponentLosesLifeIfYouGainedLife { amount } => {
             if life_changed_this_turn(state, ctx.controller, false) {
                 event::propose_and_commit(
@@ -2438,7 +2446,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         StandardOpV1::EachControlledCreatureDealsOneDamageToTarget => {
             let Some(Target::Object(target)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             let live = state.objects.get(target);
             if !ctx.target_incarnation_matches(0, state)
@@ -2446,7 +2454,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 || live.controller == ctx.controller
                 || !crate::engine::object_has_type(state, target, CardType::Creature)
             {
-                return;
+                return Ok(());
             }
             let damage = state.players[ctx.controller.index()]
                 .battlefield
@@ -2550,28 +2558,26 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         StandardOpV1::GainControlOfTargetCreatureCopyAtXFive => {
             let Some(Target::Object(object)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             let live = state.objects.get(object);
             if live.zone != Zone::Battlefield
                 || !crate::engine::object_has_type(state, object, CardType::Creature)
                 || mana_value(state, object) > ctx.x_value
             {
-                return;
+                return Ok(());
             }
-            if try_gain_control(state, object, ctx.controller).is_err() {
-                return;
-            }
+            try_gain_control(state, object, ctx.controller)?;
             if ctx.x_value >= 5 {
-                create_token_copy(state, object, ctx.controller);
+                try_create_token_copy(state, object, ctx.controller)?;
             }
         }
         StandardOpV1::ReturnSourceTappedAndTransformed => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let Some(card) = state.objects.try_get(ctx.source) else {
-                return;
+                return Ok(());
             };
             // Only the card the dying permanent became, still in the
             // graveyard it went to (400.7).
@@ -2579,7 +2585,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 || card.zone != Zone::Graveyard
                 || card.zone_change_count != contract.zone_change_count + 1
             {
-                return;
+                return Ok(());
             }
             let owner = card.owner;
             let mut entry = ProposedEvent::transformed_battlefield_return(ctx.source, 1, owner);
@@ -2590,10 +2596,10 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         StandardOpV1::ReturnExiledSourceTransformed => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let Some(card) = state.objects.try_get(ctx.source) else {
-                return;
+                return Ok(());
             };
             // Only the card the source became when the cost exiled it
             // (400.7).
@@ -2601,7 +2607,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 || card.zone != Zone::Exile
                 || card.zone_change_count != contract.zone_change_count + 1
             {
-                return;
+                return Ok(());
             }
             let owner = card.owner;
             event::propose_and_commit(
@@ -2611,7 +2617,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         StandardOpV1::TapTargetAndLockActivations => {
             let Some(Target::Object(object)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !target_matches(
@@ -2621,7 +2627,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     state,
                 )
             {
-                return;
+                return Ok(());
             }
             event::propose_and_commit(state, ProposedEvent::tap(object));
             let live = state.objects.get(object);
@@ -2652,12 +2658,12 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .ability_source_contract
                 .is_some_and(|s| crate::drakuseth_damage_source_v76::owns_definition(s.card_def))
             {
-                return;
+                return Ok(());
             }
             let Some(source) = ctx.ability_source_contract.filter(|source| {
                 source.source == ctx.source && source.controller == ctx.controller
             }) else {
-                return;
+                return Ok(());
             };
             let events = ctx
                 .targets
@@ -2720,7 +2726,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         StandardOpV1::BindCopyCastSpell => {}
-        StandardOpV1::ExileTargetCardWithSource => exile_card_with_source(ctx, state),
+        StandardOpV1::ExileTargetCardWithSource => return exile_card_with_source(ctx, state),
         StandardOpV1::AddLoyaltyToSource { amount } => {
             if source_incarnation_live(ctx, state) {
                 crate::planeswalker_v1::change_loyalty_effect(
@@ -2739,7 +2745,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .filter(|&object| !crate::engine::object_has_type(state, object, CardType::Land))
                 .collect::<Vec<_>>();
             if moving.is_empty() {
-                return;
+                return Ok(());
             }
             let mut owners = moving
                 .iter()
@@ -2760,7 +2766,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -2793,7 +2799,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         StandardOpV1::CopyTargetWithHasteSacrificeAtEndStep => {
             let Some(Target::Object(object)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !target_matches(
@@ -2804,7 +2810,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 )
                 || object == ctx.source
             {
-                return;
+                return Ok(());
             }
             if crate::doubling_season_v48::requires_successor(state)
                 || (cfg!(feature = "eternal-fixtures")
@@ -2816,7 +2822,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         crate::self_reflection_v1::ANONYMOUS_BLUEPRINT,
                     )
                     .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id)) else {
-                        return;
+                        return Ok(());
                     };
                     (anonymous, 0)
                 } else {
@@ -2828,7 +2834,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 let copied_nightmare =
                     match crate::effect::harvester_v1::copiable_nightmare(state, object) {
                         Ok(value) => value,
-                        Err(_) => return,
+                        Err(_) => return Ok(()),
                     };
                 let mut proposal = ProposedEvent::create_token(definition, ctx.controller);
                 if let ProposedEvent::CreateToken(token) = &mut proposal {
@@ -2842,15 +2848,14 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
                             state, object,
                         ) {
                             Ok(count) => count,
-                            Err(_) => return,
+                            Err(_) => return Ok(()),
                         },
                         ..Default::default()
                     });
                 }
-                event::propose_and_commit_batch(state, vec![proposal]);
-                return;
+                return event::try_propose_and_commit_batch(state, vec![proposal]);
             }
-            if let Some(token) = create_token_copy(state, object, ctx.controller) {
+            if let Some(token) = try_create_token_copy(state, object, ctx.controller)? {
                 let incarnation = (token, state.objects.get(token).zone_change_count);
                 let source = ctx.ability_source_contract.unwrap_or_else(|| {
                     crate::state::AbilitySourceContractV4::capture(state, ctx.source)
@@ -2865,10 +2870,10 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         StandardOpV1::SacrificeSourceAtEndStep => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let Some(live) = state.objects.try_get(ctx.source) else {
-                return;
+                return Ok(());
             };
             if live.zone == Zone::Battlefield
                 && live.zone_change_count == contract.zone_change_count
@@ -2899,6 +2904,7 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
             panic!("choice-bearing effects must use the resumable interpreter")
         }
     }
+    step_bound_v1::crossed_v1(state)
 }
 
 /// A permanent's mana value (202.3), from its card's mana cost.
@@ -2950,6 +2956,17 @@ pub(crate) fn create_token_copy(
     original: ObjectId,
     controller: PlayerId,
 ) -> Option<ObjectId> {
+    try_create_token_copy(state, original, controller)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn try_create_token_copy(
+    state: &mut GameState,
+    original: ObjectId,
+    controller: PlayerId,
+) -> Result<Option<ObjectId>, BoundCrossedV1> {
+    step_bound_v1::crossed_v1(state)?;
     if !crate::linked_aura_operation_v1::locally_owned(state)
         && (crate::heraldic_banner_v1::owns_definition(state.objects.get(original).card_def)
             || crate::banner_of_kinship_v1::entry::owns_entry_definition(
@@ -2959,7 +2976,7 @@ pub(crate) fn create_token_copy(
         if state.objects.get(original).zone != Zone::Battlefield
             || state.objects.get(original).v4.face_down_v1.is_some()
         {
-            return None;
+            return Ok(None);
         }
         let source = crate::state::AbilitySourceContractV4::capture(state, original);
         let history_start = state.engine.event_history.len();
@@ -2974,7 +2991,8 @@ pub(crate) fn create_token_copy(
                 crate::linked_aura_operation_v1::OperationV1::CopyTokenV36 { source, controller }
             },
         );
-        return state
+        step_bound_v1::crossed_v1(state)?;
+        return Ok(state
             .engine
             .event_history
             .range_v2(history_start..)
@@ -2982,9 +3000,9 @@ pub(crate) fn create_token_copy(
             .find_map(|event| match event {
                 CommittedEvent::CreateToken { object, .. } => Some(*object),
                 _ => None,
-            });
+            }));
     }
-    create_token_copy_without_banner_owner(state, original, controller)
+    try_create_token_copy_without_banner_owner(state, original, controller)
 }
 
 pub(crate) fn create_token_copy_without_banner_owner(
@@ -2992,10 +3010,26 @@ pub(crate) fn create_token_copy_without_banner_owner(
     original: ObjectId,
     controller: PlayerId,
 ) -> Option<ObjectId> {
+    try_create_token_copy_without_banner_owner(state, original, controller)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn try_create_token_copy_without_banner_owner(
+    state: &mut GameState,
+    original: ObjectId,
+    controller: PlayerId,
+) -> Result<Option<ObjectId>, BoundCrossedV1> {
+    step_bound_v1::crossed_v1(state)?;
     let live = state.objects.get(original);
     let (card_def, face) = (live.card_def, live.v4.face_index);
-    let copied_abilities = event::copiable_token_abilities_v1(state, original).ok()?;
-    let copied_nightmare = crate::effect::harvester_v1::copiable_nightmare(state, original).ok()?;
+    let Ok(copied_abilities) = event::copiable_token_abilities_v1(state, original) else {
+        return Ok(None);
+    };
+    let Ok(copied_nightmare) = crate::effect::harvester_v1::copiable_nightmare(state, original)
+    else {
+        return Ok(None);
+    };
     if crate::doubling_season_v48::requires_successor(state)
         || (cfg!(feature = "eternal-fixtures")
             && crate::eternal_cube_c9c_v1::token_doubler_count(state, controller) > 0)
@@ -3003,10 +3037,13 @@ pub(crate) fn create_token_copy_without_banner_owner(
         || copied_nightmare
     {
         let (card_def, face) = if live.v4.face_down_v1.is_some() {
-            let anonymous =
-                crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)?;
+            let Some(anonymous) =
+                crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
+            else {
+                return Ok(None);
+            };
             if !crate::self_reflection_v1::anonymous_blueprint_is_exact(anonymous) {
-                return None;
+                return Ok(None);
             }
             (anonymous, 0)
         } else {
@@ -3023,8 +3060,10 @@ pub(crate) fn create_token_copy_without_banner_owner(
             });
         }
         let start = state.engine.event_history.len();
-        event::propose_and_commit_batch(state, vec![proposal]);
-        return state
+        event::try_propose_and_commit_batch(state, vec![proposal])?;
+        #[cfg(test)]
+        step_bound_v1::late_writes_v1::note_if_crossed(state, "token copy batch receipt lookup");
+        return Ok(state
             .engine
             .event_history
             .range_v2(start..)
@@ -3032,10 +3071,12 @@ pub(crate) fn create_token_copy_without_banner_owner(
             .find_map(|event| match event {
                 CommittedEvent::CreateToken { object, .. } => Some(*object),
                 _ => None,
-            });
+            }));
     }
     let start = state.engine.event_log.len();
-    event::propose_and_commit(state, ProposedEvent::create_token(card_def, controller));
+    event::try_propose_and_commit(state, ProposedEvent::create_token(card_def, controller))?;
+    #[cfg(test)]
+    step_bound_v1::late_writes_v1::note_if_crossed(state, "token copy receipt lookup");
     let created = state.engine.event_log[start..]
         .iter()
         .find_map(|event| match event {
@@ -3045,14 +3086,14 @@ pub(crate) fn create_token_copy_without_banner_owner(
     if let Some(token) = created {
         state.objects.get_mut(token).v4.is_token = true;
         if face != 0 && CARD_DEFS[card_def as usize].transform_face.is_some() {
-            event::propose_and_commit(state, ProposedEvent::transform_in_place(token, face));
+            event::try_propose_and_commit(state, ProposedEvent::transform_in_place(token, face))?;
         }
         // The copy's entry face is part of its creation: Staff of the
         // Storyteller (Vintage Cube wave C3c) reads its creature status now.
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_cube_c3c_v1::token_face_initialized(state, token);
     }
-    created
+    Ok(created)
 }
 
 const fn trigger(condition: TriggerCondition, effect: fn() -> EffectOp) -> TriggeredAbilityDef {
@@ -4250,9 +4291,9 @@ pub(crate) fn aura_host_legal(
     Some(live.zone == Zone::Battlefield && live.controller == controller && type_ok(card_type))
 }
 
-fn aura_enters_battlefield(ctx: &ExecCtx, state: &mut GameState) {
+fn aura_enters_battlefield(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(Target::Object(host)) = ctx.targets.first().copied() else {
-        return;
+        return Ok(());
     };
     let def = &CARD_DEFS[state.objects.get(ctx.source).card_def as usize];
     let legal = state.objects.get(ctx.source).zone == Zone::Stack
@@ -4263,15 +4304,15 @@ fn aura_enters_battlefield(ctx: &ExecCtx, state: &mut GameState) {
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
-    event::propose_and_commit(
+    event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change(ctx.source, Zone::Battlefield),
-    );
+    )?;
     let aura = state.objects.get(ctx.source);
     if aura.zone != Zone::Battlefield {
-        return;
+        return Ok(());
     }
     let aura_generation = aura.zone_change_count;
     let host_generation = state.objects.get(host).zone_change_count;
@@ -4284,6 +4325,7 @@ fn aura_enters_battlefield(ctx: &ExecCtx, state: &mut GameState) {
             ctx.source,
         ));
     }
+    Ok(())
 }
 
 /// Ward amounts `host` gains from this module's Auras attached to it
@@ -6109,17 +6151,17 @@ const CAULDRON_TRIGGERS: [TriggeredAbilityDef; 1] = [trigger(
     cauldron_counter,
 )];
 
-fn exile_card_with_source(ctx: &ExecCtx, state: &mut GameState) {
+fn exile_card_with_source(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(Target::Object(card)) = ctx.targets.first().copied() else {
-        return;
+        return Ok(());
     };
     if !ctx.target_incarnation_matches(0, state) || state.objects.get(card).zone != Zone::Graveyard
     {
-        return;
+        return Ok(());
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
     let Some(source) = ctx.ability_source_contract else {
-        return;
+        return Ok(());
     };
     // Eternal catalog: a Cauldron that left before its ability resolved
     // (sacrificed, or swapped by Goblin Welder) links nothing; a mark on its
@@ -6129,7 +6171,7 @@ fn exile_card_with_source(ctx: &ExecCtx, state: &mut GameState) {
             live.zone != Zone::Battlefield || live.zone_change_count != source.zone_change_count
         })
     {
-        return;
+        return Ok(());
     }
     if state.objects.get(card).zone == Zone::Exile {
         state.objects.get_mut(card).v4.exiled_by = Some(crate::state::ObjectLinkV4 {
@@ -6137,6 +6179,7 @@ fn exile_card_with_source(ctx: &ExecCtx, state: &mut GameState) {
             zone_change_count: source.zone_change_count,
         });
     }
+    Ok(())
 }
 
 /// The creature cards exiled with the Agatha's Soul Cauldron `player`
@@ -6401,27 +6444,28 @@ pub(crate) fn activate_cauldron_mana(
     player: PlayerId,
     source: ObjectId,
     index: u8,
-) -> bool {
+) -> Result<bool, BoundCrossedV1> {
+    step_bound_v1::crossed_v1(state)?;
     let Some(grant) = capture_cauldron_grant(state, source, index).0 else {
-        return false;
+        return Ok(false);
     };
     let def = &CARD_DEFS[grant.donor.card_def as usize];
     if usize::from(grant.local_index) < def.activated_abilities.len() {
-        return false;
+        return Ok(false);
     }
     let Some(ability) = cauldron_ability_of(grant.donor.card_def, grant.local_index) else {
-        return false;
+        return Ok(false);
     };
     let EffectOp::AddMana { colors, .. } = (ability.effect)() else {
-        return false;
+        return Ok(false);
     };
-    event::propose_and_commit(state, ProposedEvent::tap(source));
-    event::propose_and_commit(state, ProposedEvent::mana_add(player, colors));
+    event::try_propose_and_commit(state, ProposedEvent::tap(source))?;
+    event::try_propose_and_commit(state, ProposedEvent::mana_add(player, colors))?;
     note_cauldron_activation(state, grant);
     state.engine.priority_passes = [false, false];
     state.engine.mana_ability_activations += 1;
     state.engine.last_mana_ability_activator = Some(player);
-    true
+    Ok(true)
 }
 
 /// "You may spend mana as though it were mana of any color to activate
