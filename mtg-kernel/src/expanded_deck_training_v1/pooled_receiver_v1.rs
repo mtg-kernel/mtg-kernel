@@ -64,8 +64,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The durable path's zstd window bound (§4.3): 1 MiB, above level 1's 512 KiB.
 const DECODE_WINDOW_LOG_V1: u32 = 20;
 
-/// F, the typed bound's factor (revision 14 §4.12): the archive's largest typed size per decoded
-/// byte, with a margin.
+/// F, the typed bound's factor (revision 14 §4.12): over the 112,080 archived pair-02 records the
+/// largest typed size per decoded byte is 4.73 (the smallest record's), so 8 leaves 69% above it.
 pub(crate) const TYPED_BOUND_FACTOR_V1: u64 = 8;
 
 /// Ends a session's stream from another thread (§1).

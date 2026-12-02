@@ -33,8 +33,9 @@ pub(super) const GENERIC_OBJECT_V1: u64 = 2048;
 pub(super) const GENERIC_MEMBER_V1: u64 = 256;
 /// Per string byte there: the value, and up to two copies a map visitor keeps of a key.
 pub(super) const GENERIC_STRING_FACTOR_V1: u64 = 3;
-/// Fixed: the zstd context that opens a sealed record, and the parse's small allocations.
-pub(super) const FIXED_BYTES_V1: u64 = 1 << 20;
+/// Fixed: the zstd context that opens a sealed record (at most half of it, pinned by
+/// `header_types_fit_the_charges`), and the parse's small allocations.
+pub(super) const FIXED_BYTES_V1: u64 = 256 << 10;
 /// serde_json's scratch per byte of the longest token or nesting: its growth room for an
 /// escaped string, a long number or an ignored value's frames, and an error quoting a token
 /// (escaped for display, up to three bytes per byte).
@@ -594,6 +595,17 @@ mod tests {
             Map(Vec<(ContentMirrorV1<'a>, ContentMirrorV1<'a>)>),
         }
         assert!(size_of::<ContentMirrorV1<'static>>() as u64 <= CONTENT_BYTES_V1);
+        // The zstd context a sealed record is opened with, before and after a decompression.
+        let mut context = zstd::zstd_safe::DCtx::create();
+        let fresh = context.sizeof() as u64;
+        let frame = zstd::bulk::compress(&[7u8; 1 << 16], 1).unwrap();
+        let mut opened = vec![0u8; 1 << 16];
+        context.decompress(&mut opened[..], &frame).unwrap();
+        let used = context.sizeof() as u64;
+        assert!(
+            fresh.max(used) <= FIXED_BYTES_V1 / 2,
+            "the zstd context ({fresh} then {used} bytes) exceeds half the fixed charge"
+        );
         // A buffered (key, value) pair, with its vector's growth room.
         const _: () = assert!(3 * 2 * CONTENT_BYTES_V1 <= GENERIC_MEMBER_V1);
     }
