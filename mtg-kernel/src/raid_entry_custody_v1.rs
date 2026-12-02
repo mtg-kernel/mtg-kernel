@@ -141,7 +141,11 @@ pub(crate) fn capture_entry(
     if !definition(source) {
         return Ok(());
     }
-    if state.engine.event_history.scan_for_v1(&[EventKindV1::RaidEntryCaptureV1]).iter().any(|e|matches!(e,CommittedEvent::RaidEntryCaptureV1 {capture} if capture.entry_capture==entry_capture)){return Ok(());}
+    if state.engine.event_history.scan_for_v1(&[EventKindV1::RaidEntryCaptureV1]).iter().any(|event| {
+        matches!(event, CommittedEvent::RaidEntryCaptureV1 { capture } if capture.entry_capture == entry_capture)
+    }) {
+        return Ok(());
+    }
     let live = state.objects.get(source.source);
     let face_index = live.v4.face_index;
     let printed_active = live.zone == Zone::Battlefield

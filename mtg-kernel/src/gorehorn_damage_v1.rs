@@ -214,17 +214,19 @@ pub(crate) fn before_batch_departures(
                 && !seen.contains(&change.object)
             {
                 seen.push(change.object);
-                before_departure(state, change.object);
-                crate::step_bound_v1::crossed_v1(state)?;
+                before_departure(state, change.object)?;
             }
         }
     }
     Ok(())
 }
 
-pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
+pub(crate) fn before_departure(
+    state: &mut GameState,
+    id: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
     if !enabled() {
-        return;
+        return Ok(());
     }
     let live = state.objects.get(id);
     let same = |s: AbilitySourceContractV4| {
@@ -259,7 +261,7 @@ pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
             )
             .any(|p| p.source_contract.is_some_and(same));
     if !owned {
-        return;
+        return Ok(());
     }
     // A simultaneous batch froze this incarnation before any member moved.
     if state
@@ -276,7 +278,7 @@ pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
             CommittedEvent::ZoneChange { object, .. } if *object==id)))
         })
     {
-        return;
+        return Ok(());
     }
     let index = u32::try_from(state.engine.event_history.len())
         .expect("bounded Gorehorn departure history");
@@ -292,7 +294,6 @@ pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
                 facts,
             }),
         })
-        .defer_crossing_v1();
 }
 pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), String> {
     let row = state
@@ -1077,7 +1078,7 @@ mod tests {
             );
             let before = serde_json::to_vec(&state).unwrap();
             let hash = state.state_hash();
-            before_departure(&mut state, object);
+            before_departure(&mut state, object).unwrap();
             validate_state(&state).unwrap();
             assert!(public_sources(&state).unwrap().is_empty());
             assert_eq!(before, serde_json::to_vec(&state).unwrap());

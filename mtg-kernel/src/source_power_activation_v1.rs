@@ -56,16 +56,13 @@ pub(crate) fn capture_damage_source(
     }
 }
 
-pub(crate) fn before_departure(state: &mut GameState, source: ObjectId) {
-    before_departure_with_pt(state, source, None);
-}
 pub(crate) fn before_departure_with_pt(
     state: &mut GameState,
     source: ObjectId,
     frozen: Option<(i32, i32)>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     if !needs_stats(state, source) {
-        return;
+        return Ok(());
     }
     crate::creature_stats_lki_v1::record_creature_stats_lki_with_pt(state, source, frozen);
     let damage_source = capture_damage_source(state, source);
@@ -73,7 +70,6 @@ pub(crate) fn before_departure_with_pt(
         .engine
         .event_history
         .push(CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source })
-        .defer_crossing_v1();
 }
 
 /// Runs in the atomic payment/publication action. The existing departure

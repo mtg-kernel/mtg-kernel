@@ -339,20 +339,23 @@ fn same_original(state: &GameState, source: AbilitySourceContractV4) -> bool {
             && o.zone_change_count == source.zone_change_count
     })
 }
-pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
+pub(crate) fn before_departure(
+    state: &mut GameState,
+    id: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
     before_departure_with_waiting(state, id, &[])
 }
 fn before_departure_with_waiting(
     state: &mut GameState,
     id: ObjectId,
     waiting: &[crate::trigger::PendingTrigger],
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     if !enabled() {
-        return;
+        return Ok(());
     }
     let live = state.objects.get(id);
     if live.zone != Zone::Battlefield {
-        return;
+        return Ok(());
     }
     let same = |source: AbilitySourceContractV4| {
         source.source == id
@@ -394,13 +397,13 @@ fn before_departure_with_waiting(
             .chain(waiting.iter())
             .any(pending_grant);
     if !owned {
-        return;
+        return Ok(());
     }
     if state.engine.event_history.scan_for_v1(&[EventKindV1::EquipmentDamageDepartureV4]).iter().enumerate().any(|(index,event)|matches!(event,
         CommittedEvent::EquipmentDamageDepartureV4 {departure} if departure.facts.source.source==id
             && departure.snapshot.zone_change_count==live.zone_change_count
             && !state.engine.event_history.range_v2(index+1..).iter().any(|e|matches!(e,CommittedEvent::ZoneChange {object,..} if *object==id))))
-    {return;}
+    {return Ok(());}
     let index = u32::try_from(state.engine.event_history.len())
         .expect("bounded equipment departure history");
     let snapshot = live.clone();
@@ -415,7 +418,6 @@ fn before_departure_with_waiting(
                 facts,
             }),
         })
-        .defer_crossing_v1();
 }
 pub(crate) fn before_protected_departures(
     state: &mut GameState,
@@ -423,7 +425,9 @@ pub(crate) fn before_protected_departures(
     waiting: &[crate::trigger::PendingTrigger],
 ) {
     for &id in objects {
-        before_departure_with_waiting(state, id, waiting);
+        if before_departure_with_waiting(state, id, waiting).is_err() {
+            return;
+        }
     }
 }
 pub(crate) fn before_batch_departures(
@@ -438,8 +442,7 @@ pub(crate) fn before_batch_departures(
                 .is_some_and(|o| o.zone == Zone::Battlefield)
                 && z.to_zone != Zone::Battlefield
             {
-                before_departure(state, z.object);
-                crate::step_bound_v1::crossed_v1(state)?;
+                before_departure(state, z.object)?;
             }
         }
     }

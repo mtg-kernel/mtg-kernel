@@ -6991,34 +6991,26 @@ fn materialize_event_v1(
                         #[cfg(feature = "standard-magezero-fixtures")]
                         crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
                     }
-                    if departure_power.is_some() {
-                        crate::ashroot_animist_v1::before_departure_with_power(
-                            state,
-                            z.object,
-                            departure_power,
-                        );
-                    } else {
-                        crate::ashroot_animist_v1::before_departure(state, z.object);
-                    }
-                    if departure_pt.is_some() {
-                        crate::source_power_activation_v1::before_departure_with_pt(
-                            state,
-                            z.object,
-                            departure_pt,
-                        );
-                    } else {
-                        crate::source_power_activation_v1::before_departure(state, z.object);
-                    }
-                    crate::gorehorn_damage_v1::before_departure(state, z.object);
-                    crate::drakuseth_damage_source_v76::before_departure(state, z.object);
-                    crate::equipment_damage_source_v4::before_departure(state, z.object);
-                    if z.to_zone != Zone::Battlefield
-                        && crate::source_power_activation_v1::bombardment::before_departure(
+                    crate::ashroot_animist_v1::before_departure_with_power(
+                        state,
+                        z.object,
+                        departure_power,
+                    )
+                    .ok()?;
+                    crate::source_power_activation_v1::before_departure_with_pt(
+                        state,
+                        z.object,
+                        departure_pt,
+                    )
+                    .ok()?;
+                    crate::gorehorn_damage_v1::before_departure(state, z.object).ok()?;
+                    crate::drakuseth_damage_source_v76::before_departure(state, z.object).ok()?;
+                    crate::equipment_damage_source_v4::before_departure(state, z.object).ok()?;
+                    if z.to_zone != Zone::Battlefield {
+                        crate::source_power_activation_v1::bombardment::before_departure(
                             state, z.object,
                         )
-                        .is_err()
-                    {
-                        return None;
+                        .ok()?;
                     }
                 }
                 #[cfg(feature = "standard-magezero-fixtures")]
@@ -10479,6 +10471,92 @@ mod tests {
 
     fn fresh_state() -> GameState {
         GameState::new_from_libraries(&[1, 2, 3], &[4, 5, 6], |c| format!("card-{c}"), 1)
+    }
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn batch_stops_before_moving_heartfire_immolator_when_its_power_receipt_crosses() {
+        use crate::policy_observation_v6::tests::put;
+        use crate::step_bound_v1::{late_charges_v1, steps_since_decision_v1, STEP_BOUND_V1};
+
+        let mut state = fresh_state();
+        let immolator = put(
+            &mut state,
+            PlayerId::P0,
+            "Heartfire Immolator",
+            Zone::Battlefield,
+        );
+        let forest = put(&mut state, PlayerId::P1, "Forest", Zone::Battlefield);
+        let apply = |world: &mut GameState| {
+            try_propose_and_commit_batch(
+                world,
+                vec![
+                    ProposedEvent::zone_change(immolator, Zone::Graveyard),
+                    ProposedEvent::zone_change(forest, Zone::Graveyard),
+                ],
+            )
+        };
+        let mut clear = state.clone();
+        apply(&mut clear).unwrap();
+        assert_eq!(clear.objects.get(immolator).zone, Zone::Graveyard);
+        assert_eq!(clear.objects.get(forest).zone, Zone::Graveyard);
+        for ordinal in 1..=steps_since_decision_v1(&clear) {
+            let mut branch = state.clone();
+            let mut budget = branch.engine.event_history.step_budget_v1();
+            budget.steps = STEP_BOUND_V1 + 1 - ordinal;
+            branch.engine.event_history.set_step_budget_v1(budget);
+            late_charges_v1::take();
+            let charge = apply(&mut branch);
+            let late = late_charges_v1::take();
+            if matches!(branch.engine.event_history.last(),
+                Some(CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source })
+                if damage_source.source.source == immolator)
+            {
+                assert!(charge.is_err());
+                assert!(late.is_empty());
+                assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                assert_eq!(branch.objects.get(immolator).zone, Zone::Battlefield);
+                assert_eq!(branch.objects.get(forest).zone, Zone::Battlefield);
+                return;
+            }
+        }
+        panic!("the batch must stop at Heartfire Immolator's power receipt");
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn refused_native_batch_restores_the_enclosing_departure_scope() {
+        let mut state = fresh_state();
+        let context = EntryBatchCommitContextV1 {
+            garruk_batch: None,
+            arahbo_batch: None,
+            attachments: Vec::new(),
+            raid_history_start: state.engine.event_history.len(),
+            token_input: None,
+            token_requests: Vec::new(),
+        };
+        let charge = commit_batch_survivors(
+            &mut state,
+            vec![ProposedEvent::life_loss_wide_v59(PlayerId::P0, u32::MAX)],
+            None,
+            context,
+            None,
+        );
+        assert!(charge.is_ok());
+        assert_eq!(
+            state.engine.halted,
+            Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ObjectId(0)
+            ))
+        );
+        assert_eq!(
+            crate::eternal_premodern_p3d_v1::departure_batch_sizes(&state),
+            None
+        );
     }
 
     #[cfg(feature = "standard-magezero-fixtures")]
