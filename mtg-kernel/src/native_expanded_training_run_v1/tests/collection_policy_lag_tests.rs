@@ -824,6 +824,108 @@ pub(super) fn crash_sweep_v1(label: &str) {
     fs::remove_dir_all(&reference_directory).unwrap();
 }
 
+/// Recovery keeps the signed line's refusal (review round 1, finding 2;
+/// signed `validate_preparation_execution`, 769c212cc7 `:1504`): a lagged
+/// update is prepared in order, never from a staged batch, so a published
+/// update of a lag run that records staged preparation is refused when the
+/// run resumes, before anything is published.
+#[test]
+fn a_lagged_update_recovered_with_staged_preparation_is_refused_v1() {
+    let mut config = lag_config_v1("lag-staged-recovery", 3);
+    config.output_directory = fresh_directory_v1(&config, "run-staged-recovery");
+    config.validate_v1().unwrap();
+    assert!(config.preparation_workers > 1);
+    let directory = config.output_directory.clone();
+    let attempt = directory.join("iterations/000001/attempt-000000");
+    let update = attempt.join("update/update.json");
+    // The process stops right after update 1 is published, before its
+    // commit.
+    let (crashed, _, reached) =
+        with_crash_at_path_v1(&directory, &update, CrashPointV1::AfterFinal, || {
+            run_native_expanded_training_v1(&config, None)
+        });
+    assert!(reached);
+    let error = crashed.unwrap_err();
+    assert!(error.contains("injected crash"), "{error}");
+    assert!(!attempt.join("complete.json").exists());
+    let mut document: Value = serde_json::from_slice(&fs::read(&update).unwrap()).unwrap();
+    assert_eq!(
+        document["update_preparation"]["schema"],
+        "mtg-kernel-ordered-update-preparation/v1"
+    );
+    document["update_preparation"]["schema"] = json!("mtg-kernel-staged-update-preparation/v1");
+    fs::write(&update, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    let before = files_under_v1(&directory);
+    let error = run_native_expanded_training_v1(&config, None).unwrap_err();
+    assert!(
+        error.contains("recovered update preparation differs from run configuration"),
+        "{error}"
+    );
+    // Nothing was published: every file is as the crash left it.
+    let after = files_under_v1(&directory);
+    let published = |files: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
+        files
+            .iter()
+            .filter(|(path, _)| path.file_name().unwrap() != "run.lock")
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        published(&after) == published(&before),
+        "the refused resume published"
+    );
+    assert!(!attempt.join("complete.json").exists());
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A staged batch is refused before a lagged update dispatches (review round
+/// 1, finding 2): a serial lagged `Update`, which takes no staging argument,
+/// refuses a supplied staged batch instead of dropping it, before any of its
+/// inputs is read.
+#[test]
+fn a_staged_batch_is_refused_before_a_lagged_update_dispatches_v1() {
+    let mut config = lag_config_v1("lag-staged-dispatch", 2);
+    config.output_directory = fresh_directory_v1(&config, "run-staged-dispatch");
+    config.validate_v1().unwrap();
+    // A real learner binding for the staged batch.
+    let result = run_native_expanded_training_v1(&config, Some(1)).unwrap();
+    let learner = crate::expanded_deck_training_v1::ExpandedSeatBehaviorV1 {
+        source: serde_json::from_value(result["source"].clone()).unwrap(),
+        identity: serde_json::from_value(result["actual_identity"].clone()).unwrap(),
+    };
+    let staged =
+        crate::expanded_deck_training_v1::persistent_actors_v1::StagedUpdateV1::empty_for_test_v1(
+            learner,
+        );
+    // Every input of the update is missing: the refusal comes before any is
+    // read.
+    let missing = PinnedFileV1 {
+        path: config.output_directory.join("missing.json"),
+        sha256: "0".repeat(64),
+    };
+    let source = ExpandedModelSourceV1 {
+        play_import: missing.clone(),
+        checkpoint: Some(missing.clone()),
+        ..config.initial_source.clone()
+    };
+    let output = config.output_directory.join("staged-dispatch-update");
+    let serial = lag_update_command_v1(
+        &config,
+        &source,
+        Some(&source),
+        vec![missing],
+        output.clone(),
+    );
+    assert!(matches!(serial, ExpandedTrainingCommandV1::Update { .. }));
+    let error = execute_with_staging_v1(serial, None, Some(staged)).unwrap_err();
+    assert_eq!(
+        error,
+        "collection_policy_lag_v1 is not available with a staged persistent-worker update"
+    );
+    assert!(!output.exists());
+    fs::remove_dir_all(&config.output_directory).unwrap();
+}
+
 /// The lagged slot table (two open batches) is a later milestone of the L1
 /// pipeline design (v4, M2): on the release base a lag run refuses persistent
 /// actors right after its config validates, before anything is read or

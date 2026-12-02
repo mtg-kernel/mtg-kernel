@@ -395,6 +395,14 @@ impl Drop for HelperExitV1 {
     fn drop(&mut self) {
         self.registration.deregister_v1();
         lock_v1(self.shared).helpers -= 1;
+        #[cfg(test)]
+        if let Some(reservation) = self.reservation.as_ref() {
+            *STORE_RELEASES_FOR_TEST_V1
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(reservation.controller_address_v1())
+                .or_default() += 1;
+        }
         self.shared.changed.notify_all();
         if let Some(reservation) = self.reservation.as_mut() {
             reservation.release_v1();
@@ -447,6 +455,8 @@ fn helper_v1(shared: &'static ParseAheadV1, reservation: Option<HelperReservatio
         let Some((key, kind, bytes)) = claimed else {
             break;
         };
+        #[cfg(test)]
+        record_claim_for_test_v1(&key, kind);
         let claim = ClaimV1 {
             shared,
             key,
@@ -544,6 +554,73 @@ fn hold_helper_for_test_v1(reservation: Option<&HelperReservationV1>) {
 pub(crate) fn offer_and_start_for_test_v1(sha256: &str, bytes: Vec<u8>) {
     offer_v1(sha256, bytes);
     start_helper_v1();
+}
+
+/// Queues `bytes` under `sha256` from the calling thread, as a collection
+/// worker that publishes a trajectory does, without starting a helper.
+#[cfg(test)]
+pub(crate) fn offer_for_test_v1(sha256: &str, bytes: Vec<u8>) {
+    offer_v1(sha256, bytes);
+}
+
+/// The prefix of the keys whose claims the CPU placement tests record.
+#[cfg(test)]
+pub(crate) const RECORDED_CLAIM_PREFIX_V1: &str = "cpu-placement-";
+
+/// Claims of recorded keys: the key, the kind (0 for collection fields, 1
+/// for the trajectory), and the claiming helper's controller (its address)
+/// and run generation, None for an unplaced helper.
+#[cfg(test)]
+type ClaimRecordV1 = (String, u8, Option<usize>, Option<u64>);
+
+#[cfg(test)]
+static CLAIMS_FOR_TEST_V1: Mutex<Vec<ClaimRecordV1>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_claim_for_test_v1(key: &str, kind: KindV1) {
+    use crate::cpu_placement_v1::test_support_v1::{current_controller_address_v1, current_v1};
+    if key.starts_with(RECORDED_CLAIM_PREFIX_V1) {
+        CLAIMS_FOR_TEST_V1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((
+                key.to_owned(),
+                kind as u8,
+                current_controller_address_v1(),
+                current_v1().map(|(generation, _, _)| generation),
+            ));
+    }
+}
+
+/// Every recorded claim of `key`: its kind, and the claiming helper's
+/// controller address and run generation (None for an unplaced helper).
+#[cfg(test)]
+pub(crate) fn claims_for_test_v1(key: &str) -> Vec<(u8, Option<usize>, Option<u64>)> {
+    CLAIMS_FOR_TEST_V1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|(claimed, ..)| claimed == key)
+        .map(|(_, kind, controller, generation)| (*kind, *controller, *generation))
+        .collect()
+}
+
+/// Helpers of one placement controller's runs (by its address) that gave
+/// back their place among the store's helpers.
+#[cfg(test)]
+static STORE_RELEASES_FOR_TEST_V1: Mutex<std::collections::BTreeMap<usize, usize>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// How many helpers of the controller at `controller` gave back their place
+/// among the store's helpers.
+#[cfg(test)]
+pub(crate) fn store_releases_for_test_v1(controller: usize) -> usize {
+    STORE_RELEASES_FOR_TEST_V1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&controller)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// The parse of exactly `bytes`, if it was parsed ahead; waits while it is

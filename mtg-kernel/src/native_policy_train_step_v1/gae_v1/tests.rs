@@ -3290,3 +3290,125 @@ fn a_gradient_point_differentiates_there_and_steps_the_state() {
     assert!(!anchored.gradient_point_pending_v1());
     assert_eq!(state_bits(&anchored), state_bits(&state));
 }
+
+/// CPU placement (L1 partition delta §3.2; review round 1, finding 1): the
+/// update's GAE forward workers and the exact backward's helpers register as
+/// learner threads before any work. Each family is checked in its own
+/// overlap: its first thread registers on the learner set L; the overlap is
+/// then closed, from another thread as the helper closes it, while that
+/// thread is at work, and the close puts the thread, and its expectation, on
+/// the granted CPUs G.
+#[test]
+fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
+    use crate::cpu_placement_v1::test_support_v1::{platform_controller_v1, with_installed_v1};
+    use crate::cpu_placement_v1::{
+        attach_run_v1, close_overlap_v1, open_overlap_v1, HookCallV1, HookPointV1, PlacementModeV1,
+        RoleV1,
+    };
+    use std::sync::{Arc, Mutex};
+    let controller = platform_controller_v1(PlacementModeV1::Partition, Some(1))
+        .expect("a partition needs two granted CPUs");
+    let (granted, _, learner) = controller.sets_v1();
+    let base = model();
+    let fixture = Fixture::capture(&base);
+    // 399 substeps: two forward workers and one backward helper.
+    let steps = many_substeps(&fixture, 200);
+    let batch = physical_groups(&steps);
+    let mut state = NativePolicyValueTrainStateV1::new_v1(base).unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                with_installed_v1(controller, || {
+                    let run = attach_run_v1(false, std::path::Path::new("/never-written"))
+                        .unwrap()
+                        .unwrap();
+                    for family in ["native-gae-forward-", "native-gae-backward-"] {
+                        let guard = open_overlap_v1(1).unwrap();
+                        let (_, token) = guard.helper_v1();
+                        let forced = Arc::new(Mutex::new(None::<i32>));
+                        controller.set_test_hook_v1(Some(Arc::new({
+                            let forced = Arc::clone(&forced);
+                            move |call: &HookCallV1| {
+                                if call.point != HookPointV1::AfterRegister
+                                    || !call
+                                        .name
+                                        .as_deref()
+                                        .is_some_and(|name| name.starts_with(family))
+                                {
+                                    return;
+                                }
+                                let mut forced = forced.lock().unwrap();
+                                if forced.is_some() {
+                                    return;
+                                }
+                                let os = controller.os_v1();
+                                let tid = os.tid_v1();
+                                let expected = || {
+                                    controller
+                                        .registered_v1()
+                                        .into_iter()
+                                        .find(|entry| entry.0 == tid)
+                                        .map(|entry| (entry.1, entry.3.mask))
+                                };
+                                assert_eq!(
+                                    expected(),
+                                    Some((RoleV1::Learner, learner)),
+                                    "{family}"
+                                );
+                                std::thread::spawn(move || close_overlap_v1(Some(token)))
+                                    .join()
+                                    .unwrap();
+                                assert_eq!(os.mask_v1(tid).unwrap(), granted, "{family}");
+                                assert_eq!(
+                                    expected(),
+                                    Some((RoleV1::Learner, granted)),
+                                    "{family}"
+                                );
+                                *forced = Some(tid);
+                            }
+                        })));
+                        let step = profiled_step(&mut state, &batch, 2);
+                        controller.set_test_hook_v1(None);
+                        step.unwrap();
+                        assert!(
+                            forced.lock().unwrap().is_some(),
+                            "no {family}* thread registered"
+                        );
+                        drop(guard);
+                    }
+                    run.finish_v1(Ok(serde_json::json!({}))).unwrap();
+                })
+            })
+            .join()
+            .unwrap()
+    });
+    let degradations: Vec<_> = controller
+        .history_v1()
+        .into_iter()
+        .filter(|event| event.degradation)
+        .collect();
+    assert!(degradations.is_empty(), "{degradations:?}");
+}
+
+/// Delta §3.2, "Generation check": a GAE forward worker refused by its
+/// generation does no work, so the step fails instead of running the
+/// worker's share unplaced, and the state is unchanged (review round 1,
+/// finding 5).
+#[test]
+fn refused_gae_forward_workers_do_no_work_v1() {
+    use crate::cpu_placement_v1::test_support_v1::{on_stale_thread_v1, platform_controller_v1};
+    use crate::cpu_placement_v1::{PlacementModeV1, RoleV1};
+    let base = model();
+    let fixture = Fixture::capture(&base);
+    let steps = many_substeps(&fixture, 200);
+    let batch = physical_groups(&steps);
+    let mut state = NativePolicyValueTrainStateV1::new_v1(base).unwrap();
+    let before = state_bits(&state);
+    let controller = platform_controller_v1(PlacementModeV1::Shared, None).unwrap();
+    let outcome = on_stale_thread_v1(controller, RoleV1::Learner, || {
+        profiled_step(&mut state, &batch, 2).map(|_| ())
+    });
+    let error = outcome.expect_err("a refused forward worker fails the step");
+    assert!(format!("{error:?}").contains("CpuPlacement"), "{error:?}");
+    assert_eq!(state_bits(&state), before);
+}

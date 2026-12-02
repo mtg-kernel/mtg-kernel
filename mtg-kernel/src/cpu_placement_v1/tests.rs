@@ -9,9 +9,13 @@
 use super::stand_in_v1::{self, StandInHandleV1, StandInOsV1};
 use super::test_support_v1::{
     controller_address_v1, current_v1, locks_taken_v1, receipts_v1, with_installed_v1,
+    with_receipt_hook_v1,
 };
 use super::*;
-use crate::expanded_deck_training_v1::{helper_test_plan_v1, offer_and_start_for_test_v1};
+use crate::expanded_deck_training_v1::{
+    claims_for_test_v1, helper_test_plan_v1, offer_and_start_for_test_v1, offer_for_test_v1,
+    store_releases_for_test_v1, RECORDED_CLAIM_PREFIX_V1,
+};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -1019,6 +1023,379 @@ fn an_external_launch_records_its_launching_placement_v1() {
         helper.finish_v1();
         drop(guard);
         run.finish_v1(Ok(json!({}))).unwrap();
+    });
+}
+
+/// Inherited `SCHED_IDLE` is the expected policy only in priority mode, and
+/// only from a demoted creator (delta §3.2, "Policy per role"; review round
+/// 1, finding 5). In shared and partition mode, and from a creator whose own
+/// expectation is normal, an idle collection thread is a policy mismatch:
+/// recorded with normal as its expectation, and left as it is.
+#[test]
+fn inherited_idle_is_expected_only_from_a_demoted_creator_in_priority_v1() {
+    for mode in [
+        PlacementModeV1::Shared,
+        PlacementModeV1::Partition,
+        PlacementModeV1::Priority,
+    ] {
+        let (controller, os) = stand_in_controller_v1(mode);
+        on_thread_v1(controller, move || {
+            let run = attach_v1(Path::new("/never-written"));
+            let me = os.enter_v1();
+            // The run thread drifts to idle behind the controller's back,
+            // then creates a collection thread (a solo collection), which
+            // inherits it.
+            os.force_v1(me, None, Some(PolicyV1::Idle));
+            let collector = WorkerV1::spawn_v1(
+                controller,
+                Some(os),
+                "collector",
+                child_v1(RoleV1::Collection),
+            );
+            assert_eq!(
+                os.thread_v1(collector.tid).unwrap().policy,
+                PolicyV1::Idle,
+                "{mode:?}"
+            );
+            let mismatches: Vec<EventV1> = degradations_v1(controller)
+                .into_iter()
+                .filter(|event| event.kind == "policy_mismatch" && event.tid == Some(collector.tid))
+                .collect();
+            assert_eq!(mismatches.len(), 1, "{mode:?}: {mismatches:?}");
+            assert_eq!(mismatches[0].detail["actual_policy"], "idle", "{mode:?}");
+            assert_eq!(
+                expected_v1(controller, collector.tid).policy,
+                PolicyV1::Normal,
+                "{mode:?}"
+            );
+            // Never raised.
+            assert_eq!(
+                os.thread_v1(collector.tid).unwrap().policy,
+                PolicyV1::Idle,
+                "{mode:?}"
+            );
+            collector.finish_v1();
+            os.force_v1(me, None, Some(PolicyV1::Normal));
+            run.finish_v1(Ok(json!({}))).unwrap();
+        });
+    }
+}
+
+/// An external launch compares the launching thread's placement, read under
+/// the lock held until the child exists, with that thread's expectation
+/// (delta §3.2, "External collectors"; review round 1, finding 5): a drift at
+/// the fork, which the child inherits for good, is a degradation event that
+/// names both.
+#[test]
+fn an_external_launch_compares_the_launcher_with_its_expectation_v1() {
+    let (controller, os) = stand_in_controller_v1(PlacementModeV1::Partition);
+    on_thread_v1(controller, move || {
+        let run = attach_v1(Path::new("/never-written"));
+        let me = os.enter_v1();
+        let guard = open_overlap_v1(1).unwrap();
+        assert_eq!(os.thread_v1(me).unwrap().mask, set_v1("6-7"));
+        // A clean launch first: no degradation.
+        spawn_child_v1(|| Ok(())).unwrap();
+        assert!(degradations_v1(controller).is_empty());
+        // The run thread drifts to G just before the next launch.
+        os.force_v1(me, Some(set_v1("0-7")), None);
+        spawn_child_v1(|| Ok(())).unwrap();
+        let launch = controller
+            .history_v1()
+            .into_iter()
+            .rfind(|event| event.kind == "external_launch")
+            .unwrap();
+        assert_eq!(launch.detail["mask"], "0-7");
+        let mismatches: Vec<EventV1> = degradations_v1(controller)
+            .into_iter()
+            .filter(|event| event.tid == Some(me))
+            .collect();
+        assert_eq!(mismatches.len(), 1, "{mismatches:?}");
+        assert_eq!(mismatches[0].kind, "launch_mismatch");
+        assert_eq!(mismatches[0].detail["expected"]["mask"], "6-7");
+        assert_eq!(mismatches[0].detail["actual"]["mask"], "0-7");
+        drop(guard);
+        run.finish_v1(Ok(json!({}))).unwrap();
+    });
+}
+
+/// Parse-ahead claims stay within their run (delta §3.2; review round 1,
+/// finding 6): an unplaced helper never claims a placed run's queued parse,
+/// and a placed run's helper never claims an unplaced one. Each helper takes
+/// only parses offered under its own run.
+#[test]
+fn parse_ahead_claims_stay_within_their_run_v1() {
+    let _serial = HELPER_PLAN_TESTS_V1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _reset = PlanResetV1;
+    let (controller, os) = stand_in_controller_v1(PlacementModeV1::Shared);
+    let address = controller_address_v1(controller);
+    on_thread_v1(controller, move || {
+        let run = attach_v1(Path::new("/never-written"));
+        let generation = controller.attached_v1().unwrap();
+        let collector = WorkerV1::spawn_v1(
+            controller,
+            Some(os),
+            "collector",
+            child_v1(RoleV1::Collection),
+        );
+        let key = |label: &str| {
+            format!(
+                "{RECORDED_CLAIM_PREFIX_V1}owned-{label}-{}",
+                std::process::id()
+            )
+        };
+        let bytes = |key: &str| format!("{{\"offer\":\"{key}\"}}").into_bytes();
+        let (placed, unplaced) = (key("placed"), key("unplaced"));
+        // Queued in this order: the placed run's parse, then an unplaced one
+        // with an unplaced helper started for it. A helper reaches the
+        // unplaced parse only past the placed one.
+        {
+            let placed = placed.clone();
+            collector.run_v1(move || offer_for_test_v1(&placed, bytes(&placed)));
+        }
+        {
+            let unplaced = unplaced.clone();
+            thread::spawn(move || offer_and_start_for_test_v1(&unplaced, bytes(&unplaced)))
+                .join()
+                .unwrap();
+        }
+        wait_until_v1(
+            || claims_for_test_v1(&unplaced).len() == 2,
+            "an unplaced helper claims the unplaced parse",
+        );
+        assert!(
+            claims_for_test_v1(&placed).is_empty(),
+            "an unplaced helper claimed the placed run's parse: {:?}",
+            claims_for_test_v1(&placed)
+        );
+        // The placed run's own helper takes its parse.
+        collector.run_v1(move || start_reserved_helper_v1(controller, "owned"));
+        wait_until_v1(
+            || claims_for_test_v1(&placed).len() == 2,
+            "the placed run's helper claims its parse",
+        );
+        for (_, owner, run_generation) in claims_for_test_v1(&placed) {
+            assert_eq!((owner, run_generation), (Some(address), Some(generation)));
+        }
+        // An unplaced parse queued ahead of the run's own is left alone.
+        let (other, own) = (key("other"), key("own"));
+        {
+            let other = other.clone();
+            thread::spawn(move || offer_for_test_v1(&other, bytes(&other)))
+                .join()
+                .unwrap();
+        }
+        {
+            let own = own.clone();
+            collector.run_v1(move || offer_for_test_v1(&own, bytes(&own)));
+        }
+        collector.run_v1(move || start_reserved_helper_v1(controller, "own"));
+        wait_until_v1(
+            || claims_for_test_v1(&own).len() == 2,
+            "the placed run's helper claims its own parse",
+        );
+        wait_until_v1(
+            || controller.reserved_helpers_v1() == 0,
+            "the placed run's helpers exit",
+        );
+        let taken = claims_for_test_v1(&other);
+        assert!(
+            taken.iter().all(|(_, owner, _)| *owner != Some(address)),
+            "a placed helper claimed an unplaced parse: {taken:?}"
+        );
+        collector.finish_v1();
+        run.finish_v1(Ok(json!({}))).unwrap();
+    });
+}
+
+/// A parse-ahead helper whose registration unwinds still gives back its
+/// place among the store's helpers, and then its reservation (delta §3.2;
+/// review round 1, finding 6): its exit guard exists before it registers.
+#[test]
+fn a_helper_whose_registration_unwinds_releases_both_counts_v1() {
+    let _serial = HELPER_PLAN_TESTS_V1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _reset = PlanResetV1;
+    let (controller, os) = stand_in_controller_v1(PlacementModeV1::Shared);
+    let address = controller_address_v1(controller);
+    controller.set_test_hook_v1(Some(Arc::new(|call: &HookCallV1| {
+        if call.point == HookPointV1::BeforeRegister
+            && call.name.as_deref() == Some("trajectory-parse-ahead")
+        {
+            panic!("planned unwind in a parse-ahead helper's registration");
+        }
+    })));
+    on_thread_v1(controller, move || {
+        let run = attach_v1(Path::new("/never-written"));
+        let collector = WorkerV1::spawn_v1(
+            controller,
+            Some(os),
+            "collector",
+            child_v1(RoleV1::Collection),
+        );
+        collector.run_v1(move || start_reserved_helper_v1(controller, "unwind"));
+        wait_until_v1(
+            || controller.reserved_helpers_v1() == 0,
+            "the unwound helper's reservation is released",
+        );
+        assert_eq!(
+            store_releases_for_test_v1(address),
+            1,
+            "the unwound helper kept its place among the store's helpers"
+        );
+        controller.set_test_hook_v1(None);
+        collector.finish_v1();
+        run.finish_v1(Ok(json!({}))).unwrap();
+    });
+}
+
+/// Receipts are numbered under writer ownership (review round 1, finding 7):
+/// a run that took the output's writer lock first keeps the first invocation
+/// number, even when a later run on the same output, here a second
+/// controller standing for a second process, publishes its receipt first.
+#[test]
+fn invocation_numbers_follow_writer_ownership_v1() {
+    let (first, _) = stand_in_controller_v1(PlacementModeV1::Shared);
+    let (second, _) = stand_in_controller_v1(PlacementModeV1::Priority);
+    let output = scratch_v1("invocation-order");
+    let later = output.clone();
+    first.set_test_hook_v1(Some(Arc::new(move |call: &HookCallV1| {
+        if call.point != HookPointV1::BeforeDetach {
+            return;
+        }
+        // The first run's writer lock is released; the second run takes it,
+        // runs and publishes before the first run detaches.
+        let output = later.clone();
+        thread::spawn(move || {
+            with_installed_v1(second, || {
+                let run = attach_v1(&output);
+                admitted_v1();
+                run.finish_v1(Ok(json!({"completed_iterations": 7})))
+                    .unwrap();
+            })
+        })
+        .join()
+        .unwrap();
+    })));
+    {
+        let output = output.clone();
+        on_thread_v1(first, move || {
+            let run = attach_v1(&output);
+            admitted_v1();
+            run.finish_v1(Ok(json!({"completed_iterations": 3})))
+                .unwrap();
+        });
+    }
+    first.set_test_hook_v1(None);
+    let receipts = receipts_v1(&output);
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(
+        (receipts[0]["mode"].clone(), receipts[1]["mode"].clone()),
+        (json!("shared"), json!("priority")),
+        "invocation-000000 must be the first writer's"
+    );
+}
+
+/// A receipt appears under its final name only once complete (review round
+/// 1, finding 7): while it is being written no `invocation-*.json` file is
+/// incomplete.
+#[test]
+fn a_receipt_appears_under_its_final_name_only_complete_v1() {
+    let (controller, _) = stand_in_controller_v1(PlacementModeV1::Shared);
+    let output = scratch_v1("receipt-publication");
+    let directory = output.join(RECEIPT_DIRECTORY_V1);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&checks);
+    with_receipt_hook_v1(
+        &directory,
+        move |directory| {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                if name.starts_with("invocation-") && name.ends_with(".json") {
+                    let bytes = std::fs::read(&path).unwrap();
+                    assert!(
+                        serde_json::from_slice::<Value>(&bytes).is_ok(),
+                        "{name} is visible before it is complete"
+                    );
+                }
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+        },
+        || {
+            let output = output.clone();
+            on_thread_v1(controller, move || {
+                let run = attach_v1(&output);
+                admitted_v1();
+                run.finish_v1(Ok(json!({}))).unwrap();
+            })
+        },
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    assert_eq!(receipts_v1(&output).len(), 1);
+}
+
+/// The receipt keeps the audit's details in production (delta §3.2, "The
+/// audit"; review round 1, NIT): every transition and audit with its
+/// checked, exited and unregistered threads, and each mismatch and each
+/// repair with its outcome, not only their counts.
+#[test]
+fn the_receipt_keeps_every_audit_detail_v1() {
+    let (controller, os) = stand_in_controller_v1(PlacementModeV1::Partition);
+    let output = scratch_v1("audit-details");
+    let written = output.clone();
+    on_thread_v1(controller, move || {
+        let run = attach_v1(&written);
+        admitted_v1();
+        let learner =
+            WorkerV1::spawn_v1(controller, Some(os), "learner", child_v1(RoleV1::Learner));
+        let guard = open_overlap_v1(1).unwrap();
+        let (_, token) = guard.helper_v1();
+        close_overlap_v1(Some(token));
+        // An obsolete change, which the audit reports and repairs.
+        os.force_v1(learner.tid, Some(set_v1("6-7")), None);
+        controller.audit_for_test_v1();
+        drop(guard);
+        let learner_tid = learner.tid;
+        learner.finish_v1();
+        run.finish_v1(Ok(json!({}))).unwrap();
+        let receipts = receipts_v1(&written);
+        let events = receipts[0]["events"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the receipt keeps no events: {}", receipts[0]));
+        let kinds: BTreeSet<&str> = events
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        for kind in [
+            "attach",
+            "open_overlap",
+            "close_overlap",
+            "obsolete_close",
+            "rejoin",
+            "audit",
+            "audit_mismatch",
+            "repair",
+            "detach",
+        ] {
+            assert!(kinds.contains(kind), "{kind}: {kinds:?}");
+        }
+        let repair = events
+            .iter()
+            .find(|event| event["kind"] == "repair" && event["tid"] == json!(learner_tid))
+            .map(|event| event["detail"]["mask"].clone());
+        assert_eq!(repair, Some(json!("0-7")));
+        let audit = events
+            .iter()
+            .find(|event| event["kind"] == "audit")
+            .unwrap();
+        for member in ["checked", "exited", "unregistered_count", "unregistered"] {
+            assert!(audit["detail"].get(member).is_some(), "{member}: {audit}");
+        }
+        assert_eq!(receipts[0]["events_dropped"], 0);
     });
 }
 

@@ -58,6 +58,12 @@ pub const EXTERNAL_BACKEND_V1: &str = "external collector, static collection end
 /// Where a run's receipts go, beside its training files.
 pub const RECEIPT_DIRECTORY_V1: &str = "cpu-placement-receipts";
 
+/// What a thread at a role site reports when the generation check refuses
+/// it (delta §3.2, "Generation check"): it does no work, and its site fails.
+#[cfg(test)]
+pub(crate) const REFUSED_WORKER_V1: &str =
+    "cpu placement: this thread's run has detached (a stale run generation); it does no work";
+
 const MAX_SPEC_BYTES_V1: u64 = 64 * 1024;
 /// glibc's `cpu_set_t`: 1024 CPUs in 64-bit words.
 const CPU_WORDS_V1: usize = 16;
@@ -566,7 +572,39 @@ pub(crate) struct ControllerV1 {
     /// detach waits on it without holding that lock.
     reserved_helpers: Mutex<usize>,
     helper_released: Condvar,
+    /// A test's hook, run at each [`HookPointV1`] outside the placement lock.
+    #[cfg(test)]
+    test_hook: Mutex<Option<TestHookV1>>,
 }
+
+/// A point at which a test's hook runs, on the thread at that point.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookPointV1 {
+    /// A thread created at a role site, as its first statement begins and
+    /// before it registers.
+    BeforeRegister,
+    /// The same thread, once its registration or refusal has returned.
+    AfterRegister,
+    /// The run thread, once the run's body has returned (its writer lock
+    /// released) and before the run detaches.
+    BeforeDetach,
+}
+
+/// What a test's hook is told at its point.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct HookCallV1 {
+    pub(crate) point: HookPointV1,
+    pub(crate) role: RoleV1,
+    pub(crate) batch: Option<usize>,
+    pub(crate) generation: u64,
+    /// The calling thread's name, if it has one.
+    pub(crate) name: Option<String>,
+}
+
+#[cfg(test)]
+pub(crate) type TestHookV1 = std::sync::Arc<dyn Fn(&HookCallV1) + Send + Sync>;
 
 /// The thread's placement: its controller, run, role and batch.
 #[derive(Clone, Copy)]
@@ -700,7 +738,24 @@ pub(crate) fn child_v1(role: RoleV1) -> Option<ChildV1> {
 /// at a role site. Inert without a placement.
 pub(crate) fn register_v1(child: Option<ChildV1>) -> RegistrationV1 {
     match child {
-        Some(child) => child.controller.register_child_v1(child),
+        Some(child) => {
+            #[cfg(test)]
+            child.controller.hook_v1(
+                HookPointV1::BeforeRegister,
+                child.role,
+                child.batch,
+                child.generation,
+            );
+            let registration = child.controller.register_child_v1(child);
+            #[cfg(test)]
+            child.controller.hook_v1(
+                HookPointV1::AfterRegister,
+                child.role,
+                child.batch,
+                child.generation,
+            );
+            registration
+        }
         None => RegistrationV1::of_v1(RegistrationStateV1::Inert),
     }
 }
@@ -961,6 +1016,13 @@ impl RunV1 {
     /// stderr, and under the output once the run took its writer lock. An
     /// otherwise successful run whose receipt cannot be written fails.
     pub(crate) fn finish_v1(mut self, result: Result<Value, String>) -> Result<Value, String> {
+        #[cfg(test)]
+        self.controller.hook_v1(
+            HookPointV1::BeforeDetach,
+            RoleV1::Learner,
+            None,
+            self.generation,
+        );
         self.done = true;
         let outcome = result.as_ref().map_err(String::as_str);
         let (receipt, admitted) = self
@@ -991,6 +1053,27 @@ impl Drop for RunV1 {
     }
 }
 
+/// A test's hook on the receipts written under one directory, run while a
+/// receipt is being written (`with_receipt_hook_v1`).
+#[cfg(test)]
+type ReceiptHookV1 = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+static RECEIPT_HOOK_V1: Mutex<Option<(PathBuf, ReceiptHookV1)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn receipt_hook_for_test_v1(directory: &Path) {
+    let hook = RECEIPT_HOOK_V1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(armed, _)| armed == directory)
+        .map(|(_, hook)| std::sync::Arc::clone(hook));
+    if let Some(hook) = hook {
+        hook(directory);
+    }
+}
+
 /// Writes a receipt to stderr and, for an admitted run, to a new file under
 /// `RECEIPT_DIRECTORY_V1`; `create_new` keeps concurrent invocations apart.
 fn publish_receipt_v1(output: &Path, receipt: &Value, admitted: bool) -> Result<(), String> {
@@ -1010,6 +1093,8 @@ fn publish_receipt_v1(output: &Path, receipt: &Value, admitted: bool) -> Result<
             .open(&path)
         {
             Ok(mut file) => {
+                #[cfg(test)]
+                receipt_hook_for_test_v1(&directory);
                 use std::io::Write;
                 return file
                     .write_all(&bytes)
@@ -1057,7 +1142,28 @@ impl ControllerV1 {
             state: Mutex::new(StateV1::default()),
             reserved_helpers: Mutex::new(0),
             helper_released: Condvar::new(),
+            #[cfg(test)]
+            test_hook: Mutex::new(None),
         })
+    }
+
+    /// Runs the test's hook, if one is set, outside the placement lock.
+    #[cfg(test)]
+    fn hook_v1(&self, point: HookPointV1, role: RoleV1, batch: Option<usize>, generation: u64) {
+        let hook = self
+            .test_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(&HookCallV1 {
+                point,
+                role,
+                batch,
+                generation,
+                name: std::thread::current().name().map(str::to_owned),
+            });
+        }
     }
 
     fn lock_v1(&self) -> MutexGuard<'_, StateV1> {
@@ -1818,6 +1924,95 @@ pub(crate) mod test_support_v1 {
     /// Placement locks this thread has taken.
     pub(crate) fn locks_taken_v1() -> u64 {
         LOCKS_TAKEN_FOR_TEST_V1.get()
+    }
+
+    impl ControllerV1 {
+        /// Sets (or, with None, clears) the hook this controller runs at
+        /// each [`HookPointV1`].
+        pub(crate) fn set_test_hook_v1(&self, hook: Option<TestHookV1>) {
+            *self
+                .test_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = hook;
+        }
+    }
+
+    /// The address of the calling thread's controller, if it is placed.
+    pub(crate) fn current_controller_address_v1() -> Option<usize> {
+        CURRENT_V1
+            .get()
+            .map(|current| controller_address_v1(current.controller))
+    }
+
+    /// Runs `body` with `hook` armed for the receipts written under
+    /// `directory`: the hook runs while each receipt is being written, before
+    /// it is complete. One armed hook at a time, across test threads.
+    pub(crate) fn with_receipt_hook_v1<R>(
+        directory: &Path,
+        hook: impl Fn(&Path) + Send + Sync + 'static,
+        body: impl FnOnce() -> R,
+    ) -> R {
+        static ARMED: Mutex<()> = Mutex::new(());
+        struct DisarmV1;
+        impl Drop for DisarmV1 {
+            fn drop(&mut self) {
+                *RECEIPT_HOOK_V1
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
+        let _armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let hook: ReceiptHookV1 = std::sync::Arc::new(hook);
+        *RECEIPT_HOOK_V1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((directory.to_path_buf(), hook));
+        let _disarm = DisarmV1;
+        body()
+    }
+
+    /// Runs `body` on a thread registered (with `role`) in a run that has
+    /// since detached, while the next run of `controller` is attached: every
+    /// thread `body` creates at a role site carries a stale run generation
+    /// (delta §3.2, "Generation check"). The first run detaches with that
+    /// thread still registered, which it records as a degradation. Returns
+    /// what `body` returns.
+    pub(crate) fn on_stale_thread_v1<R: Send>(
+        controller: &'static ControllerV1,
+        role: RoleV1,
+        body: impl FnOnce() -> R + Send,
+    ) -> R {
+        std::thread::scope(|scope| {
+            with_installed_v1(controller, || {
+                let output = Path::new("/never-written");
+                let first = attach_run_v1(false, output)
+                    .expect("the first run attaches")
+                    .expect("placement is installed");
+                let child = child_v1(role);
+                let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+                let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+                let stale = scope.spawn(move || {
+                    let _registration = register_v1(child);
+                    registered_tx.send(()).expect("the test waits");
+                    go_rx.recv().expect("the test starts the body");
+                    body()
+                });
+                registered_rx
+                    .recv()
+                    .expect("the stale thread registers in the first run");
+                first
+                    .finish_v1(Ok(json!({})))
+                    .expect("the first run detaches");
+                let second = attach_run_v1(false, output)
+                    .expect("the next run attaches")
+                    .expect("placement is installed");
+                go_tx.send(()).expect("the stale thread waits");
+                let result = stale.join();
+                second
+                    .finish_v1(Ok(json!({})))
+                    .expect("the next run detaches");
+                result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            })
+        })
     }
 
     /// The calling thread's placement, if it is placed: run generation, role

@@ -13,10 +13,12 @@ use super::collection_policy_lag_tests::{
 };
 use super::*;
 use crate::cpu_placement_v1::test_support_v1::{
-    current_v1, is_receipt_path_v1, locks_taken_v1, platform_controller_v1, receipts_v1,
-    with_installed_v1,
+    current_v1, is_receipt_path_v1, locks_taken_v1, on_stale_thread_v1, platform_controller_v1,
+    receipts_v1, with_installed_v1,
 };
-use crate::cpu_placement_v1::{ControllerV1, PhaseV1, PlacementModeV1};
+use crate::cpu_placement_v1::{
+    ControllerV1, CpuSetV1, HookCallV1, HookPointV1, PhaseV1, PlacementModeV1, REFUSED_WORKER_V1,
+};
 use crate::native_expanded_training_run_v1::lag_points_for_test_v1::with_lag_points_v1;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -470,6 +472,309 @@ fn placement_refuses_persistent_workers_before_any_input_v1() {
     assert!(!config.output_directory.exists());
     assert!(controller.attached_v1().is_none());
     assert!(controller.history_v1().is_empty());
+}
+
+/// The two partitions M1.2 checks on the granted CPUs, as (C, L): G's first
+/// CPU as C, and all but G's last CPU as C. A split that would leave a set
+/// empty is dropped.
+fn partitions_for_v1(granted: &CpuSetV1) -> Vec<(CpuSetV1, CpuSetV1)> {
+    let cpus: Vec<usize> = granted.cpus_v1().collect();
+    [1, cpus.len().saturating_sub(1)]
+        .into_iter()
+        .filter(|split| (1..cpus.len()).contains(split))
+        .map(|split| {
+            (
+                CpuSetV1::of_v1(cpus[..split].iter().copied()).unwrap(),
+                CpuSetV1::of_v1(cpus[split..].iter().copied()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A qualifying result needs two distinct partitions (review round 1,
+/// finding 4): C and L swapped, so that on two granted CPUs the two
+/// partitions still differ; one granted CPU is refused rather than silently
+/// dropped.
+#[test]
+fn the_partitions_are_two_distinct_swapped_assignments_v1() {
+    for list in ["0-1", "0-7", "2,5,9"] {
+        let granted = CpuSetV1::parse_v1(list).unwrap();
+        let partitions = partitions_for_v1(&granted);
+        assert_eq!(partitions.len(), 2, "{list}");
+        assert_ne!(partitions[0], partitions[1], "{list}");
+        assert_eq!(
+            (partitions[1].0, partitions[1].1),
+            (partitions[0].1, partitions[0].0),
+            "{list}: C and L swapped"
+        );
+        for (collection, learner) in &partitions {
+            assert!(
+                !collection.is_empty_v1() && !learner.is_empty_v1(),
+                "{list}"
+            );
+            assert!(collection.intersection_v1(learner).is_empty_v1(), "{list}");
+            assert_eq!(collection.union_v1(learner), granted, "{list}");
+        }
+    }
+    let one = CpuSetV1::parse_v1("3").unwrap();
+    assert!(
+        std::panic::catch_unwind(|| partitions_for_v1(&one)).is_err(),
+        "one granted CPU is refused"
+    );
+}
+
+/// The identity gate compares every deterministic member of a timing
+/// document (v4 §5 item 2; review round 1, finding 3): only timings and
+/// worker telemetry are dropped, so `update_preparation`'s schema, worker
+/// counts and bounds are compared.
+#[test]
+fn the_identity_gate_keeps_the_deterministic_preparation_members_v1() {
+    let document = |schema: &str, workers: u64, seconds: f64| {
+        json!({"complete": true,
+            "update_preparation": {"schema": schema, "requested_workers": workers,
+                "started_workers": workers, "physical_group_jobs": 4,
+                "max_decoded_tensor_bytes": 1024, "parallel_replay_seconds": seconds,
+                "worker_timings": [{"worker": 0, "busy_wall_seconds": seconds}]},
+            "update_elapsed_seconds": seconds})
+    };
+    let ordered = "mtg-kernel-ordered-update-preparation/v1";
+    let reference = deterministic_v1(&document(ordered, 2, 0.5));
+    // Timings and worker telemetry are not compared.
+    assert_eq!(deterministic_v1(&document(ordered, 2, 9.25)), reference);
+    // Every other member is.
+    for (case, other) in [
+        (
+            "schema",
+            document("mtg-kernel-staged-update-preparation/v1", 2, 0.5),
+        ),
+        ("workers", document(ordered, 3, 0.5)),
+    ] {
+        assert_ne!(deterministic_v1(&other), reference, "{case}");
+    }
+}
+
+/// The identity gate resolves within each store the pins it leaves out of
+/// the comparison across stores (v4 §5 item 4; review round 1, finding 3): a
+/// timing document's pin whose hash does not match its own store's file is
+/// refused, though its path matches the reference's.
+#[test]
+fn the_identity_gate_resolves_timing_document_pins_within_each_store_v1() {
+    let root = Path::new("/placement-identity-gate/run");
+    let update = PathBuf::from("iterations/000000/attempt-000000/update/update.json");
+    let update_bytes = br#"{"complete":true}"#.to_vec();
+    let store = |update_sha256: &str| {
+        let complete = json!({"update": {"path": root.join(&update), "sha256": update_sha256}});
+        BTreeMap::from([
+            (update.clone(), update_bytes.clone()),
+            (
+                PathBuf::from("iterations/000000/attempt-000000/complete.json"),
+                serde_json::to_vec(&complete).unwrap(),
+            ),
+        ])
+    };
+    let resolving = digest(&update_bytes);
+    let reference = store(&resolving);
+    assert_same_files_v1("resolving", &store(&resolving), &reference);
+    let unresolved = store(&"0".repeat(64));
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_same_files_v1("unresolved", &unresolved, &reference)
+    }));
+    assert!(
+        refused.is_err(),
+        "a timing document's pin that does not resolve within its store passed"
+    );
+}
+
+/// Delta §3.2, "Generation check": a thread refused by its generation does
+/// no work (review round 1, finding 5). Each real role site whose workers a
+/// stale thread creates fails instead of running its share unplaced:
+/// re-verification, collection validation, the collectors and the update's
+/// preparation.
+#[test]
+fn refused_role_site_workers_do_no_work_v1() {
+    let mut config = parallel_two_iteration_config_v1("placement-refused-sites");
+    config.output_directory = fresh_directory_v1(&config, "placed-refused-sites");
+    let result = run_native_expanded_training_v1(&config, Some(1)).unwrap();
+    let collection = parse_pin(&iteration_receipt_v1(&result, 0), "collection").unwrap();
+    let document = read_pin(&collection).unwrap();
+    let trajectories: Vec<PinnedFileV1> =
+        serde_json::from_value(document["trajectories"].clone()).unwrap();
+    let episodes = resolve_episodes(&config, 0, &config.initial_source, &[]).unwrap();
+    let controller = platform_controller_v1(PlacementModeV1::Shared, None).unwrap();
+    let refused = |site: &str, outcome: Result<(), String>| {
+        let error = outcome.expect_err(site);
+        assert!(error.contains(REFUSED_WORKER_V1), "{site}: {error}");
+    };
+    refused(
+        "re-verification",
+        on_stale_thread_v1(controller, RoleV1::Learner, || {
+            reverify_validated_collection(&collection, &trajectories)
+        }),
+    );
+    refused(
+        "collection validation",
+        on_stale_thread_v1(controller, RoleV1::Learner, || {
+            validate_collection_episodes_with_sampler_v1(
+                &document,
+                &episodes,
+                config.collection_sampler.identity_v1(),
+                config.training_math,
+                None,
+            )
+            .map(|_| ())
+        }),
+    );
+    let collect = config.output_directory.join("refused-collect");
+    refused(
+        "collectors",
+        on_stale_thread_v1(controller, RoleV1::Learner, || {
+            execute_v1(collection_command(
+                &config,
+                0,
+                &config.initial_source,
+                &episodes,
+                collect.clone(),
+            ))
+            .map(|_| ())
+        }),
+    );
+    let update = config.output_directory.join("refused-update");
+    refused(
+        "preparation",
+        on_stale_thread_v1(controller, RoleV1::Learner, || {
+            execute_v1(update_command(
+                &config,
+                0,
+                &config.initial_source,
+                trajectories.clone(),
+                update.clone(),
+            ))
+            .map(|_| ())
+        }),
+    );
+    fs::remove_dir_all(&config.output_directory).unwrap();
+}
+
+/// Registration before work at the real validation sites (delta §3.2;
+/// review round 1, finding 4): a collection validation or re-verification
+/// worker held as it starts, while an overlap is open, is listed by an audit
+/// with its name and left untouched; once the overlap has closed it
+/// registers with the solo placement, G.
+#[test]
+fn real_validation_workers_register_before_work_across_a_transition_v1() {
+    let mut config = parallel_two_iteration_config_v1("placement-newborn-sites");
+    config.output_directory = fresh_directory_v1(&config, "placed-newborn-sites");
+    let result = run_native_expanded_training_v1(&config, Some(1)).unwrap();
+    let collection = parse_pin(&iteration_receipt_v1(&result, 0), "collection").unwrap();
+    let document = read_pin(&collection).unwrap();
+    let trajectories: Vec<PinnedFileV1> =
+        serde_json::from_value(document["trajectories"].clone()).unwrap();
+    let episodes = resolve_episodes(&config, 0, &config.initial_source, &[]).unwrap();
+    let controller = platform_controller_v1(PlacementModeV1::Partition, Some(1))
+        .expect("a partition needs two granted CPUs");
+    let (granted, _, _) = controller.sets_v1();
+    for site in ["collection validation", "re-verification"] {
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<i32>();
+        let held_tx = Mutex::new(held_tx);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let first = std::sync::atomic::AtomicBool::new(true);
+        controller.set_test_hook_v1(Some(Arc::new({
+            let release = Arc::clone(&release);
+            move |call: &HookCallV1| {
+                if call.point != HookPointV1::BeforeRegister
+                    || call.role != RoleV1::Learner
+                    || !first.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+                let tid = controller.os_v1().tid_v1();
+                held_tx
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(tid)
+                    .unwrap();
+                let (open, opened) = &*release;
+                let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*open {
+                    open = opened.wait(open).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        })));
+        std::thread::scope(|scope| {
+            with_installed_v1(controller, || {
+                let run = cpu_placement_v1::attach_run_v1(false, Path::new("/never-written"))
+                    .unwrap()
+                    .unwrap();
+                let generation = controller.attached_v1().unwrap();
+                let guard = cpu_placement_v1::open_overlap_v1(1).unwrap();
+                let (_, token) = guard.helper_v1();
+                let checker = scope.spawn({
+                    let release = Arc::clone(&release);
+                    move || {
+                        // The held worker is released however this ends.
+                        struct ReleaseV1(Arc<(Mutex<bool>, Condvar)>);
+                        impl Drop for ReleaseV1 {
+                            fn drop(&mut self) {
+                                let (open, opened) = &*self.0;
+                                *open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                                opened.notify_all();
+                            }
+                        }
+                        let release = ReleaseV1(release);
+                        let tid = held_rx.recv().unwrap();
+                        let os = controller.os_v1();
+                        let mask = os.mask_v1(tid).unwrap();
+                        controller.audit_for_test_v1();
+                        let audit = controller
+                            .history_v1()
+                            .into_iter()
+                            .rfind(|event| event.kind == "audit")
+                            .unwrap();
+                        assert!(
+                            audit.detail["unregistered"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|entry| entry["tid"] == tid),
+                            "{site}: the held worker is not listed: {}",
+                            audit.detail
+                        );
+                        assert_eq!(os.mask_v1(tid).unwrap(), mask, "{site}: left untouched");
+                        cpu_placement_v1::close_overlap_v1(Some(token));
+                        drop(release);
+                        tid
+                    }
+                });
+                let outcome = match site {
+                    "collection validation" => validate_collection_episodes_with_sampler_v1(
+                        &document,
+                        &episodes,
+                        config.collection_sampler.identity_v1(),
+                        config.training_math,
+                        None,
+                    )
+                    .map(|_| ()),
+                    _ => reverify_validated_collection(&collection, &trajectories),
+                };
+                outcome.unwrap_or_else(|error| panic!("{site}: {error}"));
+                let tid = checker.join().unwrap();
+                let register = controller
+                    .run_history_v1(generation)
+                    .into_iter()
+                    .rfind(|event| event.kind == "register" && event.tid == Some(tid))
+                    .unwrap_or_else(|| panic!("{site}: the held worker never registered"));
+                assert_eq!(
+                    register.detail["expected"]["mask"],
+                    json!(granted),
+                    "{site}"
+                );
+                drop(guard);
+                run.finish_v1(Ok(json!({}))).unwrap();
+            })
+        });
+        controller.set_test_hook_v1(None);
+    }
+    fs::remove_dir_all(&config.output_directory).unwrap();
 }
 
 /// The lag crash sweep (`crash_sweep_v1`) under each placement: every crash
