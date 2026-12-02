@@ -2087,16 +2087,35 @@ mod tests {
     /// logical root, and the journal shows which slots the actor played.
     #[test]
     fn pooled_collection_with_a_loopback_actor_matches_the_in_process_collection() {
+        pooled_loopback_exit_v1("pooled-loopback", 6, 2_026_120_400, 2, 2);
+    }
+
+    /// The M1b process run at B120 (M1b design §6), on x86: the same exit over 120 slots, 360
+    /// native games in all (the in-process reference, half and all), in one test process.
+    #[test]
+    #[ignore = "root-owned qualification: 360 native games, the M1b loopback exit at B120 on x86"]
+    fn pooled_collection_with_a_loopback_actor_matches_the_in_process_collection_b120() {
+        pooled_loopback_exit_v1("pooled-loopback-b120", 120, 2_026_120_500, 4, 4);
+    }
+
+    fn pooled_loopback_exit_v1(
+        label: &str,
+        count: u64,
+        seed_base: u64,
+        workers: usize,
+        actor_workers: usize,
+    ) {
         use super::super::pooled_journal_v1::read_journal_v1;
         use super::super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1};
         use super::super::pooled_stream_v1::{PooledConfigV1, RemotePlayV1};
         use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
-        let (root, source, episodes) = pooled_fixture_v1("pooled-loopback", 6, 2_026_120_400);
+        let (root, source, episodes) = pooled_fixture_v1(label, count, seed_base);
+        let started = std::time::Instant::now();
         let run = |config: Option<&PooledConfigV1>| {
             collect_parallel_v1(
                 source.clone(),
                 episodes.clone(),
-                2,
+                workers,
                 0.0,
                 CollectionSamplerV1::Legacy,
                 TrainingMathV1::PlatformLibm,
@@ -2110,15 +2129,20 @@ mod tests {
             )
         };
         run(None).unwrap();
+        eprintln!(
+            "{label}: the in-process reference took {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
         fs::rename(root.join("collect"), root.join("collect-in-process")).unwrap();
-        for (label, local_play) in [("half", true), ("all", false)] {
+        for (share, local_play) in [("half", true), ("all", false)] {
+            let share_started = std::time::Instant::now();
             let (config, journal) =
-                pooled_test_config_v1(&root.join(format!("{label}.journal")), "pooled-loopback");
+                pooled_test_config_v1(&root.join(format!("{share}.journal")), label);
             // The measured shares (M1b design §6): at half, slot affinity gives the actor exactly
             // the odd slots and the local workers the even ones; at all, local play is off.
             let receiver = test_receiver_with_v1(
                 &config,
-                &root.join(format!("{label}.journal")),
+                &root.join(format!("{share}.journal")),
                 ReceiverSettingsV1 {
                     version_wait_ms: 10_000,
                     ..ReceiverSettingsV1::default()
@@ -2128,7 +2152,7 @@ mod tests {
                     ..ReceiverHooksV1::default()
                 },
             );
-            let peer = loopback_peer_v1(&receiver, label, 2);
+            let peer = loopback_peer_v1(&receiver, share, actor_workers);
             let config = config.with_remote_v1(RemotePlayV1 {
                 receiver,
                 peers: vec![std::sync::Arc::clone(&peer)],
@@ -2137,6 +2161,10 @@ mod tests {
             let result = run(Some(&config));
             peer.close_v1(std::time::Duration::from_secs(5));
             result.unwrap();
+            eprintln!(
+                "{label} {share}: the pooled collection took {:.1} s",
+                share_started.elapsed().as_secs_f64()
+            );
             let comparison = compare_stores_v1(
                 &StoreV1 {
                     directory: root.join("collect-in-process"),
@@ -2149,7 +2177,11 @@ mod tests {
                 &root.join("collect"),
             )
             .unwrap();
-            assert!(comparison.passed(), "{label}: {:?}", comparison.differences);
+            assert!(
+                comparison.passed(),
+                "{label} {share}: {:?}",
+                comparison.differences
+            );
             let (records, torn) = read_journal_v1(&journal).unwrap();
             assert!(!torn);
             let remote = records
@@ -2161,11 +2193,12 @@ mod tests {
                             .is_some_and(|source| source.starts_with("Remote"))
                 })
                 .count();
-            eprintln!("loopback {label}: {remote} of 6 slots played by the actor");
+            let count = count as usize;
+            eprintln!("{label} {share}: {remote} of {count} slots played by the actor");
             if local_play {
-                assert_eq!(remote, 3, "{label}: exactly the actor's affinity slots");
+                assert_eq!(remote, count / 2, "{share}: exactly the actor's affinity slots");
             } else {
-                assert_eq!(remote, 6, "{label}: every slot is the actor's");
+                assert_eq!(remote, count, "{share}: every slot is the actor's");
             }
             // The commit gate writes a real marker, which the gate then holds to.
             config
@@ -2178,7 +2211,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(root.join("collect/complete.json").exists());
-            fs::rename(root.join("collect"), root.join(format!("collect-{label}"))).unwrap();
+            fs::rename(root.join("collect"), root.join(format!("collect-{share}"))).unwrap();
         }
     }
 
