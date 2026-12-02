@@ -668,11 +668,13 @@ pub(crate) mod witness_v1 {
     static SINK: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
     /// Collects the witnesses of every fixed-tree pass from now on.
+    #[cfg(feature = "gpu-exact-v1")]
     pub(crate) fn install_v1() {
         *SINK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
     }
 
     /// The lines collected since `install_v1`, and stops collecting.
+    #[cfg(feature = "gpu-exact-v1")]
     pub(crate) fn take_v1() -> Option<Vec<String>> {
         SINK.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
