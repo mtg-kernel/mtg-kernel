@@ -3314,7 +3314,9 @@ fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
     // 399 substeps: two forward workers and one backward helper.
     let steps = many_substeps(&fixture, 200);
     let batch = physical_groups(&steps);
-    let mut state = NativePolicyValueTrainStateV1::new_v1(base).unwrap();
+    // Each family's step starts from this state: the fixture's recorded
+    // outputs are the initial model's, which an earlier step would move.
+    let start = NativePolicyValueTrainStateV1::new_v1(base).unwrap();
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -3367,7 +3369,7 @@ fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
                                 *forced = Some(tid);
                             }
                         })));
-                        let step = profiled_step(&mut state, &batch, 2);
+                        let step = profiled_step(&mut start.clone(), &batch, 2);
                         controller.set_test_hook_v1(None);
                         step.unwrap();
                         assert!(
