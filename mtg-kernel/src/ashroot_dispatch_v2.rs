@@ -350,6 +350,7 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
     if crate::engine::pending_trigger_targets_can_complete(pending, state) {
         return Err("Ashroot legal placement silently dropped".into());
     }
+    // Each row may be the crossing: no later row follows it.
     let removal = append(
         state,
         JournalV2::PlacementRemoved {
@@ -357,6 +358,9 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
             pending: Box::new(pending.clone()),
         },
     );
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     let operation = append(
         state,
         JournalV2::Operation {
@@ -365,6 +369,9 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
             installation: None,
         },
     );
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     append(state, JournalV2::Completed { capture, operation });
     Ok(())
 }

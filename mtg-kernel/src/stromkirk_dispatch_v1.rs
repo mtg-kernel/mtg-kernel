@@ -341,17 +341,21 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
     if crate::engine::pending_trigger_targets_can_complete(pending, state) {
         return Err("Stromkirk legal target cannot be silently removed".into());
     }
+    // Each row may be the crossing: no later row follows it.
     let at = state.engine.event_history.len();
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::StromkirkPlacementRemovedV2 {
             capture_history_index: capture,
             pending: Box::new(pending.clone()),
         })
-        .defer_crossing_v1();
+        .is_err()
+    {
+        return Ok(());
+    }
     let operation = state.engine.event_history.len();
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::StromkirkOperationV2 {
@@ -359,7 +363,10 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
             removal_history_index: at as u64,
             outcome: OutcomeV2::NoTargets,
         })
-        .defer_crossing_v1();
+        .is_err()
+    {
+        return Ok(());
+    }
     complete(state, capture, operation);
     Ok(())
 }

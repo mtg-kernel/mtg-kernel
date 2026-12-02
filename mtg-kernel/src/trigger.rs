@@ -5730,6 +5730,12 @@ pub(crate) fn collect_and_process_with_sba_result_v1(
                 pending.source,
             ));
         }
+        // A drop row may be the crossing: it settles with the dropped
+        // trigger's source (held here, outside the queue), and no later
+        // trigger is visited.
+        if crate::engine::stop_crossed_at_v1(state, pending.source) {
+            break;
+        }
     }
     let new_triggers = kept;
     if state.engine.halted.is_some() || crate::step_bound_v1::work_exceeded_v1(state) {

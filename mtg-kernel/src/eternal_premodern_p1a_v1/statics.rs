@@ -350,7 +350,8 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
     if remaining == 0 {
         // The sacrifice marker may be the crossing: the land then does not
         // move (the observer's caller stops at the same latch).
-        if event::log_sacrifice_owned(state, land, None).is_err() {
+        if let Err(crossed) = event::log_sacrifice_owned(state, land, None) {
+            crossed.settle_at(state, land);
             return;
         }
         event::propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard));

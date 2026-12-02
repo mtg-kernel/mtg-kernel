@@ -16246,6 +16246,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             )
             .is_err()
         {
+            stop_crossed_at_v1(state, source);
             return Ok(());
         }
         // The tap observer may itself be the crossing: no priority, activation
@@ -16253,7 +16254,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         #[cfg(feature = "eternal-fixtures")]
         {
             crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
+            if stop_crossed_at_v1(state, source) {
                 return Ok(());
             }
         }
@@ -16284,6 +16285,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             || event::try_propose_and_commit(state, ProposedEvent::mana_add(player, vec![choice]))
                 .is_err()
         {
+            stop_crossed_at_v1(state, source);
             return Ok(());
         }
         // The tap observer may itself be the crossing: no priority, activation
@@ -16291,7 +16293,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         #[cfg(feature = "eternal-fixtures")]
         {
             crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
+            if stop_crossed_at_v1(state, source) {
                 return Ok(());
             }
         }
@@ -16355,6 +16357,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                 )
                 .is_err()
             {
+                stop_crossed_at_v1(state, source);
                 return Ok(());
             }
             state.players[player.index()].mana_pool[choice.pool_index()] -= 1;
@@ -16367,7 +16370,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             #[cfg(feature = "eternal-fixtures")]
             {
                 crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
-                if crate::step_bound_v1::crossed_v1(state).is_err() {
+                if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
             }
@@ -16564,7 +16567,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         // (`step_bound_v1`).
         if let Some(plan) = &mana_plan {
             pay_plan(state, player, plan);
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
+            if stop_crossed_at_v1(state, source) {
                 return Ok(());
             }
         }
@@ -16583,6 +16586,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             }
             ManaAbilityCostDef::TapSelfAndOtherUntappedControlledCreature => {
                 if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    stop_crossed_at_v1(state, source);
                     return Ok(());
                 }
                 event::propose_and_commit(
@@ -16596,12 +16600,14 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             }
             ManaAbilityCostDef::TapAndSacrificeSelf => {
                 if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    stop_crossed_at_v1(state, source);
                     return Ok(());
                 }
                 commit_sacrifice(state, &[source]);
             }
             ManaAbilityCostDef::TapSelfPayLife(life) => {
                 if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    stop_crossed_at_v1(state, source);
                     return Ok(());
                 }
                 event::propose_and_commit(state, ProposedEvent::life_loss(player, i32::from(life)));
@@ -16613,19 +16619,20 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
                     commit_discarded_cards(state, &hand);
                 } else {
                     for card in hand {
-                        if crate::step_bound_v1::crossed_v1(state).is_err() {
+                        if stop_crossed_at_v1(state, source) {
                             return Ok(());
                         }
                         commit_discarded_card(state, card);
                     }
                 }
-                if crate::step_bound_v1::crossed_v1(state).is_err() {
+                if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
                 commit_sacrifice(state, &[source]);
             }
             ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1 => {
                 if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    stop_crossed_at_v1(state, source);
                     return Ok(());
                 }
                 commit_sacrifice(state, &[cost_target.expect("validated cost target")]);
@@ -16635,6 +16642,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             }
             ManaAbilityCostDef::TapSelfSacrificeControlledWithSubtypeV1(_) => {
                 if event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err() {
+                    stop_crossed_at_v1(state, source);
                     return Ok(());
                 }
                 commit_sacrifice(state, &[cost_target.expect("validated cost target")]);
@@ -16647,7 +16655,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             }
             ManaAbilityCostDef::NoneOwnTurnOnlyV1 => {}
         }
-        if crate::step_bound_v1::crossed_v1(state).is_err() {
+        if stop_crossed_at_v1(state, source) {
             return Ok(());
         }
         // Damping Sphere: a land tapped for two or more mana produces one {C}
@@ -16673,7 +16681,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             };
             event::propose_and_commit(state, ProposedEvent::mana_add(player, colors));
         }
-        if crate::step_bound_v1::crossed_v1(state).is_err() {
+        if stop_crossed_at_v1(state, source) {
             return Ok(());
         }
         if rich.controller_damage > 0 {
@@ -16718,7 +16726,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         effect::execute(&program, &ctx, state);
     }
     // Nor any floating-mana, restriction or use record after a crossing.
-    if crate::step_bound_v1::crossed_v1(state).is_err() {
+    if stop_crossed_at_v1(state, source) {
         return Ok(());
     }
     crate::standard_cards_v1::record_floating_mana(state, player, source, choice);
@@ -16745,7 +16753,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         && state.objects.get(source).tapped
     {
         crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
-        if crate::step_bound_v1::crossed_v1(state).is_err() {
+        if stop_crossed_at_v1(state, source) {
             return Ok(());
         }
     }
@@ -16764,7 +16772,7 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         collect_and_queue_triggers(state);
         // A crossing in that collection ends the activation: no priority or
         // activation write follows it.
-        if crate::step_bound_v1::crossed_v1(state).is_err() {
+        if stop_crossed_at_v1(state, source) {
             return Ok(());
         }
     }
@@ -19666,6 +19674,11 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return None;
+            }
+            // A crossing in the finish (the spell's departure included) ends
+            // the resumption: nothing of the resolution follows it.
+            if stop_crossed_at_v1(state, item.source) {
+                return crate::step_bound_v1::crossed_terminal_v1(state);
             }
             keep_ability_on_stack_until_discarded(state, &item);
             resolution_cast_v1::finish_parent(state, item.v4.stack_item_id);
@@ -22970,6 +22983,11 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
                     source: pending.source,
                 });
             }
+            // A crossing drop row ends placement there with the trigger's
+            // source: the trigger stays queued and nothing follows.
+            if stop_crossed_at_v1(state, pending.source) {
+                return crate::step_bound_v1::crossed_terminal_v1(state);
+            }
             state.engine.pending_triggers.remove(0);
             continue;
         }
@@ -23757,6 +23775,12 @@ fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(
             state.engine.next_stack_item_id -= 1;
             return Err(error);
         }
+    }
+    // A crossing targeting marker (or an earlier publication receipt) ends
+    // the publication with the trigger's source: no later receipt, capture,
+    // queue or priority write follows.
+    if stop_crossed_at_v1(state, t.source) {
+        return Ok(());
     }
     if matches!(
         state
@@ -26061,6 +26085,10 @@ fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result
                 return apply_spell_departure(state, departure);
             }
             apply_spell_departure(state, departure)?;
+            // A crossing departure ends the resolution there.
+            if stop_crossed_at_v1(state, item.source) {
+                return Ok(());
+            }
             if state.objects.get(item.source).zone != Zone::Exile
                 || !state.exile.contains(&item.source)
             {
@@ -26084,6 +26112,10 @@ fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result
             .preflight_library_shuffle(owner)
             .map_err(|error| error.to_string())?;
         apply_spell_departure(state, departure)?;
+        // A crossing departure ends the resolution there: no shuffle.
+        if stop_crossed_at_v1(state, item.source) {
+            return Ok(());
+        }
         if state.objects.get(item.source).zone != Zone::Library
             || !state.players[owner.index()].library.contains(&item.source)
         {
@@ -26103,6 +26135,10 @@ fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result
         SpellDeparture::Cease { .. } => None,
     };
     apply_spell_departure(state, departure)?;
+    // A crossing departure ends the resolution there: no terminal receipt.
+    if stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
     effect::genesis_wave_v1::finish_terminal(state, genesis_terminal, destination)
 }
 
@@ -26234,10 +26270,16 @@ type ResolutionOwnersV1<'a> = (
 /// crossing settles with the resolving item's own source, which the stack no
 /// longer shows. Returns whether the resolution stopped.
 fn stop_crossed_resolution_v1(state: &mut GameState, item: &StackItem) -> bool {
+    stop_crossed_at_v1(state, item.source)
+}
+
+/// A crossing in work done for `source` settles with that source (the first
+/// source wins), and the caller stops: `true` once the interval has crossed.
+pub(crate) fn stop_crossed_at_v1(state: &mut GameState, source: ObjectId) -> bool {
     match crate::step_bound_v1::crossed_v1(state) {
         Ok(()) => false,
         Err(crossed) => {
-            crossed.settle_at(state, item.source);
+            crossed.settle_at(state, source);
             true
         }
     }
@@ -32114,11 +32156,14 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
 /// the checks [`step`] makes before any reissue: the world's own checks, then
 /// an inconsistent pending cast or Miracle offer. A world they refuse keeps
 /// that exact refusal, untouched. Otherwise the driver issues its decision
-/// (`advance_until_decision`) and the world keeps exactly what the driver
-/// left, whatever it returns: a terminal (a halt or the end of the game)
-/// stays on the world and the answer is refused, as no driver caller answers
-/// one. Then [`step`] admits the answer only if the issued decision offers
-/// it. `step` itself refuses a bare answer.
+/// (`advance_until_decision`). A terminal admits no answer, as no driver
+/// caller answers one: the answer is refused with a refusal that names the
+/// terminal, and [`step`] is not called. A halt leaves the world as it was
+/// (round 9's refusal checks compare it byte for byte; the integration
+/// helper keeps the halt on the world instead), and the end of the game
+/// stays on it. Otherwise the world keeps what the driver left, and [`step`]
+/// admits the answer only if the issued decision offers it. `step` itself
+/// refuses a bare answer.
 #[cfg(test)]
 pub(crate) fn issue_and_step_for_test(state: &mut GameState, action: Action) -> Result<(), String> {
     use crate::step_bound_v1::{IssuanceV1, IssuedWorldV1};
@@ -32131,11 +32176,17 @@ pub(crate) fn issue_and_step_for_test(state: &mut GameState, action: Action) -> 
         }
         #[cfg(feature = "eternal-fixtures")]
         validate_pending_miracle_answer_v1(state, &action)?;
-        if let terminal @ (Decision::Halted { .. } | Decision::GameOver { .. }) =
-            advance_until_decision(state)
-        {
+        let mut advanced = state.clone();
+        let decision = advance_until_decision(&mut advanced);
+        if !matches!(decision, Decision::Halted { .. }) {
+            *state = advanced;
+        }
+        if matches!(
+            decision,
+            Decision::Halted { .. } | Decision::GameOver { .. }
+        ) {
             return Err(format!(
-                "the driver returned a terminal, which admits no answer: {terminal:?}"
+                "the driver returned a terminal, which admits no answer: {decision:?}"
             ));
         }
     }
@@ -35689,7 +35740,7 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                 #[cfg(test)]
                 crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "declaration capture");
                 capture(state, source, declaration);
-                if crate::step_bound_v1::crossed_v1(state).is_err() {
+                if stop_crossed_at_v1(state, source) {
                     return;
                 }
             }
@@ -38500,7 +38551,9 @@ fn push_paid_activation(
         return;
     }
     if let Some(revealed) = frozen.martyr_revealed {
-        state
+        // The reveal receipt may be the crossing: nothing of the publication
+        // follows it.
+        if let Err(crossed) = state
             .engine
             .event_history
             .push(CommittedEvent::MartyrRevealPaidV1 {
@@ -38508,7 +38561,10 @@ fn push_paid_activation(
                 source: ability_source_contract,
                 revealed,
             })
-            .defer_crossing_v1();
+        {
+            crossed.settle_at(state, pending.source);
+            return;
+        }
     }
     if effect::fiend_artisan_v1::record_paid(state, stack_item_id, frozen.fiend_input).is_err() {
         state.engine.halted = Some((
@@ -38554,6 +38610,10 @@ fn push_paid_activation(
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
         ));
+        return;
+    }
+    // A crossing payment receipt ends the publication before its hooks.
+    if stop_crossed_at_v1(state, pending.source) {
         return;
     }
     #[cfg(feature = "eternal-fixtures")]
@@ -43582,11 +43642,11 @@ mod tests {
 
     /// The test helper answers as a driver caller does: a world whose driver
     /// halts (here a restored checkpoint whose budget is already at the
-    /// work bound, so its advance crosses) keeps exactly the driver's halted
-    /// world, and the answer is refused. The helper does not discard the
-    /// halt and report the answer as applied.
+    /// work bound, so its advance crosses) takes no answer. The refusal is
+    /// the helper's own and names the driver's halt (`step` is not called
+    /// after a halt), and the world is left exactly as it was.
     #[test]
-    fn the_test_helper_keeps_a_driver_halt_and_admits_no_answer() {
+    fn the_test_helper_admits_no_answer_after_a_driver_halt() {
         let mut state = ready_game_in_main1(1);
         assert!(matches!(
             advance_until_decision(&mut state),
@@ -43609,10 +43669,15 @@ mod tests {
             ),
             "{terminal:?}"
         );
+        let before = restored.clone();
         let refusal = issue_and_step_for_test(&mut restored, Action::Pass).unwrap_err();
-        assert!(refusal.contains("terminal"), "{refusal}");
-        assert_eq!(restored.engine.halted, driven.engine.halted);
-        assert_eq!(restored, driven);
+        assert!(
+            refusal.starts_with("the driver returned a terminal")
+                && refusal.contains("StepBoundExceeded"),
+            "{refusal}"
+        );
+        assert!(restored.engine.halted.is_none());
+        assert_eq!(restored, before);
     }
 
     #[test]

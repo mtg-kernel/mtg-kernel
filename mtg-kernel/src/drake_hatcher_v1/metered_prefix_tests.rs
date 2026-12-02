@@ -1073,17 +1073,15 @@ fn metered_charges_repeat_in_a_separate_process() {
         let mut world: GameState =
             serde_json::from_slice(&serde_json::to_vec(&samples()[0]).unwrap()).unwrap();
         // The restored world's first driver call recovers its whole Drake
-        // family, charged to that call.
+        // family, charged to that call: the family it holds when restored
+        // (rows the advance then appends are validated as they are made).
+        let family = enclosing(&world);
         take_driver_counts_v1();
         metered_probes_v1::take();
         let mut decision = engine::advance_until_decision(&mut world);
         let opening = take_driver_counts_v1();
         let opening_probes = metered_probes_v1::take();
-        assert_eq!(
-            opening_probes.replayed,
-            enclosing(&world),
-            "the opening recovery"
-        );
+        assert_eq!(opening_probes.replayed, family, "the opening recovery");
         let mut trace = vec![serde_json::json!({
             "opening": opening,
             "recovered": opening_probes.replay_charges,
@@ -1111,15 +1109,12 @@ fn metered_charges_repeat_in_a_separate_process() {
                 let warm_calls = take_driver_counts_v1();
                 let warm_probes = metered_probes_v1::take();
                 world = serde_json::from_slice(&serde_json::to_vec(&world).unwrap()).unwrap();
+                let family = enclosing(&world);
                 decision = engine::advance_until_decision(&mut world);
                 let cold_calls = take_driver_counts_v1();
                 let cold_probes = metered_probes_v1::take();
                 assert_eq!(decision, warm_decision);
-                assert_eq!(
-                    cold_probes.replayed,
-                    enclosing(&world),
-                    "the whole family, once"
-                );
+                assert_eq!(cold_probes.replayed, family, "the whole family, once");
                 let warm_total = warm_calls.iter().sum::<u64>();
                 let cold_total = cold_calls.iter().sum::<u64>();
                 assert!(cold_total > warm_total, "{cold_total} {warm_total}");
