@@ -38,6 +38,8 @@ mod hideaway_v1;
 mod inherited_target_v1;
 mod interposed_v1;
 mod legend_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) mod recorder_v1;
 pub(crate) mod rule_h_v1;
 pub(crate) mod stack_targets_v1;
 
@@ -697,6 +699,39 @@ impl crate::rl_session::FastActorSessionV1 {
     /// (module documentation). The unsanitized observation is read before
     /// the relaxed encode; both describe the same live decision.
     pub(crate) fn encode_current_flat_scoring_decision_owned_v9(
+        &self,
+        expected: crate::rl_session::FastActorDecisionV1,
+        encoder: &mut crate::flat_policy_v4::FlatDecisionEncoderV4,
+        buffers: &mut crate::flat_policy_v2::FlatScoringOwnedBuffersV2<'_>,
+    ) -> Result<FlatDecisionV9, FlatDecisionErrorV2> {
+        let decision = self.encode_flat_scoring_decision_v9_unrecorded(expected, encoder, buffers);
+        self.record_v9_encode_v1(expected, &decision);
+        decision
+    }
+
+    /// Reports a scoring encode to B21's opt-in rehearsal recorder
+    /// (`recorder_v1`, with eternal fixtures), which is off unless an episode
+    /// is open on this thread.
+    #[cfg(feature = "eternal-fixtures")]
+    fn record_v9_encode_v1(
+        &self,
+        expected: crate::rl_session::FastActorDecisionV1,
+        decision: &Result<FlatDecisionV9, FlatDecisionErrorV2>,
+    ) {
+        if recorder_v1::recording_v1() {
+            recorder_v1::observe_v1(self, expected, decision.as_ref().err());
+        }
+    }
+
+    #[cfg(not(feature = "eternal-fixtures"))]
+    fn record_v9_encode_v1(
+        &self,
+        _expected: crate::rl_session::FastActorDecisionV1,
+        _decision: &Result<FlatDecisionV9, FlatDecisionErrorV2>,
+    ) {
+    }
+
+    fn encode_flat_scoring_decision_v9_unrecorded(
         &self,
         expected: crate::rl_session::FastActorDecisionV1,
         encoder: &mut crate::flat_policy_v4::FlatDecisionEncoderV4,

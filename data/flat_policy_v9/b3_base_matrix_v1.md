@@ -35,7 +35,9 @@ The candidate's fixtures then require, exactly:
    answers given earlier within its physical decision) and `menu_sha256`
    (its exact menu), which `flat_v9_b21_on_recorded_states`
    (`MTG_KERNEL_FLAT_V9_B21_STATES_DIR`) requires to reach and check the
-   recorded decision.
+   recorded decision. The rehearsal recorder
+   (`flat_policy_v6/recorder_v1.rs`, `MTG_KERNEL_FLAT_V9_B21_RECORD_DIR`)
+   writes the same form.
 2. In a checkout of the base, add the recorder test that reads that
    directory: a module beside `flat_v9_live_guard_tests.rs` that rebuilds
    each state with the base's `from_cube_v1_engine_windows_fixture_state`,

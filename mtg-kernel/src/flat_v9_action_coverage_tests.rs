@@ -157,9 +157,9 @@ fn menu_label_v1(menu: &[ActionSemanticV1]) -> String {
 
 /// The SHA-256 of a menu's rows in JSON: the exact decision a recorded visit
 /// names (its targets and options included), where `menu_label_v1` names
-/// only the row kinds and count.
+/// only the row kinds and count. The rehearsal recorder writes the same.
 fn menu_sha256_v1(menu: &[ActionSemanticV1]) -> String {
-    format!("{:x}", Sha256::digest(serde_json::to_vec(menu).unwrap()))
+    crate::flat_policy_v6::recorder_v1::menu_sha256_v1(menu)
 }
 
 fn player_of_v1(seat: PlayerSeatV1) -> PlayerId {
@@ -3515,6 +3515,120 @@ fn imported_digest_v1(session: &FastActorSessionV1) -> Result<String, String> {
     }
 }
 
+/// The rehearsal recorder (`flat_policy_v6::recorder_v1`) writes what the
+/// strict reader needs. With an episode open for each seat, the staged
+/// trigger order above an S stack is played row by row (eighteen substeps
+/// of one physical decision, then the triggers' priority decisions), and
+/// each decision FlatV9 scores is recorded once, before it is applied; a
+/// second encode of the same decision adds nothing. The reader then rebuilds
+/// every visit, replays its recovered substeps to its exact menu and checks
+/// B21 at each admitted one, reading exactly the recorded visits. The same
+/// records with one visit dropped, or with a record cut short, fail.
+#[test]
+fn flat_v9_b21_recorder_writes_what_the_reader_checks() {
+    use crate::flat_policy_v6::recorder_v1;
+    let root = std::env::temp_dir().join(format!(
+        "mtg-kernel-flat-v9-b21-recorder-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let recorded_dir = root.join("recorded");
+    let mut recorded = 0_u64;
+    for actor in SEATS {
+        let mut session = staged_hidden_sources_above_a_stack_target_v1(actor);
+        assert!(!recorder_v1::recording_v1());
+        recorder_v1::begin_episode_v1(
+            &recorded_dir,
+            &label_v1("recorded-staged", actor),
+            "cube-limited40-fixture",
+        )
+        .unwrap();
+        let mut decisions = 0_u64;
+        for _ in 0..24 {
+            let crate::rl_session::FastActorResponseV1::Decision(d) = session.current_response()
+            else {
+                break;
+            };
+            // The scoring encode records the decision, once.
+            encode_v1(&session).unwrap();
+            encode_v1(&session).unwrap();
+            decisions += 1;
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            let row = menu.iter().position(is_pass_v1).unwrap_or(0);
+            session
+                .step(d.episode_id, d.step, u32::try_from(row).unwrap())
+                .unwrap();
+        }
+        assert_eq!(recorder_v1::end_episode_v1("fixture"), Ok(decisions));
+        assert!(!recorder_v1::recording_v1());
+        recorded += decisions;
+    }
+    let report = read_recorded_states_v1(&recorded_dir);
+    assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!(u64::try_from(report.visits).unwrap(), recorded);
+    assert_eq!(report.records, SEATS.len());
+    assert!(report.checked > 0);
+    // The order's later substeps replay a recovered prefix.
+    let record_path = recorded_dir.join(format!(
+        "{}.json",
+        label_v1("recorded-staged", PlayerId::P0)
+    ));
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    let longest = record["visits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|visit| visit["substeps"].as_array().map_or(0, Vec::len))
+        .max();
+    assert!(longest.is_some_and(|substeps| substeps >= 8), "{longest:?}");
+    // One visit dropped, from the record's first seven.
+    let dropped_dir = root.join("dropped");
+    std::fs::create_dir_all(&dropped_dir).unwrap();
+    let mut dropped = record.clone();
+    let visits = dropped["visits"].as_array_mut().unwrap();
+    visits.truncate(7);
+    visits.remove(5);
+    dropped["visit_count"] = 7.into();
+    std::fs::write(
+        dropped_dir.join("dropped.json"),
+        serde_json::to_vec(&dropped).unwrap(),
+    )
+    .unwrap();
+    let report = read_recorded_states_v1(&dropped_dir);
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("where visit 5 belongs")),
+        "{:?}",
+        report.failures
+    );
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("for the recorded count")),
+        "{:?}",
+        report.failures
+    );
+    // A record cut short.
+    let cut_dir = root.join("cut");
+    std::fs::create_dir_all(&cut_dir).unwrap();
+    let bytes = std::fs::read(&record_path).unwrap();
+    std::fs::write(cut_dir.join("cut.json"), &bytes[..bytes.len() / 2]).unwrap();
+    let report = read_recorded_states_v1(&cut_dir);
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.contains("unreadable record")),
+        "{:?}",
+        report.failures
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Seeds of the renumberings each admitted decision is checked under.
 const RENUMBERING_SEEDS_V1: [u64; 3] = [1, 2, 3];
 
@@ -3926,9 +4040,11 @@ struct RecordedReportV1 {
     records: usize,
     visits: usize,
     /// The visits only FlatV9 admits, each checked like a fixture's
-    /// decision, and the base successes, rebuilt and replayed to their menu.
+    /// decision, the base successes, rebuilt and replayed to their menu, and
+    /// the London pregame visits, counted only.
     checked: usize,
     base_successes: usize,
+    pregame: usize,
     failures: Vec<String>,
     /// Every checked decision and its transformations, for Python.
     exports: Vec<serde_json::Value>,
@@ -3937,7 +4053,10 @@ struct RecordedReportV1 {
 /// The template a record's decisions rebuild from, by its session kind: the
 /// fixtures' Cube sessions with engine windows (`cube-engine-windows-fixture`,
 /// every `RunV1`) or with the staged trigger order of a large group
-/// (`cube-limited40-fixture`, as every real Cube session sets it).
+/// (`cube-limited40-fixture`, as every real Cube session sets it), and the
+/// T13 panel's episode settings (`recorder_v1::SESSION_T13_V1`): the Cube
+/// London reset with engine windows for both seats, limited40 and a stack
+/// cap of 128.
 fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
     match kind {
         "cube-engine-windows-fixture" => Some(
@@ -3946,6 +4065,24 @@ fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
         "cube-limited40-fixture" => Some(FastActorSessionV1::from_cube_v1_limited40_fixture_state(
             ready_v1(PlayerId::P0),
         )),
+        crate::flat_policy_v6::recorder_v1::SESSION_T13_V1 => {
+            let forest = crate::card_def::card_id_by_name("Forest").unwrap();
+            let mut session = FastActorSessionV1::reset_cube_pauper_london_windows_deck_format_v1(
+                1,
+                0,
+                16_384,
+                32_768,
+                ["t13-p0".to_string(), "t13-p1".to_string()],
+                [vec![forest; 40], vec![forest; 40]],
+                PlayerId::P0,
+                [crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned; 2],
+                [crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1; 2],
+                Some(crate::sideboard::DeckFormatV1::Limited40V1),
+            )
+            .unwrap();
+            session.set_max_stack_objects(Some(128));
+            Some(session)
+        }
         _ => None,
     }
 }
@@ -3953,16 +4090,19 @@ fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
 /// B21 on the recorded decisions in `dir`, such as the unscored rehearsal's
 /// (design v8 B21, B36). Each `*.json` file is one record in the B3 corpus
 /// form the action-coverage fixtures write
-/// (`MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR`): `{"label", "session", "visits":
+/// (`MTG_KERNEL_FLAT_V9_B3_CORPUS_DIR`) and the rehearsal recorder writes
+/// (`flat_policy_v6::recorder_v1`): `{"label", "session", "visits":
 /// [...], "visit_count", "end"}`. `session` names the session settings its
 /// game was played under (`recorded_template_v1`). Its visits carry their
 /// indices `0..visit_count` in order; each holds `step`, the state at the
 /// decision, the answers given earlier within its physical decision
 /// (`substeps`: a partially selected trigger order or a combat inclusion
 /// prefix, empty at its first substep), `substep_index` and `menu_sha256_v1`
-/// of its menu.
+/// of its menu. A London pregame visit (`pregame`, the recorder's) is
+/// counted and not rebuilt: B21's rebuild path does not carry the London
+/// manager, and a pregame decision is never one only FlatV9 admits.
 ///
-/// Each visit is rebuilt from its state through B21's rebuild path with its
+/// Each other visit is rebuilt from its state through B21's rebuild path with its
 /// record's session settings, and its substeps are replayed within one
 /// physical decision (`rebuilt_at_v1`), which restores the session surface.
 /// The reached decision must have the recorded substep index and exactly the
@@ -3980,6 +4120,7 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
         visits: 0,
         checked: 0,
         base_successes: 0,
+        pregame: 0,
         failures: Vec::new(),
         exports: Vec::new(),
     };
@@ -4053,6 +4194,10 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
                     "{at}: visit {} where visit {position} belongs",
                     visit["index"]
                 ));
+                continue;
+            }
+            if visit["pregame"] == Value::Bool(true) {
+                report.pregame += 1;
                 continue;
             }
             let state = match serde_json::from_value::<GameState>(visit["state"].clone()) {
@@ -4212,8 +4357,8 @@ fn flat_v9_b21_on_recorded_states() {
     let expected = count("MTG_KERNEL_FLAT_V9_B21_EXPECT_VISITS");
     let report = read_recorded_states_v1(std::path::Path::new(&dir));
     eprintln!(
-        "B21 read {} recorded visits in {} records: {} checked, {} base successes",
-        report.visits, report.records, report.checked, report.base_successes
+        "B21 read {} recorded visits in {} records: {} checked, {} base successes, {} pregame",
+        report.visits, report.records, report.checked, report.base_successes, report.pregame
     );
     assert_eq!(report.failures, Vec::<String>::new());
     assert_eq!(expected_visits_failure_v1(&report, expected), None);

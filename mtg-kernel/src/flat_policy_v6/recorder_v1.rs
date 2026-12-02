@@ -1,0 +1,327 @@
+//! B21 recorded states for the unscored rehearsal (design v8 B21 and B36):
+//! an opt-in recorder of every decision FlatV9 encodes for scoring, in the
+//! B3 corpus form that `flat_v9_b21_on_recorded_states` reads.
+//!
+//! Off unless an episode is open on the thread: the T13 panel opens one per
+//! episode only when `MTG_KERNEL_FLAT_V9_B21_RECORD_DIR` names a directory.
+//! While off, the scoring encode reads one thread-local flag and nothing
+//! else, so no decision, tensor or journal byte changes.
+//!
+//! Each episode writes `<dir>/<label>.json`, streamed as the game is played:
+//!
+//! ```text
+//! {"label": <label>, "session": <kind>, "visits": [
+//!  {"index", "step", "physical_decision_id", "substep_index", "substep_count",
+//!   "seat", "pregame", "menu", "menu_sha256", "substeps", "state"},
+//!  ...],
+//!  "visit_count": <visits>, "end": {"status", "refusal", "error"}}
+//! ```
+//!
+//! `session` names the session settings the reader rebuilds each decision
+//! with (`SESSION_T13_V1` for the T13 panel's episodes), and `pregame` marks
+//! a London pregame decision.
+//!
+//! A visit is a decision FlatV9 encoded, recorded before its row is selected
+//! and applied: the game state with its real object ids, the decision's ids,
+//! the SHA-256 of its exact menu (`menu_sha256_v1`) and the answers given
+//! earlier within its physical decision (`substeps`, a partially selected
+//! trigger order or combat inclusion prefix), which the reader replays. The
+//! answer applied at a substep is recovered when the next substep arrives: the
+//! row whose application on a copy of the earlier session reaches exactly the
+//! next decision. A refusal ends the applied prefix: `end.refusal` names its
+//! step and substep. A file cut off before its `end` is not valid JSON, and an
+//! `end` with an error is not a complete record; the reader rejects both.
+
+use crate::flat_policy_v2::FlatDecisionErrorV2;
+use crate::rl::ActionSemanticV1;
+use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessionV1};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::io::Write;
+use std::path::Path;
+
+/// The directory the T13 panel records into, when set.
+pub(crate) const RECORD_DIR_ENV_V1: &str = "MTG_KERNEL_FLAT_V9_B21_RECORD_DIR";
+
+/// The T13 panel's session settings: the Cube London reset with engine
+/// windows for both seats, limited40 (the staged trigger order) and a stack
+/// cap of 128 (`cube_t13_panel_v1`'s episode contract).
+pub(crate) const SESSION_T13_V1: &str = "cube-t13-v1";
+
+/// The SHA-256 of a menu's rows in JSON: the exact decision a recorded visit
+/// names, its targets and options included.
+pub(crate) fn menu_sha256_v1(menu: &[ActionSemanticV1]) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(menu).expect("action semantics serialize"))
+    )
+}
+
+/// The menu's row kinds, in first appearance, and its row count.
+fn menu_label_v1(menu: &[ActionSemanticV1]) -> String {
+    let mut kinds: Vec<String> = Vec::new();
+    for row in menu {
+        let kind = serde_json::to_value(row)
+            .ok()
+            .and_then(|value| value["action_kind"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    format!("{} x{}", kinds.join("+"), menu.len())
+}
+
+/// The last recorded decision, its row count and a copy of its session.
+struct LastV1 {
+    decision: FastActorDecisionV1,
+    rows: usize,
+    session: FastActorSessionV1,
+}
+
+struct EpisodeV1 {
+    label: String,
+    file: std::io::BufWriter<std::fs::File>,
+    visits: u64,
+    last: Option<LastV1>,
+    /// The answers given so far within the current physical decision.
+    substeps: Vec<u32>,
+    refusal: Option<serde_json::Value>,
+    error: Option<String>,
+}
+
+thread_local! {
+    static EPISODE: RefCell<Option<EpisodeV1>> = const { RefCell::new(None) };
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Set while the recorder steps a session copy, whose own encodes are
+    /// never recorded.
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn io_error(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+/// Whether an episode is being recorded on this thread.
+pub(crate) fn recording_v1() -> bool {
+    ACTIVE.with(Cell::get)
+}
+
+/// Opens `<dir>/<label>.json` (which must not exist) and records every
+/// decision FlatV9 encodes on this thread until `end_episode_v1`; `session`
+/// names the session settings the episode plays under.
+pub(crate) fn begin_episode_v1(dir: &Path, label: &str, session: &str) -> Result<(), String> {
+    // Recovering a substep's answer steps a session copy, which shares the
+    // gameplay trace's pending slot.
+    if cfg!(feature = "gameplay-decision-trace-v1") {
+        return Err("the B21 recorder does not run with the gameplay trace".to_owned());
+    }
+    if label.is_empty()
+        || !label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!("recorder label {label:?} is not a plain file name"));
+    }
+    EPISODE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_some() {
+            return Err("a recorded episode is already open".to_owned());
+        }
+        std::fs::create_dir_all(dir).map_err(io_error)?;
+        let path = dir.join(format!("{label}.json"));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut file = std::io::BufWriter::new(file);
+        write!(
+            file,
+            "{{\"label\":{},\"session\":{},\"visits\":[",
+            serde_json::to_string(label).map_err(io_error)?,
+            serde_json::to_string(session).map_err(io_error)?
+        )
+        .map_err(io_error)?;
+        *slot = Some(EpisodeV1 {
+            label: label.to_owned(),
+            file,
+            visits: 0,
+            last: None,
+            substeps: Vec::new(),
+            refusal: None,
+            error: None,
+        });
+        ACTIVE.with(|active| active.set(true));
+        Ok(())
+    })
+}
+
+/// Closes the open episode with its outcome `status` and returns its visit
+/// count; an error recorded on the way is returned instead (the file still
+/// ends with it, so the reader rejects the record).
+pub(crate) fn end_episode_v1(status: &str) -> Result<u64, String> {
+    ACTIVE.with(|active| active.set(false));
+    EPISODE.with(|cell| {
+        let mut episode = cell
+            .borrow_mut()
+            .take()
+            .ok_or("no recorded episode is open")?;
+        let end = json!({
+            "status": status,
+            "refusal": episode.refusal,
+            "error": episode.error,
+        });
+        write!(
+            episode.file,
+            "\n],\"visit_count\":{},\"end\":{end}}}\n",
+            episode.visits
+        )
+        .and_then(|()| episode.file.flush())
+        .map_err(io_error)?;
+        match episode.error {
+            Some(error) => Err(format!("{}: {error}", episode.label)),
+            None => Ok(episode.visits),
+        }
+    })
+}
+
+/// Records `session`'s decision `expected` once FlatV9 has encoded it for
+/// scoring, or its refusal (`refusal`). Only the open episode's own decisions
+/// are recorded, once each: a decision of the same step again (a second
+/// encode, a session rebuilt at it) is skipped, as is any encode while the
+/// recorder steps a copy.
+pub(crate) fn observe_v1(
+    session: &FastActorSessionV1,
+    expected: FastActorDecisionV1,
+    refusal: Option<&FlatDecisionErrorV2>,
+) {
+    if BUSY.with(Cell::get) {
+        return;
+    }
+    EPISODE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(episode) = slot.as_mut() else {
+            return;
+        };
+        if episode.error.is_some() {
+            return;
+        }
+        if let Err(error) = record_v1(episode, session, expected, refusal) {
+            episode.error = Some(error);
+        }
+    });
+}
+
+fn record_v1(
+    episode: &mut EpisodeV1,
+    session: &FastActorSessionV1,
+    d: FastActorDecisionV1,
+    refusal: Option<&FlatDecisionErrorV2>,
+) -> Result<(), String> {
+    if let Some(last) = &episode.last {
+        if d.episode_id != last.decision.episode_id || d.step <= last.decision.step {
+            // Another session, or a decision already recorded.
+            return Ok(());
+        }
+    }
+    if let Some(error) = refusal {
+        // The game stops at a refusal: the visits so far are its applied
+        // prefix.
+        if episode.refusal.is_none() {
+            episode.refusal = Some(json!({
+                "step": d.step,
+                "physical_decision_id": d.physical_decision_id,
+                "substep_index": d.substep_index,
+                "error": format!("{error:?}"),
+            }));
+        }
+        return Ok(());
+    }
+    let menu = session
+        .diagnostic_current_action_semantics()
+        .ok_or_else(|| format!("step {}: a scored decision has no menu", d.step))?;
+    let menu_sha256 = menu_sha256_v1(&menu);
+    match &episode.last {
+        Some(last) if last.decision.physical_decision_id == d.physical_decision_id => {
+            if d.step != last.decision.step + 1 {
+                return Err(format!(
+                    "step {}: a substep after an unrecorded decision",
+                    d.step
+                ));
+            }
+            let answer = recover_answer_v1(last, &d, &menu_sha256)?;
+            episode.substeps.push(answer);
+        }
+        _ => episode.substeps.clear(),
+    }
+    if episode.substeps.len() != d.substep_index as usize {
+        return Err(format!(
+            "step {}: {} recovered substeps at substep index {}",
+            d.step,
+            episode.substeps.len(),
+            d.substep_index
+        ));
+    }
+    let visit = json!({
+        "index": episode.visits,
+        "step": d.step,
+        "physical_decision_id": d.physical_decision_id,
+        "substep_index": d.substep_index,
+        "substep_count": d.substep_count,
+        "seat": d.acting_player,
+        "pregame": matches!(
+            crate::rl_session::pauper_london_v1::london_pregame_view_v1(session.game_state()),
+            Ok(Some(_))
+        ),
+        "menu": menu_label_v1(&menu),
+        "menu_sha256": menu_sha256,
+        "substeps": episode.substeps,
+        "state": session.game_state(),
+    });
+    let separator: &[u8] = if episode.visits == 0 { b"\n" } else { b",\n" };
+    episode.file.write_all(separator).map_err(io_error)?;
+    serde_json::to_writer(&mut episode.file, &visit).map_err(io_error)?;
+    episode.visits += 1;
+    episode.last = Some(LastV1 {
+        decision: d,
+        rows: menu.len(),
+        session: session.clone(),
+    });
+    Ok(())
+}
+
+/// The row of `last`'s menu whose application on a copy of its session
+/// reaches `now` exactly: the same step and physical decision, and the same
+/// menu. Two rows that both do are interchangeable for a replay.
+fn recover_answer_v1(
+    last: &LastV1,
+    now: &FastActorDecisionV1,
+    menu_sha256: &str,
+) -> Result<u32, String> {
+    BUSY.with(|busy| busy.set(true));
+    let found = (0..last.rows)
+        .filter_map(|row| u32::try_from(row).ok())
+        .find(|&row| {
+            let mut copy = last.session.clone();
+            copy.step(last.decision.episode_id, last.decision.step, row)
+                .is_ok()
+                && matches!(
+                    copy.current_response(),
+                    FastActorResponseV1::Decision(next)
+                        if next.step == now.step
+                            && next.physical_decision_id == now.physical_decision_id
+                )
+                && copy
+                    .diagnostic_current_action_semantics()
+                    .is_some_and(|menu| menu_sha256_v1(&menu) == menu_sha256)
+        });
+    BUSY.with(|busy| busy.set(false));
+    found.ok_or_else(|| {
+        format!(
+            "step {}: no row of step {} reaches it",
+            now.step, last.decision.step
+        )
+    })
+}
