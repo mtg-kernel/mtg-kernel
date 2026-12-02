@@ -57,7 +57,10 @@ fn base_of(name: &str) -> &str {
 
 /// One episode record through both paths. Returns its result line. A record
 /// whose sealed bytes were already qualified is counted, not run again.
-fn qualify_record_v1(member: &MemberV1, seen: &Mutex<std::collections::HashSet<String>>) -> serde_json::Value {
+fn qualify_record_v1(
+    member: &MemberV1,
+    seen: &Mutex<std::collections::HashSet<String>>,
+) -> serde_json::Value {
     let name = base_of(&member.name).to_string();
     let sealed = &member.bytes;
     let mut out = json!({"i": member.index, "name": member.name, "sealed_bytes": sealed.len()});
@@ -174,7 +177,11 @@ fn read_member_v1<R: BufRead>(reader: &mut R) -> Option<(String, Vec<u8>)> {
     let mut fields = text.trim_end_matches('\n').split('\t');
     assert_eq!(fields.next(), Some("E3M1"), "bad member header {text:?}");
     let name = fields.next().expect("member name").to_string();
-    let length: usize = fields.next().expect("member length").parse().expect("length");
+    let length: usize = fields
+        .next()
+        .expect("member length")
+        .parse()
+        .expect("length");
     let mut bytes = vec![0u8; length];
     reader.read_exact(&mut bytes).expect("member bytes");
     Some((name, bytes))
@@ -192,9 +199,13 @@ fn percentile(sorted: &[u64], q: f64) -> u64 {
 fn e3_codec_qualification_v1() {
     let corpus = std::env::var("E3_CODEC_CORPUS").expect("E3_CODEC_CORPUS");
     let out_path = std::env::var("E3_CODEC_OUT").expect("E3_CODEC_OUT");
-    let workers: usize = std::env::var("E3_CODEC_WORKERS").map_or(4, |v| v.parse().expect("workers"));
-    let limit: usize = std::env::var("E3_CODEC_LIMIT").map_or(usize::MAX, |v| v.parse().expect("limit"));
-    let out = Arc::new(Mutex::new(std::io::BufWriter::new(fs::File::create(&out_path).unwrap())));
+    let workers: usize =
+        std::env::var("E3_CODEC_WORKERS").map_or(4, |v| v.parse().expect("workers"));
+    let limit: usize =
+        std::env::var("E3_CODEC_LIMIT").map_or(usize::MAX, |v| v.parse().expect("limit"));
+    let out = Arc::new(Mutex::new(std::io::BufWriter::new(
+        fs::File::create(&out_path).unwrap(),
+    )));
     let results: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
     // Pins from collection receipts: (collect directory, file name) -> sha256.
     let mut pins: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -227,11 +238,19 @@ fn e3_codec_qualification_v1() {
         while let Some((name, bytes)) = read_member_v1(&mut reader) {
             let base = base_of(&name);
             if base == "collection.json" {
-                let document: serde_json::Value = serde_json::from_slice(&bytes).expect("collection.json");
-                for pin in document["trajectories"].as_array().cloned().unwrap_or_default() {
+                let document: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("collection.json");
+                for pin in document["trajectories"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                {
                     let path = pin["path"].as_str().unwrap_or_default();
                     let sha = pin["sha256"].as_str().unwrap_or_default();
-                    pins.insert((dir_of(&name).to_string(), base_of(path).to_string()), sha.to_string());
+                    pins.insert(
+                        (dir_of(&name).to_string(), base_of(path).to_string()),
+                        sha.to_string(),
+                    );
                 }
                 continue;
             }
@@ -247,7 +266,10 @@ fn e3_codec_qualification_v1() {
     let wall = started.elapsed().as_secs_f64();
     let results = results.lock().unwrap();
     let flag = |key: &str| results.iter().filter(|r| r[key] == json!(false)).count();
-    let errors: Vec<&serde_json::Value> = results.iter().filter(|r| r.get("error").is_some()).collect();
+    let errors: Vec<&serde_json::Value> = results
+        .iter()
+        .filter(|r| r.get("error").is_some())
+        .collect();
     let mut pinned = 0usize;
     let mut pin_mismatch = Vec::new();
     for r in results.iter() {
@@ -260,16 +282,37 @@ fn e3_codec_qualification_v1() {
         }
     }
     let mut timing = serde_json::Map::new();
-    for key in ["t_sha_archived", "t_open", "t_parse", "t_serialize_a", "t_seal_a", "t_sha_a", "t_encode", "t_decode",
-                "t_serialize_b", "t_seal_b", "t_sha_b"] {
+    for key in [
+        "t_sha_archived",
+        "t_open",
+        "t_parse",
+        "t_serialize_a",
+        "t_seal_a",
+        "t_sha_a",
+        "t_encode",
+        "t_decode",
+        "t_serialize_b",
+        "t_seal_b",
+        "t_sha_b",
+    ] {
         let mut xs: Vec<u64> = results.iter().filter_map(|r| r[key].as_u64()).collect();
         xs.sort_unstable();
-        let mean = if xs.is_empty() { 0.0 } else { xs.iter().sum::<u64>() as f64 / xs.len() as f64 };
-        timing.insert(key.into(), json!({"n": xs.len(), "mean_ms": mean / 1e6,
+        let mean = if xs.is_empty() {
+            0.0
+        } else {
+            xs.iter().sum::<u64>() as f64 / xs.len() as f64
+        };
+        timing.insert(
+            key.into(),
+            json!({"n": xs.len(), "mean_ms": mean / 1e6,
                                           "p50_ms": percentile(&xs, 0.5) as f64 / 1e6,
-                                          "p95_ms": percentile(&xs, 0.95) as f64 / 1e6}));
+                                          "p95_ms": percentile(&xs, 0.95) as f64 / 1e6}),
+        );
     }
-    let duplicates = results.iter().filter(|r| r.get("duplicate").is_some()).count();
+    let duplicates = results
+        .iter()
+        .filter(|r| r.get("duplicate").is_some())
+        .count();
     let summary = json!({
         "summary": true, "corpus": corpus, "workers": workers, "wall_s": wall, "records": results.len(),
         "unique_records_qualified": results.len() - duplicates, "duplicate_records": duplicates,
@@ -286,7 +329,11 @@ fn e3_codec_qualification_v1() {
     writeln!(out.lock().unwrap(), "{summary}").unwrap();
     out.lock().unwrap().flush().unwrap();
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
-    assert_eq!(summary["errors"], json!(0), "records that could not be qualified");
+    assert_eq!(
+        summary["errors"],
+        json!(0),
+        "records that could not be qualified"
+    );
     assert_eq!(summary["codec_sealed_differs_from_json_path"], json!(0));
     assert_eq!(summary["codec_digest_differs_from_d"], json!(0));
     assert_eq!(summary["decoded_differs_from_parsed"], json!(0));

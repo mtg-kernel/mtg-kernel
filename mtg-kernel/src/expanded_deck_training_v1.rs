@@ -160,9 +160,9 @@ pub mod portable_chain_v1;
 pub mod record_envelope_v1;
 pub mod trajectory_container_v1;
 pub use trajectory_container_v1::TrajectoryRecordFormatV1;
-mod trajectory_parse_ahead_v1;
 #[cfg(test)]
 mod e3_codec_qualification_tests;
+mod trajectory_parse_ahead_v1;
 pub mod v8_inclusion_conversion_v1;
 pub(crate) mod verified_bytes_cache_v1;
 pub mod weights_snapshot_v1;

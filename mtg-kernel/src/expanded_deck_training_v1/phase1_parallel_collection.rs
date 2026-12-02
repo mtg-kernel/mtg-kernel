@@ -445,8 +445,8 @@ pub(super) fn collect_parallel_v1(
                 episodes.len(),
                 episode.id
             );
-            let (trajectory, entries, ex1_record) = play_slot_v1(collector, &play, index)
-                .map_err(|(collection_error, entries)| {
+            let (trajectory, entries, ex1_record) =
+                play_slot_v1(collector, &play, index).map_err(|(collection_error, entries)| {
                     ledger
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
