@@ -28915,11 +28915,12 @@ mod tests {
                 library[..position].to_vec(),
                 "exile {position} crossing"
             );
-            for later in position + 1..usize::from(COUNT) {
+            for (offset, &later) in library[position + 1..usize::from(COUNT)].iter().enumerate() {
                 assert_eq!(
-                    past.objects.get(library[later]).zone,
+                    past.objects.get(later).zone,
                     Zone::Library,
-                    "exile {position} crossing: card {later} stays"
+                    "exile {position} crossing: card {} stays",
+                    position + 1 + offset
                 );
             }
         }

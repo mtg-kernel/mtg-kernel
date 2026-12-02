@@ -365,6 +365,7 @@ pub(crate) mod late_writes_v1 {
     }
 
     /// The sites since the last take, and clears them.
+    #[allow(dead_code)] // Its users are feature-gated sweeps.
     pub(crate) fn take() -> Vec<&'static str> {
         SITES.with(|sites| std::mem::take(&mut *sites.borrow_mut()))
     }
@@ -389,7 +390,7 @@ pub(crate) enum IssuanceV1 {
     /// precedence), kept once by the driver that returned it, as it is: no
     /// world fingerprint or other work follows the crossing. A terminal
     /// admits no answer.
-    Terminal(std::sync::Arc<Decision>),
+    Terminal(#[cfg_attr(not(test), allow(dead_code))] std::sync::Arc<Decision>),
 }
 
 impl IssuanceV1 {
