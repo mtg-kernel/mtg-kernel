@@ -4447,6 +4447,7 @@ pub(crate) fn execute_with_staging_v1(
             CheckpointRecordFormatV1::V1,
             RecordEnvelopeV1::None,
             None,
+            None,
         ),
         ExpandedTrainingCommandV1::Ex1Update {
             source,
@@ -4476,6 +4477,7 @@ pub(crate) fn execute_with_staging_v1(
             TrainingMathV1::PlatformLibm,
             CheckpointRecordFormatV1::V1,
             RecordEnvelopeV1::None,
+            None,
             None,
         ),
         ExpandedTrainingCommandV1::SoftQDiagnostic {
