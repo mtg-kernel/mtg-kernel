@@ -394,11 +394,24 @@ fn read_part_v1(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize, Fram
     Ok(read)
 }
 
-/// Reads one frame, returning `None` only for EOF before any prefix bytes.
-pub(crate) fn read_frame_v1(
+/// A frame's prefix and header, read with its body still on the stream (M1b design revision 2
+/// §2): the caller binds the body to a reservation before [`read_frame_body_v1`] allocates it.
+pub(crate) struct FrameHeadV1 {
+    /// Parsed JSON header.
+    pub(crate) header: FrameHeaderV1,
+    /// The body's declared length, already checked against the header's kind and the limit.
+    pub(crate) body_length: u64,
+    /// The prefix's and header's bytes on the wire.
+    head_length: u64,
+}
+
+/// Reads one frame's prefix and header, returning `None` only for EOF before any prefix bytes.
+/// The body's length is checked against `body_limit` and the header before anything is
+/// allocated for it.
+pub(crate) fn read_frame_head_v1(
     reader: &mut impl Read,
     body_limit: u64,
-) -> Result<Option<FrameV1>, FrameErrorV1> {
+) -> Result<Option<FrameHeadV1>, FrameErrorV1> {
     let mut prefix = [0; PREFIX_BYTES_V1];
     let received = read_part_v1(reader, &mut prefix)?;
     if received == 0 {
@@ -442,20 +455,55 @@ pub(crate) fn read_frame_v1(
     let header = serde_json::from_slice(&header_bytes)
         .map_err(|err| FrameErrorV1::BadHeader(err.to_string()))?;
     validate_body_v1(&header, body_length)?;
+    Ok(Some(FrameHeadV1 {
+        header,
+        body_length,
+        head_length: header_end,
+    }))
+}
 
+/// Reads the body that [`read_frame_head_v1`] announced. A short read is a partial frame, with
+/// `received` counting the body bytes read.
+pub(crate) fn read_frame_body_v1(
+    reader: &mut impl Read,
+    head: &FrameHeadV1,
+) -> Result<Vec<u8>, FrameErrorV1> {
     let mut body = Vec::new();
-    body.try_reserve_exact(body_length as usize)
+    body.try_reserve_exact(head.body_length as usize)
         .map_err(|err| FrameErrorV1::Io(io::Error::other(err)))?;
-    body.resize(body_length as usize, 0);
+    body.resize(head.body_length as usize, 0);
     let received = read_part_v1(reader, &mut body)?;
     if received < body.len() {
         return Err(FrameErrorV1::Partial {
-            received: header_end + received as u64,
-            expected,
+            received: received as u64,
+            expected: head.body_length,
         });
     }
-    Ok(Some(FrameV1 { header, body }))
+    Ok(body)
 }
+
+/// Reads one frame, returning `None` only for EOF before any prefix bytes.
+pub(crate) fn read_frame_v1(
+    reader: &mut impl Read,
+    body_limit: u64,
+) -> Result<Option<FrameV1>, FrameErrorV1> {
+    let Some(head) = read_frame_head_v1(reader, body_limit)? else {
+        return Ok(None);
+    };
+    let body = read_frame_body_v1(reader, &head).map_err(|error| match error {
+        // A short body is reported against the whole frame, as before the split.
+        FrameErrorV1::Partial { received, .. } => FrameErrorV1::Partial {
+            received: head.head_length + received,
+            expected: head.head_length + head.body_length,
+        },
+        other => other,
+    })?;
+    Ok(Some(FrameV1 {
+        header: head.header,
+        body,
+    }))
+}
+
 
 /// Returns whether the body matches the identity's lowercase SHA-256 digest.
 pub(crate) fn payload_digest_matches_v1(identity: &RecordIdentityV1, body: &[u8]) -> bool {
