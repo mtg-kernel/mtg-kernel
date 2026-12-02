@@ -269,11 +269,11 @@ where
     })
 }
 
-/// C4's injections into a pooled batch (E3 design v5 §7.8): a second submission for one slot,
+/// C4's faults for a pooled batch (E3 design v5 §7.8): a second submission for one slot,
 /// made through the commit path as a peer's frame would arrive, keyed by the episode's seed.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum C4InjectionV1 {
+pub(super) enum C4FaultV1 {
     /// C1: a divergent record after the slot's own record committed.
     ConflictAfter,
     /// C2: a divergent record before the slot's own record.
@@ -286,7 +286,7 @@ pub(super) enum C4InjectionV1 {
 }
 
 #[cfg(test)]
-impl C4InjectionV1 {
+impl C4FaultV1 {
     pub(super) const ALL: [Self; 4] = [
         Self::ConflictAfter,
         Self::ConflictBefore,
@@ -298,7 +298,7 @@ impl C4InjectionV1 {
         matches!(self, Self::ConflictBefore | Self::FailBefore)
     }
 
-    /// Submits the injected frame for `own`'s slot; returns the batch failure it caused.
+    /// Submits the second submission for `own`'s slot; returns the batch failure it caused.
     fn submit_v1(
         self,
         committer: &super::pooled_commit_v1::BatchCommitterV1,
@@ -328,21 +328,21 @@ impl C4InjectionV1 {
             (Self::FailBefore | Self::FailAfter, _) => (
                 SubmissionKindV1::Fail {
                     ledger_sha256: hex(&Sha256::digest(b"[]")),
-                    reason: "injected FAIL".into(),
+                    reason: "a second holder's FAIL".into(),
                 },
                 None,
             ),
-            _ => return Err("a C4 injection follows a record submission".into()),
+            _ => return Err("a C4 fault follows a record submission".into()),
         };
-        let injected = SubmissionV1 {
+        let second = SubmissionV1 {
             slot: own.slot,
             generation: own.generation,
             source: SubmissionSourceV1::Remote {
-                host: "c4-injection".into(),
+                host: "c4-second-holder".into(),
             },
             kind,
         };
-        let outcome = committer.submit_v1(&injected, sealed.as_ref(), None, Vec::new())?;
+        let outcome = committer.submit_v1(&second, sealed.as_ref(), None, Vec::new())?;
         Ok(match outcome.decision {
             IngestDecisionV1::FailBatch { reason } => Some(reason),
             _ => None,
@@ -351,25 +351,25 @@ impl C4InjectionV1 {
 }
 
 #[cfg(test)]
-static C4_INJECTIONS_FOR_TEST_V1: Mutex<std::collections::BTreeMap<u64, C4InjectionV1>> =
+static C4_FAULTS_FOR_TEST_V1: Mutex<std::collections::BTreeMap<u64, C4FaultV1>> =
     Mutex::new(std::collections::BTreeMap::new());
 
-/// Arms (or, with `None`, disarms) a C4 injection for the episode with `seed`. Tests use their
-/// own seeds, so concurrent tests never see each other's injections.
+/// Arms (or, with `None`, disarms) a C4 fault for the episode with `seed`. Tests use their
+/// own seeds, so concurrent tests never see each other's faults.
 #[cfg(test)]
-pub(super) fn set_c4_injection_for_test_v1(seed: u64, injection: Option<C4InjectionV1>) {
-    let mut injections = C4_INJECTIONS_FOR_TEST_V1
+pub(super) fn set_c4_fault_for_test_v1(seed: u64, fault: Option<C4FaultV1>) {
+    let mut faults = C4_FAULTS_FOR_TEST_V1
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match injection {
-        Some(kind) => injections.insert(seed, kind),
-        None => injections.remove(&seed),
+    match fault {
+        Some(kind) => faults.insert(seed, kind),
+        None => faults.remove(&seed),
     };
 }
 
 #[cfg(test)]
-fn c4_injection_for_test_v1(seed: u64) -> Option<C4InjectionV1> {
-    C4_INJECTIONS_FOR_TEST_V1
+fn c4_fault_for_test_v1(seed: u64) -> Option<C4FaultV1> {
+    C4_FAULTS_FOR_TEST_V1
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&seed)
@@ -389,9 +389,10 @@ pub(super) enum SlotPurposeV1 {
 /// from the batch's slot table and submit through its commit path. When no slot is left to
 /// lease, they replay the committed slots whose cross-check the batch still owes. Results come
 /// back in slot order with per-worker timings, as `ordered_parallel_jobs_scheduled_v1` returns
-/// them, and a failed or panicking job cancels new dispatch the same way.
-pub(super) fn pooled_parallel_jobs_v1<T, F, I>(
-    contexts: Vec<CollectorV1>,
+/// them, and a failed or panicking job cancels new dispatch the same way. `C` is a worker's own
+/// context (a [`CollectorV1`] in collection).
+pub(super) fn pooled_parallel_jobs_v1<C, T, F, I>(
+    contexts: Vec<C>,
     job_count: usize,
     committer: &super::pooled_commit_v1::BatchCommitterV1,
     lease_term: std::time::Duration,
@@ -399,8 +400,9 @@ pub(super) fn pooled_parallel_jobs_v1<T, F, I>(
     on_idle: I,
 ) -> Result<(Vec<T>, Vec<WorkerTimingV1>), String>
 where
+    C: Send,
     T: Send,
-    F: Fn(&mut CollectorV1, usize, usize, u64, SlotPurposeV1) -> Result<Option<T>, String> + Sync,
+    F: Fn(&mut C, usize, usize, u64, SlotPurposeV1) -> Result<Option<T>, String> + Sync,
     I: Fn() + Sync,
 {
     ensure(
@@ -820,11 +822,11 @@ pub(super) fn collect_parallel_v1(
                 };
                 let offered = (purpose == SlotPurposeV1::Play).then_some(trajectory);
                 #[cfg(test)]
-                let injection = (purpose == SlotPurposeV1::Play)
-                    .then(|| c4_injection_for_test_v1(episode.seed))
+                let fault = (purpose == SlotPurposeV1::Play)
+                    .then(|| c4_fault_for_test_v1(episode.seed))
                     .flatten();
                 #[cfg(test)]
-                let mut injected_failure = match injection {
+                let mut fault_failure = match fault {
                     Some(kind) if kind.before_v1() => {
                         kind.submit_v1(committer, &submission, &bytes)?
                     }
@@ -833,11 +835,11 @@ pub(super) fn collect_parallel_v1(
                 let outcome =
                     committer.submit_v1(&submission, Some(&bytes), offered, Vec::new())?;
                 #[cfg(test)]
-                if let Some(kind) = injection.filter(|kind| !kind.before_v1()) {
-                    injected_failure = kind.submit_v1(committer, &submission, &bytes)?;
+                if let Some(kind) = fault.filter(|kind| !kind.before_v1()) {
+                    fault_failure = kind.submit_v1(committer, &submission, &bytes)?;
                 }
                 #[cfg(test)]
-                if let Some(reason) = injected_failure {
+                if let Some(reason) = fault_failure {
                     return Err(reason);
                 }
                 match outcome.decision {
@@ -1611,20 +1613,22 @@ mod tests {
     }
 
     /// C4 through the pooled backend (E3 design v5 §7.4, §7.8): every open-batch failure
-    /// follows the in-process tolerance rules. One worker plays the slots in order, so the ledger
-    /// known at a failure is fixed: at tolerance on, slot 1 ends non-natural once and is retried,
-    /// and slot 2 carries the failure.
+    /// follows the in-process tolerance rules. Two workers lease slots 0 and 1 first, so slot 1,
+    /// which ends non-natural once at tolerance on and is retried, is always played before slot 2,
+    /// which carries the failure; every worker finishes its slot before the tail publishes, so
+    /// the ledger known at the failure is fixed.
     /// - **On:** C1, C2, C3(a), C3(b), a retry-exhausted slot and the fraction cap at seal each
     ///   publish `non-natural.json`, sorted by (slot, attempt), before the error. The cases with
-    ///   an in-process counterpart give its exact error and ledger, and an admitted batch gives
-    ///   the in-process store.
-    /// - **Off:** C1, C2, C3(a), C3(b) and a first attempt that ends non-natural fail at once,
-    ///   with no ledger, and dispatch stops.
+    ///   an in-process counterpart give its error and its ledger byte for byte, and an admitted
+    ///   batch gives the in-process store.
+    /// - **Off:** C1, C2, C3(a), C3(b) and a first attempt that ends non-natural fail with no
+    ///   ledger. That dispatch stops is the runner's own test,
+    ///   `a_failed_slot_stops_new_leases_in_the_pooled_runner`.
     #[test]
     fn c4_pooled_open_batch_failures_follow_the_in_process_tolerance_rules() {
         use super::super::pooled_journal_v1::read_journal_v1;
         use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
-        let (root, source, episodes) = pooled_fixture_v1("pooled-c4", 4, 2_026_120_200);
+        let (root, source, episodes) = pooled_fixture_v1("pooled-c4", 6, 2_026_120_200);
         let retried = episodes[1].seed;
         let failing = episodes[2].clone();
         let exhausted = [
@@ -1638,7 +1642,7 @@ mod tests {
             let result = collect_parallel_v1(
                 source.clone(),
                 episodes.clone(),
-                1,
+                2,
                 tolerance,
                 CollectionSamplerV1::Legacy,
                 TrainingMathV1::PlatformLibm,
@@ -1656,12 +1660,12 @@ mod tests {
             [("in-process", false), ("pooled", true)]
                 .map(|(backend, pooled)| run(&format!("{label}-{backend}"), tolerance, pooled).0)
         };
-        let injected = |suffix: &str, tolerance: f32| {
-            C4InjectionV1::ALL.map(|kind| {
-                set_c4_injection_for_test_v1(failing.seed, Some(kind));
+        let with_fault = |suffix: &str, tolerance: f32| {
+            C4FaultV1::ALL.map(|kind| {
+                set_c4_fault_for_test_v1(failing.seed, Some(kind));
                 let dir = format!("{kind:?}-{suffix}");
                 let (result, _, journal) = run(&dir, tolerance, true);
-                set_c4_injection_for_test_v1(failing.seed, None);
+                set_c4_fault_for_test_v1(failing.seed, None);
                 (kind, dir, result, journal)
             })
         };
@@ -1673,10 +1677,10 @@ mod tests {
         set_force_non_natural_seeds_for_test_v1(exhausted);
         let retry_exhausted = both("exhausted", 0.5);
         clear_force_non_natural_seeds_for_test_v1(exhausted);
-        let injected_on = injected("on", 0.5);
+        let faulted_on = with_fault("on", 0.5);
         let first_attempt_off = both("off", 0.0);
         clear_force_non_natural_seeds_for_test_v1([retried]);
-        let injected_off = injected("off", 0.0);
+        let faulted_off = with_fault("off", 0.0);
 
         let dir = |name: &str| root.join(name);
         let ledger = |name: &str| fs::read(dir(name).join("non-natural.json")).ok();
@@ -1693,6 +1697,11 @@ mod tests {
                     )
                 })
                 .collect()
+        };
+        // Which worker played the failing slot is scheduling, not identity.
+        let cause = |error: String| match error.strip_prefix("collector ") {
+            Some(rest) => rest.split_once(", ").map_or(error.clone(), |(_, tail)| tail.into()),
+            None => error,
         };
         // Admitted: the pooled store is the in-process one, sealed and committed by the gate.
         moved.unwrap();
@@ -1721,8 +1730,8 @@ mod tests {
                 vec![(1, 1), (2, 1), (2, 2), (2, 3)],
             ),
         ] {
-            let error = pooled.unwrap_err();
-            assert_eq!(in_process.unwrap_err(), error, "{label}");
+            let error = cause(pooled.unwrap_err());
+            assert_eq!(cause(in_process.unwrap_err()), error, "{label}");
             let name = format!("{label}-pooled");
             assert_eq!(
                 ledger(&format!("{label}-in-process")),
@@ -1732,38 +1741,28 @@ mod tests {
             assert_eq!(entries(&name), expected, "{label}");
             assert!(!dir(&name).join("collection.json").exists(), "{label}");
         }
-        assert_eq!(
-            published_episode_count(&dir("exhausted-pooled")),
-            2,
-            "dispatch stops at slot 2"
-        );
         // A first attempt that ends non-natural, at tolerance off: the in-process error at once.
         let [in_process, pooled] = first_attempt_off;
-        assert_eq!(in_process.unwrap_err(), pooled.unwrap_err());
+        assert_eq!(cause(in_process.unwrap_err()), cause(pooled.unwrap_err()));
         for name in ["off-in-process", "off-pooled"] {
             assert!(ledger(name).is_none(), "{name}: no ledger at tolerance off");
-            assert_eq!(
-                published_episode_count(&dir(name)),
-                1,
-                "{name}: dispatch stops at slot 1"
-            );
             assert!(!dir(name).join("collection.json").exists(), "{name}");
         }
-        // C1, C2, C3(a) and C3(b): the ledger by tolerance, the failure receipt, the first
-        // identity standing, and no dispatch past the failing slot.
+        // C1, C2, C3(a) and C3(b): the ledger by tolerance, the failure receipt and the first
+        // identity standing.
         let correct = fs::read(dir("collect").join("episode-0002.json")).unwrap();
         let on_ledger = ledger("capped-in-process");
         assert!(on_ledger.is_some());
-        for (expected_ledger, runs) in [(on_ledger, injected_on), (None, injected_off)] {
+        for (expected_ledger, runs) in [(on_ledger, faulted_on), (None, faulted_off)] {
             for (kind, name, result, journal) in runs {
                 let error = result.unwrap_err();
-                let cause = match kind {
-                    C4InjectionV1::ConflictAfter | C4InjectionV1::ConflictBefore => {
+                let expected_cause = match kind {
+                    C4FaultV1::ConflictAfter | C4FaultV1::ConflictBefore => {
                         "conflicting identities"
                     }
-                    C4InjectionV1::FailBefore | C4InjectionV1::FailAfter => "FAIL from generation",
+                    C4FaultV1::FailBefore | C4FaultV1::FailAfter => "FAIL from generation",
                 };
-                assert!(error.contains(cause), "{name}: {error}");
+                assert!(error.contains(expected_cause), "{name}: {error}");
                 assert_eq!(
                     ledger(&name),
                     expected_ledger,
@@ -1771,19 +1770,18 @@ mod tests {
                 );
                 let slot_two = fs::read(dir(&name).join("episode-0002.json")).ok();
                 match kind {
-                    C4InjectionV1::ConflictAfter | C4InjectionV1::FailAfter => {
+                    C4FaultV1::ConflictAfter | C4FaultV1::FailAfter => {
                         assert_eq!(slot_two.as_ref(), Some(&correct), "{name}")
                     }
-                    C4InjectionV1::ConflictBefore => assert!(
+                    C4FaultV1::ConflictBefore => assert!(
                         slot_two.is_some_and(|bytes| bytes != correct),
                         "{name}: the first identity stands"
                     ),
-                    C4InjectionV1::FailBefore => assert!(
+                    C4FaultV1::FailBefore => assert!(
                         slot_two.is_none(),
                         "{name}: a record after the FAIL is evidence only"
                     ),
                 }
-                assert!(!dir(&name).join("episode-0003.json").exists(), "{name}");
                 assert!(!dir(&name).join("collection.json").exists(), "{name}");
                 let (records, _) = read_journal_v1(&journal).unwrap();
                 assert!(
@@ -1796,16 +1794,46 @@ mod tests {
         }
     }
 
-    /// Episode files published in a collect directory.
-    fn published_episode_count(directory: &Path) -> usize {
-        fs::read_dir(directory)
-            .unwrap()
-            .filter(|entry| {
-                let name = entry.as_ref().unwrap().file_name();
-                let name = name.to_string_lossy();
-                name.starts_with("episode-") && name.ends_with(".json")
-            })
-            .count()
+    /// C4's "new dispatch stops", at the pooled runner (E3 design v5 §7.8): once a slot fails, no
+    /// worker leases another. Two workers and eight slots of 30 ms each; slot 2 fails at once, so
+    /// only a slot leased before the failure (slot 3 at most) can still be played.
+    #[test]
+    fn a_failed_slot_stops_new_leases_in_the_pooled_runner() {
+        let root = crate::test_temp_dir_v1::TempTestDir::new_v1("pooled-runner-dispatch");
+        let (config, _) = pooled_test_config_v1(&root.join("journal"), "pooled-runner-dispatch");
+        let committer = super::super::pooled_commit_v1::BatchCommitterV1::open_v1(
+            0,
+            &root.join("collect"),
+            8,
+            7,
+            std::sync::Arc::clone(&config.journal),
+        )
+        .unwrap();
+        let played = Mutex::new(Vec::new());
+        let result = pooled_parallel_jobs_v1(
+            vec![(), ()],
+            8,
+            &committer,
+            std::time::Duration::from_secs(600),
+            |_context: &mut (),
+             _worker: usize,
+             index: usize,
+             _generation: u64,
+             _purpose: SlotPurposeV1| {
+                played.lock().unwrap().push(index);
+                if index == 2 {
+                    return Err("slot 2 failed".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                Ok(None::<()>)
+            },
+            || {},
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("episode 2: slot 2 failed"), "{error}");
+        let played = played.into_inner().unwrap();
+        assert!(played.contains(&2));
+        assert!(played.iter().all(|&index| index <= 3), "{played:?}");
     }
 
     /// The pooled backend at 0% remote share (E3 design v5 §5.2, the M1a exit): the same
