@@ -902,3 +902,7 @@ pub(crate) fn finish_selection(
         }
     }
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "eternal_cube_step_bound_tests.rs"]
+mod step_bound_tests;
