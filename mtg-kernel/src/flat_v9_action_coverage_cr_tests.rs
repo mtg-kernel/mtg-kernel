@@ -972,7 +972,10 @@ fn manifest_label_v1(name: &str, card: &str, actor: PlayerId) -> String {
     if card == "Forest" {
         label_v1(name, actor)
     } else {
-        label_v1(&format!("{name}-{}", card.to_lowercase()), actor)
+        label_v1(
+            &format!("{name}-{}", card.to_lowercase().replace(' ', "-")),
+            actor,
+        )
     }
 }
 
@@ -1369,6 +1372,273 @@ fn flat_v9_cr_r_face_down_record_keeps_its_registered_authority() {
             }
         }
     }
+}
+
+// ---- B41, the natural lines: an ability granted to a face-down permanent ----------
+//
+// No pool card turns a face-up permanent face down, so a face-down source
+// reaches the stack naturally only through an ability granted to a manifest.
+// The pool has two such grants: Swift Reconfiguration (an Aura: the
+// enchanted permanent is a Vehicle artifact with Crew 5) and Agatha's Soul
+// Cauldron (a static grant: creatures you control with +1/+1 counters have
+// the activated abilities of the creature cards it exiled). Each is played
+// from Abhorrent Oculus's manifest dread to the stack.
+
+/// The opponent's Abhorrent Oculus, whose manifest dread made the manifest.
+fn oculus_v1(state: &GameState, opponent: PlayerId) -> ObjectId {
+    let oculus = crate::card_def::card_id_by_name("Abhorrent Oculus").unwrap();
+    state.players[opponent.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| state.objects.get(object).card_def == oculus)
+        .expect("Abhorrent Oculus on the battlefield")
+}
+
+/// Asserts the live stack's top item is a record of the face-down
+/// `manifested` (its source and source contract name the face-down
+/// incarnation) and returns it.
+fn face_down_record_on_top_v1(run: &RunV1, manifested: ObjectId) -> crate::state::StackItem {
+    let state = run.state();
+    let item = state
+        .stack
+        .last()
+        .cloned()
+        .unwrap_or_else(|| panic!("{}: an empty stack\n{}", run.label, run.text()));
+    assert_eq!(item.source, manifested, "{}", run.text());
+    assert!(state.objects.get(manifested).v4.face_down_v1.is_some());
+    assert_eq!(
+        item.v4.ability_source_contract,
+        Some(crate::state::AbilitySourceContractV4::capture(
+            state, manifested
+        )),
+        "the record names the face-down incarnation"
+    );
+    item
+}
+
+/// B41, the first natural line: the opponent manifests `card` (manifest
+/// dread on the actor's upkeep), flashes Swift Reconfiguration onto the
+/// manifest in the actor's main phase, which makes the face-down permanent
+/// a Vehicle artifact with Crew 5, and crews it by tapping Oculus. The crew
+/// ability waits on the stack with the face-down incarnation as its source
+/// while the actor, the non-looker, decides. With `remove`, the actor
+/// channels Boseiju, Who Endures at Swift Reconfiguration, which leaves
+/// before the crew ability resolves; the ability still resolves from its
+/// own record (CR 113.7a).
+fn swift_crew_manifest_v1(actor: PlayerId, card: &str, remove: bool) -> RunV1 {
+    let opponent = actor.opponent();
+    let (mut state, manifested) = manifested_state_v1(actor, card);
+    let oculus = oculus_v1(&state, opponent);
+    let swift = put(&mut state, opponent, "Swift Reconfiguration", Zone::Hand);
+    add_mana_v1(&mut state, opponent, &[(ManaColor::W, 1)]);
+    let boseiju = remove.then(|| {
+        add_mana_v1(&mut state, actor, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        put(&mut state, actor, "Boseiju, Who Endures", Zone::Hand)
+    });
+    let name = if remove {
+        "cr-r-swift-crew-removed"
+    } else {
+        "cr-r-swift-crew"
+    };
+    let mut run = RunV1::new(manifest_label_v1(name, card, actor), actor, state);
+    let crew = crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX;
+    run.pass_until("Swift Reconfiguration on offer", |menu| {
+        menu.iter().any(cast_v1(swift))
+    });
+    run.take("cast Swift Reconfiguration", cast_v1(swift));
+    run.take("enchant the manifest", object_target_v1(manifested));
+    run.pass_until("Crew 5 on offer", |menu| {
+        menu.iter().any(activate_v1(manifested, Some(crew)))
+    });
+    run.take("crew the manifest", activate_v1(manifested, Some(crew)));
+    run.take("tap Abhorrent Oculus", object_target_v1(oculus));
+    run.take("finish crewing", is_finish_v1);
+    let record = face_down_record_on_top_v1(&run, manifested);
+    assert!(record.v4.cauldron_grant.is_empty());
+    if let Some(boseiju) = boseiju {
+        run.pass_until("Boseiju's channel over the crew ability", |menu| {
+            menu.iter().any(activate_v1(boseiju, None))
+        });
+        run.take("channel Boseiju", activate_v1(boseiju, None));
+        run.take("destroy Swift Reconfiguration", object_target_v1(swift));
+    }
+    run.settle(|_, _| None);
+    if remove {
+        assert_ne!(run.state().objects.get(swift).zone, Zone::Battlefield);
+    }
+    assert!(
+        crate::engine::object_has_type(
+            run.state(),
+            manifested,
+            crate::card_def::CardType::Artifact
+        ),
+        "the crew ability resolved: the manifest is an artifact creature\n{}",
+        run.text()
+    );
+    run
+}
+
+/// B41, the second natural line: the opponent manifests `card`, then
+/// activates Agatha's Soul Cauldron at Walking Ballista in its graveyard;
+/// the Cauldron's trigger puts a +1/+1 counter on the manifest, which so
+/// gains Ballista's activated abilities. The opponent removes that counter
+/// to have the manifest deal 1 damage to the actor; the ability waits on the
+/// stack with the face-down incarnation as its source and the Cauldron's
+/// grant as its provenance while the actor, the non-looker, decides.
+fn cauldron_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
+    let opponent = actor.opponent();
+    let (mut state, manifested) = manifested_state_v1(actor, card);
+    let cauldron = put(
+        &mut state,
+        opponent,
+        "Agatha's Soul Cauldron",
+        Zone::Battlefield,
+    );
+    let ballista = put(&mut state, opponent, "Walking Ballista", Zone::Graveyard);
+    let mut run = RunV1::new(
+        manifest_label_v1("cr-r-cauldron-grant", card, actor),
+        actor,
+        state,
+    );
+    run.pass_until("Agatha's Soul Cauldron on offer", |menu| {
+        menu.iter().any(activate_v1(cauldron, None))
+    });
+    run.take(
+        "activate Agatha's Soul Cauldron",
+        activate_v1(cauldron, None),
+    );
+    run.take("exile Walking Ballista", object_target_v1(ballista));
+    run.pass_until("the Cauldron's counter on offer", |menu| {
+        menu.iter().any(object_target_v1(manifested))
+    });
+    run.take(
+        "put the counter on the manifest",
+        object_target_v1(manifested),
+    );
+    // Ballista's other ability costs {4}, which the opponent lacks, so the
+    // only granted row offered is the counter-removal ping.
+    let granted = move |row: &ActionSemanticV1| {
+        matches!(row, ActionSemanticV1::ActivateAbility {
+            source, granted_ability: crate::rl::GrantedAbilityPublicV1(Some((donor, _))), ..
+        } if source.arena_id == manifested.0 && donor.arena_id == ballista.0)
+    };
+    run.pass_until("Ballista's granted ping on offer", |menu| {
+        menu.iter().any(granted)
+    });
+    run.take("remove the counter to ping", granted);
+    run.take("ping the actor", player_target_v1(actor));
+    let record = face_down_record_on_top_v1(&run, manifested);
+    assert!(!record.v4.cauldron_grant.is_empty(), "{}", run.text());
+    run.settle(|_, _| None);
+    run
+}
+
+/// B41 on a natural face-down record: while it is on the stack every
+/// decision of the non-looker, the actor, encodes, never with the
+/// manifested card's token; the looker's decisions keep base's outcome.
+fn assert_face_down_record_v1(run: &RunV1, card: &str) {
+    let card = crate::card_def::card_id_by_name(card).unwrap();
+    for visit in &run.visits {
+        if visit.seat == "actor" {
+            assert_eq!(visit.outcome, OutcomeV1::Encodes, "{}", run.text());
+            let export = visit.export.as_ref().expect("an encoded decision exports");
+            for field in ["object_card_ids", "action_ref_card_ids"] {
+                let tokens: Vec<u64> = export["tensor"][field]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|token| token.as_u64().unwrap())
+                    .collect();
+                assert!(
+                    !tokens.contains(&(u64::from(card) + 1)),
+                    "{}: {field}: {tokens:?}",
+                    run.label
+                );
+            }
+        } else {
+            assert_eq!(
+                visit.outcome == OutcomeV1::Encodes,
+                visit.predecessor == OutcomeV1::Encodes,
+                "the looker keeps base's outcome\n{}",
+                run.text()
+            );
+        }
+    }
+}
+
+/// B41: another manifested card leaves every decision of the non-looker
+/// byte-identical, while the looker's differ: `a` and `b` with different
+/// printed activated abilities, so a granted ability's place cannot carry
+/// the hidden card either.
+fn assert_face_down_substitution_between_v1(
+    make: impl Fn(PlayerId, &str) -> RunV1,
+    a: &str,
+    b: &str,
+) {
+    for actor in SEATS {
+        let (first, second) = (make(actor, a), make(actor, b));
+        assert_eq!(
+            seat_digests_v1(&first, "actor"),
+            seat_digests_v1(&second, "actor"),
+            "{}\n{}",
+            first.text(),
+            second.text()
+        );
+        assert_ne!(
+            seat_digests_v1(&first, "opponent"),
+            seat_digests_v1(&second, "opponent"),
+            "the controller looks at its manifested card"
+        );
+    }
+}
+
+/// B41's first natural line, Swift Reconfiguration's Crew 5 on a manifest,
+/// for both seats, with and without the Aura removed while the crew ability
+/// waits: the runs hold the B3 base matrix and B21, the record keeps its
+/// registered authority (the non-looker never carries the manifested
+/// card's token and every decision of its encodes), and another manifested
+/// card leaves the non-looker's decisions byte-identical.
+#[test]
+fn flat_v9_cr_r_swift_crew_names_the_face_down_source() {
+    for remove in [false, true] {
+        let runs: Vec<_> = SEATS
+            .into_iter()
+            .map(|actor| swift_crew_manifest_v1(actor, "Lightning Bolt", remove))
+            .collect();
+        assert_renumbering_invariant_v1(&runs);
+        for run in &runs {
+            assert_face_down_record_v1(run, "Lightning Bolt");
+        }
+        assert_face_down_substitution_between_v1(
+            |actor, card| swift_crew_manifest_v1(actor, card, remove),
+            "Lightning Bolt",
+            "Mother of Runes",
+        );
+    }
+}
+
+/// B41's second natural line, a Cauldron-granted ability of a manifest, for
+/// both seats: the runs hold the B3 base matrix and B21, the record keeps
+/// its registered authority, and a manifested card with a printed
+/// activated ability (Mother of Runes) leaves the non-looker's decisions
+/// byte-identical to one without (Lightning Bolt), though the granted
+/// ability's engine index follows the host card's printed abilities.
+#[test]
+fn flat_v9_cr_r_cauldron_grant_names_the_face_down_source() {
+    let runs: Vec<_> = SEATS
+        .into_iter()
+        .map(|actor| cauldron_manifest_v1(actor, "Lightning Bolt"))
+        .collect();
+    assert_renumbering_invariant_v1(&runs);
+    for run in &runs {
+        assert_face_down_record_v1(run, "Lightning Bolt");
+    }
+    assert_face_down_substitution_between_v1(
+        cauldron_manifest_v1,
+        "Lightning Bolt",
+        "Mother of Runes",
+    );
 }
 
 // ---- IR: an inherited copy target whose controller changed (key u66/j12/s0) -------
@@ -1979,6 +2249,9 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
         firebolt_manifest_v1(actor, "Forest"),
         manifest_attacker_v1(actor, "Forest"),
         face_down_record_v1(actor),
+        swift_crew_manifest_v1(actor, "Lightning Bolt", false),
+        swift_crew_manifest_v1(actor, "Lightning Bolt", true),
+        cauldron_manifest_v1(actor, "Lightning Bolt"),
         dack_chain_lightning_v1(actor, "Myr Enforcer", true),
         dack_chain_lightning_v1(actor, "Gingerbrute Token", false),
         dack_oculus_v1(actor, true),
