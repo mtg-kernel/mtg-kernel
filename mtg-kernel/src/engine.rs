@@ -16265,6 +16265,8 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         state.engine.last_mana_ability_activator = Some(player);
         if checkpoint {
             collect_and_queue_triggers(state);
+            // A crossing in that collection names the mana source.
+            stop_crossed_at_v1(state, source);
         }
         return Ok(());
     }
@@ -16304,6 +16306,8 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
         state.engine.last_mana_ability_activator = Some(player);
         if checkpoint {
             collect_and_queue_triggers(state);
+            // A crossing in that collection names the mana source.
+            stop_crossed_at_v1(state, source);
         }
         return Ok(());
     }
@@ -16381,6 +16385,8 @@ fn activate_mana_ability_unreplaced_for_with_checkpoint(
             state.engine.last_mana_ability_activator = Some(player);
             if checkpoint {
                 collect_and_queue_triggers(state);
+                // A crossing in that collection names the mana source.
+                stop_crossed_at_v1(state, source);
             }
             return Ok(());
         }
@@ -35644,6 +35650,9 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
         }
         if !has_effective_keyword(state, id, Keywords::VIGILANCE) {
             event::propose_and_commit(state, ProposedEvent::tap(id));
+            if stop_crossed_at_v1(state, id) {
+                return;
+            }
         }
     }
     if crate::step_bound_v1::crossed_v1(state).is_err() {
@@ -35716,8 +35725,10 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
             };
             state.engine.event_log.push(event.clone());
             // A crossing marker ends the declaration: no capture, receipt or
-            // further marker follows it (`step_bound_v1`).
-            if state.engine.event_history.push(event).is_err() {
+            // further marker follows it (`step_bound_v1`), and it names the
+            // attacker.
+            if let Err(crossed) = state.engine.event_history.push(event) {
+                crossed.settle_at(state, source);
                 return;
             }
             let declaration = state.engine.event_history.len() - 1;
@@ -35754,7 +35765,7 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                     halted_source,
                 ));
             }
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
+            if stop_crossed_at_v1(state, source) {
                 return;
             }
         }
@@ -35794,7 +35805,8 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
                     controller: attacker,
                 };
                 state.engine.event_log.push(event.clone());
-                if state.engine.event_history.push(event).is_err() {
+                if let Err(crossed) = state.engine.event_history.push(event) {
+                    crossed.settle_at(state, source);
                     return;
                 }
             }
@@ -38616,6 +38628,8 @@ fn push_paid_activation(
     if stop_crossed_at_v1(state, pending.source) {
         return;
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "activation publication hooks");
     #[cfg(feature = "eternal-fixtures")]
     crate::extra_turn_v1::record_publication(state, stack_item_id);
     crate::source_power_activation_v1::record_paid(state, stack_item_id);

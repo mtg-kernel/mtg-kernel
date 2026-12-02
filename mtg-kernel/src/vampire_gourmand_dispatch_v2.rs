@@ -174,14 +174,20 @@ pub(crate) fn collect(
             return Err(ObjectId(0));
         }
     }
-    for capture_history_index in used {
-        state
-            .engine
-            .event_history
-            .push(CommittedEvent::VampireGourmandCollectedV2 {
-                capture_history_index,
-            })
-            .defer_crossing_v1();
+    for (capture_history_index, source) in used.into_iter().zip(pending.iter().map(|t| t.source)) {
+        // Each row may be the crossing: no later row follows, and the
+        // crossing names the attacker.
+        if let Err(crossed) =
+            state
+                .engine
+                .event_history
+                .push(CommittedEvent::VampireGourmandCollectedV2 {
+                    capture_history_index,
+                })
+        {
+            crossed.settle_at(state, source);
+            break;
+        }
     }
     Ok(pending)
 }

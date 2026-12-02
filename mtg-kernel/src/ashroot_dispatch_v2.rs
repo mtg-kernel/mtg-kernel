@@ -271,8 +271,13 @@ pub(crate) fn collect(
             return Err(ObjectId(0));
         }
     }
-    for capture in used {
+    for (capture, source) in used.into_iter().zip(result.iter().map(|t| t.source)) {
         append(state, JournalV2::Collected { capture });
+        // Each row may be the crossing: no later row follows, and the
+        // crossing names the attacker.
+        if crate::engine::stop_crossed_at_v1(state, source) {
+            break;
+        }
     }
     Ok(result)
 }
