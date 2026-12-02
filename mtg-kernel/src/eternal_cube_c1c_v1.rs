@@ -22,6 +22,7 @@ use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::TriggeredAbilityDef;
 use serde::{Deserialize, Serialize};
 use targets::{C1cTargetV1, KolaghanModeV1};
@@ -855,11 +856,11 @@ fn put_on_bottom(
 /// Exiles `card` and lets `player` play it this turn: a land through a land
 /// play, anything else cast with its mana cost (Reckless Impulse's
 /// permission, until end of turn).
-fn exile_playable_this_turn(state: &mut GameState, player: PlayerId, card: ObjectId) {
-    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+fn exile_playable_this_turn(state: &mut GameState, player: PlayerId, card: ObjectId) -> ChargeV1 {
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
     let live = state.objects.get(card);
     if live.zone != Zone::Exile {
-        return;
+        return Ok(());
     }
     let def = &CARD_DEFS[live.card_def as usize];
     let play_or_cast = if def.is_playable_land() {
@@ -867,7 +868,7 @@ fn exile_playable_this_turn(state: &mut GameState, player: PlayerId, card: Objec
     } else if def.is_castable() {
         crate::engine::PlayOrCast::Cast
     } else {
-        return;
+        return Ok(());
     };
     let zone_change_generation = live.zone_change_count;
     state
@@ -882,6 +883,7 @@ fn exile_playable_this_turn(state: &mut GameState, player: PlayerId, card: Objec
             play_or_cast,
             expiry: crate::engine::PlayPermissionExpiry::EndOfTurn,
         });
+    Ok(())
 }
 
 /// Applies an answered choice of this module.
@@ -892,6 +894,23 @@ pub(crate) fn finish_selection(
     kind: &C1cChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_selection(state, continuation, choice, kind, bindings).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+pub(crate) fn try_finish_selection(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    kind: &C1cChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     let player = choice.player;
     let [chosen] = bindings.as_slice() else {
         return Err("this module's selections choose exactly one card".into());
@@ -905,7 +924,10 @@ pub(crate) fn finish_selection(
             Ok(false)
         }
         C1cChoiceV1::IterationHandV1 { looked } => {
-            event::propose_and_commit(state, ProposedEvent::zone_change(chosen.object, Zone::Hand));
+            event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(chosen.object, Zone::Hand),
+            )?;
             let rest = looked
                 .iter()
                 .copied()
@@ -942,7 +964,7 @@ pub(crate) fn finish_selection(
             // The card left over is exiled first, so the chosen card is on
             // top of the library for the bottom placement.
             for other in others {
-                exile_playable_this_turn(state, player, other.object);
+                exile_playable_this_turn(state, player, other.object)?;
             }
             put_on_bottom(state, player, chosen)?;
             Ok(false)

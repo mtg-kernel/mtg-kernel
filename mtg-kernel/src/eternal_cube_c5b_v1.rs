@@ -47,6 +47,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1, StandardTriggerV1};
 use crate::state::{GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -547,38 +548,41 @@ pub(crate) fn extra_land_candidates(state: &GameState, player: PlayerId) -> Vec<
 
 /// Worldspine Wurm: shuffle the card into its owner's library if it is
 /// still the graveyard incarnation that triggered (Lembas's shuffle).
-fn run_shuffle_source(ctx: &ExecCtx, state: &mut GameState) {
+fn run_shuffle_source(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(source) = ctx.ability_source_contract else {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     };
     let Some(live) = state.objects.try_get(source.source) else {
-        return;
+        return Ok(());
     };
     if live.card_def != source.card_def || live.owner != source.owner {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     }
     if live.zone != Zone::Graveyard || live.zone_change_count != source.zone_change_count {
-        return;
+        return Ok(());
     }
     let mut staged = state.clone();
     let Ok(shuffle_token) = staged.preflight_library_shuffle(source.owner) else {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     };
-    event::propose_and_commit(
-        &mut staged,
-        ProposedEvent::public_library_insert(source.source, event::LibraryPlacement::Top),
-    );
+    crate::step_bound_v1::try_staged_effect_v1(state, &mut staged, ctx.source, |staged| {
+        event::try_propose_and_commit(
+            staged,
+            ProposedEvent::public_library_insert(source.source, event::LibraryPlacement::Top),
+        )
+    })?;
     if staged
         .commit_library_shuffle(source.owner, shuffle_token)
         .is_err()
     {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     }
     *state = staged;
+    Ok(())
 }
 
 /// Titania: return target land card from your graveyard to the battlefield,
@@ -621,13 +625,21 @@ fn run_otharri_attack(ctx: &ExecCtx, state: &mut GameState) {
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C5bOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
-        C5bOpV1::ShuffleSourceIntoLibraryV1 => run_shuffle_source(ctx, state),
+        C5bOpV1::ShuffleSourceIntoLibraryV1 => return run_shuffle_source(ctx, state),
         C5bOpV1::TitaniaReturnV1 => run_titania_return(ctx, state),
         C5bOpV1::OtharriAttackV1 => run_otharri_attack(ctx, state),
         // These ask a player, so they only run in `drive`.
         C5bOpV1::BattlesphereAttackV1 | C5bOpV1::TorstenRevealV1 => {}
     }
+    crossed_v1(state)
 }
 
 /// The untapped Myr `player` controls, in battlefield order.
@@ -779,7 +791,10 @@ pub(crate) fn drive(
             Ok(true)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+            })?;
             Ok(false)
         }
     }
@@ -794,6 +809,23 @@ pub(crate) fn finish_selection(
     kind: &C5bChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_selection(state, continuation, choice, kind, bindings).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+pub(crate) fn try_finish_selection(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    kind: &C5bChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     match kind {
         C5bChoiceV1::BattlesphereTapV1 => {
             let ctx = continuation.ctx.clone();
@@ -810,7 +842,7 @@ pub(crate) fn finish_selection(
                 {
                     continue;
                 }
-                event::propose_and_commit(state, ProposedEvent::tap(binding.object));
+                event::try_propose_and_commit(state, ProposedEvent::tap(binding.object))?;
                 tapped += 1;
             }
             if tapped == 0 {
@@ -844,10 +876,10 @@ pub(crate) fn finish_selection(
                 if let Some((target, _)) =
                     crate::attack_target_v1::damage_recipient(state, contract.source)
                 {
-                    event::propose_and_commit(
+                    event::try_propose_and_commit(
                         state,
                         event::damage_from_exec_ctx_v1(&ctx, target, tapped),
-                    );
+                    )?;
                 }
             }
             Ok(false)
@@ -861,16 +893,16 @@ pub(crate) fn finish_selection(
                 })
             });
             if !live_prefix {
-                return Err("a Torsten card left the library".to_string());
+                return Err("a Torsten card left the library".into());
             }
             if !bindings.is_empty() {
-                event::propose_and_commit_batch(
+                event::try_propose_and_commit_batch(
                     state,
                     bindings
                         .iter()
                         .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Hand))
                         .collect(),
-                );
+                )?;
             }
             let rest = revealed
                 .iter()

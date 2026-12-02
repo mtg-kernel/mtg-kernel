@@ -35,6 +35,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Step, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -601,7 +602,7 @@ fn prune(state: &mut GameState) {
 /// number that left it (tokens included: they were exiled, then ceased to
 /// exist). Exile ignores indestructible and regeneration, and no creature
 /// dies.
-fn exile_all_creatures(state: &mut GameState) -> u32 {
+fn exile_all_creatures(state: &mut GameState) -> Result<u32, BoundCrossedV1> {
     let creatures = [PlayerId::P0, PlayerId::P1]
         .into_iter()
         .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
@@ -609,23 +610,23 @@ fn exile_all_creatures(state: &mut GameState) -> u32 {
         .map(|object| live_link(state, object))
         .collect::<Vec<_>>();
     if creatures.is_empty() {
-        return 0;
+        return Ok(0);
     }
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         creatures
             .iter()
             .map(|link| ProposedEvent::zone_change(link.object, Zone::Exile))
             .collect(),
-    );
+    )?;
     if state.engine.halted.is_some() || crate::graveyard_order_v1::paused(state) {
-        return 0;
+        return Ok(0);
     }
     let exiled = creatures
         .iter()
         .filter(|&&link| !link_live_in(state, link, Zone::Battlefield))
         .count();
-    u32::try_from(exiled).unwrap_or(u32::MAX)
+    Ok(u32::try_from(exiled).unwrap_or(u32::MAX))
 }
 
 /// Marks the resolving Corpse Dance spell as bought back.
@@ -754,9 +755,16 @@ fn woodland_resolve_copy(ctx: &ExecCtx, state: &mut GameState) {
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C5cOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C5cOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C5cOpV1::SunfallV1 => {
-            let exiled = exile_all_creatures(state);
+            let exiled = exile_all_creatures(state)?;
             if state.engine.halted.is_none() && !crate::graveyard_order_v1::paused(state) {
                 // Incubate happens even for X = 0.
                 crate::effect::execute(
@@ -783,6 +791,7 @@ pub(crate) fn execute(op: &C5cOpV1, ctx: &ExecCtx, state: &mut GameState) {
         // The scry runs in `drive`.
         C5cOpV1::IcebergSacrificeScryV1 => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -818,7 +827,10 @@ pub(crate) fn drive(
             Ok(false)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+            })?;
             Ok(false)
         }
     }

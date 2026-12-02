@@ -64,6 +64,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -1038,20 +1039,26 @@ fn source_in_graveyard(ctx: &ExecCtx, state: &GameState) -> Option<ObjectId> {
 /// Sword of the Meek: return the Sword from the graveyard, then attach it to
 /// the creature if that is still the permanent that entered and attachment is
 /// legal (CR 301.5c / 701.3b / 702.151b / 702.16d).
-fn run_sword_return(ctx: &ExecCtx, state: &mut GameState, creature: ObjectId, count: u32) {
+fn run_sword_return(
+    ctx: &ExecCtx,
+    state: &mut GameState,
+    creature: ObjectId,
+    count: u32,
+) -> ChargeV1 {
     let Some(sword) = source_in_graveyard(ctx, state) else {
-        return;
+        return Ok(());
     };
-    event::propose_and_commit(state, ProposedEvent::zone_change(sword, Zone::Battlefield));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(sword, Zone::Battlefield))?;
     if !on_battlefield(state, creature, count)
         || !crate::engine::can_attach_equipment_to_host(state, sword, creature)
     {
-        return;
+        return Ok(());
     }
     let sword_count = state.objects.get(sword).zone_change_count;
     // Attachment can refuse (CR 701.3b); the Sword then stays where it entered,
     // unattached.
     let _ = state.attach_object_exact(sword, sword_count, creature, count);
+    Ok(())
 }
 
 /// Iron Man Armor's "Equip {2}": attach the Armor to target 0 if it is still
@@ -1078,6 +1085,13 @@ fn run_iron_man_equip(ctx: &ExecCtx, state: &mut GameState) {
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C4cOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C4cOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C4cOpV1::KaldraExileV1 {
             victim,
@@ -1095,7 +1109,7 @@ pub(crate) fn execute(op: &C4cOpV1, ctx: &ExecCtx, state: &mut GameState) {
         C4cOpV1::SwordReturnV1 {
             creature,
             zone_change_count,
-        } => run_sword_return(ctx, state, *creature, *zone_change_count),
+        } => return run_sword_return(ctx, state, *creature, *zone_change_count),
         C4cOpV1::IronManEquipV1 => run_iron_man_equip(ctx, state),
         C4cOpV1::IronManAnimateV1 => {
             if !is_creature(state, ctx.source) {
@@ -1111,6 +1125,7 @@ pub(crate) fn execute(op: &C4cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -1145,7 +1160,10 @@ pub(crate) fn drive(
             Ok(false)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+            })?;
             Ok(false)
         }
     }

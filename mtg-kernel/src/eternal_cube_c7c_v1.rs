@@ -57,6 +57,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1, StandardTriggerV1
 use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItemKind, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -999,13 +1000,20 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C7cOpV1::WaspStingV1 => {
             let Some(Target::Object(target)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             let Some(source) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let spec = TargetSpec::StandardV1(StandardTargetV1::UpToOneCreature);
             if !ctx.target_incarnation_matches(0, state)
@@ -1018,17 +1026,17 @@ pub(crate) fn execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     0,
                 )
             {
-                return;
+                return Ok(());
             }
             if !state.objects.get(target).tapped {
-                event::propose_and_commit(state, ProposedEvent::tap(target));
+                event::try_propose_and_commit(state, ProposedEvent::tap(target))?;
             }
             let wasp = ObjectLinkV4 {
                 object: source.source,
                 zone_change_count: source.zone_change_count,
             };
             let Some(target_link) = battlefield_link(state, target) else {
-                return;
+                return Ok(());
             };
             // CR 611.2b: if The Wondrous Wasp has already left the battlefield
             // before its ETB resolves, the duration has already ended and the
@@ -1047,16 +1055,16 @@ pub(crate) fn execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C7cOpV1::PersistReturnV1 => {
             let Some(source) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             if source.source != ctx.source || source.zone != Zone::Battlefield {
-                return;
+                return Ok(());
             }
             let Some(graveyard_zcc) = source.zone_change_count.checked_add(1) else {
-                return;
+                return Ok(());
             };
             let Some(live) = state.objects.try_get(source.source) else {
-                return;
+                return Ok(());
             };
             if live.zone != Zone::Graveyard
                 || live.zone_change_count != graveyard_zcc
@@ -1065,7 +1073,7 @@ pub(crate) fn execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     .graveyard
                     .contains(&source.source)
             {
-                return;
+                return Ok(());
             }
             let owner = live.owner;
             let graveyard_link = ObjectLinkV4 {
@@ -1073,10 +1081,10 @@ pub(crate) fn execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 zone_change_count: graveyard_zcc,
             };
             c7c_state(state).pending_persist_minus1.push(graveyard_link);
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change_to_battlefield_under_controller(source.source, owner),
-            );
+            )?;
             // Clear any leftover marker if a replacement prevented entry.
             if let Some(eternal) = state.eternal_v1.as_mut() {
                 eternal
@@ -1087,10 +1095,10 @@ pub(crate) fn execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C7cOpV1::ScalelordBackupV1 => {
             let Some(Target::Object(target)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             let Some(source) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !crate::engine::effect_target_is_legal_from_ability_source(
@@ -1102,7 +1110,7 @@ pub(crate) fn execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     0,
                 )
             {
-                return;
+                return Ok(());
             }
             crate::effect::execute(
                 &EffectOp::AddCountersToTarget {
@@ -1116,13 +1124,13 @@ pub(crate) fn execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 state,
             );
             if state.engine.halted.is_some() {
-                return;
+                return Ok(());
             }
             // Backup 1 grants the following abilities until end of turn only
             // when the target is ANOTHER creature.
             if target != ctx.source {
                 let Some(host) = battlefield_link(state, target) else {
-                    return;
+                    return Ok(());
                 };
                 let timestamp = crate::engine::next_timestamp(state);
                 state.engine.until_end_of_turn.push(
@@ -1144,6 +1152,7 @@ pub(crate) fn execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -1153,7 +1162,9 @@ pub(crate) fn drive(
     op: &C7cOpV1,
     _path: Vec<u16>,
 ) -> Result<bool, String> {
-    let ctx = continuation.ctx.clone();
-    execute(op, &ctx, state);
+    try_execute(op, &continuation.ctx, state).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+    })?;
     Ok(false)
 }
