@@ -2386,7 +2386,92 @@ fn validate_spell_copy_origin_chain(
     child_card_def: u16,
     origin: SpellCopyOriginV4,
 ) -> Result<(), String> {
-    spell_copy_origin_chain(state, child, child_card_def, origin, false)
+    spell_copy_origin_chain(
+        state,
+        child,
+        child_card_def,
+        origin,
+        DepartedParentPrintingV1::Live,
+    )
+}
+
+/// Validates the ancestry of a virtual spell copy that left the stack. It
+/// keeps the origin it was made with, so its parent is read as it was then:
+/// a physical parent that has since left that stack incarnation can change
+/// its definition (Assimilation Aegis makes it a copy of another creature),
+/// and only its cast printing in that incarnation counts.
+fn validate_ceased_spell_copy_origin_chain_v1(
+    state: &GameState,
+    child: ObjectId,
+    child_card_def: u16,
+    origin: SpellCopyOriginV4,
+) -> Result<(), String> {
+    spell_copy_origin_chain(
+        state,
+        child,
+        child_card_def,
+        origin,
+        DepartedParentPrintingV1::AsCopied,
+    )
+}
+
+/// How [`spell_copy_origin_chain`] reads the printing of a physical parent
+/// that has left the stack incarnation its copy names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DepartedParentPrintingV1 {
+    /// Its live printing must still be the one the copy recorded.
+    Live,
+    /// The caller checked the printing its finalized cast receipt shows.
+    CastProven,
+    /// The printing it had when the copy was made: the printing its cast
+    /// receipt for that incarnation shows, when it has one. Later changes to
+    /// the parent do not count.
+    AsCopied,
+}
+
+/// The cast receipts that published `origin`'s parent in the stack
+/// incarnation the origin names, with their history positions.
+fn spell_copy_parent_casts_v1(
+    state: &GameState,
+    origin: SpellCopyOriginV4,
+) -> impl Iterator<Item = (usize, crate::cast_identity_v1::ReceiptV1)> + '_ {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .filter_map(move |(at, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt }
+                if receipt.spell == origin.parent
+                    && receipt.stack_zone_change_count == origin.parent_stack_zone_change_count =>
+            {
+                Some((at, *receipt))
+            }
+            _ => None,
+        })
+}
+
+/// Whether the physical parent `origin` names had the printing it records
+/// when it was cast in that stack incarnation: its one cast receipt there
+/// shows that printing, or conceals it. A parent cast before receipts shows
+/// none, and nothing later about it counts.
+fn departed_parent_printing_matches_v1(state: &GameState, origin: SpellCopyOriginV4) -> bool {
+    let mut casts = spell_copy_parent_casts_v1(state, origin);
+    match (casts.next(), casts.next()) {
+        (None, _) => true,
+        (Some((cast_at, receipt)), None) => {
+            match crate::cast_identity_v1::checked_printing(
+                state,
+                cast_at,
+                &receipt,
+                origin.parent_owner,
+            ) {
+                Ok(Some(printing)) => printing == origin.parent_card_def,
+                Ok(None) => true,
+                Err(()) => false,
+            }
+        }
+        (Some(_), Some(_)) => false,
+    }
 }
 
 /// A finalized cast receipt can establish the parent's stack printing after
@@ -2396,7 +2481,7 @@ fn spell_copy_origin_chain(
     child: ObjectId,
     child_card_def: u16,
     origin: SpellCopyOriginV4,
-    parent_cast_proven: bool,
+    departed_parent: DepartedParentPrintingV1,
 ) -> Result<(), String> {
     if !crate::source_type_hexproof_v1::enabled() && !origin.source_types_v1.is_empty() {
         return Err("copy source-type projection requires its selected catalog".into());
@@ -2409,12 +2494,20 @@ fn spell_copy_origin_chain(
         .try_get(origin.parent)
         .ok_or("spell copy parent object no longer exists")?;
     let storm_parent = effect::thousand_year_storm_v1::historical_parent_cast(state, origin)?;
+    let parent_departed =
+        !origin.parent_was_copy && parent.zone_change_count > origin.parent_stack_zone_change_count;
+    let parent_printing_matches = match departed_parent {
+        DepartedParentPrintingV1::AsCopied if parent_departed => {
+            departed_parent_printing_matches_v1(state, origin)
+        }
+        _ => {
+            parent.card_def == origin.parent_card_def
+                || storm_parent.is_some()
+                || (departed_parent == DepartedParentPrintingV1::CastProven && parent_departed)
+        }
+    };
     if child_card_def != origin.parent_card_def
-        || (parent.card_def != origin.parent_card_def
-            && storm_parent.is_none()
-            && !(parent_cast_proven
-                && !origin.parent_was_copy
-                && parent.zone_change_count > origin.parent_stack_zone_change_count))
+        || !parent_printing_matches
         || parent.owner != origin.parent_owner
         || origin.parent_was_copy != parent.spell_copy_origin.is_some()
         || if origin.parent_was_copy {
@@ -2435,7 +2528,20 @@ fn spell_copy_origin_chain(
         {
             return Err("spell copy changed its parent's effective source types".into());
         }
-        validate_spell_copy_origin_chain(state, origin.parent, parent.card_def, parent_origin)?;
+        // A copy that left the stack reads its whole chain as it was made.
+        let grandparent = match departed_parent {
+            DepartedParentPrintingV1::AsCopied => DepartedParentPrintingV1::AsCopied,
+            DepartedParentPrintingV1::Live | DepartedParentPrintingV1::CastProven => {
+                DepartedParentPrintingV1::Live
+            }
+        };
+        spell_copy_origin_chain(
+            state,
+            origin.parent,
+            parent.card_def,
+            parent_origin,
+            grandparent,
+        )?;
     } else if let Some(method) = storm_parent {
         if origin.source_types_v1
             != crate::source_type_hexproof_v1::copy_projection(origin.parent_card_def, method)
@@ -2538,14 +2644,20 @@ fn record_spell_copy_creation_v1(
 /// (`e7b.casters`): a parent with that record, or a ceased copy parent whose
 /// row and record are gone, names no controller a copy could be checked
 /// against. A departed parent kept no record either.
+///
+/// The record's own place binds that parent too: a copy is made from a
+/// parent already on the stack, so the parent was published first (see
+/// [`copy_follows_its_parent_v1`]).
 fn spell_copy_parent_matches_v1(
     state: &GameState,
     child: ObjectId,
     origin: SpellCopyOriginV4,
     parent: &crate::state::GameObject,
 ) -> Result<bool, String> {
-    if spell_copy_creation_v1(state, child)?.is_some_and(|(_, _, recorded)| recorded != origin) {
-        return Ok(false);
+    if let Some((created_at, created, recorded)) = spell_copy_creation_v1(state, child)? {
+        if recorded != origin || !copy_follows_its_parent_v1(state, origin, created_at, created)? {
+            return Ok(false);
+        }
     }
     if parent.zone != Zone::Stack
         || parent.zone_change_count != origin.parent_stack_zone_change_count
@@ -2559,6 +2671,27 @@ fn spell_copy_parent_matches_v1(
             .iter()
             .find(|row| row.kind == StackItemKind::Spell && row.source == origin.parent)
             .is_none_or(|row| crate::eternal_vintage_e7b_v1::spell_caster(state, row).is_some()))
+}
+
+/// Whether the copy created at history position `created_at`, with stack
+/// incarnation `created`, follows the parent `origin` names. Every producer
+/// copies a parent that was already published on the stack: a physical
+/// parent by its cast receipt in the incarnation the origin names, a parent
+/// copy by its own creation record. So that publication comes earlier in the
+/// history and took an earlier stack incarnation from the allocator. A
+/// parent from a build before receipts or copy records shows no publication.
+fn copy_follows_its_parent_v1(
+    state: &GameState,
+    origin: SpellCopyOriginV4,
+    created_at: usize,
+    created: StackItemId,
+) -> Result<bool, String> {
+    if origin.parent_was_copy {
+        return Ok(spell_copy_creation_v1(state, origin.parent)?
+            .is_none_or(|(parent_at, parent, _)| parent_at < created_at && parent < created));
+    }
+    Ok(spell_copy_parent_casts_v1(state, origin)
+        .all(|(cast_at, receipt)| cast_at < created_at && receipt.stack_item_id < created))
 }
 
 /// Binds a virtual spell copy with no stack row to its creation and its
@@ -2629,22 +2762,39 @@ fn replay_owned_spell_row_v1(
 /// keeps the stack zone and has no row), each at most once. A record moved
 /// onto another object would otherwise leave its copy without one, which
 /// alone is a save from before the records.
+///
+/// Creations also keep the order their producers made them in: each one
+/// appends the copy's arena object, then takes the next stack incarnation,
+/// then publishes the creation. So later creations name later arena objects
+/// and later stack incarnations, and copies with the same origin (Storm
+/// siblings) cannot exchange their records.
 fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
     let mut created = std::collections::BTreeSet::new();
     let mut ceased = std::collections::BTreeSet::new();
+    let mut last_created: Option<(ObjectId, StackItemId)> = None;
     for (_, event) in state.engine.event_history.of_kinds_v2(&[
         EventKindV1::SpellCopyCreatedV1,
         EventKindV1::SpellCopyCeasedV1,
     ]) {
-        let (copy, named, first) = match event {
-            CommittedEvent::SpellCopyCreatedV1 { copy, origin, .. } => (
-                *copy,
-                state
-                    .objects
-                    .try_get(*copy)
-                    .is_some_and(|object| object.spell_copy_origin == Some(*origin)),
-                created.insert(*copy),
-            ),
+        let (copy, named, first, in_order) = match event {
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                origin,
+            } => {
+                let in_order =
+                    last_created.is_none_or(|(object, id)| object < *copy && id < *stack_item_id);
+                last_created = Some((*copy, *stack_item_id));
+                (
+                    *copy,
+                    state
+                        .objects
+                        .try_get(*copy)
+                        .is_some_and(|object| object.spell_copy_origin == Some(*origin)),
+                    created.insert(*copy),
+                    in_order,
+                )
+            }
             CommittedEvent::SpellCopyCeasedV1 { copy, .. } => (
                 *copy,
                 state.objects.try_get(*copy).is_some_and(|object| {
@@ -2654,6 +2804,7 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                     .iter()
                     .any(|item| item.kind == StackItemKind::Spell && item.source == *copy),
                 ceased.insert(*copy),
+                true,
             ),
             _ => continue,
         };
@@ -2673,6 +2824,12 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
             return Err((
                 source,
                 "spell copy has duplicate records of one kind".into(),
+            ));
+        }
+        if !in_order {
+            return Err((
+                source,
+                "spell copy creations are out of their allocation order".into(),
             ));
         }
     }
@@ -4534,29 +4691,26 @@ pub(crate) fn authenticate_resolved_permanent_copy(
         return Err(invalid());
     }
     let history = &state.engine.event_history;
-    let mut casts = history
-        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::PublishedCastIdentityV1])
-        .filter_map(|(at, event)| match event {
-            CommittedEvent::PublishedCastIdentityV1 { receipt }
-                if receipt.spell == origin.parent
-                    && receipt.stack_zone_change_count == origin.parent_stack_zone_change_count =>
-            {
-                Some((at, *receipt))
-            }
-            _ => None,
-        });
+    let mut casts = spell_copy_parent_casts_v1(state, origin);
     let (cast_at, receipt) = casts.next().ok_or_else(invalid)?;
-    // A copy with a creation record restores against it in the ancestry
-    // chain below. One without names its parent's caster, as before.
+    // The parent's caster, as on the merge base, whether or not the copy has
+    // a creation record. In the supported catalog only Sage of the Skies
+    // copies a permanent spell, itself, a creature spell; Commandeer gains
+    // control of noncreature spells only, so that controller never changed.
     if casts.next().is_some()
-        || (spell_copy_creation_v1(state, object)?.is_none()
-            && receipt.controller != origin.parent_controller)
+        || receipt.controller != origin.parent_controller
         || crate::cast_identity_v1::checked_printing(state, cast_at, &receipt, origin.parent_owner)
             != Ok(Some(origin.parent_card_def))
     {
         return Err(invalid());
     }
-    spell_copy_origin_chain(state, object, printing, origin, true)?;
+    spell_copy_origin_chain(
+        state,
+        object,
+        printing,
+        origin,
+        DepartedParentPrintingV1::CastProven,
+    )?;
     let mut changes = history
         .of_kinds_v2(&[crate::event_history_v1::EventKindV1::ZoneChange])
         .filter_map(|(at, event)| match event {
@@ -6108,7 +6262,7 @@ pub(crate) fn validate_restored_cast_receipts_v1(
         }
         if let Some(origin) = source.spell_copy_origin {
             if !has_current_physical_cast_evidence(state, object, source) {
-                validate_spell_copy_origin_chain(state, object, source.card_def, origin)
+                validate_ceased_spell_copy_origin_chain_v1(state, object, source.card_def, origin)
                     .and_then(|()| validate_ceased_spell_copy_v1(state, object))
                     .map_err(|error| (object, error))?;
                 continue;
@@ -6121,6 +6275,25 @@ pub(crate) fn validate_restored_cast_receipts_v1(
             .ok_or_else(|| (object, "physical stack source has no spell row".into()))?;
         validate_spell_stack_source(original, item).map_err(|error| (object, error))?;
         validate_spell_source_contract_fields(state, item).map_err(|error| (object, error))?;
+    }
+    // A resolved permanent spell copy (Sage of the Skies' token) with a
+    // creation record restores under the rules of a copy that ceased: its
+    // parent as cast, its creation after that cast, and that cast's caster
+    // (the check the engine applies when the token is a target or an ability
+    // source). A token from a build before the records is still checked only
+    // there, as on the merge base: its parent's cast may predate receipts.
+    for (object, source) in state.objects.iter() {
+        let Some(origin) = source.spell_copy_origin else {
+            continue;
+        };
+        if source.zone != Zone::Stack
+            && spell_copy_creation_v1(state, object)
+                .map_err(|error| (object, error))?
+                .is_some()
+        {
+            authenticate_resolved_permanent_copy(state, object, origin)
+                .map_err(|error| (object, error))?;
+        }
     }
     validate_spell_copy_records_v1(state)?;
     state.restored_cast_receipts_v1.0 = false;
@@ -46001,6 +46174,150 @@ mod tests {
         }
     }
 
+    /// Two copies of one Lightning Bolt made for P0 one after the other, so
+    /// with one origin, both resolved and ceased while the Bolt waits.
+    fn bolt_with_two_ceased_sibling_copies() -> (GameState, [ObjectId; 2]) {
+        let mut state = ready_game_in_main1(1);
+        let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        let (first, _) = copy_spell_for(&mut state, bolt, PlayerId::P0).unwrap();
+        let (second, _) = copy_spell_for(&mut state, bolt, PlayerId::P0).unwrap();
+        while state
+            .stack
+            .iter()
+            .any(|row| row.source == first || row.source == second)
+        {
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            step(&mut state, Action::Pass).unwrap();
+        }
+        assert_eq!(state.stack.last().unwrap().source, bolt);
+        (state, [first, second])
+    }
+
+    /// The two Storm copies of a Weather the Storm cast after two Lightning
+    /// Bolts, which Storm puts on the stack together, after everything
+    /// resolved. As in `storm_counterspell_fixture`, P0 casts each spell
+    /// while holding priority: `resolve_the_stack` ends with P0 passing on
+    /// the empty stack, so no cast can follow it.
+    fn weather_with_two_ceased_storm_copies() -> (GameState, [ObjectId; 2]) {
+        let mut state = ready_game_in_main1(0);
+        let bolts = [(); 2].map(|()| put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt"));
+        let weather = put_in_hand(&mut state, PlayerId::P0, "Weather the Storm");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+        for bolt in bolts {
+            step(&mut state, Action::CastSpell(bolt)).unwrap();
+            step(
+                &mut state,
+                Action::ChooseTarget(Target::Player(PlayerId::P1)),
+            )
+            .unwrap();
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+        }
+        step(&mut state, Action::CastSpell(weather)).unwrap();
+        resolve_the_stack(&mut state);
+        assert_eq!(state.objects.get(weather).zone, Zone::Graveyard);
+        let copies: Vec<ObjectId> = state
+            .objects
+            .iter()
+            .filter(|(_, object)| {
+                object
+                    .spell_copy_origin
+                    .is_some_and(|origin| origin.parent == weather)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let &[first, second] = copies.as_slice() else {
+            panic!("Storm made {} copies", copies.len());
+        };
+        for copy in [first, second] {
+            assert_eq!(state.objects.get(copy).zone, Zone::Stack);
+        }
+        (state, [first, second])
+    }
+
+    /// Exchanges the arena objects `a` and `b` in every copy creation and
+    /// departure record; returns how many records changed.
+    fn exchange_copy_records(state: &mut GameState, a: ObjectId, b: ObjectId) -> usize {
+        let history = &mut state.engine.event_history;
+        let mut exchanged = 0;
+        for at in 0..history.len() {
+            let name = event_variant_name(history.get(at).unwrap());
+            if !matches!(name.as_str(), "SpellCopyCreatedV1" | "SpellCopyCeasedV1") {
+                continue;
+            }
+            let mut event = serde_json::to_value(history.get(at).unwrap()).unwrap();
+            let named = event[name.as_str()]["copy"].as_u64().unwrap();
+            let other = if named == u64::from(a.0) {
+                b
+            } else if named == u64::from(b.0) {
+                a
+            } else {
+                continue;
+            };
+            event[name.as_str()]["copy"] = serde_json::json!(other.0);
+            history.remove(at);
+            history.insert(at, serde_json::from_value(event).unwrap());
+            exchanged += 1;
+        }
+        exchanged
+    }
+
+    /// Copies with one origin differ only in the order their producer made
+    /// them: it appends each copy's arena object, takes its stack
+    /// incarnation and publishes its creation, one copy at a time. Two such
+    /// ceased copies (Storm's, and two copies of one Bolt) with their arena
+    /// objects exchanged in both their creation and departure records give
+    /// the earlier creation the later object. Each copy's own records still
+    /// agree and no record is removed, but restore refuses the exchange. As
+    /// a save from before the records, both pairs restore.
+    #[test]
+    fn cast_receipt_restore_keeps_sibling_copy_records_in_allocation_order() {
+        let mut cases = vec![bolt_with_two_ceased_sibling_copies()];
+        // FDN builds alone cannot place Weather the Storm's trigger, as the
+        // merge base's Storm tests there show.
+        if !cfg!(all(
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        )) {
+            cases.push(weather_with_two_ceased_storm_copies());
+        }
+        for (state, [first, second]) in cases {
+            assert!(first < second);
+            assert_eq!(
+                state.objects.get(first).spell_copy_origin,
+                state.objects.get(second).spell_copy_origin
+            );
+            assert_restores(&state);
+            let mut recordless = state.clone();
+            assert_eq!(strip_history_events(&mut recordless, &NEW_COPY_RECORDS), 4);
+            assert_restores(&recordless);
+            let mut exchanged = state.clone();
+            assert_eq!(exchange_copy_records(&mut exchanged, first, second), 4);
+            let mut exchanged = serde_round_trip(&exchanged);
+            assert!(step(&mut exchanged.clone(), Action::Pass)
+                .unwrap_err()
+                .contains("out of their allocation order"));
+            assert_restore_halts(&mut exchanged, first);
+        }
+    }
+
     #[test]
     fn cast_receipt_restore_refuses_each_cached_v1_blocker_before_any_pick() {
         use crate::surface::{HarnessSurfaceV1, SurfaceAction, SurfaceDecision};
@@ -49266,6 +49583,16 @@ mod tests {
             // the records cannot tell the two casts apart: it accepts the
             // claim and the Bolt resolves.
             fence_check_substituted_sage(&mut state.clone(), token, claim, false);
+            // Review round 8: when the first Sage made the copy, the copy
+            // exists before the second Sage is cast. The record changed to
+            // claim that later cast is refused by its own place in the
+            // history, which precedes the claimed parent's cast.
+            if first_produces {
+                let mut moved = with_copy_origin(&state, token, claim, true);
+                fence_check_substituted_sage(&mut moved, token, claim, false);
+                // Restore checks the resolved token itself, as a ceased copy.
+                assert_restore_halts(&mut serde_round_trip(&moved), token);
+            }
             let mut state = without_copy_records(&state);
             fence_check_substituted_sage(&mut state, token, claim, true);
             pass_until_stack_resolves(&mut state);
@@ -49379,7 +49706,154 @@ mod tests {
         fence_bolt_targeting_token(&mut state, token);
         let mut origin = state.objects.get(token).spell_copy_origin.unwrap();
         origin.parent_controller = origin.parent_controller.opponent();
+        // Review round 8: the creation record changed to match as well. The
+        // Sage's cast receipt still names its caster, as the merge base
+        // checks, and Commandeer cannot gain control of a creature spell.
+        let mut recorded = with_copy_origin(&state, token, origin, true);
+        fence_check_substituted_sage(&mut recorded, token, origin, false);
+        // Restore checks the resolved token itself, as a ceased copy.
+        assert_restore_halts(&mut serde_round_trip(&recorded), token);
         fence_check_substituted_sage(&mut state, token, origin, false);
+    }
+
+    /// Round-9 pre-review: a Sage of the Skies copy that resolved, rather
+    /// than ceasing, restores under the same rules as one that ceased. The
+    /// token's parent Sage resolves and Assimilation Aegis then makes it a
+    /// copy of another creature. The token restores with its records and as
+    /// a save from before them. With its records, restore itself checks it:
+    /// an origin naming the Sage's new definition, the token's own changed to
+    /// match, halts on the token, as the mirrored-controller and later-cast
+    /// claims in the tests above do.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn resolved_sage_token_restores_after_its_parent_becomes_an_aegis_copy() {
+        fn settle(state: &mut GameState, target: ObjectId) {
+            loop {
+                match advance_until_decision(state) {
+                    Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                        step(state, Action::Pass).unwrap()
+                    }
+                    Decision::CastSpellOrPass { .. } => return,
+                    Decision::ChooseTargets { .. } => {
+                        step(state, Action::ChooseTarget(Target::Object(target))).unwrap()
+                    }
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+            }
+        }
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let (_, sage, token) = fence_sage_and_token(&mut state);
+        assert_eq!(state.objects.get(sage).zone, Zone::Battlefield);
+        assert_eq!(state.objects.get(token).zone, Zone::Battlefield);
+        let model = put_on_battlefield(&mut state, p.opponent(), "Llanowar Elves");
+        let aegis = put_in_hand(&mut state, p, "Assimilation Aegis");
+
+        // Aegis exiles the Elves as it enters; equipped, the Sage copies them.
+        fence_pool(&mut state, p, &[ManaColor::U, ManaColor::W], 1);
+        step(&mut state, Action::CastSpell(aegis)).unwrap();
+        settle(&mut state, model);
+        assert_eq!(state.objects.get(model).zone, Zone::Exile);
+        fence_pool(&mut state, p, &[ManaColor::W; 2], 0);
+        step(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+        settle(&mut state, sage);
+        let copied = state.objects.get(model).card_def;
+        assert_eq!(state.objects.get(sage).card_def, copied);
+        let origin = state.objects.get(token).spell_copy_origin.unwrap();
+        assert_ne!(origin.parent_card_def, copied);
+
+        assert_restores(&state);
+        assert_restores(&without_copy_records(&state));
+        let mut altered = state.clone();
+        altered.objects.get_mut(token).card_def = copied;
+        let changed = SpellCopyOriginV4 {
+            parent_card_def: copied,
+            ..origin
+        };
+        let mut altered = serde_round_trip(&with_copy_origin(&altered, token, changed, true));
+        assert_restore_halts(&mut altered, token);
+    }
+
+    /// Review round 8, finding 1. P1 counters a Sage of the Skies copy, the
+    /// physical Sage resolves, and Assimilation Aegis then makes that Sage a
+    /// copy of another creature, changing its definition. The ceased copy
+    /// restores against its parent as it was when the copy was made, with
+    /// its records and as a save from before them. The Sage's cast receipt
+    /// still fixes that printing: an origin naming the Sage's new
+    /// definition, the copy's own changed to match, is refused.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn ceased_sage_copy_restores_after_its_parent_becomes_an_aegis_copy() {
+        fn settle(state: &mut GameState, target: ObjectId) {
+            loop {
+                match advance_until_decision(state) {
+                    Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                        step(state, Action::Pass).unwrap()
+                    }
+                    Decision::CastSpellOrPass { .. } => return,
+                    Decision::ChooseTargets { .. } => {
+                        step(state, Action::ChooseTarget(Target::Object(target))).unwrap()
+                    }
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+            }
+        }
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        let sage = put_in_hand(&mut state, p, "Sage of the Skies");
+        let counter = put_in_hand(&mut state, p.opponent(), "Counterspell");
+        let model = put_on_battlefield(&mut state, p.opponent(), "Llanowar Elves");
+        let aegis = put_in_hand(&mut state, p, "Assimilation Aegis");
+        fence_cast_prior_bolt(&mut state);
+        fence_pool(&mut state, p, &[ManaColor::W], 2);
+        step(&mut state, Action::CastSpell(sage)).unwrap();
+        fence_resolve_top(&mut state); // the Sage's copy trigger
+        let row = state.stack.last().unwrap();
+        assert!(row.is_copy);
+        let copy = row.source;
+        fence_pool(&mut state, p.opponent(), &[ManaColor::U; 2], 0);
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        step(&mut state, Action::Pass).unwrap();
+        step(&mut state, Action::CastSpell(counter)).unwrap();
+        step(&mut state, Action::ChooseTarget(Target::Object(copy))).unwrap();
+        fence_resolve_top(&mut state); // Counterspell: the copy ceases
+        assert!(state.stack.iter().all(|row| row.source != copy));
+        assert_eq!(state.objects.get(copy).zone, Zone::Stack);
+        pass_until_stack_resolves(&mut state);
+        assert_eq!(state.objects.get(sage).zone, Zone::Battlefield);
+
+        // Aegis exiles the Elves as it enters; equipped, the Sage copies them.
+        fence_pool(&mut state, p, &[ManaColor::U, ManaColor::W], 1);
+        step(&mut state, Action::CastSpell(aegis)).unwrap();
+        settle(&mut state, model);
+        assert_eq!(state.objects.get(model).zone, Zone::Exile);
+        fence_pool(&mut state, p, &[ManaColor::W; 2], 0);
+        step(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+        settle(&mut state, sage);
+        let copied = state.objects.get(model).card_def;
+        assert_eq!(state.objects.get(sage).card_def, copied);
+        let origin = state.objects.get(copy).spell_copy_origin.unwrap();
+        assert_ne!(origin.parent_card_def, copied);
+
+        assert_restores(&state);
+        assert_restores(&without_copy_records(&state));
+        let mut altered = state.clone();
+        altered.objects.get_mut(copy).card_def = copied;
+        let changed = SpellCopyOriginV4 {
+            parent_card_def: copied,
+            ..origin
+        };
+        let mut altered = serde_round_trip(&with_copy_origin(&altered, copy, changed, true));
+        assert!(step(&mut altered.clone(), Action::Pass)
+            .unwrap_err()
+            .contains("exact parent ancestry"));
+        assert_restore_halts(&mut altered, copy);
     }
 
     #[cfg(feature = "eternal-fixtures")]
