@@ -1019,6 +1019,9 @@ fn a_crossing_declaration_capture_runs_no_later_capture() {
         let mut state = ready_state_for(actor);
         state.step = Step::DeclareAttackers;
         let attacker = put(&mut state, actor, name, Zone::Battlefield);
+        // Another creature the attack triggers can target, so no trigger is
+        // dropped at placement: this test is about the declaration's captures.
+        put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
         let decision = engine::advance_until_decision(&mut state);
         assert!(
             matches!(&decision, Decision::DeclareAttackers { eligible, .. } if eligible.contains(&attacker)),
