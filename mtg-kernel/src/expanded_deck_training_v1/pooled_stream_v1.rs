@@ -24,7 +24,7 @@ pub(crate) struct PooledConfigV1 {
     /// The run's external journal, shared by every batch.
     pub(crate) journal: Arc<Mutex<JournalV1>>,
     /// Batches this process sealed that wait for their commit gate, by iteration.
-    pub(crate) sealed: Arc<Mutex<BTreeMap<u64, Arc<BatchCommitterV1>>>>,
+    pub(super) sealed: Arc<Mutex<BTreeMap<u64, Arc<BatchCommitterV1>>>>,
 }
 
 impl PooledConfigV1 {
@@ -38,7 +38,7 @@ impl PooledConfigV1 {
     }
 
     /// Holds a sealed batch for its iteration's commit gate.
-    pub(crate) fn hold_sealed_v1(&self, committer: Arc<BatchCommitterV1>) {
+    pub(super) fn hold_sealed_v1(&self, committer: Arc<BatchCommitterV1>) {
         self.sealed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -48,7 +48,7 @@ impl PooledConfigV1 {
     /// The commit gate for iteration `batch` (§7.3): `publish` writes its `complete.json` only if
     /// this process sealed the batch and nothing has stopped it since. A batch sealed by an
     /// earlier process waits for pooled recovery (M1c), so the gate refuses it.
-    pub(crate) fn publish_complete_v1<T>(
+    pub(super) fn publish_complete_v1<T>(
         &self,
         batch: u64,
         publish: impl FnOnce() -> Result<T, String>,

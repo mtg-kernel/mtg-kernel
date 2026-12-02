@@ -269,6 +269,113 @@ where
     })
 }
 
+/// C4's injections into a pooled batch (E3 design v5 §7.8): a second submission for one slot,
+/// made through the commit path as a peer's frame would arrive, keyed by the episode's seed.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum C4InjectionV1 {
+    /// C1: a divergent record after the slot's own record committed.
+    ConflictAfter,
+    /// C2: a divergent record before the slot's own record.
+    ConflictBefore,
+    /// C3(a): a FAIL from another holder while the slot's record is pending. A FAIL fails an
+    /// open batch from any holder and generation (§7.3 rule 3).
+    FailBefore,
+    /// C3(b): a FAIL from another holder after the slot's record committed, before the seal.
+    FailAfter,
+}
+
+#[cfg(test)]
+impl C4InjectionV1 {
+    pub(super) const ALL: [Self; 4] = [
+        Self::ConflictAfter,
+        Self::ConflictBefore,
+        Self::FailBefore,
+        Self::FailAfter,
+    ];
+
+    fn before_v1(self) -> bool {
+        matches!(self, Self::ConflictBefore | Self::FailBefore)
+    }
+
+    /// Submits the injected frame for `own`'s slot; returns the batch failure it caused.
+    fn submit_v1(
+        self,
+        committer: &super::pooled_commit_v1::BatchCommitterV1,
+        own: &super::pooled_ingest_v1::SubmissionV1,
+        bytes: &[u8],
+    ) -> Result<Option<String>, String> {
+        use super::pooled_ingest_v1::{
+            IngestDecisionV1, SubmissionKindV1, SubmissionSourceV1, SubmissionV1,
+        };
+        let (kind, sealed) = match (self, &own.kind) {
+            (Self::ConflictAfter | Self::ConflictBefore, SubmissionKindV1::Record(identity)) => {
+                // One byte changed and the digest recomputed (P6's resend): the last digit, so
+                // the record stays well-formed JSON.
+                let mut divergent = bytes.to_vec();
+                let digit = divergent
+                    .iter()
+                    .rposition(u8::is_ascii_digit)
+                    .ok_or("a record without a digit")?;
+                divergent[digit] = b'0' + (divergent[digit] - b'0' + 1) % 10;
+                let mut identity = identity.clone();
+                identity.payload_sha256 = hex(&Sha256::digest(&divergent));
+                (
+                    SubmissionKindV1::Record(identity),
+                    Some(std::sync::Arc::new(divergent)),
+                )
+            }
+            (Self::FailBefore | Self::FailAfter, _) => (
+                SubmissionKindV1::Fail {
+                    ledger_sha256: hex(&Sha256::digest(b"[]")),
+                    reason: "injected FAIL".into(),
+                },
+                None,
+            ),
+            _ => return Err("a C4 injection follows a record submission".into()),
+        };
+        let injected = SubmissionV1 {
+            slot: own.slot,
+            generation: own.generation,
+            source: SubmissionSourceV1::Remote {
+                host: "c4-injection".into(),
+            },
+            kind,
+        };
+        let outcome = committer.submit_v1(&injected, sealed.as_ref(), None, Vec::new())?;
+        Ok(match outcome.decision {
+            IngestDecisionV1::FailBatch { reason } => Some(reason),
+            _ => None,
+        })
+    }
+}
+
+#[cfg(test)]
+static C4_INJECTIONS_FOR_TEST_V1: Mutex<std::collections::BTreeMap<u64, C4InjectionV1>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Arms (or, with `None`, disarms) a C4 injection for the episode with `seed`. Tests use their
+/// own seeds, so concurrent tests never see each other's injections.
+#[cfg(test)]
+pub(super) fn set_c4_injection_for_test_v1(seed: u64, injection: Option<C4InjectionV1>) {
+    let mut injections = C4_INJECTIONS_FOR_TEST_V1
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match injection {
+        Some(kind) => injections.insert(seed, kind),
+        None => injections.remove(&seed),
+    };
+}
+
+#[cfg(test)]
+fn c4_injection_for_test_v1(seed: u64) -> Option<C4InjectionV1> {
+    C4_INJECTIONS_FOR_TEST_V1
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&seed)
+        .copied()
+}
+
 /// What a pooled worker does with a slot it takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SlotPurposeV1 {
@@ -712,8 +819,27 @@ pub(super) fn collect_parallel_v1(
                     kind: SubmissionKindV1::Record(identity),
                 };
                 let offered = (purpose == SlotPurposeV1::Play).then_some(trajectory);
+                #[cfg(test)]
+                let injection = (purpose == SlotPurposeV1::Play)
+                    .then(|| c4_injection_for_test_v1(episode.seed))
+                    .flatten();
+                #[cfg(test)]
+                let mut injected_failure = match injection {
+                    Some(kind) if kind.before_v1() => {
+                        kind.submit_v1(committer, &submission, &bytes)?
+                    }
+                    _ => None,
+                };
                 let outcome =
                     committer.submit_v1(&submission, Some(&bytes), offered, Vec::new())?;
+                #[cfg(test)]
+                if let Some(kind) = injection.filter(|kind| !kind.before_v1()) {
+                    injected_failure = kind.submit_v1(committer, &submission, &bytes)?;
+                }
+                #[cfg(test)]
+                if let Some(reason) = injected_failure {
+                    return Err(reason);
+                }
                 match outcome.decision {
                     IngestDecisionV1::Publish => Ok(Some((
                         outcome.pin.ok_or("a published slot has its pin")?,
@@ -1461,13 +1587,14 @@ mod tests {
         (root, source, episodes)
     }
 
-    /// A pooled configuration whose journal lies outside every store under `root`.
+    /// A pooled configuration whose journal is `directory/pooled-journal.jsonl`, outside every
+    /// store.
     fn pooled_test_config_v1(
-        root: &Path,
+        directory: &Path,
         lineage: &str,
     ) -> (super::super::pooled_stream_v1::PooledConfigV1, PathBuf) {
-        let journal_path = root.join("journal").join("pooled-journal.jsonl");
-        fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(directory).unwrap();
+        let journal_path = directory.join("pooled-journal.jsonl");
         let journal = super::super::pooled_journal_v1::JournalV1::create_v1(
             &journal_path,
             json!({"test": true}),
@@ -1481,23 +1608,35 @@ mod tests {
         (config, journal_path)
     }
 
-    /// C4 through the pooled backend (E3 design v5 §7.4, §7.8): open-batch failures follow the
-    /// in-process tolerance rules exactly, since the pooled runner feeds the in-process ledger
-    /// and tail. Tolerance on: a retried slot's ledger is published and the batch is admitted,
-    /// byte for byte as in-process. A fraction cap the failure exceeds: the ledger is still
-    /// published and the batch fails. Tolerance off: the first non-natural error propagates with
-    /// no retry and no ledger.
+    /// C4 through the pooled backend (E3 design v5 §7.4, §7.8): every open-batch failure
+    /// follows the in-process tolerance rules. One worker plays the slots in order, so the ledger
+    /// known at a failure is fixed: at tolerance on, slot 1 ends non-natural once and is retried,
+    /// and slot 2 carries the failure.
+    /// - **On:** C1, C2, C3(a), C3(b), a retry-exhausted slot and the fraction cap at seal each
+    ///   publish `non-natural.json`, sorted by (slot, attempt), before the error. The cases with
+    ///   an in-process counterpart give its exact error and ledger, and an admitted batch gives
+    ///   the in-process store.
+    /// - **Off:** C1, C2, C3(a), C3(b) and a first attempt that ends non-natural fail at once,
+    ///   with no ledger, and dispatch stops.
     #[test]
     fn c4_pooled_open_batch_failures_follow_the_in_process_tolerance_rules() {
+        use super::super::pooled_journal_v1::read_journal_v1;
         use crate::pooled_store_exactness_v1::{compare_stores_v1, StoreV1};
         let (root, source, episodes) = pooled_fixture_v1("pooled-c4", 4, 2_026_120_200);
-        let forced = episodes[1].seed;
-        let (config, _journal) = pooled_test_config_v1(&root, "pooled-c4");
+        let retried = episodes[1].seed;
+        let failing = episodes[2].clone();
+        let exhausted = [
+            failing.seed,
+            derived_retry_seed_v1(&failing.id, failing.seed, 1),
+            derived_retry_seed_v1(&failing.id, failing.seed, 2),
+        ];
         let run = |dir: &str, tolerance: f32, pooled: bool| {
-            collect_parallel_v1(
+            let (config, journal) =
+                pooled_test_config_v1(&root.join(format!("{dir}.{pooled}.journal")), "pooled-c4");
+            let result = collect_parallel_v1(
                 source.clone(),
                 episodes.clone(),
-                2,
+                1,
                 tolerance,
                 CollectionSamplerV1::Legacy,
                 TrainingMathV1::PlatformLibm,
@@ -1508,70 +1647,155 @@ mod tests {
                 root.join(dir),
                 None,
                 pooled.then_some(&config),
-            )
+            );
+            (result, config, journal)
         };
-        set_force_non_natural_seeds_for_test_v1([forced]);
-        let admitted_in_process = run("collect", 0.5, false);
+        let both = |label: &str, tolerance: f32| {
+            [("in-process", false), ("pooled", true)]
+                .map(|(backend, pooled)| run(&format!("{label}-{backend}"), tolerance, pooled).0)
+        };
+        let injected = |suffix: &str, tolerance: f32| {
+            C4InjectionV1::ALL.map(|kind| {
+                set_c4_injection_for_test_v1(failing.seed, Some(kind));
+                let dir = format!("{kind:?}-{suffix}");
+                let (result, _, journal) = run(&dir, tolerance, true);
+                set_c4_injection_for_test_v1(failing.seed, None);
+                (kind, dir, result, journal)
+            })
+        };
+        set_force_non_natural_seeds_for_test_v1([retried]);
+        let (admitted_in_process, ..) = run("collect", 0.5, false);
         let moved = fs::rename(root.join("collect"), root.join("collect-in-process"));
-        let admitted_pooled = run("collect", 0.5, true);
-        let capped_in_process = run("capped-in-process", 0.1, false);
-        let capped_pooled = run("capped-pooled", 0.1, true);
-        let off_in_process = run("off-in-process", 0.0, false);
-        let off_pooled = run("off-pooled", 0.0, true);
-        clear_force_non_natural_seeds_for_test_v1([forced]);
+        let (admitted_pooled, admitted_config, _) = run("collect", 0.5, true);
+        let capped = both("capped", 0.1);
+        set_force_non_natural_seeds_for_test_v1(exhausted);
+        let retry_exhausted = both("exhausted", 0.5);
+        clear_force_non_natural_seeds_for_test_v1(exhausted);
+        let injected_on = injected("on", 0.5);
+        let first_attempt_off = both("off", 0.0);
+        clear_force_non_natural_seeds_for_test_v1([retried]);
+        let injected_off = injected("off", 0.0);
+
+        let dir = |name: &str| root.join(name);
+        let ledger = |name: &str| fs::read(dir(name).join("non-natural.json")).ok();
+        let entries = |name: &str| -> Vec<(u64, u64)> {
+            let document: Value = serde_json::from_slice(&ledger(name).unwrap()).unwrap();
+            document["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["slot"].as_u64().unwrap(),
+                        entry["attempt"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        // Admitted: the pooled store is the in-process one, sealed and committed by the gate.
         moved.unwrap();
         admitted_in_process.unwrap();
-        let admitted = admitted_pooled.unwrap();
-        assert!(
-            admitted["non_natural_ledger"].is_object(),
-            "the retried slot's ledger is published"
-        );
-        // Only the admitted batch sealed; the failed ones never reach a commit gate.
-        assert_eq!(config.sealed.lock().unwrap().len(), 1);
-        config.publish_complete_v1(0, || Ok(())).unwrap();
+        assert!(admitted_pooled.unwrap()["non_natural_ledger"].is_object());
         let comparison = compare_stores_v1(
             &StoreV1 {
-                directory: root.join("collect-in-process"),
+                directory: dir("collect-in-process"),
                 provenance: None,
             },
             &StoreV1 {
-                directory: root.join("collect"),
+                directory: dir("collect"),
                 provenance: None,
             },
-            &root.join("collect"),
+            &dir("collect"),
         )
         .unwrap();
         assert!(comparison.passed(), "{:?}", comparison.differences);
-        for (label, error, dir) in [
-            ("in-process", capped_in_process, "capped-in-process"),
-            ("pooled", capped_pooled, "capped-pooled"),
+        admitted_config.publish_complete_v1(0, || Ok(())).unwrap();
+        // The fraction cap at seal and a retry-exhausted slot: the in-process error and ledger.
+        for (label, [in_process, pooled], expected) in [
+            ("capped", capped, vec![(1, 1)]),
+            (
+                "exhausted",
+                retry_exhausted,
+                vec![(1, 1), (2, 1), (2, 2), (2, 3)],
+            ),
         ] {
-            let error = error.unwrap_err();
-            assert!(error.contains("non-natural episode fraction"), "{label}: {error}");
-            let ledger: Value =
-                serde_json::from_slice(&fs::read(root.join(dir).join("non-natural.json")).unwrap())
-                    .unwrap();
+            let error = pooled.unwrap_err();
+            assert_eq!(in_process.unwrap_err(), error, "{label}");
+            let name = format!("{label}-pooled");
+            assert_eq!(ledger(&format!("{label}-in-process")), ledger(&name), "{label}");
+            assert_eq!(entries(&name), expected, "{label}");
+            assert!(!dir(&name).join("collection.json").exists(), "{label}");
+        }
+        assert_eq!(
+            published_episode_count(&dir("exhausted-pooled")),
+            2,
+            "dispatch stops at slot 2"
+        );
+        // A first attempt that ends non-natural, at tolerance off: the in-process error at once.
+        let [in_process, pooled] = first_attempt_off;
+        assert_eq!(in_process.unwrap_err(), pooled.unwrap_err());
+        for name in ["off-in-process", "off-pooled"] {
+            assert!(ledger(name).is_none(), "{name}: no ledger at tolerance off");
             assert_eq!(
-                ledger["entries"].as_array().unwrap().len(),
+                published_episode_count(&dir(name)),
                 1,
-                "{label}: the ledger is preserved"
+                "{name}: dispatch stops at slot 1"
             );
-            assert_eq!(ledger["entries"][0]["slot"], 1, "{label}");
+            assert!(!dir(name).join("collection.json").exists(), "{name}");
         }
-        for (label, error, dir) in [
-            ("in-process", off_in_process, "off-in-process"),
-            ("pooled", off_pooled, "off-pooled"),
-        ] {
-            assert!(error.is_err(), "{label}: tolerance off fails at the first non-natural slot");
-            assert!(
-                !root.join(dir).join("non-natural.json").exists(),
-                "{label}: no ledger at tolerance off"
-            );
-            assert!(
-                !root.join(dir).join("collection.json").exists(),
-                "{label}: the batch never seals"
-            );
+        // C1, C2, C3(a) and C3(b): the ledger by tolerance, the failure receipt, the first
+        // identity standing, and no dispatch past the failing slot.
+        let correct = fs::read(dir("collect").join("episode-0002.json")).unwrap();
+        let on_ledger = ledger("capped-in-process");
+        assert!(on_ledger.is_some());
+        for (expected_ledger, runs) in [(on_ledger, injected_on), (None, injected_off)] {
+            for (kind, name, result, journal) in runs {
+                let error = result.unwrap_err();
+                let cause = match kind {
+                    C4InjectionV1::ConflictAfter | C4InjectionV1::ConflictBefore => {
+                        "conflicting identities"
+                    }
+                    C4InjectionV1::FailBefore | C4InjectionV1::FailAfter => "FAIL from generation",
+                };
+                assert!(error.contains(cause), "{name}: {error}");
+                assert_eq!(ledger(&name), expected_ledger, "{name}: the ledger by tolerance");
+                let slot_two = fs::read(dir(&name).join("episode-0002.json")).ok();
+                match kind {
+                    C4InjectionV1::ConflictAfter | C4InjectionV1::FailAfter => {
+                        assert_eq!(slot_two.as_ref(), Some(&correct), "{name}")
+                    }
+                    C4InjectionV1::ConflictBefore => assert!(
+                        slot_two.is_some_and(|bytes| bytes != correct),
+                        "{name}: the first identity stands"
+                    ),
+                    C4InjectionV1::FailBefore => assert!(
+                        slot_two.is_none(),
+                        "{name}: a record after the FAIL is evidence only"
+                    ),
+                }
+                assert!(!dir(&name).join("episode-0003.json").exists(), "{name}");
+                assert!(!dir(&name).join("collection.json").exists(), "{name}");
+                let (records, _) = read_journal_v1(&journal).unwrap();
+                assert!(
+                    records
+                        .iter()
+                        .any(|r| r["kind"] == "batch_failed" && r["slot"] == 2),
+                    "{name}: the failure receipt"
+                );
+            }
         }
+    }
+
+    /// Episode files published in a collect directory.
+    fn published_episode_count(directory: &Path) -> usize {
+        fs::read_dir(directory)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("episode-") && name.ends_with(".json")
+            })
+            .count()
     }
 
     /// The pooled backend at 0% remote share (E3 design v5 §5.2, the M1a exit): the same
@@ -1606,7 +1830,8 @@ mod tests {
         run(None);
         let reference = root.join("collect-in-process");
         fs::rename(&collect, &reference).unwrap();
-        let (config, journal_path) = pooled_test_config_v1(&root, "pooled-zero-remote");
+        let (config, journal_path) =
+            pooled_test_config_v1(&root.join("journal"), "pooled-zero-remote");
         run(Some(&config));
         let comparison = compare_stores_v1(
             &StoreV1 {
