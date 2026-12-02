@@ -106,7 +106,7 @@ fn resolve_top_without_choice(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving stack item: {other:?}"),
         }
     }
@@ -259,7 +259,7 @@ fn definitions_ids_and_generic_programs_are_exact() {
 fn chosen_color_gates_stage_before_entry_and_expose_only_fixed_plus_chosen_mana() {
     let mut state = ready_main(0x4341_5747_4154_4501);
     let citadel = put_object(&mut state, PlayerId::P0, "Citadel Gate", Zone::Hand);
-    engine::step(&mut state, Action::PlayLand(citadel)).unwrap();
+    crate::issue_v1::step(&mut state, Action::PlayLand(citadel)).unwrap();
     assert_eq!(state.objects.get(citadel).zone, Zone::Hand);
     let pending = state.engine.pending_land_play.as_ref().unwrap();
     assert_eq!(pending.source, citadel);
@@ -320,7 +320,7 @@ fn chosen_color_gates_stage_before_entry_and_expose_only_fixed_plus_chosen_mana(
     let before_bad = state.clone();
     assert!(engine::step(&mut state, Action::ChooseEffectOption(4)).is_err());
     assert_eq!(state, before_bad);
-    engine::step(&mut state, Action::ChooseEffectOption(3)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(3)).unwrap();
     assert_eq!(state.objects.get(citadel).zone, Zone::Battlefield);
     assert!(state.objects.get(citadel).tapped);
     assert_eq!(
@@ -335,7 +335,7 @@ fn chosen_color_gates_stage_before_entry_and_expose_only_fixed_plus_chosen_mana(
         mana_colors_for(&state, &main, citadel),
         vec![ManaColor::W, ManaColor::G]
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ActivateManaAbilityChoice(citadel, ManaColor::G),
     )
@@ -347,7 +347,7 @@ fn chosen_color_gates_stage_before_entry_and_expose_only_fixed_plus_chosen_mana(
 
     let mut sea_state = ready_main(0x4341_5747_4154_4502);
     let sea = put_object(&mut sea_state, PlayerId::P0, "Sea Gate", Zone::Hand);
-    engine::step(&mut sea_state, Action::PlayLand(sea)).unwrap();
+    crate::issue_v1::step(&mut sea_state, Action::PlayLand(sea)).unwrap();
     let sea_choice = engine::advance_until_decision(&mut sea_state);
     let sea_colors = action_candidates(&sea_state, &sea_choice)
         .into_iter()
@@ -360,7 +360,7 @@ fn chosen_color_gates_stage_before_entry_and_expose_only_fixed_plus_chosen_mana(
         sea_colors,
         vec![ManaColor::W, ManaColor::B, ManaColor::R, ManaColor::G]
     );
-    engine::step(&mut sea_state, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut sea_state, Action::ChooseEffectOption(0)).unwrap();
     assert!(sea_state.objects.get(sea).tapped);
     assert_eq!(
         sea_state.objects.get(sea).v4.chosen_color,
@@ -381,7 +381,7 @@ fn basilisk_gate_counts_live_controlled_gates_at_resolution_and_ends_at_cleanup(
     wrong_time.step = Step::Upkeep;
     assert!(!activatable_contains(&mut wrong_time, basilisk));
     assert!(activatable_contains(&mut state, basilisk));
-    engine::step(&mut state, Action::ActivateAbility(basilisk, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(basilisk, 0)).unwrap();
     let target_decision = engine::advance_until_decision(&mut state);
     assert!(matches!(
         target_decision,
@@ -394,7 +394,7 @@ fn basilisk_gate_counts_live_controlled_gates_at_resolution_and_ends_at_cleanup(
             && legal_targets.contains(&Target::Object(target))
             && !legal_targets.contains(&Target::Object(basilisk))
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -414,12 +414,12 @@ fn basilisk_gate_counts_live_controlled_gates_at_resolution_and_ends_at_cleanup(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(engine::effective_power(&state, target), 1);
     assert_eq!(engine::effective_toughness(&state, target), 1);
@@ -470,7 +470,7 @@ fn heap_gate_reserves_both_tap_costs_and_treasure_is_exact_one_shot_mana() {
             ManaColor::G,
         ]
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut paid_mana_state,
         Action::ActivateManaAbilityChoice(paid_heap, ManaColor::G),
     )
@@ -494,7 +494,7 @@ fn heap_gate_reserves_both_tap_costs_and_treasure_is_exact_one_shot_mana() {
     let payment_land = put_object(&mut state, PlayerId::P0, "Mountain", Zone::Battlefield);
     let sea = put_object(&mut state, PlayerId::P0, "Sea Gate", Zone::Battlefield);
     assert!(activatable_contains(&mut state, heap));
-    engine::step(&mut state, Action::ActivateAbility(heap, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(heap, 0)).unwrap();
     let cost_decision = engine::advance_until_decision(&mut state);
     assert!(matches!(
         cost_decision,
@@ -513,7 +513,7 @@ fn heap_gate_reserves_both_tap_costs_and_treasure_is_exact_one_shot_mana() {
     assert!(engine::step(&mut state, Action::ChooseCostTarget(payment_land)).is_err());
     assert_eq!(state, before_bad);
 
-    engine::step(&mut state, Action::ChooseCostTarget(citadel)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(citadel)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -546,7 +546,7 @@ fn heap_gate_reserves_both_tap_costs_and_treasure_is_exact_one_shot_mana() {
         .iter()
         .any(|source| source.id == treasure));
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ActivateManaAbilityChoice(treasure, ManaColor::B),
     )
@@ -639,7 +639,7 @@ fn squadron_hawk_searches_zero_through_three_exact_physical_hawks_reveals_and_sh
         zero.players[0].library.clone(),
         *zero.legacy_rng().expect("legacy rng"),
     );
-    engine::step(&mut zero, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut zero, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut zero),
         Decision::CastSpellOrPass { .. }
@@ -648,7 +648,8 @@ fn squadron_hawk_searches_zero_through_three_exact_physical_hawks_reveals_and_sh
     assert_eq!(zero.players[0].library, expected_zero);
 
     for &hawk in &hawks[..3] {
-        engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(hawk))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseEffectTarget(Target::Object(hawk)))
+            .unwrap();
     }
     assert!(state
         .engine
@@ -688,7 +689,7 @@ fn sacred_cat_lifelink_and_embalm_pay_exile_then_make_the_exact_copy_token() {
     wrong_time.step = Step::Upkeep;
     assert!(!activatable_contains(&mut wrong_time, cat));
     assert!(activatable_contains(&mut state, cat));
-    engine::step(&mut state, Action::ActivateAbility(cat, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(cat, 0)).unwrap();
     assert_eq!(state.objects.get(cat).zone, Zone::Graveyard);
     assert!(matches!(
         engine::advance_until_decision(&mut state),

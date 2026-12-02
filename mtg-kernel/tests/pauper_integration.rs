@@ -1,5 +1,8 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+#[path = "common/issue_v1.rs"]
+mod issue_v1;
+
 #[path = "pauper/affinity_wildfire_value.rs"]
 mod affinity_wildfire_value;
 #[path = "pauper/artifact_control.rs"]

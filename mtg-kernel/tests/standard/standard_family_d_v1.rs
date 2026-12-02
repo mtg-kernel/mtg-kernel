@@ -73,14 +73,15 @@ fn settle(state: &mut GameState) -> Option<Decision> {
     for _ in 0..100 {
         match next(state) {
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             Decision::CastSpellOrPass { .. }
                 if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
             {
                 return None
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return Some(other),
         }
     }
@@ -100,7 +101,7 @@ fn cast(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
         "{} not castable",
         state.objects.get(spell).name
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     for target in targets {
         match next(state) {
             Decision::ChooseTargets { legal_targets, .. } => {
@@ -108,7 +109,7 @@ fn cast(state: &mut GameState, spell: ObjectId, targets: &[Target]) {
                     legal_targets.contains(target),
                     "{target:?} not in {legal_targets:?}"
                 );
-                engine::step(state, Action::ChooseTarget(*target)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(*target)).unwrap();
             }
             other => panic!("expected targets, got {other:?}"),
         }
@@ -267,7 +268,7 @@ fn burn_with_ward(state: &mut GameState, player: PlayerId, target: Target, answe
         settle(state),
         Some(Decision::ChooseEffectTargets { .. } | Decision::ChooseEffectBoolean { .. })
     ));
-    engine::step(state, answer).unwrap();
+    crate::issue_v1::step(state, answer).unwrap();
     settled(state);
 }
 
@@ -333,7 +334,7 @@ fn burnout_bashtronaut_pumps_and_has_double_strike_at_max_speed() {
     assert!(
         matches!(next(&mut state), Decision::CastSpellOrPass { activatable_abilities, .. } if activatable_abilities.contains(&(bashtronaut, 0)))
     );
-    engine::step(&mut state, Action::ActivateAbility(bashtronaut, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(bashtronaut, 0)).unwrap();
     settled(&mut state);
     assert_eq!(power_toughness(&state, bashtronaut), (2, 1));
 }
@@ -344,15 +345,16 @@ fn pass_until(state: &mut GameState, until: impl Fn(&GameState) -> bool) {
     for _ in 0..500 {
         match next(state) {
             Decision::CastSpellOrPass { .. } if until(state) => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::DeclareAttackers { .. } => {
-                engine::step(state, Action::DeclareAttackers(vec![])).unwrap()
+                crate::issue_v1::step(state, Action::DeclareAttackers(vec![])).unwrap()
             }
             Decision::DeclareBlockers { .. } => {
-                engine::step(state, Action::DeclareBlockers(vec![])).unwrap()
+                crate::issue_v1::step(state, Action::DeclareBlockers(vec![])).unwrap()
             }
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             other => panic!("unexpected decision: {other:?}"),
         }
@@ -384,7 +386,7 @@ fn nova_hellkite_warps_in_then_returns_from_exile_on_a_later_turn() {
         panic!("expected the enters trigger's target");
     };
     assert_eq!(legal_targets, vec![Target::Object(victim)]);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(hellkite).zone, Zone::Battlefield);
     assert!(state.objects.get(hellkite).v4.warped_v1);
@@ -431,12 +433,12 @@ fn nova_hellkite_offers_both_costs_when_both_are_affordable() {
     let hellkite = put(&mut state, PlayerId::P0, "Nova Hellkite", Zone::Hand);
     add_mana(&mut state, PlayerId::P0, &[ManaColor::R, ManaColor::R], 3);
     assert!(castable(&mut state, hellkite));
-    engine::step(&mut state, Action::CastSpell(hellkite)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(hellkite)).unwrap();
     let Decision::ChooseCastMode { options, .. } = next(&mut state) else {
         panic!("expected a cast mode choice");
     };
     assert_eq!(options.len(), 2);
-    engine::step(&mut state, Action::ChooseCastMode(engine::CastMode::Normal)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCastMode(engine::CastMode::Normal)).unwrap();
     settled(&mut state);
     assert!(!state.objects.get(hellkite).v4.warped_v1);
     // A normally cast Hellkite stays, and Full Bore grants it no trample.
@@ -456,9 +458,9 @@ fn cast_vinelasher(state: &mut GameState, offspring: bool) -> ObjectId {
     let vinelasher = put(state, PlayerId::P0, "Iridescent Vinelasher", Zone::Hand);
     add_mana(state, PlayerId::P0, &[ManaColor::B], 2);
     assert!(castable(state, vinelasher));
-    engine::step(state, Action::CastSpell(vinelasher)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(vinelasher)).unwrap();
     assert!(matches!(next(state), Decision::ChooseKicker { spell, .. } if spell == vinelasher));
-    engine::step(state, Action::ChooseKicker(offspring)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseKicker(offspring)).unwrap();
     settled(state);
     state.players[0].mana_pool = [0; 6];
     vinelasher
@@ -494,13 +496,13 @@ fn iridescent_vinelasher_landfall_pings_target_opponent_from_each_copy() {
     let mut state = ready();
     cast_vinelasher(&mut state, true);
     let land = put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
-    engine::step(&mut state, Action::PlayLand(land)).unwrap();
+    crate::issue_v1::step(&mut state, Action::PlayLand(land)).unwrap();
     // Two landfall triggers, each targeting the only opponent.
     for _ in 0..2 {
         match settle(&mut state) {
             Some(Decision::ChooseTargets { legal_targets, .. }) => {
                 assert_eq!(legal_targets, vec![Target::Player(PlayerId::P1)]);
-                engine::step(
+                crate::issue_v1::step(
                     &mut state,
                     Action::ChooseTarget(Target::Player(PlayerId::P1)),
                 )
@@ -519,7 +521,7 @@ fn iridescent_vinelasher_landfall_pings_target_opponent_from_each_copy() {
     state.priority_player = PlayerId::P1;
     let land = put(&mut state, PlayerId::P1, "Mountain", Zone::Hand);
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
-    engine::step(&mut state, Action::PlayLand(land)).unwrap();
+    crate::issue_v1::step(&mut state, Action::PlayLand(land)).unwrap();
     settled(&mut state);
     assert_eq!(state.players[1].life, 18);
 }
@@ -538,13 +540,13 @@ fn aloe_alchemist_pumps_target_creature_when_it_becomes_plotted() {
     assert!(
         matches!(next(&mut state), Decision::CastSpellOrPass { plot_actions, .. } if plot_actions.contains(&alchemist))
     );
-    engine::step(&mut state, Action::PlotSpell(alchemist)).unwrap();
+    crate::issue_v1::step(&mut state, Action::PlotSpell(alchemist)).unwrap();
     assert_eq!(state.objects.get(alchemist).zone, Zone::Exile);
     let Some(Decision::ChooseTargets { legal_targets, .. }) = settle(&mut state) else {
         panic!("expected the plotted trigger's target");
     };
     assert_eq!(legal_targets, vec![Target::Object(bashtronaut)]);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Object(bashtronaut)),
     )
@@ -582,7 +584,7 @@ fn answer_payment(state: &mut GameState, pay: bool) {
     match settle(state) {
         Some(Decision::ChooseEffectBoolean { player, .. }) => {
             assert_eq!(player, PlayerId::P0);
-            engine::step(state, Action::ChooseEffectBoolean(pay)).unwrap();
+            crate::issue_v1::step(state, Action::ChooseEffectBoolean(pay)).unwrap();
         }
         other => panic!("expected an optional payment, got {other:?}"),
     }
@@ -669,9 +671,9 @@ fn forsaken_miner_cant_block() {
 fn pass_until_blocks(state: &mut GameState, attacker: ObjectId, check: impl Fn(&[ObjectId])) {
     for _ in 0..50 {
         match next(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::DeclareAttackers { .. } => {
-                engine::step(state, Action::DeclareAttackers(vec![attacker])).unwrap()
+                crate::issue_v1::step(state, Action::DeclareAttackers(vec![attacker])).unwrap()
             }
             Decision::DeclareBlockers { legal_blockers, .. } => {
                 let (_, blockers) = legal_blockers
@@ -737,13 +739,13 @@ fn axebane_ferox_ward_counters_unless_evidence_is_collected() {
         })
     ));
     for card in bashtronauts.iter().chain(std::iter::once(&first)) {
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(*card)),
         )
         .unwrap();
     }
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(ferox).damage, 2);
     let exiled: Vec<_> = state.exile.clone();
@@ -763,9 +765,9 @@ fn attack_with(state: &mut GameState, attackers: Vec<ObjectId>) {
     pass_until(state, |s| s.step == Step::BeginCombat);
     for _ in 0..20 {
         match next(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::DeclareAttackers { .. } => {
-                engine::step(state, Action::DeclareAttackers(attackers)).unwrap();
+                crate::issue_v1::step(state, Action::DeclareAttackers(attackers)).unwrap();
                 return;
             }
             other => panic!("unexpected decision: {other:?}"),
@@ -835,11 +837,12 @@ fn hopeful_initiate_removes_two_counters_to_destroy_an_artifact() {
 
     state.objects.get_mut(challenger).counters.plus1_plus1 = 2;
     assert!(offered(&mut state));
-    engine::step(&mut state, Action::ActivateAbility(initiate, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(initiate, 0)).unwrap();
     match next(&mut state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert_eq!(legal_targets, vec![Target::Object(wellspring)]);
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(wellspring))).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(wellspring)))
+                .unwrap();
         }
         other => panic!("expected a target, got {other:?}"),
     }
@@ -847,12 +850,12 @@ fn hopeful_initiate_removes_two_counters_to_destroy_an_artifact() {
         next(&mut state),
         Decision::ChooseCostTargets { remaining: 2, .. }
     ));
-    engine::step(&mut state, Action::ChooseCostTarget(challenger)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(challenger)).unwrap();
     assert!(matches!(
         next(&mut state),
         Decision::ChooseCostTargets { remaining: 1, .. }
     ));
-    engine::step(&mut state, Action::ChooseCostTarget(challenger)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(challenger)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(wellspring).zone, Zone::Graveyard);
     // Both counters can come from the same chosen creature.
@@ -911,7 +914,7 @@ fn chrome_host_seedshark_incubates_noncreature_spells_mana_value() {
     assert!(
         matches!(next(&mut state), Decision::CastSpellOrPass { activatable_abilities, .. } if activatable_abilities.contains(&(incubator, 0)))
     );
-    engine::step(&mut state, Action::ActivateAbility(incubator, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(incubator, 0)).unwrap();
     settled(&mut state);
     assert!(engine::object_has_type(
         &state,
@@ -942,7 +945,7 @@ fn brutal_cathar_exiles_until_it_leaves_and_makes_it_day() {
         panic!("expected the enters trigger's target");
     };
     assert_eq!(legal_targets, vec![Target::Object(victim)]);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
     settled(&mut state);
     assert_eq!(state.day_night_v1, Some(DayNightV1::Day));
     assert_eq!(state.objects.get(victim).zone, Zone::Exile);
@@ -1014,7 +1017,7 @@ fn brutal_cathar_becomes_moonrage_brute_at_night_and_back_by_day() {
         match next(&mut state_after) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(legal_targets, vec![Target::Object(victim)]);
-                engine::step(
+                crate::issue_v1::step(
                     &mut state_after,
                     Action::ChooseTarget(Target::Object(victim)),
                 )
@@ -1022,13 +1025,13 @@ fn brutal_cathar_becomes_moonrage_brute_at_night_and_back_by_day() {
                 break;
             }
             Decision::CastSpellOrPass { .. } => {
-                engine::step(&mut state_after, Action::Pass).unwrap()
+                crate::issue_v1::step(&mut state_after, Action::Pass).unwrap()
             }
             Decision::DeclareAttackers { .. } => {
-                engine::step(&mut state_after, Action::DeclareAttackers(vec![])).unwrap()
+                crate::issue_v1::step(&mut state_after, Action::DeclareAttackers(vec![])).unwrap()
             }
             Decision::DeclareBlockers { .. } => {
-                engine::step(&mut state_after, Action::DeclareBlockers(vec![])).unwrap()
+                crate::issue_v1::step(&mut state_after, Action::DeclareBlockers(vec![])).unwrap()
             }
             other => panic!("unexpected decision: {other:?}"),
         }
@@ -1115,7 +1118,7 @@ fn knight_errant_of_eos_convokes_and_takes_creatures_up_to_the_count() {
             ..
         }
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(initiate)),
     )
@@ -1127,12 +1130,12 @@ fn knight_errant_of_eos_convokes_and_takes_creatures_up_to_the_count() {
             ..
         }
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(challenger)),
     )
     .unwrap();
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         settle(&mut state),
         Some(Decision::ChooseEffectTargets {
@@ -1143,8 +1146,8 @@ fn knight_errant_of_eos_convokes_and_takes_creatures_up_to_the_count() {
     let mut restored: GameState =
         serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
     for state in [&mut state, &mut restored] {
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(top[2]))).unwrap();
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(top[4]))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(top[2]))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(top[4]))).unwrap();
         settled(state);
     }
     assert_eq!(state, restored);
@@ -1171,12 +1174,12 @@ fn knight_errant_of_eos_offers_convoke_or_mana_when_both_work() {
     let knight = put(&mut state, PlayerId::P0, "Knight-Errant of Eos", Zone::Hand);
     add_mana(&mut state, PlayerId::P0, &[ManaColor::W], 4);
     assert!(castable(&mut state, knight));
-    engine::step(&mut state, Action::CastSpell(knight)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(knight)).unwrap();
     let Decision::ChooseCastMode { options, .. } = next(&mut state) else {
         panic!("expected a cast mode choice");
     };
     assert_eq!(options.len(), 2);
-    engine::step(&mut state, Action::ChooseCastMode(engine::CastMode::Normal)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCastMode(engine::CastMode::Normal)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(knight).v4.convoked_creatures_v1, 0);
     assert_eq!(state.players[0].mana_pool, [0; 6]);
@@ -1286,9 +1289,9 @@ fn darkstar_augur_offspring_and_upkeep_reveal() {
     let mut state = ready();
     let augur = put(&mut state, PlayerId::P0, "Darkstar Augur", Zone::Hand);
     add_mana(&mut state, PlayerId::P0, &[ManaColor::B, ManaColor::B], 2);
-    engine::step(&mut state, Action::CastSpell(augur)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(augur)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseKicker { .. }));
-    engine::step(&mut state, Action::ChooseKicker(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseKicker(true)).unwrap();
     settled(&mut state);
     assert_eq!(tokens_named(&state, PlayerId::P0, "Darkstar Augur"), 2);
 
@@ -1313,15 +1316,16 @@ fn pass_recording(
     for _ in 0..500 {
         match next(state) {
             Decision::CastSpellOrPass { .. } if until(state) => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::DeclareAttackers { .. } => {
-                engine::step(state, Action::DeclareAttackers(vec![])).unwrap()
+                crate::issue_v1::step(state, Action::DeclareAttackers(vec![])).unwrap()
             }
             Decision::DeclareBlockers { .. } => {
-                engine::step(state, Action::DeclareBlockers(vec![])).unwrap()
+                crate::issue_v1::step(state, Action::DeclareBlockers(vec![])).unwrap()
             }
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             other => panic!("unexpected decision: {other:?} (seen {seen:?})"),
         }
@@ -1370,10 +1374,10 @@ fn ruin_lurker_bat_scries_at_end_step_only_after_descending() {
         match next(&mut state) {
             Decision::CastSpellOrPass { .. } => {
                 assert!(state.active_player == PlayerId::P0, "no scry this turn");
-                engine::step(&mut state, Action::Pass).unwrap();
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap();
             }
             Decision::DeclareAttackers { .. } => {
-                engine::step(&mut state, Action::DeclareAttackers(vec![])).unwrap()
+                crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![])).unwrap()
             }
             other => break other,
         }
@@ -1430,7 +1434,8 @@ fn pawpatch_recruit_counters_another_creature_when_an_opponent_targets_one() {
         }) => {
             assert_eq!(player, PlayerId::P0);
             assert_eq!(legal_targets, vec![Target::Object(recruit)]);
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(recruit))).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(recruit)))
+                .unwrap();
         }
         other => panic!("expected the trigger's target, got {other:?}"),
     }
@@ -1453,9 +1458,9 @@ fn pawpatch_recruit_offspring_copy_is_a_one_one() {
     let mut state = ready();
     let recruit = put(&mut state, PlayerId::P0, "Pawpatch Recruit", Zone::Hand);
     add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 2);
-    engine::step(&mut state, Action::CastSpell(recruit)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(recruit)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseKicker { .. }));
-    engine::step(&mut state, Action::ChooseKicker(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseKicker(true)).unwrap();
     settled(&mut state);
     assert_eq!(tokens_named(&state, PlayerId::P0, "Pawpatch Recruit"), 2);
 }
@@ -1481,15 +1486,18 @@ fn manifold_mouse_grants_a_mouse_double_strike_or_trample_each_combat() {
             Decision::CastSpellOrPass { .. } if state.step == Step::BeginCombat && prompted => {
                 break
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert_eq!(state.step, Step::BeginCombat);
                 assert_eq!(legal_targets, vec![Target::Object(mouse)]);
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(mouse))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(mouse)))
+                    .unwrap();
             }
             Decision::ChooseEffectOption { .. } => {
                 prompted = true;
-                engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
             }
             other => panic!("unexpected decision: {other:?}"),
         }
@@ -1539,7 +1547,8 @@ fn yotian_frontliner_pumps_another_attacker_and_unearths() {
     match settle(&mut state) {
         Some(Decision::ChooseTargets { legal_targets, .. }) => {
             assert_eq!(legal_targets, vec![Target::Object(swiftspear)]);
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(swiftspear))).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(swiftspear)))
+                .unwrap();
         }
         other => panic!("expected the attack trigger's target, got {other:?}"),
     }
@@ -1560,7 +1569,7 @@ fn yotian_frontliner_unearth_returns_with_haste_then_exiles() {
     assert!(!offered(&mut state), "no mana");
     add_mana(&mut state, PlayerId::P0, &[ManaColor::W], 0);
     assert!(offered(&mut state));
-    engine::step(&mut state, Action::ActivateAbility(frontliner, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(frontliner, 0)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(frontliner).zone, Zone::Battlefield);
     assert!(engine::has_effective_keyword(
@@ -1591,7 +1600,7 @@ fn unearthed_yotian_frontliner_is_exiled_instead_of_dying() {
         Zone::Graveyard,
     );
     add_mana(&mut state, PlayerId::P0, &[ManaColor::W], 0);
-    engine::step(&mut state, Action::ActivateAbility(frontliner, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(frontliner, 0)).unwrap();
     settled(&mut state);
     burn(&mut state, PlayerId::P0, Target::Object(frontliner));
     assert_eq!(state.objects.get(frontliner).zone, Zone::Exile);
@@ -1629,7 +1638,7 @@ fn cori_steel_cutter_flurry_makes_a_monk_and_may_attach_to_it() {
         add_mana(&mut state, PlayerId::P0, &[ManaColor::R], 0);
         cast(&mut state, burst, &[Target::Player(PlayerId::P1)]);
         match settle(&mut state) {
-            Some(Decision::ChooseEffectOption { .. }) => engine::step(
+            Some(Decision::ChooseEffectOption { .. }) => crate::issue_v1::step(
                 &mut state,
                 Action::ChooseEffectOption(if attach { 0 } else { 1 }),
             )
@@ -1690,10 +1699,10 @@ fn cori_steel_cutter_equips_for_one_and_red() {
     assert!(
         matches!(next(&mut state), Decision::CastSpellOrPass { activatable_abilities, .. } if activatable_abilities.contains(&(cutter, 0)))
     );
-    engine::step(&mut state, Action::ActivateAbility(cutter, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(cutter, 0)).unwrap();
     match next(&mut state) {
         Decision::ChooseTargets { .. } => {
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(mouse))).unwrap()
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(mouse))).unwrap()
         }
         other => panic!("expected a target, got {other:?}"),
     }
@@ -1710,14 +1719,14 @@ fn choose_up_to(state: &mut GameState, targets: &[Target]) {
                     legal_targets.contains(target),
                     "{target:?} not in {legal_targets:?}"
                 );
-                engine::step(state, Action::ChooseTarget(*target)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(*target)).unwrap();
             }
             other => panic!("expected targets, got {other:?}"),
         }
     }
     if let Decision::ChooseTargets { can_finish, .. } = next(state) {
         assert!(can_finish);
-        engine::step(state, Action::FinishEffectSelection).unwrap();
+        crate::issue_v1::step(state, Action::FinishEffectSelection).unwrap();
     }
 }
 
@@ -1725,13 +1734,13 @@ fn cast_trespasser(state: &mut GameState) -> ObjectId {
     let trespasser = put(state, PlayerId::P0, "Graveyard Trespasser", Zone::Hand);
     add_mana(state, PlayerId::P0, &[ManaColor::B], 2);
     assert!(castable(state, trespasser));
-    engine::step(state, Action::CastSpell(trespasser)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(trespasser)).unwrap();
     // Pass priority until the spell resolves and its trigger asks.
     for _ in 0..10 {
         if !matches!(next(state), Decision::CastSpellOrPass { .. }) {
             break;
         }
-        engine::step(state, Action::Pass).unwrap();
+        crate::issue_v1::step(state, Action::Pass).unwrap();
     }
     trespasser
 }
@@ -1923,12 +1932,15 @@ fn impending_overlord_cannot_attack_or_block() {
     state.objects.get_mut(overlord).v4.time_counters_v1 = 2;
     loop {
         match next(&mut state) {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::ChooseTargets { .. } => {
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(mouse))).unwrap()
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(mouse)))
+                    .unwrap()
             }
             Decision::ChooseEffectOption { .. } => {
-                engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap()
+                crate::issue_v1::step(&mut state, Action::ChooseEffectOption(0)).unwrap()
             }
             Decision::DeclareAttackers { eligible, .. } => {
                 assert_eq!(eligible, vec![mouse]);
@@ -2068,17 +2080,18 @@ fn make_disappear_a_burn_with(state: &mut GameState, casualty: bool) -> ObjectId
             ..
         }
     ));
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
     add_mana(state, PlayerId::P0, &[ManaColor::U], 1);
     assert!(castable(state, counter));
-    engine::step(state, Action::CastSpell(counter)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(counter)).unwrap();
     for _ in 0..5 {
         match next(state) {
             Decision::ChooseEffectOption { .. } => {
-                engine::step(state, Action::ChooseEffectOption(u16::from(casualty))).unwrap()
+                crate::issue_v1::step(state, Action::ChooseEffectOption(u16::from(casualty)))
+                    .unwrap()
             }
             Decision::ChooseTargets { .. } => {
-                engine::step(state, Action::ChooseTarget(Target::Object(burst))).unwrap()
+                crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(burst))).unwrap()
             }
             Decision::CastSpellOrPass { .. } => break,
             other => panic!("unexpected decision: {other:?}"),
@@ -2101,7 +2114,7 @@ fn make_disappear_casualty_can_sacrifice_a_transformed_incubator() {
     assert!(
         matches!(next(&mut state), Decision::CastSpellOrPass { activatable_abilities, .. } if activatable_abilities.contains(&(incubator, 0)))
     );
-    engine::step(&mut state, Action::ActivateAbility(incubator, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(incubator, 0)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(incubator).v4.face_index, 1);
     assert_eq!(power_toughness(&state, incubator), (1, 1));
@@ -2115,7 +2128,7 @@ fn make_disappear_casualty_can_sacrifice_a_transformed_incubator() {
         settle(&mut state),
         Some(Decision::ChooseEffectTargets { .. })
     ));
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     next(&mut state);
     assert!(state.stack[2].is_copy);
     assert_eq!(state.stack[2].targets, vec![Target::Object(burst)]);
@@ -2141,7 +2154,7 @@ fn make_disappear_with_casualty_copies_itself() {
         settle(&mut state),
         Some(Decision::ChooseEffectTargets { .. })
     ));
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     next(&mut state);
     assert!(state.stack[2].is_copy);
     assert_eq!(state.stack[2].targets, vec![Target::Object(burst)]);
@@ -2151,10 +2164,12 @@ fn make_disappear_with_casualty_copies_itself() {
     for _ in 0..20 {
         match next(&mut state) {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::ChooseEffectBoolean { player, .. } => {
                 assert_eq!(player, PlayerId::P1);
-                engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap()
+                crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap()
             }
             other => panic!("unexpected decision: {other:?}"),
         }
@@ -2173,9 +2188,11 @@ fn make_disappear_without_casualty_is_a_single_counter() {
     for _ in 0..20 {
         match next(&mut state) {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             Decision::ChooseEffectBoolean { .. } => {
-                engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap()
+                crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap()
             }
             other => panic!("unexpected decision: {other:?}"),
         }
@@ -2192,7 +2209,7 @@ fn phantom_interference_facing_a_burn(state: &mut GameState, generic: u8) -> (Ob
     add_mana(state, PlayerId::P1, &[ManaColor::R], 0);
     cast(state, burst, &[Target::Player(PlayerId::P0)]);
     next(state);
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
     add_mana(state, PlayerId::P0, &[ManaColor::U], generic);
     (spree, burst)
 }
@@ -2201,9 +2218,9 @@ fn resolve_stack_declining_payments(state: &mut GameState) {
     for _ in 0..20 {
         match next(state) {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::ChooseEffectBoolean { .. } => {
-                engine::step(state, Action::ChooseEffectBoolean(false)).unwrap()
+                crate::issue_v1::step(state, Action::ChooseEffectBoolean(false)).unwrap()
             }
             other => panic!("unexpected decision: {other:?}"),
         }
@@ -2216,19 +2233,19 @@ fn phantom_interference_spree_offers_every_affordable_mode_set() {
     let mut state = ready();
     let (spree, burst) = phantom_interference_facing_a_burn(&mut state, 4);
     assert!(castable(&mut state, spree));
-    engine::step(&mut state, Action::CastSpell(spree)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spree)).unwrap();
     match next(&mut state) {
         Decision::ChooseSpellMode { legal_modes, .. } => assert_eq!(legal_modes, vec![0, 1, 2]),
         other => panic!("expected a mode choice, got {other:?}"),
     }
-    engine::step(&mut state, Action::ChooseSpellMode(2)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellMode(2)).unwrap();
     match next(&mut state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert_eq!(legal_targets, vec![Target::Object(burst)])
         }
         other => panic!("expected spell targets, got {other:?}"),
     }
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(burst))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(burst))).unwrap();
     resolve_stack_declining_payments(&mut state);
     assert_eq!(state.objects.get(burst).zone, Zone::Graveyard);
     assert_eq!(state.players[0].mana_pool, [0; 6]);
@@ -2240,10 +2257,10 @@ fn phantom_interference_spree_offers_every_affordable_mode_set() {
 fn phantom_interference_counter_mode_costs_one_more() {
     let mut state = ready();
     let (spree, burst) = phantom_interference_facing_a_burn(&mut state, 1);
-    engine::step(&mut state, Action::CastSpell(spree)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spree)).unwrap();
     // Only the {U}+{1} counter mode is affordable, so it is chosen silently.
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(burst))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(burst))).unwrap();
     resolve_stack_declining_payments(&mut state);
     assert_eq!(state.players[0].mana_pool, [0; 6]);
     assert_eq!(state.players[0].life, 20);
@@ -2261,7 +2278,7 @@ fn phantom_interference_spirit_mode_needs_no_spell_to_target() {
     );
     add_mana(&mut state, PlayerId::P0, &[], 2);
     assert!(castable(&mut state, spree));
-    engine::step(&mut state, Action::CastSpell(spree)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spree)).unwrap();
     resolve_stack_declining_payments(&mut state);
     assert_eq!(state.players[0].mana_pool, [0; 6]);
     let spirit = state.players[0]
@@ -2321,7 +2338,7 @@ fn incubator_two_pending_activations_transform_once_without_halting() {
         assert!(
             matches!(next(&mut state), Decision::CastSpellOrPass { activatable_abilities, .. } if activatable_abilities.contains(&(incubator, 0)))
         );
-        engine::step(&mut state, Action::ActivateAbility(incubator, 0)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ActivateAbility(incubator, 0)).unwrap();
     }
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
     assert_eq!(state.stack.len(), 2, "both activations are still pending");
@@ -2400,7 +2417,7 @@ fn chrome_host_seedshark_incubates_the_announced_omen_mana_value() {
         panic!("expected one Incubator from Roost Seek");
     };
     assert_eq!(state.objects.get(incubator).counters.plus1_plus1, 1);
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(sagu).zone, Zone::Library);
     assert_eq!(state.objects.get(incubator).counters.plus1_plus1, 1);
@@ -2477,12 +2494,12 @@ fn ward_evidence_is_optional_and_incomplete_subsets_cannot_finish() {
             })
         ));
         if decline {
-            engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+            crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
             settled(&mut state);
             assert_eq!(state.objects.get(ferox).damage, 0);
             assert_eq!(state.objects.get(big).zone, Zone::Graveyard);
         } else {
-            engine::step(
+            crate::issue_v1::step(
                 &mut state,
                 Action::ChooseEffectTarget(Target::Object(small)),
             )
@@ -2500,7 +2517,7 @@ fn ward_evidence_is_optional_and_incomplete_subsets_cannot_finish() {
             let encoded = serde_json::to_string(&state).unwrap();
             let mut restored: GameState = serde_json::from_str(&encoded).unwrap();
             for s in [&mut state, &mut restored] {
-                engine::step(s, Action::ChooseEffectTarget(Target::Object(big))).unwrap();
+                crate::issue_v1::step(s, Action::ChooseEffectTarget(Target::Object(big))).unwrap();
                 settled(s);
                 assert_eq!(s.objects.get(ferox).damage, 2);
                 assert_eq!(s.objects.get(small).zone, Zone::Exile);
@@ -2530,7 +2547,7 @@ fn moonrage_brute_ward_permits_the_legal_lethal_life_payment() {
             ..
         })
     ));
-    engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(state.players[0].life, 0);
     assert!(state.engine.halted.is_none());
@@ -2552,7 +2569,7 @@ fn cathar_leaving_before_its_trigger_resolves_does_not_exile_the_target() {
         settle(&mut state),
         Some(Decision::ChooseTargets { .. })
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
     mtg_kernel::event::propose_and_commit(
         &mut state,
         mtg_kernel::event::ProposedEvent::zone_change(cathar, Zone::Hand),
@@ -2584,7 +2601,7 @@ fn cathar_returns_every_linked_card_immediately_when_it_leaves() {
         settle(&mut state),
         Some(Decision::ChooseTargets { .. })
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
     settled(&mut state);
     state.day_night_v1 = Some(mtg_kernel::state::DayNightV1::Night);
     mtg_kernel::trigger::sba_fixed_point(&mut state);
@@ -2595,7 +2612,7 @@ fn cathar_returns_every_linked_card_immediately_when_it_leaves() {
         settle(&mut state),
         Some(Decision::ChooseTargets { .. })
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(second))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(second))).unwrap();
     settled(&mut state);
     assert_eq!(state.engine.linked_exile_records.len(), 2);
     let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
@@ -2748,7 +2765,7 @@ fn casualty_copy_survives_original_countering_and_can_retarget() {
     let before = serde_json::to_string(&state).unwrap();
     let mut restored: GameState = serde_json::from_str(&before).unwrap();
     for state in [&mut state, &mut restored] {
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(burst))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(burst))).unwrap();
         settled(state);
         assert_eq!(state.objects.get(burst).zone, Zone::Graveyard);
         assert_eq!(state.players[0].life, 20);
@@ -2771,7 +2788,8 @@ fn disguised_bloom(state: &mut GameState) -> ObjectId {
     cast(state, bloom, &[]);
     if let Decision::ChooseCastMode { options, .. } = next(state) {
         assert!(options.contains(&engine::CastMode::Alternative));
-        engine::step(state, Action::ChooseCastMode(engine::CastMode::Alternative)).unwrap();
+        crate::issue_v1::step(state, Action::ChooseCastMode(engine::CastMode::Alternative))
+            .unwrap();
     }
     settled(state);
     assert!(state.objects.get(bloom).v4.face_down_v1.is_some());
@@ -2832,7 +2850,7 @@ fn disguise_turns_face_up_as_special_action_and_chooses_both_forest_destinations
         choice.record.semantic,
         mtg_kernel::rl::ActionSemanticV1::TurnFaceUp { .. }
     )));
-    engine::step(&mut state, Action::ActivateAbility(bloom, 255)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(bloom, 255)).unwrap();
     assert!(state.objects.get(bloom).v4.face_down_v1.is_none());
     assert_eq!(state.priority_player, PlayerId::P0);
     assert_eq!(
@@ -2857,13 +2875,13 @@ fn disguise_turns_face_up_as_special_action_and_chooses_both_forest_destinations
         settle(&mut state),
         Some(Decision::ChooseEffectTargets { .. })
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(first)),
     )
     .unwrap();
     next(&mut state);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(second)),
     )
@@ -2912,7 +2930,7 @@ fn zoetic_discover_can_decline_or_cast_without_changing_the_unseen_library_tail(
         assert_eq!(state.objects.get(hit).zone, Zone::Exile);
         let encoded = serde_json::to_string(&state).unwrap();
         state = serde_json::from_str(&encoded).unwrap();
-        engine::step(&mut state, Action::ChooseEffectBoolean(play)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(play)).unwrap();
         settled(&mut state);
         assert_eq!(
             state.objects.get(hit).zone,
@@ -2939,14 +2957,15 @@ fn discover_resumes_its_parent_after_either_kicker_choice_before_child_priority(
             settle(&mut state),
             Some(Decision::ChooseEffectBoolean { .. })
         ));
-        engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
         assert!(matches!(next(&mut state), Decision::ChooseKicker { spell, .. } if spell == hit));
         let mut restored: GameState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         for state in [&mut state, &mut restored] {
-            engine::step(state, Action::ChooseKicker(kicked)).unwrap();
+            crate::issue_v1::step(state, Action::ChooseKicker(kicked)).unwrap();
             assert!(matches!(next(state), Decision::ChooseTargets { .. }));
-            engine::step(state, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
+            crate::issue_v1::step(state, Action::ChooseTarget(Target::Player(PlayerId::P1)))
+                .unwrap();
             assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
             // Discover completes its random-bottom instruction before the
             // child spell receives priority, with its mana cost still waived.
@@ -2977,7 +2996,7 @@ fn restored_discover_child_refuses_missing_or_mismatched_parent_before_payment()
         settle(&mut state),
         Some(Decision::ChooseEffectBoolean { .. })
     ));
-    engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseKicker { spell, .. } if spell == hit));
     for corruption in 0..5 {
         let mut saved = serde_json::to_value(&state).unwrap();
@@ -3026,7 +3045,7 @@ fn cage_hideaway_is_private_and_can_play_a_land_after_the_counter_creates_coven(
         settle(&mut state),
         Some(Decision::ChooseEffectTargets { .. })
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(hidden)),
     )
@@ -3057,14 +3076,14 @@ fn cage_hideaway_is_private_and_can_play_a_land_after_the_counter_creates_coven(
     );
     put(&mut state, PlayerId::P0, "Nova Hellkite", Zone::Battlefield);
     add_mana(&mut state, PlayerId::P0, &[], 1);
-    engine::step(&mut state, Action::ActivateAbility(cage, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(cage, 0)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         settle(&mut state),
         Some(Decision::ChooseEffectBoolean { .. })
     ));
-    engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
     settled(&mut state);
     assert_eq!(state.objects.get(hidden).zone, Zone::Battlefield);
     assert!(state.objects.get(hidden).v4.face_down_v1.is_none());
@@ -3093,13 +3112,14 @@ fn tersa_discard_choice_draws_exactly_zero_one_or_two_and_survives_restore() {
         let library_count = state.players[0].library.len();
         state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         for card in [first, second].into_iter().take(count) {
-            engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseEffectTarget(Target::Object(card)))
+                .unwrap();
             if count == 2 && card == first {
                 next(&mut state);
             }
         }
         if count < 2 {
-            engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+            crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
         }
         settled(&mut state);
         assert_eq!(state.players[0].hand.len(), 2);

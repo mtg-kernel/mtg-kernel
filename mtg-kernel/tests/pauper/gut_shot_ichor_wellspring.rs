@@ -69,7 +69,7 @@ fn resolve_stack(state: &mut GameState) {
             return;
         }
         match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving stack: {other:?}"),
         }
     }
@@ -112,12 +112,12 @@ fn gut_shot_pays_two_life_without_red_and_deals_one_damage() {
             ..
         } if castable_spells.contains(&gut_shot)
     ));
-    engine::step(&mut state, Action::CastSpell(gut_shot)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(gut_shot)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { spell, .. } if spell == gut_shot
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -138,8 +138,8 @@ fn gut_shot_prefers_red_mana_and_cannot_pay_life_it_does_not_have() {
     let mut red = ready_state();
     red.players[PlayerId::P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
     let gut_shot = put_object(&mut red, PlayerId::P0, "Gut Shot", Zone::Hand);
-    engine::step(&mut red, Action::CastSpell(gut_shot)).unwrap();
-    engine::step(&mut red, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
+    crate::issue_v1::step(&mut red, Action::CastSpell(gut_shot)).unwrap();
+    crate::issue_v1::step(&mut red, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut red),
         Decision::CastSpellOrPass { .. }

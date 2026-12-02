@@ -111,7 +111,8 @@ fn next(state: &mut GameState) -> Decision {
 fn act(state: &mut GameState, action: Action) {
     // The answer replies to the decision the driver issues for this world.
     let _ = engine::advance_until_decision(state);
-    engine::step(state, action.clone()).unwrap_or_else(|error| panic!("{action:?}: {error}"));
+    crate::issue_v1::step(state, action.clone())
+        .unwrap_or_else(|error| panic!("{action:?}: {error}"));
 }
 
 /// Passes priority and orders triggers until the stack and pending triggers
@@ -189,7 +190,7 @@ fn declaration(forests: usize, creatures: &[&str], archons: usize) -> (GameState
 /// `attackers` declared on a copy of `state`, or the engine's refusal.
 fn declare(state: &GameState, attackers: &[ObjectId]) -> Result<GameState, String> {
     let mut declared = state.clone();
-    engine::step(&mut declared, Action::DeclareAttackers(attackers.to_vec()))?;
+    crate::issue_v1::step(&mut declared, Action::DeclareAttackers(attackers.to_vec()))?;
     Ok(declared)
 }
 

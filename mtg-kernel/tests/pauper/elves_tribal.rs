@@ -88,7 +88,7 @@ fn resolve_current_stack(state: &mut GameState) {
         let decision = engine::advance_until_decision(state);
         match decision {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving stack: {other:?}"),
         }
     }
@@ -102,7 +102,7 @@ fn next_effect_target_choice(state: &mut GameState, source: ObjectId) -> Decisio
             choice @ Decision::ChooseEffectTargets { source: actual, .. } if actual == source => {
                 return choice
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before effect choice: {other:?}"),
         }
     }
@@ -217,7 +217,7 @@ fn priest_counts_every_elf_on_both_battlefields_and_obeys_tap_sickness() {
 
     assert!(engine::step(&mut state, Action::ActivateManaAbility(priest)).is_err());
     state.objects.get_mut(priest).summoning_sick = false;
-    engine::step(&mut state, Action::ActivateManaAbility(priest)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(priest)).unwrap();
     assert!(state.objects.get(priest).tapped);
     assert_eq!(state.players[0].mana_pool[ManaColor::G.pool_index()], 3);
     assert!(engine::step(&mut state, Action::ActivateManaAbility(priest)).is_err());
@@ -276,13 +276,13 @@ fn quirion_uses_generic_filtered_return_cost_owner_hand_and_once_each_turn() {
         false,
     );
 
-    engine::step(&mut state, Action::ActivateAbility(ranger, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(ranger, 0)).unwrap();
     let Decision::ChooseTargets { legal_targets, .. } = engine::advance_until_decision(&mut state)
     else {
         panic!("Quirion Ranger should choose a creature target");
     };
     assert!(legal_targets.contains(&Target::Object(target)));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
 
     let cost_decision = engine::advance_until_decision(&mut state);
     let Decision::ChooseCostTargets {
@@ -313,7 +313,7 @@ fn quirion_uses_generic_filtered_return_cost_owner_hand_and_once_each_turn() {
     )));
 
     let before_choice_hash = state.diagnostic_state_hash();
-    engine::step(&mut state, Action::ChooseCostTarget(borrowed_forest)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(borrowed_forest)).unwrap();
     assert_ne!(state.diagnostic_state_hash(), before_choice_hash);
     let encoded = serde_json::to_string(&state).unwrap();
     assert!(encoded.contains("object_cost_chosen"));
@@ -370,13 +370,13 @@ fn timberwatch_samples_all_elves_at_resolution_and_binds_target_incarnation() {
         false,
     );
 
-    engine::step(&mut state, Action::ActivateAbility(timberwatch, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(timberwatch, 0)).unwrap();
     let Decision::ChooseTargets { legal_targets, .. } = engine::advance_until_decision(&mut state)
     else {
         panic!("Timberwatch should choose a creature target");
     };
     assert!(legal_targets.contains(&Target::Object(target)));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert!(state.objects.get(timberwatch).tapped);
 
@@ -452,7 +452,7 @@ fn wellwisher_counts_at_resolution_including_itself_and_opposing_elves() {
     );
     let life = state.players[0].life;
 
-    engine::step(&mut state, Action::ActivateAbility(wellwisher, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(wellwisher, 0)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert!(state.objects.get(wellwisher).tapped);
     event::propose_and_commit(
@@ -507,7 +507,7 @@ fn ready_lead() -> (GameState, ObjectId, Vec<ObjectId>) {
 #[test]
 fn lead_private_subset_public_reveal_bottom_order_and_rl_projection_are_exact() {
     let (mut state, lead, library) = ready_lead();
-    engine::step(&mut state, Action::CastSpell(lead)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(lead)).unwrap();
     let subset = next_effect_target_choice(&mut state, lead);
     assert!(matches!(
         subset,
@@ -567,7 +567,7 @@ fn lead_private_subset_public_reveal_bottom_order_and_rl_projection_are_exact() 
     .is_err());
     assert_eq!(state, unchanged);
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[2])),
     )
@@ -577,7 +577,7 @@ fn lead_private_subset_public_reveal_bottom_order_and_rl_projection_are_exact() 
         serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
     assert_eq!(round_trip, state);
     assert_eq!(round_trip.diagnostic_state_hash(), selected_hash);
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
 
     let order = engine::advance_until_decision(&mut state);
     assert!(matches!(
@@ -615,7 +615,7 @@ fn lead_private_subset_public_reveal_bottom_order_and_rl_projection_are_exact() 
     ));
 
     for object in [library[4], library[3], library[1]] {
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(object)),
         )
@@ -638,16 +638,16 @@ fn lead_private_subset_public_reveal_bottom_order_and_rl_projection_are_exact() 
 #[test]
 fn lead_pending_selection_and_order_are_hash_sensitive() {
     let (mut state, lead, library) = ready_lead();
-    engine::step(&mut state, Action::CastSpell(lead)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(lead)).unwrap();
     let _ = next_effect_target_choice(&mut state, lead);
     let initial_hash = state.diagnostic_state_hash();
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[0])),
     )
     .unwrap();
     assert_ne!(state.diagnostic_state_hash(), initial_hash);
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     let answered_hash = state.diagnostic_state_hash();
     let _ = engine::advance_until_decision(&mut state);
     assert_ne!(state.diagnostic_state_hash(), answered_hash);

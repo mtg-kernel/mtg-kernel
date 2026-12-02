@@ -68,12 +68,12 @@ fn put_lands(state: &mut GameState, player: PlayerId, name: &str, count: usize) 
 }
 
 fn cast_at(state: &mut GameState, spell: ObjectId, target: Target) {
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::ChooseTargets { spell: source, .. } if source == spell
     ));
-    engine::step(state, Action::ChooseTarget(target)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(target)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass { .. }
@@ -85,7 +85,7 @@ fn pass_until_choice_or_empty(state: &mut GameState) -> Decision {
         let decision = engine::advance_until_decision(state);
         match decision {
             Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                engine::step(state, Action::Pass).unwrap();
+                crate::issue_v1::step(state, Action::Pass).unwrap();
             }
             other => return other,
         }
@@ -148,7 +148,7 @@ fn reducer_counts_only_the_casters_instant_and_sorcery_cards() {
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&terror)
         ));
-        engine::step(&mut state, Action::CastSpell(terror)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(terror)).unwrap();
         let _ = engine::advance_until_decision(&mut state);
         assert_eq!(
             islands
@@ -174,7 +174,7 @@ fn definition_preflight_and_resolved_permanent_are_exact() {
     for _ in 0..6 {
         put_object(&mut state, PlayerId::P0, "Preordain", Zone::Graveyard);
     }
-    engine::step(&mut state, Action::CastSpell(terror)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(terror)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     let _ = pass_until_choice_or_empty(&mut state);
     assert_eq!(state.objects.get(terror).zone, Zone::Battlefield);
@@ -252,12 +252,12 @@ fn payable_ward_projects_pay_cost_and_decline_or_payment_are_snapshot_stable() {
     ));
 
     let snapshot = state.snapshot();
-    engine::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
 
     state.restore(&snapshot);
-    engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(state.objects.get(bolt).zone, Zone::Stack);
     assert_eq!(
@@ -275,7 +275,7 @@ fn ward_payment_uses_floating_mana_before_tapping_one_remaining_land() {
     let (mut state, _, bolt, lands) = setup_bolt_targeting_terror(2);
     state.players[1].mana_pool[ManaColor::U.pool_index()] = 1;
     let _ = reach_ward_boolean(&mut state);
-    engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
 
     assert_eq!(state.players[1].mana_pool[ManaColor::U.pool_index()], 0);
@@ -326,20 +326,20 @@ fn retargeted_chain_lightning_copy_triggers_ward_and_only_the_copy_ceases() {
             ..
         }
     ));
-    engine::step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     let copy = state
         .engine
         .pending_spell_copy
         .as_ref()
         .and_then(|pending| pending.copy_source)
         .expect("copy exists after payment");
-    engine::step(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellCopyRetarget(true)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { spell, .. } if spell == copy
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
     assert_eq!(state.objects.get(chain).zone, Zone::Graveyard);
     assert!(state
         .stack
@@ -347,7 +347,7 @@ fn retargeted_chain_lightning_copy_triggers_ward_and_only_the_copy_ceases() {
         .any(|item| item.source == copy && item.is_copy));
 
     let _ = reach_ward_boolean(&mut state);
-    engine::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(false)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert!(state.stack.is_empty());
     assert_eq!(state.objects.get(chain).zone, Zone::Graveyard);

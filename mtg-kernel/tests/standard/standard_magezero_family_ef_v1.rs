@@ -253,7 +253,7 @@ fn next(state: &mut GameState) -> Decision {
 }
 
 fn act(state: &mut GameState, action: Action) {
-    engine::step(state, action.clone()).unwrap_or_else(|err| panic!("{action:?}: {err}"));
+    crate::issue_v1::step(state, action.clone()).unwrap_or_else(|err| panic!("{action:?}: {err}"));
 }
 
 /// Passes priority until the stack is empty and the active player has

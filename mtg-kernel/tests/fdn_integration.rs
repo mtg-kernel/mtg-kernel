@@ -1,5 +1,8 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+#[path = "common/issue_v1.rs"]
+mod issue_v1;
+
 #[cfg(feature = "limited-fdn-fixtures")]
 mod fixture_turn_v1 {
     include!("common/fixture_turn_v1.rs");

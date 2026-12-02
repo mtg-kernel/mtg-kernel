@@ -69,7 +69,7 @@ where
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!(
                 "unexpected decision during bounded resolution: {other:?}; stack={:?}; objects={:?}",
                 state.stack,
@@ -168,7 +168,7 @@ fn cabin_counts_other_forests_and_rechecks_the_condition_at_resolution() {
         put_object(&mut short, PlayerId::P0, "Forest", Zone::Battlefield);
     }
     let short_cabin = put_object(&mut short, PlayerId::P0, "Gingerbread Cabin", Zone::Hand);
-    engine::step(&mut short, Action::PlayLand(short_cabin)).unwrap();
+    crate::issue_v1::step(&mut short, Action::PlayLand(short_cabin)).unwrap();
     assert!(short.objects.get(short_cabin).tapped);
     assert!(short.engine.pending_triggers.is_empty());
     assert_eq!(
@@ -192,7 +192,7 @@ fn cabin_counts_other_forests_and_rechecks_the_condition_at_resolution() {
         "Gingerbread Cabin",
         Zone::Hand,
     );
-    engine::step(&mut lost_condition, Action::PlayLand(conditional_cabin)).unwrap();
+    crate::issue_v1::step(&mut lost_condition, Action::PlayLand(conditional_cabin)).unwrap();
     assert_eq!(lost_condition.engine.pending_triggers.len(), 1);
     assert!(matches!(
         engine::advance_until_decision(&mut lost_condition),
@@ -214,7 +214,7 @@ fn cabin_counts_other_forests_and_rechecks_the_condition_at_resolution() {
         put_object(&mut exact, PlayerId::P0, "Forest", Zone::Battlefield);
     }
     let cabin = put_object(&mut exact, PlayerId::P0, "Gingerbread Cabin", Zone::Hand);
-    engine::step(&mut exact, Action::PlayLand(cabin)).unwrap();
+    crate::issue_v1::step(&mut exact, Action::PlayLand(cabin)).unwrap();
     assert!(!exact.objects.get(cabin).tapped);
     assert_eq!(exact.engine.pending_triggers.len(), 1);
     let decision = pass_until(&mut exact, |state, _| {
@@ -229,7 +229,7 @@ fn cabin_counts_other_forests_and_rechecks_the_condition_at_resolution() {
             if source.arena_id == cabin.0
     )));
 
-    engine::step(&mut exact, Action::ActivateManaAbility(cabin)).unwrap();
+    crate::issue_v1::step(&mut exact, Action::ActivateManaAbility(cabin)).unwrap();
     assert!(exact.objects.get(cabin).tapped);
     assert_eq!(exact.players[0].mana_pool[ManaColor::G.pool_index()], 1);
 
@@ -245,7 +245,7 @@ fn chrysalis_cast_trigger_precedes_the_spell_and_creates_two_spawn() {
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 3;
     let chrysalis = put_object(&mut state, PlayerId::P0, "Writhing Chrysalis", Zone::Hand);
 
-    engine::step(&mut state, Action::CastSpell(chrysalis)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(chrysalis)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -261,12 +261,12 @@ fn chrysalis_cast_trigger_precedes_the_spell_and_creates_two_spawn() {
 
     let mut tampered = state.clone();
     tampered.stack[1].v4.source_contract = None;
-    engine::step(&mut tampered, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut tampered, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut tampered),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut tampered, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut tampered, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut tampered),
         Decision::Halted { .. }
@@ -312,7 +312,7 @@ fn spawn_mana_sacrifice_uses_lki_projects_to_rl_and_grows_chrysalis() {
             if source.arena_id == spawn.0
     )));
 
-    engine::step(&mut state, Action::ActivateManaAbility(spawn)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(spawn)).unwrap();
     assert_eq!(state.players[0].mana_pool[ManaColor::C.pool_index()], 1);
     assert_eq!(state.objects.get(spawn).zone, Zone::Graveyard);
 
@@ -383,7 +383,7 @@ fn chrysalis_trigger_rejects_wrong_controller_and_stale_source_incarnation() {
         "Eldrazi Spawn Token",
         Zone::Battlefield,
     );
-    engine::step(&mut stale, Action::ActivateManaAbility(spawn)).unwrap();
+    crate::issue_v1::step(&mut stale, Action::ActivateManaAbility(spawn)).unwrap();
     let decision = engine::advance_until_decision(&mut stale);
     assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
     assert_eq!(stale.stack.len(), 1, "the bound growth trigger is on stack");

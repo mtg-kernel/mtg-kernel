@@ -93,15 +93,15 @@ fn pass_until_stack_len(state: &mut GameState, wanted: usize) -> Decision {
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::ChooseEffectTargets { legal_targets, .. } => {
                 let target = *legal_targets
                     .first()
                     .expect("a legal target remains to select");
-                engine::step(state, Action::ChooseEffectTarget(target)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseEffectTarget(target)).unwrap();
             }
             Decision::ChooseEffectBoolean { .. } => {
-                engine::step(state, Action::ChooseEffectBoolean(false)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseEffectBoolean(false)).unwrap();
             }
             Decision::GameOver { .. } | Decision::Halted { .. } => return decision,
             other => panic!("unexpected decision while resolving the stack: {other:?}"),
@@ -120,7 +120,7 @@ fn pass_until_next_decision(state: &mut GameState) -> Decision {
     loop {
         let decision = engine::advance_until_decision(state);
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return other,
         }
     }
@@ -137,7 +137,7 @@ fn pass_until_etb_trigger_is_pending(state: &mut GameState, creature: ObjectId) 
                 if state.objects.get(creature).zone == Zone::Battlefield && state.stack.len() == 1 {
                     return;
                 }
-                engine::step(state, Action::Pass).unwrap();
+                crate::issue_v1::step(state, Action::Pass).unwrap();
             }
             other => panic!("unexpected decision while resolving the ETB: {other:?}"),
         }
@@ -163,7 +163,7 @@ fn kessig_flamebreather_pings_each_opponent_on_noncreature_casts_only() {
     // blue pays its own colored pips and any generic portion.
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 10;
 
-    engine::step(&mut state, Action::CastSpell(ponder)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(ponder)).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(
         state.players[1].life,
@@ -171,7 +171,7 @@ fn kessig_flamebreather_pings_each_opponent_on_noncreature_casts_only() {
         "Ponder is a noncreature spell"
     );
 
-    engine::step(&mut state, Action::CastSpell(miscreant)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(miscreant)).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(
         state.players[1].life,
@@ -179,7 +179,7 @@ fn kessig_flamebreather_pings_each_opponent_on_noncreature_casts_only() {
         "casting a creature spell doesn't trigger Kessig Flamebreather"
     );
 
-    engine::step(&mut state, Action::CastSpell(spellbomb)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spellbomb)).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(
         state.players[1].life,
@@ -206,7 +206,7 @@ fn gixian_infiltrator_grows_when_another_permanent_is_sacrificed() {
     put_object(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
 
-    engine::step(&mut state, Action::ActivateAbility(blood, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(blood, 0)).unwrap();
     pass_until_stack_empty(&mut state);
 
     assert_eq!(state.objects.get(blood).zone, Zone::Graveyard);
@@ -226,7 +226,7 @@ fn gixian_infiltrator_grows_when_another_permanent_is_sacrificed() {
     let offering = put_object(&mut state, PlayerId::P0, "Fanatical Offering", Zone::Hand);
     state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(offering)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(offering)).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(state.objects.get(gixian).zone, Zone::Graveyard);
     assert!(
@@ -253,7 +253,7 @@ fn webweaver_changeling_gains_five_only_with_three_creature_cards_in_graveyard()
     let starting_life = two_cards.players[0].life;
     two_cards.players[0].mana_pool[ManaColor::G.pool_index()] = 2;
     two_cards.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
-    engine::step(&mut two_cards, Action::CastSpell(webweaver)).unwrap();
+    crate::issue_v1::step(&mut two_cards, Action::CastSpell(webweaver)).unwrap();
     pass_until_stack_empty(&mut two_cards);
     assert_eq!(
         two_cards.players[0].life, starting_life,
@@ -280,7 +280,7 @@ fn webweaver_changeling_gains_five_only_with_three_creature_cards_in_graveyard()
     let starting_life = three_cards.players[0].life;
     three_cards.players[0].mana_pool[ManaColor::G.pool_index()] = 2;
     three_cards.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
-    engine::step(&mut three_cards, Action::CastSpell(webweaver)).unwrap();
+    crate::issue_v1::step(&mut three_cards, Action::CastSpell(webweaver)).unwrap();
     pass_until_stack_empty(&mut three_cards);
     assert_eq!(
         three_cards.players[0].life,
@@ -312,7 +312,7 @@ fn webweaver_changeling_gains_five_only_with_three_creature_cards_in_graveyard()
     rechecked.players[0].mana_pool[ManaColor::G.pool_index()] = 2;
     rechecked.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
 
-    engine::step(&mut rechecked, Action::CastSpell(webweaver)).unwrap();
+    crate::issue_v1::step(&mut rechecked, Action::CastSpell(webweaver)).unwrap();
     pass_until_etb_trigger_is_pending(&mut rechecked, webweaver);
     assert_eq!(
         rechecked.stack.last().map(|item| item.source),
@@ -320,9 +320,9 @@ fn webweaver_changeling_gains_five_only_with_three_creature_cards_in_graveyard()
         "Webweaver Changeling's own ETB trigger is on top of the stack"
     );
 
-    engine::step(&mut rechecked, Action::ActivateAbility(relic, 0)).unwrap();
+    crate::issue_v1::step(&mut rechecked, Action::ActivateAbility(relic, 0)).unwrap();
     engine::advance_until_decision(&mut rechecked);
-    engine::step(
+    crate::issue_v1::step(
         &mut rechecked,
         Action::ChooseTarget(Target::Player(PlayerId::P0)),
     )
@@ -338,7 +338,7 @@ fn webweaver_changeling_gains_five_only_with_three_creature_cards_in_graveyard()
         }
         other => panic!("expected ChooseEffectTargets, got {other:?}"),
     };
-    engine::step(&mut rechecked, Action::ChooseEffectTarget(chosen)).unwrap();
+    crate::issue_v1::step(&mut rechecked, Action::ChooseEffectTarget(chosen)).unwrap();
 
     pass_until_stack_empty(&mut rechecked);
     assert_eq!(
@@ -386,7 +386,7 @@ fn glint_hawk_is_sacrificed_unless_an_artifact_is_returned() {
     let mut no_artifact = ready_main1(&["Island"; 8], &["Island"; 8]);
     let hawk = put_object(&mut no_artifact, PlayerId::P0, "Glint Hawk", Zone::Hand);
     no_artifact.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
-    engine::step(&mut no_artifact, Action::CastSpell(hawk)).unwrap();
+    crate::issue_v1::step(&mut no_artifact, Action::CastSpell(hawk)).unwrap();
     pass_until_stack_empty(&mut no_artifact);
     assert_eq!(
         no_artifact.objects.get(hawk).zone,
@@ -404,7 +404,7 @@ fn glint_hawk_is_sacrificed_unless_an_artifact_is_returned() {
         Zone::Battlefield,
     );
     accepted.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
-    engine::step(&mut accepted, Action::CastSpell(hawk)).unwrap();
+    crate::issue_v1::step(&mut accepted, Action::CastSpell(hawk)).unwrap();
     match pass_until_next_decision(&mut accepted) {
         Decision::ChooseOptionalCost {
             player,
@@ -416,7 +416,7 @@ fn glint_hawk_is_sacrificed_unless_an_artifact_is_returned() {
         }
         other => panic!("expected ChooseOptionalCost, got {other:?}"),
     }
-    engine::step(
+    crate::issue_v1::step(
         &mut accepted,
         Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
     )
@@ -442,9 +442,9 @@ fn glint_hawk_is_sacrificed_unless_an_artifact_is_returned() {
         Zone::Battlefield,
     );
     declined.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
-    engine::step(&mut declined, Action::CastSpell(hawk)).unwrap();
+    crate::issue_v1::step(&mut declined, Action::CastSpell(hawk)).unwrap();
     pass_until_next_decision(&mut declined);
-    engine::step(
+    crate::issue_v1::step(
         &mut declined,
         Action::ChooseOptionalCost(OptionalCostChoice::Decline),
     )

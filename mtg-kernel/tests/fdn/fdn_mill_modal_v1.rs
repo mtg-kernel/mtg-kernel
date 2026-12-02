@@ -58,9 +58,10 @@ fn settle(state: &mut GameState) -> Option<Decision> {
             {
                 return None
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             other => return Some(other),
         }
@@ -74,7 +75,7 @@ fn cast(state: &mut GameState, name: &str) -> ObjectId {
     assert!(
         matches!(next(state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&source))
     );
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(source)).unwrap();
     source
 }
 
@@ -182,7 +183,7 @@ fn ability_removal_turns_off_threshold_then_departure_restores_it() {
     }
     let aura = cast(&mut state, "Witness Protection");
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
     assert!(settle(&mut state).is_none());
     assert_eq!(stats(&state, source), (1, 1));
     assert!(!engine::has_effective_keyword(
@@ -217,7 +218,8 @@ fn mill_three_pauses_privately_and_restores_exactly() {
         serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
     for game in [&mut state, &mut restored] {
         for &object in &prefix[..2] {
-            engine::step(game, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
+            crate::issue_v1::step(game, Action::ChooseEffectTarget(Target::Object(object)))
+                .unwrap();
         }
         assert!(settle(game).is_none());
         assert_eq!(game.players[0].graveyard.len(), 7);
@@ -257,10 +259,10 @@ fn mode_is_chosen_before_targets_and_pending_mode_roundtrips() {
         let mut restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         for game in [&mut state, &mut restored] {
-            engine::step(game, Action::ChooseTriggerMode(mode)).unwrap();
+            crate::issue_v1::step(game, Action::ChooseTriggerMode(mode)).unwrap();
             if mode == 0 {
                 assert!(matches!(next(game), Decision::ChooseTargets { .. }));
-                engine::step(game, Action::ChooseTarget(Target::Object(source))).unwrap();
+                crate::issue_v1::step(game, Action::ChooseTarget(Target::Object(source))).unwrap();
             }
             assert!(settle(game).is_none());
             assert_eq!(
@@ -293,10 +295,10 @@ fn counter_mode_rejects_opponent_and_stale_target() {
         settle(&mut state),
         Some(Decision::ChooseTriggerMode { .. })
     ));
-    engine::step(&mut state, Action::ChooseTriggerMode(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTriggerMode(0)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
     assert!(engine::step(&mut state, Action::ChooseTarget(Target::Object(other))).is_err());
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(own))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(own))).unwrap();
     // Put the selected trigger onto the stack before the target blinks.
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
     event::propose_and_commit(&mut state, ProposedEvent::zone_change(own, Zone::Exile));

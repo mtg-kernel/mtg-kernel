@@ -79,7 +79,7 @@ fn settle(state: &mut GameState) -> Decision {
         let decision = next(state);
         match decision {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return decision,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return other,
         }
     }
@@ -99,10 +99,10 @@ fn settle_to_priority(state: &mut GameState) {
 /// still waits for more.
 fn pick(state: &mut GameState, picks: &[ObjectId]) {
     for &card in picks {
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
     }
     if matches!(next(state), Decision::ChooseEffectTargets { .. }) {
-        engine::step(state, Action::FinishEffectSelection).unwrap();
+        crate::issue_v1::step(state, Action::FinishEffectSelection).unwrap();
     }
 }
 
@@ -190,7 +190,7 @@ fn cast_campus_guide(state: &mut GameState) -> ObjectId {
     let guide = put(state, PlayerId::P0, "Campus Guide", Zone::Hand);
     mana(state, PlayerId::P0, ManaColor::C, 2);
     next(state);
-    engine::step(state, Action::CastSpell(guide)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(guide)).unwrap();
     guide
 }
 
@@ -206,7 +206,7 @@ fn campus_guide_puts_a_revealed_basic_land_on_top_after_shuffling() {
     assert!(
         matches!(settle(&mut state),Decision::ChooseEffectOption { source, option_count:2, .. } if source==guide)
     );
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     let legal = expect_search(&mut state, 1);
     assert_eq!(legal.len(), 4);
     assert!(!legal.contains(&Target::Object(hart)));
@@ -238,7 +238,7 @@ fn campus_guide_may_decline_the_search() {
     let library = state.players[0].library.clone();
     let rng = state.legacy_rng().copied();
     let knowledge = state.library_knowledge.clone();
-    engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
     settle_to_priority(&mut state);
     assert_eq!(state.objects.get(guide).zone, Zone::Battlefield);
     assert_eq!(state.players[0].library, library);
@@ -260,11 +260,11 @@ fn campus_guide_accepting_then_failing_to_find_still_shuffles() {
     assert!(
         matches!(settle(&mut state),Decision::ChooseEffectOption { source, option_count:2,..} if source==guide)
     );
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     expect_search(&mut state, 1);
     let rng = state.legacy_rng().copied();
     let hand = state.players[0].hand.clone();
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     settle_to_priority(&mut state);
     assert_ne!(
         state.legacy_rng().copied(),
@@ -285,7 +285,7 @@ fn activate_hart(state: &mut GameState) -> ObjectId {
     );
     mana(state, PlayerId::P0, ManaColor::C, 3);
     next(state);
-    engine::step(state, Action::ActivateAbility(hart, 0)).unwrap();
+    crate::issue_v1::step(state, Action::ActivateAbility(hart, 0)).unwrap();
     hart
 }
 
@@ -336,10 +336,10 @@ fn cast_grow(generic: u8, kick: bool, expected_max: u16) -> (GameState, Vec<Obje
     mana(&mut state, PlayerId::P0, ManaColor::G, 1);
     mana(&mut state, PlayerId::P0, ManaColor::C, generic);
     next(&mut state);
-    engine::step(&mut state, Action::CastSpell(grow)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(grow)).unwrap();
     if let Decision::ChooseKicker { player, spell } = next(&mut state) {
         assert_eq!((player, spell), (PlayerId::P0, grow));
-        engine::step(&mut state, Action::ChooseKicker(kick)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseKicker(kick)).unwrap();
     }
     assert_eq!(expect_search(&mut state, expected_max).len(), 3);
     pick(&mut state, &lands[..expected_max as usize]);
@@ -393,7 +393,7 @@ fn revenge_of_the_rats_makes_tapped_rats_per_creature_card_then_flashes_back() {
     mana(&mut state, PlayerId::P0, ManaColor::B, 2);
     mana(&mut state, PlayerId::P0, ManaColor::C, 2);
     next(&mut state);
-    engine::step(&mut state, Action::CastSpell(revenge)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(revenge)).unwrap();
     settle_to_priority(&mut state);
     assert_eq!(state.objects.get(revenge).zone, Zone::Graveyard);
     let first = rats(&state);
@@ -406,7 +406,7 @@ fn revenge_of_the_rats_makes_tapped_rats_per_creature_card_then_flashes_back() {
     mana(&mut state, PlayerId::P0, ManaColor::B, 2);
     mana(&mut state, PlayerId::P0, ManaColor::C, 2);
     next(&mut state);
-    engine::step(&mut state, Action::CastSpell(revenge)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(revenge)).unwrap();
     assert!(state.stack.last().unwrap().is_flashback);
     settle_to_priority(&mut state);
     assert_eq!(state.objects.get(revenge).zone, Zone::Exile);
@@ -426,7 +426,7 @@ fn revenge_of_the_rats_makes_nothing_with_no_creature_cards() {
     mana(&mut state, PlayerId::P0, ManaColor::B, 2);
     mana(&mut state, PlayerId::P0, ManaColor::C, 2);
     next(&mut state);
-    engine::step(&mut state, Action::CastSpell(revenge)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(revenge)).unwrap();
     settle_to_priority(&mut state);
     assert!(rats(&state).is_empty());
 }

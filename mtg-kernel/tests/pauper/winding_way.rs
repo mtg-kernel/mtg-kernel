@@ -83,7 +83,7 @@ fn advance_to_choice(state: &mut GameState, winding: ObjectId) -> Decision {
                 source,
                 option_count: 2,
             } if source == winding => return decision,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before Winding Way choice: {other:?}"),
         }
     }
@@ -91,14 +91,14 @@ fn advance_to_choice(state: &mut GameState, winding: ObjectId) -> Decision {
 }
 
 fn choose_and_finish(state: &mut GameState, option: u16, graveyard_order: &[ObjectId]) {
-    engine::step(state, Action::ChooseEffectOption(option)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseEffectOption(option)).unwrap();
     for &object in graveyard_order {
         let decision = engine::advance_until_decision(state);
         let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
             panic!("expected graveyard-order choice, got {decision:?}");
         };
         assert!(legal_targets.contains(&Target::Object(object)));
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
     }
     let finished = engine::advance_until_decision(state);
     assert!(matches!(finished, Decision::CastSpellOrPass { .. }));
@@ -138,7 +138,7 @@ fn choice_actions(state: &GameState, decision: &Decision) -> Vec<(u16, String)> 
 #[test]
 fn winding_way_choice_is_mid_resolution_private_then_public_and_deterministic() {
     let (mut state, winding, library) = ready_winding_way();
-    engine::step(&mut state, Action::CastSpell(winding)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(winding)).unwrap();
     let decision = advance_to_choice(&mut state, winding);
 
     assert_eq!(
@@ -193,7 +193,7 @@ fn winding_way_choice_is_mid_resolution_private_then_public_and_deterministic() 
     let restored_option_decision = engine::advance_until_decision(&mut state);
     assert_eq!(choice_actions(&state, &restored_option_decision), actions);
 
-    engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
     let order_decision = engine::advance_until_decision(&mut state);
     assert!(matches!(
         order_decision,
@@ -281,7 +281,7 @@ fn winding_way_choice_is_mid_resolution_private_then_public_and_deterministic() 
 
     let order_snapshot = state.snapshot();
     let order_hash = state.state_hash();
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[2])),
     )
@@ -324,7 +324,7 @@ fn winding_way_choice_is_mid_resolution_private_then_public_and_deterministic() 
     assert_eq!(state.state_hash(), order_hash);
     let restored_decision = engine::advance_until_decision(&mut state);
     assert_eq!(target_actions(&state, &restored_decision), order_actions);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[2])),
     )
@@ -351,9 +351,9 @@ fn winding_way_choice_is_mid_resolution_private_then_public_and_deterministic() 
 #[test]
 fn winding_way_land_branch_keeps_land_and_mills_everything_else_in_order() {
     let (mut state, winding, library) = ready_winding_way();
-    engine::step(&mut state, Action::CastSpell(winding)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(winding)).unwrap();
     advance_to_choice(&mut state, winding);
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     let first_order = engine::advance_until_decision(&mut state);
     let first_actions = target_actions(&state, &first_order);
     assert_eq!(
@@ -366,7 +366,7 @@ fn winding_way_land_branch_keeps_land_and_mills_everything_else_in_order() {
     );
     let initial_order_snapshot = state.snapshot();
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[0])),
     )
@@ -404,7 +404,7 @@ fn winding_way_land_branch_keeps_land_and_mills_everything_else_in_order() {
     }
 
     let second_snapshot = state.snapshot();
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[3])),
     )
@@ -434,7 +434,7 @@ fn winding_way_land_branch_keeps_land_and_mills_everything_else_in_order() {
     let first_result = state.clone();
     state.restore(&second_snapshot);
     assert_eq!(target_actions(&state, &second_order), second_actions);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[3])),
     )
@@ -444,13 +444,13 @@ fn winding_way_land_branch_keeps_land_and_mills_everything_else_in_order() {
 
     state.restore(&initial_order_snapshot);
     assert_eq!(target_actions(&state, &first_order), first_actions);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[3])),
     )
     .unwrap();
     engine::advance_until_decision(&mut state);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[2])),
     )
@@ -477,9 +477,9 @@ fn winding_way_three_card_graveyard_order_covers_all_six_permutations() {
     for permutation in permutations {
         let (mut state, winding, library) = ready_winding_way();
         let remainder = [library[0], library[2], library[3]];
-        engine::step(&mut state, Action::CastSpell(winding)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(winding)).unwrap();
         advance_to_choice(&mut state, winding);
-        engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
 
         for (pick_number, &index) in permutation[..2].iter().enumerate() {
             let decision = engine::advance_until_decision(&mut state);
@@ -504,7 +504,7 @@ fn winding_way_three_card_graveyard_order_covers_all_six_permutations() {
                         ActionSemanticV1::FinishEffectSelection { .. }
                     ))
             );
-            engine::step(
+            crate::issue_v1::step(
                 &mut state,
                 Action::ChooseEffectTarget(Target::Object(object)),
             )
@@ -535,9 +535,9 @@ fn winding_way_three_card_graveyard_order_covers_all_six_permutations() {
 #[test]
 fn winding_way_stale_library_incarnation_fails_closed() {
     let (mut state, winding, library) = ready_winding_way();
-    engine::step(&mut state, Action::CastSpell(winding)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(winding)).unwrap();
     advance_to_choice(&mut state, winding);
-    engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseEffectTargets { .. }
@@ -593,7 +593,7 @@ fn winding_way_matches_checked_in_xmage_top_four_golden_with_registered_cards() 
         "Counterspell",
         "Lightning Bolt",
     ]);
-    engine::step(&mut state, Action::CastSpell(winding)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(winding)).unwrap();
     let decision = advance_to_choice(&mut state, winding);
     assert_eq!(
         choice_actions(&state, &decision)
@@ -652,7 +652,7 @@ fn winding_way_skips_graveyard_order_when_zero_or_one_card_moves_there() {
         ),
     ] {
         let (mut state, winding, _) = ready_winding_way_with_library(&library_names);
-        engine::step(&mut state, Action::CastSpell(winding)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(winding)).unwrap();
         advance_to_choice(&mut state, winding);
         choose_and_finish(&mut state, 0, &[]);
         assert_eq!(

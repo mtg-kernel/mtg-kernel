@@ -1892,9 +1892,15 @@ fn retrace_force_of_negation_rechecks_its_turn_condition_after_restore() {
                         pending.sacrifice_chosen.push(pitch);
                     }
                     let before = forged.clone();
-                    assert_eq!(
-                        engine::step(&mut forged, action).unwrap_err(),
-                        "compound cast no longer meets its alternative cost condition"
+                    // The altered checkpoint is refused with the world unchanged:
+                    // by the native cost check, or first by admission, since the
+                    // driver does not issue this altered world's decision.
+                    let refusal = engine::step(&mut forged, action).unwrap_err();
+                    assert!(
+                        refusal == "compound cast no longer meets its alternative cost condition"
+                            || refusal
+                                .starts_with("the world is not at the decision its driver issues"),
+                        "{refusal}"
                     );
                     assert_eq!(forged, before);
                 }

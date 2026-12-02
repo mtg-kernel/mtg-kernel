@@ -79,7 +79,7 @@ fn resolve_spell(state: &mut GameState, spell: ObjectId) {
             return;
         }
         match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving permanent: {other:?}"),
         }
     }
@@ -152,7 +152,7 @@ fn mana_elves_cast_normally_and_tap_only_after_summoning_sickness_ends() {
     let mut cast_state = ready_main1();
     let mystic = put_object(&mut cast_state, "Elvish Mystic", Zone::Hand, false, false);
     cast_state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
-    engine::step(&mut cast_state, Action::CastSpell(mystic)).unwrap();
+    crate::issue_v1::step(&mut cast_state, Action::CastSpell(mystic)).unwrap();
     resolve_spell(&mut cast_state, mystic);
     assert_eq!(cast_state.objects.get(mystic).zone, Zone::Battlefield);
     assert!(cast_state.objects.get(mystic).summoning_sick);
@@ -176,7 +176,7 @@ fn mana_elves_cast_normally_and_tap_only_after_summoning_sickness_ends() {
                 ..
             }
         ));
-        engine::step(&mut state, Action::ActivateManaAbility(elf)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ActivateManaAbility(elf)).unwrap();
         assert!(state.objects.get(elf).tapped, "{name}");
         assert_eq!(state.players[0].mana_pool[ManaColor::G.pool_index()], 1);
         assert!(engine::step(&mut state, Action::ActivateManaAbility(elf)).is_err());
@@ -191,12 +191,12 @@ fn artifact_lands_play_untapped_and_ignore_creature_summoning_sickness() {
     ] {
         let mut state = ready_main1();
         let land = put_object(&mut state, name, Zone::Hand, false, false);
-        engine::step(&mut state, Action::PlayLand(land)).unwrap();
+        crate::issue_v1::step(&mut state, Action::PlayLand(land)).unwrap();
         assert_eq!(state.objects.get(land).zone, Zone::Battlefield, "{name}");
         assert!(!state.objects.get(land).tapped, "{name}");
         assert!(state.objects.get(land).summoning_sick, "{name}");
         assert_eq!(mana_candidates(&state, land).len(), 1, "{name}");
-        engine::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
         assert!(state.objects.get(land).tapped, "{name}");
         assert_eq!(state.players[0].mana_pool[color.pool_index()], 1, "{name}");
     }
@@ -212,7 +212,7 @@ fn bridges_enter_tapped_and_expose_two_distinct_one_mana_actions() {
     ] {
         let mut state = ready_main1();
         let bridge = put_object(&mut state, name, Zone::Hand, false, false);
-        engine::step(&mut state, Action::PlayLand(bridge)).unwrap();
+        crate::issue_v1::step(&mut state, Action::PlayLand(bridge)).unwrap();
         assert!(state.objects.get(bridge).tapped, "{name}");
         assert!(mana_candidates(&state, bridge).is_empty(), "{name}");
 
@@ -247,7 +247,7 @@ fn bridges_enter_tapped_and_expose_two_distinct_one_mana_actions() {
             let SurfaceAction::Action(action) = candidate.surface_action else {
                 panic!("mana activation is a direct engine action")
             };
-            engine::step(&mut branch, action).unwrap();
+            crate::issue_v1::step(&mut branch, action).unwrap();
             assert!(branch.objects.get(bridge).tapped, "{name}");
             assert_eq!(
                 branch.players[0].mana_pool[chosen.pool_index()],
@@ -376,11 +376,11 @@ fn effective_haste_enables_sick_mana_source_and_restore_preserves_both_payment_p
             .iter()
             .any(|source| source.id == elf));
         let mut explicit = current.clone();
-        engine::step(&mut explicit, Action::ActivateManaAbility(elf)).unwrap();
+        crate::issue_v1::step(&mut explicit, Action::ActivateManaAbility(elf)).unwrap();
         assert!(explicit.objects.get(elf).tapped);
         assert_eq!(explicit.players[0].mana_pool[ManaColor::G.pool_index()], 1);
         let spell = put_object(current, "Elvish Mystic", Zone::Hand, false, false);
-        engine::step(current, Action::CastSpell(spell)).unwrap();
+        crate::issue_v1::step(current, Action::CastSpell(spell)).unwrap();
         resolve_spell(current, spell);
         assert!(current.objects.get(elf).tapped);
         assert_eq!(current.players[0].mana_pool, [0; 6]);

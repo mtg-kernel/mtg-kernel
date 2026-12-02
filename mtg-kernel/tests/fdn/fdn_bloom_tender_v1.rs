@@ -67,14 +67,14 @@ fn pass(s: &mut GameState, d: Decision) {
         }
         other => panic!("unexpected {other:?}"),
     };
-    engine::step(s, a).unwrap();
+    crate::issue_v1::step(s, a).unwrap();
 }
 fn cast(s: &mut GameState, actor: PlayerId) -> ObjectId {
     let source = put(s, actor, "Bloom Tender", Zone::Hand);
     s.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 1;
     s.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
     next(s);
-    engine::step(s, Action::CastSpell(source)).unwrap();
+    crate::issue_v1::step(s, Action::CastSpell(source)).unwrap();
     next(s);
     assert!(s.stack.iter().any(|item| item.source == source));
     for _ in 0..32 {
@@ -100,7 +100,7 @@ fn mature(s: &mut GameState, source: ObjectId, actor: PlayerId) {
     panic!("next own turn not reached");
 }
 fn activate(s: &mut GameState, source: ObjectId) {
-    engine::step(s, Action::ActivateManaAbility(source)).unwrap();
+    crate::issue_v1::step(s, Action::ActivateManaAbility(source)).unwrap();
 }
 
 #[test]
@@ -235,8 +235,8 @@ fn real_witness_suppression_and_removal_restores_printed_mana_ability() {
         mature(&mut s, source, actor);
         let aura = put(&mut s, actor, "Witness Protection", Zone::Hand);
         s.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
-        engine::step(&mut s, Action::CastSpell(aura)).unwrap();
-        engine::step(
+        crate::issue_v1::step(&mut s, Action::CastSpell(aura)).unwrap();
+        crate::issue_v1::step(
             &mut s,
             Action::ChooseTarget(mtg_kernel::state::Target::Object(source)),
         )

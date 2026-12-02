@@ -86,7 +86,7 @@ fn pass_until_idle(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving to idle: {other:?}"),
         }
     }
@@ -98,7 +98,7 @@ fn advance_to_effect_boolean(state: &mut GameState) -> Decision {
         let decision = engine::advance_until_decision(state);
         match decision {
             boolean @ Decision::ChooseEffectBoolean { .. } => return boolean,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before Boolean prompt: {other:?}"),
         }
     }
@@ -110,7 +110,7 @@ fn advance_to_effect_targets(state: &mut GameState) -> Decision {
         let decision = engine::advance_until_decision(state);
         match decision {
             targets @ Decision::ChooseEffectTargets { .. } => return targets,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before effect targets: {other:?}"),
         }
     }
@@ -239,7 +239,7 @@ fn krark_clan_shaman_filters_artifacts_and_damages_each_nonflier() {
         Zone::Battlefield,
     );
 
-    engine::step(&mut state, Action::ActivateAbility(shaman, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(shaman, 0)).unwrap();
     let decision = engine::advance_until_decision(&mut state);
     let candidates = match decision {
         Decision::ChooseCostTargets {
@@ -254,7 +254,7 @@ fn krark_clan_shaman_filters_artifacts_and_damages_each_nonflier() {
     assert!(!candidates.contains(&mountain));
     assert!(!candidates.contains(&opponent_artifact));
 
-    engine::step(&mut state, Action::ChooseCostTarget(blood)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(blood)).unwrap();
     let bytes = serde_json::to_vec(&state).unwrap();
     let restored: GameState = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(state, restored);
@@ -296,10 +296,10 @@ fn makeshift_munitions_targets_before_payment_and_roundtrips_cost_state() {
     );
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
 
-    engine::step(&mut state, Action::ActivateAbility(munitions, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(munitions, 0)).unwrap();
     let targets = engine::advance_until_decision(&mut state);
     assert!(matches!(targets, Decision::ChooseTargets { .. }));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -334,7 +334,7 @@ fn makeshift_munitions_targets_before_payment_and_roundtrips_cost_state() {
         restored.diagnostic_state_hash()
     );
 
-    engine::step(&mut state, Action::ChooseCostTarget(creature)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(creature)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -359,13 +359,13 @@ fn makeshift_munitions_targets_before_payment_and_roundtrips_cost_state() {
         "Great Furnace",
         Zone::Battlefield,
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut artifact_land_payment,
         Action::ActivateAbility(source, 0),
     )
     .unwrap();
     engine::advance_until_decision(&mut artifact_land_payment);
-    engine::step(
+    crate::issue_v1::step(
         &mut artifact_land_payment,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -409,12 +409,12 @@ fn nihil_spellbomb_trigger_may_pay_black_then_target_graveyard_is_exiled() {
     );
     state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
 
-    engine::step(&mut state, Action::ActivateAbility(spellbomb, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(spellbomb, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -465,7 +465,7 @@ fn nihil_spellbomb_trigger_may_pay_black_then_target_graveyard_is_exiled() {
         restored.diagnostic_state_hash()
     );
 
-    engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
     let accepted_bytes = serde_json::to_vec(&state).unwrap();
     let accepted_restored: GameState = serde_json::from_slice(&accepted_bytes).unwrap();
     assert_eq!(state, accepted_restored);
@@ -522,9 +522,9 @@ fn nihil_spellbomb_trigger_may_pay_black_then_target_graveyard_is_exiled() {
         "Island",
         Zone::Graveyard,
     );
-    engine::step(&mut no_black, Action::ActivateAbility(spellbomb, 0)).unwrap();
+    crate::issue_v1::step(&mut no_black, Action::ActivateAbility(spellbomb, 0)).unwrap();
     engine::advance_until_decision(&mut no_black);
-    engine::step(
+    crate::issue_v1::step(
         &mut no_black,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -537,15 +537,15 @@ fn nihil_spellbomb_trigger_may_pay_black_then_target_graveyard_is_exiled() {
     let spellbomb = put_owned(&mut declined, "Nihil Spellbomb", Zone::Battlefield);
     let undrawn = put_owned(&mut declined, "Mountain", Zone::Library);
     declined.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
-    engine::step(&mut declined, Action::ActivateAbility(spellbomb, 0)).unwrap();
+    crate::issue_v1::step(&mut declined, Action::ActivateAbility(spellbomb, 0)).unwrap();
     engine::advance_until_decision(&mut declined);
-    engine::step(
+    crate::issue_v1::step(
         &mut declined,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
     .unwrap();
     advance_to_effect_boolean(&mut declined);
-    engine::step(&mut declined, Action::ChooseEffectBoolean(false)).unwrap();
+    crate::issue_v1::step(&mut declined, Action::ChooseEffectBoolean(false)).unwrap();
     pass_until_idle(&mut declined);
     assert_eq!(declined.objects.get(undrawn).zone, Zone::Library);
     assert_eq!(declined.players[0].mana_pool[ManaColor::B.pool_index()], 1);
@@ -569,9 +569,9 @@ fn relic_first_ability_uses_target_player_choice_and_second_exiles_everything() 
         "Mountain",
         Zone::Graveyard,
     );
-    engine::step(&mut first_state, Action::ActivateAbility(relic, 0)).unwrap();
+    crate::issue_v1::step(&mut first_state, Action::ActivateAbility(relic, 0)).unwrap();
     engine::advance_until_decision(&mut first_state);
-    engine::step(
+    crate::issue_v1::step(
         &mut first_state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -603,7 +603,7 @@ fn relic_first_ability_uses_target_player_choice_and_second_exiles_everything() 
         first_state.diagnostic_state_hash(),
         restored.diagnostic_state_hash()
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut first_state,
         Action::ChooseEffectTarget(Target::Object(second)),
     )
@@ -661,9 +661,9 @@ fn relic_first_ability_uses_target_player_choice_and_second_exiles_everything() 
         "Island",
         Zone::Graveyard,
     );
-    engine::step(&mut singleton_state, Action::ActivateAbility(relic, 0)).unwrap();
+    crate::issue_v1::step(&mut singleton_state, Action::ActivateAbility(relic, 0)).unwrap();
     engine::advance_until_decision(&mut singleton_state);
-    engine::step(
+    crate::issue_v1::step(
         &mut singleton_state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -683,7 +683,7 @@ fn relic_first_ability_uses_target_player_choice_and_second_exiles_everything() 
         Zone::Graveyard,
     );
     second_state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(&mut second_state, Action::ActivateAbility(relic, 1)).unwrap();
+    crate::issue_v1::step(&mut second_state, Action::ActivateAbility(relic, 1)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut second_state),
         Decision::CastSpellOrPass { .. }

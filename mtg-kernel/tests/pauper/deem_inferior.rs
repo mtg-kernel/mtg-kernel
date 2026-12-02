@@ -77,13 +77,13 @@ fn ready_deem(p1_library: &[&str]) -> (GameState, ObjectId) {
 }
 
 fn cast_and_target(state: &mut GameState, deem: ObjectId, target: ObjectId) {
-    engine::step(state, Action::CastSpell(deem)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(deem)).unwrap();
     let decision = engine::advance_until_decision(state);
     assert!(matches!(
         decision,
         Decision::ChooseTargets { spell, .. } if spell == deem
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     let priority = engine::advance_until_decision(state);
     assert!(matches!(priority, Decision::CastSpellOrPass { .. }));
     assert!(state.engine.pending_cast.is_none());
@@ -98,7 +98,7 @@ fn advance_to_deem_choice(state: &mut GameState, deem: ObjectId) -> Decision {
                 option_count: 2,
                 ..
             } if source == deem => return choice,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before Deem choice: {other:?}"),
         }
     }
@@ -111,7 +111,7 @@ fn pass_until_spell_finishes(state: &mut GameState, spell: ObjectId) {
             return;
         }
         match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving spell: {other:?}"),
         }
     }
@@ -125,7 +125,7 @@ fn assert_tampered_stack_target_halts(state: &mut GameState, spell: ObjectId) {
         .to_string()
         .contains("stack target contract is structurally malformed"));
     let stack_before = state.stack.clone();
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass {
@@ -133,7 +133,7 @@ fn assert_tampered_stack_target_halts(state: &mut GameState, spell: ObjectId) {
             ..
         }
     ));
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::Halted {
@@ -194,7 +194,7 @@ fn target_pool_is_both_battlefields_all_nonlands_and_no_lands() {
     let own_land = put_object(&mut state, PlayerId::P0, "Island", Zone::Battlefield);
     let their_artifact_land =
         put_object(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
-    engine::step(&mut state, Action::CastSpell(deem)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(deem)).unwrap();
     let Decision::ChooseTargets { legal_targets, .. } = engine::advance_until_decision(&mut state)
     else {
         panic!("expected Deem target choice")
@@ -323,12 +323,12 @@ fn live_choice_action_order_and_snapshot_restore_are_deterministic() {
     );
 
     let snapshot = state.snapshot();
-    engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     let expected = state.clone();
     state.restore(&snapshot);
     assert_eq!(advance_to_deem_choice(&mut state, deem), decision);
-    engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(state, expected);
 }
@@ -360,7 +360,7 @@ fn owner_not_controller_chooses_and_both_observers_learn_exact_position() {
             }
         ));
         let history_start = state.engine.event_history.len();
-        engine::step(&mut state, Action::ChooseEffectOption(option)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseEffectOption(option)).unwrap();
         let _ = engine::advance_until_decision(&mut state);
 
         assert_eq!(state.players[1].library[expected_position], target);
@@ -416,7 +416,7 @@ fn public_second_position_preserves_sparse_prior_facts_without_neighbor_leaks() 
     );
     cast_and_target(&mut state, deem, target);
     advance_to_deem_choice(&mut state, deem);
-    engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
     let _ = engine::advance_until_decision(&mut state);
 
     assert_eq!(
@@ -484,7 +484,7 @@ fn token_target_moves_then_ceases_and_synthesizer_leave_trigger_composes() {
     );
     cast_and_target(&mut token_state, token_deem, token);
     advance_to_deem_choice(&mut token_state, token_deem);
-    engine::step(&mut token_state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut token_state, Action::ChooseEffectOption(1)).unwrap();
     let _ = engine::advance_until_decision(&mut token_state);
     assert!(!token_state.players[1].library.contains(&token));
     assert!(!token_state.players[1].battlefield.contains(&token));
@@ -506,7 +506,7 @@ fn token_target_moves_then_ceases_and_synthesizer_leave_trigger_composes() {
     );
     cast_and_target(&mut synth_state, synth_deem, synth);
     advance_to_deem_choice(&mut synth_state, synth_deem);
-    engine::step(&mut synth_state, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut synth_state, Action::ChooseEffectOption(0)).unwrap();
     let _ = engine::advance_until_decision(&mut synth_state);
     assert!(synth_state.stack.iter().any(|item| {
         item.source == synth && item.kind == mtg_kernel::state::StackItemKind::TriggeredAbility
@@ -621,7 +621,7 @@ fn pending_and_answered_choice_tampering_fails_closed_without_moving_a_permanent
     assert_eq!(pending, mutated_before_step);
 
     let (mut redirected, deem, a, b) = pending_deem_with_two_targets();
-    engine::step(&mut redirected, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut redirected, Action::ChooseEffectOption(0)).unwrap();
     let continuation = redirected.engine.pending_effect.as_mut().unwrap();
     let rewrite = |frame: &mut EffectFrame| {
         let EffectFrame::OwnerLibraryPlacement { object, .. } = frame else {
@@ -645,7 +645,7 @@ fn pending_and_answered_choice_tampering_fails_closed_without_moving_a_permanent
     assert!(redirected.players[1].battlefield.contains(&b));
 
     let (mut extra, deem, a, _) = pending_deem_with_two_targets();
-    engine::step(&mut extra, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut extra, Action::ChooseEffectOption(1)).unwrap();
     extra
         .engine
         .pending_effect
@@ -664,7 +664,7 @@ fn pending_and_answered_choice_tampering_fails_closed_without_moving_a_permanent
     assert!(extra.players[1].battlefield.contains(&a));
 
     let (mut answered_injection, deem, a, _) = pending_deem_with_two_targets();
-    engine::step(&mut answered_injection, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut answered_injection, Action::ChooseEffectOption(0)).unwrap();
     let life_before = answered_injection.players[0].life;
     let continuation = answered_injection.engine.pending_effect.as_mut().unwrap();
     continuation.frames.insert(0, injected.clone());
@@ -713,7 +713,7 @@ fn spell_inline_effect_tamper_halts_before_executing_forged_program() {
         amount: 99,
     });
     let life_before = state.players[0].life;
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -721,7 +721,7 @@ fn spell_inline_effect_tamper_halts_before_executing_forged_program() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::Halted {
@@ -770,12 +770,12 @@ fn fireblast_and_lava_dart_require_mountains_controlled_by_the_caster() {
             let a = put_object(&mut state, caster, "Mountain", Zone::Battlefield);
             let b = put_object(&mut state, caster, "Mountain", Zone::Battlefield);
             state.objects.get_mut(a).tapped = true;
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            crate::issue_v1::step(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(
+            crate::issue_v1::step(
                 &mut state,
                 Action::ChooseTarget(Target::Player(caster.opponent())),
             )
@@ -818,7 +818,7 @@ fn fireblast_and_lava_dart_require_mountains_controlled_by_the_caster() {
             let mut restored: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             assert!(engine::step(&mut restored, Action::ChooseCostTarget(island)).is_err());
-            engine::step(&mut restored, Action::ChooseCostTarget(a)).unwrap();
+            crate::issue_v1::step(&mut restored, Action::ChooseCostTarget(a)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut restored),
                 Decision::CastSpellOrPass { .. }
@@ -854,12 +854,12 @@ fn fireblast_target_contract_is_captured_before_its_mountain_sacrifice_cost() {
         Zone::Battlefield,
     );
     let fireblast = put_object(&mut state, PlayerId::P0, "Fireblast", Zone::Hand);
-    engine::step(&mut state, Action::CastSpell(fireblast)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(fireblast)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
     let Decision::ChooseCostTargets {
         cost_kind,
         candidates,
@@ -870,7 +870,7 @@ fn fireblast_target_contract_is_captured_before_its_mountain_sacrifice_cost() {
     };
     assert_eq!(cost_kind, CostKind::SacrificeLands);
     assert!(candidates.contains(&mountain_a) && candidates.contains(&mountain_b));
-    engine::step(&mut state, Action::ChooseCostTarget(mountain_a)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(mountain_a)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -924,7 +924,7 @@ fn leave_trigger_uses_last_known_controller_and_deem_is_not_a_dies_event() {
     );
     cast_and_target(&mut library_state, deem, target);
     advance_to_deem_choice(&mut library_state, deem);
-    engine::step(&mut library_state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut library_state, Action::ChooseEffectOption(1)).unwrap();
     let _ = engine::advance_until_decision(&mut library_state);
     assert!(!library_state.stack.iter().any(|item| item.source == target));
 }
@@ -941,9 +941,9 @@ fn malformed_stack_target_metadata_halts_instead_of_fizzling() {
     cast_and_target(&mut state, deem, target);
     state.stack.last_mut().unwrap().v4.target_contracts.clear();
     let stack_before = state.stack.clone();
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     let _ = engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     let _ = engine::advance_until_decision(&mut state);
     assert_eq!(
         state.engine.halted,
@@ -999,7 +999,7 @@ fn pending_cast_target_spec_tamper_halts_before_targeting_or_payment() {
         "Cryptic Serpent",
         Zone::Battlefield,
     );
-    engine::step(&mut state, Action::CastSpell(deem)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(deem)).unwrap();
     state.engine.pending_cast.as_mut().unwrap().target_spec = TargetSpec::AnyTarget;
     assert!(matches!(
         engine::advance_until_decision(&mut state),

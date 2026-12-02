@@ -1,5 +1,8 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+#[path = "common/issue_v1.rs"]
+mod issue_v1;
+
 #[path = "eternal/card_semantics_e1_cube_v1.rs"]
 mod card_semantics_e1_cube_v1;
 #[path = "eternal/cube_b_census_v1.rs"]
