@@ -410,11 +410,13 @@ impl MetamorphCopyV1 {
                 || self.vial.is_some() && matches!(name, Some("Standstill" | "Aether Vial")))
     }
 
-    pub(crate) fn record_prepared(&mut self, state: &mut GameState) {
+    pub(crate) fn record_prepared(&mut self, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
+        crate::step_bound_v1::crossed_v1(state)?;
         if self.needs_prepared_receipt() {
             self.prepared_at = Some(state.engine.event_history.len());
-            record(state, JournalV1::NoncastCopyPrepared { copy: self.clone() });
+            record_metered(state, JournalV1::NoncastCopyPrepared { copy: self.clone() })?;
         }
+        Ok(())
     }
 
     fn ability_origin_valid(

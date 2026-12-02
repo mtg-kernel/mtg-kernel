@@ -2055,7 +2055,9 @@ fn first_spell_triggers(state: &mut GameState, events: &[CommittedEvent]) -> Vec
             continue;
         }
         if crate::eternal_opening_v1::record_first_spell_processed(state, caster, *spell).is_err() {
-            halt(state, *spell);
+            if !crate::step_bound_v1::work_exceeded_v1(state) {
+                halt(state, *spell);
+            }
             return Vec::new();
         }
         let vintage = vintage_state(state);

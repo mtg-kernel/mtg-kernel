@@ -17920,6 +17920,9 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             Ok(Some(decision)) => return decision,
             Ok(None) => {}
             Err(_) => {
+                if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
+                    return terminal;
+                }
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 continue;

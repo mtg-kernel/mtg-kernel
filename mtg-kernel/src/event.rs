@@ -5450,7 +5450,9 @@ fn commit_with_entry_batch_and_source_color(
             if *object == copy.physical.source && *from == copy.physical.zone)
     });
     if let Some(copy) = metamorph_mage_copy.as_mut() {
-        copy.record_prepared(state);
+        if copy.record_prepared(state).is_err() {
+            return;
+        }
     }
     let entry_history_index = state.engine.event_history.len();
     if let CommittedEvent::Damage { source, target, .. } = &committed {
@@ -6428,7 +6430,7 @@ impl FinalZonePtPlanV1 {
                 // boost by merely writing v4.chosen_color.
                 let mut metamorph_mage_copy = metamorph_mage_copy;
                 if let Some(copy) = metamorph_mage_copy.as_mut() {
-                    copy.record_prepared(scene);
+                    copy.record_prepared(scene).map_err(|_| object)?;
                 }
                 let entry_index = scene.engine.event_history.len();
                 if scene

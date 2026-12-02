@@ -4160,7 +4160,7 @@ mod tests {
     use crate::engine::{advance_until_decision, Action, Decision};
     use crate::state::{Step, Target, Zone};
 
-    fn completed_copy_state(player: PlayerId, donor_name: &str) -> GameState {
+    fn offered_copy_state(player: PlayerId, donor_name: &str) -> (GameState, ObjectId, ObjectId) {
         let cards = ["Reanimate", "Phyrexian Metamorph", donor_name, "Island"]
             .map(|name| card_id_by_name(name).unwrap());
         let mut state = GameState::new_from_libraries(
@@ -4197,12 +4197,6 @@ mod tests {
         let entrant = place("Phyrexian Metamorph", Zone::Graveyard);
         let donor = place(donor_name, Zone::Battlefield);
         state.players[player.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
-        let surface = crate::policy_surface_v5::PolicySurfaceV5::new();
-        let flat = |state: &GameState| {
-            crate::rl::observe_policy_v5_unhashed_for_flat_policy(
-                state, &surface, player, 0, 0, 0, 1,
-            )
-        };
         advance_until_decision(&mut state);
         crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         advance_until_decision(&mut state);
@@ -4211,23 +4205,44 @@ mod tests {
             Action::ChooseTarget(Target::Object(entrant)),
         )
         .unwrap();
-        let mut chose = false;
+        for _ in 0..24 {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseEffectTargets { source, .. } if source == entrant => {
+                    return (state, entrant, donor);
+                }
+                Decision::CastSpellOrPass { .. } => {
+                    crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+                }
+                other => panic!("unexpected copy decision: {other:?}"),
+            }
+        }
+        panic!("missing copy decision")
+    }
+
+    fn completed_copy_state(player: PlayerId, donor_name: &str) -> GameState {
+        let (mut state, entrant, donor) = offered_copy_state(player, donor_name);
+        let surface = crate::policy_surface_v5::PolicySurfaceV5::new();
+        let flat = |state: &GameState| {
+            crate::rl::observe_policy_v5_unhashed_for_flat_policy(
+                state, &surface, player, 0, 0, 0, 1,
+            )
+        };
+        assert!(flat(&state).is_err());
+        crate::engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(donor)),
+        )
+        .unwrap();
         for _ in 0..24 {
             let response = advance_until_decision(&mut state);
             let action = match response {
-                Decision::ChooseEffectTargets { source, .. } if source == entrant => {
-                    assert!(flat(&state).is_err());
-                    chose = true;
-                    Action::ChooseEffectTarget(Target::Object(donor))
-                }
                 Decision::ChooseMeddlingMageNameV1 { .. } => Action::ChooseEffectOption(0),
-                Decision::CastSpellOrPass { .. } if chose && state.stack.is_empty() => break,
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
                 Decision::CastSpellOrPass { .. } => Action::Pass,
                 other => panic!("unexpected copy decision: {other:?}"),
             };
             crate::engine::issue_and_step_for_test(&mut state, action).unwrap();
         }
-        assert!(chose);
         assert_eq!(state.objects.get(entrant).zone, Zone::Battlefield);
         assert_eq!(
             state.objects.get(entrant).card_def,
@@ -4235,6 +4250,29 @@ mod tests {
         );
         assert_eq!(flat(&state).is_ok(), donor_name == "Mind Stone");
         state
+    }
+
+    #[test]
+    fn reanimated_metamorph_prepared_receipt_stops_before_entry_receipt() {
+        use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+        use crate::step_bound_v1::receipt_tests_v1::around_receipt;
+
+        let (state, entrant, donor) = offered_copy_state(PlayerId::P0, "Mind Stone");
+        let ((below, _), (crossed, _)) = around_receipt(
+            &state,
+            |state| crate::engine::step(state, Action::ChooseEffectTarget(Target::Object(donor))),
+            |event| matches!(event, CommittedEvent::MeddlingMageEntryV1 { journal }
+                if matches!(journal.as_ref(), JournalV1::NoncastCopyPrepared { copy }
+                    if copy.physical.source == entrant)),
+        );
+        let entered = |state: &GameState| {
+            state.engine.event_history.iter().any(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Graveyard, to: Zone::Battlefield, .. }
+                    if *object == entrant)
+            })
+        };
+        assert!(entered(&below));
+        assert!(!entered(&crossed));
     }
 
     #[test]
