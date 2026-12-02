@@ -388,7 +388,7 @@ impl BatchCommitterV1 {
     /// streamed digest was checked, and its identity decides (revision 6 §4.3). An error is
     /// local (the journal, a publication, the disk): the slot is not complete and its sender is
     /// not blamed (revision 2 §4.7).
-    pub(crate) fn submit_v1(
+    pub(super) fn submit_v1(
         &self,
         submission: &SubmissionV1,
         sealed: Option<&Arc<Vec<u8>>>,
@@ -678,7 +678,7 @@ impl BatchCommitterV1 {
 
     /// Notes a completed local play's entries, whether or not its submission commits: in-process,
     /// every played attempt is known to the ledger (§7.4).
-    pub(crate) fn note_local_play_v1(&self, entries: &[NonNaturalLedgerEntryV1]) {
+    pub(super) fn note_local_play_v1(&self, entries: &[NonNaturalLedgerEntryV1]) {
         lock(&self.known_entries).extend(entries.iter().cloned());
     }
 

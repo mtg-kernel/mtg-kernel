@@ -7863,7 +7863,7 @@ mod tests {
             .exists());
         let comparison = compare_stores_v1(
             &StoreV1 {
-                directory: reference,
+                directory: reference.clone(),
                 provenance: None,
             },
             &StoreV1 {
@@ -7873,6 +7873,32 @@ mod tests {
             &logical_root,
         )
         .unwrap();
+        if !comparison.passed() {
+            // Name each differing member of the first update receipt, to place the difference.
+            let members = |root: &Path| -> Value {
+                let path = root.join("iterations/000000/attempt-000000/update/update.json");
+                crate::pooled_store_exactness_v1::deterministic_members_v1(
+                    &serde_json::from_slice(&fs::read(path).unwrap()).unwrap(),
+                )
+            };
+            if let (Value::Object(want), Value::Object(got)) =
+                (members(&reference), members(&logical_root))
+            {
+                for key in want.keys().chain(got.keys()) {
+                    if want.get(key) != got.get(key) {
+                        let show = |value: Option<&Value>| {
+                            let text = value.map(Value::to_string).unwrap_or_default();
+                            text.chars().take(600).collect::<String>()
+                        };
+                        eprintln!(
+                            "update.json member {key}:\n  reference {}\n  candidate {}",
+                            show(want.get(key)),
+                            show(got.get(key))
+                        );
+                    }
+                }
+            }
+        }
         assert!(comparison.passed(), "{:?}", comparison.differences);
         assert!(comparison.files_compared > 0 && comparison.pins_resolved > 0);
     }

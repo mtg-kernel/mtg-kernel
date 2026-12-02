@@ -81,7 +81,7 @@ impl<'a> InboxV1<'a> {
         wanted: impl Fn(&FrameHeaderV1) -> bool,
     ) -> Option<FrameHeaderV1> {
         let mut kept = self.kept.borrow_mut();
-        if let Some(position) = kept.iter().position(|header| wanted(header)) {
+        if let Some(position) = kept.iter().position(&wanted) {
             return Some(kept.remove(position));
         }
         let deadline = Instant::now() + timeout;
