@@ -36255,6 +36255,10 @@ fn begin_cast_ex(
     {
         let mut scene = state.clone();
         materialize_begin_cast_v1(&mut scene, player, spell_id, forced_cast_method);
+        if crate::step_bound_v1::work_exceeded_v1(&scene) {
+            *state = scene;
+            return;
+        }
         if let Err(source) = validate_battlefield_pt(&scene) {
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
@@ -36344,7 +36348,13 @@ fn materialize_begin_cast_with_quote_v1(
         None
     };
     let sphinx_lore_choice = if forced_cast_method.is_none() && muldrotha_announcement.is_none() {
-        sphinx_lore_cast_v1::seed(state, spell_id, player)
+        match sphinx_lore_cast_v1::seed(state, spell_id, player) {
+            Ok(choice) => choice,
+            Err(crossed) => {
+                crossed.settle_at(state, spell_id);
+                return;
+            }
+        }
     } else {
         None
     };
@@ -37060,7 +37070,14 @@ fn finalize_owned_cast(
         mana_spent,
     );
     let greatwurm_payment_v1 = greatwurm_cast_v1::record_paid(state, greatwurm_payment_input)?;
-    let sphinx_lore_cast_v1 = sphinx_lore_cast_v1::record_finalized(state, &pending)?;
+    let sphinx_lore_cast_v1 = match sphinx_lore_cast_v1::record_finalized(state, &pending) {
+        Ok(receipt) => receipt,
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            crossed.settle_at(state, pending.spell);
+            return Ok(());
+        }
+        Err(crate::step_bound_v1::StopV1::Refused(error)) => return Err(error),
+    };
     let omniscience_cast_v1 = omniscience_cast_v1::record_finalized(state, &pending)?;
     muldrotha_v1::record_cast(state, &pending)?;
     #[cfg(feature = "eternal-fixtures")]
@@ -37148,10 +37165,13 @@ fn finalize_owned_cast(
         };
         let loss = if x_value > 0 {
             let start = state.engine.event_history.len();
-            event::propose_and_commit(
+            if let Err(crossed) = event::try_propose_and_commit(
                 state,
                 ProposedEvent::life_payment(pending.controller, i32::from(x_value)),
-            );
+            ) {
+                crossed.settle_at(state, pending.spell);
+                return Ok(());
+            }
             Some(
                 state
                     .engine
@@ -37172,7 +37192,7 @@ fn finalize_owned_cast(
         } else {
             None
         };
-        state
+        if let Err(crossed) = state
             .engine
             .event_history
             .push(CommittedEvent::CastLifeXPaidV1 {
@@ -37183,7 +37203,10 @@ fn finalize_owned_cast(
                 loss,
                 bloodletters,
             })
-            .defer_crossing_v1();
+        {
+            crossed.settle_at(state, pending.spell);
+            return Ok(());
+        }
     }
     #[cfg(feature = "eternal-fixtures")]
     if (cast_method != CastMethodV4::Omen
@@ -50886,3 +50909,7 @@ mod issued_admission_v1_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_copy_receipts_tests.rs"]
 mod t17_copy_receipts_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_cast_receipts_tests.rs"]
+mod t17_cast_receipts_tests;
