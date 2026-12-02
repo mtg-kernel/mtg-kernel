@@ -443,25 +443,23 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
     } else {
         record_overrun_v1(staged)
     };
-    // Carry the work and terminal while keeping the receiving effect's source.
+    let staged_budget = staged.engine.event_history.step_budget_v1();
+    if overrun.is_none() && staged_budget.steps > bound() {
+        // An earlier halt or natural result keeps the staged world as it stood at the crossing.
+        std::mem::swap(state, staged);
+        return true;
+    }
+    // When only the work is transferred, keep the receiving effect's source.
     let budget = crate::event_history_v1::StepBudgetV1 {
         staged_effect_source: state
             .engine
             .event_history
             .step_budget_v1()
             .staged_effect_source,
-        ..staged.engine.event_history.step_budget_v1()
+        ..staged_budget
     };
     if overrun.is_some() {
         carry_replay_budget_v1(state, budget);
-        return true;
-    }
-    if budget.steps > bound() {
-        // Crossed, but an earlier halt or a natural terminal established in
-        // the staged world keeps precedence: that world, as it stood at the
-        // crossing, is the terminal one. No further work runs on either.
-        staged.engine.event_history.set_step_budget_v1(budget);
-        std::mem::swap(state, staged);
         return true;
     }
     state.engine.event_history.set_step_budget_v1(budget);
@@ -2299,6 +2297,66 @@ mod tests {
             mechanic: UnsupportedMechanic::StepBoundExceeded,
             source: actual,
         } if actual == source));
+    }
+
+    #[test]
+    fn staged_terminal_keeps_its_source_and_meter_at_the_crossing() {
+        use crate::event::CommittedEvent;
+        use crate::event_history_v1::StepBudgetV1;
+        use crate::ids::PlayerId;
+
+        for earlier_halt in [true, false] {
+            let mut live = opening_state();
+            let enclosing = live.players[0].library[0];
+            let held = live.players[1].library[0];
+            assert_ne!(enclosing, held);
+            live.engine.event_history.set_step_budget_v1(StepBudgetV1 {
+                steps: STEP_BOUND_V1,
+                staged_effect_source: Some(enclosing),
+                ..Default::default()
+            });
+            let mut staged = live.clone();
+            let halt = (UnsupportedMechanic::InvalidEffectContinuation, enclosing);
+            let charge = try_staged_effect_v1(&mut live, &mut staged, held, |quote| {
+                if earlier_halt {
+                    establish_halt_v1(quote, halt);
+                } else {
+                    quote.players[0].has_lost = true;
+                }
+                quote
+                    .engine
+                    .event_history
+                    .push(CommittedEvent::UpkeepBegan {
+                        player: PlayerId::P0,
+                    })
+            });
+            assert!(charge.is_err());
+            let budget = StepBudgetV1 {
+                steps: STEP_BOUND_V1 + 1,
+                staged_effect_source: Some(held),
+                halt_before_overrun: earlier_halt.then_some(halt),
+                ..Default::default()
+            };
+            assert_eq!(live.engine.event_history.step_budget_v1(), budget);
+            assert!(matches!(
+                live.engine.event_history.last(),
+                Some(CommittedEvent::UpkeepBegan {
+                    player: PlayerId::P0
+                })
+            ));
+            let terminal = if earlier_halt {
+                Decision::Halted {
+                    mechanic: halt.0,
+                    source: halt.1,
+                }
+            } else {
+                Decision::GameOver {
+                    winner: Some(PlayerId::P1),
+                }
+            };
+            assert_eq!(crossed_terminal_v1(&mut live), Some(terminal));
+            assert_eq!(live.engine.event_history.step_budget_v1(), budget);
+        }
     }
 
     #[test]
