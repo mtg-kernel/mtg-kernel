@@ -161,7 +161,7 @@ fn flat_route_reports_a_bound_halt_as_an_ordinary_halt_and_restores_at_a_boundar
             let reissue = legacy_reissue_charge(&through_bytes.state);
             // Its first interval, unbounded: the uninterrupted interval plus
             // exactly one reissue.
-            let first = with_bound_v1(u64::MAX, || {
+            let first = with_bound_v1(u64::MAX / 2, || {
                 let mut probe = through_bytes.clone();
                 take_driver_counts_v1();
                 run_fast(&mut probe, Some(snapshot_step + 1))[1]
@@ -225,7 +225,7 @@ fn jsonl_route_reports_a_bound_halt_and_restores_at_a_boundary() {
             through_bytes.state =
                 serde_json::from_slice(&serde_json::to_vec(&through_bytes.state).unwrap()).unwrap();
             let reissue = legacy_reissue_charge(&through_bytes.state);
-            let first = with_bound_v1(u64::MAX, || {
+            let first = with_bound_v1(u64::MAX / 2, || {
                 let mut probe = through_bytes.clone();
                 take_driver_counts_v1();
                 run_jsonl(&mut probe, Some(snapshot_step + 1))[1]
