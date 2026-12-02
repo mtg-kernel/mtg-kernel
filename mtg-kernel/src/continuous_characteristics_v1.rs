@@ -207,8 +207,15 @@ pub(crate) fn crew_adds_type(state: &GameState, host: ObjectId, card_type: CardT
     let Some(crew) = crate::standard_cards_v1::crew_timestamp(state, host) else {
         return false;
     };
+    type_setter_timestamp(state, host, card_type).is_none_or(|setter| crew > setter)
+}
 
-    let live = state.objects.get(host);
+pub(crate) fn type_setter_timestamp(
+    state: &GameState,
+    host: ObjectId,
+    card_type: CardType,
+) -> Option<u64> {
+    let live = state.objects.try_get(host)?;
     let intrinsic_setter = crate::standard_cards_v1::kaito_is_creature(state, host)
         || (cfg!(feature = "standard-magezero-fixtures")
             && (live.v4.enduring_enchantment_v1
@@ -228,7 +235,7 @@ pub(crate) fn crew_adds_type(state: &GameState, host: ObjectId, card_type: CardT
         .chain(crate::eternal_premodern_p3f_v1::skirge_timestamp(
             state, host,
         ));
-    setters.max().is_none_or(|setter| crew > setter)
+    setters.max()
 }
 
 pub(crate) fn land_colorless(state: &GameState, host: ObjectId) -> bool {

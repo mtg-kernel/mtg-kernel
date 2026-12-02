@@ -336,7 +336,9 @@ pub(crate) fn current_types(state: &GameState, object: ObjectId) -> Result<Sourc
         .objects
         .try_get(object)
         .ok_or("source-type object missing")?;
-    if live.v4.face_down_v1.is_some() {
+    if live.v4.face_down_v1.is_some()
+        && !crate::standard_cards_v1::is_crewed_creature(state, object)
+    {
         return Ok(SourceTypesV1::from_types(
             if live.v4.face_down_v1.is_some_and(|f| f.disguised) {
                 &[CardType::Creature]

@@ -28357,6 +28357,11 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
                 // A Mycosynth Lattice with a later timestamp (wave S1f).
                 || (card_type == CardType::Artifact
                     && crate::eternal_sideboard_s1f_v1::adds_artifact(state, id))
+                || (cfg!(feature = "eternal-fixtures")
+                    && matches!(card_type, CardType::Creature | CardType::Artifact)
+                    && crate::standard_cards_v1::is_crewed_creature(state, id)
+                    && crate::eternal_sideboard_s1e_v1::scream_type_timestamp(state, id, card_type)
+                        .is_some())
                 // A Badgermole Cub earthbend animation with a later timestamp (wave C9a).
                 || (cfg!(feature = "eternal-fixtures")
                     && card_type == CardType::Creature
@@ -28373,14 +28378,16 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
         return true;
     }
     // Unable to Scream: "is a Toy artifact creature ... in addition to its
-    // other types", a face-down host included (wave S1e), unless a later
-    // Swift Reconfiguration removes Creature.
+    // other types", a face-down host included (wave S1e). On a crewed
+    // host its type additions must survive later Layer 4 settings.
     #[cfg(feature = "eternal-fixtures")]
     if matches!(card_type, CardType::Artifact | CardType::Creature)
-        && crate::eternal_sideboard_s1e_v1::scream_timestamp(state, id).is_some_and(|scream_ts| {
-            crate::eternal_cube_c9b_v1::swift_reconfiguration_timestamp(state, id)
-                .is_none_or(|sr_ts| scream_ts > sr_ts)
-        })
+        && crate::eternal_sideboard_s1e_v1::scream_type_timestamp(state, id, card_type).is_some_and(
+            |scream_ts| {
+                crate::eternal_cube_c9b_v1::swift_reconfiguration_timestamp(state, id)
+                    .is_none_or(|sr_ts| scream_ts > sr_ts)
+            },
+        )
     {
         return true;
     }

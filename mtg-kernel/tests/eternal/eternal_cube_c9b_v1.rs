@@ -1657,11 +1657,161 @@ fn oko_after_crew_removes_artifact_from_a_face_down_elk() {
     assert!(!engine::object_has_type(&state, host, CardType::Artifact));
     assert!(engine::object_has_type(&state, host, CardType::Creature));
     assert!(!engine::object_has_type(&state, host, CardType::Land));
+    // Oko records the Elk type internally. Face-down subtype reporting is #1120.
     assert_eq!(
-        engine::effective_subtype_ids(&state, host),
+        state.objects.get(host).v4.effective_subtype_ids,
         vec![Subtype::Elk.stable_id()]
     );
     assert!(state.objects.get(host).v4.face_down_v1.is_some());
+}
+
+#[test]
+fn dress_down_removes_the_mana_ability_of_a_crewed_swift_host() {
+    let mut state = plains();
+    let host = put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    let pilot = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let swift = put(&mut state, P0, "Swift Reconfiguration", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, swift, &[Target::Object(host)]);
+    settled(&mut state);
+    crew_with(&mut state, host, 253, &[pilot]);
+    settled(&mut state);
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, mana_abilities, .. }
+            if mana_abilities.contains(&host)
+    ));
+
+    let dress = put(&mut state, P1, "Dress Down", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::U], 1);
+    act(&mut state, Action::Pass);
+    cast(&mut state, dress, &[]);
+    settled(&mut state);
+    assert_eq!(zone(&state, swift), Zone::Battlefield);
+    assert!(engine::object_has_type(&state, host, CardType::Creature));
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, mana_abilities, .. }
+            if !mana_abilities.contains(&host)
+    ));
+}
+
+#[test]
+fn later_oko_removes_screams_artifact_and_toy_from_a_crewed_manifest() {
+    let mut state = plains();
+    let pilot = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let host = oculus_manifest(&mut state);
+    resolve_swift_crew_after_disenchant(&mut state, host, pilot);
+    let scream = put(&mut state, P0, "Unable to Scream", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    cast(&mut state, scream, &[Target::Object(host)]);
+    settled(&mut state);
+    assert!(engine::has_effective_subtype(&state, host, Subtype::Toy));
+
+    oko_makes_elk(&mut state, host);
+    assert_eq!(zone(&state, scream), Zone::Battlefield);
+    assert!(engine::object_has_type(&state, host, CardType::Creature));
+    assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+    assert!(!engine::has_effective_subtype(&state, host, Subtype::Toy));
+    assert_eq!(
+        state.objects.get(host).v4.effective_subtype_ids,
+        vec![Subtype::Elk.stable_id()]
+    );
+}
+
+#[test]
+fn face_down_oko_sacrifice_keeps_main_history_without_crew() {
+    use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
+
+    let mut state = plains();
+    put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let host = oculus_manifest(&mut state);
+    oko_makes_elk(&mut state, host);
+    assert!(state.objects.get(host).v4.face_down_v1.is_some());
+    event::propose_and_commit_sacrifice_batch(
+        &mut state,
+        host,
+        vec![ProposedEvent::zone_change(host, Zone::Graveyard)],
+    );
+    assert_eq!(zone(&state, host), Zone::Graveyard);
+    let record = state
+        .engine
+        .event_history
+        .iter()
+        .find(|event| matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == host))
+        .expect("recorded the sacrifice");
+    let main_record = CommittedEvent::Sacrificed {
+        object: host,
+        controller_before: P0,
+        effective_subtype_ids_before: Vec::new(),
+    };
+    assert_eq!(
+        serde_json::to_vec(record).unwrap(),
+        serde_json::to_vec(&main_record).unwrap()
+    );
+}
+
+fn crewed_copter_state() -> (GameState, ObjectId) {
+    let mut state = plains();
+    let copter = put(&mut state, P0, "Smuggler's Copter", Zone::Battlefield);
+    let elf = put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    crew_with(&mut state, copter, 0, &[elf]);
+    settled(&mut state);
+    (state, copter)
+}
+
+#[test]
+fn restore_rejects_crew_timestamp_on_an_uncrewed_incarnation() {
+    let (mut state, copter) = crewed_copter_state();
+    state.objects.get_mut(copter).zone_change_count += 1;
+    let error =
+        serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("requires a live crewed battlefield incarnation"));
+}
+
+#[test]
+fn restore_rejects_crew_timestamp_at_or_after_the_effect_clock() {
+    let (mut state, copter) = crewed_copter_state();
+    let next = state.engine.next_effect_timestamp;
+    for timestamp in [next, next + 1] {
+        state.objects.get_mut(copter).v4.crew_timestamp = Some(timestamp);
+        let error =
+            serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Crew timestamp must be below next_effect_timestamp"));
+    }
+}
+
+#[test]
+fn restore_accepts_main_era_crew_without_a_timestamp() {
+    let (mut state, copter) = crewed_copter_state();
+    let current = serde_json::to_vec(&state).unwrap();
+    let restored = serde_json::from_slice::<GameState>(&current).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), current);
+    // Main recorded the incarnation but did not advance the clock for this Crew.
+    state.engine.next_effect_timestamp = state
+        .objects
+        .get_mut(copter)
+        .v4
+        .crew_timestamp
+        .take()
+        .unwrap();
+    let main_era = serde_json::to_vec(&state).unwrap();
+    let restored = serde_json::from_slice::<GameState>(&main_era).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), main_era);
+    assert!(engine::object_has_type(
+        &restored,
+        copter,
+        CardType::Artifact
+    ));
+    assert!(engine::object_has_type(
+        &restored,
+        copter,
+        CardType::Creature
+    ));
 }
 
 #[test]

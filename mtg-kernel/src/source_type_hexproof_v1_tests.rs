@@ -111,6 +111,71 @@ fn put(state: &mut GameState, name: &str) -> ObjectId {
     state.players[0].hand.push(source);
     source
 }
+
+#[test]
+fn crewed_face_down_source_types_follow_the_effective_type_query() {
+    let mut state = ready();
+    let source = put(&mut state, "Island");
+    crate::event::propose_and_commit(
+        &mut state,
+        crate::event::ProposedEvent::zone_change(source, Zone::Battlefield),
+    );
+    let live = state.objects.get_mut(source);
+    live.v4.face_down_v1 = Some(crate::state::FaceDownV1 {
+        disguised: true,
+        lookers: 1,
+        hidden_by: None,
+        hidden_by_source: None,
+    });
+    let generation = live.zone_change_count;
+    assert_eq!(
+        current_types(&state, source).unwrap().card_types(),
+        vec![CardType::Creature]
+    );
+
+    crate::standard_cards_v1::restore_source_type_crew_input(
+        &mut state,
+        vec![(source, generation)],
+    );
+    assert_eq!(
+        crate::standard_cards_v1::crew_timestamp(&state, source),
+        Some(0)
+    );
+    let timestamp = engine::next_timestamp(&mut state);
+    state.objects.get_mut(source).v4.crew_timestamp = Some(timestamp);
+    let types = current_types(&state, source).unwrap();
+    assert!(types.contains(CardType::Artifact));
+    for kind in TYPES {
+        assert_eq!(
+            types.contains(kind),
+            engine::object_has_type(&state, source, kind)
+        );
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let timestamp = engine::next_timestamp(&mut state);
+        let link = crate::state::ObjectLinkV4 {
+            object: source,
+            zone_change_count: generation,
+        };
+        state
+            .eternal_v1
+            .get_or_insert_with(Default::default)
+            .e5a
+            .elks
+            .push((link, timestamp));
+        let types = current_types(&state, source).unwrap();
+        assert!(!types.contains(CardType::Artifact));
+        for kind in TYPES {
+            assert_eq!(
+                types.contains(kind),
+                engine::object_has_type(&state, source, kind)
+            );
+        }
+    }
+}
+
 fn paid_form(state: &mut GameState, name: &str, form: u8) -> (ObjectId, StackItemId) {
     let source = put(state, name);
     state.players[0].mana_pool = [5; 6];

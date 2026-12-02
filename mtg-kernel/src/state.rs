@@ -2589,17 +2589,25 @@ impl PartialEq for ObservationJournalV1 {
 
 impl Eq for ObservationJournalV1 {}
 
-/// `Hash` is manual (see the `impl Hash for GameState` block below this
-/// struct): it must reproduce the exact pre-existing field-hash sequence for
-/// a legacy P0-first state, the same discipline `starting_player`'s serde
-/// attributes above already apply to JSON. A plain `#[derive(Hash)]` would
-/// unconditionally fold the new `starting_player` field into every hash,
-/// changing `state_hash()`'s output for every existing P0-first state, which
-/// `legacy_randomization_bytes_are_sealed` below (a sealed golden byte/hash
-/// artifact predating this field) catches immediately.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GameState {
+// Keep the serialization and validated deserialization layouts in one place.
+macro_rules! game_state_fields {
+    ($($fields:tt)*) => {
+        /// `Hash` is manual so a legacy P0-first state's field-hash sequence
+        /// remains identical to its representation before `starting_player`.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+        pub struct GameState {
+            $($fields)*
+        }
+
+        #[derive(Deserialize)]
+        #[serde(remote = "GameState", rename = "GameState", deny_unknown_fields)]
+        struct GameStateWire {
+            $($fields)*
+        }
+    };
+}
+
+game_state_fields! {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_turn_v1: Option<crate::extra_turn_v1::ExtraTurnStateV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2952,6 +2960,33 @@ impl GameState {
             return Err("negative source soul count".into());
         }
         Ok(count)
+    }
+}
+
+impl<'de> Deserialize<'de> for GameState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let state = GameStateWire::deserialize(deserializer)?;
+        for (id, object) in state.objects.iter() {
+            let Some(timestamp) = object.v4.crew_timestamp else {
+                continue;
+            };
+            if !crate::standard_cards_v1::is_crewed_creature(&state, id)
+                || !state
+                    .players
+                    .get(object.controller.index())
+                    .is_some_and(|player| player.battlefield.contains(&id))
+            {
+                return Err(serde::de::Error::custom(
+                    "Crew timestamp requires a live crewed battlefield incarnation",
+                ));
+            }
+            if timestamp >= state.engine.next_effect_timestamp {
+                return Err(serde::de::Error::custom(
+                    "Crew timestamp must be below next_effect_timestamp",
+                ));
+            }
+        }
+        Ok(state)
     }
 }
 

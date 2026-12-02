@@ -722,15 +722,17 @@ pub(crate) fn swift_reconfiguration_type_override(
         return Some(true);
     }
     if card_type == CardType::Creature {
-        let later_creature = crate::continuous_characteristics_v1::animation(state, object)
-            .is_some_and(|(_, other)| other > sr_ts)
-            || crate::continuous_characteristics_v1::later_land_animation(state, object, sr_ts)
-            || crate::eternal_sideboard_s1e_v1::scream_timestamp(state, object)
-                .is_some_and(|other| other > sr_ts)
-            || crate::eternal_cube_c9a_v1::earthbent_timestamp(state, object)
-                .is_some_and(|other| other > sr_ts)
-            || crate::eternal_cube_c9c_v1::nissa_animated_timestamp(state, object)
-                .is_some_and(|other| other > sr_ts);
+        let later_creature =
+            crate::continuous_characteristics_v1::crew_adds_type(state, object, card_type)
+                || crate::continuous_characteristics_v1::animation(state, object)
+                    .is_some_and(|(_, other)| other > sr_ts)
+                || crate::continuous_characteristics_v1::later_land_animation(state, object, sr_ts)
+                || crate::eternal_sideboard_s1e_v1::scream_type_timestamp(state, object, card_type)
+                    .is_some_and(|other| other > sr_ts)
+                || crate::eternal_cube_c9a_v1::earthbent_timestamp(state, object)
+                    .is_some_and(|other| other > sr_ts)
+                || crate::eternal_cube_c9c_v1::nissa_animated_timestamp(state, object)
+                    .is_some_and(|other| other > sr_ts);
         return Some(later_creature);
     }
     Some(false)
@@ -746,15 +748,6 @@ pub(crate) fn adjust_subtypes(
     replacement_timestamp: &mut Option<u64>,
 ) {
     let elk_ts = crate::eternal_e5a_v1::statics::elk_timestamp(state, id);
-    // Oko's public Elk subtype applies above face-down characteristics.
-    if let Some(ts) = elk_ts.filter(|&ts| {
-        state.objects.get(id).v4.face_down_v1.is_some()
-            && replacement_timestamp.is_none_or(|other| ts > other)
-    }) {
-        subtype_ids.clear();
-        subtype_ids.push(Subtype::Elk.stable_id());
-        *replacement_timestamp = Some(ts);
-    }
     let sr_ts = swift_reconfiguration_timestamp(state, id)
         .filter(|&ts| elk_ts.is_none_or(|oko| ts > oko))
         .filter(|&ts| replacement_timestamp.is_none_or(|other| ts > other));
