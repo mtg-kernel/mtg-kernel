@@ -55,8 +55,9 @@ fn base_of(name: &str) -> &str {
     name.rsplit_once(['/', '\\']).map_or(name, |(_, base)| base)
 }
 
-/// One episode record through both paths. Returns its result line.
-fn qualify_record_v1(member: &MemberV1) -> serde_json::Value {
+/// One episode record through both paths. Returns its result line. A record
+/// whose sealed bytes were already qualified is counted, not run again.
+fn qualify_record_v1(member: &MemberV1, seen: &Mutex<std::collections::HashSet<String>>) -> serde_json::Value {
     let name = base_of(&member.name).to_string();
     let sealed = &member.bytes;
     let mut out = json!({"i": member.index, "name": member.name, "sealed_bytes": sealed.len()});
@@ -64,6 +65,10 @@ fn qualify_record_v1(member: &MemberV1) -> serde_json::Value {
     let archived_sha = sha256_hex(sealed);
     out["t_sha_archived"] = json!(nanos(started));
     out["sha256"] = json!(archived_sha);
+    if !seen.lock().unwrap().insert(archived_sha) {
+        out["duplicate"] = json!(true);
+        return out;
+    }
     let envelope = if record_envelope_v1::is_sealed_v1(sealed) {
         RecordEnvelopeV1::Zstd1
     } else {
@@ -195,12 +200,14 @@ fn e3_codec_qualification_v1() {
     let mut pins: BTreeMap<(String, String), String> = BTreeMap::new();
     let (sender, receiver) = sync_channel::<MemberV1>(workers * 2);
     let receiver = Arc::new(Mutex::new(receiver));
+    let seen = Arc::new(Mutex::new(std::collections::HashSet::new()));
     let started = Instant::now();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let receiver = Arc::clone(&receiver);
             let out = Arc::clone(&out);
             let results = Arc::clone(&results);
+            let seen = Arc::clone(&seen);
             std::thread::Builder::new()
                 .stack_size(16 << 20)
                 .spawn_scoped(scope, move || loop {
@@ -208,7 +215,7 @@ fn e3_codec_qualification_v1() {
                         Ok(member) => member,
                         Err(_) => break,
                     };
-                    let line = qualify_record_v1(&member);
+                    let line = qualify_record_v1(&member, &seen);
                     writeln!(out.lock().unwrap(), "{line}").unwrap();
                     results.lock().unwrap().push(line);
                 })
@@ -262,8 +269,10 @@ fn e3_codec_qualification_v1() {
                                           "p50_ms": percentile(&xs, 0.5) as f64 / 1e6,
                                           "p95_ms": percentile(&xs, 0.95) as f64 / 1e6}));
     }
+    let duplicates = results.iter().filter(|r| r.get("duplicate").is_some()).count();
     let summary = json!({
         "summary": true, "corpus": corpus, "workers": workers, "wall_s": wall, "records": results.len(),
+        "unique_records_qualified": results.len() - duplicates, "duplicate_records": duplicates,
         "errors": errors.len(), "first_errors": errors.iter().take(20).map(|r| json!([r["name"], r["error"]])).collect::<Vec<_>>(),
         "codec_sealed_differs_from_json_path": flag("codec_sealed_equals_json_path"),
         "codec_digest_differs_from_d": flag("codec_digest_equals_d"),
