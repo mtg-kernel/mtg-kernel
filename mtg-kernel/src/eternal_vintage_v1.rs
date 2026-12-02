@@ -802,7 +802,9 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         VintageOpV1::BindCounterCastSpellV1 => halt(state, ctx.source),
         VintageOpV1::CounterCastSpellV1 { spell } => {
-            if let Err(crate::step_bound_v1::StopV1::Refused(_)) = crate::engine::counter_stack_item_by_id(state, *spell) {
+            if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                crate::engine::counter_stack_item_by_id(state, *spell)
+            {
                 halt(state, ctx.source);
             }
         }
@@ -1044,7 +1046,9 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::pay_plan(state, player, &plan);
                 }
                 None => {
-                    if let Err(crate::step_bound_v1::StopV1::Refused(_)) = crate::engine::counter_stack_item_by_id(state, *spell) {
+                    if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                        crate::engine::counter_stack_item_by_id(state, *spell)
+                    {
                         halt(state, ctx.source);
                     }
                 }

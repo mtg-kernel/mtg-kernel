@@ -91,6 +91,7 @@ pub(crate) fn counter_stack_target(
     ctx: &ExecCtx,
     state: &mut GameState,
 ) -> Result<Option<PlayerId>, crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     let Some(controller) = counter_target_controller(ctx, state) else {
         return Ok(None);
     };

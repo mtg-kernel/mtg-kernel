@@ -77,6 +77,8 @@ fn assert_tidebinder_receipt_boundary(
     );
     apply_choose_target(&mut state, Target::StackItem(target)).unwrap();
     assert!(drain_pending_triggers_or_decide(&mut state).is_none());
+    let source_contract = AbilitySourceContractV4::capture(&state, tidebinder);
+    assert!(crate::eternal_premodern_p3d_v1::resolving_ability_source(&state).is_none());
 
     late_writes_v1::take();
     let ((below, _), (crossed, stopped)) = around_receipt(&state, resolve_top_of_stack, receipt);
@@ -86,6 +88,10 @@ fn assert_tidebinder_receipt_boundary(
         .iter()
         .any(|item| item.v4.stack_item_id == target));
     assert!(!late_writes_v1::take().contains(&"Tidebinder stack scan"));
+    assert_eq!(
+        crate::eternal_premodern_p3d_v1::resolving_ability_source(&crossed),
+        Some(source_contract)
+    );
     assert_eq!(
         crossed.engine.halted,
         Some((UnsupportedMechanic::StepBoundExceeded, tidebinder))

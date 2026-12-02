@@ -25860,6 +25860,7 @@ fn counter_stack_item_in_zone(
         state,
         fake_death_counter_owner,
     )?;
+    crate::step_bound_v1::crossed_v1(state)?;
     if temporal_owner.is_some() && item.is_copy {
         if let Some(plan) = departure.take() {
             let departed = apply_spell_departure(state, plan);
@@ -25869,11 +25870,16 @@ fn counter_stack_item_in_zone(
     } else {
         state.stack.remove(position);
         #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
+        {
+            crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
+            crate::step_bound_v1::crossed_v1(state)?;
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::copy_entry_v1::record_ability_countered_if_relevant(state, &item)?;
         crate::fiend_artisan_receipts_v1::record_countered(state, &item);
+        crate::step_bound_v1::crossed_v1(state)?;
         crate::etali_primal_storm_receipts_v1::record_countered(state, &item);
+        crate::step_bound_v1::crossed_v1(state)?;
     }
     if let Some(owner) = niv_counter {
         niv_mizzet_resolution_v1::counter(state, owner)?;
@@ -25890,25 +25896,25 @@ fn counter_stack_item_in_zone(
             .event_history
             .push(CommittedEvent::CuratorFinishedV1 {
                 entry_history_index,
-            })
-            .defer_crossing_v1();
+            })?;
     }
     crate::harvester_receipts_v1::record_dispatch(
         state,
         &item,
         crate::harvester_receipts_v1::OutcomeV1::Countered,
     );
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::harvester_receipts_v1::record_finished(
         state,
         &item,
         crate::harvester_receipts_v1::OutcomeV1::Countered,
     );
+    crate::step_bound_v1::crossed_v1(state)?;
     if let Some(stack_item_id) = copied_counter {
         state
             .engine
             .event_history
-            .push(CommittedEvent::CopiedTokenSacrificeFinishedV1 { stack_item_id })
-            .defer_crossing_v1();
+            .push(CommittedEvent::CopiedTokenSacrificeFinishedV1 { stack_item_id })?;
     }
     if greatwurm_counter {
         crate::greatwurm_receipts_v1::record_dispatch(
@@ -25916,18 +25922,19 @@ fn counter_stack_item_in_zone(
             item.v4.stack_item_id,
             crate::greatwurm_receipts_v1::DispatchV1::Countered,
         );
+        crate::step_bound_v1::crossed_v1(state)?;
         crate::greatwurm_receipts_v1::record_end(
             state,
             item.v4.stack_item_id,
             crate::greatwurm_receipts_v1::EndV1::Countered,
         );
+        crate::step_bound_v1::crossed_v1(state)?;
         state
             .engine
             .event_history
             .push(CommittedEvent::GreatwurmFinishedV1 {
                 stack_item_id: item.v4.stack_item_id,
-            })
-            .defer_crossing_v1();
+            })?;
     }
     if let Some(capture_history_index) = lathril_counter_capture {
         state
@@ -25935,8 +25942,7 @@ fn counter_stack_item_in_zone(
             .event_history
             .push(CommittedEvent::LathrilCombatCounteredV1 {
                 capture_history_index,
-            })
-            .defer_crossing_v1();
+            })?;
     }
     crate::fake_your_own_death_v50::death_custody::finish_counter(state, fake_death_counter)?;
     crate::ajani_full_v42::lifecycle::record_removed(state, ajani_counter_owner.as_ref(), true)?;
@@ -25976,7 +25982,9 @@ fn counter_stack_item_in_zone(
         banishing_owner,
         crate::banishing_light_v1::RemovalV1::Countered,
     );
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::banishing_light_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::stromkirk_dispatch_v1::counter_removed(state, stromkirk_counter_owner.as_ref(), &item)?;
     crate::vampire_gourmand_dispatch_v2::counter_removed(
         state,
@@ -26026,6 +26034,7 @@ fn counter_stack_item_in_zone(
         fixed_removal_owner,
         crate::fixed_source_damage_v3::OutcomeV3::Countered,
     )?;
+    crate::step_bound_v1::crossed_v1(state)?;
     effect::frenzied_goblin_resolution_v1::complete_unstarted(
         state,
         &item,
@@ -26034,9 +26043,12 @@ fn counter_stack_item_in_zone(
     effect::kaito_cunning_v75::record_not_resolved(state, &item, true)?;
     effect::chandra_flameshaper_v1::record_not_resolved(state, &item, true)?;
     crate::source_power_activation_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     crate::authority_of_the_consuls_v1::record_countered(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::cerberus_capture_v1::record_countered(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::librarian_activation_v1::record_countered(state, &item, librarian_counter_owner)?;
     if let Some(owner) = ajani_counter_owner {
         crate::ajani_full_v42::lifecycle::complete(state, owner, None)?;
@@ -26047,9 +26059,13 @@ fn counter_stack_item_in_zone(
         crate::fishing_pole_v39::lifecycle::complete(state, owner, None)?;
     }
     crate::librarian_activation_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::authority_of_the_consuls_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::cerberus_capture_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::wildwood_capture_v1::close(state, &item, true);
+    crate::step_bound_v1::crossed_v1(state)?;
     if let Some(departure) = departure {
         apply_spell_departure(state, departure)?;
     }

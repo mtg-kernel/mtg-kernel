@@ -821,8 +821,12 @@ pub(crate) fn drive(
                     if crate::mana::can_pay(&THREE, 0, item.controller, state).is_none() {
                         crate::engine::counter_stack_item_by_id(state, id).map_err(|stop| {
                             match stop {
-                                crate::step_bound_v1::StopV1::Crossed(crossed) => crossed.into_native_v1(),
-                                crate::step_bound_v1::StopV1::Refused(_) => "Mystic Confluence could not counter its target".into(),
+                                crate::step_bound_v1::StopV1::Crossed(crossed) => {
+                                    crossed.into_native_v1()
+                                }
+                                crate::step_bound_v1::StopV1::Refused(_) => {
+                                    "Mystic Confluence could not counter its target".into()
+                                }
                             }
                         })?;
                         return Ok(false);
