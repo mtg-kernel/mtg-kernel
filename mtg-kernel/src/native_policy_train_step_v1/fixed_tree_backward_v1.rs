@@ -695,14 +695,14 @@ pub(crate) mod witness_v1 {
         // Subnormal values per digest (the 16 layers, then the card rows):
         // W3 subnormal evidence; the digests are unchanged.
         let mut subnormal = [0usize; 17];
-        for layer in 0..16 {
+        for (layer, count) in subnormal.iter_mut().enumerate().take(16) {
             let (weight, bias) = (1 + 2 * layer, 2 + 2 * layer);
             let mut hash = Sha256::new();
             let transposed = &tensors.input_major[weight];
             if transposed.is_empty() {
                 for value in &tensors.gradients[weight] {
                     hash.update(value.to_bits().to_le_bytes());
-                    subnormal[layer] += usize::from(value.is_subnormal());
+                    *count += usize::from(value.is_subnormal());
                 }
             } else {
                 let inputs = transposed.len() / hidden;
@@ -710,13 +710,13 @@ pub(crate) mod witness_v1 {
                     for input in 0..inputs {
                         let value = transposed[input * hidden + output];
                         hash.update(value.to_bits().to_le_bytes());
-                        subnormal[layer] += usize::from(value.is_subnormal());
+                        *count += usize::from(value.is_subnormal());
                     }
                 }
             }
             for value in &tensors.gradients[bias] {
                 hash.update(value.to_bits().to_le_bytes());
-                subnormal[layer] += usize::from(value.is_subnormal());
+                *count += usize::from(value.is_subnormal());
             }
             digests.push(hex(&hash.finalize()));
         }

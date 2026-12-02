@@ -760,7 +760,6 @@ impl<T: Copy + Default> Drop for HostBuffer<T> {
 /// One chunk's sizes and where its arrays sit in its staging slot.
 #[derive(Clone, Debug, Default)]
 struct ChunkPack {
-    chunk: usize,
     first_row: usize,
     s: usize,
     no: usize,
@@ -944,7 +943,7 @@ fn structurally_valid(
         && in_range(view.edge_source_indices, objects)
         && in_range(view.edge_target_indices, objects)
         && !view.action_features.is_empty()
-        && view.action_features.len() % D_ACT == 0
+        && view.action_features.len().is_multiple_of(D_ACT)
         && view.action_ref_features.len() == refs * D_REF
         && view.action_ref_action_indices.len() == refs
         && view.action_ref_node_indices.len() == refs
@@ -961,7 +960,7 @@ fn structurally_valid(
 fn put(ints: &mut Vec<i32>, values: impl IntoIterator<Item = i32>) -> usize {
     let at = ints.len();
     ints.extend(values);
-    while ints.len() % 4 != 0 {
+    while !ints.len().is_multiple_of(4) {
         ints.push(0);
     }
     at
@@ -992,7 +991,7 @@ fn csr(
         ints[list + *slot as usize] = entry;
         *slot += 1;
     }
-    while ints.len() % 4 != 0 {
+    while !ints.len().is_multiple_of(4) {
         ints.push(0);
     }
     (starts, list)
@@ -1002,7 +1001,6 @@ fn csr(
 /// index array into `ints` (a scratch vector, copied to staging after).
 fn pack_chunk(
     views: &[&NativeEncodedDecisionViewV1<'_>],
-    chunk: usize,
     first_row: usize,
     config: &NativePolicyValueModelConfigV1,
     floats: &mut [f32],
@@ -1012,7 +1010,6 @@ fn pack_chunk(
     let size = ChunkSize::of(views);
     let leaves = size.s.div_ceil(LEAF);
     let mut pack = ChunkPack {
-        chunk,
         first_row,
         s: size.s,
         no: size.no,
@@ -2160,7 +2157,7 @@ impl BatchedDeviceV2 {
                         let rows = &rows[first_row..(first_row + chunk_rows).min(rows.len())];
                         let capacity = stage_floats[slot].len;
                         let floats = stage_floats[slot].slice_mut(capacity);
-                        let pack = pack_chunk(rows, chunk, first_row, config, floats, &mut scratch);
+                        let pack = pack_chunk(rows, first_row, config, floats, &mut scratch);
                         if !pack.valid {
                             return Ok(pack);
                         }
@@ -2598,10 +2595,6 @@ impl BatchedDeviceV2 {
 
     pub(crate) fn note_cpu_resolution(&mut self) {
         self.counters.cpu_resolutions += 1;
-    }
-
-    pub(crate) fn last_spans(&self) -> serde_json::Value {
-        self.last_spans.clone()
     }
 }
 

@@ -25,10 +25,14 @@ use crate::gpu_exact_v1::batched_v2;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 
+/// A width's checkpoint encoder.
+pub(super) type StateEncoderV1<'a, D> =
+    dyn Fn(&NativePolicyValueTrainStateDimsV1<D>) -> Result<Vec<u8>, String> + 'a;
+
 /// How a width's checkpoint is encoded and read back.
 pub(super) struct ChainCodecV1<'a, D: NetDimsV1> {
     pub(super) name: &'static str,
-    pub(super) encode: &'a dyn Fn(&NativePolicyValueTrainStateDimsV1<D>) -> Result<Vec<u8>, String>,
+    pub(super) encode: &'a StateEncoderV1<'a, D>,
     /// The decoded record's state digest, Adam step and tensors
     /// (parameters, first moments, second moments) in manifest order.
     #[allow(clippy::type_complexity)]

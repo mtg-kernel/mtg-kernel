@@ -8,6 +8,10 @@ use crate::training_math_v1::TrainingMathV1;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 
+/// A decoded checkpoint record: its state digest, Adam step and tensors
+/// (parameters, first moments, second moments).
+type DecodedRecordV1 = (String, u64, [Vec<Vec<f32>>; 3]);
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArchivePoolPlanV1 {
@@ -371,7 +375,7 @@ pub fn diagnose_archive_pool_v1(
                 |after: &crate::native_policy_train_step_v1::NativePolicyValueTrainStateWideV1| {
                     encode_w_state_v1(after)
                 };
-            let decode = |bytes: &[u8]| -> Result<(String, u64, [Vec<Vec<f32>>; 3]), String> {
+            let decode = |bytes: &[u8]| -> Result<DecodedRecordV1, String> {
                 let state = decode_w_state_v1(bytes)?;
                 let tensors = state.tensors_dims_v1().map_err(err)?;
                 let part =
@@ -470,7 +474,7 @@ pub fn diagnose_archive_pool_v1(
             let encode = |after: &NativePolicyValueTrainStateV1| -> Result<Vec<u8>, String> {
                 serde_json::to_vec(&successor_record_v1(&record, after)?).map_err(err)
             };
-            let decode = |bytes: &[u8]| -> Result<(String, u64, [Vec<Vec<f32>>; 3]), String> {
+            let decode = |bytes: &[u8]| -> Result<DecodedRecordV1, String> {
                 let read: ExpandedCheckpointV1 = serde_json::from_slice(bytes).map_err(err)?;
                 let part = |p: &[ParameterBitsV1]| {
                     p.iter()

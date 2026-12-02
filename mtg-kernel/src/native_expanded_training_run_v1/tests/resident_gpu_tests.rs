@@ -24,15 +24,6 @@ use crate::gpu_exact_v1::batched_v2;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-/// Documents that carry timing telemetry (or pins of one).
-const TIMED_V1: [&str; 5] = [
-    "collection.json",
-    "update.json",
-    "update-input.json",
-    "complete.json",
-    "completion.json",
-];
-
 fn gae_loss_m1() -> ExpandedLossSelectionV1 {
     ExpandedLossSelectionV1::GaeAdvantageValueV1 {
         gamma: 1.0,
@@ -220,12 +211,16 @@ struct RunViewV1 {
     collisions: Vec<String>,
 }
 
+/// A v2 checkpoint container's parts: the constant header, the JSON
+/// document, the section table and the tensor data.
+type ContainerPartsV1<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+
 /// A v2 checkpoint container's parts by its layout: the constant header
 /// (magic, version, reserved), the JSON document, the section table, and the
 /// tensor data from the data start (the first multiple of 256 at or after
 /// the table's end; the padding before it must be zeros). None for any other
 /// bytes.
-fn container_parts_v1(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8])> {
+fn container_parts_v1(bytes: &[u8]) -> Option<ContainerPartsV1<'_>> {
     if bytes.len() < 32 || &bytes[..8] != b"MTGCKPT\0" {
         return None;
     }
