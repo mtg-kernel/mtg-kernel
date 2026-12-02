@@ -2752,8 +2752,24 @@ fn flat_v9_coverage_p_staged_trigger_order_encodes() {
 /// Writes the family P cases (encoded in Rust, through the Cube parity
 /// exporter) and the observation and menu of every refusal above to
 /// `MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT` when it is set.
+///
+/// Every fixture run of both seats plays in this one test, which needs more
+/// than a default test thread's 2 MiB stack (CI's eternal group, which sets
+/// no `RUST_MIN_STACK`, aborted on a stack overflow here). The cases are
+/// built on a thread of their own with 64 MiB, the stack the local runs set.
 #[test]
 fn flat_v9_coverage_cases_for_python() {
+    let cases = std::thread::Builder::new()
+        .name("flat-v9-coverage-cases".into())
+        .stack_size(64 << 20)
+        .spawn(coverage_cases_v1)
+        .unwrap();
+    if let Err(payload) = cases.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn coverage_cases_v1() {
     let mut encoded = Vec::new();
     let mut refused = Vec::new();
     let mut checked = Vec::new();
