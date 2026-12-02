@@ -3356,7 +3356,7 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
         Err(StopV1::Crossed(crossed)) => crossed.settle_decision(state),
         Err(StopV1::Refused(_error)) => {
             #[cfg(test)]
-            eprintln!("Linked operation advance rejected: {_error}");
+            eprintln!("Linked operation advance rejected the checkpoint");
             // The discarded advance's work still counts against this call.
             if let Some(source) = crate::step_bound_v1::carry_replay_budget_v1(state, meter) {
                 return bound_halt(source);

@@ -631,9 +631,7 @@ fn forced_step_terminal_v1(
     action: Action,
     legal: &str,
 ) -> Option<SurfaceDecision> {
-    if let Err(refusal) = engine::step(state, action) {
-        panic!("{legal}: {refusal}");
-    }
+    engine::step(state, action).expect(legal);
     crate::step_bound_v1::crossed_terminal_v1(state).map(SurfaceDecision::Decision)
 }
 

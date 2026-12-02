@@ -17547,7 +17547,7 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
         })
     {
         #[cfg(test)]
-        eprintln!("Native prework validation rejected: {_error}");
+        eprintln!("Native prework validation rejected the saved state");
         return Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
     if native_validation_stage("leyline", crate::leyline_axe_v1::validate(state)).is_err() {
