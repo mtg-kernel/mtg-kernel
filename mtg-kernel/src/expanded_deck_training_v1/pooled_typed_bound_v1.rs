@@ -512,13 +512,13 @@ mod tests {
         shaped.sort();
         assert_eq!(tensor_keys, shaped);
         let tensor = &trajectory.decisions[0].tensor;
-        let _: (&Vec<u32>, &Vec<u32>, &Vec<u32>, &Vec<u32>, &Vec<u32>) = (
+        let _: [&Vec<u32>; 5] = [
             &tensor.state,
             &tensor.object_features,
             &tensor.edge_features,
             &tensor.action_features,
             &tensor.action_ref_features,
-        );
+        ];
         let _: [&Vec<i64>; 9] = [
             &tensor.object_card_ids,
             &tensor.object_groups,
@@ -595,7 +595,7 @@ mod tests {
         }
         assert!(size_of::<ContentMirrorV1<'static>>() as u64 <= CONTENT_BYTES_V1);
         // A buffered (key, value) pair, with its vector's growth room.
-        assert!(3 * 2 * CONTENT_BYTES_V1 <= GENERIC_MEMBER_V1);
+        const _: () = assert!(3 * 2 * CONTENT_BYTES_V1 <= GENERIC_MEMBER_V1);
     }
 
     /// A real record's decisions heap is within the scan's decisions share, and the whole parse
@@ -661,6 +661,114 @@ mod tests {
         let scan = scan_json_v1(deep.as_bytes());
         assert_eq!(scan.depth, 10_001);
         assert!(scan.typed_bytes >= SCRATCH_FACTOR_V1 * 10_001);
+    }
+
+    /// F's survey (revision 14 §4.12): archived records streamed in M1-0's member format
+    /// (`E3M1<TAB>name<TAB>length<LF>` then the bytes) from `E3_TYPED_CORPUS`, each sealed
+    /// record's typed size against its decoded length, and its parsed decisions' heap against the
+    /// scan's share of them. One line per record goes to `E3_TYPED_OUT`, then a summary.
+    #[test]
+    #[ignore = "root-owned survey: archived records streamed from custody"]
+    fn e3_typed_bound_survey_v1() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::{mpsc, Arc, Mutex};
+        let corpus = std::env::var("E3_TYPED_CORPUS").expect("E3_TYPED_CORPUS");
+        let out_path = std::env::var("E3_TYPED_OUT").expect("E3_TYPED_OUT");
+        let workers: usize = std::env::var("E3_TYPED_WORKERS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3);
+        let started = std::time::Instant::now();
+        let (sender, receiver) = mpsc::sync_channel::<(String, Vec<u8>)>(workers * 2);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let reader = std::thread::spawn(move || {
+            let mut input = BufReader::with_capacity(1 << 20, std::fs::File::open(corpus).unwrap());
+            let mut line = Vec::new();
+            let mut members = 0u64;
+            loop {
+                line.clear();
+                if input.read_until(b'\n', &mut line).unwrap() == 0 {
+                    break;
+                }
+                let text = std::str::from_utf8(&line).unwrap().trim_end().to_string();
+                let mut parts = text.split('\t');
+                assert_eq!(parts.next(), Some("E3M1"), "member header: {text}");
+                let name = parts.next().unwrap().to_string();
+                let length: usize = parts.next().unwrap().parse().unwrap();
+                let mut bytes = vec![0u8; length];
+                input.read_exact(&mut bytes).unwrap();
+                members += 1;
+                sender.send((name, bytes)).unwrap();
+            }
+            members
+        });
+        let lines = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let receiver = Arc::clone(&receiver);
+                let lines = Arc::clone(&lines);
+                std::thread::spawn(move || loop {
+                    let next = receiver.lock().unwrap().recv();
+                    let Ok((name, bytes)) = next else {
+                        return;
+                    };
+                    let sha256 = super::super::pooled_frames_v1::sha256_hex_v1(&bytes);
+                    let sealed = super::super::record_envelope_v1::is_sealed_v1(&bytes);
+                    let record =
+                        super::super::record_envelope_v1::open_v1(&bytes, 1 << 31).unwrap();
+                    let decoded = record.len() as u64;
+                    let scan = scan_json_v1(&record);
+                    let typed = typed_size_v1(&record, sealed);
+                    let parsed: ExpandedTrajectoryV1 = serde_json::from_slice(&record).unwrap();
+                    let heap = decisions_heap_v1(&parsed);
+                    lines.lock().unwrap().push(serde_json::json!({
+                        "name": name, "sha256": sha256, "sealed": sealed, "decoded": decoded,
+                        "typed": typed, "ratio": typed as f64 / decoded as f64,
+                        "decisions_share": scan.decisions_bytes, "decisions_heap": heap,
+                        "longest_token": scan.longest_token, "depth": scan.depth,
+                    }));
+                })
+            })
+            .collect();
+        let members = reader.join().unwrap();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let mut lines = Arc::try_unwrap(lines).unwrap().into_inner().unwrap();
+        lines.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&out_path).unwrap());
+        for line in &lines {
+            writeln!(out, "{line}").unwrap();
+        }
+        out.flush().unwrap();
+        let mut distinct = std::collections::BTreeMap::new();
+        for line in &lines {
+            distinct.insert(line["sha256"].as_str().unwrap().to_string(), line.clone());
+        }
+        let records: Vec<&Value> = distinct.values().collect();
+        let under: Vec<&&Value> = records
+            .iter()
+            .filter(|r| r["decisions_heap"].as_u64() > r["decisions_share"].as_u64())
+            .collect();
+        let mut by_ratio = records.clone();
+        by_ratio.sort_by(|a, b| b["ratio"].as_f64().partial_cmp(&a["ratio"].as_f64()).unwrap());
+        let mut by_size = records.clone();
+        by_size.sort_by_key(|r| std::cmp::Reverse(r["decoded"].as_u64()));
+        let ratios: Vec<f64> = by_ratio.iter().map(|r| r["ratio"].as_f64().unwrap()).collect();
+        let quantile = |q: f64| ratios[((ratios.len() as f64 - 1.0) * (1.0 - q)) as usize];
+        let summary = serde_json::json!({
+            "members": members, "distinct": records.len(),
+            "decisions_heap_above_share": under.len(),
+            "ratio_max": ratios.first(), "ratio_p999": quantile(0.999),
+            "ratio_p99": quantile(0.99), "ratio_p50": quantile(0.5), "ratio_min": ratios.last(),
+            "highest_ratios": by_ratio.iter().take(5).map(|r| serde_json::json!({
+                "name": r["name"], "decoded": r["decoded"], "ratio": r["ratio"]})).collect::<Vec<_>>(),
+            "largest_records": by_size.iter().take(5).map(|r| serde_json::json!({
+                "name": r["name"], "decoded": r["decoded"], "ratio": r["ratio"]})).collect::<Vec<_>>(),
+            "wall_s": started.elapsed().as_secs_f64(), "workers": workers,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        assert!(under.is_empty(), "the scan's decisions share is below their heap");
     }
 
     /// A sealed record's opened bytes count, and a record above F times its decoded length is
