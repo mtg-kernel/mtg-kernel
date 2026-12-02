@@ -9895,6 +9895,362 @@
         "v9_digest": "bca443d93ed451fac3911ada4baeaddd88ac18bc8130a74c0fc874fecd4b493f"
       }
     ],
+    "cr-r-swift-crew-looker-tidebinder-lightning-bolt-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "72fa427cb28736eca3015714352c675f13ca3bbc1058fd59541a6ac184548905"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "f7abab516238fba99bca6dc43430767540e1037761d934432bf80bbf03c442e4"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "26a6255908518bb58dd8fda73f115fd49d7430ac4bece37cb011efc0f1a4e970"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "7d801487557154ce95697ac446bb4b07fcadbf02bd8bfca713f2f61e54e49519"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "dd1976f2bbae2f1af4c1c99efa9892e41c246ed2ff3d17decd1c3f860648bbc6"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "11b12db2719efecf60c732bebe99333953b5f4ae6cf12cf4479632f8f347618c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "54b998bd25fc549243fc6fcd29753dfe98d7303786998bc3a52c7f5faf86d662"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "71d0fe25e83b562b3a6cd510c988261469c2f1b917a1d7aa2d8814335753b487"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "87bd7252e38630f7d5bb2f20a320411c5f6231d64a4cc0a586288023eed48d17"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "7b3f4311695664f36b10e18a2e71bccadc814abbd8458fe7c6f1fc8b38e0c083"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 10,
+        "v9_digest": "2973cf8618ca4da30c7e11cc78fea0918ffe9e8dab6e710eaf6c4d26fb3f57e8"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 11,
+        "v9_digest": "1c3ba744086a6b22d767dc2ef980883a0b3a58560379f474ea8f0634a4f580c6"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 12,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 15,
+        "v9_digest": "f4887adbae6e4c7a042b52b4ba8d36bcc893e8c0097fb4e1aaebb42ad596e979"
+      }
+    ],
+    "cr-r-swift-crew-looker-tidebinder-lightning-bolt-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 0,
+        "v9_digest": "72fa427cb28736eca3015714352c675f13ca3bbc1058fd59541a6ac184548905"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 1,
+        "v9_digest": "f7abab516238fba99bca6dc43430767540e1037761d934432bf80bbf03c442e4"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "26a6255908518bb58dd8fda73f115fd49d7430ac4bece37cb011efc0f1a4e970"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "7d801487557154ce95697ac446bb4b07fcadbf02bd8bfca713f2f61e54e49519"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "dd1976f2bbae2f1af4c1c99efa9892e41c246ed2ff3d17decd1c3f860648bbc6"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "11b12db2719efecf60c732bebe99333953b5f4ae6cf12cf4479632f8f347618c"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "54b998bd25fc549243fc6fcd29753dfe98d7303786998bc3a52c7f5faf86d662"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "71d0fe25e83b562b3a6cd510c988261469c2f1b917a1d7aa2d8814335753b487"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "87bd7252e38630f7d5bb2f20a320411c5f6231d64a4cc0a586288023eed48d17"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "7b3f4311695664f36b10e18a2e71bccadc814abbd8458fe7c6f1fc8b38e0c083"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 10,
+        "v9_digest": "2973cf8618ca4da30c7e11cc78fea0918ffe9e8dab6e710eaf6c4d26fb3f57e8"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 11,
+        "v9_digest": "1c3ba744086a6b22d767dc2ef980883a0b3a58560379f474ea8f0634a4f580c6"
+      },
+      {
+        "outcomes": [
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))",
+          "Refuses(Action(InvalidDecisionRelation))"
+        ],
+        "step": 12,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 13,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 14,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)",
+          "Refuses(ObservationContract)"
+        ],
+        "step": 15,
+        "v9_digest": "f4887adbae6e4c7a042b52b4ba8d36bcc893e8c0097fb4e1aaebb42ad596e979"
+      }
+    ],
     "cr-r-swift-crew-removed-lightning-bolt-p0": [
       {
         "outcomes": [
