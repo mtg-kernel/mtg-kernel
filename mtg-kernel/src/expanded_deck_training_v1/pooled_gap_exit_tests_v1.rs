@@ -411,10 +411,16 @@ fn p7_the_watchdog_declares_hello_header_and_body_stalls() {
         took <= bound,
         "the body stall took {took:?}, above {bound:?}"
     );
-    assert_eq!(
-        body.peer.credit_used_v1(),
-        (0, 0),
-        "the partial body's charge returns"
+    // The partial body's charge returns once its reader, its read ended by the close's
+    // interrupt, has dropped the bytes (revision 14, B1): promptly, not at the close itself.
+    let closed = Instant::now();
+    eventually_v1("the partial body's charge returns", || {
+        body.peer.credit_used_v1() == (0, 0) && body.peer.reader_exited_v1()
+    });
+    assert!(
+        closed.elapsed() <= SLACK_V1,
+        "the interrupted reader let go after {:?}",
+        closed.elapsed()
     );
     assert!(!rig.durable_v1(key.1), "a partial body commits nothing");
     assert!(!rig.receiver.run_stop_v1().stopped_v1());
