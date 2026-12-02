@@ -129,6 +129,9 @@ pub(crate) struct ReceiverHooksV1 {
     pub(crate) hold_all_workers: bool,
     /// The gap worker waits after verifying, before its claim (the claim exits).
     pub(crate) hold_gap_before_claim: bool,
+    /// Each session's writer stalls inside its write, once the send is decided, until the hook
+    /// clears or the session ends (the stalled-writer exit, §6).
+    pub(crate) stall_writes: bool,
 }
 
 /// What a bound body holds until its last reference (revision 8 §4.9).
@@ -351,6 +354,12 @@ impl PeerSessionV1 {
     /// Why the session ended, once it has.
     pub(crate) fn end_v1(&self) -> Option<String> {
         lock(&self.state).end.clone()
+    }
+
+    /// The session's in-credit charges now, as (wire, decoded): the "no second credit" exits.
+    pub(crate) fn credit_used_v1(&self) -> (u64, u64) {
+        let state = lock(&self.state);
+        (state.wire_used, state.decoded_used)
     }
 
     fn forget_v1(&self, key: KeyV1) {
@@ -669,6 +678,10 @@ impl ReceiverV1 {
             }
             lock(&peer.state).io =
                 Some(IoV1::Writing(Instant::now() + self.settings.deadline_v1(0)));
+            // The stalled-writer exit: the send is decided, and the write stalls in place.
+            while lock(&self.state).hooks.stall_writes && peer.alive_v1() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let written = write_frame_v1(writer, &header, &[])
                 .map_err(|e| e.to_string())
                 .and_then(|()| writer.flush().map_err(err));
