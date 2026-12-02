@@ -28,10 +28,13 @@
 //! committed one and reproduce the chain link. Hash-resolving audits stay
 //! absolute: a kept file (a retained update's, or a protected episode's) must
 //! be present and match its pin, and an unretained one resolves only by
-//! regeneration, so it is listed as resolvable only while regeneration's own
-//! prerequisite holds: its saved collection command is exactly the one the
-//! plan rebuilds for its original collect directory
-//! (`check_saved_collection_command_v1`).
+//! regeneration. Verification checks every committed iteration's saved
+//! collection command, a retained update's and a default full run's too, and
+//! regeneration checks each one it reruns. The command must lie in one of the
+//! iteration's own attempts and hold exactly the bytes the writer publishes
+//! for the command the plan rebuilds for that attempt's original collect
+//! directory (`check_saved_collection_command_v1`). So an unretained update
+//! is listed as resolvable only while regeneration could rerun it.
 //!
 //! The audits accept exactly the run classes a light archive admits, for a
 //! light and a default full run alike: a run with EX1 (or W5, which runs
@@ -1781,12 +1784,14 @@ fn verify_stored_sources_v1(
 /// every kept trajectory file (a retained update's or a protected episode's)
 /// present and every present file against its pin, and every retry ledger
 /// against its pin. A kept file that is missing or differs fails the audit.
-/// An unretained update's absent trajectories are listed as resolvable by
-/// regeneration only when regeneration's own prerequisite holds, its saved
-/// collection command (`check_saved_collection_command_v1`); otherwise they
-/// resolve by no means and the audit fails. For a default full run it
-/// derives the same chain from the receipts and files, and every file must
-/// be present.
+/// Every committed iteration's saved collection command, a retained update's
+/// and a default full run's too, must be in one of the iteration's own
+/// attempts with exactly the writer's bytes for the command the plan rebuilds
+/// (`check_saved_collection_command_v1`). An unretained update's absent
+/// trajectories are listed as resolvable by regeneration, which reruns that
+/// command, only on that basis; otherwise they resolve by no means and the
+/// audit fails. For a default full run it derives the same chain from the
+/// receipts and files, and every file must be present.
 pub fn verify_trajectory_archive_v1(root: &Path) -> Result<Value, String> {
     let _strict = verified_bytes_cache_v1::global_v1().strict_reads_v1();
     let _shared = lock_run_shared_v1(root)?;
@@ -1802,6 +1807,7 @@ pub fn verify_trajectory_archive_v1(root: &Path) -> Result<Value, String> {
     let mut verified_files = 0usize;
     let mut protected_files = 0usize;
     let mut verified_ledgers = 0usize;
+    let mut verified_commands = 0usize;
     let mut stored_bytes = 0u64;
     for (index, iteration) in walked.iterations.iter().enumerate() {
         let retained = archive.retains_update_v1(iteration.update);
@@ -1834,21 +1840,30 @@ pub fn verify_trajectory_archive_v1(root: &Path) -> Result<Value, String> {
             verified_ledgers += 1;
         }
         verified_files += present;
-        if present < iteration.trajectories.len() {
-            let episodes = resolve_episodes(
-                &run.config,
-                index,
-                &iteration.source,
-                &walked.history[..index],
-            )?;
-            check_saved_collection_command_v1(&run.config, iteration, index, &episodes).map_err(
-                |error| {
+        // Every committed iteration's saved collection command, a retained
+        // update's and a default full run's too; a pruned update resolves by
+        // regeneration only on it.
+        let pruned = present < iteration.trajectories.len();
+        let episodes = resolve_episodes(
+            &run.config,
+            index,
+            &iteration.source,
+            &walked.history[..index],
+        )?;
+        check_saved_collection_command_v1(&run.config, iteration, index, &episodes).map_err(
+            |error| {
+                if pruned {
                     format!(
                         "iteration {index}: its pruned trajectories cannot resolve by \
                          regeneration: {error}"
                     )
-                },
-            )?;
+                } else {
+                    format!("iteration {index}: {error}")
+                }
+            },
+        )?;
+        verified_commands += 1;
+        if pruned {
             by_regeneration.push(index);
         }
         iterations.push(json!({
@@ -1882,6 +1897,7 @@ pub fn verify_trajectory_archive_v1(root: &Path) -> Result<Value, String> {
         "protected_trajectory_files": protected_files,
         "stored_trajectory_bytes": stored_bytes,
         "verified_retry_ledgers": verified_ledgers,
+        "verified_collection_commands": verified_commands,
         "verified_inputs": verified_inputs,
         "verified_checkpoints": verified_checkpoints,
         "final_checkpoint": final_checkpoint,
@@ -2034,30 +2050,63 @@ pub fn regenerate_trajectories_v1(
     }))
 }
 
-/// Regeneration's own prerequisite for committed iteration `index`
-/// (`target`, whose schedule is `episodes`): the saved collection command of
-/// the attempt that collected it (`collect-command.json`, beside its collect
-/// directory) is present and is exactly the command the run plan and the
-/// committed receipts rebuild for that attempt, its original collect
-/// directory included (the writer's own check of a saved command,
-/// `check_saved_collect_command`). Verification lists an iteration as
-/// resolvable by regeneration only when this holds, and regeneration checks
-/// it before it runs anything.
+/// The attempt directory that collected committed iteration `index` of the
+/// run whose plan names `output_directory`, joined as the writer joins it:
+/// `<output_directory>/iterations/<index:06>/attempt-<NNNNNN>`. The receipt's
+/// collection pin must name `collect/collection.json` in one of that
+/// iteration's own attempts, so the collect directory the command was saved
+/// for is established by the plan and the iteration's index, not by the
+/// receipt alone; a collection named anywhere else is refused.
+fn collecting_attempt_v1(
+    output_directory: &Path,
+    index: usize,
+    collection: &PinnedFileV1,
+) -> Result<PathBuf, String> {
+    fn named(path: Option<&Path>) -> Option<&str> {
+        path.and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+    }
+    let iteration = output_directory
+        .join("iterations")
+        .join(format!("{index:06}"));
+    let collect = collection.path.parent();
+    let attempt = collect.and_then(Path::parent);
+    let attempt_name = named(attempt).filter(|name| {
+        name.strip_prefix("attempt-")
+            .is_some_and(|number| number.len() == 6 && number.bytes().all(|b| b.is_ascii_digit()))
+    });
+    match attempt_name {
+        Some(name)
+            if named(Some(collection.path.as_path())) == Some("collection.json")
+                && named(collect) == Some("collect")
+                && attempt.and_then(Path::parent) == Some(iteration.as_path()) =>
+        {
+            Ok(iteration.join(name))
+        }
+        _ => Err(
+            "the committed collection does not lie in one of its iteration's own attempts".into(),
+        ),
+    }
+}
+
+/// The saved collection command of committed iteration `index` (`target`,
+/// whose schedule is `episodes`): `collect-command.json` of the attempt that
+/// collected it, which must be one of the iteration's own attempts
+/// (`collecting_attempt_v1`), must be present and must hold exactly the bytes
+/// the writer publishes (`publish`) for the command the run plan and the
+/// committed receipts rebuild for that attempt's original collect directory.
+/// Verification checks it for every committed iteration (a retained update's,
+/// a pruned one's, a default full run's), and lists a pruned update as
+/// resolvable by regeneration only on that basis; regeneration checks it
+/// before it reruns that command into scratch.
 fn check_saved_collection_command_v1(
     config: &NativeExpandedTrainingRunV1,
     target: &CommittedIterationV1,
     index: usize,
     episodes: &[ExpandedEpisodeV1],
 ) -> Result<(), String> {
-    let collect = target
-        .collection
-        .path
-        .parent()
-        .ok_or("collection has no directory")?;
-    let saved = collect
-        .parent()
-        .ok_or("collection has no attempt")?
-        .join("collect-command.json");
+    let attempt = collecting_attempt_v1(&config.output_directory, index, &target.collection)?;
+    let saved = attempt.join("collect-command.json");
     check(
         present_v1(&saved)?,
         &format!(
@@ -2071,14 +2120,24 @@ fn check_saved_collection_command_v1(
         &target.source,
         episodes,
         None,
-        collect.to_path_buf(),
+        attempt.join("collect"),
     );
-    check_saved_collect_command(&saved, &rebuilt).map_err(|error| {
-        format!(
-            "the saved collection command differs from the one the run plan rebuilds for its \
-             collect directory: {error}"
-        )
-    })
+    let expected = serde_json::to_vec(&rebuilt).map_err(err)?;
+    let file = File::open(&saved).map_err(err)?;
+    let metadata = file.metadata().map_err(err)?;
+    check(
+        metadata.is_file() && metadata.len() <= SMALL_CAP,
+        "the saved collection command is not a bounded regular file",
+    )?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(SMALL_CAP + 1)
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    check(
+        bytes == expected,
+        "the saved collection command differs from the bytes the writer publishes for the command \
+         the run plan rebuilds for its original collect directory",
+    )
 }
 
 /// Whether the regenerated pin `fresh` names its own slot in the scratch

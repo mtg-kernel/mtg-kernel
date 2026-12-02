@@ -27,6 +27,12 @@
 //! a completion must be the one writer recovery rebuilds; and the resident
 //! child changes a held transitive parameter file, which only the guarded
 //! load reads.
+//!
+//! Round 5 (the r5 reviewer's interim note): verification checks every
+//! committed iteration's saved collection command, not only a pruned
+//! update's. One test each covers a retained update's command, the exact
+//! bytes in both audits, a default full run's commands, and a committed
+//! collection that must lie in one of its iteration's own attempts.
 
 use super::*;
 use crate::native_expanded_training_run_v1::trajectory_archive_v1::{
@@ -1781,7 +1787,13 @@ fn a_light_run_crashed_at_any_publication_resumes_to_the_uninterrupted_result() 
                 });
             assert!(crashed, "{case}: never reached");
             let error = crashed_run.unwrap_err();
-            assert!(error.contains("injected crash"), "{case}: {error}");
+            // The crash plan's two errors (durable_publication_v1): the
+            // planned publication's and the one after it.
+            assert!(
+                error.contains("crash at the planned publication")
+                    || error.contains("crash: the process is gone"),
+                "{case}: {error}"
+            );
             for path in files_under_v1(&directory).keys() {
                 let name = path.file_name().unwrap().to_str().unwrap();
                 assert!(
@@ -2612,4 +2624,154 @@ fn a_completion_must_be_the_one_writer_recovery_rebuilds() {
         verify_trajectory_archive_v1(&directory).unwrap()["completion_verified"],
         true
     );
+}
+
+/// The collection pin of iteration `index` in the run result `result`, and
+/// the saved collection command beside its collect directory.
+fn collection_and_saved_command_v1(result: &Value, index: usize) -> (PinnedFileV1, PathBuf) {
+    let collection = parse_pin(&iteration_receipt_v1(result, index), "collection").unwrap();
+    let saved = collection
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .join("collect-command.json");
+    (collection, saved)
+}
+
+/// Review round 5 (the r5 reviewer's interim note): verification checks a
+/// retained update's saved collection command too, not only a pruned
+/// update's. With retained iteration 0's command deleted, verification is
+/// refused. 724b5ac5 checked only a pruned update's command and passed.
+#[test]
+fn verification_checks_a_retained_updates_saved_collection_command() {
+    let (_root, mut config) = archive_config_v1("retained-command");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, Some(2)).unwrap();
+    let audit = verify_trajectory_archive_v1(&directory).unwrap();
+    assert_eq!(audit["retained_iterations"], json!([0]));
+    let (_, saved) = collection_and_saved_command_v1(&result, 0);
+    let saved_bytes = fs::read(&saved).unwrap();
+    fs::remove_file(&saved).unwrap();
+    let error = verify_trajectory_archive_v1(&directory)
+        .expect_err("verification must refuse a retained update whose saved command is missing");
+    assert!(
+        error.starts_with("iteration 0: ") && error.contains("is missing"),
+        "{error}"
+    );
+    fs::write(&saved, &saved_bytes).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 5: both audits compare a saved collection command with the
+/// exact bytes the writer publishes, not only as a JSON value. Retained
+/// iteration 0's command rewritten with the same value in other bytes
+/// (pretty printed) is refused by regeneration and verification. 724b5ac5
+/// compared JSON values in regeneration and did not check a retained command
+/// in verification, so both passed.
+#[test]
+fn both_audits_compare_a_saved_collection_command_byte_for_byte() {
+    let (root, mut config) = archive_config_v1("command-bytes");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, Some(2)).unwrap();
+    let (_, saved) = collection_and_saved_command_v1(&result, 0);
+    let saved_bytes = fs::read(&saved).unwrap();
+    let value: Value = serde_json::from_slice(&saved_bytes).unwrap();
+    let pretty = serde_json::to_vec_pretty(&value).unwrap();
+    assert_ne!(pretty, saved_bytes);
+    fs::write(&saved, &pretty).unwrap();
+    for (label, outcome) in [
+        (
+            "regeneration",
+            regenerate_trajectories_v1(&directory, 0, 0, &root.join("scratch"), true),
+        ),
+        ("verification", verify_trajectory_archive_v1(&directory)),
+    ] {
+        let error = match outcome {
+            Ok(record) => panic!("{label} must refuse a saved command in other bytes: {record}"),
+            Err(error) => error,
+        };
+        assert!(
+            error.starts_with("iteration 0: ")
+                && error.contains("saved collection command differs"),
+            "{label}: {error}"
+        );
+    }
+    fs::write(&saved, &saved_bytes).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 5: verification checks a default full run's saved collection
+/// commands too, the record of every collection the run ran (regeneration
+/// refuses a default full run, which keeps every trajectory). With iteration
+/// 0's command naming another output directory, verification is refused.
+/// 724b5ac5 checked no saved command of a default full run.
+#[test]
+fn verification_checks_a_default_full_runs_saved_collection_commands() {
+    let (_root, config) = archive_config_v1("full-command");
+    assert!(config.trajectory_archive.is_default_full());
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, Some(1)).unwrap();
+    let (_, saved) = collection_and_saved_command_v1(&result, 0);
+    let saved_bytes = fs::read(&saved).unwrap();
+    let mut moved: Value = serde_json::from_slice(&saved_bytes).unwrap();
+    moved["output_directory"] = json!(directory.join("elsewhere").join("collect"));
+    write_json_v1(&saved, &moved);
+    let error = verify_trajectory_archive_v1(&directory).expect_err(
+        "verification must refuse a default full run's saved command with another output directory",
+    );
+    assert!(
+        error.starts_with("iteration 0: ") && error.contains("saved collection command differs"),
+        "{error}"
+    );
+    fs::write(&saved, &saved_bytes).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 5: the collect directory a saved command was written for is
+/// established by the plan and the iteration's index, not by the receipt
+/// alone. Receipt 0 of a partial run (so no completion pins it) re-pointed
+/// at an identical copy of its collection outside its iteration's attempts,
+/// with a command saved beside the copy for the copy's directory, is refused
+/// by both audits. 724b5ac5 took the receipt's word for the directory.
+#[test]
+fn a_committed_collection_must_lie_in_one_of_its_iterations_own_attempts() {
+    let (root, mut config) = archive_config_v1("collection-attempt");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, Some(2)).unwrap();
+    let (collection, saved) = collection_and_saved_command_v1(&result, 0);
+    let relocated = directory.join("relocated").join("attempt-000000");
+    fs::create_dir_all(relocated.join("collect")).unwrap();
+    let copy = relocated.join("collect").join("collection.json");
+    fs::copy(&collection.path, &copy).unwrap();
+    let mut command: Value = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+    command["output_directory"] = json!(relocated.join("collect"));
+    write_json_v1(&relocated.join("collect-command.json"), &command);
+    let receipt_path = receipt_path_v1(&directory, 0);
+    let receipt_bytes = fs::read(&receipt_path).unwrap();
+    let mut receipt: Value = serde_json::from_slice(&receipt_bytes).unwrap();
+    receipt["collection"] = json!({"path": copy, "sha256": collection.sha256});
+    write_json_v1(&receipt_path, &receipt);
+    for (label, outcome) in [
+        ("verification", verify_trajectory_archive_v1(&directory)),
+        (
+            "regeneration",
+            regenerate_trajectories_v1(&directory, 0, 0, &root.join("scratch"), true),
+        ),
+    ] {
+        let error = match outcome {
+            Ok(record) => panic!("{label} must refuse a collection outside its attempts: {record}"),
+            Err(error) => error,
+        };
+        assert!(
+            error.starts_with("iteration 0: ")
+                && error.contains("does not lie in one of its iteration's own attempts"),
+            "{label}: {error}"
+        );
+    }
+    fs::write(&receipt_path, &receipt_bytes).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
 }
