@@ -103,7 +103,7 @@ pub(super) fn pay_and_draw(
         .ok_or("optional payment became unpayable")?;
     crate::engine::pay_plan(state, pending.ctx.controller, &payment);
     // The completed payment fixes the count of a draw staged for replacements.
-    if super::standard_staged_draws_v1::stage_paid_draw(state, pending, amount, path) {
+    if super::standard_staged_draws_v1::stage_paid_draw(state, pending, amount, path)? {
         return Ok(());
     }
     execute(
