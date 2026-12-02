@@ -10,7 +10,10 @@ use super::pooled_ingest_v1::{
 };
 use super::pooled_journal_v1::read_journal_v1;
 use super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1};
-use super::pooled_test_support_v1::{live_peer_v1, record_frame_v1, LivePeerV1, RigV1};
+use super::pooled_frame_relay_v1::deliver_v1;
+use super::pooled_test_support_v1::{
+    live_peer_v1, record_frame_v1, scripted_peer_v1, LivePeerV1, RigV1,
+};
 use super::*;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1254,5 +1257,116 @@ fn gate_drainage_commits_while_two_sessions_send_durable_replays() {
     }
     assert!(!rig.receiver.run_stop_v1().stopped_v1());
     assert_eq!(journal_kinds_v1(&rig, "batch_committed").len(), 1);
+    rig.close_v1();
+}
+
+/// A local submission of `bytes` for `slot`, as a local worker's reissue would submit it.
+fn submit_locally_v1(rig: &RigV1, slot: u64, bytes: Vec<u8>) -> IngestDecisionV1 {
+    let bytes = Arc::new(bytes);
+    let submission = SubmissionV1 {
+        slot: slot as usize,
+        generation: 0,
+        source: SubmissionSourceV1::Local { worker: 0 },
+        kind: SubmissionKindV1::Record(SlotIdentityV1 {
+            behavior_sha256: rig.behavior.clone(),
+            payload_sha256: sha256_hex_v1(&bytes),
+            attempt: 0,
+            ledger_sha256: super::pooled_actor_v1::ledger_sha256_v1(&[]).unwrap(),
+        }),
+    };
+    rig.committer
+        .submit_v1(&submission, Some(&bytes), None, Vec::new())
+        .unwrap()
+        .decision
+}
+
+/// P3's opening, shared by both outcomes: a remote record's payload is published, but its
+/// journal append fails (the hook), so the slot is not complete. The transmission gets RELEASE,
+/// and its lease ends, so the slot is reissued locally. Returns the record and its file's path.
+fn p3_journal_failure_v1(rig: &RigV1, live: &LivePeerV1) -> (u64, FrameV1, PathBuf) {
+    let key = live.next_lease_v1(WAIT_V1);
+    rig.committer.fail_journal_for_test_v1(key.1 as usize);
+    let frame = rig.record_v1(key, 1);
+    live.send_v1(&frame);
+    assert!(
+        reply_within_v1(live, WAIT_V1, |header| {
+            matches!(header, FrameHeaderV1::Release { transmission: 1, .. })
+        })
+        .is_some(),
+        "a local failure gives the transmission RELEASE"
+    );
+    assert!(!rig.durable_v1(key.1), "the slot is not complete");
+    assert!(live.peer.end_v1().is_none(), "a local failure blames no one");
+    let path = rig.root.join(format!(
+        "rig/iterations/000000/attempt-000000/collect/episode-{:04}.json",
+        key.1
+    ));
+    assert!(path.exists(), "the payload was published before the journal append");
+    (key.1, frame, path)
+}
+
+/// P3, as A2 amends it, with an equal local record. After the journal failure, the local
+/// reissue's equal record adopts the existing file with no relink, journals and completes. The
+/// recorded copy, presented later on a replacement session, is refused and counted: never
+/// acknowledged, never judged. The run continues.
+#[test]
+fn p3_a_journal_failure_is_reissued_locally_and_an_equal_record_adopts_the_file() {
+    let mut rig = RigV1::new_v1(
+        "pooled-exit-p3-equal",
+        4,
+        2_026_121_000,
+        Duration::from_secs(600),
+        ReceiverSettingsV1::default(),
+        ReceiverHooksV1::default(),
+    );
+    let live = live_peer_v1(&rig.receiver, "p3-equal", 1);
+    rig.open_v1(&[&live]);
+    let (slot, frame, path) = p3_journal_failure_v1(&rig, &live);
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(rig.commit_locally_v1(slot), IngestDecisionV1::Publish);
+    assert!(rig.durable_v1(slot));
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        modified,
+        "the existing file is adopted, with no relink"
+    );
+    assert_eq!(fs::read(&path).unwrap(), rig.reference_v1(slot));
+    let refused = rig.receiver.refused_bindings_v1();
+    let (late, mut script, _replies) = scripted_peer_v1(&rig.receiver, "p3-equal-late");
+    deliver_v1(&mut script, &frame).unwrap();
+    eventually_v1("the replacement session closes", || late.end_v1().is_some());
+    assert_eq!(rig.receiver.refused_bindings_v1(), refused + 1, "refused and counted");
+    assert!(!rig.receiver.run_stop_v1().stopped_v1());
+    assert_eq!(rig.committer.phase_v1(), BatchPhaseV1::Open);
+    live.peer.close_v1(Duration::from_secs(5));
+    rig.close_v1();
+}
+
+/// P3 with a divergent local record: after the journal failure, the local reissue's record
+/// differs from the published file. The comparison with the existing file under the slot's lock
+/// is a conflict, so the open batch fails: the stop exit, with the remote record's file left as
+/// it was.
+#[test]
+fn p3_a_divergent_local_record_after_a_journal_failure_takes_the_stop_exit() {
+    let mut rig = RigV1::new_v1(
+        "pooled-exit-p3-divergent",
+        4,
+        2_026_120_300,
+        Duration::from_secs(600),
+        ReceiverSettingsV1::default(),
+        ReceiverHooksV1::default(),
+    );
+    let live = live_peer_v1(&rig.receiver, "p3-divergent", 1);
+    rig.open_v1(&[&live]);
+    let (slot, _frame, path) = p3_journal_failure_v1(&rig, &live);
+    let divergent = divergent_v1(&rig.reference_v1(slot));
+    assert!(matches!(
+        submit_locally_v1(&rig, slot, divergent),
+        IngestDecisionV1::FailBatch { .. }
+    ));
+    assert_eq!(rig.committer.phase_v1(), BatchPhaseV1::Failed);
+    assert!(rig.receiver.run_stop_v1().stopped_v1());
+    assert_eq!(fs::read(&path).unwrap(), rig.reference_v1(slot), "the file stands");
+    live.peer.close_v1(Duration::from_secs(5));
     rig.close_v1();
 }
