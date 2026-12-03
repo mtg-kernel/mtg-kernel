@@ -1891,8 +1891,8 @@ fn export_versioned(
                 // A spell copy's creation and departure records. V tracks no
                 // copy a producer makes (only a cast copy, at its SpellCast),
                 // so their references become tombstones, and an export with
-                // a live copy refuses at the copy's row (R1), as before the
-                // records.
+                // a live copy refuses, as before the records: R2 where the
+                // export pins the copy (its controller's view), R1 otherwise.
                 | crate::event::CommittedEvent::SpellCopyCreatedV1 { .. }
                 | crate::event::CommittedEvent::SpellCopyCeasedV1 { .. }
                 // The public cast announcement right before SpellCast; an

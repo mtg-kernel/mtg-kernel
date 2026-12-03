@@ -497,11 +497,43 @@ fn paid_storm_virtual_time_stop_exiles_original_and_copy_then_copy_ceases_both_s
                 copy: copy.source,
                 stack_item_id: copy.v4.stack_item_id,
             });
+        let refusal = |altered: &GameState| {
+            let mut altered = restore(altered);
+            let (object, error) =
+                crate::engine::validate_restored_cast_receipts_v1(&mut altered).unwrap_err();
+            assert_eq!(object, copy.source);
+            error
+        };
+        // Each such change is refused by the disposal check itself, before
+        // the later records check (review of round 10).
+        let disposal = "end-turn spell copy disposal differs from its records";
+        assert_eq!(refusal(&departed), disposal);
         let mut departed = restore(&departed);
         assert!(matches!(
             advance_until_decision(&mut departed),
             Decision::Halted { source, .. } if source == copy.source
         ));
+        // A disposed copy outside exile.
+        let mut outside = state.clone();
+        outside.objects.get_mut(copy.source).zone = Zone::Graveyard;
+        assert_eq!(refusal(&outside), disposal);
+        // A disposed copy that moved again after its exile.
+        let mut moved = state.clone();
+        let mut again = moved
+            .engine
+            .event_history
+            .iter()
+            .find(|event| {
+                matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Stack, to: Zone::Exile, .. } if *object == copy.source)
+            })
+            .cloned()
+            .unwrap();
+        if let CommittedEvent::ZoneChange { from, to, .. } = &mut again {
+            *from = Zone::Exile;
+            *to = Zone::Graveyard;
+        }
+        moved.engine.event_history.push(again);
+        assert_eq!(refusal(&moved), disposal);
     }
 }
 

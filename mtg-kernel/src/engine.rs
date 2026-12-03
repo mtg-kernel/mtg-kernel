@@ -3299,6 +3299,58 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
     Ok(())
 }
 
+/// The stack identities of rows whose resolution has begun and waits on a
+/// choice. The engine puts such a row back on the stack until the choice is
+/// made (608.2): a resumable effect's resolving item, Chain Lightning's
+/// resolving parent, an ability or spell finishing after a discard, a spell
+/// finishing after an optional cost, and the parent of a cast made during
+/// its resolution.
+fn paused_resolution_items_v1(state: &GameState) -> std::collections::BTreeSet<u64> {
+    let mut ids = std::collections::BTreeSet::new();
+    let spell_rows = |source: ObjectId| {
+        state
+            .stack
+            .iter()
+            .filter(move |row| row.kind == StackItemKind::Spell && row.source == source)
+            .map(|row| row.v4.stack_item_id.0)
+    };
+    if let Some(pending) = &state.engine.pending_effect {
+        ids.insert(pending.resolving_item.v4.stack_item_id.0);
+    }
+    if let Some(pending) = &state.engine.pending_spell_copy {
+        ids.insert(pending.resolving_stack_item.0);
+    }
+    if let Some(pending) = &state.engine.pending_discard {
+        match &pending.resume {
+            DiscardResume::FinishAbilityResolution { stack_item_id }
+            | DiscardResume::FinishEffectContinuation { stack_item_id, .. } => {
+                ids.insert(stack_item_id.0);
+            }
+            DiscardResume::FinishSpellResolution { source, .. } => ids.extend(spell_rows(*source)),
+            _ => {}
+        }
+    }
+    let spell_resumes = [
+        state
+            .engine
+            .pending_optional_cost
+            .as_ref()
+            .and_then(|pending| pending.spell_resume),
+        state
+            .engine
+            .pending_optional_cost_sacrifice
+            .as_ref()
+            .and_then(|pending| pending.spell_resume),
+    ];
+    for (source, _) in spell_resumes.into_iter().flatten() {
+        ids.extend(spell_rows(source));
+    }
+    if let Some(parent) = resolution_cast_v1::paused_parent(state) {
+        ids.insert(parent.0);
+    }
+    ids
+}
+
 /// Copies one producer puts on the stack together leave it in its order
 /// (405.5, 608.2): the producer pushes each copy on top, so a sibling made
 /// after another sits above it and leaves first, unless a stack object put
@@ -3309,10 +3361,13 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
 /// which printing it is: such a spell could only if it can target a spell
 /// and, where spell targets are recorded, targeted the lower copy. An
 /// identity without one (an ability, such as a Ward trigger) could have.
-/// None could while it is still on the stack: it has not resolved. A
-/// copy leaves at its departure record, at its end-turn disposal (the whole
-/// stack at once) or, as a resolved permanent, at its entry. Its targets are
-/// final only while it is on the stack.
+/// None could while it is still on the stack, which means it has not
+/// resolved, unless its resolution has begun and waits on a choice: the
+/// engine keeps that row on the stack meanwhile (608.2), and it may already
+/// have removed the copy (`paused_resolution_items_v1`). A copy leaves at
+/// its departure record, at its end-turn disposal (the whole stack at once)
+/// or, as a resolved permanent, at its entry. Its targets are final only
+/// while it is on the stack.
 ///
 /// Stack identities are issued in order, so an identity issued after one
 /// whose record follows the departure was issued after it too, and cannot
@@ -3399,12 +3454,18 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
             .is_none_or(|&at| at >= later)
     };
     // Stack objects still on the stack, and an activation still being
-    // announced with its identity reserved: none has resolved yet.
+    // announced with its identity reserved: none has resolved yet. A row
+    // whose resolution waits on a choice is the exception: the engine keeps
+    // it on the stack while it resolves (608.2), and it may already have
+    // removed a copy (Mystic Confluence counters a copy, then asks about the
+    // next one).
+    let paused = paused_resolution_items_v1(state);
     let on_stack: std::collections::BTreeSet<u64> = state
         .stack
         .iter()
         .chain(&state.engine.spellbench_neutral_v1.pending_activation)
         .map(|row| row.v4.stack_item_id.0)
+        .filter(|id| !paused.contains(id))
         .collect();
     // Each copy's exit, and whether an end-turn disposal took it (with the
     // whole stack, whatever its order; the resolving spell that ended the
@@ -3482,10 +3543,11 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
             .find(|&(_, &(at, _))| at > left)
             .map_or(state.engine.next_stack_item_id + 1, |(&id, _)| id);
         // A later identity could have removed the lower copy only once it
-        // left the stack (one still there has not resolved), and only if no
-        // record places it (an ability, such as a Ward trigger) or it is a
-        // spell that can target a spell and, where spell targets are
-        // recorded, targeted the lower copy.
+        // left the stack or while its resolution waits on a choice (one
+        // still there otherwise has not resolved), and only if no record
+        // places it (an ability, such as a Ward trigger) or it is a spell
+        // that can target a spell and, where spell targets are recorded,
+        // targeted the lower copy.
         let could_remove = |id: u64| {
             !on_stack.contains(&id)
                 && match issued_at.get(&id) {
@@ -47189,6 +47251,18 @@ mod tests {
                 .0,
             first
         );
+        // ...unless its resolution has begun and waits on a choice: the
+        // engine keeps that row on the stack (608.2), and it may already
+        // have removed the copy (review of round 10, A1).
+        let mut paused = pending.clone();
+        paused.engine.pending_discard = Some(PendingDiscard {
+            player: PlayerId::P0,
+            count: 1,
+            resume: DiscardResume::FinishAbilityResolution {
+                stack_item_id: StackItemId(pending.engine.next_stack_item_id),
+            },
+        });
+        assert!(validate_spell_copy_departure_order_v1(&paused).is_ok());
         // ...unless a cast the history places after the departure was
         // issued before it.
         let mut later = swapped.clone();
@@ -47259,6 +47333,264 @@ mod tests {
             )
         );
         assert!(validate_spell_copy_records_v1(&state).is_ok());
+    }
+
+    /// Review of round 10, A1: a genuine save taken while a resolution waits
+    /// on a choice. Weather the Storm's Storm trigger makes two copies, the
+    /// first below the second, and P1's Mystic Confluence counters both and
+    /// Weather the Storm. P0 declines to pay for the first copy, which ceases
+    /// at once, and Confluence's row stays on the stack while P0 decides for
+    /// the second (608.2). Saved there, the position restores and play goes
+    /// on: the paused Confluence removed the lower copy. The same row before
+    /// its resolution began still does not count.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_resolution_paused_on_a_choice_removed_the_lower_sibling_copy() {
+        let mut state = ready_game_in_main1(0);
+        let bolts = [(); 2].map(|()| put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt"));
+        let weather = put_in_hand(&mut state, PlayerId::P0, "Weather the Storm");
+        let confluence = put_in_hand(&mut state, PlayerId::P1, "Mystic Confluence");
+        // P0: the Bolts, Weather the Storm, and three more to pay a tax with.
+        let pool = &mut state.players[0].mana_pool;
+        pool[ManaColor::R.pool_index()] = 2;
+        pool[ManaColor::G.pool_index()] = 1;
+        pool[ManaColor::C.pool_index()] = 4;
+        let pool = &mut state.players[1].mana_pool;
+        pool[ManaColor::U.pool_index()] = 2;
+        pool[ManaColor::C.pool_index()] = 3;
+        for bolt in bolts {
+            step(&mut state, Action::CastSpell(bolt)).unwrap();
+            step(
+                &mut state,
+                Action::ChooseTarget(Target::Player(PlayerId::P1)),
+            )
+            .unwrap();
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+        }
+        step(&mut state, Action::CastSpell(weather)).unwrap();
+        let copies = |state: &GameState| -> Vec<ObjectId> {
+            state
+                .objects
+                .iter()
+                .filter(|(_, object)| {
+                    object
+                        .spell_copy_origin
+                        .is_some_and(|origin| origin.parent == weather)
+                })
+                .map(|(id, _)| id)
+                .collect()
+        };
+        // Pass until the Storm copies wait on the stack; P0 then passes.
+        loop {
+            let decision = advance_until_decision(&mut state);
+            let made = copies(&state);
+            if made.len() == 2
+                && made
+                    .iter()
+                    .all(|copy| state.stack.iter().any(|row| row.source == *copy))
+            {
+                assert!(
+                    matches!(
+                        decision,
+                        Decision::CastSpellOrPass {
+                            player: PlayerId::P0,
+                            ..
+                        }
+                    ),
+                    "{decision:?}"
+                );
+                step(&mut state, Action::Pass).unwrap();
+                break;
+            }
+            match decision {
+                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                other => panic!("unexpected decision before the copies wait: {other:?}"),
+            }
+        }
+        let &[first, second] = copies(&state).as_slice() else {
+            panic!("Storm made two copies");
+        };
+        assert!(first < second);
+        // P1 casts Mystic Confluence: counter, counter, counter.
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            }
+        ));
+        step(&mut state, Action::CastSpell(confluence)).unwrap();
+        let mut targets = [first, second, weather].into_iter();
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseSpellMode { legal_modes, .. } => {
+                    assert!(legal_modes.contains(&0), "{legal_modes:?}");
+                    step(&mut state, Action::ChooseSpellMode(0)).unwrap();
+                }
+                Decision::ChooseTargets { .. } => {
+                    let target = targets.next().expect("three spell targets");
+                    step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                }
+                Decision::CastSpellOrPass {
+                    player: PlayerId::P1,
+                    ..
+                } => break,
+                other => panic!("unexpected decision while casting Confluence: {other:?}"),
+            }
+        }
+        let row = state.stack.last().unwrap().clone();
+        assert_eq!(row.source, confluence);
+        assert_eq!(
+            row.targets,
+            vec![
+                Target::Object(first),
+                Target::Object(second),
+                Target::Object(weather)
+            ]
+        );
+        // Both pass; Confluence asks P0 about the first copy, and P0 declines.
+        let mut decision = advance_until_decision(&mut state);
+        while matches!(decision, Decision::CastSpellOrPass { .. }) {
+            step(&mut state, Action::Pass).unwrap();
+            decision = advance_until_decision(&mut state);
+        }
+        assert!(
+            matches!(
+                decision,
+                Decision::ChooseEffectOption {
+                    player: PlayerId::P0,
+                    ..
+                }
+            ),
+            "{decision:?}"
+        );
+        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        // Now P0 decides about the second copy, with Confluence still on the stack.
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(
+                decision,
+                Decision::ChooseEffectOption {
+                    player: PlayerId::P0,
+                    ..
+                }
+            ),
+            "{decision:?}"
+        );
+        assert!(state.engine.event_history.iter().any(|event| matches!(
+            event,
+            CommittedEvent::SpellCopyCeasedV1 { copy, .. } if *copy == first
+        )));
+        assert!(state.stack.iter().any(|row| row.source == second));
+        assert!(state.stack.iter().any(|row| row.source == confluence));
+        // The save restores, and play goes on: P0 pays for the second copy.
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        validate_restored_cast_receipts_v1(&mut restored)
+            .unwrap_or_else(|error| panic!("the paused save restores: {error:?}"));
+        step(&mut restored, Action::ChooseEffectOption(0)).unwrap();
+        let decision = advance_until_decision(&mut restored);
+        assert!(restored.engine.halted.is_none(), "{decision:?}");
+        assert!(restored.stack.iter().any(|row| row.source == second));
+        // Confluence's row before its resolution began does not count.
+        let mut unpaused = state.clone();
+        unpaused.engine.pending_effect = None;
+        assert_eq!(
+            validate_spell_copy_departure_order_v1(&unpaused)
+                .unwrap_err()
+                .0,
+            first
+        );
+    }
+
+    /// Review of round 10: a live copy whose physical parent has left the
+    /// stack restores only if that parent's cast receipt shows the printing
+    /// the copy names. P0's Lightning Bolt is copied, then countered while
+    /// its copy waits. The genuine save restores; with the Bolt's receipt
+    /// showing another printing, restore halts on the copy, although the
+    /// Bolt's live printing still matches.
+    #[test]
+    fn live_copy_of_a_departed_parent_reads_the_printing_its_receipt_shows() {
+        let mut state = ready_game_in_main1(0);
+        let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        let counter = put_in_hand(&mut state, PlayerId::P1, "Counterspell");
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+        state.players[1].mana_pool[ManaColor::U.pool_index()] = 2;
+        step(&mut state, Action::CastSpell(bolt)).unwrap();
+        step(
+            &mut state,
+            Action::ChooseTarget(Target::Player(PlayerId::P1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        let (copy, row) = copy_spell_for(&mut state, bolt, PlayerId::P0).unwrap();
+        finish_spell_copy_targets(&mut state, row, None).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            }
+        ));
+        step(&mut state, Action::CastSpell(counter)).unwrap();
+        step(&mut state, Action::ChooseTarget(Target::Object(bolt))).unwrap();
+        while state.stack.iter().any(|item| item.source == counter) {
+            match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+                other => panic!("unexpected decision while Counterspell resolves: {other:?}"),
+            }
+        }
+        assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+        assert_eq!(state.stack.last().unwrap().source, copy);
+        let origin = state.objects.get(copy).spell_copy_origin.unwrap();
+        assert_eq!(state.objects.get(bolt).card_def, origin.parent_card_def);
+
+        let mut genuine: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        validate_restored_cast_receipts_v1(&mut genuine).unwrap();
+
+        let receipt_at = state
+            .engine
+            .event_history
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == bolt
+                )
+            })
+            .expect("the Bolt has a cast receipt");
+        let mut altered = state.clone();
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } =
+            &mut altered.engine.event_history[receipt_at]
+        else {
+            unreachable!();
+        };
+        receipt.public_identity = crate::cast_identity_v1::PublicIdentityV1::Known {
+            card_def: card_id_by_name("Mountain").unwrap(),
+        };
+        let mut altered: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&altered).unwrap()).unwrap();
+        let (object, error) = validate_restored_cast_receipts_v1(&mut altered).unwrap_err();
+        assert_eq!(object, copy);
+        assert!(error.contains("exact parent ancestry"), "{error}");
     }
 
     /// Review round 10, second read. A copy of a copy is made before its
@@ -51155,23 +51487,36 @@ mod tests {
         // Sage's caster mirrored is refused after the Sage left the stack:
         // its cast receipt names the caster, and Commandeer cannot gain
         // control of a creature spell.
+        // Each is pinned to the rule that refuses it: 811bff98 refused the
+        // later incarnation only because the Sage sits there on the
+        // battlefield (review of round 10).
         assert!(state.objects.get(sage).zone_change_count > origin.parent_stack_zone_change_count);
-        for changed in [
-            SpellCopyOriginV4 {
-                parent_stack_zone_change_count: 0,
-                ..origin
-            },
-            SpellCopyOriginV4 {
-                parent_stack_zone_change_count: origin.parent_stack_zone_change_count + 1,
-                ..origin
-            },
-            SpellCopyOriginV4 {
-                parent_controller: origin.parent_controller.opponent(),
-                ..origin
-            },
+        for (changed, refusal) in [
+            (
+                SpellCopyOriginV4 {
+                    parent_stack_zone_change_count: 0,
+                    ..origin
+                },
+                "a parent incarnation no cast made",
+            ),
+            (
+                SpellCopyOriginV4 {
+                    parent_stack_zone_change_count: origin.parent_stack_zone_change_count + 1,
+                    ..origin
+                },
+                "a parent incarnation no cast made",
+            ),
+            (
+                SpellCopyOriginV4 {
+                    parent_controller: origin.parent_controller.opponent(),
+                    ..origin
+                },
+                "exact parent ancestry",
+            ),
         ] {
             let mut altered = serde_round_trip(&with_copy_origin(&state, copy, changed, true));
-            assert!(step(&mut altered.clone(), Action::Pass).is_err());
+            let error = step(&mut altered.clone(), Action::Pass).unwrap_err();
+            assert!(error.contains(refusal), "{changed:?}: {error}");
             assert_restore_halts(&mut altered, copy);
         }
     }

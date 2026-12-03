@@ -578,13 +578,65 @@ fn live_copy_refusal(viewer: PlayerId) -> (RefusalCodeV1, &'static str) {
     }
 }
 
+/// A session to configure imports with (`PayloadV1::import` builds the same
+/// kind from a payload's deck ids).
+#[cfg(not(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+)))]
+fn import_template() -> FastActorSessionV1 {
+    FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(
+        1,
+        1,
+        2_000,
+        20_000,
+        ["Wildfire".into(), "Wildfire".into()],
+    )
+    .expect("a template session")
+}
+
+/// The payload of `exported`, made from a session over `native`'s position,
+/// round-trips through its bytes, imports, presents a decision, and steps
+/// its first legal action: the published payload loads and play resumes.
+#[cfg(not(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+)))]
+fn import_and_resume(
+    template: &FastActorSessionV1,
+    native: &crate::state::GameState,
+    exported: &InfosetV1,
+    viewer: PlayerId,
+    at: &str,
+) {
+    let live =
+        FastActorSessionV1::import_infoset_with_surface_v1(template, native.clone(), 0, None);
+    let payload = PayloadV1::new(exported, &live, viewer, 0)
+        .unwrap_or_else(|| panic!("{at}: the position makes a payload"));
+    let payload = PayloadV1::from_bytes(&payload.to_bytes())
+        .unwrap_or_else(|error| panic!("{at}: the payload round-trips: {error}"));
+    let mut imported = payload
+        .import()
+        .unwrap_or_else(|error| panic!("{at}: the payload imports: {error}"));
+    let FastActorResponseV1::Decision(decision) = imported.current_response() else {
+        panic!(
+            "{at}: the imported root is not a decision: {:?}",
+            imported.current_response()
+        );
+    };
+    imported
+        .step(decision.episode_id, decision.step, 0)
+        .unwrap_or_else(|error| panic!("{at}: the first decision steps: {error:?}"));
+}
+
 /// #1065 round 10, the lead's item 1: a spell copy's creation and departure
 /// records. P0 casts Lightning Bolt, then Weather the Storm, whose Storm
 /// trigger makes one copy; it gains life and ceases. A ceased copy that no
 /// other event names exports for both viewers in every mode, with Weather
 /// the Storm still waiting and after the stack resolved, and each exported
 /// state passes the restore checks again: the copy is not part of the
-/// export, and its records name tombstones. (811bff98 refused these
+/// export, and its records name tombstones. Each payload imports and takes
+/// its first decision (`import_and_resume`). (811bff98 refused these
 /// positions: the records named an object V does not track.) FDN builds
 /// alone cannot place the Storm trigger.
 #[cfg(not(all(
@@ -607,6 +659,7 @@ fn spell_copy_positions_export_and_restore() {
         ],
         vec![id("Island"), id("Island"), id("Island")],
     ];
+    let template = import_template();
     let mut state = copy_game(&lists, &ALTERNATE_THREE);
     let weather = hand_card(&state, PlayerId::P0, id("Weather the Storm"));
     let bolt = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
@@ -668,6 +721,7 @@ fn spell_copy_positions_export_and_restore() {
                 restored.restored_cast_receipts_v1.0 = true;
                 crate::engine::validate_restored_cast_receipts_v1(&mut restored)
                     .unwrap_or_else(|error| panic!("{at}: the export restores: {error:?}"));
+                import_and_resume(&template, state, &exported, viewer, &at);
             }
         }
     };
