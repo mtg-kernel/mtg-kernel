@@ -259,13 +259,27 @@ fn genuine_paid_wave_sampler_as_enters_preserves_parent_receipts_and_exact_deriv
         crate::engine::step(&mut control, choose.clone()).unwrap();
         let answer_steps = steps_since_decision_v1(&control);
         assert!((1..STEP_BOUND_V1).contains(&answer_steps));
-        for mut exact in [decoded.clone(), clone.fixture_state_v69().clone()] {
+        // The decoded copy is a restored world: its answer reissues the
+        // decision inside the answer's interval. The sample in memory is a
+        // replayed world with no issuance, which admits no answer (round 9):
+        // its driver issues the decision inside the same interval, the same
+        // work at the same charge, before the answer.
+        for (mut exact, unissued) in [
+            (decoded.clone(), false),
+            (clone.fixture_state_v69().clone(), true),
+        ] {
             for _ in 0..STEP_BOUND_V1 - answer_steps {
                 exact
                     .engine
                     .event_history
                     .note_step_v1()
                     .defer_crossing_v1();
+            }
+            if unissued {
+                let before = exact.clone();
+                assert!(crate::engine::step(&mut exact, choose.clone()).is_err());
+                assert_eq!(exact, before, "a refused unissued answer changes nothing");
+                crate::engine::advance_until_decision_in_driver_v1(&mut exact);
             }
             crate::engine::step(&mut exact, choose.clone()).unwrap();
             assert_eq!(steps_since_decision_v1(&exact), STEP_BOUND_V1);
