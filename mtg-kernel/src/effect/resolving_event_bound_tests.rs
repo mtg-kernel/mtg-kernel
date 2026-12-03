@@ -32,31 +32,59 @@ fn world() -> GameState {
     state
 }
 
-fn context(state: &GameState, source: ObjectId) -> ExecCtx {
+/// The stack item of `source`'s resolving spell or ability. A nonspell item
+/// is the production trigger candidate (`pending_trigger_stack_candidate`)
+/// of a source-bound trigger, with the ability's kind. A spell item carries
+/// no ability source contract and no inline program, as a cast spell does.
+fn resolving_item(state: &GameState, source: ObjectId, kind: StackItemKind) -> StackItem {
     assert_ne!(source, ObjectId(0));
-    let mut ctx = ExecCtx::no_targets(source, P0);
-    ctx.ability_source_contract = Some(AbilitySourceContractV4::capture(state, source));
-    ctx
+    let contract = AbilitySourceContractV4::capture(state, source);
+    let trigger =
+        crate::eternal_cards_v1::delayed_trigger(contract, P0, EffectOp::Sequence(vec![]));
+    let mut item = engine::pending_trigger_stack_candidate(state, &trigger).unwrap();
+    item.kind = kind;
+    if kind == StackItemKind::Spell {
+        item.inline_effect = None;
+        item.v4.ability_source_contract = None;
+    }
+    item
 }
 
-/// The context the resolution driver (`engine::resolve_top_of_stack`)
-/// builds for `item`, read while the item is still on top: the production
-/// copy of the stack item's fields. The driver's three resolution-time
-/// fields are checked to have their defaults here: no Niv-Mizzet damage
-/// origin, no copy-legal target slot, and no temporary-control spell.
+/// The context the resolution driver builds for `item`
+/// (`engine::resolution_exec_ctx_v1`). Its two driver inputs have their
+/// defaults here, as in the driver for these fixtures: no item program has
+/// a native damage op (so no Niv-Mizzet damage origin), and every target
+/// still has its chosen copiable values (so no copy-legal slot).
+fn context(state: &GameState, item: &StackItem) -> ExecCtx {
+    assert!(event::niv_damage_origin_for_saved_item_v1(state, item).is_none());
+    let legal = vec![true; item.targets.len()];
+    assert!(engine::copy_legal_targets_v1(state, item, &legal).is_empty());
+    engine::resolution_exec_ctx_v1(state, item, None, Vec::new())
+}
+
+/// The context of `source`'s resolving spell or ability of `kind`, with no
+/// targets.
+fn ability(state: &GameState, source: ObjectId, kind: StackItemKind) -> ExecCtx {
+    context(state, &resolving_item(state, source, kind))
+}
+
+/// The context the resolution driver builds for the real stack item `item`,
+/// read while the item is still on top, with the driver's own inputs: the
+/// Niv-Mizzet damage origin reader and the copy-legal target slots (every
+/// target is legal in these fixtures).
 fn driver_context(state: &GameState, item: &StackItem) -> ExecCtx {
     assert_eq!(state.stack.last(), Some(item));
-    assert!(event::niv_damage_origin_for_resolving_item_v1(state, item).is_none());
+    let niv = event::niv_damage_origin_for_resolving_item_v1(state, item);
     let legal = vec![true; item.targets.len()];
-    assert!(crate::engine::copy_legal_targets_v1(state, item, &legal).is_empty());
-    assert!(!temporary_control_v1::owns_spell(state, item));
-    crystal_prevention_v1::context(item)
+    let copy_legal = engine::copy_legal_targets_v1(state, item, &legal);
+    engine::resolution_exec_ctx_v1(state, item, niv, copy_legal)
 }
 
-fn target(state: &GameState, ctx: &mut ExecCtx, object: ObjectId) {
+fn target(state: &GameState, item: &mut StackItem, object: ObjectId) {
     let target = Target::Object(object);
-    ctx.targets.push(target);
-    ctx.target_contracts
+    item.targets.push(target);
+    item.v4
+        .target_contracts
         .push(StackTargetContractV4::capture(state, target));
 }
 
@@ -139,7 +167,7 @@ fn native_boundary(
 fn enduring_return_stops_before_marking_the_new_incarnation() {
     let mut state = world();
     let source = put(&mut state, P0, "Enduring Innocence", Zone::Battlefield);
-    let ctx = context(&state, source);
+    let ctx = ability(&state, source, StackItemKind::TriggeredAbility);
     event::try_propose_and_commit(
         &mut state,
         event::ProposedEvent::zone_change(source, Zone::Graveyard),
@@ -159,7 +187,7 @@ fn enduring_return_stops_before_marking_the_new_incarnation() {
 fn unearth_stops_before_marking_the_new_incarnation() {
     let mut state = world();
     let source = put(&mut state, P0, "Phyrexian Dragon Engine", Zone::Graveyard);
-    let ctx = context(&state, source);
+    let ctx = ability(&state, source, StackItemKind::ActivatedAbility);
     let (fit, crossed) = native_boundary(
         &state,
         &ctx,
@@ -178,7 +206,7 @@ fn confidant_stops_before_the_hand_reveal_and_life_loss() {
     assert_eq!(state.objects.get(top).card_def, id("Lightning Bolt"));
     let (fit, crossed) = native_boundary(
         &state,
-        &context(&state, source),
+        &ability(&state, source, StackItemKind::TriggeredAbility),
         EffectOp::RevealTopCardToHandLoseLifeEqualToManaValue,
         moved(top, Zone::Library, Zone::Hand),
     );
@@ -197,7 +225,7 @@ fn incubate_stops_before_the_counter_placement() {
     let source = put(&mut state, P0, "Sunfall", Zone::Hand);
     let (fit, crossed) = native_boundary(
         &state,
-        &ExecCtx::no_targets(source, P0),
+        &ability(&state, source, StackItemKind::Spell),
         EffectOp::Incubate { amount: 2 },
         created("Incubator Token"),
     );
@@ -216,7 +244,7 @@ fn warp_stops_before_granting_cast_permission() {
     };
     let (fit, crossed) = native_boundary(
         &state,
-        &context(&state, source),
+        &ability(&state, source, StackItemKind::TriggeredAbility),
         op,
         moved(source, Zone::Battlefield, Zone::Exile),
     );
@@ -236,7 +264,7 @@ fn attacking_token_stops_before_tapping_or_joining_combat() {
     state.engine.combat.attackers_declared = true;
     let (fit, crossed) = native_boundary(
         &state,
-        &context(&state, source),
+        &ability(&state, source, StackItemKind::TriggeredAbility),
         EffectOp::CreateTokenTappedAndAttacking {
             token_def: id("Skeleton Token"),
         },
@@ -253,8 +281,9 @@ fn get_lost_stops_after_the_first_map() {
     let mut state = world();
     let source = put(&mut state, P0, "Get Lost", Zone::Hand);
     let creature = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
-    let mut ctx = ExecCtx::no_targets(source, P0);
-    target(&state, &mut ctx, creature);
+    let mut item = resolving_item(&state, source, StackItemKind::Spell);
+    target(&state, &mut item, creature);
+    let ctx = context(&state, &item);
     let (fit, crossed) = native_boundary(
         &state,
         &ctx,
@@ -275,7 +304,7 @@ fn living_weapon_stops_before_the_germ_attachment() {
     let source = put(&mut state, P0, "Kaldra Compleat", Zone::Battlefield);
     let (fit, crossed) = native_boundary(
         &state,
-        &context(&state, source),
+        &ability(&state, source, StackItemKind::TriggeredAbility),
         EffectOp::CreateTokenAndAttachSource {
             token_def: id("Phyrexian Germ Token"),
         },
@@ -303,7 +332,7 @@ fn treasure_creation_propagates_before_the_next_instruction() {
     ));
     let (fit, crossed) = native_boundary(
         &state,
-        &context(&state, source),
+        &ability(&state, source, StackItemKind::TriggeredAbility),
         op,
         created("Treasure Token"),
     );
@@ -317,8 +346,9 @@ fn leyline_binding_stops_before_writing_either_link() {
     let mut state = world();
     let source = put(&mut state, P0, "Leyline Binding", Zone::Battlefield);
     let target_card = put(&mut state, P1, "Goblin Bombardment", Zone::Battlefield);
-    let mut ctx = context(&state, source);
-    target(&state, &mut ctx, target_card);
+    let mut item = resolving_item(&state, source, StackItemKind::TriggeredAbility);
+    target(&state, &mut item, target_card);
+    let ctx = context(&state, &item);
     let (fit, crossed) = native_boundary(
         &state,
         &ctx,
@@ -347,7 +377,7 @@ fn saga_exile_stops_before_the_transformed_return() {
     );
     let (fit, crossed) = native_boundary(
         &state,
-        &context(&state, source),
+        &ability(&state, source, StackItemKind::TriggeredAbility),
         EffectOp::TransformSagaSource,
         moved(source, Zone::Battlefield, Zone::Exile),
     );

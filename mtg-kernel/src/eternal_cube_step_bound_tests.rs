@@ -1,5 +1,6 @@
-//! Receipt-boundary tests for the Cube card dispatchers. The resolving context
-//! is held outside the world, above a different spell still on the stack.
+//! Receipt-boundary tests for the Cube card dispatchers. The resolving stack
+//! item is held outside the world, above a different spell still on the stack,
+//! and its context comes from the driver's `engine::resolution_exec_ctx_v1`.
 
 use crate::effect::{EffectContinuation, EffectObjectBinding, EffectOp, ExecCtx};
 use crate::engine::{self, Action, Decision, UnsupportedMechanic};
@@ -28,7 +29,8 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::policy_observation_v6::tests::{put, ready_state};
 use crate::state::{
-    AbilitySourceContractV4, GameState, ObjectLinkV4, StackTargetContractV4, Target, Zone,
+    AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind,
+    StackTargetContractV4, Target, Zone,
 };
 use crate::step_bound_v1::{
     late_charges_v1,
@@ -41,7 +43,8 @@ const P1: PlayerId = PlayerId::P1;
 
 struct Case {
     state: GameState,
-    ctx: ExecCtx,
+    /// The resolving spell or ability.
+    item: StackItem,
 }
 
 struct Outcome {
@@ -88,8 +91,51 @@ fn spell_underneath() -> (GameState, ObjectId) {
     (state, underneath)
 }
 
+/// The stack item of `source`'s resolving spell or ability. A nonspell item
+/// is the production trigger candidate (`pending_trigger_stack_candidate`)
+/// of a source-bound trigger, with the ability's kind. A spell item carries
+/// no ability source contract and no inline program, as a cast spell does.
+fn resolving_item(state: &GameState, source: ObjectId, kind: StackItemKind) -> StackItem {
+    let contract = AbilitySourceContractV4::capture(state, source);
+    let trigger = eternal_cards_v1::delayed_trigger(contract, P0, EffectOp::Sequence(vec![]));
+    let mut item = engine::pending_trigger_stack_candidate(state, &trigger).unwrap();
+    item.kind = kind;
+    if kind == StackItemKind::Spell {
+        item.inline_effect = None;
+        item.v4.ability_source_contract = None;
+    }
+    item
+}
+
+/// The context the resolution driver builds for `item`. Its two driver
+/// inputs have their defaults here, as in the driver for these fixtures: no
+/// item program has a native damage op (so no Niv-Mizzet damage origin),
+/// and every target still has its chosen copiable values (so no copy-legal
+/// slot).
+fn resolution_context(state: &GameState, item: &StackItem) -> ExecCtx {
+    assert!(crate::event::niv_damage_origin_for_saved_item_v1(state, item).is_none());
+    let legal = vec![true; item.targets.len()];
+    assert!(engine::copy_legal_targets_v1(state, item, &legal).is_empty());
+    engine::resolution_exec_ctx_v1(state, item, None, Vec::new())
+}
+
 impl Case {
+    /// A spell for `Zone::Stack`, otherwise a triggered ability.
     fn new(name: &str, zone: Zone) -> Self {
+        let kind = if zone == Zone::Stack {
+            StackItemKind::Spell
+        } else {
+            StackItemKind::TriggeredAbility
+        };
+        Self::of_kind(name, zone, kind)
+    }
+
+    /// An activated (or loyalty) ability of a source in `zone`.
+    fn activated(name: &str, zone: Zone) -> Self {
+        Self::of_kind(name, zone, StackItemKind::ActivatedAbility)
+    }
+
+    fn of_kind(name: &str, zone: Zone, kind: StackItemKind) -> Self {
         let (mut state, underneath) = spell_underneath();
         let source = if zone == Zone::Stack {
             let spell = put(&mut state, P0, name, Zone::Hand);
@@ -101,33 +147,30 @@ impl Case {
         };
         assert_ne!(source, ObjectId(0));
         assert_ne!(source, underneath);
-        let mut ctx = ExecCtx::no_targets(source, P0);
-        if zone != Zone::Stack {
-            ctx.ability_source_contract = Some(AbilitySourceContractV4::capture(&state, source));
-        }
-        Self { state, ctx }
+        let item = resolving_item(&state, source, kind);
+        Self { state, item }
+    }
+
+    fn source(&self) -> ObjectId {
+        self.item.source
+    }
+
+    fn ctx(&self) -> ExecCtx {
+        resolution_context(&self.state, &self.item)
     }
 
     fn target(&mut self, target: Target) {
-        self.ctx.targets.push(target);
-        self.ctx
+        self.item.targets.push(target);
+        self.item
+            .v4
             .target_contracts
             .push(StackTargetContractV4::capture(&self.state, target));
     }
 
     fn held(&self) -> EffectContinuation {
-        let source = self
-            .ctx
-            .ability_source_contract
-            .unwrap_or_else(|| AbilitySourceContractV4::capture(&self.state, self.ctx.source));
-        let mut trigger = eternal_cards_v1::delayed_trigger(source, P0, EffectOp::Sequence(vec![]));
-        trigger.targets.clone_from(&self.ctx.targets);
-        trigger
-            .target_contracts
-            .clone_from(&self.ctx.target_contracts);
         EffectContinuation {
-            resolving_item: engine::pending_trigger_stack_candidate(&self.state, &trigger).unwrap(),
-            ctx: self.ctx.clone(),
+            resolving_item: self.item.clone(),
+            ctx: self.ctx(),
             frames: vec![],
             choice: None,
             answered_choice_guard: None,
@@ -205,7 +248,7 @@ impl Case {
         if !matches!(&op, Operation::Leaf(leaf) if !leaf.drives_in_resumable()) {
             assert_eq!(result.unwrap_err(), RECONSTRUCTION_CROSSED_V1);
         }
-        assert_source(&stopped, self.ctx.source);
+        assert_source(&stopped, self.source());
         (
             Outcome {
                 state: fit,
@@ -364,6 +407,8 @@ fn converter_stops_before_linking_or_creating_a_token() {
         .is_none_or(|s| s.c3c.converter_exiled.is_empty()));
 
     case.state = fit.state;
+    // The release is the Converter's activated ability.
+    case.item = resolving_item(&case.state, case.source(), StackItemKind::ActivatedAbility);
     let before = case.state.players[0].battlefield.len();
     let release = EternalOpV1::C3cV1(C3cOpV1::ConverterReleaseV1);
     let (fit, stopped) = case.boundary(release, moved(card, Zone::Exile, Zone::Graveyard));
@@ -411,7 +456,7 @@ fn bronco_stops_before_revealing_and_life_loss() {
 fn sword_stops_before_attachment() {
     let mut case = Case::new("Sword of the Meek", Zone::Graveyard);
     let host = put(&mut case.state, P0, "Llanowar Elves", Zone::Battlefield);
-    let sword = case.ctx.source;
+    let sword = case.source();
     let (fit, stopped) = case.boundary(
         EternalOpV1::C4cV1(C4cOpV1::SwordReturnV1 {
             creature: host,
@@ -428,7 +473,7 @@ fn sword_stops_before_attachment() {
 
 #[test]
 fn curator_stops_before_linking_exile() {
-    let mut case = Case::new("Keen-Eyed Curator", Zone::Battlefield);
+    let mut case = Case::activated("Keen-Eyed Curator", Zone::Battlefield);
     let victim = put(&mut case.state, P1, "Lightning Bolt", Zone::Graveyard);
     case.target(Target::Object(victim));
     let (fit, stopped) = case.boundary(
@@ -455,12 +500,13 @@ fn curator_stops_before_linking_exile() {
 #[test]
 fn worldspine_carries_staged_work_without_installing_the_shuffle() {
     let mut case = Case::new("Worldspine Wurm", Zone::Graveyard);
-    let source = case.ctx.source;
+    let source = case.source();
     for card in ["Plains", "Forest"] {
         put(&mut case.state, P0, card, Zone::Library);
     }
     let op = EternalOpV1::C5bV1(C5bOpV1::ShuffleSourceIntoLibraryV1);
-    let run = |state: &mut GameState| eternal_cards_v1::execute(&op, &case.ctx, state);
+    let ctx = case.ctx();
+    let run = |state: &mut GameState| eternal_cards_v1::execute(&op, &ctx, state);
     let mut fit = case.state.clone();
     start_at(&mut fit, 0);
     let _ = run(&mut fit);
@@ -575,7 +621,7 @@ fn fractured_identity_stops_before_copying_the_permanent() {
 
 #[test]
 fn jar_exile_stops_before_revealing_or_marking_the_cards_face_down() {
-    let mut case = Case::new("Memory Jar", Zone::Graveyard);
+    let mut case = Case::activated("Memory Jar", Zone::Graveyard);
     let first = put(&mut case.state, P0, "Island", Zone::Hand);
     let second = put(&mut case.state, P1, "Swamp", Zone::Hand);
     let (fit, stopped) = case.boundary(
@@ -605,14 +651,16 @@ fn jar_exile_stops_before_revealing_or_marking_the_cards_face_down() {
 
 #[test]
 fn jar_return_stops_before_rewriting_receipt_visibility() {
-    let mut case = Case::new("Memory Jar", Zone::Graveyard);
+    let mut case = Case::activated("Memory Jar", Zone::Graveyard);
     let card = put(&mut case.state, P0, "Forest", Zone::Hand);
     eternal_cards_v1::execute(
         &EternalOpV1::C5dV1(C5dOpV1::JarExileV1),
-        &case.ctx,
+        &case.ctx(),
         &mut case.state,
     )
     .unwrap();
+    // The return is the Jar's delayed triggered ability.
+    case.item = resolving_item(&case.state, case.source(), StackItemKind::TriggeredAbility);
     let serial = case.state.eternal_v1.as_ref().unwrap().c5d.jars[0].serial;
     // Both players can see the card at departure. The Jar's return tail
     // ordinarily restricts the receipt to the owner after the batch.
@@ -675,7 +723,7 @@ fn fallen_shinobi_stops_before_granting_free_play() {
 
 #[test]
 fn karn_stops_before_exiling_or_recording_silver() {
-    let mut case = Case::new("Karn, Scion of Urza", Zone::Battlefield);
+    let mut case = Case::activated("Karn, Scion of Urza", Zone::Battlefield);
     let hand = put(&mut case.state, P0, "Plains", Zone::Library);
     let other = put(&mut case.state, P0, "Island", Zone::Library);
     let op = EternalOpV1::C6cV1(C6cOpV1::KarnPartitionV1 {
@@ -701,7 +749,7 @@ fn karn_stops_before_exiling_or_recording_silver() {
 
 #[test]
 fn jace_ultimate_stops_before_the_hand_batch_or_shuffle_frame() {
-    let mut case = Case::new("Jace, the Mind Sculptor", Zone::Battlefield);
+    let mut case = Case::activated("Jace, the Mind Sculptor", Zone::Battlefield);
     let library = put(&mut case.state, P1, "Plains", Zone::Library);
     let hand = put(&mut case.state, P1, "Island", Zone::Hand);
     case.target(Target::Player(P1));
@@ -752,7 +800,7 @@ fn fanatic_stops_before_clearing_replaced_entry_markers() {
 
 #[test]
 fn chandra_stops_before_burning_the_opponent() {
-    let mut case = Case::new("Chandra, Torch of Defiance", Zone::Battlefield);
+    let mut case = Case::activated("Chandra, Torch of Defiance", Zone::Battlefield);
     let land = put(&mut case.state, P0, "Mountain", Zone::Library);
     let life = case.state.players[1].life;
     let (fit, stopped) = case.boundary(
@@ -798,7 +846,7 @@ fn scarlett_and_flameshape_stop_before_concealment_and_permission() {
 
 #[test]
 fn urza_stops_before_granting_free_play() {
-    let mut case = Case::new("Urza, Lord High Artificer", Zone::Battlefield);
+    let mut case = Case::activated("Urza, Lord High Artificer", Zone::Battlefield);
     let card = put(&mut case.state, P0, "Island", Zone::Library);
     let (fit, stopped) = case.boundary(
         EternalOpV1::C7bV1(C7bOpV1::UrzaShuffleExileTopPlayFreeV1),
@@ -870,7 +918,7 @@ fn wasp_stops_before_the_ability_loss_effect() {
 #[test]
 fn persist_stops_before_clearing_the_replaced_entry_marker() {
     let mut case = Case::new("Woodfall Primus", Zone::Battlefield);
-    let primus = case.ctx.source;
+    let primus = case.source();
     put(&mut case.state, P1, "Containment Priest", Zone::Battlefield);
     crate::event::try_propose_and_commit(
         &mut case.state,
@@ -903,11 +951,11 @@ fn persist_stops_before_clearing_the_replaced_entry_marker() {
 
 #[test]
 fn jace_stops_before_returning_transformed() {
-    let mut case = Case::new("Jace, Vryn's Prodigy", Zone::Battlefield);
+    let mut case = Case::activated("Jace, Vryn's Prodigy", Zone::Battlefield);
     for _ in 0..5 {
         put(&mut case.state, P0, "Island", Zone::Graveyard);
     }
-    let jace = case.ctx.source;
+    let jace = case.source();
     let (fit, stopped) = case.boundary(
         EternalOpV1::C8aV1(C8aOpV1::JaceMaybeTransformV1),
         moved(jace, Zone::Battlefield, Zone::Exile),

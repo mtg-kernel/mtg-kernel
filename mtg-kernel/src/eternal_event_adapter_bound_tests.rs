@@ -1,8 +1,10 @@
 //! Receipt boundaries in Cube card programs with a held resolving source.
+//! Each resolving spell or ability is a stack item, and its context comes
+//! from the driver's `engine::resolution_exec_ctx_v1`.
 
 use crate::card_def::card_id_by_name;
-use crate::effect::{EffectContinuation, EffectObjectBinding, ExecCtx};
-use crate::engine::{Decision, UnsupportedMechanic};
+use crate::effect::{EffectContinuation, EffectObjectBinding, EffectOp, ExecCtx};
+use crate::engine::{self, Decision, UnsupportedMechanic};
 use crate::eternal_cards_v1::{self, EternalOpV1};
 use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
@@ -27,18 +29,55 @@ fn world() -> GameState {
     state
 }
 
-fn context(state: &GameState, source: ObjectId, targets: &[Target]) -> ExecCtx {
-    assert_ne!(source, ObjectId(0));
-    let mut ctx = ExecCtx::no_targets(source, P0);
-    if state.objects.get(source).zone == Zone::Battlefield {
-        ctx.ability_source_contract = Some(AbilitySourceContractV4::capture(state, source));
+/// A resolving spell or ability: its stack item and the context the
+/// resolution driver builds for it. It reads as its context.
+struct Resolving {
+    item: StackItem,
+    ctx: ExecCtx,
+}
+
+impl std::ops::Deref for Resolving {
+    type Target = ExecCtx;
+
+    fn deref(&self) -> &ExecCtx {
+        &self.ctx
     }
-    ctx.targets = targets.to_vec();
-    ctx.target_contracts = targets
+}
+
+/// `source`'s resolving spell or ability of `kind`, with `targets`. A
+/// nonspell item is the production trigger candidate
+/// (`pending_trigger_stack_candidate`) of a source-bound trigger, with the
+/// ability's kind. A spell item carries no ability source contract and no
+/// inline program, as a cast spell does. The context comes from
+/// `engine::resolution_exec_ctx_v1` with the driver's two inputs at their
+/// defaults, as in the driver for these fixtures: no item program has a
+/// native damage op (so no Niv-Mizzet damage origin), and every target
+/// still has its chosen copiable values (so no copy-legal slot).
+fn context(
+    state: &GameState,
+    source: ObjectId,
+    kind: StackItemKind,
+    targets: &[Target],
+) -> Resolving {
+    assert_ne!(source, ObjectId(0));
+    let contract = AbilitySourceContractV4::capture(state, source);
+    let trigger = eternal_cards_v1::delayed_trigger(contract, P0, EffectOp::Sequence(vec![]));
+    let mut item = engine::pending_trigger_stack_candidate(state, &trigger).unwrap();
+    item.kind = kind;
+    if kind == StackItemKind::Spell {
+        item.inline_effect = None;
+        item.v4.ability_source_contract = None;
+    }
+    item.targets = targets.to_vec();
+    item.v4.target_contracts = targets
         .iter()
         .map(|&target| StackTargetContractV4::capture(state, target))
         .collect();
-    ctx
+    assert!(crate::event::niv_damage_origin_for_saved_item_v1(state, &item).is_none());
+    let legal = vec![true; item.targets.len()];
+    assert!(engine::copy_legal_targets_v1(state, &item, &legal).is_empty());
+    let ctx = engine::resolution_exec_ctx_v1(state, &item, None, Vec::new());
+    Resolving { item, ctx }
 }
 
 fn spell(state: &mut GameState, name: &str) -> ObjectId {
@@ -48,28 +87,10 @@ fn spell(state: &mut GameState, name: &str) -> ObjectId {
     source
 }
 
-fn held(ctx: &ExecCtx) -> EffectContinuation {
-    let mut item = StackItem {
-        source: ctx.source,
-        controller: ctx.controller,
-        kind: StackItemKind::Spell,
-        targets: ctx.targets.clone(),
-        is_copy: false,
-        inline_effect: None,
-        discarded: Vec::new(),
-        is_flashback: false,
-        mode_chosen: 0,
-        madness_offer: false,
-        kicked: false,
-        v4: Default::default(),
-    };
-    if let Some(contract) = ctx.ability_source_contract {
-        item.kind = StackItemKind::TriggeredAbility;
-        item.v4.ability_source_contract = Some(contract);
-    }
+fn held(resolving: &Resolving) -> EffectContinuation {
     EffectContinuation {
-        resolving_item: item,
-        ctx: ctx.clone(),
+        resolving_item: resolving.item.clone(),
+        ctx: resolving.ctx.clone(),
         frames: Vec::new(),
         choice: None,
         answered_choice_guard: None,
@@ -176,7 +197,12 @@ fn exile_links_and_swords_life_gain_require_the_move() {
             put(&mut state, P0, name, Zone::Battlefield)
         };
         let victim = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
-        let ctx = context(&state, source, &[Target::Object(victim)]);
+        let kind = match name {
+            "Swords to Plowshares" => StackItemKind::Spell,
+            "Parallax Wave" => StackItemKind::ActivatedAbility,
+            _ => StackItemKind::TriggeredAbility,
+        };
+        let ctx = context(&state, source, kind, &[Target::Object(victim)]);
         let ((fit, _), (crossed, _)) = at_receipt(
             &state,
             source,
@@ -226,7 +252,7 @@ fn phelia_return_stops_before_adding_a_counter() {
         Zone::Battlefield,
     );
     let card = put(&mut state, P0, "Llanowar Elves", Zone::Exile);
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::TriggeredAbility, &[]);
     let op = E5bOpV1::PheliaReturnV1 {
         card: link(&state, card),
     };
@@ -246,7 +272,7 @@ fn nadu_stops_before_revealing_the_new_hand_card() {
     let mut state = world();
     let source = put(&mut state, P0, "Nadu, Winged Wisdom", Zone::Battlefield);
     let top = put(&mut state, P0, "Lightning Bolt", Zone::Library);
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::TriggeredAbility, &[]);
     let ((fit, ()), (crossed, ())) = at_receipt(
         &state,
         source,
@@ -263,7 +289,7 @@ fn serra_paragon_stops_before_gaining_life() {
     let mut state = world();
     let source = put(&mut state, P0, "Serra Paragon", Zone::Battlefield);
     let dead = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::TriggeredAbility, &[]);
     let op = C9bOpV1::SerraParagonDiesV1 {
         dead: link(&state, dead),
     };
@@ -289,7 +315,7 @@ fn grist_stops_at_token_creation_and_at_the_insect_mill() {
     .unwrap();
     let insect = put(&mut state, P0, "Grist, the Hunger Tide", Zone::Library);
     let next = put(&mut state, P0, "Forest", Zone::Library);
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::ActivatedAbility, &[]);
     let run = |state: &mut GameState| execute(&C9cOpV1::GristPlusOneV1, &ctx, state);
     let ((fit, ()), (token_crossed, ())) = at_receipt(&state, source, run, |event| {
         matches!(event, CommittedEvent::CreateToken { .. })
@@ -317,7 +343,7 @@ fn tamiyo_stops_before_milling_the_other_revealed_cards() {
     );
     let named = put(&mut state, P0, "Lightning Bolt", Zone::Library);
     let other = put(&mut state, P0, "Forest", Zone::Library);
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::ActivatedAbility, &[]);
     let op = C9cOpV1::TamiyoPlusOneNamedV1 {
         named: state.objects.get(named).card_def,
     };
@@ -333,7 +359,7 @@ fn tamiyo_stops_before_milling_the_other_revealed_cards() {
 
 fn run_choice(
     state: &mut GameState,
-    ctx: &ExecCtx,
+    ctx: &Resolving,
     kind: crate::eternal_cards_v1::e3::E3ChoiceKindV1,
     selected: ObjectId,
 ) -> (Result<bool, String>, EffectContinuation) {
@@ -368,7 +394,7 @@ fn spellbinder_stops_before_permission_and_the_surcharge_link() {
     let mut state = world();
     let source = put(&mut state, P0, "Elite Spellbinder", Zone::Battlefield);
     let card = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::TriggeredAbility, &[]);
     let kind = E3ChoiceKindV1::C8cV1(C8cChoiceV1::SpellbinderExileV1);
     let ((fit, (done, _)), (crossed, (stopped, _))) = at_receipt(
         &state,
@@ -402,7 +428,7 @@ fn grist_sacrifice_stops_before_the_reflexive_trigger() {
     let mut state = world();
     let source = put(&mut state, P0, "Grist, the Hunger Tide", Zone::Battlefield);
     let victim = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::ActivatedAbility, &[]);
     let kind = E3ChoiceKindV1::C9cV1(C9cChoiceV1::GristSacrificeV1);
     let run = |s: &mut GameState| run_choice(s, &ctx, kind.clone(), victim);
     let ((fit, (done, _)), (crossed, (stopped, _))) =
@@ -443,7 +469,7 @@ fn nissa_and_ugin_searches_stop_before_the_shuffle() {
         let source = put(&mut state, P0, name, Zone::Battlefield);
         let card = put(&mut state, P0, selected, Zone::Library);
         put(&mut state, P0, "Island", Zone::Library);
-        let ctx = context(&state, source, &[]);
+        let ctx = context(&state, source, StackItemKind::ActivatedAbility, &[]);
         let ((fit, (done, _)), (crossed, (stopped, _))) = at_receipt(
             &state,
             source,
@@ -469,7 +495,7 @@ fn rumble_stops_before_moving_the_remaining_cards() {
     let source = spell(&mut state, "Malevolent Rumble");
     let chosen = put(&mut state, P0, "Llanowar Elves", Zone::Library);
     let other = put(&mut state, P0, "Island", Zone::Library);
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::Spell, &[]);
     let kind = E3ChoiceKindV1::E6bV1(E6bChoiceV1::RumblePickV1 {
         revealed: vec![binding(&state, chosen), binding(&state, other)],
     });
@@ -487,7 +513,7 @@ fn rumble_stops_before_moving_the_remaining_cards() {
 
 fn run_frame(
     state: &mut GameState,
-    ctx: &ExecCtx,
+    ctx: &Resolving,
     op: &EternalOpV1,
 ) -> (Result<bool, String>, EffectContinuation) {
     let mut pending = held(ctx);
@@ -501,7 +527,12 @@ fn boomerang_stops_before_staging_a_draw() {
     let mut state = world();
     let source = spell(&mut state, "Boomerang Basics");
     let target = put(&mut state, P0, "Island", Zone::Battlefield);
-    let ctx = context(&state, source, &[Target::Object(target)]);
+    let ctx = context(
+        &state,
+        source,
+        StackItemKind::Spell,
+        &[Target::Object(target)],
+    );
     let op = EternalOpV1::E9bV1(E9bOpV1::BoomerangBasicsV1);
     let ((_, (done, fit)), (_, (stopped, crossed))) = at_receipt(
         &state,
@@ -541,7 +572,7 @@ fn barrowgoyf_and_crabomination_stop_before_offering_a_choice() {
         } else {
             (put(&mut state, P0, "Llanowar Elves", Zone::Library), vec![])
         };
-        let ctx = context(&state, source, &targets);
+        let ctx = context(&state, source, StackItemKind::TriggeredAbility, &targets);
         let ((_, (done, fit)), (_, (stopped, crossed))) = at_receipt(
             &state,
             source,
@@ -602,7 +633,12 @@ fn endurance_stops_before_randomizing_the_bottom_segment() {
     let source = put(&mut state, P0, "Endurance", Zone::Battlefield);
     let first = put(&mut state, P1, "Island", Zone::Graveyard);
     let second = put(&mut state, P1, "Mountain", Zone::Graveyard);
-    let ctx = context(&state, source, &[Target::Player(P1)]);
+    let ctx = context(
+        &state,
+        source,
+        StackItemKind::TriggeredAbility,
+        &[Target::Player(P1)],
+    );
     let ((fit, ()), (crossed, ())) = at_receipt(
         &state,
         source,
@@ -619,11 +655,9 @@ fn vaultborn_stops_before_clearing_modifiers_or_recording_provenance() {
     use crate::copy_entry_v1::ProvenanceV1;
     use crate::eternal_cube_c8b_v1::{execute, C8bOpV1};
     use crate::event::{self, ProposedEvent};
-    use crate::ids::StackItemId;
     let mut state = world();
     let source = put(&mut state, P0, "Vaultborn Tyrant", Zone::Battlefield);
-    let mut ctx = context(&state, source, &[]);
-    ctx.stack_item_id = Some(StackItemId(11));
+    let ctx = context(&state, source, StackItemKind::TriggeredAbility, &[]);
     event::try_propose_and_commit(
         &mut state,
         ProposedEvent::zone_change(source, Zone::Graveyard),
@@ -669,7 +703,7 @@ fn springheart_propagates_a_copy_crossing_before_the_fallback_insect() {
     state.objects.get_mut(source).v4.attached_to = Some(link(&state, host));
     state.objects.get_mut(host).attachments.push(source);
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 2;
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::TriggeredAbility, &[]);
     let op = EternalOpV1::C8bV1(C8bOpV1::SpringheartPayAndCopyV1 {
         host: link(&state, host),
     });
@@ -696,21 +730,23 @@ fn springheart_propagates_a_copy_crossing_before_the_fallback_insect() {
 #[test]
 fn outcome_stops_before_counting_arrivals_and_drawing_in_both_interpreters() {
     use crate::eternal_vintage_v1::{self, VintageOpV1};
-    use crate::ids::StackItemId;
     use crate::state::{CastMethodV4, StackSourceContractV4};
     let mut state = world();
     let source = spell(&mut state, "Paradoxical Outcome");
     let permanent = put(&mut state, P0, "Sol Ring", Zone::Battlefield);
     let draw = put(&mut state, P0, "Forest", Zone::Library);
-    let mut ctx = context(&state, source, &[Target::Object(permanent)]);
-    ctx.stack_item_id = Some(StackItemId(12));
+    let ctx = context(
+        &state,
+        source,
+        StackItemKind::Spell,
+        &[Target::Object(permanent)],
+    );
     let op = VintageOpV1::ParadoxicalOutcomeV1;
     for resumable in [false, true] {
         let run =
             |s: &mut GameState| {
                 if resumable {
                     let mut pending = held(&ctx);
-                    pending.resolving_item.v4.stack_item_id = ctx.stack_item_id.unwrap();
                     pending.resolving_item.v4.source_contract = Some(
                         StackSourceContractV4::capture(s, source, CastMethodV4::Normal),
                     );
@@ -791,7 +827,7 @@ fn flash_and_breach_stop_at_an_ordinary_creature_entry() {
         let mut state = world();
         let source = spell(&mut state, name);
         let creature = put(&mut state, P0, "Llanowar Elves", Zone::Hand);
-        let ctx = context(&state, source, &[]);
+        let ctx = context(&state, source, StackItemKind::Spell, &[]);
         let ((fit, (done, fit_pending)), (crossed, (stopped, crossed_pending))) = at_receipt(
             &state,
             source,
@@ -821,7 +857,7 @@ fn oath_stops_at_an_ordinary_creature_entry_before_milling_the_prefix() {
     let source = put(&mut state, P0, "Oath of Druids", Zone::Battlefield);
     let prefix = put(&mut state, P0, "Island", Zone::Library);
     let creature = put(&mut state, P0, "Llanowar Elves", Zone::Library);
-    let ctx = context(&state, source, &[]);
+    let ctx = context(&state, source, StackItemKind::TriggeredAbility, &[]);
     let op = EternalOpV1::E5aV1(E5aOpV1::OathRevealV1 { player: P0 });
     let ((fit, (done, _)), (crossed, (stopped, _))) = at_receipt(
         &state,
