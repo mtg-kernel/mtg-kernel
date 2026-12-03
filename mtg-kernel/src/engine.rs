@@ -51505,6 +51505,10 @@ mod t17_r12_special_tests;
 mod t17_r12_source_tests;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r12_open_sites_tests.rs"]
+mod t17_r12_open_sites_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_noncast_entry_tests.rs"]
 mod t17_noncast_entry_tests;
 
