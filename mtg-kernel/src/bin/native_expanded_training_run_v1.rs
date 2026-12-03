@@ -398,6 +398,7 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
     let mut options = FixedTreeDiagnosticOptionsV1::default();
     let mut ordinal = None;
     let mut batched = None;
+    #[cfg(feature = "gpu-exact-v1")]
     let mut resident: Option<usize> = None;
     let mut seen = [false; 6];
     while let Some(flag) = args.next() {
@@ -445,11 +446,17 @@ fn fixed_tree_diagnostic_mode_v1() -> Result<(), String> {
                 );
             }
             5 => {
-                resident = Some(
-                    value
-                        .parse::<usize>()
-                        .map_err(|error| format!("{name}: {error}"))?,
-                );
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|error| format!("{name}: {error}"))?;
+                // Only a gpu-exact-v1 build uses it (the archived pool). Every
+                // build parses it and refuses it given twice.
+                #[cfg(feature = "gpu-exact-v1")]
+                {
+                    resident = Some(parsed);
+                }
+                #[cfg(not(feature = "gpu-exact-v1"))]
+                let _ = parsed;
             }
             _ => {
                 options.relative_floor = value
