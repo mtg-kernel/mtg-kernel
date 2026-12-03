@@ -25759,6 +25759,45 @@ pub(crate) fn stack_targets_still_legal(
 /// Target slots whose live object became a copy or stopped being one before
 /// resolution (`live.card_def != contract.card_def`) and still satisfies the
 /// stack item's targeting restriction at resolution (CR 608.2b, 707.4, 400.7).
+/// The execution context of a resolving stack item, as the resolution
+/// driver builds it (`resolve_top_of_stack`). `niv_damage_origin_v1` and
+/// `copy_legal_targets_v1` are the driver's resolution-time inputs: the
+/// damage origin it binds and the target slots a copy may keep.
+pub(crate) fn resolution_exec_ctx_v1(
+    state: &GameState,
+    item: &StackItem,
+    niv_damage_origin_v1: Option<crate::event::NivDamageOriginV1>,
+    copy_legal_targets_v1: Vec<u16>,
+) -> ExecCtx {
+    ExecCtx {
+        niv_damage_origin_v1,
+        stack_item_id: Some(item.v4.stack_item_id),
+        source: item.source,
+        controller: item.controller,
+        targets: item.targets.clone(),
+        target_contracts: if effect::temporary_control_v1::owns_spell(state, item) {
+            item.v4
+                .target_contracts
+                .iter()
+                .map(|contract| {
+                    effect::temporary_control_v1::normalize_historical_target(state, *contract)
+                })
+                .collect()
+        } else {
+            item.v4.target_contracts.clone()
+        },
+        copy_legal_targets_v1,
+        discarded: item.discarded.clone(),
+        paid_cost_refs: item.v4.paid_cost_refs.clone(),
+        hidden_ability_source: item.v4.hidden_ability_source,
+        ability_source_contract: item.v4.ability_source_contract,
+        cauldron_grant: item.v4.cauldron_grant,
+        kicked: item.kicked,
+        optional_additional_cost_paid: item.v4.optional_additional_cost_paid,
+        x_value: item.v4.x_value,
+    }
+}
+
 pub(crate) fn copy_legal_targets_v1(
     state: &GameState,
     item: &StackItem,
@@ -27312,33 +27351,7 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
     state.engine.battlemage_entry_v1.0 = (!item.v4.battlemage_kickers_v1.is_empty())
         .then_some((item.source, item.v4.battlemage_kickers_v1));
     let copy_legal_targets_v1 = copy_legal_targets_v1(state, &item, &target_legalities);
-    let ctx = ExecCtx {
-        niv_damage_origin_v1,
-        stack_item_id: Some(item.v4.stack_item_id),
-        source: item.source,
-        controller: item.controller,
-        targets: item.targets.clone(),
-        target_contracts: if effect::temporary_control_v1::owns_spell(state, &item) {
-            item.v4
-                .target_contracts
-                .iter()
-                .map(|contract| {
-                    effect::temporary_control_v1::normalize_historical_target(state, *contract)
-                })
-                .collect()
-        } else {
-            item.v4.target_contracts.clone()
-        },
-        copy_legal_targets_v1,
-        discarded: item.discarded.clone(),
-        paid_cost_refs: item.v4.paid_cost_refs.clone(),
-        hidden_ability_source: item.v4.hidden_ability_source,
-        ability_source_contract: item.v4.ability_source_contract,
-        cauldron_grant: item.v4.cauldron_grant,
-        kicked: item.kicked,
-        optional_additional_cost_paid: item.v4.optional_additional_cost_paid,
-        x_value: item.v4.x_value,
-    };
+    let ctx = resolution_exec_ctx_v1(state, &item, niv_damage_origin_v1, copy_legal_targets_v1);
 
     if let Some(owner) = edict_owner {
         return match effect::blasphemous_edict_v1::begin(state, owner, &ctx) {
