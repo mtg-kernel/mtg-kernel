@@ -86,10 +86,13 @@ use std::thread;
 
 mod accumulate_transposed_v1;
 mod archive_distillation_v1;
+#[cfg(feature = "gpu-exact-v1")]
+mod batched_gpu_step_v1;
 mod carryover_probe_v1;
 mod e_supported_policy_v1;
-mod exact_parallel_backward_v1;
+pub(crate) mod exact_parallel_backward_v1;
 pub(crate) mod exploration_v1;
+mod fixed_tree_backward_v1;
 mod gae_v1;
 #[cfg(feature = "gpu-exact-v1")]
 mod gpu_exact_backward_v1;
@@ -106,6 +109,12 @@ pub(crate) use archive_distillation_v1::{
 };
 pub(crate) use e_supported_policy_v1::{
     ESupportedPolicyInputV1, ESupportedPolicyRowV1, SoftTargetPolicyInputV1, SoftTargetPolicyRowV1,
+};
+#[cfg(feature = "gpu-exact-v1")]
+pub(crate) use fixed_tree_backward_v1::witness_v1 as fixed_tree_witness_v1;
+pub(crate) use fixed_tree_backward_v1::{
+    fixed_tree_chunk_count_v1, FIXED_TREE_BACKWARD_NUMERICAL_BACKEND_IDENTITY_V1,
+    FIXED_TREE_CHUNK_ROWS_V1,
 };
 pub(crate) use head_only_mask_v1::{
     HeadOnlyMaskV1, HEAD_ONLY_MASK_VERSION_V1, HEAD_ONLY_TRAINABLE_TENSORS_V1,
@@ -1420,6 +1429,12 @@ pub(crate) enum NativePolicyTrainErrorV1 {
     FixedPartitionBackwardWorkerPanicked {
         partition_ordinal: usize,
     },
+    /// The fixed-tree backward (`fixed_tree_backward_v1`) covers only the
+    /// plain CPU GAE step on the CPU backward. Every other learner path
+    /// refuses it before any forward work; the state is unchanged.
+    FixedTreeBackward {
+        code: &'static str,
+    },
     NonFinite {
         stage: &'static str,
         index: usize,
@@ -1813,6 +1828,7 @@ pub(crate) use live_train_state_v1::NativePolicyValueTrainStateDimsV1;
 pub(crate) enum ThreadMxcsrCheckV1 {
     Off,
     Verify,
+    VerifyArithmeticV2,
     /// Test-only: a spawned worker sets its own flush-to-zero bit first.
     #[cfg(test)]
     DirtyWorkersForTest,
@@ -1823,6 +1839,26 @@ impl ThreadMxcsrCheckV1 {
     pub(crate) fn verify_v1(self) -> Result<(), NativePolicyTrainErrorV1> {
         if self == Self::Off {
             return Ok(());
+        }
+        if self == Self::VerifyArithmeticV2 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let fpcr: u64;
+                // SAFETY: reading the current thread's floating-point control register.
+                unsafe {
+                    std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags))
+                };
+                // RN, gradual underflow, IEEE input handling (including FEAT_AFP).
+                if fpcr & ((3 << 22) | (1 << 24) | (1 << 19) | 3) != 0 {
+                    return Err(NativePolicyTrainErrorV1::FixedTreeBackward {
+                        code: "arithmetic-v2-requires-default-fpcr",
+                    });
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            return Err(NativePolicyTrainErrorV1::FixedTreeBackward {
+                code: "unsupported-arithmetic-v2-floating-point-environment",
+            });
         }
         crate::deterministic_math_v1::verify_pinned_mxcsr_state_v1().map_err(|error| {
             NativePolicyTrainErrorV1::MxcsrPinnedState {
@@ -1922,11 +1958,22 @@ fn check_no_state_digest_state_dims_v1<D: NetDimsV1>(
     Err(NativePolicyTrainErrorV1::NoStateDigestInvariant { code })
 }
 
+/// How a train step's backward runs. `FixedTree` is the fixed-tree backward
+/// (`fixed_tree_backward_v1`) on the step's forward workers; only the plain
+/// CPU GAE step runs it.
 #[derive(Clone, Copy)]
 enum BackwardExecutionV1 {
     Sequential,
     FixedPartitions { worker_limit: usize },
+    FixedTree,
 }
+
+/// The refusal of the fixed-tree backward by a step that is not the plain
+/// CPU GAE step.
+const FIXED_TREE_REQUIRES_PLAIN_GAE_V1: NativePolicyTrainErrorV1 =
+    NativePolicyTrainErrorV1::FixedTreeBackward {
+        code: "fixed-tree-backward-requires-plain-gae",
+    };
 
 /// The state methods every architecture shares; the narrow names below are
 /// these at `Net8DimsV1`.
@@ -3323,6 +3370,10 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
     ) -> Result<NativePolicyTrainStepResultV1, NativePolicyTrainErrorV1> {
         // The terminal-reinforce loss never takes a London keep offset.
         self.require_no_london_keep_offset_v1()?;
+        // Nor the fixed-tree backward, which only the plain GAE step runs.
+        if matches!(backward_execution, BackwardExecutionV1::FixedTree) {
+            return Err(FIXED_TREE_REQUIRES_PLAIN_GAE_V1);
+        }
         // The wide refusal list (design section 2.1), before any forward work.
         if !is_net8_dims_v1::<D>() {
             if groups
@@ -3697,6 +3748,8 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                 drop(group_tapes);
                 (gradients, gauge_accumulator, ReverseWorkspaceV1::default())
             }
+            // Refused on entry, before the forward.
+            BackwardExecutionV1::FixedTree => return Err(FIXED_TREE_REQUIRES_PLAIN_GAE_V1),
         };
         validate_finite_nested("gradient", &gradients)?;
         let raw_scorer_bias_residual = gradients[SCORER_SECOND_BIAS][0];
@@ -5227,6 +5280,26 @@ fn forward_with_tape_dims_v1<D: NetDimsV1>(
     math: TrainingMathV1,
 ) -> Result<DecisionTapeV1, NativePolicyTrainErrorV1> {
     forward_with_tape_input_major_dims_v1::<D>(parameters, None, config, encoded, math)
+}
+
+/// Tests only: the wide train step's tape forward of `encoded` under the
+/// platform libm, as (logits, value). The update's replay demands that the
+/// wide play policy's forward equals it bit for bit.
+#[cfg(test)]
+pub(crate) fn wide_tape_scores_for_test_v1(
+    model: &NativePolicyValueNetWideV1,
+    config: crate::native_policy_value_net_v1::NativePolicyValueModelConfigV1,
+    encoded: NativeEncodedDecisionViewV1<'_>,
+) -> (Vec<f32>, f32) {
+    let parameters = model.parameter_snapshot_wide_v1();
+    let tape = forward_with_tape_dims_v1::<Net8W128DimsV1>(
+        &parameters,
+        config,
+        encoded,
+        TrainingMathV1::PlatformLibm,
+    )
+    .unwrap();
+    (tape.logits_v1().to_vec(), tape.value_v1())
 }
 
 /// `forward_with_tape`, with the hidden-width layers' rows on the vectorized
@@ -6787,6 +6860,22 @@ fn adam_update(
     )
 }
 
+fn adam_scalars_v1(
+    step: u64,
+    learning_rate: f32,
+    math: TrainingMathV1,
+) -> Result<(f32, f32), NativePolicyTrainErrorV1> {
+    let exponent = i32::try_from(step).map_err(|_| NativePolicyTrainErrorV1::AdamStepOverflow)?;
+    let bias_correction1 = 1.0f64 - math.powi_f64_v1(f64::from(ADAM_BETA1_V1), exponent);
+    let bias_correction2 = 1.0f64 - math.powi_f64_v1(f64::from(ADAM_BETA2_V1), exponent);
+    let step_size = (f64::from(learning_rate) / bias_correction1) as f32;
+    let bias_correction2_sqrt = bias_correction2.sqrt() as f32;
+    finite_scalar("adam_scalar", 0, step_size)?;
+    finite_scalar("adam_scalar", 1, bias_correction2_sqrt)?;
+
+    Ok((step_size, bias_correction2_sqrt))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn adam_update_impl(
     parameters: &[NativeNamedParameterV1],
@@ -6798,13 +6887,7 @@ fn adam_update_impl(
     skip_exact_zero_state: bool,
     math: TrainingMathV1,
 ) -> Result<AdamUpdateV1, NativePolicyTrainErrorV1> {
-    let exponent = i32::try_from(step).map_err(|_| NativePolicyTrainErrorV1::AdamStepOverflow)?;
-    let bias_correction1 = 1.0f64 - math.powi_f64_v1(f64::from(ADAM_BETA1_V1), exponent);
-    let bias_correction2 = 1.0f64 - math.powi_f64_v1(f64::from(ADAM_BETA2_V1), exponent);
-    let step_size = (f64::from(learning_rate) / bias_correction1) as f32;
-    let bias_correction2_sqrt = bias_correction2.sqrt() as f32;
-    finite_scalar("adam_scalar", 0, step_size)?;
-    finite_scalar("adam_scalar", 1, bias_correction2_sqrt)?;
+    let (step_size, bias_correction2_sqrt) = adam_scalars_v1(step, learning_rate, math)?;
 
     let mut next_parameters = parameters.to_vec();
     let mut next_first = first_moments.to_vec();

@@ -572,6 +572,7 @@ mod tests {
             },
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let decks = [deck_v1("Affinity"), deck_v1("Terror")];
         // Seeds unique to each test: the forced non-natural seed set is

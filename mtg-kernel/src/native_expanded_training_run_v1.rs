@@ -621,7 +621,9 @@ impl NativeExpandedTrainingRunV1 {
                 .pregame_announcement_step_scale_v1()
                 .is_none()
                 || (self.update_backend.is_cpu()
-                    && self.update_backward_execution.is_sequential()
+                    && self
+                        .update_backward_execution
+                        .routes_announcement_buffer_v1()
                     && self.line_b.is_none()
                     && self.e_supported.is_none()
                     && self.soft_q.is_none()
@@ -630,6 +632,29 @@ impl NativeExpandedTrainingRunV1 {
                     && self.initial_source.s_learner.is_none()),
             "pregame_announcement_step_scale requires the plain CPU GAE update with the sequential \
              backward, without line (b), E, SQ1, search targets, EX1 or an S learner",
+        )?;
+        check(
+            !self.update_backward_execution.is_fixed_tree_v1()
+                || self.training_math == TrainingMathV1::PortableV1,
+            "arithmetic_v2 requires portable-math-v1",
+        )?;
+        // The fixed-tree backward (opt-in prototype) is the plain CPU GAE
+        // update's only (the update refuses the rest again).
+        check(
+            !self.update_backward_execution.is_fixed_tree_v1()
+                || (self.update_backend.is_cpu()
+                    && matches!(
+                        self.loss_selection,
+                        ExpandedLossSelectionV1::GaeAdvantageValueV1 { .. }
+                    )
+                    && self.line_b.is_none()
+                    && self.e_supported.is_none()
+                    && self.soft_q.is_none()
+                    && self.search_targets.is_none()
+                    && self.ex1.is_none()
+                    && self.initial_source.s_learner.is_none()),
+            "update_backward_execution arithmetic_v2 requires the plain CPU GAE update of a net-8 \
+             learner, without line (b), E, SQ1, search targets, EX1 or an S learner",
         )?;
         // The E-supported, SQ1, TP1 Stage B and EX1 updates always write v1
         // checkpoints (outside the v2 writer's scope gate), so a run that
@@ -719,6 +744,27 @@ impl NativeExpandedTrainingRunV1 {
         // W5's native S learner (`s_learner_v1`) runs the ordinary CPU GAE
         // update and collection, with or without EX1/W5; its own update and
         // loader refuse the rest too, this check refuses them before any work.
+        // The wide learner accepts its two defined GAE arithmetic recipes.
+        if self.initial_source.w_learner.is_some() {
+            check(
+                self.initial_source.s_learner.is_none()
+                    && ((self.training_math.is_platform_libm() && self.update_backward_execution.is_sequential())
+                        || (!self.training_math.is_platform_libm() && self.update_backward_execution.is_fixed_tree_v1()))
+                    && self.ex1.is_none()
+                    && self.update_backend.is_cpu()
+                    && !self.record_format.is_v2()
+                    && self.collection_sampler.is_legacy()
+                    && self.line_b.is_none()
+                    && self.e_supported.is_none()
+                    && self.soft_q.is_none()
+                    && self.search_targets.is_none()
+                    && matches!(
+                        self.loss_selection,
+                        ExpandedLossSelectionV1::GaeAdvantageValueV1 { .. }
+                    ),
+                "a wide learner run requires GAE with sequential platform math or portable arithmetic_v2, record format v1 and the legacy sampler, without EX1, net-8 backward modes, line (b), E, SQ1, search targets or an S learner",
+            )?;
+        }
         if self.initial_source.s_learner.is_some() {
             check(
                 self.update_backend.is_cpu()
@@ -931,6 +977,7 @@ fn validate_source_paths(source: &ExpandedModelSourceV1) -> Result<(), String> {
     for pin in std::iter::once(&source.play_import)
         .chain(source.checkpoint.iter())
         .chain(source.s_learner.iter().map(|member| &member.initial))
+        .chain(source.w_learner.iter().map(|member| &member.initial))
     {
         check(
             pin.path.is_absolute()
@@ -1460,12 +1507,16 @@ fn validate_update(
     training_math: TrainingMathV1,
     input_contract: Option<&Value>,
     loss_selection: &ExpandedLossSelectionV1,
+    update_backward_execution: UpdateBackwardExecutionV1,
 ) -> Result<(ExpandedModelSourceV1, ExpandedInferenceIdentityV1), String> {
     let document = read_pin(update)?;
     check(
         document.get("input_contract") == input_contract,
         "update no-state-digest contract differs from the run's",
     )?;
+    // A fixed-tree run's updates record its backward and no other run's do:
+    // the two orders train different bits and never share a lineage.
+    update_backward_execution.validate_receipt_v1(&document)?;
     validate_e_supported_update(&document, e_supported)?;
     validate_soft_q_update(&document, soft_q)?;
     validate_search_targets_update(&document, search_targets)?;
@@ -1483,7 +1534,7 @@ fn validate_update(
             == line_b_frozen_sha256,
         "line (b) frozen tensors differ from the run's initial source",
     )?;
-    update_backend.validate_update_execution_v1(&document)?;
+    update_backend.validate_update_execution_v1(&document, update_backward_execution)?;
     validate_preparation_execution(
         &document,
         preparation_workers,
@@ -1502,10 +1553,15 @@ fn validate_update(
         checkpoint: Some(checkpoint.clone()),
         ..source.clone()
     };
+    if next.s_learner.is_none() {
+        update_backward_execution.validate_source_arithmetic(&next)?;
+    }
     let after =
         load_expanded_update_inference_v1(&next, trajectories, learning_rate, value_coefficient)?;
     // An S checkpoint also binds the run's GAE settings (`s_learner_v1`).
     crate::expanded_deck_training_v1::s_learner_v1::validate_update_loss_v1(&next, loss_selection)?;
+    // And a wide checkpoint (`w_learner_v1`).
+    crate::expanded_deck_training_v1::w_learner_v1::validate_update_loss_v1(&next, loss_selection)?;
     check(
         after.adam_step
             == before
@@ -1685,6 +1741,15 @@ fn record_loss_selection_execution(config: &NativeExpandedTrainingRunV1, documen
 fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &mut Value) {
     config.collection_sampler.record_v1(document);
     config.training_math.record_v1(document);
+    if let Some(arithmetic) = config.update_backward_execution.arithmetic_v2() {
+        document["arithmetic"] = json!(arithmetic);
+        // The portable store is independent of the executor. Device details
+        // belong to the invocation that actually opened a CUDA device.
+        if let Some(fields) = document.as_object_mut() {
+            fields.remove("device");
+            fields.remove("gpu_ordinal");
+        }
+    }
     if let Some(line_b) = &config.line_b {
         document["line_b"] = json!(line_b);
     }
@@ -1895,6 +1960,11 @@ pub fn run_native_expanded_training_v1(
         max_new_iterations != Some(0),
         "iteration limit must be positive",
     )?;
+    if config.initial_source.s_learner.is_none() {
+        config
+            .update_backward_execution
+            .validate_source_arithmetic(&config.initial_source)?;
+    }
     reads.accept_v1();
     let root = &config.output_directory;
     fs::create_dir_all(root).map_err(err)?;
@@ -2055,6 +2125,7 @@ pub fn run_native_expanded_training_v1(
                 config.training_math,
                 input_contract.as_ref(),
                 &config.loss_selection,
+                config.update_backward_execution,
             )?;
             check(
                 receipt["output_identity"] == value(&after)?,
@@ -2179,6 +2250,7 @@ pub fn run_native_expanded_training_v1(
                     config.training_math,
                     input_contract.as_ref(),
                     &config.loss_selection,
+                    config.update_backward_execution,
                 )?;
                 update_validation_seconds += started.elapsed().as_secs_f64();
                 check(document["complete"] == true, "incomplete update receipt")?;
@@ -2306,6 +2378,7 @@ pub fn run_native_expanded_training_v1(
             config.training_math,
             input_contract.as_ref(),
             &config.loss_selection,
+            config.update_backward_execution,
         )?;
         update_validation_seconds += started.elapsed().as_secs_f64();
         let mut receipt = json!({"schema":"mtg-kernel-native-expanded-iteration/v1", "iteration":index,
@@ -2401,7 +2474,10 @@ mod verified_pin_tests;
 mod tests {
     use super::*;
 
+    mod fixed_tree_tests;
     mod follow_tests;
+    #[cfg(feature = "gpu-exact-v1")]
+    mod resident_gpu_tests;
     /// The final state of `portable_math_run_trains_one_state_on_every_system_and_worker_count`,
     /// the same on every system. Native236 and CI39598628050 observe this CPU
     /// regression state after the CR 117.3c/117.5 caster-priority correction.
@@ -3797,6 +3873,7 @@ mod tests {
             feature_transfer,
             checkpoint: None,
             s_learner: None,
+            w_learner: None,
         };
         let list = |id: &str| {
             let registration =
@@ -3994,6 +4071,7 @@ mod tests {
             feature_transfer: transfer(FEATURE_CONTRACT_DIGEST_V8, FEATURE_ENCODING_DIGEST_V8),
             checkpoint: Some(converted.pin.clone()),
             s_learner: None,
+            w_learner: None,
         };
         london(&mut v8);
         // The RT1 chains' parallel collection and ordered update preparation.

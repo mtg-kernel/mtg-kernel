@@ -1000,6 +1000,41 @@ mod tests {
         }
     }
 
+    /// The full-domain digest of [`tanh_f32_v1`]: SHA-256 over its output
+    /// bits (u32, little-endian) for every input bit pattern 0..=u32::MAX in
+    /// order. The batched GPU learner's fast exact tanh and its binary64
+    /// reference both produce this digest on the device (E4 tanh evidence,
+    /// `tanh_fast.cu`), so this pins the Rust function itself to them.
+    #[test]
+    #[ignore = "exhaustive over all 2^32 inputs; run in release with --ignored"]
+    fn tanh_f32_v1_full_domain_sha256_matches_the_device_digest() {
+        const BLOCK: u32 = 1 << 22;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let mut hasher = Sha256::new();
+        let mut outputs = vec![0u32; BLOCK as usize];
+        for block in 0..(1u64 << 32) / u64::from(BLOCK) {
+            let base = (block as u32) * BLOCK;
+            let span = (BLOCK as usize).div_ceil(threads);
+            std::thread::scope(|scope| {
+                for (t, part) in outputs.chunks_mut(span).enumerate() {
+                    scope.spawn(move || {
+                        let first = base + (t * span) as u32;
+                        for (i, out) in part.iter_mut().enumerate() {
+                            *out = tanh_f32_v1(f32::from_bits(first + i as u32)).to_bits();
+                        }
+                    });
+                }
+            });
+            for out in &outputs {
+                hasher.update(out.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            format!("{:x}", hasher.finalize()),
+            "ca7ea9903a2329fb6f22a0e9715efbc711da76a1291c939ee063f20fae223867"
+        );
+    }
+
     // -------------------------------------------------------------
     // Golden battery: exact output bits for named edge cases.
     // -------------------------------------------------------------

@@ -73,6 +73,7 @@ fn fresh_source_with_v1(
         },
         checkpoint: None,
         s_learner: None,
+        w_learner: None,
     }
 }
 
@@ -98,6 +99,7 @@ fn write_checkpoint(
     };
     let identity = policy.feature_identity_v1();
     let saved = ExpandedCheckpointV1 {
+        arithmetic: None,
         schema: ordinary_checkpoint_schema_v1(policy.identity_v1()).into(),
         feature_contract_digest: identity.feature_contract_digest.into(),
         feature_encoding_digest: identity.feature_encoding_digest.into(),

@@ -63,6 +63,49 @@ pub fn inference_receipt_v1() -> Option<serde_json::Value> {
     service::global_receipt_v1()
 }
 
+pub use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::install as install_arithmetic_v2;
+pub(crate) use crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::installed as arithmetic_v2_installed;
+
+pub(crate) mod archived_timing_v1;
+pub(crate) mod batched_v2;
+
+/// Opens device `ordinal` for the batched strict arithmetic-v2 learner
+/// (`batched_v2`, E4 M0). Only an explicit caller (the archived diagnostic's
+/// `gpu_v2_batched` arm) runs it.
+pub fn install_batched_v2(ordinal: usize) -> Result<(), String> {
+    batched_v2::install(ordinal)
+}
+
+/// Opens device `ordinal` for resident batched updates (E4 M1): the
+/// training run's arithmetic-v2 updates then run on it, with θ, m and v
+/// resident between updates. Execution only. `run_root` is the run's output
+/// tree: a `MTG_GPU_BATCHED_RESIDENT_LOG` under it refuses the install.
+pub fn install_batched_v2_resident(
+    ordinal: usize,
+    run_root: Option<&std::path::Path>,
+) -> Result<(), String> {
+    batched_v2::install_resident(ordinal, run_root)
+}
+
+/// The resident learner's log and counters (stderr and sidecar only).
+pub fn batched_v2_resident_record() -> Option<serde_json::Value> {
+    batched_v2::resident_record_v1()
+}
+
+/// The batched learner's device identity, programs and counters.
+pub fn batched_v2_receipt() -> Option<serde_json::Value> {
+    batched_v2::receipt()
+}
+
+/// The portable tanh's full-domain output digest (`batched_v2`).
+pub fn portable_tanh_full_domain_sha256(threads: usize) -> String {
+    batched_v2::portable_tanh_full_domain_sha256(threads)
+}
+
+pub fn arithmetic_v2_receipt() -> Option<serde_json::Value> {
+    crate::native_policy_train_step_v1::exact_parallel_backward_v1::arithmetic_v2_device::receipt()
+}
+
 /// The process's exact learner device, installed by a run that declares it.
 struct InstalledLearnerV1 {
     device: ExactDeviceV1,
@@ -167,13 +210,16 @@ pub fn invocation_receipt_v1(
     result: Result<&serde_json::Value, &str>,
 ) -> Result<serde_json::Value, String> {
     let inference = inference_receipt_v1();
-    let receipt = serde_json::json!({
+    let mut receipt = serde_json::json!({
         "schema": "mtg-kernel-gpu-exact-invocation-receipt/v1",
         "inference": inference,
         "learner": learner_receipt_v1(),
         "completed_iterations": result.ok().and_then(|r| r.get("completed_iterations").cloned()),
         "error": result.err(),
     });
+    if let Some(device) = arithmetic_v2_receipt() {
+        receipt["arithmetic_v2_device"] = device;
+    }
     let bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
     let directory = output_directory.join("gpu-exact-receipts");
     std::fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;

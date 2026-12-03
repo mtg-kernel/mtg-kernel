@@ -31,7 +31,7 @@ pub(crate) enum AuxiliaryTermsSourceV1<'a> {
     External(&'a archive_distillation_v1::ExternalAuxiliaryInputV1<'a>),
 }
 
-fn validate_gae_inputs_v1(
+pub(super) fn validate_gae_inputs_v1(
     groups: &[NativePolicyPhysicalDecisionV1<'_>],
     value_targets: &[f32],
     advantages: &[f32],
@@ -654,6 +654,90 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         .map(|(result, _, _)| result)
     }
 
+    /// The plain CPU GAE update of either fresh-lineage generation under the
+    /// fixed-tree backward (`fixed_tree_backward_v1`, opt-in): the forward
+    /// tapes and the backward run on up to `workers` threads, and every
+    /// result is the same bits for every `workers`. Only the order in which
+    /// the gradient's terms are added differs from
+    /// `train_step_gae_feature_transfer_profiled_dims_v1` with the sequential
+    /// backward; the loss, the gauge evidence, Adam and the commit are its.
+    /// The arithmetic-v2 step as the update executors run it: on the
+    /// resident batched GPU device when one is installed (E4 M1,
+    /// `batched_gpu_step_v1`), otherwise this CPU v2 step. The same bits
+    /// either way; the choice is execution only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn train_step_gae_feature_transfer_arithmetic_v2_v1(
+        &mut self,
+        generation: crate::sideboard_play_policy_v1::FreshLineageGenerationV1,
+        groups: &[NativePolicyPhysicalDecisionV1<'_>],
+        value_targets: &[f32],
+        advantages: &[f32],
+        value_coefficient: f32,
+        learning_rate: f32,
+        workers: usize,
+        recorder: &mut NativeTrainingPhaseRecorderV1<'_>,
+    ) -> Result<NativePolicyTrainStepResultV1, NativePolicyTrainErrorV1> {
+        #[cfg(feature = "gpu-exact-v1")]
+        return self.train_step_gae_feature_transfer_arithmetic_v2_routed_dims_v1(
+            generation,
+            groups,
+            value_targets,
+            advantages,
+            value_coefficient,
+            learning_rate,
+            workers,
+            recorder,
+        );
+        #[cfg(not(feature = "gpu-exact-v1"))]
+        return self.train_step_gae_feature_transfer_fixed_tree_dims_v1(
+            generation,
+            groups,
+            value_targets,
+            advantages,
+            value_coefficient,
+            learning_rate,
+            workers,
+            recorder,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn train_step_gae_feature_transfer_fixed_tree_dims_v1(
+        &mut self,
+        generation: crate::sideboard_play_policy_v1::FreshLineageGenerationV1,
+        groups: &[NativePolicyPhysicalDecisionV1<'_>],
+        value_targets: &[f32],
+        advantages: &[f32],
+        value_coefficient: f32,
+        learning_rate: f32,
+        workers: usize,
+        recorder: &mut NativeTrainingPhaseRecorderV1<'_>,
+    ) -> Result<NativePolicyTrainStepResultV1, NativePolicyTrainErrorV1> {
+        let config = match generation {
+            crate::sideboard_play_policy_v1::FreshLineageGenerationV1::V3 => {
+                self.model.feature_transfer_config_v3()
+            }
+            crate::sideboard_play_policy_v1::FreshLineageGenerationV1::V4 => {
+                self.model.feature_transfer_config_v4()
+            }
+        };
+        self.train_step_gae_core_profiled_dims_v1(
+            groups,
+            value_targets,
+            advantages,
+            value_coefficient,
+            learning_rate,
+            BackwardExecutionV1::FixedTree,
+            config,
+            false,
+            None,
+            None,
+            workers,
+            recorder,
+        )
+        .map(|(result, _, _)| result)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn train_step_gae_core_dims_v1(
         &mut self,
@@ -735,7 +819,12 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                     code: "pregame-announcement-step-requires-plain-gae",
                 });
             }
-            if !matches!(backward_execution, BackwardExecutionV1::Sequential) {
+            // The sequential backward and the fixed tree route the second
+            // buffer; the fixed-partition backward does not.
+            if !matches!(
+                backward_execution,
+                BackwardExecutionV1::Sequential | BackwardExecutionV1::FixedTree
+            ) {
                 return Err(NativePolicyTrainErrorV1::PregameAnnouncementStep {
                     code: "pregame-announcement-step-requires-sequential-backward",
                 });
@@ -747,13 +836,27 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                 });
             }
             if !is_net8_dims_v1::<D>()
-                || !self.training_math.is_platform_libm()
+                || (!self.training_math.is_platform_libm()
+                    && !matches!(backward_execution, BackwardExecutionV1::FixedTree))
                 || self.no_state_digest_columns.is_some()
             {
                 return Err(NativePolicyTrainErrorV1::PregameAnnouncementStep {
                     code: "pregame-announcement-step-requires-net8-platform-math",
                 });
             }
+        }
+        // The fixed-tree backward (`fixed_tree_backward_v1`): the plain GAE
+        // objective on the CPU backward only, refused before any forward work.
+        let fixed_tree = matches!(backward_execution, BackwardExecutionV1::FixedTree);
+        if fixed_tree && (line_b.is_some() || exploration.is_some() || imitation) {
+            return Err(FIXED_TREE_REQUIRES_PLAIN_GAE_V1);
+        }
+        // An exact GPU learner gives the sequential order's bits.
+        #[cfg(feature = "gpu-exact-v1")]
+        if fixed_tree && crate::gpu_exact_v1::learner_installed_v1() {
+            return Err(NativePolicyTrainErrorV1::FixedTreeBackward {
+                code: "fixed-tree-backward-requires-cpu-backward",
+            });
         }
         // The wide refusal list (design section 2.1), before any forward work.
         if !is_net8_dims_v1::<D>() {
@@ -778,7 +881,7 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             if self.no_state_digest_columns.is_some() {
                 refuse_for_architecture_v1::<D>("no-state-digest install")?;
             }
-            if !self.training_math.is_platform_libm() {
+            if !self.training_math.is_platform_libm() && !fixed_tree {
                 refuse_for_architecture_v1::<D>("portable math")?;
             }
         }
@@ -817,7 +920,11 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                 });
             }
         }
-        let mxcsr = self.thread_mxcsr_check_dims_v1();
+        let mxcsr = if fixed_tree {
+            ThreadMxcsrCheckV1::VerifyArithmeticV2
+        } else {
+            self.thread_mxcsr_check_dims_v1()
+        };
         mxcsr.verify_v1()?;
         validate_gae_inputs_v1(groups, value_targets, advantages)?;
         if !value_coefficient.is_finite()
@@ -1128,6 +1235,22 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             })
             .transpose()?;
 
+        if let Some(capture) = phase_recorder.arithmetic_capture.as_mut() {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            for group in &group_tapes {
+                hash.update((group.tapes.len() as u64).to_le_bytes());
+                for selected in &group.tapes {
+                    let logits = selected.tape.logits_v1();
+                    hash.update((logits.len() as u64).to_le_bytes());
+                    for logit in logits {
+                        hash.update(logit.to_bits().to_le_bytes());
+                    }
+                    hash.update(selected.tape.value_v1().to_bits().to_le_bytes());
+                }
+            }
+            capture.logits_sha256 = hash.finalize().into();
+        }
         phase_recorder.finish_v1(forward_timer);
         let backward_timer = phase_recorder.start_v1(NativeTrainingPhaseV1::BackwardGauge);
         // The pregame announcement step scale (`pregame_announcement_step_v1`):
@@ -1135,10 +1258,41 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         // term is differentiated into its own buffer here, and the ordinary
         // backward below differentiates the rest. A batch without one, or a
         // step without the scale, runs the ordinary backward on everything.
+        let fixed_backward = |part: pregame_announcement_step_v1::BackwardPartV1<'_>| {
+            #[cfg(feature = "gpu-exact-v1")]
+            if crate::gpu_exact_v1::arithmetic_v2_installed() && math == TrainingMathV1::PortableV1
+            {
+                return exact_parallel_backward_v1::arithmetic_v2_device::portable_backward(
+                    &parameters,
+                    groups,
+                    &group_tapes,
+                    part,
+                    group_count,
+                    value_coefficient,
+                    input_config,
+                );
+            }
+            fixed_tree_backward_v1::fixed_tree_backward_dims_v1::<D>(
+                &parameters,
+                &group_tapes,
+                part,
+                group_count,
+                value_coefficient,
+                forward_workers,
+                math,
+                mxcsr,
+            )
+        };
         let announcement_step = match announcement_scale {
             Some(scale) if announcement_marks.iter().any(|mark| *mark) => {
-                let (mut announcement_gradients, announcement_gauge) =
-                    pregame_announcement_step_v1::announcement_backward_dims_v1::<D>(
+                let (mut announcement_gradients, announcement_gauge) = match backward_execution {
+                    // The same part of the loss, reduced by the fixed tree.
+                    BackwardExecutionV1::FixedTree => {
+                        fixed_backward(pregame_announcement_step_v1::BackwardPartV1::Announcement(
+                            &announcement_marks,
+                        ))?
+                    }
+                    _ => pregame_announcement_step_v1::announcement_backward_dims_v1::<D>(
                         &parameters,
                         &group_tapes,
                         &announcement_marks,
@@ -1147,7 +1301,8 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                         forward_workers,
                         math,
                         mxcsr,
-                    )?;
+                    )?,
+                };
                 validate_finite_nested("gae_announcement_gradient", &announcement_gradients)?;
                 // The same gauge check and projection as the ordinary buffer.
                 let announcement_gauge_record = announcement_gauge.finish(
@@ -1161,6 +1316,9 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                         residual_bits: announcement_gauge_record.raw_gradient_residual.to_bits(),
                     });
                 });
+                if let Some(capture) = phase_recorder.arithmetic_capture.as_mut() {
+                    capture.announcement = Some(announcement_gradients.clone());
+                }
                 let _ = announcement_gauge_record;
                 announcement_gradients[SCORER_SECOND_BIAS][0] = 0.0;
                 Some((scale, announcement_gradients))
@@ -1333,6 +1491,13 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
                 drop(group_tapes);
                 (gradients, gauge_accumulator)
             }
+            (None, BackwardExecutionV1::FixedTree) => {
+                // Opt-in: the same rows and kernels, reduced in fixed chunks
+                // and a fixed tree on the update's forward workers.
+                let backward = fixed_backward(backward_part)?;
+                drop(group_tapes);
+                backward
+            }
         };
         validate_finite_nested("gae_gradient", &gradients)?;
         // STAGE-B2.md telemetry: the ordinary gradient alone, as Adam would see it.
@@ -1369,6 +1534,20 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             .ok_or(NativePolicyTrainErrorV1::AdamStepOverflow)?;
         let (mut next_parameters, mut next_first_moments, mut next_second_moments) =
             match &announcement_step {
+                #[cfg(feature = "gpu-exact-v1")]
+                split if fixed_tree && crate::gpu_exact_v1::arithmetic_v2_installed() => {
+                    exact_parallel_backward_v1::arithmetic_v2_device::update(
+                        &parameters,
+                        &gradients,
+                        split.as_ref(),
+                        &self.first_moments,
+                        &self.second_moments,
+                        next_step,
+                        learning_rate,
+                        math,
+                        self.scorer_bias_anchor_bits,
+                    )?
+                }
                 None => adam_update(
                     &parameters,
                     &gradients,

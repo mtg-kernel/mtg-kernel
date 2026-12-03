@@ -4054,3 +4054,130 @@ fn wide_torch_authority_grouped_loss_backward_and_multistep_adam_match_declared_
     }
     assert!(high_precision_shrink_witness);
 }
+
+fn arithmetic_v2_wide_step(
+    state: &mut NativePolicyValueTrainStateWideV1,
+    workers: usize,
+    recorder: &mut NativeTrainingPhaseRecorderV1<'_>,
+) -> NativePolicyTrainStepResultV1 {
+    state.set_training_math_dims_v1(TrainingMathV1::PortableV1);
+    let mut fixture = ManyFixtureV1::of_v1(state.model_v1());
+    fixture.recorded = fixture.tensors.each_ref().map(|t| {
+        recorded_v1(
+            state
+                .model_v1()
+                .forward_feature_transfer_v3_wide_with_activation_v1(
+                    encoded_decision_view_v3(t),
+                    TrainingMathV1::PortableV1.forward_activation_v1(),
+                )
+                .unwrap(),
+        )
+    });
+    let steps = fixture.substeps_v1(65);
+    let groups = many_groups_v1(&steps);
+    let (targets, advantages) = many_targets_v1(groups.len());
+    state
+        .train_step_gae_feature_transfer_fixed_tree_dims_v1(
+            FreshLineageGenerationV1::V3,
+            &groups,
+            &targets,
+            &advantages,
+            VC,
+            LR,
+            workers,
+            recorder,
+        )
+        .unwrap()
+}
+
+#[test]
+fn arithmetic_v2_width128_cpu_reference() {
+    let mut cpu = wide_perturbed_state_v1();
+    let mut capture = crate::native_training_phase_diagnostic_v1::ArithmeticCaptureV2::default();
+    let mut recorder = NativeTrainingPhaseRecorderV1::disabled_v1();
+    recorder.arithmetic_capture = Some(&mut capture);
+    let result = arithmetic_v2_wide_step(&mut cpu, 1, &mut recorder);
+    let mut grad = Sha256::new();
+    for tensor in &result.gradients {
+        grad.update((tensor.name.len() as u64).to_le_bytes());
+        grad.update(tensor.name.as_bytes());
+        grad.update((tensor.values.len() as u64).to_le_bytes());
+        for &value in &tensor.values {
+            let raw = if tensor.name == "scorer.2.bias" {
+                result.scorer_bias_gauge.raw_gradient_residual
+            } else {
+                value
+            };
+            grad.update(raw.to_le_bytes());
+        }
+    }
+    let snapshot = cpu.snapshot_v1().unwrap();
+    let payload = encode_native_train_state_payload_wide_v1(&snapshot).unwrap();
+    assert_eq!(
+        capture.logits_sha256,
+        [
+            91, 213, 102, 45, 209, 70, 67, 248, 123, 239, 11, 182, 210, 75, 74, 43, 100, 189, 34,
+            136, 145, 200, 96, 146, 145, 254, 61, 62, 134, 253, 152, 100
+        ]
+    );
+    assert_eq!(
+        format!("{:x}", grad.finalize()),
+        "c6cae018eb2de7e5420c0ddc73f9527723a85539391e73c508bf9f9ed8054cf3"
+    );
+    assert_eq!(
+        cpu.state_sha256_v1().unwrap(),
+        [
+            188, 110, 13, 67, 2, 25, 37, 125, 158, 54, 99, 134, 84, 179, 110, 253, 66, 125, 84,
+            193, 76, 201, 130, 102, 97, 70, 176, 20, 20, 144, 236, 235
+        ]
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&payload.bytes)),
+        "e6180811befc87087f12aa6707b0b4c0f16135e84eb9e1c910c2f7009b37959e"
+    );
+}
+
+#[cfg(feature = "gpu-exact-v1")]
+#[test]
+#[ignore = "requires an admitted CUDA ordinal and an isolated process"]
+fn arithmetic_v2_width128_cpu_cuda_and_resumed_bits() {
+    let ordinal = std::env::var("MTG_KERNEL_GPU_EXACT_TEST_ORDINAL")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let start = wide_perturbed_state_v1();
+    let template = start.model_v1().clone();
+    let run = |state: &mut NativePolicyValueTrainStateWideV1, workers| {
+        arithmetic_v2_wide_step(
+            state,
+            workers,
+            &mut NativeTrainingPhaseRecorderV1::disabled_v1(),
+        )
+    };
+    let mut cpu = start.clone();
+    let first = run(&mut cpu, 1);
+    let first_state = cpu.state_sha256_v1().unwrap();
+    let second = run(&mut cpu, 1);
+    crate::gpu_exact_v1::install_arithmetic_v2(ordinal).unwrap();
+    let mut device = start;
+    let candidate = run(&mut device, 4);
+    assert_eq!(gradient_bits_v1(&candidate), gradient_bits_v1(&first));
+    assert_eq!(device.state_sha256_v1().unwrap(), first_state);
+    let snapshot = device.snapshot_v1().unwrap();
+    let payload = encode_native_train_state_payload_wide_v1(&snapshot).unwrap();
+    let decoded = decode_native_train_state_payload_wide_v1(
+        &payload.bytes,
+        snapshot.adam_step,
+        snapshot.scorer_bias_anchor_bits,
+    )
+    .unwrap();
+    let mut resumed =
+        NativePolicyValueTrainStateWideV1::from_snapshot_wide_v1(template, &decoded.snapshot)
+            .unwrap();
+    let actual = run(&mut resumed, 2);
+    assert_eq!(gradient_bits_v1(&actual), gradient_bits_v1(&second));
+    assert_eq!(
+        resumed.state_sha256_v1().unwrap(),
+        cpu.state_sha256_v1().unwrap()
+    );
+}
