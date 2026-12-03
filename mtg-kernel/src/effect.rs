@@ -21,6 +21,8 @@ pub(crate) mod greatwurm_v1;
 pub(crate) mod harvester_v1;
 pub(crate) mod kykar_v1;
 pub(crate) mod loot_v1;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod resolving_event_bound_tests;
 #[cfg(feature = "limited-fdn-fixtures")]
 pub(crate) mod revealed_discard_sampling_v1;
 pub(crate) mod source_token_copy_v1;
@@ -30,6 +32,7 @@ pub(crate) mod thousand_year_storm_v1;
 use crate::event_history_v1::EventKindV1;
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1, StopV1};
 use standard_ward::WardPaymentChoice;
 mod standard_look;
 use standard_look::ConvokeLookChoice;
@@ -9112,15 +9115,62 @@ fn validate_returning_aura_origin(
     validate_effect_object_binding(state, aura)
 }
 
+/// A commit can open a nested preview that settles before returning to the
+/// interpreter. Give that preview the source of the held resolving item.
+fn with_resolving_source_v1<T, E: From<BoundCrossedV1>>(
+    state: &mut GameState,
+    source: ObjectId,
+    run: impl FnOnce(&mut GameState) -> Result<T, E>,
+) -> Result<T, E> {
+    crossed_v1(state)?;
+    let enclosing = state
+        .engine
+        .event_history
+        .step_budget_v1()
+        .staged_effect_source;
+    state
+        .engine
+        .event_history
+        .set_staged_effect_source_v1(Some(source));
+    let result = run(state);
+    crossed_v1(state)?;
+    state
+        .engine
+        .event_history
+        .set_staged_effect_source_v1(enclosing);
+    result
+}
+
+fn settle_effect_crossing_v1(state: &mut GameState, source: ObjectId) -> ChargeV1 {
+    if let Err(crossed) = crossed_v1(state) {
+        crossed.settle_at(state, source);
+        return crossed_v1(state);
+    }
+    Ok(())
+}
+
+fn try_commit_resolving_event_v1(
+    state: &mut GameState,
+    source: ObjectId,
+    proposed: event::ProposedEvent,
+) -> ChargeV1 {
+    with_resolving_source_v1(state, source, |state| {
+        event::try_propose_and_commit(state, proposed)
+    })
+}
+
 fn put_returning_aura_attached(
     state: &mut GameState,
     aura: EffectObjectBinding,
     host: EffectObjectBinding,
-) -> Result<(), String> {
+    source: ObjectId,
+) -> Result<(), StopV1> {
     if !returning_aura_hosts(state, aura)?.contains(&host) {
-        return Err("returning Aura host is no longer legal".to_string());
+        return Err("returning Aura host is no longer legal".into());
     }
-    put_aura_attached_from_validated_zone(state, aura, host)
+    with_resolving_source_v1(state, source, |state| {
+        put_aura_attached_from_validated_zone(state, aura, host)
+    })
 }
 
 pub(crate) fn put_exiled_aura_attached(
@@ -9131,18 +9181,18 @@ pub(crate) fn put_exiled_aura_attached(
     if !exiled_aura_hosts(state, aura)?.contains(&host) {
         return Err("exiled Aura host is no longer legal".to_string());
     }
-    put_aura_attached_from_validated_zone(state, aura, host)
+    put_aura_attached_from_validated_zone(state, aura, host).map_err(StopV1::into_native_v1)
 }
 
 fn put_aura_attached_from_validated_zone(
     state: &mut GameState,
     aura: EffectObjectBinding,
     host: EffectObjectBinding,
-) -> Result<(), String> {
-    event::propose_and_commit(
+) -> Result<(), StopV1> {
+    event::try_propose_and_commit(
         state,
         event::ProposedEvent::zone_change(aura.object, Zone::Battlefield),
-    );
+    )?;
     if state.objects.get(aura.object).zone == Zone::Battlefield {
         let incarnation = state.objects.get(aura.object).zone_change_count;
         state
@@ -9153,6 +9203,7 @@ fn put_aura_attached_from_validated_zone(
                 host.expected_zone_change_count,
             )
             .map_err(|_| "returning Aura could not attach to its chosen host".to_string())?;
+        crossed_v1(state)?;
     }
     Ok(())
 }
@@ -14212,11 +14263,13 @@ pub(crate) fn validate_resolution_play_authorization(
     match answer {
         EffectFrame::ExilePlay { choice, play: true } => {
             expected.frames = choice.remaining.clone();
-            standard_exile::finish_play(state, &mut expected, choice, true)?;
+            standard_exile::finish_play(state, &mut expected, choice, true)
+                .map_err(StopV1::into_native_v1)?;
         }
         EffectFrame::ExileBatchSelect { choice, selected } if selected.len() == 1 => {
             expected.frames = choice.remaining.clone();
-            standard_exile::finish_batch_selection(state, &mut expected, choice.clone(), selected)?;
+            standard_exile::finish_batch_selection(state, &mut expected, choice.clone(), selected)
+                .map_err(StopV1::into_native_v1)?;
         }
         _ => return Err("resolution child has no affirmative typed play answer".into()),
     }
@@ -14290,11 +14343,29 @@ fn drive_resumable_inner_with_native_row_v1(
     state: &mut GameState,
     supplied_owner: Option<&NativeExecutionOwnerV1>,
 ) -> Result<ResumableProgress, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    let source = state
+        .engine
+        .pending_effect
+        .as_ref()
+        .map(|item| item.ctx.source);
     let enclosing = crate::eternal_premodern_p3d_v1::enter_pending_resolution(state);
     let result = drive_resumable_in_departure_scope_v1(state, supplied_owner);
-    if !crate::step_bound_v1::work_exceeded_v1(state) {
-        crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
-    }
+    // A legacy leaf can still return a refusal with a latched crossing.
+    // Settle before restoring the scope, while the resolving item is held.
+    let result = match crossed_v1(state).map_err(StopV1::from).and(result) {
+        Ok(progress) => Ok(progress),
+        Err(StopV1::Refused(reason)) => Err(reason),
+        Err(StopV1::Crossed(crossed)) => {
+            if let Some(source) = source {
+                crossed.settle_at(state, source);
+            } else {
+                crossed.settle(state);
+            }
+            return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+        }
+    };
+    crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
     result
 }
 
@@ -14331,7 +14402,7 @@ fn shuffle_after_search_move(
 fn drive_resumable_in_departure_scope_v1(
     state: &mut GameState,
     supplied_owner: Option<&NativeExecutionOwnerV1>,
-) -> Result<ResumableProgress, String> {
+) -> Result<ResumableProgress, StopV1> {
     let resumed_owner;
     let native_row = if let Some(owner) = supplied_owner {
         owner.validate_supplied_pending(state)?;
@@ -14361,10 +14432,7 @@ fn drive_resumable_in_departure_scope_v1(
         // The frame just run (the last one included) may have ended with the
         // crossing: no Miracle lookup, further frame or completion follows,
         // and the crossing records this continuation's source.
-        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
-            crossed.settle_at(state, continuation.ctx.source);
-            return Err("effect continuation halted".into());
-        }
+        crossed_v1(state)?;
         // An owned draw instruction stops only between its attempts, where
         // its next attempt is staged (its validator authenticates that stage).
         // A program with nothing left to do does not stop: nothing else
@@ -14399,9 +14467,8 @@ fn drive_resumable_in_departure_scope_v1(
         };
         // Frames can push frames, so this loop is bounded by the driver
         // call's step budget (`step_bound_v1`), which records the halt.
-        if crate::step_bound_v1::effect_frame(state, continuation.ctx.source).is_err()
-            || state.engine.halted.is_some()
-        {
+        crate::step_bound_v1::effect_frame(state, continuation.ctx.source)?;
+        if state.engine.halted.is_some() {
             return Err("effect continuation halted".into());
         }
         if crate::eternal_cards_v1::owned_draws_v1::program_stops_after_win(state) {
@@ -14486,8 +14553,7 @@ fn drive_resumable_in_departure_scope_v1(
                             path: path.clone(),
                         },
                     ) {
-                        crossed.settle_at(state, continuation.ctx.source);
-                        return Err("effect continuation halted".into());
+                        return Err(crossed.into());
                     }
                     // A replacement that needs its drawer's choice (a
                     // dredge) keeps offering it for each later attempt.
@@ -14852,7 +14918,7 @@ fn drive_resumable_in_departure_scope_v1(
                     ordered_set.sort_unstable();
                     if ordered_set != expected_set {
                         return Err(
-                            "chosen library order is not the bound prefix permutation".to_string()
+                            "chosen library order is not the bound prefix permutation".into()
                         );
                     }
                     let ordered_ids = ordered
@@ -14889,7 +14955,7 @@ fn drive_resumable_in_departure_scope_v1(
                             })
                         || path.as_slice() != [u16::from(pay)]
                     {
-                        return Err("Ward answered frame/guard mismatch".to_string());
+                        return Err("Ward answered frame/guard mismatch".into());
                     }
                     validate_counter_unless_pays_generic(
                         state,
@@ -14907,13 +14973,10 @@ fn drive_resumable_in_departure_scope_v1(
                             crate::mana::can_pay(&generic_mana_cost(generic), 0, player, state)
                                 .ok_or("the accepted Ward payment became unpayable")?;
                         crate::engine::pay_plan(state, player, &plan);
-                    } else if crate::engine::counter_stack_item_by_id(state, targeting_stack_item)
-                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
+                    } else if crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
                         .is_none()
                     {
-                        return Err(
-                            "the declined Ward payment lost its bound stack item".to_string()
-                        );
+                        return Err("the declined Ward payment lost its bound stack item".into());
                     }
                 }
                 EffectFrame::ResolveCounterUnlessPaysLife {
@@ -14939,7 +15002,7 @@ fn drive_resumable_in_departure_scope_v1(
                             })
                         || path.as_slice() != [u16::from(pay)]
                     {
-                        return Err("Ward answered frame/guard mismatch".to_string());
+                        return Err("Ward answered frame/guard mismatch".into());
                     }
                     validate_counter_unless_pays_life(
                         state,
@@ -14957,13 +15020,10 @@ fn drive_resumable_in_departure_scope_v1(
                             state,
                             event::ProposedEvent::life_payment(player, i32::from(life)),
                         );
-                    } else if crate::engine::counter_stack_item_by_id(state, targeting_stack_item)
-                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
+                    } else if crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
                         .is_none()
                     {
-                        return Err(
-                            "the declined Ward payment lost its bound stack item".to_string()
-                        );
+                        return Err("the declined Ward payment lost its bound stack item".into());
                     }
                 }
                 EffectFrame::ResolveCounterTargetUnlessPaysGeneric {
@@ -14989,7 +15049,7 @@ fn drive_resumable_in_departure_scope_v1(
                             })
                         || path.as_slice() != [u16::from(pay)]
                     {
-                        return Err("counter-unless-pay answered frame/guard mismatch".to_string());
+                        return Err("counter-unless-pay answered frame/guard mismatch".into());
                     }
                     validate_counter_target_unless_pays_binding(
                         state,
@@ -15017,12 +15077,11 @@ fn drive_resumable_in_departure_scope_v1(
                             state,
                             target_stack_item,
                             counter_zone,
-                        )
-                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
+                        )?
                         .is_none()
                         {
                             return Err(
-                                "the declined counter-unless-pay lost its bound spell".to_string()
+                                "the declined counter-unless-pay lost its bound spell".into()
                             );
                         }
                     }
@@ -15045,7 +15104,7 @@ fn drive_resumable_in_departure_scope_v1(
                     };
                     if continuation.frames != expected_remaining_frames {
                         return Err(
-                            "graveyard-exile answered continuation remainder changed".to_string()
+                            "graveyard-exile answered continuation remainder changed".into()
                         );
                     }
                     if continuation.answered_choice_guard.as_ref()
@@ -15053,7 +15112,7 @@ fn drive_resumable_in_departure_scope_v1(
                             frame: Box::new(answered_frame.clone()),
                         })
                     {
-                        return Err("graveyard-exile answered frame/guard mismatch".to_string());
+                        return Err("graveyard-exile answered frame/guard mismatch".into());
                     }
                     validate_exile_chosen_graveyard_frame(state, &continuation, &answered_frame)?;
                     continuation.answered_choice_guard = None;
@@ -15087,7 +15146,7 @@ fn drive_resumable_in_departure_scope_v1(
                     if continuation.frames != expected_remaining_frames {
                         return Err(
                             "filtered graveyard-exile answered continuation remainder changed"
-                                .to_string(),
+                                .into(),
                         );
                     }
                     if continuation.answered_choice_guard.as_ref()
@@ -15095,9 +15154,7 @@ fn drive_resumable_in_departure_scope_v1(
                             frame: Box::new(answered_frame.clone()),
                         })
                     {
-                        return Err(
-                            "filtered graveyard-exile answered frame/guard mismatch".to_string()
-                        );
+                        return Err("filtered graveyard-exile answered frame/guard mismatch".into());
                     }
                     validate_exile_chosen_matching_graveyard_frame(
                         state,
@@ -15132,15 +15189,16 @@ fn drive_resumable_in_departure_scope_v1(
                         expected_remaining_frames: expected_remaining_frames.clone(),
                     };
                     if continuation.frames != expected_remaining_frames {
-                        return Err("creature-sacrifice answered continuation remainder changed"
-                            .to_string());
+                        return Err(
+                            "creature-sacrifice answered continuation remainder changed".into()
+                        );
                     }
                     if continuation.answered_choice_guard.as_ref()
                         != Some(&EffectAnsweredChoiceGuard::SacrificeCreature {
                             frame: Box::new(answered_frame.clone()),
                         })
                     {
-                        return Err("creature-sacrifice answered frame/guard mismatch".to_string());
+                        return Err("creature-sacrifice answered frame/guard mismatch".into());
                     }
                     validate_sacrifice_chosen_creature_frame(
                         state,
@@ -15176,16 +15234,14 @@ fn drive_resumable_in_departure_scope_v1(
                         expected_remaining_frames: expected_remaining_frames.clone(),
                     };
                     if continuation.frames != expected_remaining_frames {
-                        return Err(
-                            "optional-mana answered continuation remainder changed".to_string()
-                        );
+                        return Err("optional-mana answered continuation remainder changed".into());
                     }
                     if continuation.answered_choice_guard.as_ref()
                         != Some(&EffectAnsweredChoiceGuard::PayManaThen {
                             frame: Box::new(answered_frame.clone()),
                         })
                     {
-                        return Err("optional-mana answered frame/guard mismatch".to_string());
+                        return Err("optional-mana answered frame/guard mismatch".into());
                     }
                     validate_pay_mana_then_frame(state, &continuation, &answered_frame)?;
                     continuation.answered_choice_guard = None;
@@ -15193,7 +15249,7 @@ fn drive_resumable_in_departure_scope_v1(
                         continue;
                     }
                     if !crate::engine::pay_effect_mana(player, &colored, generic, state) {
-                        return Err("accepted optional mana payment became unpayable".to_string());
+                        return Err("accepted optional mana payment became unpayable".into());
                     }
                     frenzied_goblin_resolution_v1::record_payment(state, &continuation.ctx)?;
                     continuation
@@ -15223,8 +15279,7 @@ fn drive_resumable_in_departure_scope_v1(
                             || !expected_hand.is_empty()
                         {
                             return Err(
-                                "completed hand-to-library frame has noncanonical progress"
-                                    .to_string(),
+                                "completed hand-to-library frame has noncanonical progress".into(),
                             );
                         }
                         continue;
@@ -15233,14 +15288,13 @@ fn drive_resumable_in_departure_scope_v1(
                     if let Some(chosen) = chosen {
                         if expected_hand.is_empty() {
                             return Err(
-                                "chosen hand-to-library frame lacks its bound hand snapshot"
-                                    .to_string(),
+                                "chosen hand-to-library frame lacks its bound hand snapshot".into(),
                             );
                         }
                         validate_bound_hand_exact(state, player, &expected_hand)?;
                         if !expected_hand.contains(&chosen) {
                             return Err(
-                                "chosen hand-to-library card is outside the bound hand".to_string()
+                                "chosen hand-to-library card is outside the bound hand".into()
                             );
                         }
                         let next_remaining = remaining
@@ -15256,40 +15310,47 @@ fn drive_resumable_in_departure_scope_v1(
                             &path,
                             &canonical_path,
                         )?;
-                        let next_frame = EffectFrame::PutCardsFromHandOnLibraryTop {
-                            player,
-                            total,
-                            remaining: next_remaining,
-                            prompt_index: next_prompt_index,
-                            expected_hand: Vec::new(),
-                            chosen: None,
-                            path,
-                            canonical_path,
-                        };
                         // The private subset choice invalidates every exact
                         // nonowner hand fact, not only the card that happened
                         // to be selected. Otherwise a previously known card
                         // left behind would reveal the hidden choice by
                         // elimination.
                         state.clear_nonowner_hand_knowledge(player);
-                        event::propose_and_commit(
+                        try_commit_resolving_event_v1(
                             state,
+                            continuation.ctx.source,
                             event::ProposedEvent::private_top_library_insert(chosen.object),
-                        );
+                        )?;
                         if state.objects.get(chosen.object).zone != Zone::Library
                             || state.players[player.index()].library.first() != Some(&chosen.object)
                         {
-                            return Err("private hand-to-library insertion did not commit on top"
-                                .to_string());
+                            return Err(
+                                "private hand-to-library insertion did not commit on top".into()
+                            );
                         }
-                        continuation.frames.push(next_frame);
+                        #[cfg(test)]
+                        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                            state,
+                            "hand-to-library next selection",
+                        );
+                        continuation
+                            .frames
+                            .push(EffectFrame::PutCardsFromHandOnLibraryTop {
+                                player,
+                                total,
+                                remaining: next_remaining,
+                                prompt_index: next_prompt_index,
+                                expected_hand: Vec::new(),
+                                chosen: None,
+                                path,
+                                canonical_path,
+                            });
                         continue;
                     }
 
                     if !expected_hand.is_empty() {
                         return Err(
-                            "hand-to-library coordinator carries an unchosen hand snapshot"
-                                .to_string(),
+                            "hand-to-library coordinator carries an unchosen hand snapshot".into(),
                         );
                     }
                     let current_hand = bind_hand(state, player);
@@ -15335,12 +15396,10 @@ fn drive_resumable_in_departure_scope_v1(
                     canonical_path,
                 } => {
                     if path != canonical_path {
-                        return Err(
-                            "scry coordinator path changed from its canonical path".to_string()
-                        );
+                        return Err("scry coordinator path changed from its canonical path".into());
                     }
                     if progress_fingerprint != scry_progress_fingerprint(&progress) {
-                        return Err("scry coordinator progress fingerprint changed".to_string());
+                        return Err("scry coordinator progress fingerprint changed".into());
                     }
                     validate_scry_live_metadata(
                         state,
@@ -15479,11 +15538,11 @@ fn drive_resumable_in_departure_scope_v1(
                     if path != canonical_path {
                         return Err(
                             "library-search coordinator path changed from its canonical path"
-                                .to_string(),
+                                .into(),
                         );
                     }
                     if filter_fingerprint != library_filter_fingerprint(filter) {
-                        return Err("library-search coordinator filter changed".to_string());
+                        return Err("library-search coordinator filter changed".into());
                     }
                     validate_library_search_live_metadata(
                         state,
@@ -15501,8 +15560,9 @@ fn drive_resumable_in_departure_scope_v1(
                     }
                     if let Some(binding) = &selected {
                         if !candidates.contains(binding) {
-                            return Err("library-search result is outside the canonical match set"
-                                .to_string());
+                            return Err(
+                                "library-search result is outside the canonical match set".into()
+                            );
                         }
                     }
                     let mut staged = state.clone();
@@ -15510,13 +15570,25 @@ fn drive_resumable_in_departure_scope_v1(
                         // The search move itself is an ordinary replaceable
                         // zone change. Public reveal follows the successful
                         // move, then the remaining library is shuffled.
-                        event::propose_and_commit(
+                        crate::step_bound_v1::try_staged_effect_v1(
+                            state,
                             &mut staged,
-                            event::ProposedEvent::zone_change(binding.object, Zone::Hand),
-                        );
+                            continuation.ctx.source,
+                            |staged| {
+                                event::try_propose_and_commit(
+                                    staged,
+                                    event::ProposedEvent::zone_change(binding.object, Zone::Hand),
+                                )
+                            },
+                        )?;
                         if filter.reveals_selected_card()
                             && staged.objects.get(binding.object).zone == Zone::Hand
                         {
+                            #[cfg(test)]
+                            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                                &staged,
+                                "searched hand reveal",
+                            );
                             // spellbench-public-reveal: hand card revealed by the card rules.
                             for observer in [PlayerId::P0, PlayerId::P1] {
                                 staged
@@ -15548,7 +15620,7 @@ fn drive_resumable_in_departure_scope_v1(
                         || filter_fingerprint != library_filter_fingerprint(filter)
                     {
                         return Err(
-                            "battlefield library-search coordinator metadata changed".to_string()
+                            "battlefield library-search coordinator metadata changed".into()
                         );
                     }
                     validate_search_library_to_battlefield_origin(
@@ -15569,7 +15641,7 @@ fn drive_resumable_in_departure_scope_v1(
                     if selected.is_some_and(|binding| !candidates.contains(&binding)) {
                         return Err(
                             "battlefield library-search result is outside the canonical match set"
-                                .to_string(),
+                                .into(),
                         );
                     }
                     let untapped =
@@ -15601,7 +15673,7 @@ fn drive_resumable_in_departure_scope_v1(
                     canonical_path,
                 } => {
                     if path != canonical_path {
-                        return Err("Duress discard frame path changed".to_string());
+                        return Err("Duress discard frame path changed".into());
                     }
                     let exclude_creatures = revealed_discard_excludes_creatures(
                         state,
@@ -15619,7 +15691,7 @@ fn drive_resumable_in_departure_scope_v1(
                             .count()
                             != 1
                     {
-                        return Err("Duress discard binding changed".to_string());
+                        return Err("Duress discard binding changed".into());
                     }
                     if !(cfg!(feature = "eternal-fixtures")
                         && crate::eternal_cube_c9c_v1::opponent_effect_cant_cause_discard_or_sacrifice(
@@ -15653,7 +15725,7 @@ fn drive_resumable_in_departure_scope_v1(
                                 },
                             )
                     {
-                        return Err("battlefield-search answered frame/guard mismatch".to_string());
+                        return Err("battlefield-search answered frame/guard mismatch".into());
                     }
                     validate_begin_search_library_to_battlefield_frame(
                         state,
@@ -15759,13 +15831,13 @@ fn drive_resumable_in_departure_scope_v1(
                     canonical_path,
                 } => {
                     if path != canonical_path {
-                        return Err("basic-land discard frame path changed".to_string());
+                        return Err("basic-land discard frame path changed".into());
                     }
                     validate_bound_hand_exact(state, player, &original_hand)?;
                     if eligible != basic_land_hand_cards(state, &original_hand)?
                         || selected.is_some_and(|binding| !eligible.contains(&binding))
                     {
-                        return Err("basic-land discard binding changed".to_string());
+                        return Err("basic-land discard binding changed".into());
                     }
                     match selected {
                         Some(binding) => event::propose_and_commit(
@@ -15774,8 +15846,9 @@ fn drive_resumable_in_departure_scope_v1(
                         ),
                         None => {
                             if !continuation.frames.is_empty() {
-                                return Err("a resumable discard must be the terminal effect leaf"
-                                    .to_string());
+                                return Err(
+                                    "a resumable discard must be the terminal effect leaf".into()
+                                );
                             }
                             execute_fallback_discard(&continuation, state, player, otherwise);
                         }
@@ -15796,9 +15869,7 @@ fn drive_resumable_in_departure_scope_v1(
                         continuation.answered_choice_guard = None;
                     }
                     if path != canonical_path || max_targets == 0 {
-                        return Err(
-                            "multi-card library-search coordinator metadata changed".to_string()
-                        );
+                        return Err("multi-card library-search coordinator metadata changed".into());
                     }
                     let minimum = search_minimum(filter, max_targets, original_library.len());
                     if filter_fingerprint != library_filter_fingerprint(filter)
@@ -15807,7 +15878,7 @@ fn drive_resumable_in_departure_scope_v1(
                         || (destination == LibrarySearchDestinationV1::LibraryTopAfterShuffle
                             && selected.len() > 1)
                     {
-                        return Err("multi-card library-search contract changed".to_string());
+                        return Err("multi-card library-search contract changed".into());
                     }
                     validate_library_search_live_metadata(
                         state,
@@ -15822,7 +15893,7 @@ fn drive_resumable_in_departure_scope_v1(
                         if !candidates.contains(binding) || seen.contains(&binding.object) {
                             return Err(
                                 "multi-card library-search result is not a unique canonical match"
-                                    .to_string(),
+                                    .into(),
                             );
                         }
                         seen.push(binding.object);
@@ -15894,8 +15965,7 @@ fn drive_resumable_in_departure_scope_v1(
                                 &mut staged,
                                 continuation.ctx.source,
                                 |staged| event::try_propose_and_commit_batch(staged, events),
-                            )
-                            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+                            )?;
                         }
                         LibrarySearchDestinationV1::BattlefieldTappedUntapWithFourLandsV1 => {
                             for &binding in &selected {
@@ -15909,7 +15979,12 @@ fn drive_resumable_in_departure_scope_v1(
                                     )
                                 })
                                 .collect();
-                            event::propose_and_commit_batch(&mut staged, events);
+                            crate::step_bound_v1::try_staged_effect_v1(
+                                state,
+                                &mut staged,
+                                continuation.ctx.source,
+                                |staged| event::try_propose_and_commit_batch(staged, events),
+                            )?;
                         }
                         LibrarySearchDestinationV1::GraveyardV1 => {
                             for &binding in &selected {
@@ -15924,7 +15999,12 @@ fn drive_resumable_in_departure_scope_v1(
                                     )
                                 })
                                 .collect();
-                            event::propose_and_commit_batch(&mut staged, events);
+                            crate::step_bound_v1::try_staged_effect_v1(
+                                state,
+                                &mut staged,
+                                continuation.ctx.source,
+                                |staged| event::try_propose_and_commit_batch(staged, events),
+                            )?;
                         }
                         LibrarySearchDestinationV1::LibraryTopAfterShuffle => {}
                     }
@@ -15999,14 +16079,12 @@ fn drive_resumable_in_departure_scope_v1(
                     canonical_path,
                 } => {
                     if path != canonical_path || max_targets == 0 {
-                        return Err(
-                            "multi-card library-search coordinator metadata changed".to_string()
-                        );
+                        return Err("multi-card library-search coordinator metadata changed".into());
                     }
                     if filter_fingerprint != library_filter_fingerprint(filter)
                         || selected.len() > usize::from(max_targets)
                     {
-                        return Err("multi-card library-search contract changed".to_string());
+                        return Err("multi-card library-search contract changed".into());
                     }
                     validate_library_search_live_metadata(
                         state,
@@ -16021,7 +16099,7 @@ fn drive_resumable_in_departure_scope_v1(
                         if !candidates.contains(binding) || seen.contains(&binding.object) {
                             return Err(
                                 "multi-card library-search result is not a unique canonical match"
-                                    .to_string(),
+                                    .into(),
                             );
                         }
                         seen.push(binding.object);
@@ -16130,7 +16208,7 @@ fn drive_resumable_in_departure_scope_v1(
                         || max_targets == 0
                         || objects.len() > usize::from(max_targets)
                     {
-                        return Err("land-untap frame metadata changed".to_string());
+                        return Err("land-untap frame metadata changed".into());
                     }
                     let candidates = tapped_land_bindings(state);
                     let mut seen = Vec::new();
@@ -16138,7 +16216,7 @@ fn drive_resumable_in_departure_scope_v1(
                         validate_effect_object_binding(state, binding)?;
                         if !candidates.contains(&binding) || seen.contains(&binding.object) {
                             return Err(
-                                "land-untap frame contains a stale or duplicate land".to_string()
+                                "land-untap frame contains a stale or duplicate land".into()
                             );
                         }
                         seen.push(binding.object);
@@ -16164,16 +16242,14 @@ fn drive_resumable_in_departure_scope_v1(
                         expected_remaining_frames: expected_remaining_frames.clone(),
                     };
                     if continuation.frames != expected_remaining_frames {
-                        return Err(
-                            "linked-exile answered continuation remainder changed".to_string()
-                        );
+                        return Err("linked-exile answered continuation remainder changed".into());
                     }
                     if continuation.answered_choice_guard.as_ref()
                         != Some(&EffectAnsweredChoiceGuard::LinkedExileFromRevealedHand {
                             frame: Box::new(answered_frame.clone()),
                         })
                     {
-                        return Err("linked-exile answered frame/guard mismatch".to_string());
+                        return Err("linked-exile answered frame/guard mismatch".into());
                     }
                     validate_linked_exile_chosen_hand_frame(state, &continuation, &answered_frame)?;
                     if linked_hand_exile_kind(source.card_def)
@@ -16183,9 +16259,7 @@ fn drive_resumable_in_departure_scope_v1(
                                 && record.source.zone_change_count == source.zone_change_count
                         })
                     {
-                        return Err(
-                            "linked-exile source incarnation already owns a card".to_string()
-                        );
+                        return Err("linked-exile source incarnation already owns a card".into());
                     }
                     continuation.answered_choice_guard = None;
                     // A source that phased out has not left the battlefield
@@ -16208,13 +16282,14 @@ fn drive_resumable_in_departure_scope_v1(
                         // already gone does nothing.
                         continue;
                     }
-                    event::propose_and_commit(
+                    try_commit_resolving_event_v1(
                         state,
+                        continuation.ctx.source,
                         event::ProposedEvent::zone_change_preserving_known_identity(
                             chosen.object,
                             Zone::Exile,
                         ),
-                    );
+                    )?;
                     let exiled = state.objects.get(chosen.object);
                     let record = LinkedExileRecordV4 {
                         source,
@@ -16251,7 +16326,7 @@ fn drive_resumable_in_departure_scope_v1(
                                 frame: Box::new(answered.clone()),
                             })
                     {
-                        return Err("surveil answered frame/guard mismatch".to_string());
+                        return Err("surveil answered frame/guard mismatch".into());
                     }
                     validate_surveil_one_frame(state, &continuation, &answered)?;
                     continuation.answered_choice_guard = None;
@@ -16295,16 +16370,14 @@ fn drive_resumable_in_departure_scope_v1(
                         expected_remaining_frames: expected_remaining_frames.clone(),
                     };
                     if continuation.frames != expected_remaining_frames {
-                        return Err(
-                            "owner-library answered continuation remainder changed".to_string()
-                        );
+                        return Err("owner-library answered continuation remainder changed".into());
                     }
                     if continuation.answered_choice_guard.as_ref()
                         != Some(&EffectAnsweredChoiceGuard::OwnerLibrarySecondOrBottom {
                             frame: Box::new(answered_frame.clone()),
                         })
                     {
-                        return Err("owner-library answered frame/guard mismatch".to_string());
+                        return Err("owner-library answered frame/guard mismatch".into());
                     }
                     validate_owner_library_placement_frame(state, &continuation, &answered_frame)?;
                     continuation.answered_choice_guard = None;
@@ -16328,7 +16401,7 @@ fn drive_resumable_in_departure_scope_v1(
                         expected_remaining_frames: expected_remaining_frames.clone(),
                     };
                     if continuation.frames != expected_remaining_frames {
-                        return Err("Undercity route continuation remainder changed".to_string());
+                        return Err("Undercity route continuation remainder changed".into());
                     }
                     if let Some(guard) = continuation.answered_choice_guard.as_ref() {
                         if guard
@@ -16336,7 +16409,7 @@ fn drive_resumable_in_departure_scope_v1(
                                 frame: Box::new(answered_frame.clone()),
                             })
                         {
-                            return Err("Undercity route frame/guard mismatch".to_string());
+                            return Err("Undercity route frame/guard mismatch".into());
                         }
                         validate_undercity_route_frame(state, &continuation, &answered_frame)?;
                         continuation.answered_choice_guard = None;
@@ -16349,7 +16422,7 @@ fn drive_resumable_in_departure_scope_v1(
                             || path.as_slice() != [0]
                             || !expected_remaining_frames.is_empty()
                         {
-                            return Err("automatic Undercity route changed".to_string());
+                            return Err("automatic Undercity route changed".into());
                         }
                     }
                     enter_undercity_room(state, binding, from_room, room)?;
@@ -16380,7 +16453,7 @@ fn drive_resumable_in_departure_scope_v1(
                                 frame: Box::new(answered_frame.clone()),
                             })
                     {
-                        return Err("Throne answered frame/guard mismatch".to_string());
+                        return Err("Throne answered frame/guard mismatch".into());
                     }
                     validate_undercity_throne_frame(state, &continuation, &answered_frame)?;
                     continuation.answered_choice_guard = None;
@@ -16528,14 +16601,14 @@ fn drive_resumable_in_departure_scope_v1(
                     ..
                 }) = continuation.answered_choice_guard.as_ref()
                 else {
-                    return Err("spell-copy target lost its answered choice".to_string());
+                    return Err("spell-copy target lost its answered choice".into());
                 };
                 if copy != *expected_copy
                     || target != *expected_target
                     || path != *canonical_path
                     || continuation.frames != *remaining_frames
                 {
-                    return Err("spell-copy target choice changed".to_string());
+                    return Err("spell-copy target choice changed".into());
                 }
                 continuation.answered_choice_guard = None;
                 crate::engine::finish_spell_copy_targets(state, copy, Some(target))?;
@@ -16583,14 +16656,14 @@ fn drive_resumable_in_departure_scope_v1(
                     remaining_frames,
                 }) = continuation.answered_choice_guard.as_ref()
                 else {
-                    return Err("discard lost its answered choice".to_string());
+                    return Err("discard lost its answered choice".into());
                 };
                 if player != *expected_player
                     || cards != *expected_cards
                     || path != *canonical_path
                     || continuation.frames != *remaining_frames
                 {
-                    return Err("discard choice changed".to_string());
+                    return Err("discard choice changed".into());
                 }
                 continuation.answered_choice_guard = None;
                 begin_draw_input_batch(state, &continuation, &path, player, cards.iter().map(|card| card.object));
@@ -16654,13 +16727,13 @@ fn drive_resumable_in_departure_scope_v1(
                     remaining_frames,
                 }) = continuation.answered_choice_guard.as_ref()
                 else {
-                    return Err("Breach move lost its answered choices".to_string());
+                    return Err("Breach move lost its answered choices".into());
                 };
                 if cards != *expected_cards
                     || path != *canonical_path
                     || continuation.frames != *remaining_frames
                 {
-                    return Err("Breach choices changed".to_string());
+                    return Err("Breach choices changed".into());
                 }
                 continuation.answered_choice_guard = None;
                 let controller = continuation.ctx.controller;
@@ -16713,7 +16786,7 @@ fn drive_resumable_in_departure_scope_v1(
                     remaining_frames,
                 }) = continuation.answered_choice_guard.as_ref()
                 else {
-                    return Err("pile choice lost its answered separation".to_string());
+                    return Err("pile choice lost its answered separation".into());
                 };
                 if player != *expected_player
                     || pile_a != *expected_a
@@ -16721,7 +16794,7 @@ fn drive_resumable_in_departure_scope_v1(
                     || path != *canonical_path
                     || continuation.frames != *remaining_frames
                 {
-                    return Err("pile separation answer changed".to_string());
+                    return Err("pile separation answer changed".into());
                 }
                 continuation.answered_choice_guard = None;
                 continuation.choice = Some(PendingEffectChoice::ChooseBoolean {
@@ -16750,14 +16823,14 @@ fn drive_resumable_in_departure_scope_v1(
                     remaining_frames,
                 }) = continuation.answered_choice_guard.as_ref()
                 else {
-                    return Err("pile sacrifice lost its answered choice".to_string());
+                    return Err("pile sacrifice lost its answered choice".into());
                 };
                 if player != *expected_player
                     || pile != *expected_pile
                     || path != *canonical_path
                     || continuation.frames != *remaining_frames
                 {
-                    return Err("pile choice answer changed".to_string());
+                    return Err("pile choice answer changed".into());
                 }
                 continuation.answered_choice_guard = None;
                 if !(cfg!(feature = "eternal-fixtures")
@@ -16781,14 +16854,14 @@ fn drive_resumable_in_departure_scope_v1(
                     ..
                 }) = continuation.answered_choice_guard.as_ref()
                 else {
-                    return Err("chosen-permanent action lost its answered choice".to_string());
+                    return Err("chosen-permanent action lost its answered choice".into());
                 };
                 if chosen != *expected_chosen
                     || action != *expected_action
                     || path != *canonical_path
                     || continuation.frames != *remaining_frames
                 {
-                    return Err("chosen-permanent answer changed".to_string());
+                    return Err("chosen-permanent answer changed".into());
                 }
                 continuation.answered_choice_guard = None;
                 crate::standard_cards_v1::apply_chosen_permanent(state, chosen, action);
@@ -16814,7 +16887,7 @@ fn drive_resumable_in_departure_scope_v1(
                 let index = usize::from(target_index);
                 let Some(Target::Object(object)) = continuation.ctx.targets.get(index).copied()
                 else {
-                    return Err("permanent return lacks an object target".to_string());
+                    return Err("permanent return lacks an object target".into());
                 };
                 if !continuation.ctx.target_incarnation_matches(index, state) {
                     continue;
@@ -16846,7 +16919,7 @@ fn drive_resumable_in_departure_scope_v1(
                 let candidates = returning_aura_hosts(state, aura)?;
                 match candidates.as_slice() {
                     [] => {}
-                    [host] => put_returning_aura_attached(state, aura, *host)?,
+                    [host] => put_returning_aura_attached(state, aura, *host, continuation.ctx.source)?,
                     _ => {
                         continuation.choice = Some(PendingEffectChoice::SelectTargets {
                             player: continuation.ctx.controller,
@@ -16902,18 +16975,18 @@ fn drive_resumable_in_departure_scope_v1(
                     remaining_frames,
                 }) = continuation.answered_choice_guard.as_ref()
                 else {
-                    return Err("Aura attachment lost its answered choice".to_string());
+                    return Err("Aura attachment lost its answered choice".into());
                 };
                 if aura != *expected_aura
                     || host != *expected_host
                     || path != *canonical_path
                     || continuation.frames != *remaining_frames
                 {
-                    return Err("Aura attachment answer changed".to_string());
+                    return Err("Aura attachment answer changed".into());
                 }
                 validate_returning_aura_origin(state, &continuation, aura, &path)?;
                 continuation.answered_choice_guard = None;
-                put_returning_aura_attached(state, aura, host)?;
+                put_returning_aura_attached(state, aura, host, continuation.ctx.source)?;
             }
             EffectOp::Sequence(ops)
                 if !continuation.resolving_item.is_copy
@@ -17130,7 +17203,7 @@ fn drive_resumable_in_departure_scope_v1(
                 match binding.kind {
                     InitiativeTriggerKindV1::CombatTransfer => {
                         if !path.is_empty() || !continuation.frames.is_empty() {
-                            return Err("Initiative transfer is not a root-only effect".to_string());
+                            return Err("Initiative transfer is not a root-only effect".into());
                         }
                         take_initiative(state, binding.player, binding.source)?;
                     }
@@ -17145,7 +17218,7 @@ fn drive_resumable_in_departure_scope_v1(
                     | InitiativeTriggerKindV1::UndercityRoomBoundV1 { room, .. } => {
                         if !path.is_empty() || !continuation.frames.is_empty() {
                             return Err(
-                                "Undercity room ability is not a root-only effect".to_string()
+                                "Undercity room ability is not a root-only effect".into()
                             );
                         }
                         if room == UndercityRoomV1::ThroneOfTheDeadThree {
@@ -17169,7 +17242,7 @@ fn drive_resumable_in_departure_scope_v1(
             }
             EffectOp::EnterUndercityRoom { .. } | EffectOp::ResolveUndercityThrone { .. } => {
                 return Err(
-                    "bound Undercity operation escaped its typed interpreter frame".to_string(),
+                    "bound Undercity operation escaped its typed interpreter frame".into(),
                 );
             }
             EffectOp::CounterUnlessPaysGeneric {
@@ -17182,10 +17255,10 @@ fn drive_resumable_in_departure_scope_v1(
                     ..
                 } = ward_target
                 else {
-                    return Err("Ward effect lost its permanent binding".to_string());
+                    return Err("Ward effect lost its permanent binding".into());
                 };
                 if continuation.ctx.source != ward_source || !path.is_empty() {
-                    return Err("Ward effect no longer matches its root trigger".to_string());
+                    return Err("Ward effect no longer matches its root trigger".into());
                 }
                 let Some(bound) = validate_counter_unless_pays_generic(
                     state,
@@ -17208,13 +17281,12 @@ fn drive_resumable_in_departure_scope_v1(
                 };
                 let player = bound.controller;
                 if crate::mana::can_pay(&generic_mana_cost(generic), 0, player, state).is_none() {
-                    crate::engine::counter_stack_item_by_id(state, targeting_stack_item)
-                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
+                    crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
                         .ok_or("the unpayable Ward binding disappeared during resolution")?;
                     continue;
                 }
                 if !continuation.frames.is_empty() {
-                    return Err("Ward payment is not a root-only generated effect".to_string());
+                    return Err("Ward payment is not a root-only generated effect".into());
                 }
                 validate_counter_unless_pays_generic(
                     state,
@@ -17250,10 +17322,10 @@ fn drive_resumable_in_departure_scope_v1(
                     ..
                 } = ward_target
                 else {
-                    return Err("Ward effect lost its permanent binding".to_string());
+                    return Err("Ward effect lost its permanent binding".into());
                 };
                 if continuation.ctx.source != ward_source || !path.is_empty() {
-                    return Err("Ward effect no longer matches its root trigger".to_string());
+                    return Err("Ward effect no longer matches its root trigger".into());
                 }
                 let Some(bound) = validate_counter_unless_pays_life(
                     state,
@@ -17279,13 +17351,12 @@ fn drive_resumable_in_departure_scope_v1(
                     i32::from(life),
                     state.players[player.index()].life,
                 ) {
-                    crate::engine::counter_stack_item_by_id(state, targeting_stack_item)
-                        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
+                    crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
                         .ok_or("the unpayable Ward binding disappeared during resolution")?;
                     continue;
                 }
                 if !continuation.frames.is_empty() {
-                    return Err("Ward payment is not a root-only generated effect".to_string());
+                    return Err("Ward payment is not a root-only generated effect".into());
                 }
                 validate_counter_unless_pays_life(
                     state,
@@ -17317,12 +17388,12 @@ fn drive_resumable_in_departure_scope_v1(
                     || !continuation.frames.is_empty()
                 {
                     return Err(
-                        "counter-unless-pay must be a root effect bound to target zero".to_string(),
+                        "counter-unless-pay must be a root effect bound to target zero".into(),
                     );
                 }
                 let [target_contract] = continuation.ctx.target_contracts.as_slice() else {
                     return Err(
-                        "counter-unless-pay lost its single cast-time target contract".to_string(),
+                        "counter-unless-pay lost its single cast-time target contract".into(),
                     );
                 };
                 let target_contract = *target_contract;
@@ -17332,7 +17403,7 @@ fn drive_resumable_in_departure_scope_v1(
                     ..
                 } = target_contract
                 else {
-                    return Err("counter-unless-pay target is not a stack spell".to_string());
+                    return Err("counter-unless-pay target is not a stack spell".into());
                 };
                 let target_items = state
                     .stack
@@ -17346,7 +17417,7 @@ fn drive_resumable_in_departure_scope_v1(
                     return Err(format!(
                         "counter-unless-pay expected one targeted spell, found {}",
                         target_items.len()
-                    ));
+                    ).into());
                 };
                 let target_stack_item = target_item.v4.stack_item_id;
                 let player = target_item.controller;
@@ -17368,8 +17439,7 @@ fn drive_resumable_in_departure_scope_v1(
                         state,
                         target_stack_item,
                         counter_zone,
-                    )
-                    .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
+                    )?
                     .ok_or("the unpayable counter-unless-pay target disappeared")?;
                     continue;
                 }
@@ -17707,7 +17777,7 @@ fn drive_resumable_in_departure_scope_v1(
             }
             EffectOp::DiscardBasicLandOrCards { player, otherwise } => {
                 if !continuation.frames.is_empty() {
-                    return Err("a resumable discard must be the terminal effect leaf".to_string());
+                    return Err("a resumable discard must be the terminal effect leaf".into());
                 }
                 let player = continuation.ctx.resolve_player(player, state);
                 let original_hand = bind_hand(state, player);
@@ -17766,7 +17836,7 @@ fn drive_resumable_in_departure_scope_v1(
                 destination,
             } => {
                 if max_targets == 0 {
-                    return Err("multi-card library search requires a positive maximum".to_string());
+                    return Err("multi-card library search requires a positive maximum".into());
                 }
                 let player = continuation.ctx.resolve_player(player, state);
                 let original_library = bind_library_exact(state, player);
@@ -17854,7 +17924,7 @@ fn drive_resumable_in_departure_scope_v1(
                 max_targets,
             } => {
                 if max_targets == 0 {
-                    return Err("multi-card library search requires a positive maximum".to_string());
+                    return Err("multi-card library search requires a positive maximum".into());
                 }
                 let player = continuation.ctx.resolve_player(player, state);
                 let original_library = bind_library_exact(state, player);
@@ -17998,7 +18068,7 @@ fn drive_resumable_in_departure_scope_v1(
             }
             EffectOp::RevealHandChooseNonlandToLinkedExile { player } => {
                 if !path.is_empty() || !continuation.frames.is_empty() {
-                    return Err("linked-exile hand choice must be a root effect".to_string());
+                    return Err("linked-exile hand choice must be a root effect".into());
                 }
                 let player = continuation.ctx.resolve_player(player, state);
                 let source = continuation
@@ -18012,10 +18082,10 @@ fn drive_resumable_in_departure_scope_v1(
                     || source.zone != Zone::Battlefield
                     || source.attached_to.is_some()
                 {
-                    return Err("linked-exile effect has the wrong source contract".to_string());
+                    return Err("linked-exile effect has the wrong source contract".into());
                 }
                 let Some(kind) = linked_hand_exile_kind(source.card_def) else {
-                    return Err("linked-exile effect has the wrong source contract".to_string());
+                    return Err("linked-exile effect has the wrong source contract".into());
                 };
                 let original_hand = bind_hand(state, player);
                 validate_bound_hand_exact(state, player, &original_hand)?;
@@ -18069,7 +18139,7 @@ fn drive_resumable_in_departure_scope_v1(
             }
             EffectOp::ReturnLinkedExiledCardToOwnersHand => {
                 if !path.is_empty() || !continuation.frames.is_empty() {
-                    return Err("linked-exile return must be a root effect".to_string());
+                    return Err("linked-exile return must be a root effect".into());
                 }
                 let source = continuation
                     .resolving_item
@@ -18084,7 +18154,7 @@ fn drive_resumable_in_departure_scope_v1(
                     || linked_hand_exile_kind(source.card_def)
                         != Some(LinkedHandExileKind::ReturnTrigger)
                 {
-                    return Err("linked-exile return has the wrong source contract".to_string());
+                    return Err("linked-exile return has the wrong source contract".into());
                 }
                 return_linked_exiles(state, source, Zone::Hand)?;
             }
@@ -18177,7 +18247,7 @@ fn drive_resumable_in_departure_scope_v1(
                     || !continuation.ctx.target_incarnation_matches(0, state)
                 {
                     return Err(
-                        "destroy-then-search lost its exact target-land incarnation".to_string()
+                        "destroy-then-search lost its exact target-land incarnation".into()
                     );
                 }
                 let target = continuation.ctx.resolve_object(object);
@@ -18188,7 +18258,7 @@ fn drive_resumable_in_departure_scope_v1(
                 if live.zone != Zone::Battlefield
                     || !crate::card_def::CARD_DEFS[live.card_def as usize].has_type(CardType::Land)
                 {
-                    return Err("destroy-then-search target is not a battlefield land".to_string());
+                    return Err("destroy-then-search target is not a battlefield land".into());
                 }
                 let player = live.controller;
                 execute_native_child_v1(
@@ -18196,8 +18266,7 @@ fn drive_resumable_in_departure_scope_v1(
                     &continuation.ctx,
                     state,
                     native_row,
-                )
-                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+                )?;
                 let canonical_path = path.clone();
                 let expected_remaining_frames = continuation.frames.clone();
                 continuation.choice = Some(PendingEffectChoice::ChooseBoolean {
@@ -18219,7 +18288,7 @@ fn drive_resumable_in_departure_scope_v1(
                 let Some(filter) =
                     crate::standard_cards_v1::repurposing_bay_filter(&continuation.ctx)
                 else {
-                    return Err("Repurposing Bay lost its sacrificed artifact".to_string());
+                    return Err("Repurposing Bay lost its sacrificed artifact".into());
                 };
                 let original_library = bind_library_exact(state, player);
                 validate_library_search_live_metadata(state, player, filter, &original_library)?;
@@ -18264,13 +18333,13 @@ fn drive_resumable_in_departure_scope_v1(
                     remaining_frames,
                 }) = continuation.answered_choice_guard.as_ref()
                 else {
-                    return Err("Everflame change lost its answered choice".to_string());
+                    return Err("Everflame change lost its answered choice".into());
                 };
                 if source != *expected_source
                     || path != *canonical_path
                     || continuation.frames != *remaining_frames
                 {
-                    return Err("Everflame choice changed".to_string());
+                    return Err("Everflame choice changed".into());
                 }
                 continuation.answered_choice_guard = None;
                 crate::standard_cards_v1::become_everflame(state, source);
@@ -18303,7 +18372,7 @@ fn drive_resumable_in_departure_scope_v1(
                     && continuation.resolving_item.v4.target_spec
                         != Some(crate::card_def::TargetSpec::AnyPlayer)
                 {
-                    return Err("Duress must target an opponent".to_string());
+                    return Err("Duress must target an opponent".into());
                 }
                 let original_hand = bind_hand(state, player);
                 validate_bound_hand_exact(state, player, &original_hand)?;
@@ -18334,7 +18403,7 @@ fn drive_resumable_in_departure_scope_v1(
                 if live.zone != Zone::Battlefield {
                     return Err(
                         "owner-library placement object is no longer on the battlefield"
-                            .to_string(),
+                            .into(),
                     );
                 }
                 let binding = EffectObjectBinding {
@@ -18403,7 +18472,7 @@ fn drive_resumable_in_departure_scope_v1(
                             .target_incarnation_matches(usize::from(index), state)
                             || state.objects.get(target).zone != Zone::Battlefield
                         {
-                            return Err("Explore target incarnation is no longer valid".to_string());
+                            return Err("Explore target incarnation is no longer valid".into());
                         }
                         true
                     }
@@ -18533,14 +18602,14 @@ fn drive_resumable_in_departure_scope_v1(
                 if object.expected_zone != Zone::Battlefield || live.owner != owner {
                     return Err(
                         "bound owner-library object changed its battlefield binding or owner"
-                            .to_string(),
+                            .into(),
                     );
                 }
                 if !matches!(
                     placement,
                     event::LibraryPlacement::SecondFromTop | event::LibraryPlacement::Bottom
                 ) {
-                    return Err("bound owner-library placement is not a printed option".to_string());
+                    return Err("bound owner-library placement is not a printed option".into());
                 }
                 event::propose_and_commit(
                     state,
@@ -18779,8 +18848,7 @@ fn drive_resumable_in_departure_scope_v1(
                             // The attempt receipt may be the crossing: no
                             // draw follows it (`step_bound_v1`).
                             if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
-                                crossed.settle_at(state, continuation.ctx.source);
-                                return Err("effect continuation halted".into());
+                                return Err(crossed.into());
                             }
                             event::propose_draw_attempt(state, player);
                             if !event::draw_instruction_continues(state, player) {
@@ -18845,8 +18913,7 @@ fn drive_resumable_in_departure_scope_v1(
                                     hand: hand_links(&original_hand),
                                 },
                             ) {
-                                crossed.settle_at(state, continuation.ctx.source);
-                                return Err("effect continuation halted".into());
+                                return Err(crossed.into());
                             }
                         }
                         continuation.frames.push(EffectFrame::Program {
@@ -18866,8 +18933,7 @@ fn drive_resumable_in_departure_scope_v1(
                         return Ok(ResumableProgress::Suspended);
                     }
                 }
-                execute_native_child_v1(&leaf, &continuation.ctx, state, native_row)
-                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+                execute_native_child_v1(&leaf, &continuation.ctx, state, native_row)?;
             }
         }
     }
@@ -18876,7 +18942,7 @@ fn drive_resumable_in_departure_scope_v1(
         return Err("effect continuation halted".into());
     }
     if continuation.answered_choice_guard.is_some() {
-        return Err("effect completed with an unconsumed answered-choice guard".to_string());
+        return Err("effect completed with an unconsumed answered-choice guard".into());
     }
     Ok(ResumableProgress::Complete(Box::new(
         continuation.resolving_item,
@@ -19943,7 +20009,7 @@ fn resume_library_partition_frame(
     continuation: &mut EffectContinuation,
     filter: LibraryPartitionFilter,
     coordinator: LibraryPartitionCoordinator,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     let LibraryPartitionCoordinator {
         player,
         requested_count,
@@ -19955,12 +20021,10 @@ fn resume_library_partition_frame(
         canonical_path,
     } = coordinator;
     if path != canonical_path {
-        return Err(
-            "library-partition coordinator path changed from its canonical path".to_string(),
-        );
+        return Err("library-partition coordinator path changed from its canonical path".into());
     }
     if progress_fingerprint != library_partition_progress_fingerprint(&progress) {
-        return Err("library-partition coordinator progress fingerprint changed".to_string());
+        return Err("library-partition coordinator progress fingerprint changed".into());
     }
     validate_library_partition_live_metadata(
         state,
@@ -20014,7 +20078,7 @@ fn resume_library_partition_frame(
             validate_library_partition_selected(state, filter, &original_prefix, &selected)?;
             let rest = binding_partition_rest(&original_prefix, &selected)?;
             if !filter.orders_rest() && ordered_rest != rest {
-                return Err("library-partition rest left its looked-at order".to_string());
+                return Err("library-partition rest left its looked-at order".into());
             }
             validate_exact_binding_permutation(
                 &rest,
@@ -20057,7 +20121,9 @@ fn resume_library_partition_frame(
                     event::ProposedEvent::zone_change(binding.object, filter.destination())
                 })
                 .collect();
-            event::propose_and_commit_batch(state, events);
+            with_resolving_source_v1(state, continuation.ctx.source, |state| {
+                event::try_propose_and_commit_batch(state, events)
+            })?;
             if matches!(filter,LibraryPartitionFilter::Pick(rule) if rule.selection.is_some_and(|selection| selection.without_mana_cost.0))
             {
                 for selected in &selected {
@@ -20107,7 +20173,9 @@ fn resume_library_partition_frame(
             if revealed {
                 // A revealed partition's rest goes to the graveyard in the
                 // chooser's order, not to the library bottom.
-                commit_zone_change_batch(state, &ordered_rest, Zone::Graveyard, true)?;
+                with_resolving_source_v1(state, continuation.ctx.source, |state| {
+                    try_commit_zone_change_batch_v1(state, &ordered_rest, Zone::Graveyard, true)
+                })?;
                 state.engine.spellbench_neutral_v1.revealed_partition = None;
             }
         }
@@ -22157,6 +22225,19 @@ fn commit_zone_change_batch(
     to_zone: Zone,
     preserve_known_identity: bool,
 ) -> Result<(), String> {
+    match try_commit_zone_change_batch_v1(state, objects, to_zone, preserve_known_identity) {
+        Ok(()) | Err(StopV1::Crossed(_)) => Ok(()),
+        Err(StopV1::Refused(reason)) => Err(reason),
+    }
+}
+
+fn try_commit_zone_change_batch_v1(
+    state: &mut GameState,
+    objects: &[EffectObjectBinding],
+    to_zone: Zone,
+    preserve_known_identity: bool,
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     for &binding in objects {
         validate_effect_object_binding(state, binding)?;
     }
@@ -22170,7 +22251,7 @@ fn commit_zone_change_batch(
             }
         })
         .collect();
-    event::propose_and_commit_batch(state, events);
+    event::try_propose_and_commit_batch(state, events)?;
     Ok(())
 }
 
@@ -22229,8 +22310,13 @@ fn creature_matches_filter(
 }
 
 pub fn execute(op: &EffectOp, ctx: &ExecCtx, state: &mut GameState) {
+    try_execute_v1(op, ctx, state).defer_crossing_v1();
+}
+
+pub(crate) fn try_execute_v1(op: &EffectOp, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     if state.engine.halted.is_some() {
-        return;
+        return Ok(());
     }
     if ctx
         .stack_item_id
@@ -22240,7 +22326,7 @@ pub fn execute(op: &EffectOp, ctx: &ExecCtx, state: &mut GameState) {
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if crate::linked_aura_operation_v1::needs_event_owner(state)
         && crate::linked_aura_operation_v1::event(
@@ -22251,13 +22337,13 @@ pub fn execute(op: &EffectOp, ctx: &ExecCtx, state: &mut GameState) {
             },
         )
     {
-        return;
+        return settle_effect_crossing_v1(state, ctx.source);
     }
-    execute_without_linked_aura_v1(op, ctx, state);
+    execute_with_native_row_v1(op, ctx, state, None)
 }
 
 pub(crate) fn execute_without_linked_aura_v1(op: &EffectOp, ctx: &ExecCtx, state: &mut GameState) {
-    execute_with_native_row_v1(op, ctx, state, None);
+    execute_with_native_row_v1(op, ctx, state, None).defer_crossing_v1();
 }
 
 /// Runs `op` in the departure scope of the spell or ability `ctx` resolves
@@ -22267,15 +22353,18 @@ fn execute_with_native_row_v1(
     ctx: &ExecCtx,
     state: &mut GameState,
     native_proof: Option<&NativeExecutionProofV1<'_>>,
-) {
-    if crate::step_bound_v1::crossed_v1(state).is_err() {
-        return;
-    }
+) -> ChargeV1 {
+    crossed_v1(state)?;
     let enclosing = crate::eternal_premodern_p3d_v1::enter_resolution(state, ctx);
-    execute_in_departure_scope_v1(op, ctx, state, native_proof);
-    if !crate::step_bound_v1::work_exceeded_v1(state) {
-        crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
+    // Unconverted leaves can still return success with a latched crossing.
+    let charge = execute_in_departure_scope_v1(op, ctx, state, native_proof)
+        .and_then(|()| crossed_v1(state));
+    if let Err(crossed) = charge {
+        crossed.settle_at(state, ctx.source);
+        return crossed_v1(state);
     }
+    crate::eternal_premodern_p3d_v1::leave_resolution(state, enclosing);
+    Ok(())
 }
 
 /// CR 400.7: a graveyard ability refers to its source's original incarnation.
@@ -22354,9 +22443,9 @@ fn execute_in_departure_scope_v1(
     ctx: &ExecCtx,
     state: &mut GameState,
     native_proof: Option<&NativeExecutionProofV1<'_>>,
-) {
+) -> ChargeV1 {
     if state.engine.halted.is_some() {
-        return;
+        return Ok(());
     }
     if (kaito_cunning_v75::recipe(op)
         || kaito_cunning_v75::context_selected(state, ctx)
@@ -22371,7 +22460,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if matches!(op, EffectOp::KaitoCunningV75 { .. }) {
         let result = native_proof
@@ -22383,7 +22472,7 @@ fn execute_in_departure_scope_v1(
                 ctx.source,
             ));
         }
-        return;
+        return Ok(());
     }
     if (matches!(op, EffectOp::TinybonesStashV72 { .. })
         || crate::engine::tinybones_v72::waiting(state, ctx)
@@ -22400,7 +22489,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if matches!(op, EffectOp::TinybonesStashV72 { .. }) {
         let proof = native_proof.expect("checked Tinybones native proof");
@@ -22412,10 +22501,10 @@ fn execute_in_departure_scope_v1(
                 ctx.source,
             ));
         }
-        return;
+        return Ok(());
     }
     if state.engine.halted.is_some() {
-        return;
+        return Ok(());
     }
     if (vivien_reid_v1::recipe(op)
         || vivien_reid_v1::context_selected(state, ctx)
@@ -22430,7 +22519,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if *op == EffectOp::LilianaZombieV1 {
         let result = native_proof
@@ -22442,7 +22531,7 @@ fn execute_in_departure_scope_v1(
                 ctx.source,
             ));
         }
-        return;
+        return Ok(());
     }
     if *op == vivien_reid_v1::emblem() {
         let result = native_proof
@@ -22454,7 +22543,7 @@ fn execute_in_departure_scope_v1(
                 ctx.source,
             ));
         }
-        return;
+        return Ok(());
     }
     if matches!(
         op,
@@ -22465,7 +22554,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if lathril_context_v1(state, ctx.stack_item_id)
         || state
@@ -22480,12 +22569,12 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if native_proof.is_none() && (thousand_year_storm_v1::recipe(op)
         || state.engine.pending_effect.as_ref().is_some_and(|p|thousand_year_storm_v1::pending_selected(state,p)&&p.ctx.source==ctx.source)
         || state.engine.event_history.iter().any(|e|matches!(e,event::CommittedEvent::ThousandYearStormV1{journal:thousand_year_storm_v1::JournalV1::Published{item,..}}if Some(item.v4.stack_item_id)==ctx.stack_item_id))) {
-        state.engine.halted=Some((crate::engine::UnsupportedMechanic::InvalidEffectContinuation,ctx.source));return;
+        state.engine.halted=Some((crate::engine::UnsupportedMechanic::InvalidEffectContinuation,ctx.source));return Ok(());
     }
     let native_copied_ability = native_proof.is_some_and(|proof| {
         proof.ctx == ctx
@@ -22519,7 +22608,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
 
     if blasphemous_edict_v1::contains(op) || blasphemous_edict_v1::context_selected(state, ctx) {
@@ -22527,7 +22616,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if crystal_prevention_v1::mixed_environment(state)
         && !crystal_prevention_v1::ordinary_nondamage(op)
@@ -22536,7 +22625,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if loot_v1::is_recipe(op)
         || loot_v1::waiting(state, ctx) && native_proof.is_none_or(|p| p.ctx != ctx)
@@ -22545,7 +22634,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if (genesis_wave_v1::recipe(op) || genesis_wave_v1::waiting(state, ctx))
         && native_proof.is_none_or(|p| p.ctx != ctx)
@@ -22554,7 +22643,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if (*op == EffectOp::FiendArtisanSearchV1 || fiend_artisan_v1::waiting(state, ctx))
         && native_proof.is_none_or(|p| p.ctx != ctx)
@@ -22563,7 +22652,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if (harvester_v1::recipe(op) || harvester_v1::waiting(state, ctx))
         && native_proof.is_none_or(|p| p.ctx != ctx)
@@ -22572,7 +22661,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if (source_token_copy_v1::recipe(op) || source_token_copy_v1::waiting(state, ctx))
         && native_proof.is_none_or(|p| p.ctx != ctx)
@@ -22581,7 +22670,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if (sphinx_lore_v1::recipe(op)
         || sphinx_lore_v1::waiting(state, ctx)
@@ -22593,7 +22682,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     let native_row = native_proof.map(|proof| proof.owner);
     if kykar_v1::recipe(op) && native_proof.is_none_or(|p| p.ctx != ctx || *p.owner.root != *op) {
@@ -22601,7 +22690,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     if matches!(
         op,
@@ -22612,7 +22701,7 @@ fn execute_in_departure_scope_v1(
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     match op {
         EffectOp::HarvesterExileAndCopyV1 => {
@@ -22744,12 +22833,10 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::Sequence(ops) => {
             if execute_graveyard_return_tapped(ops, ctx, state, native_row) {
-                return;
+                return Ok(());
             }
             for inner in ops {
-                if execute_native_child_v1(inner, ctx, state, native_row).is_err() {
-                    return;
-                }
+                execute_native_child_v1(inner, ctx, state, native_row)?;
                 // A player who won the game ends it at once (104.1): the
                 // later instructions do not happen.
                 if state.engine.halted.is_some()
@@ -22770,17 +22857,11 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::Conditional { cond, then, else_ } => {
             let taken = eval_cond(cond, ctx, state);
-            let Ok(()) =
-                execute_native_child_v1(if taken { then } else { else_ }, ctx, state, native_row)
-            else {
-                return;
-            };
+            execute_native_child_v1(if taken { then } else { else_ }, ctx, state, native_row)?;
         }
         EffectOp::Choice { options, .. } => {
             if let Some(first) = options.first() {
-                let Ok(()) = execute_native_child_v1(first, ctx, state, native_row) else {
-                    return;
-                };
+                execute_native_child_v1(first, ctx, state, native_row)?;
             }
         }
         EffectOp::DealDamage { target, amount } => {
@@ -22794,7 +22875,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             let target = ctx.resolve_target(*target);
             let mut proposal = event::damage_from_exec_ctx_v1(ctx, target, *amount);
@@ -22815,7 +22896,7 @@ fn execute_in_departure_scope_v1(
                                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                                 ctx.source,
                             ));
-                            return;
+                            return Ok(());
                         }
                     }
                 } else if crate::full_text_v1::selected_donated_damage_trigger(
@@ -22829,7 +22910,7 @@ fn execute_in_departure_scope_v1(
                                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                                 ctx.source,
                             ));
-                            return;
+                            return Ok(());
                         }
                     }
                 } else {
@@ -22853,7 +22934,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
             }
             if let Some(origin) = ctx.niv_damage_origin_v1 {
@@ -22867,7 +22948,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
                 if let event::ProposedEvent::Damage(damage) = &mut proposal {
                     damage.niv_damage_origin_v1 = Some(origin);
@@ -22901,7 +22982,7 @@ fn execute_in_departure_scope_v1(
                     unreachable!("creature source")
                 };
                 if *plus1_plus1 != 0 {
-                    let Ok(()) = execute_native_child_v1(
+                    execute_native_child_v1(
                         &EffectOp::AddCountersToTarget {
                             target_index: source_index as u8,
                             optional: false,
@@ -22912,9 +22993,7 @@ fn execute_in_departure_scope_v1(
                         ctx,
                         state,
                         native_row,
-                    ) else {
-                        return;
-                    };
+                    )?;
                 }
                 if target_legal {
                     let amount = crate::engine::effective_power(state, source).max(0);
@@ -22972,7 +23051,7 @@ fn execute_in_departure_scope_v1(
             };
             let (Some(first), Some(second)) = (resolve_creature(*first), resolve_creature(*second))
             else {
-                return;
+                return Ok(());
             };
             let powers = [
                 crate::engine::effective_power(state, first).max(0),
@@ -22985,7 +23064,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 };
                 if amount > 0 {
                     packets.push(event::ProposedEvent::damage(
@@ -22995,7 +23074,7 @@ fn execute_in_departure_scope_v1(
                     ));
                 }
                 event::propose_and_commit_batch(state, packets);
-                return;
+                return Ok(());
             }
             if powers[0] > 0 {
                 packets.push(event::ProposedEvent::damage(
@@ -23049,7 +23128,7 @@ fn execute_in_departure_scope_v1(
                         state, object_id,
                     ))
             {
-                return;
+                return Ok(());
             }
             let placed = if !crate::doubling_season_v48::requires_successor(state) {
                 1
@@ -23070,7 +23149,7 @@ fn execute_in_departure_scope_v1(
                             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                             ctx.source,
                         ));
-                        return;
+                        return Ok(());
                     }
                 }
             };
@@ -23085,7 +23164,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             state.objects.get_mut(object_id).counters.minus1_minus1 = next;
         }
@@ -23099,7 +23178,7 @@ fn execute_in_departure_scope_v1(
                 || state.objects.get(object_id).zone != Zone::Battlefield
                 || !crate::engine::object_has_type(state, object_id, CardType::Creature)
             {
-                return;
+                return Ok(());
             }
             if event::add_plus_one_counters(state, object_id, ctx.controller, 1).is_err() {
                 state.engine.halted = Some((
@@ -23136,11 +23215,11 @@ fn execute_in_departure_scope_v1(
             if validate_effect_object_binding(state, *object).is_err()
                 || object.expected_zone != Zone::Battlefield
             {
-                return;
+                return Ok(());
             }
             let current = state.objects.get(object.object).counters.plus1_plus1;
             if current <= 0 {
-                return;
+                return Ok(());
             }
             if event::add_plus_one_counters(state, object.object, ctx.controller, current).is_err()
             {
@@ -23155,7 +23234,7 @@ fn execute_in_departure_scope_v1(
             if validate_effect_object_binding(state, *object).is_err()
                 || object.expected_zone != Zone::Battlefield
             {
-                return;
+                return Ok(());
             }
             if event::add_plus_one_counters(state, object.object, ctx.controller, 1).is_err() {
                 state.engine.halted = Some((
@@ -23178,7 +23257,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             for (index, &amount) in allocations.iter().enumerate() {
                 let Target::Object(object) = ctx.targets[index] else {
@@ -23208,7 +23287,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -23241,13 +23320,13 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             event::propose_and_commit(state, event::ProposedEvent::life_gain(player, amount));
         }
         EffectOp::LoseOpponentsLifeXThenGainLifeLost => {
             if ctx.x_value == 0 {
-                return;
+                return Ok(());
             }
             let opponent = ctx.controller.opponent();
             let start = state.engine.event_history.len();
@@ -23341,22 +23420,22 @@ fn execute_in_departure_scope_v1(
             to_zone,
         } => {
             if graveyard_ability_source_left_graveyard(*object_ref, ctx, state) {
-                return;
+                return Ok(());
             }
             let object = ctx.resolve_object(*object_ref);
             if *to_zone != Zone::Stack {
                 match crate::engine::apply_live_stack_spell_departure(state, object, *to_zone) {
-                    Ok(true) => return,
+                    Ok(true) => return Ok(()),
                     Ok(false) => {}
                     Err(_) => {
                         if crate::step_bound_v1::work_exceeded_v1(state) {
-                            return;
+                            return Ok(());
                         }
                         state.engine.halted = Some((
                             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                             object,
                         ));
-                        return;
+                        return Ok(());
                     }
                 }
             }
@@ -23390,7 +23469,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
             };
             let target = ctx.resolve_object(*target);
@@ -23408,7 +23487,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             event::propose_and_commit(
                 state,
@@ -23443,7 +23522,7 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::TapAttachedCreatureAndDamageControllerByPower => {
             let Some(source_contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let live_source = state.objects.try_get(ctx.source);
             let source_is_same_battlefield_incarnation = live_source.is_some_and(|source| {
@@ -23456,10 +23535,10 @@ fn execute_in_departure_scope_v1(
                 source_contract.attached_to
             };
             let Some(link) = link else {
-                return;
+                return Ok(());
             };
             let Some(attached) = state.objects.try_get(link.object) else {
-                return;
+                return Ok(());
             };
             if attached.zone != Zone::Battlefield
                 || attached.zone_change_count != link.zone_change_count
@@ -23467,7 +23546,7 @@ fn execute_in_departure_scope_v1(
                 || (source_is_same_battlefield_incarnation
                     && !attached.attachments.contains(&ctx.source))
             {
-                return;
+                return Ok(());
             }
             let attached = link.object;
             event::propose_and_commit(state, event::ProposedEvent::tap(attached));
@@ -23498,7 +23577,7 @@ fn execute_in_departure_scope_v1(
             owner,
         } => {
             let Some(source) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             if source != *captured_source
                 || source.source != ctx.source
@@ -23507,16 +23586,16 @@ fn execute_in_departure_scope_v1(
                 || crate::card_def::CARD_DEFS[usize::from(source.card_def)].name
                     != "Valkyrie's Call"
             {
-                return;
+                return Ok(());
             }
             let Some(card) = state.objects.try_get(graveyard.object) else {
-                return;
+                return Ok(());
             };
             if card.zone != Zone::Graveyard
                 || card.owner != *owner
                 || card.zone_change_count != graveyard.zone_change_count
             {
-                return;
+                return Ok(());
             }
             let mut proposed = event::ProposedEvent::zone_change_to_battlefield_under_controller(
                 graveyard.object,
@@ -23541,18 +23620,16 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::PutPlusOnePlusOneCounterOnTargetOtherThan { other_than } => {
             if ctx.targets.first() == Some(&Target::Object(*other_than)) {
-                return;
+                return Ok(());
             }
-            let Ok(()) = execute_native_child_v1(
+            execute_native_child_v1(
                 &EffectOp::PutPlusOnePlusOneCounter {
                     object: ObjectRef::Target(0),
                 },
                 ctx,
                 state,
                 native_row,
-            ) else {
-                return;
-            };
+            )?;
         }
         EffectOp::CastExiledWithoutMana { .. }
         | EffectOp::PlayExiledLand { .. }
@@ -23589,7 +23666,7 @@ fn execute_in_departure_scope_v1(
                 .find(|item| item.v4.stack_item_id == *targeting_stack_item)
                 .map(|item| item.controller)
             else {
-                return;
+                return Ok(());
             };
             let discard = state.players[payer.index()]
                 .hand
@@ -23679,12 +23756,13 @@ fn execute_in_departure_scope_v1(
                     && same_graveyard_incarnation
             });
             if !still_there {
-                return;
+                return Ok(());
             }
-            event::propose_and_commit(
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::zone_change(ctx.source, Zone::Battlefield),
-            );
+            )?;
             if state.objects.get(ctx.source).zone == Zone::Battlefield {
                 state.objects.get_mut(ctx.source).v4.enduring_enchantment_v1 = true;
             }
@@ -23702,7 +23780,7 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::ReturnAbilitySourceFromGraveyard { tapped } => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             if contract.source != ctx.source
                 || contract.zone != Zone::Graveyard
@@ -23714,7 +23792,7 @@ fn execute_in_departure_scope_v1(
                             && object.zone_change_count == contract.zone_change_count
                     })
             {
-                return;
+                return Ok(());
             }
             let proposed = if *tapped {
                 event::ProposedEvent::zone_change_to_battlefield_tapped(contract.source)
@@ -23734,7 +23812,7 @@ fn execute_in_departure_scope_v1(
             revival_counters,
         } => {
             let Some(source) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             if source.source != ctx.source
                 || ctx.controller != source.controller
@@ -23749,7 +23827,7 @@ fn execute_in_departure_scope_v1(
                     .and_then(|counters| counters.revival.checked_sub(1))
                     != Some(*revival_counters)
             {
-                return;
+                return Ok(());
             }
             let scheduled = crate::state::NineLivesDelayedReturnV1 {
                 source,
@@ -23770,7 +23848,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             state
                 .nine_lives_delayed_v1
@@ -23782,7 +23860,7 @@ fn execute_in_departure_scope_v1(
             revival_counters,
         } => {
             let Some(source) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             if source.source != ctx.source
                 || ctx.controller != source.controller
@@ -23791,16 +23869,16 @@ fn execute_in_departure_scope_v1(
                     != "Nine-Lives Familiar"
                 || *revival_counters < 0
             {
-                return;
+                return Ok(());
             }
             let Some(card) = state.objects.try_get(graveyard.object) else {
-                return;
+                return Ok(());
             };
             if card.zone != Zone::Graveyard
                 || card.owner != source.owner
                 || card.zone_change_count != graveyard.zone_change_count
             {
-                return;
+                return Ok(());
             }
             let mut proposed = event::ProposedEvent::zone_change_to_battlefield_under_controller(
                 graveyard.object,
@@ -23821,12 +23899,13 @@ fn execute_in_departure_scope_v1(
                     && object.zone_change_count == contract.zone_change_count
             });
             if !still_there {
-                return;
+                return Ok(());
             }
-            event::propose_and_commit(
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::zone_change(ctx.source, Zone::Battlefield),
-            );
+            )?;
             if state.objects.get(ctx.source).zone == Zone::Battlefield {
                 state.objects.get_mut(ctx.source).v4.unearthed_v1 = true;
             }
@@ -23872,11 +23951,15 @@ fn execute_in_departure_scope_v1(
         EffectOp::RevealTopCardToHandLoseLifeEqualToManaValue => {
             let player = ctx.controller;
             let Some(&top) = state.players[player.index()].library.first() else {
-                return;
+                return Ok(());
             };
             let mana_value =
                 crate::card_def::CARD_DEFS[state.objects.get(top).card_def as usize].mana_value;
-            event::propose_and_commit(state, event::ProposedEvent::zone_change(top, Zone::Hand));
+            try_commit_resolving_event_v1(
+                state,
+                ctx.source,
+                event::ProposedEvent::zone_change(top, Zone::Hand),
+            )?;
             if state.objects.get(top).zone == Zone::Hand {
                 // spellbench-public-reveal: hand card revealed by the card rules.
                 for observer in [PlayerId::P0, PlayerId::P1] {
@@ -23888,15 +23971,16 @@ fn execute_in_departure_scope_v1(
                             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                             ctx.source,
                         ));
-                        return;
+                        return Ok(());
                     }
                 }
             }
             if mana_value > 0 {
-                event::propose_and_commit(
+                try_commit_resolving_event_v1(
                     state,
+                    ctx.source,
                     event::ProposedEvent::life_loss(player, i32::from(mana_value)),
-                );
+                )?;
             }
         }
         EffectOp::LookTopTakeCreaturesManaValueAtMostThenShuffle {
@@ -23935,7 +24019,7 @@ fn execute_in_departure_scope_v1(
                                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                                 ctx.source,
                             ));
-                            return;
+                            return Ok(());
                         }
                     }
                 }
@@ -23958,7 +24042,7 @@ fn execute_in_departure_scope_v1(
                 .find(|item| item.v4.stack_item_id == *targeting_stack_item)
                 .map(|item| item.controller)
             else {
-                return;
+                return Ok(());
             };
             if state.players[payer.index()].life > i32::from(*life) {
                 event::propose_and_commit(
@@ -23980,7 +24064,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             if crate::doubling_season_v48::requires_successor(state) {
                 let mut proposal = event::ProposedEvent::create_token(incubator, ctx.controller);
@@ -23990,13 +24074,15 @@ fn execute_in_departure_scope_v1(
                         ..Default::default()
                     });
                 }
-                event::propose_and_commit_batch(state, vec![proposal]);
-                return;
+                return with_resolving_source_v1(state, ctx.source, |state| {
+                    event::try_propose_and_commit_batch(state, vec![proposal])
+                });
             }
-            event::propose_and_commit(
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::create_token(incubator, ctx.controller),
-            );
+            )?;
             let created = state
                 .engine
                 .event_log
@@ -24034,7 +24120,7 @@ fn execute_in_departure_scope_v1(
                     .find(|item| item.v4.stack_item_id == *targeting_stack_item)
                     .map(|item| item.controller)
                 else {
-                    return;
+                    return Ok(());
                 };
                 match crate::standard_keywords_v1::evidence_plan(state, payer, *minimum_mana_value)
                 {
@@ -24072,16 +24158,17 @@ fn execute_in_departure_scope_v1(
             if live.zone != object.expected_zone
                 || live.zone_change_count != object.expected_zone_change_count
             {
-                return;
+                return Ok(());
             }
             let owner = live.owner;
             // Unearth shares this exile; only a warped creature may be cast
             // from exile afterwards.
             let warped = live.v4.warped_v1;
-            event::propose_and_commit(
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::zone_change(object.object, Zone::Exile),
-            );
+            )?;
             let exiled = state.objects.get(object.object);
             if warped && exiled.zone == Zone::Exile {
                 let permission = crate::engine::PlayPermission {
@@ -24135,9 +24222,7 @@ fn execute_in_departure_scope_v1(
             ) = (stats(entrant), stats(source))
             {
                 if entrant_power > source_power || entrant_toughness > source_toughness {
-                    let Ok(()) = execute_native_child_v1(then, ctx, state, native_row) else {
-                        return;
-                    };
+                    execute_native_child_v1(then, ctx, state, native_row)?;
                 }
             }
         }
@@ -24147,14 +24232,14 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             if !token.is_token || !token.has_full_support() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             if crate::doubling_season_v48::requires_successor(state) {
                 let mut proposal = event::ProposedEvent::create_token(*token_def, ctx.controller);
@@ -24165,17 +24250,19 @@ fn execute_in_departure_scope_v1(
                         ..Default::default()
                     });
                 }
-                event::propose_and_commit_batch(state, vec![proposal]);
-                return;
+                return with_resolving_source_v1(state, ctx.source, |state| {
+                    event::try_propose_and_commit_batch(state, vec![proposal])
+                });
             }
-            event::propose_and_commit(
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::create_token(*token_def, ctx.controller),
-            );
+            )?;
             let Some(crate::event::CommittedEvent::CreateToken { object, .. }) =
                 state.engine.event_log.last().cloned()
             else {
-                return;
+                return Ok(());
             };
             state.objects.get_mut(object).tapped = true;
             let combat = &mut state.engine.combat;
@@ -24194,14 +24281,14 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::AddPlusOneCounterToAbilitySource => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let live = state.objects.get(contract.source);
             if live.zone != Zone::Battlefield
                 || live.zone_change_count != contract.zone_change_count
                 || !crate::engine::object_has_type(state, contract.source, CardType::Creature)
             {
-                return;
+                return Ok(());
             }
             if event::add_plus_one_counters(state, contract.source, ctx.controller, 1).is_err() {
                 state.engine.halted = Some((
@@ -24272,12 +24359,12 @@ fn execute_in_departure_scope_v1(
         EffectOp::ReturnTargetCreatureCardRestrictedWhileSourceControlled { target_index } => {
             let index = usize::from(*target_index);
             let Some(Target::Object(object)) = ctx.targets.get(index).copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(index, state)
                 || state.objects.get(object).zone != Zone::Graveyard
             {
-                return;
+                return Ok(());
             }
             event::propose_and_commit(
                 state,
@@ -24286,7 +24373,7 @@ fn execute_in_departure_scope_v1(
             let returned = state.objects.get(object);
             #[cfg(feature = "standard-magezero-fixtures")]
             if returned.zone != Zone::Battlefield {
-                return;
+                return Ok(());
             }
             #[cfg(not(feature = "standard-magezero-fixtures"))]
             let _ = returned;
@@ -24316,13 +24403,13 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::ReturnSourceFromGraveyardTappedWithStunCounters { stun } => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let live = state.objects.get(contract.source);
             if live.zone != Zone::Graveyard
                 || Some(live.zone_change_count) != contract.zone_change_count.checked_add(1)
             {
-                return;
+                return Ok(());
             }
             if crate::doubling_season_v48::requires_successor(state) {
                 let recipient = live.owner;
@@ -24342,7 +24429,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 };
                 let mut entry =
                     event::ProposedEvent::zone_change_to_battlefield_tapped(contract.source);
@@ -24352,7 +24439,7 @@ fn execute_in_departure_scope_v1(
                 // This effect says "with" counters. Replay retains the actual
                 // quoted proposal, and entry observers see the initialized total.
                 event::propose_and_commit(state, entry);
-                return;
+                return Ok(());
             }
             event::propose_and_commit(
                 state,
@@ -24376,7 +24463,7 @@ fn execute_in_departure_scope_v1(
             if validate_effect_object_binding(state, *object).is_err()
                 || object.expected_zone != Zone::Battlefield
             {
-                return;
+                return Ok(());
             }
             let placed = match crate::doubling_season_v48::counter_amount(
                 state,
@@ -24399,7 +24486,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
             };
             let oil = &mut state.objects.get_mut(object.object).counters.oil;
@@ -24416,7 +24503,7 @@ fn execute_in_departure_scope_v1(
         EffectOp::StandardV1(op) => crate::standard_cards_v1::execute(op, ctx, state),
         EffectOp::BoostAttachedCreatureUntilEndOfTurn { power, toughness } => {
             let Some(source_contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let live_source = state.objects.try_get(ctx.source);
             let source_is_same_battlefield_incarnation = live_source.is_some_and(|source| {
@@ -24429,10 +24516,10 @@ fn execute_in_departure_scope_v1(
                 source_contract.attached_to
             };
             let Some(link) = link else {
-                return;
+                return Ok(());
             };
             let Some(attached) = state.objects.try_get(link.object) else {
-                return;
+                return Ok(());
             };
             if attached.zone != Zone::Battlefield
                 || attached.zone_change_count != link.zone_change_count
@@ -24440,7 +24527,7 @@ fn execute_in_departure_scope_v1(
                 || (source_is_same_battlefield_incarnation
                     && !attached.attachments.contains(&ctx.source))
             {
-                return;
+                return Ok(());
             }
             install_temporary_boost(
                 state,
@@ -24461,13 +24548,13 @@ fn execute_in_departure_scope_v1(
             };
             let target = ctx.resolve_object(*target);
             if target_index != usize::MAX && !ctx.target_incarnation_matches(target_index, state) {
-                return;
+                return Ok(());
             }
             let Some(object) = state.objects.try_get(target) else {
-                return;
+                return Ok(());
             };
             if object.zone != Zone::Battlefield {
-                return;
+                return Ok(());
             }
             if crate::doubling_season_v48::requires_successor(state) {
                 if event::add_plus_one_counters(state, target, ctx.controller, 1).is_err() {
@@ -24475,7 +24562,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
             } else {
                 let counters = &mut state.objects.get_mut(target).counters.plus1_plus1;
@@ -24484,7 +24571,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 };
                 *counters = updated;
             }
@@ -24590,14 +24677,14 @@ fn execute_in_departure_scope_v1(
         } => {
             let index = usize::from(*target_index);
             let Some(Target::Object(target)) = ctx.targets.get(index).copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(index, state) {
-                return;
+                return Ok(());
             }
             let live = state.objects.get(target);
             if live.zone != Zone::Stack {
-                return;
+                return Ok(());
             }
             let Some(controller) = state.stack.iter().find_map(|item| {
                 (item.kind == crate::state::StackItemKind::Spell
@@ -24609,7 +24696,7 @@ fn execute_in_departure_scope_v1(
                     }))
                 .then_some(item.controller)
             }) else {
-                return;
+                return Ok(());
             };
             let token = crate::card_def::CARD_DEFS
                 .get(usize::from(*token_def))
@@ -24623,7 +24710,7 @@ fn execute_in_departure_scope_v1(
                 ctx,
                 state,
             ) {
-                let Ok(()) = execute_native_child_v1(
+                execute_native_child_v1(
                     &EffectOp::MoveObject {
                         object: ObjectRef::Target(*target_index),
                         to_zone: Zone::Graveyard,
@@ -24631,12 +24718,10 @@ fn execute_in_departure_scope_v1(
                     ctx,
                     state,
                     native_row,
-                ) else {
-                    return;
-                };
+                )?;
             }
             if state.engine.halted.is_some() {
-                return;
+                return Ok(());
             }
             if crate::doubling_season_v48::requires_successor(state) {
                 event::propose_and_commit_batch(
@@ -24645,12 +24730,12 @@ fn execute_in_departure_scope_v1(
                         .map(|_| event::ProposedEvent::create_token(*token_def, controller))
                         .collect(),
                 );
-                return;
+                return Ok(());
             }
             let mut reward_ctx = ctx.clone();
             reward_ctx.controller = controller;
             for _ in 0..*count {
-                let Ok(()) = execute_native_child_v1(
+                execute_native_child_v1(
                     &EffectOp::CreateToken {
                         token_def: *token_def,
                         controller: PlayerRef::Controller,
@@ -24658,9 +24743,7 @@ fn execute_in_departure_scope_v1(
                     &reward_ctx,
                     state,
                     native_row,
-                ) else {
-                    return;
-                };
+                )?;
             }
         }
         EffectOp::MoveAllTargets { to_zone } => {
@@ -24691,12 +24774,10 @@ fn execute_in_departure_scope_v1(
                 )
                 && !without_regenerated_v1(state, vec![object]).is_empty()
             {
-                let Ok(()) = event::try_propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     event::ProposedEvent::zone_change(object, Zone::Graveyard),
-                ) else {
-                    return;
-                };
+                )?;
             }
         }
         EffectOp::DestroyObjectThenCreateTokens {
@@ -24706,41 +24787,36 @@ fn execute_in_departure_scope_v1(
         } => {
             let id = ctx.resolve_object(*object);
             if state.objects.get(id).zone != Zone::Battlefield {
-                return;
+                return Ok(());
             }
             let controller = state.objects.get(id).controller;
-            let Ok(()) = execute_native_child_v1(
+            execute_native_child_v1(
                 &EffectOp::DestroyObject { object: *object },
                 ctx,
                 state,
                 native_row,
-            ) else {
-                return;
-            };
+            )?;
             #[cfg(test)]
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Get Lost token setup");
             if crate::doubling_season_v48::requires_successor(state) {
                 if state.engine.halted.is_none() {
-                    let Ok(()) = event::try_propose_and_commit_batch(
-                        state,
-                        (0..*count)
-                            .map(|_| event::ProposedEvent::create_token(*token_def, controller))
-                            .collect(),
-                    ) else {
-                        return;
-                    };
+                    with_resolving_source_v1(state, ctx.source, |state| {
+                        event::try_propose_and_commit_batch(
+                            state,
+                            (0..*count)
+                                .map(|_| event::ProposedEvent::create_token(*token_def, controller))
+                                .collect(),
+                        )
+                    })?;
                 }
-                return;
+                return Ok(());
             }
             for _ in 0..*count {
-                if event::try_propose_and_commit(
+                try_commit_resolving_event_v1(
                     state,
+                    ctx.source,
                     event::ProposedEvent::create_token(*token_def, controller),
-                )
-                .is_err()
-                {
-                    return;
-                }
+                )?;
             }
         }
         EffectOp::DamageEachCreatureWithoutSubtype {
@@ -24778,7 +24854,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             let proposed = if *preserve_known_identity {
                 event::ProposedEvent::zone_change_preserving_known_identity(object.object, *to_zone)
@@ -24796,7 +24872,7 @@ fn execute_in_departure_scope_v1(
                     .ability_source_contract
                     .is_some_and(|contract| contract.zone == Zone::Graveyard)
             {
-                return;
+                return Ok(());
             }
             let object = ctx.resolve_object(*object);
             event::propose_and_commit(state, event::ProposedEvent::tap(object));
@@ -24804,7 +24880,7 @@ fn execute_in_departure_scope_v1(
         EffectOp::GainControlOfTargetCreatureUntilEndOfTurn { target_index } => {
             let Ok(()) = temporary_control_v1::gain_control(ctx, usize::from(*target_index), state)
             else {
-                return;
+                return Ok(());
             };
         }
         EffectOp::UntapObject { object } => {
@@ -24819,19 +24895,19 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::AnimateSource | EffectOp::AnimateSourcePermanentlyV1 => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let Some(source) = state.objects.try_get(ctx.source) else {
-                return;
+                return Ok(());
             };
             let Some(animation) = crate::card_def::CARD_DEFS[source.card_def as usize].animation
             else {
-                return;
+                return Ok(());
             };
             if source.zone != Zone::Battlefield
                 || source.zone_change_count != contract.zone_change_count
             {
-                return;
+                return Ok(());
             }
             #[cfg(feature = "eternal-fixtures")]
             let source_card_def = source.card_def;
@@ -24852,7 +24928,7 @@ fn execute_in_departure_scope_v1(
                 )
                 .is_err()
                 {
-                    return;
+                    return Ok(());
                 }
             }
             let printed_mask = crate::card_def::mana_colors_mask(animation.colors);
@@ -24878,18 +24954,18 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let ObjectRef::Target(target_index) = object else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let target_index = usize::from(*target_index);
             if source.source != ctx.source || !ctx.target_incarnation_matches(target_index, state) {
-                return;
+                return Ok(());
             }
             let target = ctx.resolve_object(*object);
             let source_is_live = state.objects.try_get(ctx.source).is_some_and(|live| {
@@ -24907,7 +24983,7 @@ fn execute_in_departure_scope_v1(
             if !source_is_live
                 || !crate::engine::can_attach_equipment_to_host(state, ctx.source, target)
             {
-                return;
+                return Ok(());
             }
             let target_zone_change_count = state.objects.get(target).zone_change_count;
             let _ = state.attach_object_exact(
@@ -24932,10 +25008,10 @@ fn execute_in_departure_scope_v1(
                         ctx.source,
                     ));
                 }
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(index, state) {
-                return;
+                return Ok(());
             }
             let live = state.objects.get(object);
             if live.zone != Zone::Battlefield
@@ -24948,7 +25024,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             let scale = |count: i16| -> Result<i16, String> {
                 let amount = crate::doubling_season_v48::counter_amount(
@@ -24971,7 +25047,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let (plus1_plus1, lifelink, stun) = (&placed_plus, &placed_lifelink, &placed_stun);
             let next = (
@@ -24986,7 +25062,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let keyword_timestamp = (cfg!(feature = "limited-fdn-fixtures") && *lifelink > 0)
                 .then(|| crate::engine::next_timestamp(state));
@@ -25009,18 +25085,18 @@ fn execute_in_departure_scope_v1(
             token_def,
         } => {
             if !ctx.target_incarnation_matches(usize::from(*target_index), state) {
-                return;
+                return Ok(());
             }
             let Target::Object(host) = ctx.resolve_target(TargetRef::Target(*target_index)) else {
-                return;
+                return Ok(());
             };
             if !crate::engine::object_has_type(state, host, crate::card_def::CardType::Creature)
                 || state.objects.get(host).zone != Zone::Battlefield
             {
-                return;
+                return Ok(());
             }
             let Some(def) = crate::card_def::CARD_DEFS.get(usize::from(*token_def)) else {
-                return;
+                return Ok(());
             };
             if !def.is_token
                 || !def.has_full_support()
@@ -25028,7 +25104,7 @@ fn execute_in_departure_scope_v1(
                     .attachment
                     .is_some_and(crate::card_def::AttachmentDef::is_creature_aura)
             {
-                return;
+                return Ok(());
             }
             let host_generation = state.objects.get(host).zone_change_count;
             if crate::doubling_season_v48::requires_successor(state) {
@@ -25043,7 +25119,7 @@ fn execute_in_departure_scope_v1(
                     });
                 }
                 event::propose_and_commit_batch(state, vec![proposal]);
-                return;
+                return Ok(());
             }
             event::propose_and_commit(
                 state,
@@ -25052,7 +25128,7 @@ fn execute_in_departure_scope_v1(
             let Some(crate::event::CommittedEvent::CreateToken { object, .. }) =
                 state.engine.event_log.last().cloned()
             else {
-                return;
+                return Ok(());
             };
             let token_generation = state.objects.get(object).zone_change_count;
             if state
@@ -25071,33 +25147,35 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             if !token.is_token || !token.has_full_support() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             if !crate::doubling_season_v48::sources(state, ctx.controller).is_empty() {
                 let start = state.engine.event_history.len();
-                event::propose_and_commit_batch(
-                    state,
-                    vec![event::ProposedEvent::create_token(
-                        *token_def,
-                        ctx.controller,
-                    )],
-                );
+                with_resolving_source_v1(state, ctx.source, |state| {
+                    event::try_propose_and_commit_batch(
+                        state,
+                        vec![event::ProposedEvent::create_token(
+                            *token_def,
+                            ctx.controller,
+                        )],
+                    )
+                })?;
                 if state.engine.halted.is_some() {
-                    return;
+                    return Ok(());
                 }
                 let Some(source) = ctx.ability_source_contract else {
                     state.engine.halted = Some((
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 };
                 let source_live = state.objects.try_get(source.source).is_some_and(|live| {
                     live.zone == Zone::Battlefield
@@ -25125,7 +25203,7 @@ fn execute_in_departure_scope_v1(
                             .is_some()
                 });
                 if !source_live {
-                    return;
+                    return Ok(());
                 }
                 let creations = state
                     .engine
@@ -25160,7 +25238,7 @@ fn execute_in_departure_scope_v1(
                         candidate.object,
                     )
                 }) {
-                    return;
+                    return Ok(());
                 }
                 let choice = crate::season_token_attachment_v48::ChoiceV48 {
                     source,
@@ -25172,13 +25250,13 @@ fn execute_in_departure_scope_v1(
                     state, choice,
                 ) {
                     Ok(Some(selected)) => selected,
-                    Ok(None) => return,
+                    Ok(None) => return Ok(()),
                     Err(_) => {
                         state.engine.halted = Some((
                             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                             ctx.source,
                         ));
-                        return;
+                        return Ok(());
                     }
                 };
                 let input = state
@@ -25214,7 +25292,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
                 let attachment_start = state.engine.event_history.len();
                 if state
@@ -25230,7 +25308,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
                 let attachment=state.engine.event_history.range_v2(attachment_start..).iter().enumerate().find_map(|(offset,event)| match event {
                     event::CommittedEvent::TokenAttachmentJournalV48 {journal} if matches!(journal.as_ref(),crate::season_token_attachment_v48::JournalV48::AttachmentCommitted {source:actual,host} if actual.object==source.source && actual.zone_change_count==source.zone_change_count && host.object==selected.object && host.zone_change_count==selected.expected_zone_change_count) => Some((attachment_start+offset) as u64), _=>None,
@@ -25243,12 +25321,13 @@ fn execute_in_departure_scope_v1(
                         attachment,
                     },
                 );
-                return;
+                return Ok(());
             }
-            event::propose_and_commit(
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::create_token(*token_def, ctx.controller),
-            );
+            )?;
             let Some(crate::event::CommittedEvent::CreateToken { object, .. }) =
                 state.engine.event_log.last().cloned()
             else {
@@ -25256,14 +25335,14 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let Some(source) = ctx.ability_source_contract else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let source_is_live = state.objects.try_get(ctx.source).is_some_and(|live| {
                 live.card_def == source.card_def
@@ -25279,7 +25358,7 @@ fn execute_in_departure_scope_v1(
             if !source_is_live
                 || !crate::engine::can_attach_equipment_to_host(state, ctx.source, object)
             {
-                return;
+                return Ok(());
             }
             let token_generation = state.objects.get(object).zone_change_count;
             let _ = state.attach_object_exact(
@@ -25325,7 +25404,7 @@ fn execute_in_departure_scope_v1(
                     player,
                 )
             {
-                return;
+                return Ok(());
             }
             state.engine.pending_discard = Some(crate::engine::PendingDiscard {
                 player,
@@ -25352,10 +25431,11 @@ fn execute_in_departure_scope_v1(
                 crate::text_color_change_v1::resolving_color_mask(state, ctx, printed_mask);
             let start = (mapped_mask != printed_mask).then(|| state.engine.event_history.len());
             let controller = ctx.resolve_player(*controller, state);
-            event::propose_and_commit(
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::create_token(*token_def, controller),
-            );
+            )?;
             if let Some(start) = start {
                 let created = state
                     .engine
@@ -25403,7 +25483,7 @@ fn execute_in_departure_scope_v1(
             let controller = ctx.resolve_player(*controller, state);
             let count = crate::engine::evaluate_dynamic_value(state, *count, ctx.controller).max(0);
             if count == 0 {
-                return;
+                return Ok(());
             }
             // One token-creation instruction creates its entire set together.
             // Initialize entry flags before any observer, even when no Season
@@ -25443,11 +25523,9 @@ fn execute_in_departure_scope_v1(
                 // immediately (Glint Hawk with no artifact to return), or
                 // no-ops for every pre-existing consumer (`otherwise: None`).
                 if let Some(otherwise) = otherwise {
-                    let Ok(()) = execute_native_child_v1(otherwise, ctx, state, native_row) else {
-                        return;
-                    };
+                    execute_native_child_v1(otherwise, ctx, state, native_row)?;
                 }
-                return;
+                return Ok(());
             }
             state.engine.pending_optional_cost = Some(crate::engine::PendingOptionalCost {
                 player: ctx.controller,
@@ -25531,10 +25609,10 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::DestroyPermanentsSharingTargetNameV1 { index } => {
             if !ctx.target_incarnation_matches(usize::from(*index), state) {
-                return;
+                return Ok(());
             }
             let Some(Target::Object(target)) = ctx.targets.get(usize::from(*index)) else {
-                return;
+                return Ok(());
             };
             let objects = [PlayerId::P0, PlayerId::P1]
                 .into_iter()
@@ -25568,7 +25646,7 @@ fn execute_in_departure_scope_v1(
                     });
                 }
                 event::propose_and_commit_batch(state, vec![proposal; usize::from(*count)]);
-                return;
+                return Ok(());
             }
             for _ in 0..*count {
                 event::propose_and_commit(
@@ -25581,7 +25659,7 @@ fn execute_in_departure_scope_v1(
                     let mut token_ctx = ctx.clone();
                     token_ctx.source = object;
                     token_ctx.ability_source_contract = None;
-                    let Ok(()) = execute_native_child_v1(
+                    execute_native_child_v1(
                         &EffectOp::GrantKeywordTargetUntilEndOfTurn {
                             object: ObjectRef::ThisSource,
                             keyword: Keywords::HASTE,
@@ -25589,9 +25667,7 @@ fn execute_in_departure_scope_v1(
                         &token_ctx,
                         state,
                         native_row,
-                    ) else {
-                        return;
-                    };
+                    )?;
                 }
             }
         }
@@ -25913,7 +25989,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             if crate::card_def::CARD_DEFS
                 .get(usize::from(*token_def))
@@ -25923,7 +25999,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             let count = other_controlled_creatures_named_count(state, source, name);
             // One instruction creates the complete snapshotted count together.
@@ -26011,10 +26087,10 @@ fn execute_in_departure_scope_v1(
                     index,
                 )
             {
-                return;
+                return Ok(());
             }
             let Some(Target::Object(object)) = ctx.targets.get(index).copied() else {
-                return;
+                return Ok(());
             };
             let controller = state.objects.get(object).controller;
             let toughness = crate::engine::effective_toughness(state, object);
@@ -26084,16 +26160,16 @@ fn execute_in_departure_scope_v1(
         EffectOp::DoubleTargetPowerUntilEndOfTurn { target_index } => {
             let index = usize::from(*target_index);
             if !ctx.target_incarnation_matches(index, state) {
-                return;
+                return Ok(());
             }
             let Some(Target::Object(object)) = ctx.targets.get(index).copied() else {
-                return;
+                return Ok(());
             };
             let live = state.objects.get(object);
             if live.zone != Zone::Battlefield
                 || !crate::engine::object_has_type(state, object, CardType::Creature)
             {
-                return;
+                return Ok(());
             }
             let binding = EffectObjectBinding {
                 object,
@@ -26114,13 +26190,13 @@ fn execute_in_departure_scope_v1(
             // but its old incarnation cannot boost a returned permanent.
             if *target == TargetRef::ThisSource {
                 let Some(source_contract) = ctx.ability_source_contract else {
-                    return;
+                    return Ok(());
                 };
                 if !state.objects.try_get(ctx.source).is_some_and(|source| {
                     source.zone == Zone::Battlefield
                         && source.zone_change_count == source_contract.zone_change_count
                 }) {
-                    return;
+                    return Ok(());
                 }
             }
             let Target::Object(object) = ctx.resolve_target(*target) else {
@@ -26268,7 +26344,7 @@ fn execute_in_departure_scope_v1(
             // An interval that already crossed does no loop work
             // (`step_bound_v1`); the enclosing boundary settles it.
             if crate::step_bound_v1::crossed_v1(state).is_err() {
-                return;
+                return Ok(());
             }
             for _ in 0..*count {
                 let Some(&top) = state.players[ctx.controller.index()].library.first() else {
@@ -26297,7 +26373,7 @@ fn execute_in_departure_scope_v1(
                 )
                 .is_err()
                 {
-                    return;
+                    return Ok(());
                 }
                 let expiry = match duration {
                     ImpulseDuration::EndOfTurn => crate::engine::PlayPermissionExpiry::EndOfTurn,
@@ -26401,21 +26477,21 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let Some(expected_generation) = source.zone_change_count.checked_add(1) else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let Some(live) = state.objects.try_get(source.source) else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             if source.source != ctx.source
                 || source.controller != ctx.controller
@@ -26430,7 +26506,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             let graveyard_incarnation =
                 live.zone == Zone::Graveyard && live.zone_change_count == expected_generation;
@@ -26441,7 +26517,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             if same_incarnation
                 && state.players[source.owner.index()]
@@ -26455,7 +26531,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             let mut staged = state.clone();
             // CR 701.24c still shuffles the library if the named object has left.
@@ -26476,7 +26552,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             *state = staged;
         }
@@ -26490,24 +26566,24 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             // "Up to one target" (Assimilation Aegis) may have chosen none.
             if target_index >= ctx.targets.len() {
-                return;
+                return Ok(());
             }
             let object = ctx.resolve_object(*object);
             if !ctx.target_incarnation_matches(target_index, state)
                 || state.objects.get(object).zone != Zone::Battlefield
             {
-                return;
+                return Ok(());
             }
             let Some(source_contract) = ctx.ability_source_contract else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let source_is_live = state.objects.try_get(ctx.source).is_some_and(|source| {
                 (source.card_def == source_contract.card_def
@@ -26527,15 +26603,16 @@ fn execute_in_departure_scope_v1(
             });
             let until_leaves = battlefield_exile_until_source_leaves(source_contract.card_def);
             if until_leaves && !source_is_live {
-                return;
+                return Ok(());
             }
             let target_owner = state.objects.get(object).owner;
             let target_generation = state.objects.get(object).zone_change_count;
             let exile_start = state.engine.event_history.len();
-            event::propose_and_commit(
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::zone_change(object, Zone::Exile),
-            );
+            )?;
             // Read after the move: a creature that was a copy (Assimilation
             // Aegis) arrives in exile as its own card.
             let target_card_def = state.objects.get(object).card_def;
@@ -26545,7 +26622,7 @@ fn execute_in_departure_scope_v1(
                     || target_generation.checked_add(1)
                         != Some(state.objects.get(object).zone_change_count))
             {
-                return;
+                return Ok(());
             }
             if source_is_live {
                 let exiled_zone_change_count = state.objects.get(object).zone_change_count;
@@ -26565,7 +26642,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
                 state.engine.linked_exile_records.push(LinkedExileRecordV4 {
                     source: source_contract,
@@ -26580,6 +26657,7 @@ fn execute_in_departure_scope_v1(
                     .last()
                     .expect("just installed link");
                 crate::banishing_light_v1::record_install(state, installed, exile_start);
+                crossed_v1(state)?;
                 state.objects.get_mut(object).v4.exiled_by = Some(source);
                 if crate::card_def::CARD_DEFS[source_contract.card_def as usize].name
                     == "Banishing Light"
@@ -26594,14 +26672,11 @@ fn execute_in_departure_scope_v1(
                 {
                     // A transferred source can itself be a legal opponent permanent.
                     // Its initial exile also ends this exact source duration.
-                    // This is the effect's last step, so a crossing there
-                    // already ends it; the enclosing boundary settles it.
-                    return_cards_exiled_until_source_leaves(
+                    return return_cards_exiled_until_source_leaves(
                         state,
                         ctx.source,
                         source_contract.zone_change_count,
-                    )
-                    .defer_crossing_v1();
+                    );
                 }
             }
         }
@@ -26611,7 +26686,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             if source_contract.source != ctx.source
                 || return_linked_exiles(state, source_contract, Zone::Battlefield).is_err()
@@ -26638,17 +26713,17 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let Some(source) = state.objects.try_get(ctx.source) else {
-                return;
+                return Ok(());
             };
             if source.card_def != source_contract.card_def
                 || source.owner != source_contract.owner
                 || source.zone_change_count != source_contract.zone_change_count
                 || source.zone != Zone::Battlefield
             {
-                return;
+                return Ok(());
             }
             let def = &crate::card_def::CARD_DEFS[source.card_def as usize];
             if source.v4.face_index != 0 || def.saga.is_none() || def.transform_face.is_none() {
@@ -26656,16 +26731,18 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
-            event::propose_and_commit(
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::zone_change(ctx.source, Zone::Exile),
-            );
-            event::propose_and_commit(
+            )?;
+            try_commit_resolving_event_v1(
                 state,
+                ctx.source,
                 event::ProposedEvent::transformed_battlefield_return(ctx.source, 1, ctx.controller),
-            );
+            )?;
         }
         EffectOp::TransformSourceInPlace => {
             let Some(source_contract) = ctx.ability_source_contract else {
@@ -26673,10 +26750,10 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let Some(source) = state.objects.try_get(ctx.source) else {
-                return;
+                return Ok(());
             };
             if source.card_def != source_contract.card_def
                 || source.owner != source_contract.owner
@@ -26684,21 +26761,21 @@ fn execute_in_departure_scope_v1(
                 || source.zone != Zone::Battlefield
                 || crate::copy_entry_v1::cannot_transform_in_place(state, ctx.source)
             {
-                return;
+                return Ok(());
             }
             let def = &crate::card_def::CARD_DEFS[source.card_def as usize];
             // CR 701.27f: an earlier activation may already have transformed
             // this Incubator since the current activation entered the stack.
             #[cfg(feature = "standard-magezero-fixtures")]
             if def.name == "Incubator Token" && source.v4.face_index == 1 {
-                return;
+                return Ok(());
             }
             if source.v4.face_index != 0 || def.transform_face.is_none() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             event::propose_and_commit(
                 state,
@@ -26711,7 +26788,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             // Eternal entry observers must see X counters as part of entering.
             if crate::doubling_season_v48::requires_successor(state)
@@ -26725,7 +26802,7 @@ fn execute_in_departure_scope_v1(
                     });
                 }
                 event::propose_and_commit(state, proposal);
-                return;
+                return Ok(());
             }
             event::propose_and_commit(
                 state,
@@ -26736,7 +26813,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             state.objects.get_mut(ctx.source).counters.plus1_plus1 = i32::from(amount);
             event::log_plus_one_counters_added(
@@ -26752,7 +26829,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let target = ctx.resolve_object(*target);
             if state.objects.get(ctx.source).zone != Zone::Stack
@@ -26764,7 +26841,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             if crate::doubling_season_v48::requires_successor(state)
                 || cfg!(feature = "eternal-fixtures")
@@ -26780,7 +26857,7 @@ fn execute_in_departure_scope_v1(
                     });
                 }
                 event::propose_and_commit(state, proposal);
-                return;
+                return Ok(());
             }
             event::propose_and_commit(
                 state,
@@ -26791,7 +26868,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             state.objects.get_mut(ctx.source).counters.plus1_plus1 = i32::from(amount);
             event::log_plus_one_counters_added(
@@ -26820,14 +26897,14 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let Some(last_known_power) = reference.power_lki else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let Some(definition) = crate::card_def::CARD_DEFS.get(reference.card_def as usize)
             else {
@@ -26835,14 +26912,14 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             if !definition.has_type(CardType::Creature) {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             let live = state.objects.try_get(reference.object);
             let amount = match live {
@@ -26872,7 +26949,7 @@ fn execute_in_departure_scope_v1(
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                         ctx.source,
                     ));
-                    return;
+                    return Ok(());
                 }
             };
             if amount > 0 {
@@ -26889,7 +26966,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             if take_initiative(state, player, source).is_err() {
                 state.engine.halted = Some((
@@ -26904,7 +26981,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             source.controller = ctx.controller;
             #[cfg(feature = "eternal-fixtures")]
@@ -26936,7 +27013,7 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             let count = i32::from(*count);
             if event::add_plus_one_counters(state, object, ctx.controller, count).is_err() {
@@ -26956,14 +27033,14 @@ fn execute_in_departure_scope_v1(
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             }
             let Ok(expires_at_turn) = until_players_next_turn_expiry(state, ctx.controller) else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let goads = &mut state.objects.get_mut(object).v4.goaded_by;
             if let Some(existing) = goads
@@ -27026,6 +27103,7 @@ fn execute_in_departure_scope_v1(
             panic!("color-choice effects must use the resumable interpreter")
         }
     }
+    Ok(())
 }
 
 /// Shared trigger-time and resolution-time threshold predicate. Tokens and
@@ -30596,7 +30674,8 @@ pub(crate) fn execute_owned_native_row_v1(
         return Err("native execution frame lost its enclosing event owner".into());
     }
     let proof = NativeExecutionProofV1 { owner: &owner, ctx };
-    execute_with_native_row_v1(program, ctx, state, Some(&proof));
+    // The native row owner handles refusals separately, then checks the latch.
+    execute_with_native_row_v1(program, ctx, state, Some(&proof)).defer_crossing_v1();
     Ok(())
 }
 
@@ -30627,11 +30706,10 @@ fn execute_native_child_v1(
     crate::step_bound_v1::crossed_v1(state)?;
     if let Some(owner) = native_row {
         let proof = NativeExecutionProofV1 { owner, ctx };
-        execute_with_native_row_v1(op, ctx, state, Some(&proof));
+        execute_with_native_row_v1(op, ctx, state, Some(&proof))
     } else {
-        execute(op, ctx, state);
+        try_execute_v1(op, ctx, state)
     }
-    crate::step_bound_v1::crossed_v1(state)
 }
 
 // Published occurrence, not a caller-editable root/kind, selects this family.
