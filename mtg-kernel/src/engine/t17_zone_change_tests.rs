@@ -233,11 +233,7 @@ fn pest_infestation_batch_stops_on_sol_ring_receipt() {
     assert_ne!(infestation, ObjectId(0));
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 4;
-    begin_cast(&mut state, PlayerId::P0, infestation);
-    apply_pending_cast_effect_option(&mut state, 2).unwrap();
-    apply_choose_target(&mut state, Target::Object(ring)).unwrap();
-    apply_choose_target(&mut state, Target::Object(ruby)).unwrap();
-    finalize_cast(&mut state, Vec::new()).unwrap();
+    cast_pest_infestation(&mut state, infestation, &[ring, ruby]);
     for _ in 0..2 {
         issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
@@ -398,6 +394,41 @@ fn pest_infestation_stops_at_innocence_departure_before_tokens() {
     });
 }
 
+/// Casts Pest Infestation through the driver with `targets` chosen in order
+/// and the largest offered X, and returns with the spell on the stack.
+fn cast_pest_infestation(state: &mut GameState, spell: ObjectId, targets: &[ObjectId]) {
+    issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+    let mut picked = 0;
+    for _ in 0..16 {
+        if state.engine.pending_cast.is_none() {
+            assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
+            return;
+        }
+        let decision = advance_until_decision(state);
+        let action = match &decision {
+            Decision::ChooseTargets { legal_targets, .. } if picked < targets.len() => {
+                let target = Target::Object(targets[picked]);
+                assert!(legal_targets.contains(&target), "{decision:?}");
+                picked += 1;
+                Action::ChooseTarget(target)
+            }
+            Decision::ChooseTargets {
+                can_finish: true, ..
+            } => Action::FinishEffectSelection,
+            Decision::ChooseEffectOption {
+                source,
+                option_count,
+                ..
+            } if *source == spell => Action::ChooseEffectOption(option_count - 1),
+            _ => panic!(
+                "unexpected decision casting Pest Infestation after {picked} targets: {decision:?}"
+            ),
+        };
+        step(state, action).unwrap();
+    }
+    panic!("Pest Infestation's cast did not finish");
+}
+
 fn assert_pest_boundary(
     mut state: GameState,
     object: ObjectId,
@@ -407,10 +438,7 @@ fn assert_pest_boundary(
     assert_ne!(pest, ObjectId(0));
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
-    begin_cast(&mut state, PlayerId::P0, pest);
-    apply_pending_cast_effect_option(&mut state, 1).unwrap();
-    apply_choose_target(&mut state, Target::Object(object)).unwrap();
-    finalize_cast(&mut state, Vec::new()).unwrap();
+    cast_pest_infestation(&mut state, pest, &[object]);
     let pest_token = card_def::card_id_by_name("Pest Token").unwrap();
     let tokens = |state: &GameState| {
         state

@@ -251,11 +251,26 @@ fn animate_dead_publication_stops_before_placing_waiting_triggers() {
     assert_eq!(state.stack.last().map(|item| item.source), Some(animate));
     resolve_top_of_stack(&mut state);
     collect_and_queue_triggers(&mut state);
-    assert!(state
-        .engine
-        .pending_triggers
-        .iter()
-        .any(|trigger| trigger.source == animate));
+    assert!(
+        state
+            .engine
+            .pending_triggers
+            .iter()
+            .any(|trigger| trigger.source == animate),
+        "pending triggers {:?}; stack {:?}; the corpse is in {:?}",
+        state
+            .engine
+            .pending_triggers
+            .iter()
+            .map(|trigger| trigger.source)
+            .collect::<Vec<_>>(),
+        state
+            .stack
+            .iter()
+            .map(|item| item.source)
+            .collect::<Vec<_>>(),
+        state.objects.get(corpse).zone
+    );
     state.engine.priority_passes = [true, false];
 
     let ((below, _), (crossed, halt)) =

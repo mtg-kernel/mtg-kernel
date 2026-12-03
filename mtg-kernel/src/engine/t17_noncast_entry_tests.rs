@@ -131,13 +131,16 @@ impl CopyMenu {
         assert_eq!((at, first_crossed), (STEP_BOUND_V1 + 1, true));
         for state in [&below, &crossed] {
             assert_eq!(steps_since_decision_v1(state), STEP_BOUND_V1 + 1);
+            // The crossing returns inside the producer's resolving-source
+            // scope, which is not restored after it (8cb74946b; the driver
+            // already settled the halt with that source).
             assert_eq!(
                 state
                     .engine
                     .event_history
                     .step_budget_v1()
                     .staged_effect_source,
-                None
+                Some(self.producer)
             );
             assert_eq!(
                 state.engine.halted,

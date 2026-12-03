@@ -25,17 +25,29 @@ fn cast(state: &mut GameState, spell: ObjectId, color: ManaColor, generic: u8) {
 }
 
 fn answer_jace_choice(state: &mut GameState, choose_jace: bool) {
-    let pending = state
-        .engine
-        .pending_effect
-        .as_ref()
-        .expect("draw is suspended");
+    let Some(pending) = state.engine.pending_effect.as_ref() else {
+        panic!(
+            "draw is suspended: stack {:?}, last events {:?}",
+            state
+                .stack
+                .iter()
+                .map(|item| item.source)
+                .collect::<Vec<_>>(),
+            state
+                .engine
+                .event_history
+                .range_v2(state.engine.event_history.len().saturating_sub(4)..)
+        );
+    };
     let Some(PendingEffectChoice::SelectTargets {
         purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
         ..
     }) = pending.choice.as_ref()
     else {
-        panic!("draw is waiting for its replacement choice");
+        panic!(
+            "draw is waiting for its replacement choice: {:?}",
+            pending.choice
+        );
     };
     assert!(matches!(
         choice.kind,

@@ -163,8 +163,12 @@ impl FlashOverBrainstorm {
                 Decision::ChooseEffectTargets { source, .. } if source == self.metamorph => {
                     // Flash left the stack to resolve; the Brainstorm stays.
                     assert_eq!(
-                        self.state.stack.as_slice(),
-                        std::slice::from_ref(&self.underneath)
+                        self.state
+                            .stack
+                            .iter()
+                            .map(|item| (item.source, item.v4.stack_item_id))
+                            .collect::<Vec<_>>(),
+                        vec![(self.underneath.source, self.underneath.v4.stack_item_id)]
                     );
                     return;
                 }
@@ -240,17 +244,23 @@ fn flash_metamorph_prepared_copy_crossing_names_flash_not_the_brainstorm_below()
     for state in [&below, &crossed] {
         assert_eq!(steps_since_decision_v1(state), STEP_BOUND_V1 + 1);
         assert_eq!(state.engine.halted, halted_at(menu.flash));
+        // The crossing returns inside Flash's resolving-source scope, which
+        // is not restored after it (the halt already names Flash).
         assert_eq!(
             state
                 .engine
                 .event_history
                 .step_budget_v1()
                 .staged_effect_source,
-            None
+            Some(menu.flash)
         );
         assert_eq!(
-            state.stack.as_slice(),
-            std::slice::from_ref(&menu.underneath)
+            state
+                .stack
+                .iter()
+                .map(|item| (item.source, item.v4.stack_item_id))
+                .collect::<Vec<_>>(),
+            vec![(menu.underneath.source, menu.underneath.v4.stack_item_id)]
         );
         assert_eq!(state.objects.get(brainstorm).zone, Zone::Stack);
     }
@@ -351,25 +361,49 @@ fn ordered_graveyard_replay_crossing_names_the_held_source_in_memory_and_restore
         }
         assert!(fits.engine.graveyard_order_v1.is_empty());
 
-        // The replay's first receipt past the suspended history (the
-        // validation replay's world is discarded, so it is the answer's).
-        let ((_, continued), (mut crossed, stopped)) = around_receipt(origin, answer, |_| true);
-        continued.unwrap();
-        stopped.unwrap();
-        assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
-        assert_eq!(crossed.engine.halted, halted_at(held));
-        assert_eq!(
-            advance_until_decision(&mut crossed),
-            Decision::Halted {
-                mechanic: UnsupportedMechanic::StepBoundExceeded,
-                source: held,
-            }
-        );
-        halts.push((
-            crossed.engine.halted,
-            crossed.engine.event_history.len(),
-            crossed.engine.event_history.last().cloned(),
-        ));
+        // The answer's replay rebuilds the batch's receipts in the chosen
+        // order rather than appending past the suspended history, so every
+        // charge of the answer is made the crossing in turn: each names the
+        // held source, with nothing charged after it.
+        let mut pilot = origin.clone();
+        start_at(&mut pilot, 0);
+        answer(&mut pilot).unwrap();
+        let cost = steps_since_decision_v1(&pilot);
+        assert!(cost >= 1);
+        let mut origin_halts = Vec::new();
+        for remaining in 0..cost {
+            let mut crossed = origin.clone();
+            start_at(&mut crossed, STEP_BOUND_V1 - remaining);
+            late_charges_v1::take();
+            let stopped = answer(&mut crossed);
+            let late = late_charges_v1::take();
+            assert!(late.is_empty(), "crossing {remaining}: {late:?}");
+            assert_eq!(
+                steps_since_decision_v1(&crossed),
+                STEP_BOUND_V1 + 1,
+                "crossing {remaining}: {stopped:?}"
+            );
+            assert_eq!(
+                crossed.engine.halted,
+                halted_at(held),
+                "crossing {remaining}: {stopped:?}"
+            );
+            let events = crossed.engine.event_history.len();
+            assert_eq!(
+                advance_until_decision(&mut crossed),
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    source: held,
+                }
+            );
+            assert_eq!(crossed.engine.event_history.len(), events);
+            origin_halts.push((
+                crossed.engine.halted,
+                events,
+                crossed.engine.event_history.last().cloned(),
+            ));
+        }
+        halts.push(origin_halts);
     }
     assert_eq!(halts[0], halts[1]);
 }

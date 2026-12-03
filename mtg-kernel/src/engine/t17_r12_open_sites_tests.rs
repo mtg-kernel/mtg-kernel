@@ -148,21 +148,15 @@ fn bombardment_crime_marker_crossing_ends_the_activation() {
     let mut state = world();
     let bombardment = put(&mut state, P0, "Goblin Bombardment", Zone::Battlefield);
     let fodder = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
-    issue_and_step_for_test(&mut state, Action::ActivateAbility(bombardment, 0)).unwrap();
-    // Answer the activation's choices; keep the world before the last one.
+    // Answer the activation's choices through the driver; keep the world
+    // before the answer that puts the ability on the stack.
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let mut action = Action::ActivateAbility(bombardment, 0);
     let mut last = None;
     for _ in 0..8 {
-        let action = match advance_until_decision(&mut state) {
-            Decision::ChooseTargets { legal_targets, .. } => {
-                assert!(legal_targets.contains(&Target::Player(P1)));
-                Action::ChooseTarget(Target::Player(P1))
-            }
-            Decision::ChooseCostTargets { candidates, .. } => {
-                assert!(candidates.contains(&fodder), "{candidates:?}");
-                Action::ChooseCostTarget(fodder)
-            }
-            other => panic!("unexpected decision activating Goblin Bombardment: {other:?}"),
-        };
         let before = state.clone();
         step(&mut state, action.clone()).unwrap();
         if state
@@ -173,7 +167,29 @@ fn bombardment_crime_marker_crossing_ends_the_activation() {
             last = Some((before, action));
             break;
         }
+        action = match advance_until_decision(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Player(P1)));
+                Action::ChooseTarget(Target::Player(P1))
+            }
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&fodder), "{candidates:?}");
+                Action::ChooseCostTarget(fodder)
+            }
+            other => panic!(
+                "unexpected decision activating Goblin Bombardment: {other:?}; stack {:?}",
+                state.stack
+            ),
+        };
     }
+    assert!(
+        state
+            .stack
+            .last()
+            .is_some_and(|item| item.targets.contains(&Target::Player(P1))),
+        "the ability targets the opponent: {:?}",
+        state.stack.last()
+    );
     let (before, action) = last.expect("the activation reached the stack");
     let crime = |event: &CommittedEvent| matches!(event, CommittedEvent::CrimeCommitted { player, .. } if *player == P0);
     let ((fit, done), (crossed, stopped)) = at_bound(

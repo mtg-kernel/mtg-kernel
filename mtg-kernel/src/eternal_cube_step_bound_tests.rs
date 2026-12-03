@@ -1025,21 +1025,39 @@ fn paid_pest_infestation_stops_during_the_two_target_batch() {
     let spell = put(&mut state, P0, "Pest Infestation", Zone::Hand);
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 4;
+    // Targets come before X ("up to X" needs a payable X); then the
+    // largest offered X.
     engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
-    engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(2)).unwrap();
-    for card in [first, second] {
-        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(card)))
-            .unwrap();
-    }
-    if matches!(
-        engine::advance_until_decision(&mut state),
-        Decision::ChooseTargets {
-            can_finish: true,
-            ..
+    let targets = [first, second];
+    let mut picked = 0;
+    for _ in 0..16 {
+        if state.engine.pending_cast.is_none() {
+            break;
         }
-    ) {
-        engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
+        let decision = engine::advance_until_decision(&mut state);
+        let action = match &decision {
+            Decision::ChooseTargets { legal_targets, .. } if picked < targets.len() => {
+                let target = Target::Object(targets[picked]);
+                assert!(legal_targets.contains(&target), "{decision:?}");
+                picked += 1;
+                Action::ChooseTarget(target)
+            }
+            Decision::ChooseTargets {
+                can_finish: true, ..
+            } => Action::FinishEffectSelection,
+            Decision::ChooseEffectOption {
+                source,
+                option_count,
+                ..
+            } if *source == spell => Action::ChooseEffectOption(option_count - 1),
+            _ => panic!(
+                "unexpected decision casting Pest Infestation after {picked} targets: {decision:?}"
+            ),
+        };
+        engine::step(&mut state, action).unwrap();
     }
+    assert!(state.engine.pending_cast.is_none());
+    assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
     let (fit, _, stopped) = paid_boundary(
         state,
         spell,

@@ -1578,7 +1578,15 @@ pub(crate) mod receipt_tests_v1 {
         let mut pilot = origin.clone();
         start_at(&mut pilot, 0);
         run(&mut pilot);
-        let expected = find(&pilot).expect("fixture commits the selected receipt");
+        let expected = find(&pilot).unwrap_or_else(|| {
+            panic!(
+                "fixture commits the selected receipt; the pilot committed {:?}",
+                pilot
+                    .engine
+                    .event_history
+                    .range_v2(history_start..pilot.engine.event_history.len())
+            )
+        });
         let cost = steps_since_decision_v1(&pilot);
         assert!((1..=128).contains(&cost), "fixture cost: {cost}");
 
