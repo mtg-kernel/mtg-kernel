@@ -849,9 +849,11 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
     // Independently of the source-selection code: the latched source is an
     // item of the crossing row's own operation (its suspended effect, a
     // stack item or a waiting trigger, in the operation's recorded input or
-    // output world), or a permanent the operation tapped (a mana ability's
-    // land: a crossing in its activation names it), not an object foreign to
-    // it.
+    // output world), a permanent the operation tapped (a mana ability's land:
+    // a crossing in its activation names it), or no object (`ObjectId(0)`,
+    // which a crossing outside any object's work names, as a replay does
+    // before its operation's item exists), never a nonzero object foreign to
+    // the operation. Which case held is printed.
     let CommittedEvent::DrakeJournalV1 { record } = &warm.engine.event_history[crossing as usize]
     else {
         panic!("the crossing row is a Drake journal row");
@@ -890,10 +892,17 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
         (seen(&**original), seen(&**output)),
         (Some((Zone::Battlefield, false)), Some((Zone::Battlefield, true)))
     );
+    let no_object = source == crate::ids::ObjectId(0);
+    eprintln!(
+        "recovery_crossing_source_v1 source={source:?} item={} tapped={tapped_by_it} \
+         no_object={no_object} operation={operation:?}",
+        operation.contains(&source)
+    );
     assert!(
-        operation.contains(&source) || tapped_by_it,
-        "{source:?} is no item of the crossing row's operation ({operation:?}) and no \
-         permanent it tapped: (zone, tapped) before {:?}, after {:?}",
+        operation.contains(&source) || tapped_by_it || no_object,
+        "{source:?} is no item of the crossing row's operation ({operation:?}), no \
+         permanent it tapped and not the no-object source: (zone, tapped) before {:?}, \
+         after {:?}",
         seen(&**original),
         seen(&**output)
     );
