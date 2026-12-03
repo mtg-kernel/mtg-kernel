@@ -471,7 +471,7 @@ mod printed {
                     1
                 )
                 .is_err());
-                assert!(engine::issue_and_step_for_test(&mut corrupted, Action::Pass).is_err());
+                assert!(engine::step(&mut corrupted, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&corrupted).unwrap(), before);
                 let session = FastActorSessionV1::from_authority_v17_fixture_state(corrupted);
                 assert!(matches!(
@@ -607,7 +607,7 @@ mod printed {
                     1
                 )
                 .is_err());
-                assert!(engine::issue_and_step_for_test(&mut probe, Action::Pass).is_err());
+                assert!(engine::step(&mut probe, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&probe).unwrap(), before);
             }
         }
@@ -640,7 +640,7 @@ mod printed {
                 1
             )
             .is_err());
-            assert!(engine::issue_and_step_for_test(&mut replayed, Action::Pass).is_err());
+            assert!(engine::step(&mut replayed, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&replayed).unwrap(), before);
         }
     }

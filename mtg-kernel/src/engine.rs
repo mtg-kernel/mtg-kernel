@@ -32229,14 +32229,20 @@ pub fn step(state: &mut GameState, action: Action) -> Result<(), String> {
 /// the checks [`step`] makes before any reissue: the world's own checks, then
 /// an inconsistent pending cast or Miracle offer. A world they refuse keeps
 /// that exact refusal, untouched. Otherwise the driver issues its decision
-/// (`advance_until_decision`). A terminal admits no answer, as no driver
-/// caller answers one: the answer is refused with a refusal that names the
-/// terminal, and [`step`] is not called. A halt leaves the world as it was
-/// (round 9's refusal checks compare it byte for byte; the integration
-/// helper keeps the halt on the world instead), and the end of the game
-/// stays on it. Otherwise the world keeps what the driver left, and [`step`]
-/// admits the answer only if the issued decision offers it. `step` itself
-/// refuses a bare answer.
+/// (`advance_until_decision`) on a copy. A terminal admits no answer, as no
+/// driver caller answers one: the answer is refused with a refusal that
+/// names the terminal, and [`step`] is not called. A halt leaves the world
+/// as it was (round 9's refusal checks compare it byte for byte; the
+/// integration helper keeps the halt on the world instead), and the end of
+/// the game stays on it. Otherwise [`step`] answers on the issued copy and
+/// admits the answer only if the issued decision offers it. An answer it
+/// carries out keeps the driver's work and its own. A refused answer that
+/// left the issued copy exactly as the driver issued it (its charges and
+/// its open decision are transient) leaves the world as the test handed it
+/// in: the driver's issuance belongs to this helper, not to the answer, so
+/// a refusal check compares the world the test built. A refusal that changed
+/// the issued copy keeps that change, so the caller's comparison shows it.
+/// `step` itself refuses a bare answer.
 #[cfg(test)]
 pub(crate) fn issue_and_step_for_test(state: &mut GameState, action: Action) -> Result<(), String> {
     use crate::step_bound_v1::{IssuanceV1, IssuedWorldV1};
@@ -32252,37 +32258,43 @@ pub(crate) fn issue_and_step_for_test(state: &mut GameState, action: Action) -> 
             "the driver returned a terminal, which admits no answer: {terminal:?}"
         ));
     }
-    if current.is_none() {
-        validate_step_world_v1(state)?;
-        if let Some(pending) = &state.engine.pending_cast {
-            validate_pending_cast(state, pending)?;
-        }
-        #[cfg(feature = "eternal-fixtures")]
-        validate_pending_miracle_answer_v1(state, &action)?;
-        // A world already past its work bound halts at once: refused, and
-        // left as it is, before any copy of it is made.
-        if crate::step_bound_v1::work_exceeded_v1(state) {
-            return Err(
-                "the driver returned a terminal, which admits no answer: Halted { mechanic: \
-                 StepBoundExceeded } (the world's work bound is already exceeded)"
-                    .into(),
-            );
-        }
-        let mut advanced = state.clone();
-        let decision = advance_until_decision(&mut advanced);
-        if !matches!(decision, Decision::Halted { .. }) {
-            *state = advanced;
-        }
-        if matches!(
-            decision,
-            Decision::Halted { .. } | Decision::GameOver { .. }
-        ) {
-            return Err(format!(
-                "the driver returned a terminal, which admits no answer: {decision:?}"
-            ));
-        }
+    if current.is_some() {
+        return step(state, action);
     }
-    step(state, action)
+    validate_step_world_v1(state)?;
+    if let Some(pending) = &state.engine.pending_cast {
+        validate_pending_cast(state, pending)?;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    validate_pending_miracle_answer_v1(state, &action)?;
+    // A world already past its work bound halts at once: refused, and left
+    // as it is, before any copy of it is made.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Err(
+            "the driver returned a terminal, which admits no answer: Halted { mechanic: \
+             StepBoundExceeded } (the world's work bound is already exceeded)"
+                .into(),
+        );
+    }
+    let mut issued = state.clone();
+    let decision = advance_until_decision(&mut issued);
+    if matches!(
+        decision,
+        Decision::Halted { .. } | Decision::GameOver { .. }
+    ) {
+        if matches!(decision, Decision::GameOver { .. }) {
+            *state = issued;
+        }
+        return Err(format!(
+            "the driver returned a terminal, which admits no answer: {decision:?}"
+        ));
+    }
+    let mut answered = issued.clone();
+    let result = step(&mut answered, action);
+    if result.is_ok() || answered != issued {
+        *state = answered;
+    }
+    result
 }
 
 /// Issues the decision a world built in place already stands at, for a

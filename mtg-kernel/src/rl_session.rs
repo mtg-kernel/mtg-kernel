@@ -9717,9 +9717,17 @@ impl FastActorSessionV1 {
                 .take()
                 .ok_or("sampled full-pool root absent")?;
             if let Some(revealed_discard) = &root.revealed_discard {
-                current.origin_decision = PolicyDecisionV5::Surface(SurfaceDecision::Decision(
-                    revealed_discard.rebind(&mut sampled.state)?,
-                ));
+                let rebound = revealed_discard.rebind(&mut sampled.state)?;
+                // The sample is not advanced again, so its rebound menu is
+                // the offer on record for it: an answer names a card of the
+                // sampled hand, which the live hand's menu does not offer.
+                crate::step_bound_v1::record_issued_v1(
+                    &mut sampled.state,
+                    rebound.clone(),
+                    crate::step_bound_v1::IssuerV1::Sampled,
+                );
+                current.origin_decision =
+                    PolicyDecisionV5::Surface(SurfaceDecision::Decision(rebound));
             }
             kaito_v75::prepare_current(&sampled, &mut current)
                 .map_err(|e| format!("sampled full-pool binding: {e:?}"))?;

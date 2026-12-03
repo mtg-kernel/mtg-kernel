@@ -12251,8 +12251,10 @@ pub(crate) mod ravenous_amulet_paid_future_tests {
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
             engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(amulet, 0))
                 .unwrap();
-            engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(spare)).unwrap();
+            // `spare` is the only creature left to sacrifice: the driver makes
+            // that forced pick itself and offers no cost choice.
             paid_priority(&mut state, actor);
+            assert_eq!(state.objects.get(spare).zone, Zone::Graveyard);
             let response_source = AbilitySourceContractV4::capture(&state, amulet);
             let mut response = crate::effect::ExecCtx::no_targets(amulet, actor);
             response.ability_source_contract = Some(response_source);

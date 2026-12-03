@@ -243,6 +243,11 @@ pub(crate) enum IssuerV1 {
     /// that replaces the issued one (a sampled search world).
     #[cfg_attr(not(feature = "limited-fdn-fixtures"), allow(dead_code))]
     Replayed,
+    /// A sampled search world's root, rebound in place without a fresh
+    /// advance (a repeated advance can append enclosing-operation rows):
+    /// the rebound revealed-discard menu of the sampled hand.
+    #[cfg_attr(not(feature = "limited-fdn-fixtures"), allow(dead_code))]
+    Sampled,
 }
 
 /// The exact decision the next answer must be a member of, its issuer, and
