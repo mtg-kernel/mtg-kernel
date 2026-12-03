@@ -115,10 +115,10 @@ fn on_top(state: &mut GameState, source: ObjectId, kind: StackItemKind, target: 
 fn on_top_where(state: &mut GameState, target: Option<Target>, pick: impl Fn(&StackItem) -> bool) {
     drive(state, target, |scene, decision| {
         matches!(decision, Decision::CastSpellOrPass { .. })
-            && scene.stack.last().is_some_and(|item| pick(item))
+            && scene.stack.last().is_some_and(&pick)
     });
     pass_both(state);
-    assert!(state.stack.last().is_some_and(|item| pick(item)));
+    assert!(state.stack.last().is_some_and(pick));
 }
 
 /// Drives until `source` offers its resolution-time selection, which it
@@ -230,14 +230,11 @@ fn at_move_bound<T: std::fmt::Debug + PartialEq>(
     let history = &crossed.engine.event_history;
     match commit {
         Commit::Published => assert!(
-            history.last().is_some_and(|event| is_move(event)),
+            history.last().is_some_and(&is_move),
             "the receipt is not the last event: {stopped:?}"
         ),
         Commit::Staged => assert!(
-            !history
-                .range_v2(start..history.len())
-                .iter()
-                .any(|event| is_move(event)),
+            !history.range_v2(start..history.len()).iter().any(is_move),
             "the crossed transaction published its receipt: {stopped:?}"
         ),
     }
@@ -419,7 +416,7 @@ fn resumed_choice_expressive_iteration_hand_crossing_stops_before_the_bottom_cho
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     issue_and_step_for_test(&mut state, Action::CastSpell(iteration)).unwrap();
     let offered = |_: &GameState, decision: &Decision| matches!(decision, Decision::ChooseEffectTargets { source, .. } if *source == iteration);
-    let Decision::ChooseEffectTargets { legal_targets, .. } = drive(&mut state, None, &offered)
+    let Decision::ChooseEffectTargets { legal_targets, .. } = drive(&mut state, None, offered)
     else {
         unreachable!()
     };
@@ -621,7 +618,7 @@ fn special_action_plot_every_crossing_stops_before_the_priority_writes() {
 
 fn mana(state: &mut GameState, colors: &[(ManaColor, u8)]) {
     for &(color, amount) in colors {
-        state.players[0].mana_pool[color.pool_index()] = amount.into();
+        state.players[0].mana_pool[color.pool_index()] = amount;
     }
 }
 
