@@ -200,7 +200,10 @@ pub(crate) fn acquire_counter(
 ) -> Result<Option<ResolutionOwnerV1>, String> {
     acquire_live(state, item, false)
 }
-pub(crate) fn record_countered(state: &mut GameState, owner: Option<ResolutionOwnerV1>) -> ChargeV1 {
+pub(crate) fn record_countered(
+    state: &mut GameState,
+    owner: Option<ResolutionOwnerV1>,
+) -> ChargeV1 {
     crossed_v1(state)?;
     if let Some(owner) = owner {
         state

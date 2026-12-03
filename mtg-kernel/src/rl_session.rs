@@ -6650,26 +6650,33 @@ impl RlEpisodeSessionV1 {
             starting_player,
         )
         .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error.to_string()))?;
-        if foundations_combat {
-            crate::combat_damage_v1::enable_foundations_combat_v1(&mut state)
-                .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
-        }
-        if london_mulligans {
-            crate::london_mulligan_v1::enable_london_mulligans_v1(&mut state)
-                .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
-        }
-        if public_shroud {
-            crate::rl::enable_public_shroud_v1(&mut state);
-        }
-        // Companions join exile after the opening deal is bound, which
-        // requires an empty exile.
-        if companions.iter().any(Option::is_some) {
-            crate::eternal_lurrus_v1::add_companions(&mut state, companions);
-        }
-        // None preserves legacy best-of-one snapshots and hashes. An explicit
-        // profile stays public even with empty or subsequently depleted lists.
-        if let Some(cards) = outside_the_game {
-            crate::eternal_outside_game_v1::set_outside_the_game(&mut state, cards);
+        // An opening deal that crossed the work bound stops at the crossing,
+        // which keeps its terminal and source: none of the setup below
+        // writes to that world, and the session's first advance returns the
+        // terminal.
+        if !crate::step_bound_v1::work_exceeded_v1(&state) {
+            if foundations_combat {
+                crate::combat_damage_v1::enable_foundations_combat_v1(&mut state)
+                    .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
+            }
+            if london_mulligans {
+                crate::london_mulligan_v1::enable_london_mulligans_v1(&mut state)
+                    .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
+            }
+            if public_shroud {
+                crate::rl::enable_public_shroud_v1(&mut state);
+            }
+            // Companions join exile after the opening deal is bound, which
+            // requires an empty exile.
+            if companions.iter().any(Option::is_some) {
+                crate::eternal_lurrus_v1::add_companions(&mut state, companions);
+            }
+            // None preserves legacy best-of-one snapshots and hashes. An
+            // explicit profile stays public even with empty or subsequently
+            // depleted lists.
+            if let Some(cards) = outside_the_game {
+                crate::eternal_outside_game_v1::set_outside_the_game(&mut state, cards);
+            }
         }
         let deck_hashes = card_ids
             .map(|cards| fnv1a64(&serde_json::to_vec(cards).expect("card-id arrays serialize")));

@@ -8,11 +8,11 @@ use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Target, Zone,
 };
-use crate::step_bound_v1::{crossed_v1, ChargeV1};
-#[cfg(feature = "eternal-fixtures")]
-use crate::step_bound_v1::StopV1;
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
+#[cfg(feature = "eternal-fixtures")]
+use crate::step_bound_v1::StopV1;
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -4258,16 +4258,22 @@ mod tests {
         use crate::step_bound_v1::receipt_tests_v1::around_receipt;
 
         let (state, entrant, donor) = offered_copy_state(PlayerId::P0, "Mind Stone");
-        let reanimate = state.stack.last().expect("Reanimate still resolving").source;
+        let reanimate = state
+            .stack
+            .last()
+            .expect("Reanimate still resolving")
+            .source;
         assert_ne!(reanimate, ObjectId(0));
         let life = state.players[0].life;
         crate::step_bound_v1::late_writes_v1::take();
         let ((below, _), (crossed, _)) = around_receipt(
             &state,
             |state| crate::engine::step(state, Action::ChooseEffectTarget(Target::Object(donor))),
-            |event| matches!(event, CommittedEvent::MeddlingMageEntryV1 { journal }
+            |event| {
+                matches!(event, CommittedEvent::MeddlingMageEntryV1 { journal }
                 if matches!(journal.as_ref(), JournalV1::NoncastCopyPrepared { copy }
-                    if copy.physical.source == entrant)),
+                    if copy.physical.source == entrant))
+            },
         );
         let entered = |state: &GameState| {
             state.engine.event_history.iter().any(|event| {
@@ -4278,8 +4284,16 @@ mod tests {
         assert!(entered(&below));
         assert!(!entered(&crossed));
         assert_eq!(crossed.players[0].life, life);
-        assert!(!crate::step_bound_v1::late_writes_v1::take().contains(&"Reanimate life-loss effect"));
-        assert_eq!(crossed.engine.halted, Some((crate::engine::UnsupportedMechanic::StepBoundExceeded, reanimate)));
+        assert!(
+            !crate::step_bound_v1::late_writes_v1::take().contains(&"Reanimate life-loss effect")
+        );
+        assert_eq!(
+            crossed.engine.halted,
+            Some((
+                crate::engine::UnsupportedMechanic::StepBoundExceeded,
+                reanimate
+            ))
+        );
     }
 
     #[test]

@@ -24591,24 +24591,31 @@ fn execute_in_departure_scope_v1(
             }
         }
         EffectOp::PutSourceOntoBattlefieldTappedAndAttacking => {
-            if crate::engine::put_ninjutsu_source_onto_battlefield_attacking(
+            match crate::engine::try_put_ninjutsu_source_onto_battlefield_attacking(
                 state,
                 ctx.source,
                 ctx.controller,
                 ctx.hidden_ability_source,
-            )
-            .is_err()
-            {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    ctx.source,
-                ));
-            }
-            if state.engine.combat.attackers.contains(&ctx.source) {
-                if let Some(target) =
-                    crate::standard_cards_v1::ninjutsu_target(state, ctx.stack_item_id)
-                {
-                    crate::attack_target_v1::inherit_ninjutsu_target(state, ctx.source, target);
+            ) {
+                Ok(()) => {
+                    if state.engine.combat.attackers.contains(&ctx.source) {
+                        if let Some(target) =
+                            crate::standard_cards_v1::ninjutsu_target(state, ctx.stack_item_id)
+                        {
+                            crate::attack_target_v1::inherit_ninjutsu_target(
+                                state, ctx.source, target,
+                            );
+                        }
+                    }
+                }
+                // A crossing returns before the combat scan; the caller
+                // settles it at this ability's source.
+                Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => return Err(crossed),
+                Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                    state.engine.halted = Some((
+                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        ctx.source,
+                    ));
                 }
             }
         }

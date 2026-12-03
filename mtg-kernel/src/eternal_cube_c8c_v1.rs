@@ -1550,7 +1550,8 @@ pub(crate) fn execute(op: &C8cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            if crate::standard_cards_v1::try_gain_control(state, artifact, ctx.controller).is_err() {
+            if crate::standard_cards_v1::try_gain_control(state, artifact, ctx.controller).is_err()
+            {
                 return;
             }
             // CR 301.5c / 701.3b / 702.151b / 702.16d: attach stolen Equipment

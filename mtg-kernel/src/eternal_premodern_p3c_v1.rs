@@ -139,7 +139,8 @@ pub(crate) fn execute(op: &P3cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if crate::engine::object_mana_value(state, creature) > ctx.x_value {
                 return;
             }
-            let Ok(()) = crate::standard_cards_v1::try_gain_control(state, creature, ctx.controller)
+            let Ok(()) =
+                crate::standard_cards_v1::try_gain_control(state, creature, ctx.controller)
             else {
                 return;
             };

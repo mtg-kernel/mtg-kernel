@@ -588,7 +588,8 @@ fn kept_opening_receipt_stops_before_choosing_phase() {
     use crate::step_bound_v1::receipt_tests_v1::around_receipt;
 
     let island = crate::card_def::card_id_by_name("Island").unwrap();
-    let mut state = GameState::new_from_libraries(&[island; 8], &[island; 8], crate::rl::card_name, 17);
+    let mut state =
+        GameState::new_from_libraries(&[island; 8], &[island; 8], crate::rl::card_name, 17);
     for _ in 0..7 {
         for player in [PlayerId::P0, PlayerId::P1] {
             event::try_propose_and_commit(&mut state, ProposedEvent::draw(player)).unwrap();
@@ -602,14 +603,31 @@ fn kept_opening_receipt_stops_before_choosing_phase() {
         )
         .unwrap();
     }
-    assert!(crate::london_mulligan_v1::drain_or_decide(&mut state).unwrap().is_none());
+    assert!(crate::london_mulligan_v1::drain_or_decide(&mut state)
+        .unwrap()
+        .is_none());
 
-    let ((below, menu), (crossed, stopped)) = around_receipt(&state, advance_until_decision_in_driver_v1, |event| {
-        matches!(event, CommittedEvent::EternalOpeningV1 { record: RecordV1::Kept(_) })
-    });
+    let ((below, menu), (crossed, stopped)) =
+        around_receipt(&state, advance_until_decision_in_driver_v1, |event| {
+            matches!(
+                event,
+                CommittedEvent::EternalOpeningV1 {
+                    record: RecordV1::Kept(_)
+                }
+            )
+        });
     assert!(matches!(menu, Decision::ChooseEternalOpeningV1 { .. }));
-    assert!(matches!(below.eternal_opening_v1.unwrap().phase, Phase::Choosing { .. }));
-    assert_eq!(stopped, Decision::Halted { mechanic: UnsupportedMechanic::StepBoundExceeded, source: ObjectId(0) });
+    assert!(matches!(
+        below.eternal_opening_v1.unwrap().phase,
+        Phase::Choosing { .. }
+    ));
+    assert_eq!(
+        stopped,
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: ObjectId(0)
+        }
+    );
     assert_eq!(crossed.eternal_opening_v1.unwrap().phase, Phase::London);
 }
 
@@ -713,7 +731,10 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
         });
     }
     if let Err(error) = validate(&scene) {
-        state.engine.event_history.set_step_budget_v1(scene.engine.event_history.step_budget_v1());
+        state
+            .engine
+            .event_history
+            .set_step_budget_v1(scene.engine.event_history.step_budget_v1());
         return Err(error);
     }
     *state = scene;

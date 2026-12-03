@@ -336,10 +336,12 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if first == second || first_controller == second_controller {
                 return;
             }
-            if crate::standard_cards_v1::try_gain_control(state, first, second_controller).is_err() {
+            if crate::standard_cards_v1::try_gain_control(state, first, second_controller).is_err()
+            {
                 return;
             }
-            let Ok(()) = crate::standard_cards_v1::try_gain_control(state, second, first_controller)
+            let Ok(()) =
+                crate::standard_cards_v1::try_gain_control(state, second, first_controller)
             else {
                 return;
             };

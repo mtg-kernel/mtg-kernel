@@ -814,6 +814,11 @@ impl Payment {
         for (group, picks) in &self.groups {
             let mut picks = picks.clone();
             ctx.pay(state, *group, &mut picks);
+            // A crossing in this group's moves ends the payment there: no
+            // capture, receipt or later group (the caller checks the latch).
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return receipts;
+            }
             if matches!(group, Group::OptionalSacrifice(_)) {
                 optional = Some(PaidCostRefV4::capture(state, picks[0]));
                 continue;

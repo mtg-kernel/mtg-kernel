@@ -975,7 +975,8 @@ pub(crate) fn execute(op: &P1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if crate::engine::effective_power(state, creature) > i32::from(counters) {
                 return;
             }
-            let Ok(()) = crate::standard_cards_v1::try_gain_control(state, creature, ctx.controller)
+            let Ok(()) =
+                crate::standard_cards_v1::try_gain_control(state, creature, ctx.controller)
             else {
                 return;
             };

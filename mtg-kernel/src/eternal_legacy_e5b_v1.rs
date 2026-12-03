@@ -2720,14 +2720,20 @@ fn ocelot_pride(ctx: &ExecCtx, state: &mut GameState) {
     if !gained_life_this_turn(state, controller) {
         return;
     }
-    crate::effect::execute(
+    // A crossing in the Cat's creation is settled at this ability's source
+    // there: no city's blessing check or copy after it.
+    if crate::effect::try_execute_v1(
         &EffectOp::CreateToken {
             token_def: token_id(CAT_TOKEN),
             controller: PlayerRef::Controller,
         },
         ctx,
         state,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     note_city_blessing(state);
     if !has_city_blessing(state, controller) {
         return;
@@ -2739,8 +2745,14 @@ fn ocelot_pride(ctx: &ExecCtx, state: &mut GameState) {
             live.v4.is_token && live.v4.entered_battlefield_this_turn
         })
         .collect::<Vec<_>>();
+    // The first copy that crosses ends the loop at this ability's source.
     for token in tokens {
-        crate::standard_cards_v1::create_token_copy(state, token, controller);
+        if let Err(crossed) =
+            crate::standard_cards_v1::try_create_token_copy(state, token, controller)
+        {
+            crossed.settle_at(state, ctx.source);
+            return;
+        }
     }
 }
 
