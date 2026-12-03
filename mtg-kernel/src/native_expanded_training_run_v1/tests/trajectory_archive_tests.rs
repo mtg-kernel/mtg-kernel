@@ -2181,7 +2181,9 @@ fn regeneration_deletes_only_its_own_scratch_files() {
 
 /// A deny ACE for the current user on a directory (Windows), so reading the
 /// metadata of anything under it fails (access denied), removed again when
-/// the guard drops.
+/// the guard drops. Some accounts are not stopped by it (the hosted CI
+/// runner's elevated account read the metadata anyway); there `new_v1`
+/// removes the ACE again and returns `None`, naming the reason.
 #[cfg(windows)]
 struct DeniedDirectoryV1 {
     directory: PathBuf,
@@ -2190,7 +2192,7 @@ struct DeniedDirectoryV1 {
 
 #[cfg(windows)]
 impl DeniedDirectoryV1 {
-    fn new_v1(directory: &Path) -> Self {
+    fn new_v1(directory: &Path) -> Option<Self> {
         let name = std::env::var("USERNAME").unwrap();
         let user = match std::env::var("USERDOMAIN") {
             Ok(domain) => format!("{domain}\\{name}"),
@@ -2206,11 +2208,22 @@ impl DeniedDirectoryV1 {
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
-        assert!(fs::metadata(directory.join("complete.json")).is_err());
-        Self {
+        let denied = Self {
             directory: directory.to_path_buf(),
             user,
+        };
+        if fs::metadata(directory.join("complete.json")).is_ok() {
+            eprintln!(
+                "real deny-ACE leg skipped: after `icacls /deny {}:(OI)(CI)(F)` on {}, the \
+                 metadata of complete.json is still readable, so this environment does not \
+                 enforce the ACE (an elevated or backup-privileged account); the ACE is removed \
+                 and the induced-fault leg covers the behaviour",
+                denied.user,
+                directory.display()
+            );
+            return None;
         }
+        Some(denied)
     }
 }
 
@@ -2252,20 +2265,23 @@ fn an_unreadable_receipt_is_an_error_not_an_absence() {
         );
     }
     assert!(!from_middle.output_directory.join("run.json").exists());
+    // An attribute may not sit on an `if` expression, so the block keeps it.
     #[cfg(windows)]
     {
-        let denied = DeniedDirectoryV1::new_v1(&later);
-        let continued = run_native_expanded_training_v1(&from_middle, None);
-        let verified = verify_trajectory_archive_v1(&directory);
-        drop(denied);
-        for (label, outcome) in [("continuation", continued), ("verification", verified)] {
-            let error = outcome.unwrap_err();
-            assert!(
-                error.contains("cannot read the metadata"),
-                "{label}: {error}"
-            );
+        if let Some(denied) = DeniedDirectoryV1::new_v1(&later) {
+            let continued = run_native_expanded_training_v1(&from_middle, None);
+            let verified = verify_trajectory_archive_v1(&directory);
+            drop(denied);
+            for (label, outcome) in [("continuation", continued), ("verification", verified)] {
+                let error = outcome.unwrap_err();
+                assert!(
+                    error.contains("cannot read the metadata"),
+                    "{label}: {error}"
+                );
+            }
+            assert!(!from_middle.output_directory.join("run.json").exists());
+            eprintln!("real deny-ACE leg ran: both refused the unreadable receipt directory");
         }
-        assert!(!from_middle.output_directory.join("run.json").exists());
     }
     verify_trajectory_archive_v1(&directory).unwrap();
 
