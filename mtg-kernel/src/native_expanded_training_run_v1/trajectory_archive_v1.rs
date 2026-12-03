@@ -132,25 +132,97 @@ fn is_sha256_hex_v1(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The run classes beyond the ordinary update that `config` uses, by name:
-/// EX1 (W5 runs within it), search targets, E, SQ1 and encoder-refusal
-/// voids. A non-default archive admits none of them
-/// (`TrajectoryArchiveV1::validate_v1`), and the audits accept exactly the
-/// runs it admits (`check_audited_run_classes_v1`).
+/// A run class beyond the ordinary update: its name, whether a plan uses it
+/// (read from the typed plan), and the members it records in a run's
+/// documents.
+struct RunClassV1 {
+    name: &'static str,
+    used: fn(&NativeExpandedTrainingRunV1) -> bool,
+    members: &'static [&'static str],
+}
+
+/// The run classes beyond the ordinary update, in one list: EX1 (W5 runs
+/// within it), search targets, E, SQ1 and encoder-refusal voids. A
+/// non-default archive admits none of them (`TrajectoryArchiveV1::validate_v1`),
+/// and the audits accept exactly the runs it admits: they refuse a plan that
+/// uses one (`check_audited_run_classes_v1`), and an iteration receipt,
+/// collection, update receipt or checkpoint that records any of its members
+/// (`check_no_run_class_member_v1`). The members are every one the writer
+/// records for the class in those documents: a collection's `ex1` and void
+/// records, an iteration receipt's teacher and void records, an update
+/// receipt's and a checkpoint's `e_supported`, `soft_q`, `search_targets`
+/// and `ex1`.
+const RUN_CLASSES_V1: [RunClassV1; 5] = [
+    RunClassV1 {
+        name: "EX1/W5",
+        used: |config| config.ex1.is_some(),
+        members: &["ex1"],
+    },
+    RunClassV1 {
+        name: "search targets",
+        used: |config| config.search_targets.is_some(),
+        members: &["search_targets"],
+    },
+    RunClassV1 {
+        name: "E",
+        used: |config| config.e_supported.is_some(),
+        members: &["e_supported"],
+    },
+    RunClassV1 {
+        name: "SQ1",
+        used: |config| config.soft_q.is_some(),
+        members: &["soft_q"],
+    },
+    RunClassV1 {
+        name: "encoder-refusal voids",
+        used: |config| config.encoder_refusal_voids.is_some(),
+        members: &[
+            "encoder_refusal_voids",
+            "encoder_refusal_void_summary",
+            "encoder_refusal_void_ledger",
+            "encoder_refusal_attempts",
+        ],
+    },
+];
+
+/// The run classes beyond the ordinary update that `config` uses, by name
+/// (`RUN_CLASSES_V1`).
 fn uncovered_run_classes_v1(config: &NativeExpandedTrainingRunV1) -> Vec<&'static str> {
-    [
-        (config.ex1.is_some(), "EX1/W5"),
-        (config.search_targets.is_some(), "search targets"),
-        (config.e_supported.is_some(), "E"),
-        (config.soft_q.is_some(), "SQ1"),
-        (
-            config.encoder_refusal_voids.is_some(),
-            "encoder-refusal voids",
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(used, name)| used.then_some(name))
-    .collect()
+    RUN_CLASSES_V1
+        .iter()
+        .filter(|class| (class.used)(config))
+        .map(|class| class.name)
+        .collect()
+}
+
+/// Refuses `what` if one of its member names `members` is a member of a run
+/// class beyond the ordinary update (`RUN_CLASSES_V1`), whatever its value:
+/// a run the audits accept records none.
+fn check_no_run_class_member_v1<'a>(
+    what: &str,
+    members: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    for member in members {
+        if let Some(class) = RUN_CLASSES_V1
+            .iter()
+            .find(|class| class.members.contains(&member))
+        {
+            return Err(format!(
+                "{what} records the {} run class (`{member}`), which a run the audits accept does \
+                 not use",
+                class.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The member names of the JSON object `document` (none for any other value).
+fn member_names_v1(document: &Value) -> impl Iterator<Item = &str> {
+    document
+        .as_object()
+        .into_iter()
+        .flat_map(|members| members.keys().map(String::as_str))
 }
 
 impl TrajectoryArchiveV1 {
@@ -1218,9 +1290,27 @@ struct AuditedStartV1 {
 /// readers under the audits' strict reads, so every file it reads (a fresh
 /// import's parameters, a converted import's base import and conversion
 /// record, a checkpoint) is read and checked on disk.
+///
+/// A start checkpoint must record no member of a run class beyond the
+/// ordinary update (`check_no_run_class_member_v1`), checked before the
+/// load: the writer refuses an ordinary update that continues such a
+/// checkpoint. Once the start has loaded, run.json must equal, whole, the
+/// plan the writer builds for its config and this start (`run_plan_v1`), as
+/// writer recovery requires on resume. The audits adopt no member of it: the
+/// build and executable pins it holds are the running build's, which
+/// `check_pinned_build_v1` has already required, and every other member
+/// follows from the config and the loaded start.
 fn audited_start_v1(run: &ArchivedRunV1) -> Result<AuditedStartV1, String> {
     let config = &run.config;
     let mut projection = config.validate_with_projection_v1()?;
+    if let Some(checkpoint) = &config.initial_source.checkpoint {
+        check_no_run_class_member_v1(
+            "the start checkpoint",
+            crate::expanded_deck_training_v1::checkpoint_member_names_v1(checkpoint)?
+                .iter()
+                .map(String::as_str),
+        )?;
+    }
     let loaded = load_initial_for_run_v1(
         &config.initial_source,
         config.training_math,
@@ -1237,6 +1327,17 @@ fn audited_start_v1(run: &ArchivedRunV1) -> Result<AuditedStartV1, String> {
     } else {
         (None, None)
     };
+    let plan = run_plan_v1(
+        config,
+        input_contract
+            .as_ref()
+            .map(|record| (&loaded.identity, record)),
+    )?;
+    check(
+        run.manifest == plan,
+        "the run plan differs from the one the writer builds for its config and start (writer \
+         recovery requires it whole)",
+    )?;
     config
         .trajectory_archive
         .start_chain_v1(&run.root, &loaded.identity)?;
@@ -1251,16 +1352,18 @@ fn audited_start_v1(run: &ArchivedRunV1) -> Result<AuditedStartV1, String> {
 /// Writer recovery's checks of the committed prefix `walked`
 /// (`run_native_expanded_training_observed_v1` on resume), run by the audits
 /// without writing anything, from the start they loaded and checked
-/// (`audited_start_v1`). The start's feature identity and a converted
-/// source's contract record are the plan's; every fixed opponent loads with
-/// the learner's contract; every committed collection passes the writer's
-/// validation (`validate_collection`, or `validate_pruned_collection_v1` for
-/// a pruned light iteration); every committed update passes `validate_update`
-/// under the run's settings, so its checkpoint loads and binds its
-/// trajectories and the plan's learning rate and value coefficient; and it
-/// outputs exactly its receipt's identity. A run the audits accept has no
-/// teacher packet, search target, EX1 step or void policy
-/// (`check_audited_run_classes_v1`), so there is none to validate. The loads
+/// (`audited_start_v1`, which also checks the whole plan): every fixed
+/// opponent loads with the learner's contract; every committed collection
+/// passes the writer's validation (`validate_collection`, or
+/// `validate_pruned_collection_v1` for a pruned light iteration); every
+/// committed update's output checkpoint records no member of a run class
+/// beyond the ordinary update (`check_no_run_class_member_v1`) and the
+/// update passes `validate_update` under the run's settings, so its
+/// checkpoint loads and binds its trajectories and the plan's learning rate
+/// and value coefficient; and it outputs exactly its receipt's identity. A
+/// run the audits accept has no teacher packet, search target, EX1 step or
+/// void policy (`check_audited_run_classes_v1`), and its records and
+/// checkpoints name none, so there is none to validate. The loads
 /// read through the process's pinned readers, which the audits' strict reads
 /// (`verified_bytes_cache_v1::strict_reads_v1`) keep from any resident
 /// shortcut: every file a source's load reads (a fresh import's parameters,
@@ -1284,26 +1387,6 @@ fn recover_committed_v1(
         .as_ref()
         .map(|_| line_b_frozen_sha256_v1(&config.initial_source))
         .transpose()?;
-    // The plan's derived members, as the writer computes them.
-    let mut features = (
-        json!(FEATURE_CONTRACT_DIGEST_V3),
-        json!(FEATURE_ENCODING_DIGEST_V3),
-    );
-    if is_converted_source_v1(&config.initial_source) {
-        features = (
-            json!(identity.model.feature_contract_digest),
-            json!(identity.model.feature_encoding_digest),
-        );
-    }
-    if let Some((contract, encoding)) = flat_identity_declared_v1(&config.initial_source) {
-        features = (json!(contract), json!(encoding));
-    }
-    check(
-        run.manifest["feature_contract_digest"] == features.0
-            && run.manifest["feature_encoding_digest"] == features.1
-            && run.manifest.get("input_contract") == input_contract.as_ref(),
-        "the run plan's feature identity or input contract differs from its initial source's",
-    )?;
     for opponent in &config.opponents {
         check(
             load_opponent_contract_v1(&opponent.source, config.training_math).map_err(|error| {
@@ -1341,6 +1424,16 @@ fn recover_committed_v1(
                     config.trajectory_batch_bytes_v1(),
                 )?
             };
+            // The checkpoint the update wrote records no run class beyond
+            // the ordinary update, before the load reads it.
+            check_no_run_class_member_v1(
+                "the output checkpoint",
+                crate::expanded_deck_training_v1::checkpoint_member_names_v1(
+                    &iteration.output_checkpoint,
+                )?
+                .iter()
+                .map(String::as_str),
+            )?;
             let (_, after, next_projection) = validate_update(
                 &parse_pin(&iteration.receipt, "update")?,
                 &iteration.source,
@@ -1382,8 +1475,11 @@ fn recover_committed_v1(
 /// collection's (the writer copies it when it commits): the retry ledger pin
 /// (`non_natural_ledger`, present exactly when the collection has one). A run
 /// the audits accept (`check_audited_run_classes_v1`) records no class beyond
-/// the ordinary update: no iteration receipt names a teacher packet or a void
-/// policy, and no update receipt a teacher packet, search target or EX1 step.
+/// the ordinary update: neither the iteration receipt, nor its collection,
+/// nor its update receipt has a member of any class in `RUN_CLASSES_V1`
+/// (`check_no_run_class_member_v1`), so none names a teacher packet, search
+/// target, EX1 step or record, or void policy. Its output checkpoint is
+/// checked in writer recovery's walk (`recover_committed_v1`).
 fn check_receipt_copies_v1(
     receipt: &Value,
     collection: &Value,
@@ -1401,20 +1497,9 @@ fn check_receipt_copies_v1(
         ledger(receipt)? == ledger(collection)?,
         "iteration receipt retry ledger differs from its collection's",
     )?;
-    check(
-        [
-            "e_supported",
-            "soft_q",
-            "encoder_refusal_voids",
-            "encoder_refusal_void_summary",
-        ]
-        .iter()
-        .all(|name| receipt.get(*name).is_none())
-            && ["e_supported", "soft_q", "search_targets", "ex1"]
-                .iter()
-                .all(|name| update.get(*name).is_none()),
-        "an iteration or update receipt records a run class its plan does not use",
-    )
+    check_no_run_class_member_v1("the iteration receipt", member_names_v1(receipt))?;
+    check_no_run_class_member_v1("the collection", member_names_v1(collection))?;
+    check_no_run_class_member_v1("the update receipt", member_names_v1(update))
 }
 
 /// One committed iteration as its receipts name it.
@@ -1961,10 +2046,12 @@ fn check_scratch_outside_run_v1(root: &Path, scratch: &Path) -> Result<PathBuf, 
 /// must pass for every committed iteration (`recover_committed_v1`). Each
 /// iteration's stored kept trajectories, retry ledgers and collecting
 /// checkpoint must match their pins, and so must the run's final checkpoint.
-/// Each iteration's saved collection command must be exactly the one the run
-/// plan and the committed receipts rebuild for its original collect
-/// directory (`check_saved_collection_command_v1`); that command, with only
-/// its output directory moved to `scratch/<iteration>/collect` under the
+/// Every committed iteration's saved collection command, inside the range or
+/// not, must lie in one of the iteration's own attempts and be exactly the
+/// one the run plan and the committed receipts rebuild for its original
+/// collect directory (`check_saved_collection_command_v1`), as verification
+/// requires. For each iteration in the range, that command, with only its
+/// output directory moved to `scratch/<iteration>/collect` under the
 /// fresh scratch directory `scratch`, which must resolve outside the run,
 /// runs again from the collecting checkpoint. Every regenerated trajectory digest
 /// must equal the committed one, each regenerated file must lie at its own
@@ -2012,6 +2099,19 @@ pub fn regenerate_trajectories_v1(
     if let Some(final_iteration) = walked.iterations.get(last + 1..).and_then(<[_]>::last) {
         audit_verify_pin_v1(&final_iteration.output_checkpoint)
             .map_err(|error| format!("the final checkpoint differs from its pin: {error}"))?;
+    }
+    // Every committed iteration's saved collection command and attempt
+    // layout, inside the range or not, as verification checks them; the
+    // range reruns its own commands below on this basis.
+    for (index, iteration) in walked.iterations.iter().enumerate() {
+        let episodes = resolve_episodes(
+            &run.config,
+            index,
+            &iteration.source,
+            &walked.history[..index],
+        )?;
+        check_saved_collection_command_v1(&run.config, iteration, index, &episodes)
+            .map_err(|error| format!("iteration {index}: {error}"))?;
     }
     fs::create_dir_all(scratch).map_err(err)?;
     check(
@@ -2097,8 +2197,9 @@ fn collecting_attempt_v1(
 /// committed receipts rebuild for that attempt's original collect directory.
 /// Verification checks it for every committed iteration (a retained update's,
 /// a pruned one's, a default full run's), and lists a pruned update as
-/// resolvable by regeneration only on that basis; regeneration checks it
-/// before it reruns that command into scratch.
+/// resolvable by regeneration only on that basis; regeneration checks it for
+/// every committed iteration, inside its range or not, before it reruns any
+/// command into scratch.
 fn check_saved_collection_command_v1(
     config: &NativeExpandedTrainingRunV1,
     target: &CommittedIterationV1,
@@ -2194,7 +2295,8 @@ fn regenerate_iteration_v1(
         target.receipt["episodes_sha256"] == identity(&episodes)?,
         "the rebuilt schedule differs from the committed one",
     )?;
-    check_saved_collection_command_v1(&run.config, target, iteration, &episodes)?;
+    // Its saved collection command was checked with every committed
+    // iteration's before any rerun (`regenerate_trajectories_v1`).
     let output = scratch.join("collect");
     let command = collection_command(
         &run.config,

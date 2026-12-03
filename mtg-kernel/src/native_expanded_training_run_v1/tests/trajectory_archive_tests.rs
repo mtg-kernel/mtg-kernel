@@ -33,6 +33,12 @@
 //! update's. One test each covers a retained update's command, the exact
 //! bytes in both audits, a default full run's commands, and a committed
 //! collection that must lie in one of its iteration's own attempts.
+//!
+//! Round 6 (the r6 reviews): one test each. Both audits refuse a member of
+//! an excluded run class in a collection and in an output checkpoint, and
+//! verification in the start checkpoint; both require run.json whole; and
+//! regenerating a subrange checks every committed iteration's saved
+//! collection command.
 
 use super::*;
 use crate::native_expanded_training_run_v1::trajectory_archive_v1::{
@@ -2774,4 +2780,245 @@ fn a_committed_collection_must_lie_in_one_of_its_iterations_own_attempts() {
     }
     fs::write(&receipt_path, &receipt_bytes).unwrap();
     verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// `bytes`, a JSON object (a collection or a v1 JSON checkpoint), with the
+/// member `member` added first and every other byte as it was.
+fn with_member_v1(bytes: &[u8], member: &str) -> Vec<u8> {
+    assert_eq!(bytes.first(), Some(&b'{'), "a JSON object");
+    let mut changed =
+        format!("{{\"{member}\":{{\"continuation\":\"added by the test\"}},").into_bytes();
+    changed.extend_from_slice(&bytes[1..]);
+    changed
+}
+
+/// Replaces every occurrence of `old` in the file at `path` with `new`.
+fn replace_in_file_v1(path: &Path, old: &str, new: &str) {
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains(old), "{}", path.display());
+    fs::write(path, text.replace(old, new)).unwrap();
+}
+
+/// The error of an audit that must refuse, labelled for the assertion.
+fn refused_v1(label: &str, outcome: Result<Value, String>) -> String {
+    match outcome {
+        Ok(record) => panic!("{label} must refuse: {record}"),
+        Err(error) => error,
+    }
+}
+
+/// Review round 6, blocking 1 (the lead's ruling: an accepted run's records
+/// and checkpoints carry no member of an excluded run class anywhere).
+/// Iteration 0's collection given an `ex1` section, then a `search_targets`
+/// one, and re-pinned in its receipt (a partial run, so no completion pins
+/// the receipt), is refused by both audits. 3b3920bf checked no class member
+/// of a collection beyond the void records, and both audits passed.
+#[test]
+fn audits_refuse_a_run_class_member_in_a_collection() {
+    let (root, mut config) = archive_config_v1("class-collection");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, Some(2)).unwrap();
+    let (collection, _) = collection_and_saved_command_v1(&result, 0);
+    let receipt_path = receipt_path_v1(&directory, 0);
+    let collection_bytes = fs::read(&collection.path).unwrap();
+    let receipt_bytes = fs::read(&receipt_path).unwrap();
+    for (member, class) in [("ex1", "EX1/W5"), ("search_targets", "search targets")] {
+        fs::write(&collection.path, with_member_v1(&collection_bytes, member)).unwrap();
+        let repinned = pin(&collection.path).unwrap().sha256;
+        replace_in_file_v1(&receipt_path, &collection.sha256, &repinned);
+        let scratch = root.join(format!("scratch-{member}"));
+        for (label, outcome) in [
+            ("verification", verify_trajectory_archive_v1(&directory)),
+            (
+                "regeneration",
+                regenerate_trajectories_v1(&directory, 0, 0, &scratch, true),
+            ),
+        ] {
+            let error = refused_v1(&format!("{label} of a collection with `{member}`"), outcome);
+            assert!(
+                error.contains(&format!(
+                    "the collection records the {class} run class (`{member}`)"
+                )),
+                "{label}: {error}"
+            );
+        }
+        fs::write(&collection.path, &collection_bytes).unwrap();
+        fs::write(&receipt_path, &receipt_bytes).unwrap();
+    }
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 6, blocking 1: iteration 0's output checkpoint, written as v1
+/// JSON here, given each excluded class's checkpoint member in turn
+/// (`e_supported`, `soft_q`, `search_targets`, `ex1`) and re-pinned in its
+/// update receipt and iteration receipt (a partial run), is refused by both
+/// audits. 3b3920bf checked no class member of a checkpoint (neither
+/// `validate_update` nor the restore refuses one), and both audits passed.
+#[test]
+fn audits_refuse_a_run_class_member_in_an_output_checkpoint() {
+    let (root, mut config) = archive_config_v1("class-checkpoint");
+    config.trajectory_archive = light_v1(2, 11);
+    config.record_format = crate::expanded_deck_training_v1::CheckpointRecordFormatV1::V1;
+    let directory = config.output_directory.clone();
+    run_native_expanded_training_v1(&config, Some(1)).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+    let receipt_path = receipt_path_v1(&directory, 0);
+    let update = parse_pin(&read_json(&receipt_path, SMALL_CAP).unwrap(), "update").unwrap();
+    let checkpoint = member_pin_v1(&update, "checkpoint");
+    let checkpoint_bytes = fs::read(&checkpoint.path).unwrap();
+    let update_bytes = fs::read(&update.path).unwrap();
+    let receipt_bytes = fs::read(&receipt_path).unwrap();
+    for (member, class) in [
+        ("e_supported", "E"),
+        ("soft_q", "SQ1"),
+        ("search_targets", "search targets"),
+        ("ex1", "EX1/W5"),
+    ] {
+        fs::write(&checkpoint.path, with_member_v1(&checkpoint_bytes, member)).unwrap();
+        let checkpoint_sha256 = pin(&checkpoint.path).unwrap().sha256;
+        replace_in_file_v1(&update.path, &checkpoint.sha256, &checkpoint_sha256);
+        let update_sha256 = pin(&update.path).unwrap().sha256;
+        replace_in_file_v1(&receipt_path, &update.sha256, &update_sha256);
+        replace_in_file_v1(&receipt_path, &checkpoint.sha256, &checkpoint_sha256);
+        let scratch = root.join(format!("scratch-{member}"));
+        for (label, outcome) in [
+            ("verification", verify_trajectory_archive_v1(&directory)),
+            (
+                "regeneration",
+                regenerate_trajectories_v1(&directory, 0, 0, &scratch, true),
+            ),
+        ] {
+            let error = refused_v1(&format!("{label} of a checkpoint with `{member}`"), outcome);
+            assert!(
+                error.starts_with("iteration 0: ")
+                    && error.contains(&format!(
+                        "the output checkpoint records the {class} run class (`{member}`)"
+                    )),
+                "{label}: {error}"
+            );
+        }
+        fs::write(&checkpoint.path, &checkpoint_bytes).unwrap();
+        fs::write(&update.path, &update_bytes).unwrap();
+        fs::write(&receipt_path, &receipt_bytes).unwrap();
+    }
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 6, blocking 1: a run's start checkpoint must record no class
+/// member either. A default full run started from a copy of another run's
+/// output checkpoint given a `soft_q` section (the writer publishes the plan,
+/// then refuses the first update, which would continue an SQ1 checkpoint) is
+/// refused by verification before the start loads. 3b3920bf loaded that
+/// start, found no committed iteration and passed.
+#[test]
+fn verification_refuses_a_run_class_member_in_the_start_checkpoint() {
+    let (root, mut config) = archive_config_v1("class-start");
+    config.record_format = crate::expanded_deck_training_v1::CheckpointRecordFormatV1::V1;
+    let result = run_native_expanded_training_v1(&config, Some(1)).unwrap();
+    let update = parse_pin(&iteration_receipt_v1(&result, 0), "update").unwrap();
+    let checkpoint = member_pin_v1(&update, "checkpoint");
+    let start = root.join("start-checkpoint.json");
+    fs::write(
+        &start,
+        with_member_v1(&fs::read(&checkpoint.path).unwrap(), "soft_q"),
+    )
+    .unwrap();
+    let mut continued = config.clone();
+    continued.initial_source = ExpandedModelSourceV1 {
+        checkpoint: Some(pin(&start).unwrap()),
+        ..config.initial_source.clone()
+    };
+    continued.iterations = config.iterations[1..2].to_vec();
+    continued.output_directory = root.join("continued");
+    assert!(continued.trajectory_archive.is_default_full());
+    let _ = run_native_expanded_training_v1(&continued, Some(1));
+    assert!(continued.output_directory.join("run.json").exists());
+    let error = refused_v1(
+        "verification of a start checkpoint with `soft_q`",
+        verify_trajectory_archive_v1(&continued.output_directory),
+    );
+    assert!(
+        error.contains("the start checkpoint records the SQ1 run class (`soft_q`)"),
+        "{error}"
+    );
+}
+
+/// Review round 6, blocking 2: both audits require run.json whole, equal to
+/// the plan the writer builds for its config and start, as writer recovery
+/// does on resume. An added top-level claim (`strength_claim`), a changed
+/// execution copy (`device`) and a changed worker record
+/// (`collection_workers_requested`) are each refused by both audits.
+/// 3b3920bf read selected members of the plan only, and both audits passed
+/// all three.
+#[test]
+fn audits_require_the_run_plan_whole() {
+    let (root, mut config) = archive_config_v1("whole-plan");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    run_native_expanded_training_v1(&config, Some(2)).unwrap();
+    let plan_path = directory.join("run.json");
+    let plan_bytes = fs::read(&plan_path).unwrap();
+    let plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+    assert_eq!(plan["device"], "cpu");
+    assert_eq!(plan["collection_workers_requested"], 2);
+    assert!(plan.get("strength_claim").is_none());
+    for (index, (member, changed)) in [
+        ("strength_claim", json!(true)),
+        ("device", json!("cuda")),
+        ("collection_workers_requested", json!(7)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut altered = plan.clone();
+        altered[member] = changed;
+        write_json_v1(&plan_path, &altered);
+        let scratch = root.join(format!("scratch-{index}"));
+        for (label, outcome) in [
+            ("verification", verify_trajectory_archive_v1(&directory)),
+            (
+                "regeneration",
+                regenerate_trajectories_v1(&directory, 0, 0, &scratch, true),
+            ),
+        ] {
+            let error = refused_v1(
+                &format!("{label} of a plan with `{member}` changed"),
+                outcome,
+            );
+            assert!(
+                error.contains("the run plan differs from the one the writer builds"),
+                "{label}, {member}: {error}"
+            );
+        }
+    }
+    fs::write(&plan_path, &plan_bytes).unwrap();
+    verify_trajectory_archive_v1(&directory).unwrap();
+}
+
+/// Review round 6, NIT (the lead preferred the check to a stated range
+/// scope): regenerating a subrange checks every committed iteration's saved
+/// collection command and attempt layout, as verification does, not only
+/// the range's. With retained iteration 0's command removed, regenerating
+/// iteration 1 alone is refused. 3b3920bf checked only iteration 1's command
+/// and passed.
+#[test]
+fn subrange_regeneration_checks_every_committed_iterations_saved_command() {
+    let (root, mut config) = archive_config_v1("subrange-command");
+    config.trajectory_archive = light_v1(2, 11);
+    let directory = config.output_directory.clone();
+    let result = run_native_expanded_training_v1(&config, Some(2)).unwrap();
+    let (_, saved) = collection_and_saved_command_v1(&result, 0);
+    let saved_bytes = fs::read(&saved).unwrap();
+    fs::remove_file(&saved).unwrap();
+    let error = refused_v1(
+        "regenerating iteration 1 with iteration 0's saved command removed",
+        regenerate_trajectories_v1(&directory, 1, 1, &root.join("scratch"), true),
+    );
+    assert!(
+        error.starts_with("iteration 0: ") && error.contains("is missing"),
+        "{error}"
+    );
+    fs::write(&saved, &saved_bytes).unwrap();
+    regenerate_trajectories_v1(&directory, 1, 1, &root.join("scratch-restored"), true).unwrap();
 }

@@ -1980,6 +1980,43 @@ fn collection_command(
     }
 }
 
+/// The run plan (run.json) the writer publishes for `config` under the
+/// running build: the config, the build and driver pins, the feature identity
+/// and the plan's execution records, and for a non-default archive its
+/// options and the running executable's SHA-256. `converted` is a converted
+/// (no-state-digest) start's loaded identity and contract record, whose
+/// feature identity and contract the plan records. Writer recovery requires a
+/// saved plan to equal it whole on resume, and so do the archive audits
+/// (`trajectory_archive_v1`), from the start they load.
+fn run_plan_v1(
+    config: &NativeExpandedTrainingRunV1,
+    converted: Option<(&ExpandedInferenceIdentityV1, &Value)>,
+) -> Result<Value, String> {
+    let mut manifest = json!({"schema":SCHEMA, "config":config,
+        "git_commit":env!("MTG_KERNEL_BUILD_GIT_HEAD"),
+        "tracked_tree_sha256":env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256"),
+        "feature_contract_digest":FEATURE_CONTRACT_DIGEST_V3,
+        "feature_encoding_digest":FEATURE_ENCODING_DIGEST_V3,
+        "device":"cpu", "gpu_ordinal":null,
+        "implementation_sha256":digest(include_bytes!("native_expanded_training_run_v1.rs"))});
+    if let Some((identity, record)) = converted {
+        manifest["feature_contract_digest"] = json!(identity.model.feature_contract_digest);
+        manifest["feature_encoding_digest"] = json!(identity.model.feature_encoding_digest);
+        manifest["input_contract"] = record.clone();
+    }
+    // A FlatV7 or FlatV8 run records its declared identity, which its source
+    // loader enforces; every other unconverted run keeps its plan bytes.
+    if let Some((contract, encoding)) = flat_identity_declared_v1(&config.initial_source) {
+        manifest["feature_contract_digest"] = json!(contract);
+        manifest["feature_encoding_digest"] = json!(encoding);
+    }
+    config.update_backend.record_run_execution_v1(&mut manifest);
+    record_loss_selection_execution(config, &mut manifest);
+    record_collection_execution(config, &mut manifest);
+    record_trajectory_archive_v1(config, &mut manifest)?;
+    Ok(manifest)
+}
+
 /// Writes `loss_selection` into `document` next to `update_backend`,
 /// exactly when it is not the default v3 identity, so a manifest or result
 /// for a legacy config gains no new key, and a gae_advantage_value/v1 run's
@@ -2411,28 +2448,12 @@ fn run_native_expanded_training_observed_v1(
     let input_contract = converted_initial
         .as_ref()
         .map(|initial| initial.record.clone());
-    let mut manifest = json!({"schema":SCHEMA, "config":config,
-        "git_commit":env!("MTG_KERNEL_BUILD_GIT_HEAD"),
-        "tracked_tree_sha256":env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256"),
-        "feature_contract_digest":FEATURE_CONTRACT_DIGEST_V3,
-        "feature_encoding_digest":FEATURE_ENCODING_DIGEST_V3,
-        "device":"cpu", "gpu_ordinal":null,
-        "implementation_sha256":digest(include_bytes!("native_expanded_training_run_v1.rs"))});
-    if let Some(initial) = &converted_initial {
-        manifest["feature_contract_digest"] = json!(initial.identity.model.feature_contract_digest);
-        manifest["feature_encoding_digest"] = json!(initial.identity.model.feature_encoding_digest);
-        manifest["input_contract"] = initial.record.clone();
-    }
-    // A FlatV7 or FlatV8 run records its declared identity, which its source
-    // loader enforces; every other unconverted run keeps its plan bytes.
-    if let Some((contract, encoding)) = flat_identity_declared_v1(&config.initial_source) {
-        manifest["feature_contract_digest"] = json!(contract);
-        manifest["feature_encoding_digest"] = json!(encoding);
-    }
-    config.update_backend.record_run_execution_v1(&mut manifest);
-    record_loss_selection_execution(config, &mut manifest);
-    record_collection_execution(config, &mut manifest);
-    record_trajectory_archive_v1(config, &mut manifest)?;
+    let manifest = run_plan_v1(
+        config,
+        converted_initial
+            .as_ref()
+            .map(|initial| (&initial.identity, &initial.record)),
+    )?;
     let manifest_path = root.join("run.json");
     let fresh_output = !manifest_path.exists();
     if !fresh_output {
