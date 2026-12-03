@@ -6508,6 +6508,12 @@ impl FinalZonePtPlanV1 {
                         host.expected_zone_change_count,
                     )
                     .map_err(|_| aura.object)?;
+                // An attachment receipt that crossed (attach_object_exact
+                // returns Ok at the latch) ends the preview: no later
+                // attachment and no lifelink scan of the batch.
+                if crossed(scene) {
+                    return Err(ObjectId(0));
+                }
             }
         }
         // Lifelink is simultaneous with the damage. The exact source/controller
