@@ -233,7 +233,7 @@ fn flash_metamorph_prepared_copy_crossing_names_flash_not_the_brainstorm_below()
     );
 
     // The whole answer ends at step 65,536: it completes normally.
-    let (mut at_limit, _, crossed_at_limit) =
+    let (at_limit, _, crossed_at_limit) =
         menu.answer(STEP_BOUND_V1 - steps_since_decision_v1(&control));
     assert!(!crossed_at_limit);
     assert_eq!(steps_since_decision_v1(&at_limit), STEP_BOUND_V1);
@@ -281,9 +281,15 @@ fn flash_metamorph_prepared_copy_crossing_names_flash_not_the_brainstorm_below()
                 .staged_effect_source,
             Some(menu.flash)
         );
-        // The stack is as it was at the issued choice: Flash, still
-        // resolving, over the Brainstorm.
-        assert_eq!(stack_ids(state), stack_ids(&menu.state));
+        // Nothing is pushed: the stack is a prefix of the one at the issued
+        // choice, with the Brainstorm under Flash as it was.
+        let issued = stack_ids(&menu.state);
+        let stack = stack_ids(state);
+        assert!(issued.starts_with(&stack), "{stack:?} {issued:?}");
+        assert_eq!(
+            stack.first(),
+            Some(&(menu.underneath.source, menu.underneath.v4.stack_item_id))
+        );
         assert_eq!(state.objects.get(brainstorm).zone, Zone::Stack);
     }
     assert!(

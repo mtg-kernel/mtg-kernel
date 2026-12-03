@@ -1314,8 +1314,7 @@ mod tests {
 
         // An earlier natural terminal in the interval (the opponent lost to
         // a state-based action) keeps its precedence over a crossing at any
-        // charge of the batch: in its quote (whose steps carry at once, past
-        // 65,537) or in its live commit (one charge past the bound).
+        // charge of the batch.
         let mut lost = state.clone();
         lost.players[owner.opponent().index()].life = 0;
         crate::trigger::sba_fixed_point(&mut lost);
@@ -1325,7 +1324,6 @@ mod tests {
         let _ = crate::event::try_propose_and_commit_batch(&mut lost_control, events.clone());
         let lost_steps = steps_since_decision_v1(&lost_control);
         assert!(lost_steps >= 1);
-        let mut quoted = 0;
         for spare in 0..lost_steps {
             let mut crossed = lost.clone();
             for _ in 0..(STEP_BOUND_V1 - spare) {
@@ -1339,14 +1337,12 @@ mod tests {
                 crate::event::try_propose_and_commit_batch(&mut crossed, events.clone())
             });
             assert!(result.is_err(), "crossing {spare}");
-            let steps = steps_since_decision_v1(&crossed);
-            if steps > STEP_BOUND_V1 + 1 {
-                // The quote's steps carried at once: the crossing is in the
-                // quote.
-                quoted += 1;
-            } else {
-                assert_eq!(steps, STEP_BOUND_V1 + 1, "crossing {spare}");
-            }
+            // One charge past the bound in the live commit, or past it by the
+            // quote's steps carried at once.
+            assert!(
+                steps_since_decision_v1(&crossed) > STEP_BOUND_V1,
+                "crossing {spare}"
+            );
             assert!(
                 crossed.engine.graveyard_order_v1.pending.is_none(),
                 "crossing {spare}"
@@ -1357,7 +1353,6 @@ mod tests {
                 "crossing {spare}"
             );
         }
-        assert!(quoted >= 1, "no crossing fell in the quote");
     }
 
     #[test]

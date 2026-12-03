@@ -36763,7 +36763,16 @@ fn try_play_land(
 /// recognize it later. A `SpecialAction` (`usesStack = false` in the Java
 /// source): doesn't touch the stack and doesn't pass priority, same shape
 /// as `play_land`.
+/// The plot special action. A crossing anywhere in it (its payment, the
+/// move to exile and the trigger collection) that names no source of its
+/// own names the plotted card.
 fn plot_spell(state: &mut GameState, player: PlayerId, id: ObjectId) {
+    crate::step_bound_v1::with_processing_source_v1(state, id, |state| {
+        plot_spell_scoped(state, player, id)
+    });
+}
+
+fn plot_spell_scoped(state: &mut GameState, player: PlayerId, id: ObjectId) {
     let def = &card_def::CARD_DEFS[state.objects.get(id).card_def as usize];
     let cost = def
         .plot_cost

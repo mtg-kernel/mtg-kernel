@@ -562,8 +562,7 @@ fn special_action_companion_crossing_stops_at_the_move_to_hand() {
 /// of the plot action (its payment, the move to exile and the trigger
 /// collection that 4c24d1d7d stops after) is made the crossing in turn.
 /// Nothing is charged or written after it, and the next driver call returns
-/// a bound halt without appending; a crossing after the card was plotted
-/// names the card.
+/// the bound halt naming the plotted card without appending.
 #[test]
 fn special_action_plot_every_crossing_stops_before_the_priority_writes() {
     let mut state = world();
@@ -605,21 +604,12 @@ fn special_action_plot_every_crossing_stops_before_the_priority_writes() {
             "crossing {spare}: {stopped:?}"
         );
         let events = crossed.engine.event_history.len();
-        let next = advance_until_decision(&mut crossed);
-        assert!(
-            matches!(
-                next,
-                Decision::Halted {
-                    mechanic: BOUND_HALT,
-                    ..
-                }
-            ),
-            "crossing {spare}: {next:?}"
+        assert_eq!(
+            advance_until_decision(&mut crossed),
+            bound_halt(card),
+            "crossing {spare}: {stopped:?}"
         );
         assert_eq!(crossed.engine.event_history.len(), events);
-        if crossed.objects.get(card).plotted_turn.is_some() {
-            assert_eq!(next, bound_halt(card), "crossing {spare}");
-        }
     }
 }
 
