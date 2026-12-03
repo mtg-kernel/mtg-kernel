@@ -4149,6 +4149,12 @@ pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEv
                         != copy.copied
                     || update_staged_metamorph_mage_copy(state, copy).is_err())
             {
+                // A crossing in the copy's discard or its payment receipt
+                // (Mox Diamond) ends the batch at the latch, which the batch
+                // adapter returns: no invalid-continuation halt after it.
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return false;
+                }
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     scope.ctx.source,
