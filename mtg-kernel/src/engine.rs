@@ -36780,12 +36780,13 @@ fn plot_spell_scoped(state: &mut GameState, player: PlayerId, id: ObjectId) {
     let plan = mana::can_pay(&cost, 0, player, state)
         .expect("legality already checked by plot_action_candidates");
     pay_plan(state, player, &plan);
-    // The payment may be the crossing: nothing is exiled or plotted after it.
-    if crate::step_bound_v1::crossed_v1(state).is_err() {
+    // The payment may be the crossing: nothing is exiled or plotted after it,
+    // and the halt names the plotted card.
+    if stop_crossed_at_v1(state, id) {
         return;
     }
     event::propose_and_commit(state, ProposedEvent::zone_change(id, Zone::Exile));
-    if crate::step_bound_v1::crossed_v1(state).is_err() {
+    if stop_crossed_at_v1(state, id) {
         return;
     }
     state.objects.get_mut(id).plotted_turn = Some(state.turn_key_v1());
