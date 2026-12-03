@@ -77,7 +77,7 @@ fn a_step_on_an_already_crossed_interval_is_refused_before_admission() {
     assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1 + 1);
     assert_eq!(state.engine.event_history.len(), events);
     assert_eq!(state.priority_player, before.priority_player);
-    assert_eq!(state.engine.priority_passes, before.priority_passes);
+    assert_eq!(state.engine.priority_passes, before.engine.priority_passes);
     assert_eq!(state.stack, before.stack);
     assert_settled_halt(&mut state);
     // A second answer meets the recorded halt and changes nothing.
