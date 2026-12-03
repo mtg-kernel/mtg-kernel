@@ -36793,6 +36793,8 @@ fn plot_spell_scoped(state: &mut GameState, player: PlayerId, id: ObjectId) {
     if stop_crossed_at_v1(state, id) {
         return;
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "plot priority");
     state.engine.priority_passes = [false, false];
     state.priority_player = player;
 }
