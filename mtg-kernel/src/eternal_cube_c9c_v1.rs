@@ -63,6 +63,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use targets::C9cTargetV1;
@@ -763,21 +764,31 @@ pub(crate) fn opponent_effect_cant_cause_discard_or_sacrifice(
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C9cOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+fn try_execute(op: &C9cOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C9cOpV1::ElspethPlusOneV1 => resolve_elspeth_plus_one(ctx, state),
         C9cOpV1::ElspethZeroV1 => resolve_elspeth_zero(ctx, state),
         C9cOpV1::ElspethMinusThreeV1 => resolve_elspeth_minus_three(ctx, state),
-        C9cOpV1::GristPlusOneV1 => resolve_grist_plus_one(ctx, state),
+        C9cOpV1::GristPlusOneV1 => return resolve_grist_plus_one(ctx, state),
         C9cOpV1::GristMinusTwoDestroyV1 => resolve_grist_minus_two_destroy(ctx, state),
         C9cOpV1::GristMinusFiveV1 => resolve_grist_minus_five(ctx, state),
         C9cOpV1::NissaPlusOneV1 => resolve_nissa_plus_one(ctx, state),
-        C9cOpV1::TamiyoPlusOneNamedV1 { named } => resolve_tamiyo_plus_one(ctx, state, *named),
+        C9cOpV1::TamiyoPlusOneNamedV1 { named } => {
+            return resolve_tamiyo_plus_one(ctx, state, *named)
+        }
         C9cOpV1::TamiyoMinusThreeV1 => resolve_tamiyo_minus_three(ctx, state),
         C9cOpV1::BreachSacrificeV1 { creature } => resolve_breach_sacrifice(ctx, state, *creature),
         C9cOpV1::GristMinusTwoV1 | C9cOpV1::NissaMinusEightV1 | C9cOpV1::ThroughTheBreachV1 => {
             halt(state, ctx.source);
         }
     }
+    crossed_v1(state)
 }
 
 fn offer(
@@ -895,7 +906,10 @@ pub(crate) fn drive(
             Ok(true)
         }
         _ => {
-            execute(op, &continuation.ctx, state);
+            try_execute(op, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+            })?;
             Ok(false)
         }
     }
@@ -909,6 +923,23 @@ pub(crate) fn finish_selection(
     kind: &C9cChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_selection(state, continuation, choice, kind, bindings).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_finish_selection(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    kind: &C9cChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     match kind {
         C9cChoiceV1::GristSacrificeV1 => {
             let Some(&chosen) = bindings.first() else {
@@ -921,11 +952,11 @@ pub(crate) fn finish_selection(
                 return Ok(false);
             }
             let zcc_before = state.objects.get(chosen.object).zone_change_count;
-            event::log_sacrifice(state, chosen.object);
-            event::propose_and_commit(
+            event::log_sacrifice_owned(state, chosen.object, None)?;
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(chosen.object, Zone::Graveyard),
-            );
+            )?;
             if state.engine.halted.is_some() {
                 return Ok(false);
             }
@@ -958,7 +989,7 @@ pub(crate) fn finish_selection(
                     .into_iter()
                     .map(ProposedEvent::zone_change_to_battlefield_tapped)
                     .collect();
-                event::propose_and_commit_batch(state, events);
+                event::try_propose_and_commit_batch(state, events)?;
                 if state.engine.halted.is_some() {
                     return Ok(false);
                 }
@@ -980,8 +1011,7 @@ pub(crate) fn finish_selection(
             event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change_to_battlefield_under_controller(chosen.object, player),
-            )
-            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+            )?;
             if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {
@@ -1097,18 +1127,18 @@ fn resolve_elspeth_minus_three(ctx: &ExecCtx, state: &mut GameState) {
     }
 }
 
-fn resolve_grist_plus_one(ctx: &ExecCtx, state: &mut GameState) {
+fn resolve_grist_plus_one(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(insect_token) = card_id_by_name(BLACK_GREEN_INSECT_TOKEN) else {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     };
     for _ in 0..MAX_GRIST_LOOP_ITERATIONS {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::create_token(insect_token, ctx.controller),
-        );
+        )?;
         if state.engine.halted.is_some() {
-            return;
+            return Ok(());
         }
         let Some(top_card) = state.players[ctx.controller.index()]
             .library
@@ -1118,9 +1148,12 @@ fn resolve_grist_plus_one(ctx: &ExecCtx, state: &mut GameState) {
             break;
         };
         let zcc_before = state.objects.get(top_card).zone_change_count;
-        event::propose_and_commit(state, ProposedEvent::zone_change(top_card, Zone::Graveyard));
+        event::try_propose_and_commit(
+            state,
+            ProposedEvent::zone_change(top_card, Zone::Graveyard),
+        )?;
         if state.engine.halted.is_some() {
-            return;
+            return Ok(());
         }
         let milled_insect = state.objects.try_get(top_card).is_some_and(|live| {
             live.zone_change_count > zcc_before
@@ -1134,11 +1167,13 @@ fn resolve_grist_plus_one(ctx: &ExecCtx, state: &mut GameState) {
         }
         if let Some(source) = live_ability_source(ctx, state) {
             crate::planeswalker_v1::add_loyalty_counters(state, source, 1);
+            crossed_v1(state)?;
             if state.engine.halted.is_some() {
-                return;
+                return Ok(());
             }
         }
     }
+    Ok(())
 }
 
 fn resolve_grist_minus_two_destroy(ctx: &ExecCtx, state: &mut GameState) {
@@ -1232,10 +1267,10 @@ fn resolve_nissa_plus_one(ctx: &ExecCtx, state: &mut GameState) {
         });
 }
 
-fn resolve_tamiyo_plus_one(ctx: &ExecCtx, state: &mut GameState, named: u16) {
+fn resolve_tamiyo_plus_one(ctx: &ExecCtx, state: &mut GameState, named: u16) -> ChargeV1 {
     let Some(chosen_name) = CARD_DEFS.get(usize::from(named)).map(|def| def.object_name) else {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     };
     let controller = ctx.controller;
     let top: Vec<ObjectId> = state.players[controller.index()]
@@ -1245,7 +1280,7 @@ fn resolve_tamiyo_plus_one(ctx: &ExecCtx, state: &mut GameState, named: u16) {
         .copied()
         .collect();
     if top.is_empty() {
-        return;
+        return Ok(());
     }
     for observer in [PlayerId::P0, PlayerId::P1] {
         // spellbench-public-reveal: public reveal to both players.
@@ -1272,9 +1307,9 @@ fn resolve_tamiyo_plus_one(ctx: &ExecCtx, state: &mut GameState, named: u16) {
             .map(|card| ProposedEvent::zone_change_preserving_known_identity(card, Zone::Hand))
             .collect();
         if !events.is_empty() {
-            event::propose_and_commit_batch(state, events);
+            event::try_propose_and_commit_batch(state, events)?;
             if state.engine.halted.is_some() {
-                return;
+                return Ok(());
             }
         }
     }
@@ -1285,9 +1320,10 @@ fn resolve_tamiyo_plus_one(ctx: &ExecCtx, state: &mut GameState, named: u16) {
             .map(|card| ProposedEvent::zone_change(card, Zone::Graveyard))
             .collect();
         if !events.is_empty() {
-            event::propose_and_commit_batch(state, events);
+            event::try_propose_and_commit_batch(state, events)?;
         }
     }
+    Ok(())
 }
 
 fn resolve_tamiyo_minus_three(ctx: &ExecCtx, state: &mut GameState) {
@@ -1325,3 +1361,7 @@ fn resolve_breach_sacrifice(ctx: &ExecCtx, state: &mut GameState, creature: Obje
         ProposedEvent::zone_change(creature.object, Zone::Graveyard),
     );
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "eternal_event_adapter_bound_tests.rs"]
+mod event_adapter_bound_tests;

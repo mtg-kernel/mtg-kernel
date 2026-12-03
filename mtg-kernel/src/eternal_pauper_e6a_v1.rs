@@ -39,6 +39,7 @@ use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItem, StackItemKind,
     Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -1431,18 +1432,31 @@ pub(crate) fn foretell(
     player: PlayerId,
     source: ObjectId,
 ) -> Result<(), String> {
+    try_foretell(state, player, source).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_foretell(state: &mut GameState, player: PlayerId, source: ObjectId) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     if !is_foretell_action(state, source, 0)
         || state.objects.get(source).owner != player
         || state.active_player != player
     {
-        return Err("the foretell special action is not available".to_string());
+        return Err("the foretell special action is not available".into());
     }
-    if !crate::engine::pay_effect_mana(player, &[], 2, state) {
-        return Err("foretell's {2} is not payable".to_string());
+    let paid = crate::engine::pay_effect_mana(player, &[], 2, state);
+    crossed_v1(state)?;
+    if !paid {
+        return Err("foretell's {2} is not payable".into());
     }
     let history_start = state.engine.event_history.len();
     state.reveal_meaning_v3.set_concealed_exile(Some(source));
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))?;
     state.reveal_meaning_v3.set_concealed_exile(None);
     if state.objects.get(source).zone != Zone::Exile {
         return Ok(());

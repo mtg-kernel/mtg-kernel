@@ -50,6 +50,7 @@ use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItem, StackItemKind,
     Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -1082,6 +1083,35 @@ pub(crate) fn granted_trigger_target_spec(effect: &EffectOp) -> Option<TargetSpe
 
 // ---- Effect leaves ------------------------------------------------------------------
 
+fn resolve_endurance(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
+    let spec = TargetSpec::StandardV1(StandardTargetV1::UpToOnePlayerV1);
+    let Some(player) = legal_player_target(ctx, state, 0, spec) else {
+        return Ok(());
+    };
+    let cards = state.players[player.index()].graveyard.clone();
+    if cards.is_empty() {
+        return Ok(());
+    }
+    event::try_propose_and_commit_batch(
+        state,
+        cards
+            .iter()
+            .map(|&card| {
+                ProposedEvent::public_library_insert(card, event::LibraryPlacement::Bottom)
+            })
+            .collect(),
+    )?;
+    let moved = cards
+        .iter()
+        .filter(|&&card| state.objects.get(card).zone == Zone::Library)
+        .count();
+    if state.randomize_library_bottom_v1(player, moved).is_err() {
+        halt(state, ctx.source);
+    }
+    Ok(())
+}
+
 pub(crate) fn execute(op: &E9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
         E9aOpV1::LegolasV1 => {
@@ -1212,29 +1242,8 @@ pub(crate) fn execute(op: &E9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E9aOpV1::CavesExileTopV1 => caves_exile_top(ctx, state),
         E9aOpV1::EnduranceV1 => {
-            let spec = TargetSpec::StandardV1(StandardTargetV1::UpToOnePlayerV1);
-            let Some(player) = legal_player_target(ctx, state, 0, spec) else {
-                return;
-            };
-            let cards = state.players[player.index()].graveyard.clone();
-            if cards.is_empty() {
-                return;
-            }
-            event::propose_and_commit_batch(
-                state,
-                cards
-                    .iter()
-                    .map(|&card| {
-                        ProposedEvent::public_library_insert(card, event::LibraryPlacement::Bottom)
-                    })
-                    .collect(),
-            );
-            let moved = cards
-                .iter()
-                .filter(|&&card| state.objects.get(card).zone == Zone::Library)
-                .count();
-            if state.randomize_library_bottom_v1(player, moved).is_err() {
-                halt(state, ctx.source);
+            if let Err(crossed) = resolve_endurance(ctx, state) {
+                crossed.settle_at(state, ctx.source);
             }
         }
         E9aOpV1::RabblemasterPumpV1 => {
@@ -1706,6 +1715,13 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             grindstone_mill(state, continuation, player, &path);
+            Ok(false)
+        }
+        E9aOpV1::EnduranceV1 => {
+            resolve_endurance(&continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+            })?;
             Ok(false)
         }
         other => {

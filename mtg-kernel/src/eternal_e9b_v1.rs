@@ -37,6 +37,7 @@ use crate::standard_cards_v1::{
     StandardChosenActionV1, StandardOpV1, StandardPermanentFilterV1, StandardTargetV1,
 };
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -1192,6 +1193,22 @@ pub(crate) fn drive(
     op: &E9bOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &E9bOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     let controller = continuation.ctx.controller;
     match op {
         E9bOpV1::CascadeV1 => {
@@ -1218,7 +1235,7 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let controlled = state.objects.get(target).controller == controller;
-            event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Hand));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Hand))?;
             if controlled {
                 push_frame(continuation, draw_one(), &path);
             }
@@ -1399,13 +1416,13 @@ pub(crate) fn drive(
                 .take(count)
                 .copied()
                 .collect::<Vec<_>>();
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 milled
                     .iter()
                     .map(|&card| ProposedEvent::zone_change(card, Zone::Graveyard))
                     .collect(),
-            );
+            )?;
             let creatures = milled
                 .into_iter()
                 .filter(|&card| {
