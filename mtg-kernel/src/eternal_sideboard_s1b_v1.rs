@@ -1198,14 +1198,19 @@ fn run_explosives_enter(ctx: &ExecCtx, state: &mut GameState) {
     // Sunburst counts the colors spent on the spell, recorded while it is on
     // the stack.
     let colors = crate::eternal_lurrus_v1::colors_spent_on(state, ctx.source);
-    crate::effect::execute(
+    // A crossing in the entry ends the program: no sunburst record follows.
+    if crate::effect::try_execute_v1(
         &EffectOp::MoveObject {
             object: ObjectRef::ThisSource,
             to_zone: Zone::Battlefield,
         },
         ctx,
         state,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     let Some(live) = state.objects.try_get(ctx.source) else {
         return;
     };

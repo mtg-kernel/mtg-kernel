@@ -1013,14 +1013,19 @@ fn run_nemesis_damage(ctx: &ExecCtx, state: &mut GameState, amount: i32) {
         return;
     }
     let start = state.engine.event_history.len();
-    crate::effect::execute(
+    // A crossing in the damage ends the program: no scan or lock follows.
+    if crate::effect::try_execute_v1(
         &EffectOp::DealDamage {
             target: TargetRef::Target(0),
             amount,
         },
         ctx,
         state,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     let Target::Player(player) = target else {
         return;
     };

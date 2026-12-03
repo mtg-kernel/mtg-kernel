@@ -149,14 +149,20 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .try_get(ctx.source)
                 .is_some_and(|live| live.zone == Zone::Stack)
             {
-                crate::effect::execute(
+                // A crossing in the entry ends the program: no charge
+                // counters follow.
+                if crate::effect::try_execute_v1(
                     &EffectOp::MoveObject {
                         object: ObjectRef::ThisSource,
                         to_zone: Zone::Battlefield,
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
             if state.objects.get(ctx.source).zone == Zone::Battlefield {
                 state.objects.get_mut(ctx.source).counters.charge = i32::from(ctx.x_value);

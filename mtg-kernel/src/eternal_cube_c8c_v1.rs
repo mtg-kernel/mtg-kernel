@@ -1487,14 +1487,19 @@ pub(crate) fn execute(op: &C8cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            crate::effect::execute(
+            // A crossing in the entry ends the program: no X record follows.
+            if crate::effect::try_execute_v1(
                 &EffectOp::MoveObject {
                     object: ObjectRef::ThisSource,
                     to_zone: Zone::Battlefield,
                 },
                 ctx,
                 state,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if ctx.x_value > 0
                 && state
                     .objects
@@ -1513,14 +1518,19 @@ pub(crate) fn execute(op: &C8cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            crate::effect::execute(
+            // A crossing in the entry ends the program: no X record follows.
+            if crate::effect::try_execute_v1(
                 &EffectOp::MoveObject {
                     object: ObjectRef::ThisSource,
                     to_zone: Zone::Battlefield,
                 },
                 ctx,
                 state,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if ctx.kicked
                 && ctx.x_value > 0
                 && state

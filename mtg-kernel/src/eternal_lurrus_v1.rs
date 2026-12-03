@@ -1671,8 +1671,10 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
             finish_flame_of_anor(state, ctx, *artifact, *creature, *spec);
         }
         LurrusOpV1::ForthEorlingasV1 { token_def } => {
-            if ctx.x_value > 0 {
-                crate::effect::execute(
+            // A crossing in the tokens ends the program: no monarch watch
+            // follows.
+            if ctx.x_value > 0
+                && crate::effect::try_execute_v1(
                     &EffectOp::CreateTokensDynamic {
                         token_def: *token_def,
                         controller: PlayerRef::Controller,
@@ -1681,7 +1683,10 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+            {
+                return;
             }
             let source = AbilitySourceContractV4::capture(state, ctx.source);
             let watch = MonarchWatchV1 {

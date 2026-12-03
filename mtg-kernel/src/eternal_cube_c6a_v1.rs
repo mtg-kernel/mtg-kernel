@@ -636,7 +636,7 @@ pub(crate) fn try_execute(op: &C6aOpV1, ctx: &ExecCtx, state: &mut GameState) ->
     crossed_v1(state)?;
     match op {
         C6aOpV1::PlundererCreateV1 => {
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::CreateToken {
                     token_def: card_id_by_name("Treasure Token")
                         .expect("registered Treasure Token"),
@@ -644,7 +644,7 @@ pub(crate) fn try_execute(op: &C6aOpV1, ctx: &ExecCtx, state: &mut GameState) ->
                 },
                 ctx,
                 state,
-            );
+            )?;
             if let Some(source) = ctx.ability_source_contract {
                 let mut pending = crate::eternal_cards_v1::delayed_trigger(
                     source,

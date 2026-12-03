@@ -615,11 +615,11 @@ pub(crate) fn try_execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) ->
             }
         }
         C4aOpV1::RabbitEntersV1 => {
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::PutSourceOntoBattlefieldWithXPlusOneCounters,
                 ctx,
                 state,
-            );
+            )?;
             if ctx.x_value >= 5
                 && state.engine.halted.is_none()
                 && state.objects.get(ctx.source).zone == Zone::Battlefield

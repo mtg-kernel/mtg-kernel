@@ -1351,15 +1351,20 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
             let card = live_link(state, card);
             // The Aura enters enchanting the card in the graveyard; its
-            // entry trigger returns the card.
-            crate::effect::execute(
+            // entry trigger returns the card. A crossing in the entry ends
+            // the program: no animating record follows.
+            if crate::effect::try_execute_v1(
                 &EffectOp::MoveObject {
                     object: ObjectRef::ThisSource,
                     to_zone: Zone::Battlefield,
                 },
                 ctx,
                 state,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if state.objects.get(ctx.source).zone == Zone::Battlefield {
                 let aura = live_link(state, ctx.source);
                 e7a_state(state).animating.push((aura, card));

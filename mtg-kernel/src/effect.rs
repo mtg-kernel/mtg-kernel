@@ -26824,13 +26824,13 @@ fn execute_in_departure_scope_v1(
                         host: None,
                     });
                 }
-                event::propose_and_commit(state, proposal);
+                event::try_propose_and_commit(state, proposal)?;
                 return Ok(());
             }
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 event::ProposedEvent::zone_change(ctx.source, Zone::Battlefield),
-            );
+            )?;
             let Ok(amount) = i16::try_from(ctx.x_value) else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -26879,13 +26879,13 @@ fn execute_in_departure_scope_v1(
                         }),
                     });
                 }
-                event::propose_and_commit(state, proposal);
+                event::try_propose_and_commit(state, proposal)?;
                 return Ok(());
             }
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 event::ProposedEvent::zone_change(ctx.source, Zone::Battlefield),
-            );
+            )?;
             let Ok(amount) = i16::try_from(ctx.x_value) else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,

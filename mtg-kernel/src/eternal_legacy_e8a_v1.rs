@@ -1713,14 +1713,19 @@ fn skyclave_token(ctx: &ExecCtx, state: &mut GameState) {
     };
     let (_, mana_value, owner) = e8a_state(state).skyclave_exiles.remove(position);
     let start = state.engine.event_history.len();
-    crate::effect::execute(
+    // A crossing in the token ends the program: no scan or record follows.
+    if crate::effect::try_execute_v1(
         &EffectOp::CreateToken {
             token_def: token_id(ILLUSION_TOKEN),
             controller: player_ref(ctx.controller, owner),
         },
         ctx,
         state,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     let created = state
         .engine
         .event_history

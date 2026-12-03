@@ -2827,11 +2827,17 @@ fn mobilize(ctx: &ExecCtx, state: &mut GameState, count: u8) {
     let mut tokens = Vec::new();
     for _ in 0..count {
         let start = state.engine.event_history.len();
-        crate::effect::execute(
+        // A crossing in a token ends the program: no later token, scan or
+        // record follows.
+        if crate::effect::try_execute_v1(
             &EffectOp::CreateTokenTappedAndAttacking { token_def: warrior },
             ctx,
             state,
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
         let created = state
             .engine
             .event_history

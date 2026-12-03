@@ -1112,7 +1112,7 @@ pub(crate) fn try_execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) ->
             {
                 return Ok(());
             }
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::AddCountersToTarget {
                     target_index: 0,
                     optional: false,
@@ -1122,7 +1122,7 @@ pub(crate) fn try_execute(op: &C7cOpV1, ctx: &ExecCtx, state: &mut GameState) ->
                 },
                 ctx,
                 state,
-            );
+            )?;
             if state.engine.halted.is_some() {
                 return Ok(());
             }
