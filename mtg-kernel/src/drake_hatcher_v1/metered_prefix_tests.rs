@@ -849,7 +849,9 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
     // Independently of the source-selection code: the latched source is an
     // item of the crossing row's own operation (its suspended effect, a
     // stack item or a waiting trigger, in the operation's recorded input or
-    // output world), not an object foreign to it.
+    // output world), or a permanent the operation tapped (a mana ability's
+    // land: a crossing in its activation names it), not an object foreign to
+    // it.
     let CommittedEvent::DrakeJournalV1 { record } = &warm.engine.event_history[crossing as usize]
     else {
         panic!("the crossing row is a Drake journal row");
@@ -877,9 +879,23 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
             .collect()
     };
     let operation = [items(&**original), items(&**output)].concat();
+    let seen = |world: &GameState| {
+        world
+            .objects
+            .try_get(source)
+            .map(|object| (object.zone, object.tapped))
+    };
+    use crate::state::Zone;
+    let tapped_by_it = matches!(
+        (seen(&**original), seen(&**output)),
+        (Some((Zone::Battlefield, false)), Some((Zone::Battlefield, true)))
+    );
     assert!(
-        operation.contains(&source),
-        "{source:?} is no item of the crossing row's operation: {operation:?}"
+        operation.contains(&source) || tapped_by_it,
+        "{source:?} is no item of the crossing row's operation ({operation:?}) and no \
+         permanent it tapped: (zone, tapped) before {:?}, after {:?}",
+        seen(&**original),
+        seen(&**output)
     );
     assert_eq!(
         settled,

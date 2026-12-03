@@ -43780,13 +43780,13 @@ mod tests {
         assert_eq!(restored, before);
     }
 
-    /// An already-issued terminal (here the end of the game) admits no
-    /// answer either: the helper's refusal names it, and the world is left
-    /// as it was.
+    /// An already-issued terminal (here the end of the game, a player
+    /// having lost) admits no answer either: the helper's refusal names it,
+    /// and the world is left as it was.
     #[test]
     fn the_test_helper_refuses_an_issued_terminal_by_name() {
         let mut state = ready_game_in_main1(1);
-        state.players[1].life = 0;
+        state.players[1].has_lost = true;
         let terminal = advance_until_decision(&mut state);
         assert!(
             matches!(terminal, Decision::GameOver { .. }),

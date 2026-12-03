@@ -983,6 +983,12 @@ pub(crate) fn apply(
             if state.engine.halted.is_some() {
                 return Err("Genesis Wave graveyard batch halted".into());
             }
+            // A crossing in the batch ends the resolution there: no remainder
+            // record. The resumable loop settles it with this spell's source
+            // (`step_bound_v1`).
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return Ok(false);
+            }
             let mut committed = c.clone();
             committed.ordinal += 1;
             committed.phase = PhaseV1::RemainderCommitted {
@@ -1046,6 +1052,12 @@ pub(crate) fn apply(
     event::batch_with_linked_aura_attachments_v1(state, events, c.attachments.clone());
     if state.engine.halted.is_some() {
         return Err("Genesis Wave simultaneous entry halted".into());
+    }
+    // A crossing in the entry batch (an observer of the entry included)
+    // ends the resolution there: no progress row for the graveyard step.
+    // The resumable loop settles it with this spell's source.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(false);
     }
     // An as-enters prompt retains the exact enclosing operation before any
     // entry. Its replay repeats this complete batch after the real answer.
