@@ -13,6 +13,7 @@ use crate::state::{
     AbilitySourceContractV4, GameState, StackItem, StackItemKind, StackTargetContractV4, Target,
     Zone,
 };
+use crate::step_bound_v1::StopV1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1712,6 +1712,7 @@ fn selected_spell_quote_branch_grant_v1(
                 chosen_prefix,
                 order,
                 reserved_graveyard,
+                &crate::step_bound_v1::PreviewMeterV1::detached(),
             );
             if joint.is_some() || choice == Some(true) {
                 return joint.map(|(mana, _)| mana);
@@ -1729,6 +1730,7 @@ fn selected_spell_quote_branch_grant_v1(
             chosen_prefix,
             order,
             reserved_graveyard,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
         )?;
         return Some(mana);
     }
@@ -2353,6 +2355,7 @@ pub(super) fn prepare_final_spell_payment_v1(
             &pending.sacrifice_chosen,
             Some(pending.graveyard_cost_first_v1?),
             optional_graveyard,
+            &crate::step_bound_v1::PreviewMeterV1::detached(),
         )?;
         (mana, Some(payment))
     } else {

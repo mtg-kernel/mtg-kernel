@@ -76,9 +76,15 @@ pub(crate) fn can_pay_attack_cost(state: &GameState, attackers: &[ObjectId]) -> 
 /// tapped them, with the effect-mana plan (the ordinary mana plan, then
 /// Treasures). The declaration's check found that plan on the same state,
 /// so this returns `false` only if that check was skipped.
-pub(crate) fn pay_attack_cost(state: &mut GameState, attackers: &[ObjectId]) -> bool {
+pub(crate) fn pay_attack_cost(
+    state: &mut GameState,
+    attackers: &[ObjectId],
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
     let Some(cost) = attack_cost(state, attackers) else {
         return false;
     };
-    cost == 0 || crate::engine::pay_effect_mana(state.active_player, &[], cost, state)
+    if cost == 0 {
+        return Ok(true);
+    }
+    crate::engine::pay_effect_mana(state.active_player, &[], cost, state)
 }

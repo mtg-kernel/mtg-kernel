@@ -1328,7 +1328,11 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         P1aOpV1::VandalDestroyV1 => {
-            if !crate::engine::pay_effect_mana(ctx.controller, &[ManaColor::R], 0, state) {
+            // A crossing in the payment stays latched for the dispatcher.
+            if !matches!(
+                crate::engine::pay_effect_mana(ctx.controller, &[ManaColor::R], 0, state),
+                Ok(true)
+            ) {
                 return;
             }
             if let Some(artifact) = legal_object_target(ctx, state, 0, vandal_target_spec()) {

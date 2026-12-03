@@ -1518,7 +1518,11 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         S1dOpV1::WaterbendManaV1 { amount } => {
-            if !crate::engine::pay_effect_mana(ctx.controller, &[], *amount, state) {
+            // A crossing in the payment is no invalid continuation.
+            if matches!(
+                crate::engine::pay_effect_mana(ctx.controller, &[], *amount, state),
+                Ok(false)
+            ) {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,

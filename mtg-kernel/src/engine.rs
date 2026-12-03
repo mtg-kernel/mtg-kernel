@@ -36035,9 +36035,18 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
     // attackers are tapped. The declaration's check found this payment on
     // the same state, so a failure is an engine fault and halts the game.
     #[cfg(feature = "eternal-fixtures")]
-    if !crate::eternal_sideboard_s1j_v1::pay_attack_cost(state, &attackers) {
-        let source = attackers.first().copied().unwrap_or(ObjectId(0));
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+    match crate::eternal_sideboard_s1j_v1::pay_attack_cost(state, &attackers) {
+        Ok(true) => {}
+        Ok(false) => {
+            let source = attackers.first().copied().unwrap_or(ObjectId(0));
+            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+        }
+        // The tax payment crossed: the declaration stops there, settled at
+        // the first attacker as the declaration's other stops are.
+        Err(crossed) => {
+            crossed.settle_at(state, attackers.first().copied().unwrap_or(ObjectId(0)));
+            return;
+        }
     }
     #[cfg(feature = "standard-magezero-fixtures")]
     crate::standard_cards_v1::record_attackers(state, attackers.len());

@@ -350,7 +350,11 @@ fn pay_or_sacrifice(ctx: &ExecCtx, state: &mut GameState, cost: Option<(&[ManaCo
         halt(state, ctx.source);
         return;
     };
-    if !crate::engine::pay_effect_mana(ctx.controller, colors, generic, state) {
+    // A crossing in the payment sacrifices nothing (it stays latched).
+    if matches!(
+        crate::engine::pay_effect_mana(ctx.controller, colors, generic, state),
+        Ok(false)
+    ) {
         echo_sacrifice(ctx, state);
     }
 }

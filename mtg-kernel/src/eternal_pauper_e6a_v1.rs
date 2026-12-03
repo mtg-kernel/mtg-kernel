@@ -1449,8 +1449,7 @@ fn try_foretell(state: &mut GameState, player: PlayerId, source: ObjectId) -> Re
     {
         return Err("the foretell special action is not available".into());
     }
-    let paid = crate::engine::pay_effect_mana(player, &[], 2, state);
-    crossed_v1(state)?;
+    let paid = crate::engine::pay_effect_mana(player, &[], 2, state)?;
     if !paid {
         return Err("foretell's {2} is not payable".into());
     }

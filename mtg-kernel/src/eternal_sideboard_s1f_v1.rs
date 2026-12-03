@@ -554,7 +554,11 @@ pub(crate) fn execute(op: &S1fOpV1, ctx: &ExecCtx, state: &mut GameState) {
         // interpreter.
         S1fOpV1::OverencumberedCombatV1 { .. } => halt(state, ctx.source),
         S1fOpV1::OverencumberedPayV1 { player, generic } => {
-            if !crate::engine::pay_effect_mana(*player, &[], *generic, state) {
+            // A crossing in the payment bans nothing (it stays latched).
+            if matches!(
+                crate::engine::pay_effect_mana(*player, &[], *generic, state),
+                Ok(false)
+            ) {
                 ban_attacks(state, ctx.source);
             }
         }

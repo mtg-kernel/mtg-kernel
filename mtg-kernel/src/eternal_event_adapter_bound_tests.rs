@@ -177,7 +177,7 @@ fn exile_links_and_swords_life_gain_require_the_move() {
         };
         let victim = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
         let ctx = context(&state, source, &[Target::Object(victim)]);
-        let ((fit, ()), (crossed, ())) = at_receipt(
+        let ((fit, _), (crossed, _)) = at_receipt(
             &state,
             source,
             |state| eternal_cards_v1::execute(&op, &ctx, state),

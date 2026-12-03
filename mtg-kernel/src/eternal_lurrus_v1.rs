@@ -417,8 +417,7 @@ fn try_put_companion_into_hand(
     if companion_action(state, player) != Some(source) {
         return Err("the companion special action is not available".into());
     }
-    let paid = crate::engine::pay_effect_mana(player, &[], 3, state);
-    crossed_v1(state)?;
+    let paid = crate::engine::pay_effect_mana(player, &[], 3, state)?;
     if !paid {
         return Err("the companion's {3} is not payable".into());
     }
