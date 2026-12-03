@@ -11224,7 +11224,7 @@ mod authority_visibility_tests {
                     hidden_by: None,
                     hidden_by_source: None,
                 });
-                batch.finish(&mut state);
+                batch.finish(&mut state).unwrap();
                 crate::authority_public_capture_v1::validate_state(&state).unwrap();
                 if !disguised {
                     assert!(!crate::engine::object_has_type(
@@ -11384,7 +11384,7 @@ mod garruk_entry_tests {
                     // 4 power / 0 toughness. No fabricated trigger/root/history.
                     state.objects.get_mut(entrant).counters.minus0_minus1 = 4;
                 }
-                batch.finish(&mut state);
+                batch.finish(&mut state).unwrap();
                 let captures: Vec<_> = state
                     .engine
                     .event_history
@@ -11522,7 +11522,7 @@ mod arahbo_entry_tests {
                 .v4
                 .effective_subtype_ids
                 .push(crate::card_def::Subtype::Cat.stable_id());
-            batch.finish(&mut state);
+            batch.finish(&mut state).unwrap();
             assert!(!engine::object_has_type(
                 &state,
                 equipment,
