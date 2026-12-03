@@ -51562,6 +51562,10 @@ mod t17_r12_entry_tests;
 #[path = "engine/t17_r12_driver_path_tests.rs"]
 mod t17_r12_driver_path_tests;
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r12_validation_tests.rs"]
+mod t17_r12_validation_tests;
+
 #[cfg(all(
     test,
     feature = "limited-fdn-fixtures",
