@@ -2536,19 +2536,25 @@ fn creature_count(state: &GameState, player: PlayerId) -> usize {
         .count()
 }
 
-fn add_plus_one_counters(state: &mut GameState, ctx: &ExecCtx, object: ObjectId, count: u8) {
+fn add_plus_one_counters(
+    state: &mut GameState,
+    ctx: &ExecCtx,
+    object: ObjectId,
+    count: u8,
+) -> crate::step_bound_v1::ChargeV1 {
     let binding = EffectObjectBinding {
         object,
         expected_zone: Zone::Battlefield,
         expected_zone_change_count: state.objects.get(object).zone_change_count,
     };
     for _ in 0..count {
-        crate::effect::execute(
+        crate::effect::try_execute_v1(
             &EffectOp::PutPlusOnePlusOneCounterOnBoundObject { object: binding },
             ctx,
             state,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Exile `object`, then return it to the battlefield tapped under its
@@ -2671,7 +2677,10 @@ fn guide_angel(ctx: &ExecCtx, state: &mut GameState) {
     let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::AttackingCreature) else {
         return;
     };
-    add_plus_one_counters(state, ctx, object, 2);
+    // A crossing counter ends the program: no flying grant or Angel type.
+    if add_plus_one_counters(state, ctx, object, 2).is_err() {
+        return;
+    }
     if state.objects.get(object).zone != Zone::Battlefield {
         return;
     }
@@ -2796,7 +2805,7 @@ fn phelia_return(ctx: &ExecCtx, state: &mut GameState, card: ObjectLinkV4) -> Ch
     let returned = state.objects.get(card.object);
     if returned.zone == Zone::Battlefield && returned.controller == ctx.controller {
         if let Some(phelia) = live_ability_source(ctx, state) {
-            add_plus_one_counters(state, ctx, phelia, 1);
+            add_plus_one_counters(state, ctx, phelia, 1)?;
         }
     }
     crossed_v1(state)
@@ -2962,7 +2971,7 @@ fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
                 .filter(|&object| crate::engine::has_effective_subtype(state, object, Subtype::Cat))
                 .collect::<Vec<_>>();
             for cat in cats {
-                add_plus_one_counters(state, ctx, cat, 1);
+                add_plus_one_counters(state, ctx, cat, 1)?;
             }
         }
         E5bOpV1::AjaniTokenThenDamageV1 => {

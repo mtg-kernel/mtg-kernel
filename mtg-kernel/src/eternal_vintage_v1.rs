@@ -985,7 +985,10 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 None => grants.push((link, *level, timestamp)),
             }
         }
-        VintageOpV1::EnterIfStillOnStackV1 => enter_battlefield(ctx, state),
+        // A crossing entry stays latched; nothing follows it here.
+        VintageOpV1::EnterIfStillOnStackV1 => {
+            let _ = enter_battlefield(ctx, state);
+        }
         VintageOpV1::LookAtOpponentHandV1 => {
             let viewer = ctx.controller;
             let opponent = viewer.opponent();
@@ -1001,7 +1004,10 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         VintageOpV1::EnterNamingV1 { named } => {
-            enter_battlefield(ctx, state);
+            // A crossing entry ends the program: no naming record follows.
+            if enter_battlefield(ctx, state).is_err() {
+                return;
+            }
             let Some(live) = state.objects.try_get(ctx.source) else {
                 return;
             };
@@ -1076,21 +1082,22 @@ fn live_link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
 
 /// The resolving permanent spell enters the battlefield, if it is still on
 /// the stack.
-fn enter_battlefield(ctx: &ExecCtx, state: &mut GameState) {
+fn enter_battlefield(ctx: &ExecCtx, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
     if state
         .objects
         .try_get(ctx.source)
         .is_some_and(|live| live.zone == Zone::Stack)
     {
-        crate::effect::execute(
+        crate::effect::try_execute_v1(
             &EffectOp::MoveObject {
                 object: crate::effect::ObjectRef::ThisSource,
                 to_zone: Zone::Battlefield,
             },
             ctx,
             state,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Phyrexian Metamorph: "You may have this creature enter as a copy of any
@@ -1120,7 +1127,8 @@ pub(crate) fn enter_as_copy(
                 halt(state, ctx.source);
                 return;
             }
-            enter_battlefield(ctx, state);
+            // A crossing entry stays latched; nothing follows it here.
+            let _ = enter_battlefield(ctx, state);
             return;
         }
         Ok(None) => {}
@@ -1132,7 +1140,10 @@ pub(crate) fn enter_as_copy(
     // The colors of mana spent to cast the Metamorph, read while it is still
     // the spell (0 when it was not cast), for a copied sunburst.
     let colors_spent = crate::eternal_lurrus_v1::colors_spent_on(state, ctx.source);
-    enter_battlefield(ctx, state);
+    // A crossing entry ends the program: no copy record follows.
+    if enter_battlefield(ctx, state).is_err() {
+        return;
+    }
     let host = ctx.source;
     if state.objects.get(host).zone != Zone::Battlefield {
         return;

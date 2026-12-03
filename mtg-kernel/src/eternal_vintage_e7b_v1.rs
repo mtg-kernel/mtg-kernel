@@ -2096,14 +2096,14 @@ pub(crate) fn drive(
             match tokens.as_slice() {
                 [] => {
                     let start = state.engine.event_history.len();
-                    crate::effect::execute(
+                    crate::effect::try_execute_v1(
                         &EffectOp::CreateToken {
                             token_def: token_id(JACE_TOKEN),
                             controller: PlayerRef::Controller,
                         },
                         &continuation.ctx,
                         state,
-                    );
+                    )?;
                     let created = state
                         .engine
                         .event_history
