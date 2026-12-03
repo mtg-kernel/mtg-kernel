@@ -1224,7 +1224,11 @@ mod tests {
             .event_history
             .note_step_v1()
             .defer_crossing_v1();
-        crate::standard_cards_v1::gain_control(&mut state, source, owner.opponent());
+        // This transfer's receipt is the crossing (65,537).
+        assert!(
+            crate::standard_cards_v1::try_gain_control(&mut state, source, owner.opponent())
+                .is_err()
+        );
         assert!(matches!(state.engine.event_history.last(),
             Some(CommittedEvent::OrderedGraveyardControlGainedV1 { permanent, .. })
                 if permanent.object == source));
