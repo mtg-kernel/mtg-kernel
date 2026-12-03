@@ -511,6 +511,14 @@ fn another_spell_cast_before<'a>(
     casts_before_batch > 0
 }
 
+/// Whether these printed abilities include the stack trigger that copies
+/// the spell itself when it is cast (Sage of the Skies).
+pub(crate) fn copies_itself_on_the_stack(abilities: &[TriggeredAbilityDef]) -> bool {
+    abilities.iter().any(|ability| {
+        ability.home_zone == Zone::Stack && ability.condition == CAST_SELF_AFTER_ANOTHER_SPELL
+    })
+}
+
 /// The archived cast uses the same intervening-if predicate as collection.
 /// Printings without this stack trigger impose no such condition.
 pub(crate) fn copy_cast_trigger_allows(
@@ -519,13 +527,12 @@ pub(crate) fn copy_cast_trigger_allows(
     cast_at: usize,
     caster: PlayerId,
 ) -> bool {
-    !abilities.iter().any(|ability| {
-        ability.home_zone == Zone::Stack && ability.condition == CAST_SELF_AFTER_ANOTHER_SPELL
-    }) || another_spell_cast_before(
-        state.engine.event_history.range_v2(..cast_at).iter(),
-        caster,
-        0,
-    )
+    !copies_itself_on_the_stack(abilities)
+        || another_spell_cast_before(
+            state.engine.event_history.range_v2(..cast_at).iter(),
+            caster,
+            0,
+        )
 }
 
 pub(crate) fn trigger_matches(

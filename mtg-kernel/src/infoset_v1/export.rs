@@ -1888,6 +1888,13 @@ fn export_versioned(
                 | crate::event::CommittedEvent::ZoneChange { .. }
                 | crate::event::CommittedEvent::SpellCast { .. }
                 | crate::event::CommittedEvent::CreateToken { .. }
+                // A spell copy's creation and departure records. V tracks no
+                // copy a producer makes (only a cast copy, at its SpellCast),
+                // so their references become tombstones, and an export with
+                // a live copy refuses at the copy's row (R1), as before the
+                // records.
+                | crate::event::CommittedEvent::SpellCopyCreatedV1 { .. }
+                | crate::event::CommittedEvent::SpellCopyCeasedV1 { .. }
                 // The public cast announcement right before SpellCast; an
                 // unlinked reference in it becomes an unnamed tombstone.
                 | crate::event::CommittedEvent::PublishedCastIdentityV1 { .. }
@@ -2324,7 +2331,10 @@ fn export_versioned(
 /// The import authenticates every stack spell and resolution continuation
 /// before its first decision. Refuse any canonical state it would refuse, so
 /// every published payload loads (a detached input spell, or an optional cost
-/// whose resolving row is gone).
+/// whose resolving row is gone). Play then authenticates a resolved permanent
+/// spell copy (Sage of the Skies' token) whenever it is a target or an
+/// ability source: refuse a state whose copy would fail there too, so every
+/// published payload resumes.
 fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
     let mut restored = out.clone();
     restored.restored_cast_receipts_v1.0 = true;
@@ -2338,8 +2348,19 @@ fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
                 RefusalCodeV1::R2,
                 format!("the export's stack continuation does not authenticate: {error}"),
             )
-        })
+        })?;
+    crate::engine::validate_resolved_permanent_copies_v1(&restored).map_err(|error| {
+        refuse(
+            RefusalCodeV1::R2,
+            format!("{R2_RESOLVED_COPY_DETAIL_V1}: {error}"),
+        )
+    })
 }
+
+/// The R2 detail of an export whose resolved permanent spell copy would not
+/// authenticate as a target or an ability source after the import.
+pub(crate) const R2_RESOLVED_COPY_DETAIL_V1: &str =
+    "a resolved spell copy would not authenticate after the import";
 
 /// Lead ruling 7 (a), R1 `same_name_batch`: the first (epoch, ending span
 /// item, origin zone, twin) at which a live reference's object left a zone

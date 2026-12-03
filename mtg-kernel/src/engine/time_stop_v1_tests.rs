@@ -477,6 +477,31 @@ fn paid_storm_virtual_time_stop_exiles_original_and_copy_then_copy_ceases_both_s
             assert!(disposed(branch, &copy).unwrap());
         }
         assert_eq!(state, replay);
+
+        // Review round 10: a save after the copy ceased restores. Its arena
+        // object keeps the exile zone, it records no departure, and the
+        // end-turn journal holds its row with its creation's incarnation.
+        assert_eq!(state.objects.get(copy.source).zone, Zone::Exile);
+        assert!(disposal_of_copy(&state, copy.source, copy.v4.stack_item_id)
+            .unwrap()
+            .is_some());
+        let mut reloaded = restore(&state);
+        next(&mut reloaded);
+        // A departure record for that copy, which the end-turn cease never
+        // writes, is refused on the copy.
+        let mut departed = state.clone();
+        departed
+            .engine
+            .event_history
+            .push(CommittedEvent::SpellCopyCeasedV1 {
+                copy: copy.source,
+                stack_item_id: copy.v4.stack_item_id,
+            });
+        let mut departed = restore(&departed);
+        assert!(matches!(
+            advance_until_decision(&mut departed),
+            Decision::Halted { source, .. } if source == copy.source
+        ));
     }
 }
 

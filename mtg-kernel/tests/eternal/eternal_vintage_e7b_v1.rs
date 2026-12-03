@@ -1667,6 +1667,78 @@ fn chain_of_vapor_bounces_and_its_controller_may_sacrifice_a_land_to_copy_it() {
     assert_eq!(zone(&state, regent), Zone::Battlefield);
 }
 
+/// Two links: P1's copy returns P0's Delver, and P0 then sacrifices a land
+/// to copy the copy onto P1's Murktide Regent. Every copy names the chain's
+/// root, and the second is made while the first resolves, so the first
+/// ceases after the second exists. A save after both ceased restores.
+#[test]
+fn chain_of_vapor_copied_twice_restores_after_both_copies_cease() {
+    let mut state = islands();
+    let chain = put(&mut state, P0, "Chain of Vapor", Zone::Hand);
+    let strix = put(&mut state, P1, "Baleful Strix", Zone::Battlefield);
+    let regent = put(&mut state, P1, "Murktide Regent", Zone::Battlefield);
+    let mine = put(&mut state, P0, "Delver of Secrets", Zone::Battlefield);
+    let land = put(&mut state, P1, "Island", Zone::Battlefield);
+    let my_land = put(&mut state, P0, "Island", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    cast(&mut state, chain, &[Target::Object(strix)]);
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseEffectTargets {
+            player: P1,
+            legal_targets,
+            selected_count: 0,
+            ..
+        } if legal_targets.contains(&Target::Object(land)) => {
+            Action::ChooseEffectTarget(Target::Object(land))
+        }
+        Decision::ChooseEffectTargets {
+            player: P1,
+            legal_targets,
+            selected_count: 0,
+            ..
+        } if legal_targets.contains(&Target::Object(mine)) => {
+            Action::ChooseEffectTarget(Target::Object(mine))
+        }
+        Decision::ChooseEffectTargets {
+            player: P0,
+            legal_targets,
+            selected_count: 0,
+            ..
+        } if legal_targets.contains(&Target::Object(my_land)) => {
+            Action::ChooseEffectTarget(Target::Object(my_land))
+        }
+        Decision::ChooseEffectTargets {
+            player: P0,
+            legal_targets,
+            selected_count: 0,
+            ..
+        } if legal_targets.contains(&Target::Object(regent)) => {
+            Action::ChooseEffectTarget(Target::Object(regent))
+        }
+        Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+        other => first_answer(other),
+    });
+    assert!(hand_contains(&state, P1, strix));
+    assert!(hand_contains(&state, P0, mine));
+    assert!(
+        hand_contains(&state, P1, regent),
+        "the second copy returned it"
+    );
+    assert_eq!(zone(&state, land), Zone::Graveyard);
+    assert_eq!(zone(&state, my_land), Zone::Graveyard);
+    let copies: Vec<ObjectId> = state
+        .objects
+        .iter()
+        .filter(|(_, object)| object.spell_copy_origin.is_some_and(|o| o.parent == chain))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(copies.len(), 2, "both copies name the chain's root");
+    let mut restored: GameState =
+        serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+    let decision = engine::advance_until_decision(&mut restored);
+    assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");
+}
+
 #[test]
 fn noxious_revival_puts_a_graveyard_card_on_top_of_its_owners_library() {
     let mut state = islands();

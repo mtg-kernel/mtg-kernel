@@ -259,6 +259,44 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
     Ok(())
 }
 
+/// The history position of the end-turn disposal whose original stack held
+/// the virtual spell copy `copy` with stack identity `stack_item_id`, if
+/// any: that resolution exiled the copy with the rest of the stack, and the
+/// copy then ceased (724.1b, 704) without a departure record. One copy row
+/// is disposed at most once.
+pub(crate) fn disposal_of_copy(
+    state: &GameState,
+    copy: ObjectId,
+    stack_item_id: StackItemId,
+) -> Result<Option<usize>, String> {
+    let mut found = None;
+    for (at, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::TimeStopJournalV1])
+    {
+        let Some(saved) = journal(event) else {
+            continue;
+        };
+        if !matches!(saved.operation, OperationV1::Dispose { .. }) {
+            continue;
+        }
+        let input = saved.original.restore(state, at)?;
+        if input.stack.iter().any(|row| {
+            row.kind == StackItemKind::Spell
+                && row.is_copy
+                && row.source == copy
+                && row.v4.stack_item_id == stack_item_id
+        }) {
+            if found.is_some() {
+                return Err("end-turn disposal of a spell copy was duplicated".into());
+            }
+            found = Some(at);
+        }
+    }
+    Ok(found)
+}
+
 /// A truthful terminal disposition for an exact old publication. It grants no
 /// right to execute the removed program and cannot close a reintroduced row.
 pub(crate) fn disposed(state: &GameState, item: &StackItem) -> Result<bool, String> {

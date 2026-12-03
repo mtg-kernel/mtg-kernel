@@ -473,6 +473,509 @@ fn bounced_token_in_hand_exports_in_every_later_mode() {
     }
 }
 
+/// A two-player game at P0's first decision in its first main phase, after
+/// the players drew in `draws` order (each draw takes the top of that
+/// player's list).
+fn copy_game(lists: &[Vec<u16>; 2], draws: &[PlayerId]) -> crate::state::GameState {
+    use crate::card_def::CARD_DEFS;
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::event::{propose_and_commit, ProposedEvent};
+    let mut state = crate::state::GameState::new_from_libraries_with_starting_player_v1(
+        &lists[0],
+        &lists[1],
+        |id| CARD_DEFS[usize::from(id)].name.to_string(),
+        1,
+        PlayerId::P0,
+    );
+    state.reveal_meaning_v3.enable();
+    for player in draws {
+        propose_and_commit(&mut state, ProposedEvent::draw(*player));
+    }
+    let mut decision = advance_until_decision(&mut state);
+    while state.step != crate::state::Step::Main1 {
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{decision:?}"
+        );
+        step(&mut state, Action::Pass).unwrap();
+        decision = advance_until_decision(&mut state);
+    }
+    assert!(
+        matches!(
+            decision,
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ),
+        "{decision:?}"
+    );
+    state
+}
+
+/// Three draws each, alternating from P0.
+const ALTERNATE_THREE: [PlayerId; 6] = [
+    PlayerId::P0,
+    PlayerId::P1,
+    PlayerId::P0,
+    PlayerId::P1,
+    PlayerId::P0,
+    PlayerId::P1,
+];
+
+/// The card of `def` in `player`'s hand.
+fn hand_card(state: &crate::state::GameState, player: PlayerId, def: u16) -> crate::ids::ObjectId {
+    *state.players[player.index()]
+        .hand
+        .iter()
+        .find(|id| state.objects.get(**id).card_def == def)
+        .expect("the card is in hand")
+}
+
+/// Passes priority until the stack is empty, and returns the decision the
+/// last resolution left.
+#[cfg(not(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+)))]
+fn pass_until_stack_empty(state: &mut crate::state::GameState) -> crate::engine::Decision {
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    loop {
+        let decision = advance_until_decision(state);
+        if state.stack.is_empty() {
+            return decision;
+        }
+        match decision {
+            Decision::CastSpellOrPass { .. } => step(state, Action::Pass).unwrap(),
+            other => panic!("unexpected decision while the stack resolves: {other:?}"),
+        }
+    }
+}
+
+/// Asserts that the export refuses with exactly `code` and `detail`, and
+/// publishes no payload.
+fn assert_export_refused(
+    result: Result<InfosetV1, ExportErrorV1>,
+    code: RefusalCodeV1,
+    detail: &str,
+    at: &str,
+) {
+    match result {
+        Err(ExportErrorV1::Refused { code: c, detail: d }) if c == code && d == detail => {}
+        other => panic!("{at}: {:?}", other.map(|exported| exported.sha256)),
+    }
+}
+
+/// The refusal of a position whose live spell copy a producer made: V tracks
+/// no such copy. For P0, whose hand the export pins, the copy is a pinned
+/// object at an epoch V never observed (R2); for P1, it could be either of
+/// two same-name cards in P0's hand (R1).
+fn live_copy_refusal(viewer: PlayerId) -> (RefusalCodeV1, &'static str) {
+    if viewer == PlayerId::P0 {
+        (RefusalCodeV1::R2, "a live reference to an unobserved epoch")
+    } else {
+        (RefusalCodeV1::R1, super::export::R1_SAME_NAME_HAND_DETAIL)
+    }
+}
+
+/// #1065 round 10, the lead's item 1: a spell copy's creation and departure
+/// records. P0 casts Lightning Bolt, then Weather the Storm, whose Storm
+/// trigger makes one copy; it gains life and ceases. A ceased copy that no
+/// other event names exports for both viewers in every mode, with Weather
+/// the Storm still waiting and after the stack resolved, and each exported
+/// state passes the restore checks again: the copy is not part of the
+/// export, and its records name tombstones. (811bff98 refused these
+/// positions: the records named an object V does not track.) FDN builds
+/// alone cannot place the Storm trigger.
+#[cfg(not(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+)))]
+#[test]
+fn spell_copy_positions_export_and_restore() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::state::{Target, Zone};
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let lists = [
+        vec![
+            id("Lightning Bolt"),
+            id("Weather the Storm"),
+            id("Mountain"),
+        ],
+        vec![id("Island"), id("Island"), id("Island")],
+    ];
+    let mut state = copy_game(&lists, &ALTERNATE_THREE);
+    let weather = hand_card(&state, PlayerId::P0, id("Weather the Storm"));
+    let bolt = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
+    let pool = &mut state.players[0].mana_pool;
+    pool[ManaColor::R.pool_index()] = 1;
+    pool[ManaColor::G.pool_index()] = 1;
+    pool[ManaColor::C.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(bolt)).unwrap();
+    step(
+        &mut state,
+        Action::ChooseTarget(Target::Player(PlayerId::P1)),
+    )
+    .unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    step(&mut state, Action::CastSpell(weather)).unwrap();
+    let copies = |state: &crate::state::GameState| -> Vec<crate::ids::ObjectId> {
+        state
+            .objects
+            .iter()
+            .filter(|(_, object)| {
+                object
+                    .spell_copy_origin
+                    .is_some_and(|origin| origin.parent == weather)
+            })
+            .map(|(id, _)| id)
+            .collect()
+    };
+    // Pass until the Storm copy has resolved and ceased.
+    loop {
+        let decision = advance_until_decision(&mut state);
+        let made = copies(&state);
+        if made.len() == 1 && !state.stack.iter().any(|row| made.contains(&row.source)) {
+            break;
+        }
+        match decision {
+            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            other => panic!("unexpected decision while the copies resolve: {other:?}"),
+        }
+    }
+    assert_eq!(state.stack.last().unwrap().source, weather);
+    for copy in copies(&state) {
+        assert_eq!(state.objects.get(copy).zone, Zone::Stack);
+    }
+    let check = |state: &crate::state::GameState, at: &str| {
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{at}, {mode}, viewer {viewer:?}");
+                let exported = export(&token_input(state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                assert!(
+                    exported.state.stack.iter().all(|row| !row.is_copy),
+                    "{at}: no copy row"
+                );
+                let mut restored: crate::state::GameState =
+                    serde_json::from_slice(&serde_json::to_vec(&exported.state).unwrap()).unwrap();
+                restored.restored_cast_receipts_v1.0 = true;
+                crate::engine::validate_restored_cast_receipts_v1(&mut restored)
+                    .unwrap_or_else(|error| panic!("{at}: the export restores: {error:?}"));
+            }
+        }
+    };
+    check(&state, "a ceased copy, its parent waits");
+    pass_until_stack_empty(&mut state);
+    assert_eq!(state.objects.get(weather).zone, Zone::Graveyard);
+    check(&state, "a ceased copy after the stack resolved");
+}
+
+/// #1065 round 10: P0 casts Lightning Bolt at P1 and copies it twice. V
+/// tracks no copy a producer makes, so while the copies wait the export
+/// refuses for both viewers in every mode (`live_copy_refusal`). After they
+/// resolve, each copy is the source of a Damage event, which names an object
+/// V does not track: the export refuses (R2) with the Bolt still waiting,
+/// and after it resolved, v3 and reveal v4 refuse with their damage-history
+/// rule. No payload is published.
+#[test]
+fn live_and_damage_dealing_spell_copies_refuse_export() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::state::Target;
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let lists = [
+        vec![id("Lightning Bolt"), id("Mountain"), id("Mountain")],
+        vec![id("Island"), id("Island"), id("Island")],
+    ];
+    let mut state = copy_game(&lists, &ALTERNATE_THREE);
+    let bolt = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(bolt)).unwrap();
+    step(
+        &mut state,
+        Action::ChooseTarget(Target::Player(PlayerId::P1)),
+    )
+    .unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let copies: Vec<crate::ids::ObjectId> = (0..2)
+        .map(|_| {
+            let (copy, row) =
+                crate::engine::copy_spell_for(&mut state, bolt, PlayerId::P0).unwrap();
+            crate::engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
+            copy
+        })
+        .collect();
+    for (mode, export) in EXPORT_MODES {
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            let (code, detail) = live_copy_refusal(viewer);
+            let at = format!("two live copies, {mode}, viewer {viewer:?}");
+            assert_export_refused(
+                export(&token_input(&state, viewer, &lists)),
+                code,
+                detail,
+                &at,
+            );
+        }
+    }
+    while state.stack.iter().any(|row| copies.contains(&row.source)) {
+        match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            other => panic!("unexpected decision while the copies resolve: {other:?}"),
+        }
+    }
+    assert_eq!(state.stack.last().unwrap().source, bolt);
+    let damage_named = "a Damage event names a hidden object";
+    for (mode, export) in EXPORT_MODES {
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            let at = format!("two ceased copies, the Bolt waits, {mode}, viewer {viewer:?}");
+            assert_export_refused(
+                export(&token_input(&state, viewer, &lists)),
+                RefusalCodeV1::R2,
+                damage_named,
+                &at,
+            );
+        }
+    }
+    while !state.stack.is_empty() {
+        match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            other => panic!("unexpected decision while the Bolt resolves: {other:?}"),
+        }
+    }
+    for (mode, export) in EXPORT_MODES {
+        let detail = if matches!(mode, "v3" | "reveal_v4") {
+            "unobserved Damage owner has no public event-time proof"
+        } else {
+            damage_named
+        };
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            let at = format!("two ceased copies after the Bolt, {mode}, viewer {viewer:?}");
+            assert_export_refused(
+                export(&token_input(&state, viewer, &lists)),
+                RefusalCodeV1::R2,
+                detail,
+                &at,
+            );
+        }
+    }
+}
+
+/// #1065 round 10 (third pre-review, cases 3 and 2): P0 casts Chain
+/// Lightning at itself, pays {R}{R} and copies it, then pays again as that
+/// copy resolves and copies the copy. V tracks no copy a producer makes, so
+/// at each choice to retarget a copy, and while each copy waits on the stack
+/// (the second after its parent copy ceased), the export refuses for both
+/// viewers in every mode (`live_copy_refusal`): no payload is published
+/// whose copy generation the choice would refuse when play resumes.
+#[test]
+fn chain_lightning_copy_positions_refuse_export() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::event::{propose_and_commit, ProposedEvent};
+    use crate::mana::ManaColor;
+    use crate::state::{Target, Zone};
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let lists = [
+        vec![
+            id("Chain Lightning"),
+            id("Mountain"),
+            id("Mountain"),
+            id("Mountain"),
+            id("Mountain"),
+        ],
+        vec![id("Island"), id("Island"), id("Island")],
+    ];
+    let draws = [
+        PlayerId::P0,
+        PlayerId::P0,
+        PlayerId::P0,
+        PlayerId::P0,
+        PlayerId::P0,
+        PlayerId::P1,
+        PlayerId::P1,
+        PlayerId::P1,
+    ];
+    let mut state = copy_game(&lists, &draws);
+    let chain = hand_card(&state, PlayerId::P0, id("Chain Lightning"));
+    for land in state.players[0].hand.clone() {
+        if land != chain {
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(land, Zone::Battlefield),
+            );
+        }
+    }
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(chain)).unwrap();
+    step(
+        &mut state,
+        Action::ChooseTarget(Target::Player(PlayerId::P0)),
+    )
+    .unwrap();
+    let refuses = |state: &crate::state::GameState, at: &str| {
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let (code, detail) = live_copy_refusal(viewer);
+                let at = format!("{at}, {mode}, viewer {viewer:?}");
+                assert_export_refused(
+                    export(&token_input(state, viewer, &lists)),
+                    code,
+                    detail,
+                    &at,
+                );
+            }
+        }
+    };
+    let mut parent = chain;
+    for copy_number in ["the first copy", "the second copy"] {
+        let mut decision = advance_until_decision(&mut state);
+        while matches!(decision, Decision::CastSpellOrPass { .. }) {
+            step(&mut state, Action::Pass).unwrap();
+            decision = advance_until_decision(&mut state);
+        }
+        assert!(
+            matches!(decision, Decision::ChooseSpellCopyPayment { player: PlayerId::P0, spell } if spell == parent),
+            "{copy_number}: {decision:?}"
+        );
+        step(&mut state, Action::ChooseSpellCopyPayment(true)).unwrap();
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::ChooseEffectOption { .. }),
+            "{copy_number}: {decision:?}"
+        );
+        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        let decision = advance_until_decision(&mut state);
+        let Decision::ChooseSpellCopyRetarget { copy, .. } = decision else {
+            panic!("{copy_number}: {decision:?}");
+        };
+        assert_eq!(
+            state
+                .objects
+                .get(copy)
+                .spell_copy_origin
+                .map(|origin| origin.parent),
+            Some(parent)
+        );
+        refuses(&state, &format!("{copy_number}'s retarget choice"));
+        step(&mut state, Action::ChooseSpellCopyRetarget(false)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack.last().unwrap().source, copy);
+        refuses(&state, &format!("{copy_number} waits"));
+        parent = copy;
+    }
+}
+
+/// #1065 round 10 (third pre-review, the export sweep's lead): Sage of the
+/// Skies copies itself, and the copy resolves first, so its token enters
+/// before the original. In an exported state the token fails the check the
+/// engine applies when it is a target or an ability source, both while the
+/// original waits on the stack and once it resolved (the export then orders
+/// the token ahead of its parent): the merge base published both positions,
+/// and play halted when the token was targeted. The export now refuses both
+/// (R2) for both viewers in every mode, rather than publish a payload that
+/// stops there.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn sage_token_positions_export_only_payloads_that_resume() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::state::Target;
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let lists = [
+        vec![
+            id("Lightning Bolt"),
+            id("Sage of the Skies"),
+            id("Lightning Bolt"),
+        ],
+        vec![id("Lightning Bolt"), id("Island"), id("Island")],
+    ];
+    let mut state = copy_game(&lists, &ALTERNATE_THREE);
+    let bolt = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
+    let sage = hand_card(&state, PlayerId::P0, id("Sage of the Skies"));
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(bolt)).unwrap();
+    step(
+        &mut state,
+        Action::ChooseTarget(Target::Player(PlayerId::P1)),
+    )
+    .unwrap();
+    let decision = pass_until_stack_empty(&mut state);
+    assert!(
+        matches!(
+            decision,
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ),
+        "{decision:?}"
+    );
+    state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+    step(&mut state, Action::CastSpell(sage)).unwrap();
+    // Pass until the copy has resolved into a token; P0 then has priority.
+    loop {
+        let decision = advance_until_decision(&mut state);
+        if state.players[0]
+            .battlefield
+            .iter()
+            .any(|id| state.objects.get(*id).spell_copy_origin.is_some())
+        {
+            assert!(
+                matches!(
+                    decision,
+                    Decision::CastSpellOrPass {
+                        player: PlayerId::P0,
+                        ..
+                    }
+                ),
+                "{decision:?}"
+            );
+            break;
+        }
+        match decision {
+            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            other => panic!("unexpected decision while the copy resolves: {other:?}"),
+        }
+    }
+    assert_eq!(state.stack.last().map(|item| item.source), Some(sage));
+    let refuses = |state: &crate::state::GameState, at: &str| {
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{at}, {mode}, viewer {viewer:?}");
+                match export(&token_input(state, viewer, &lists)) {
+                    Err(ExportErrorV1::Refused {
+                        code: RefusalCodeV1::R2,
+                        detail,
+                    }) if detail.starts_with(super::export::R2_RESOLVED_COPY_DETAIL_V1) => {}
+                    other => panic!("{at}: {:?}", other.map(|exported| exported.sha256)),
+                }
+            }
+        }
+    };
+    refuses(&state, "the original waits");
+    pass_until_stack_empty(&mut state);
+    refuses(&state, "the original resolved");
+}
+
 /// Issue 751: the state of [`bounced_token_state`] after the state-based
 /// sweep has made the token cease to exist in its owner's hand, after which
 /// the owner draws a card, cycles another through the graveyard back to the
