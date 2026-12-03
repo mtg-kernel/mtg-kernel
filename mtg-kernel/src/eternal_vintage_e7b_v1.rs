@@ -55,6 +55,7 @@ use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItemKind, Step, Target,
     Zone,
 };
+use crate::step_bound_v1::{self, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -1410,7 +1411,8 @@ pub(crate) fn trigger_matches(
 
 // ---- Effect leaves ------------------------------------------------------------------
 
-pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    step_bound_v1::crossed_v1(state)?;
     match op {
         E7bOpV1::DestroyTargetV1 => {
             if bound_target_in(ctx, state, 0, Zone::Battlefield).is_some() {
@@ -1432,14 +1434,11 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 if crate::engine::apply_live_stack_spell_departure(state, spell, Zone::Exile)
                     .is_err()
                 {
-                    if !crate::step_bound_v1::work_exceeded_v1(state) {
-                        halt(state, ctx.source);
-                    }
-                    return;
+                    step_bound_v1::crossed_v1(state)?;
+                    halt(state, ctx.source);
+                    return Ok(());
                 }
-                if crate::step_bound_v1::work_exceeded_v1(state) {
-                    return;
-                }
+                step_bound_v1::crossed_v1(state)?;
             }
         }
         E7bOpV1::TargetCardToLibraryTopV1 => {
@@ -1452,7 +1451,7 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7bOpV1::ExileSourceThenDrainV1 => {
             let Some(card) = graveyard_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
             if state.objects.get(card).zone == Zone::Exile {
@@ -1461,13 +1460,13 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7bOpV1::ReturnSourceToBattlefieldV1 { tapped } => {
             let Some(card) = graveyard_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             return_to_battlefield(state, card, *tapped);
         }
         E7bOpV1::SilversmoteReturnV1 => {
             let Some(card) = graveyard_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             let owner = state.objects.get(card).owner;
             if crate::standard_cards_v1::life_gained_this_turn(state, owner) >= 3 {
@@ -1481,18 +1480,18 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7bOpV1::MasterOfDeathV1 => {
             let Some(card) = graveyard_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             // "You may pay 1 life": a player with less than 1 life cannot.
             if state.players[ctx.controller.index()].life < 1 {
-                return;
+                return Ok(());
             }
             event::propose_and_commit(state, ProposedEvent::life_payment(ctx.controller, 1));
             event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Hand));
         }
         E7bOpV1::AmalgamScheduleV1 => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let card = ObjectLinkV4 {
                 object: contract.source,
@@ -1539,11 +1538,11 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 );
             }
         }
-        E7bOpV1::RagavanV1 => ragavan(state, ctx),
+        E7bOpV1::RagavanV1 => return ragavan(state, ctx),
         E7bOpV1::DrawOneV1 => crate::effect::execute(&draw_one(), ctx, state),
         E7bOpV1::SpellToLibraryV1 { spell, bottom } => {
             if !link_live_in(state, *spell, Zone::Stack) {
-                return;
+                return Ok(());
             }
             let placement = if *bottom {
                 event::LibraryPlacement::Bottom
@@ -1564,7 +1563,7 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7bOpV1::UroSacrificeUnlessEscapedV1 => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let escaped = contract
                 .zone_change_count
@@ -1578,7 +1577,7 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     })
                 });
             if !escaped {
-                execute(&E7bOpV1::SacrificeSourceV1, ctx, state);
+                execute(&E7bOpV1::SacrificeSourceV1, ctx, state)?;
             }
         }
         E7bOpV1::GolosExileV1 => golos(state, ctx.controller),
@@ -1587,29 +1586,27 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7bOpV1::GainControlOfTargetV1 => {
             let Some(artifact) = bound_target_in(ctx, state, 0, Zone::Battlefield) else {
-                return;
+                return Ok(());
             };
             if crate::engine::object_has_type(state, artifact, CardType::Artifact) {
-                let Ok(()) =
-                    crate::standard_cards_v1::try_gain_control(state, artifact, ctx.controller)
-                else {
-                    return;
-                };
+                crate::standard_cards_v1::try_gain_control(state, artifact, ctx.controller)?;
             }
         }
         E7bOpV1::DackEmblemV1 => {
             let Some(source) = ctx.ability_source_contract else {
                 halt(state, ctx.source);
-                return;
+                return Ok(());
             };
             e7b_state(state).dack_emblems.push((ctx.controller, source));
         }
         E7bOpV1::GainControlOfPermanentsV1 { permanents } => {
             for permanent in permanents {
-                if link_live_in(state, *permanent, Zone::Battlefield)
-                    && crate::standard_cards_v1::try_gain_control(state, permanent.object, ctx.controller).is_err()
-                {
-                    return;
+                if link_live_in(state, *permanent, Zone::Battlefield) {
+                    crate::standard_cards_v1::try_gain_control(
+                        state,
+                        permanent.object,
+                        ctx.controller,
+                    )?;
                 }
             }
         }
@@ -1653,10 +1650,10 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7bOpV1::AvatarCountersV1 => {
             let Some(creature) = bound_target_in(ctx, state, 0, Zone::Battlefield) else {
-                return;
+                return Ok(());
             };
             if !is_creature(state, creature) {
-                return;
+                return Ok(());
             }
             let lands = battlefield(state)
                 .filter(|&object| {
@@ -1686,6 +1683,7 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         | E7bOpV1::MayV1(_)
         | E7bOpV1::MayDiscardThenDrawV1 { .. } => halt(state, ctx.source),
     }
+    step_bound_v1::crossed_v1(state)
 }
 
 /// Puts the graveyard card `card` onto the battlefield under its owner's
@@ -1780,7 +1778,7 @@ fn consultation(state: &mut GameState, player: PlayerId, named: u16) {
 
 /// Ragavan: a Treasure token, then the top card of the opponent's library
 /// exiled; Ragavan's controller may cast it until end of turn.
-fn ragavan(state: &mut GameState, ctx: &ExecCtx) {
+fn ragavan(state: &mut GameState, ctx: &ExecCtx) -> ChargeV1 {
     crate::effect::execute(
         &EffectOp::CreateToken {
             token_def: token_id(TREASURE_TOKEN),
@@ -1789,14 +1787,15 @@ fn ragavan(state: &mut GameState, ctx: &ExecCtx) {
         ctx,
         state,
     );
+    step_bound_v1::crossed_v1(state)?;
     let player = ctx.controller.opponent();
     let Some(&top) = state.players[player.index()].library.first() else {
-        return;
+        return Ok(());
     };
-    event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile))?;
     let live = state.objects.get(top);
     if live.zone != Zone::Exile {
-        return;
+        return Ok(());
     }
     let zone_change_generation = live.zone_change_count;
     state
@@ -1811,6 +1810,7 @@ fn ragavan(state: &mut GameState, ctx: &ExecCtx) {
             play_or_cast: crate::engine::PlayOrCast::Cast,
             expiry: crate::engine::PlayPermissionExpiry::EndOfTurn,
         });
+    Ok(())
 }
 
 /// Golos: "Exile the top three cards of your library. You may play them
@@ -1905,7 +1905,8 @@ pub(crate) fn drive(
     continuation: &mut EffectContinuation,
     op: &E7bOpV1,
     path: Vec<u16>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
+    step_bound_v1::crossed_v1(state)?;
     let controller = continuation.ctx.controller;
     match op {
         E7bOpV1::ChainOfVaporV1 => {
@@ -1962,6 +1963,7 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             stage_retarget_slot(state, continuation, item, 0, Vec::new(), path)
+                .map_err(StopV1::from)
         }
         E7bOpV1::IchoridV1 => {
             let Some(card) = graveyard_ability_source(&continuation.ctx, state) else {
@@ -2162,7 +2164,7 @@ pub(crate) fn drive(
             Ok(true)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            execute(other, &continuation.ctx, state)?;
             Ok(false)
         }
     }
@@ -2248,32 +2250,29 @@ pub(crate) fn finish_selection(
     kind: &E7bChoiceV1,
     bindings: Vec<EffectObjectBinding>,
     selected: &[Target],
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     let player = choice.player;
     let chosen = bindings.first().copied();
     if let Some(binding) = chosen {
         if !choice.bindings.contains(&binding) {
-            return Err("the eternal choice picked an object it did not offer".to_string());
+            return Err("the eternal choice picked an object it did not offer".into());
         }
     }
     match kind {
         E7bChoiceV1::DredgeV1 => {
             #[cfg(feature = "eternal-fixtures")]
-            let native_error = |crossed| crate::step_bound_v1::StopV1::Crossed(crossed).into_native_v1();
-            #[cfg(feature = "eternal-fixtures")]
-            crate::effect::retain_legacy_draw_offer(state, continuation, choice).map_err(native_error)?;
+            crate::effect::retain_legacy_draw_offer(state, continuation, choice)?;
             crate::eternal_cards_v1::owned_draws_v1::staged::note_attempt(
                 state,
                 continuation,
                 &choice.path,
                 player,
             );
-            crate::step_bound_v1::crossed_native_v1(state)?;
+            step_bound_v1::crossed_v1(state)?;
             #[cfg(feature = "eternal-fixtures")]
-            crate::effect::record_draw_replacement_choice(state, continuation, choice, true)
-                .map_err(native_error)?;
+            crate::effect::record_draw_replacement_choice(state, continuation, choice, true)?;
             dredge::finish(state, continuation, choice, chosen);
-            crate::step_bound_v1::crossed_native_v1(state)?;
+            step_bound_v1::crossed_v1(state)?;
             #[cfg(feature = "eternal-fixtures")]
             dredge::stop_after_choice_draw(state, continuation, player, &choice.path)?;
             Ok(false)
@@ -2289,7 +2288,7 @@ pub(crate) fn finish_selection(
             if !link_live_in(state, binding_link(&land), Zone::Battlefield)
                 || state.objects.get(land.object).controller != player
             {
-                return Err("Chain of Vapor's land left its controller".to_string());
+                return Err("Chain of Vapor's land left its controller".into());
             }
             event::log_sacrifice(state, land.object);
             event::propose_and_commit(
@@ -2346,7 +2345,7 @@ pub(crate) fn finish_selection(
             chosen: earlier,
         } => {
             let Some(&target) = selected.first() else {
-                return Err("Commandeer's new target is missing".to_string());
+                return Err("Commandeer's new target is missing".into());
             };
             let mut so_far = earlier.clone();
             so_far.push(target);
@@ -2358,6 +2357,7 @@ pub(crate) fn finish_selection(
                 so_far,
                 choice.path.clone(),
             )
+            .map_err(StopV1::from)
         }
         E7bChoiceV1::IchoridExileV1 => {
             let Some(card) = chosen else {
@@ -2391,14 +2391,14 @@ pub(crate) fn finish_selection(
         }
         E7bChoiceV1::MinscSacrificeV1 => {
             let Some(creature) = chosen else {
-                return Err("Minsc & Boo sacrifices a creature".to_string());
+                return Err("Minsc & Boo sacrifices a creature".into());
             };
             if !link_live_in(state, binding_link(&creature), Zone::Battlefield)
                 || player != continuation.ctx.controller
                 || state.objects.get(creature.object).controller != player
                 || !is_creature(state, creature.object)
             {
-                return Err("Minsc & Boo lost its controlled sacrifice".to_string());
+                return Err("Minsc & Boo lost its controlled sacrifice".into());
             }
             // Freeze power and type before the actual sacrifice and zone move.
             let power = crate::engine::effective_power(state, creature.object);
@@ -2406,11 +2406,11 @@ pub(crate) fn finish_selection(
                 crate::engine::has_effective_subtype(state, creature.object, Subtype::Hamster);
             let captured = AbilitySourceContractV4::capture(state, creature.object);
             let sacrifice_at = state.engine.event_history.len();
-            event::log_sacrifice(state, creature.object);
-            event::propose_and_commit(
+            event::log_sacrifice_owned(state, creature.object, None)?;
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(creature.object, Zone::Graveyard),
-            );
+            )?;
             if state.engine.halted.is_some()
                 || link_live_in(state, binding_link(&creature), Zone::Battlefield)
             {
@@ -2453,7 +2453,7 @@ pub(crate) fn finish_selection(
                 || !link_live_in(state, binding_link(&card), Zone::Hand)
                 || state.objects.get(card.object).owner != player
             {
-                return Err("the discarded card left its owner's hand".to_string());
+                return Err("the discarded card left its owner's hand".into());
             }
             // The genuine discard path (madness included). The draw is the
             // next instruction at this leaf's path, where the draw

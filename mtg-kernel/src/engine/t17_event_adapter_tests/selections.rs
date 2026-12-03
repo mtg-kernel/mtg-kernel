@@ -1,0 +1,277 @@
+use super::*;
+use crate::effect::{EffectTargetSelectionPurpose, PendingEffectChoice};
+use crate::eternal_cards_v1::e3::{self, E3ChoiceV1};
+use crate::eternal_legacy_e8a_v1::E8aOpV1;
+use crate::eternal_vintage_e7b_v1::E7bOpV1;
+
+fn held(
+    state: &GameState,
+    source: ObjectId,
+    targets: &[Target],
+    op: &EternalOpV1,
+) -> EffectContinuation {
+    let mut context = ctx(state, source, targets);
+    let stack_item_id = StackItemId(17);
+    context.stack_item_id = Some(stack_item_id);
+    let row = StackItem {
+        kind: StackItemKind::TriggeredAbility,
+        source,
+        controller: P0,
+        targets: targets.to_vec(),
+        is_copy: false,
+        inline_effect: Some(EffectOp::StandardV1(standard(op.clone()))),
+        discarded: Vec::new(),
+        is_flashback: false,
+        mode_chosen: 0,
+        madness_offer: false,
+        kicked: false,
+        v4: StackStateV4 {
+            stack_item_id,
+            ability_source_contract: context.ability_source_contract,
+            target_contracts: context.target_contracts.clone(),
+            ..Default::default()
+        },
+    };
+    EffectContinuation {
+        resolving_item: row,
+        ctx: context,
+        frames: Vec::new(),
+        choice: None,
+        answered_choice_guard: None,
+    }
+}
+
+fn take_choice(continuation: &mut EffectContinuation) -> E3ChoiceV1 {
+    let Some(PendingEffectChoice::SelectTargets {
+        purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+        ..
+    }) = continuation.choice.take()
+    else {
+        panic!("expected an Eternal selection")
+    };
+    *choice
+}
+
+fn offer(
+    state: &mut GameState,
+    source: ObjectId,
+    targets: &[Target],
+    op: EternalOpV1,
+) -> (EffectContinuation, E3ChoiceV1) {
+    let mut pending = held(state, source, targets, &op);
+    assert!(e3::drive(state, &mut pending, &op, vec![]).unwrap());
+    let choice = take_choice(&mut pending);
+    (pending, choice)
+}
+
+#[test]
+fn imprint_and_sneak_stop_before_registering_the_moved_card() {
+    for imprint in [true, false] {
+        let mut state = world();
+        let (name, op, destination) = if imprint {
+            ("Chrome Mox", EternalOpV1::MayImprintFromHandV1, Zone::Exile)
+        } else {
+            (
+                "Sneak Attack",
+                EternalOpV1::SneakAttackV1,
+                Zone::Battlefield,
+            )
+        };
+        let source = put(&mut state, P0, name, Zone::Battlefield);
+        let card = put(&mut state, P0, "Wild Mongrel", Zone::Hand);
+        let (pending, choice) = offer(&mut state, source, &[], op);
+        let (fits, crossed) = boundary(
+            &state,
+            source,
+            |s| e3::finish_selection(s, &mut pending.clone(), &choice, &[Target::Object(card)]),
+            moved(card, Zone::Hand, destination),
+        );
+        let registered = |s: &GameState| {
+            if imprint {
+                !e3::imprint_mana_colors(s, source).is_empty()
+            } else {
+                standard_cards_v1::is_hasty_copy_incarnation(
+                    s,
+                    AbilitySourceContractV4::capture(s, card),
+                )
+            }
+        };
+        assert!(registered(&fits));
+        assert!(!registered(&crossed));
+    }
+}
+
+#[test]
+fn doomsday_stops_in_the_exile_batch_or_before_the_next_chosen_grave_card() {
+    let mut state = world();
+    let source = put(&mut state, P0, "Doomsday", Zone::Hand);
+    let chosen = [
+        put(&mut state, P0, "Island", Zone::Graveyard),
+        put(&mut state, P0, "Swamp", Zone::Graveyard),
+        put(&mut state, P0, "Daze", Zone::Library),
+        put(&mut state, P0, "Gush", Zone::Library),
+        put(&mut state, P0, "Brainstorm", Zone::Library),
+    ];
+    let discarded = put(&mut state, P0, "Island", Zone::Library);
+    let next_discard = put(&mut state, P0, "Swamp", Zone::Library);
+    let (pending, choice) = offer(&mut state, source, &[], EternalOpV1::DoomsdayPileV1);
+    let selected = chosen.map(Target::Object);
+    for in_batch in [false, true] {
+        let (first, from, to) = if in_batch {
+            (discarded, Zone::Library, Zone::Exile)
+        } else {
+            (chosen[0], Zone::Graveyard, Zone::Library)
+        };
+        let (fits, crossed) = boundary(
+            &state,
+            source,
+            |s| e3::finish_selection(s, &mut pending.clone(), &choice, &selected),
+            moved(first, from, to),
+        );
+        assert_eq!(fits.players[0].library.as_slice(), &chosen);
+        assert_eq!(crossed.objects.get(chosen[1]).zone, Zone::Graveyard);
+        if in_batch {
+            assert_eq!(crossed.objects.get(next_discard).zone, Zone::Library);
+            assert_eq!(crossed.objects.get(chosen[0]).zone, Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn atraxa_stops_after_the_first_chosen_card_reaches_hand() {
+    let mut state = world();
+    let source = put(&mut state, P0, "Atraxa, Grand Unifier", Zone::Battlefield);
+    let first = put(&mut state, P0, "Island", Zone::Library);
+    let second = put(&mut state, P0, "Wild Mongrel", Zone::Library);
+    let (mut pending, choice) = offer(&mut state, source, &[], EternalOpV1::AtraxaRevealV1);
+    assert!(
+        e3::finish_selection(&mut state, &mut pending, &choice, &[Target::Object(first)]).unwrap()
+    );
+    let choice = take_choice(&mut pending);
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        |s| e3::finish_selection(s, &mut pending.clone(), &choice, &[Target::Object(second)]),
+        moved(first, Zone::Library, Zone::Hand),
+    );
+    assert_eq!(fits.objects.get(second).zone, Zone::Hand);
+    assert_eq!(crossed.objects.get(second).zone, Zone::Library);
+}
+
+#[test]
+fn stoneforge_wishclaw_and_cloak_stop_before_their_following_effects() {
+    for (name, op, owner, from, to, picked) in [
+        (
+            "Stoneforge Mystic",
+            E8aOpV1::StoneforgeSearchV1,
+            P0,
+            Zone::Library,
+            Zone::Hand,
+            "Lion Sash",
+        ),
+        (
+            "Wishclaw Talisman",
+            E8aOpV1::WishclawSearchV1,
+            P0,
+            Zone::Library,
+            Zone::Hand,
+            "Island",
+        ),
+        (
+            "Cloak and Dagger, Entwined",
+            E8aOpV1::CloakAndDaggerV1,
+            P1,
+            Zone::Hand,
+            Zone::Exile,
+            "Wild Mongrel",
+        ),
+    ] {
+        let mut state = world();
+        let source = put(&mut state, P0, name, Zone::Battlefield);
+        let card = put(&mut state, owner, picked, from);
+        let targets = if op == E8aOpV1::CloakAndDaggerV1 {
+            vec![Target::Player(P1)]
+        } else {
+            vec![]
+        };
+        let (pending, choice) = offer(&mut state, source, &targets, EternalOpV1::E8aV1(op.clone()));
+        let (fits, crossed) = boundary(
+            &state,
+            source,
+            |s| e3::finish_selection(s, &mut pending.clone(), &choice, &[Target::Object(card)]),
+            moved(card, from, to),
+        );
+        let tail = |s: &GameState| match op {
+            E8aOpV1::StoneforgeSearchV1 => s
+                .known_hand_cards(P1, P0)
+                .iter()
+                .any(|entry| entry.object == card),
+            E8aOpV1::WishclawSearchV1 => s.objects.get(source).controller == P1,
+            E8aOpV1::CloakAndDaggerV1 => s
+                .eternal_v1
+                .as_ref()
+                .is_some_and(|e| !e.e8a.cloak_exiles.is_empty()),
+            _ => unreachable!(),
+        };
+        assert!(tail(&fits), "{name}");
+        assert!(!tail(&crossed), "{name}");
+    }
+}
+
+#[test]
+fn minsc_sacrifice_and_reflexive_damage_stop_before_their_journals() {
+    let mut state = world();
+    let source = put(&mut state, P0, "Minsc & Boo, Timeless Heroes", Zone::Hand);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(source, Zone::Battlefield),
+    );
+    // The fixture starts after the planeswalker's entry trigger.
+    state.engine.event_log.clear();
+    let boo = put(&mut state, P0, "Boo Token", Zone::Battlefield);
+    let draw = put(&mut state, P0, "Island", Zone::Library);
+    begin_activation(&mut state, P0, source, 1);
+    finalize_activation(&mut state);
+    let row = state.stack.pop().unwrap();
+    let op = EternalOpV1::E7bV1(E7bOpV1::MinscSacrificeV1);
+    let mut pending = held(&state, source, &[], &op);
+    pending.ctx.stack_item_id = Some(row.v4.stack_item_id);
+    pending.ctx.ability_source_contract = row.v4.ability_source_contract;
+    pending.resolving_item = row;
+    assert!(e3::drive(&mut state, &mut pending, &op, vec![]).unwrap());
+    let choice = take_choice(&mut pending);
+    let (mut paid, crossed) = boundary(
+        &state,
+        source,
+        |s| e3::finish_selection(s, &mut pending.clone(), &choice, &[Target::Object(boo)]),
+        moved(boo, Zone::Battlefield, Zone::Graveyard),
+    );
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|e| e.e7b.queued_triggers.is_empty()));
+    assert_eq!(
+        paid.eternal_v1.as_ref().unwrap().e7b.queued_triggers.len(),
+        1
+    );
+    start_at(&mut paid, 0);
+    collect_and_queue_triggers(&mut paid);
+    assert!(matches!(
+        drain_pending_triggers_or_decide(&mut paid),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    apply_choose_target(&mut paid, Target::Player(P1)).unwrap();
+    assert!(drain_pending_triggers_or_decide(&mut paid).is_none());
+    assert_eq!(paid.stack.last().unwrap().source, source);
+    let (fits, crossed) = boundary(
+        &paid,
+        source,
+        resolve_top_of_stack,
+        |e| matches!(e, CommittedEvent::Damage { source: id, target: Target::Player(P1), .. } if *id == source),
+    );
+    assert_eq!(fits.objects.get(draw).zone, Zone::Hand);
+    assert_eq!(crossed.objects.get(draw).zone, Zone::Library);
+    assert!(!crossed.engine.event_history.iter().any(|e| matches!(e,
+        CommittedEvent::EternalOwnedDrawV1 { journal } if matches!(**journal,
+            crate::eternal_cards_v1::owned_draws_v1::JournalV1::MinscDamageCompleted { .. }))));
+}
