@@ -462,7 +462,7 @@ fn worldspine_carries_staged_work_without_installing_the_shuffle() {
     let run = |state: &mut GameState| eternal_cards_v1::execute(&op, &case.ctx, state);
     let mut fit = case.state.clone();
     start_at(&mut fit, 0);
-    run(&mut fit);
+    let _ = run(&mut fit);
     let cost = steps_since_decision_v1(&fit);
     assert!((1..=128).contains(&cost));
     let receipt = moved(source, Zone::Graveyard, Zone::Library);
@@ -485,7 +485,7 @@ fn worldspine_carries_staged_work_without_installing_the_shuffle() {
         .expect("the staged move crosses on its graveyard-to-library receipt");
     let mut exact = case.state.clone();
     start_at(&mut exact, STEP_BOUND_V1 - cost);
-    run(&mut exact);
+    let _ = run(&mut exact);
     assert_eq!(steps_since_decision_v1(&exact), STEP_BOUND_V1);
     assert_eq!(exact, fit);
     assert_eq!(exact.engine.halted, None);
@@ -494,7 +494,7 @@ fn worldspine_carries_staged_work_without_installing_the_shuffle() {
     let mut stopped = case.state.clone();
     start_at(&mut stopped, STEP_BOUND_V1 - remaining);
     late_charges_v1::take();
-    run(&mut stopped);
+    let _ = run(&mut stopped);
     assert!(late_charges_v1::take().is_empty());
     assert_source(&stopped, source);
     assert_eq!(stopped.objects.get(source).zone, Zone::Graveyard);
@@ -610,7 +610,8 @@ fn jar_return_stops_before_rewriting_receipt_visibility() {
         &EternalOpV1::C5dV1(C5dOpV1::JarExileV1),
         &case.ctx,
         &mut case.state,
-    );
+    )
+    .unwrap();
     let serial = case.state.eternal_v1.as_ref().unwrap().c5d.jars[0].serial;
     // Both players can see the card at departure. The Jar's return tail
     // ordinarily restricts the receipt to the owner after the batch.
