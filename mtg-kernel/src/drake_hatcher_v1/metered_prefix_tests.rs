@@ -412,6 +412,9 @@ fn metered_validation_is_the_same_under_matching_foreign_and_absent_frames() {
     assert_eq!(run("foreign"), absent);
 }
 
+/// One alteration of a recorded world, with whether the world had what it alters.
+type Alteration = (&'static str, Box<dyn Fn(&mut GameState) -> bool>);
+
 /// Item 1, verdicts: warm validation and full validation agree on altered
 /// live state and on altered backward relations, and a covered edit of the
 /// covering enclosure gets the full validation's relation verdict. The warm
@@ -434,7 +437,7 @@ fn warm_and_full_metered_validations_agree_on_altered_states() {
         states.push(("published capture", state));
     }
     // Each alteration reports whether the state had what it alters.
-    let alterations: Vec<(&str, Box<dyn Fn(&mut GameState) -> bool>)> = vec![
+    let alterations: Vec<Alteration> = vec![
         ("unaltered", Box::new(|_: &mut GameState| true)),
         (
             "ledger",
@@ -880,7 +883,7 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
             )
             .collect()
     };
-    let operation = [items(&**original), items(&**output)].concat();
+    let operation = [items(original), items(output)].concat();
     let seen = |world: &GameState| {
         world
             .objects
@@ -889,7 +892,7 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
     };
     use crate::state::Zone;
     let tapped_by_it = matches!(
-        (seen(&**original), seen(&**output)),
+        (seen(original), seen(output)),
         (
             Some((Zone::Battlefield, false)),
             Some((Zone::Battlefield, true))
@@ -906,8 +909,8 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
         "{source:?} is no item of the crossing row's operation ({operation:?}), no \
          permanent it tapped and not the no-object source: (zone, tapped) before {:?}, \
          after {:?}",
-        seen(&**original),
-        seen(&**output)
+        seen(original),
+        seen(output)
     );
     assert_eq!(
         settled,
