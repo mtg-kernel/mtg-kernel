@@ -41,6 +41,7 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -330,6 +331,19 @@ pub(crate) fn finish_gut_sacrifice(
     choice: &E3ChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_gut_sacrifice(state, continuation, choice, bindings).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+    })
+}
+
+pub(crate) fn try_finish_gut_sacrifice(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, BoundCrossedV1> {
+    crossed_v1(state)?;
     let Some(card) = bindings.first() else {
         return Ok(false);
     };
@@ -340,11 +354,11 @@ pub(crate) fn finish_gut_sacrifice(
     }
     // Aang's Iceberg's sacrifice convention: replacement destinations still
     // pay the cost, but a permanent that never leaves has not been sacrificed.
-    crate::event::log_sacrifice(state, card.object);
-    crate::event::propose_and_commit(
+    crate::event::log_sacrifice_owned(state, card.object, None)?;
+    crate::event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change(card.object, Zone::Graveyard),
-    );
+    )?;
     if state.objects.get(card.object).zone != Zone::Battlefield {
         // Adeline's Full-card convention: this shared op enters attacking
         // the defending player, without a separate planeswalker choice.
@@ -361,7 +375,7 @@ pub(crate) fn finish_gut_sacrifice(
 /// Ragavan's damaged opponent convention in this two-player engine, with
 /// Golos's batch exile and ordinary-timing free-play permission. As with
 /// Golos, the permission chooses Play for a playable land, otherwise Cast.
-fn exile_opponents_top_two(state: &mut GameState, ctx: &ExecCtx) {
+fn exile_opponents_top_two(state: &mut GameState, ctx: &ExecCtx) -> ChargeV1 {
     let top = state.players[ctx.controller.opponent().index()]
         .library
         .iter()
@@ -369,14 +383,14 @@ fn exile_opponents_top_two(state: &mut GameState, ctx: &ExecCtx) {
         .copied()
         .collect::<Vec<_>>();
     if top.is_empty() {
-        return;
+        return Ok(());
     }
-    crate::event::propose_and_commit_batch(
+    crate::event::try_propose_and_commit_batch(
         state,
         top.iter()
             .map(|&object| ProposedEvent::zone_change(object, Zone::Exile))
             .collect(),
-    );
+    )?;
     for object in top {
         let live = state.objects.get(object);
         if live.zone != Zone::Exile {
@@ -404,6 +418,7 @@ fn exile_opponents_top_two(state: &mut GameState, ctx: &ExecCtx) {
                 expiry: crate::engine::PlayPermissionExpiry::EndOfTurn,
             });
     }
+    Ok(())
 }
 
 /// Experimental Synthesizer's identical impulse permission.
@@ -612,6 +627,13 @@ pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
 }
 
 pub(crate) fn execute(op: &C6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C6aOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C6aOpV1::PlundererCreateV1 => {
             crate::effect::execute(
@@ -635,10 +657,10 @@ pub(crate) fn execute(op: &C6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C6aOpV1::PlundererGiftV1 => {
             let Some(Target::Player(player)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             let Some(source) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !crate::engine::effect_target_is_legal_from_ability_source(
@@ -650,7 +672,7 @@ pub(crate) fn execute(op: &C6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     0,
                 )
             {
-                return;
+                return Ok(());
             }
             let mut event = ProposedEvent::create_token(
                 card_id_by_name("Treasure Token").expect("registered Treasure Token"),
@@ -685,13 +707,13 @@ pub(crate) fn execute(op: &C6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         // The resumable interpreter owns this leaf's selection.
         C6aOpV1::GutSacrificeV1 => {}
-        C6aOpV1::FallenShinobiHitV1 => exile_opponents_top_two(state, ctx),
+        C6aOpV1::FallenShinobiHitV1 => return exile_opponents_top_two(state, ctx),
         C6aOpV1::GauDamageV1 => {
             if !card_left_graveyard(state, ctx.controller) {
-                return;
+                return Ok(());
             }
             let Some(source) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let link = ObjectLinkV4 {
                 object: source.source,
@@ -727,6 +749,7 @@ pub(crate) fn execute(op: &C6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
     }
+    crossed_v1(state)
 }
 
 pub(crate) fn drive(
@@ -738,6 +761,9 @@ pub(crate) fn drive(
     if *op == C6aOpV1::GutSacrificeV1 {
         return Ok(offer_gut_sacrifice(state, continuation, path));
     }
-    execute(op, &continuation.ctx, state);
+    try_execute(op, &continuation.ctx, state).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+    })?;
     Ok(false)
 }

@@ -52,6 +52,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -686,24 +687,24 @@ pub(crate) fn note_became_monarch(state: &mut GameState, new_monarch: PlayerId) 
 
 // ---- Execution ----------------------------------------------------------------------
 
-fn run_urza_exile(ctx: &ExecCtx, state: &mut GameState) {
+fn run_urza_exile(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let player = ctx.controller;
     if state.shuffle_library(player).is_err() {
         state.engine.halted = Some((
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
             ctx.source,
         ));
-        return;
+        return Ok(());
     }
     let Some(card) = state.players[player.index()].library.first().copied() else {
-        return;
+        return Ok(());
     };
-    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
     let Some(live) = state.objects.try_get(card) else {
-        return;
+        return Ok(());
     };
     if live.zone != Zone::Exile {
-        return;
+        return Ok(());
     }
     let zone_change_generation = live.zone_change_count;
     let def = &CARD_DEFS[usize::from(live.card_def)];
@@ -712,7 +713,7 @@ fn run_urza_exile(ctx: &ExecCtx, state: &mut GameState) {
     } else if def.is_castable() {
         PlayOrCast::Cast
     } else {
-        return;
+        return Ok(());
     };
     state.engine.exile_play_permissions.push(PlayPermission {
         object: card,
@@ -723,6 +724,7 @@ fn run_urza_exile(ctx: &ExecCtx, state: &mut GameState) {
         without_mana_cost: FreeCastV1(true),
         any_mana_type: Default::default(),
     });
+    Ok(())
 }
 
 fn grant_black_widow_cast(
@@ -801,12 +803,12 @@ fn run_questing_beast_damage(ctx: &ExecCtx, state: &mut GameState, amount: i32) 
     );
 }
 
-fn run_palace_jailer_exile(ctx: &ExecCtx, state: &mut GameState) {
+fn run_palace_jailer_exile(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(Target::Object(victim)) = ctx.targets.first().copied() else {
-        return;
+        return Ok(());
     };
     let Some(source) = ctx.ability_source_contract else {
-        return;
+        return Ok(());
     };
     if !ctx.target_incarnation_matches(0, state)
         || !crate::engine::effect_target_is_legal_from_ability_source(
@@ -818,21 +820,21 @@ fn run_palace_jailer_exile(ctx: &ExecCtx, state: &mut GameState) {
             0,
         )
     {
-        return;
+        return Ok(());
     }
     let Some(live) = state.objects.try_get(victim) else {
-        return;
+        return Ok(());
     };
     let is_token = live.v4.is_token;
-    event::propose_and_commit(state, ProposedEvent::zone_change(victim, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(victim, Zone::Exile))?;
     if is_token {
-        return;
+        return Ok(());
     }
     let Some(exiled) = state.objects.try_get(victim) else {
-        return;
+        return Ok(());
     };
     if exiled.zone != Zone::Exile {
-        return;
+        return Ok(());
     }
     let link = ObjectLinkV4 {
         object: victim,
@@ -842,12 +844,20 @@ fn run_palace_jailer_exile(ctx: &ExecCtx, state: &mut GameState) {
         jailer_controller: ctx.controller,
         exiled: link,
     });
+    Ok(())
 }
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
-        C7bOpV1::UrzaShuffleExileTopPlayFreeV1 => run_urza_exile(ctx, state),
+        C7bOpV1::UrzaShuffleExileTopPlayFreeV1 => return run_urza_exile(ctx, state),
         // Asks a player, so it runs in `drive`.
         C7bOpV1::BlackWidowTriggerV1 => {}
         C7bOpV1::BlackWidowCounterV1 => run_black_widow_counter(ctx, state),
@@ -858,8 +868,9 @@ pub(crate) fn execute(op: &C7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         C7bOpV1::QuestingBeastDamagePlaneswalkerV1 { amount } => {
             run_questing_beast_damage(ctx, state, *amount)
         }
-        C7bOpV1::PalaceJailerExileV1 => run_palace_jailer_exile(ctx, state),
+        C7bOpV1::PalaceJailerExileV1 => return run_palace_jailer_exile(ctx, state),
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -869,6 +880,19 @@ pub(crate) fn drive(
     op: &C7bOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+    })
+}
+
+pub(crate) fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &C7bOpV1,
+    path: Vec<u16>,
+) -> Result<bool, BoundCrossedV1> {
+    crossed_v1(state)?;
     match op {
         C7bOpV1::BlackWidowTriggerV1 => {
             let controller = continuation.ctx.controller;
@@ -879,7 +903,10 @@ pub(crate) fn drive(
                 let Some(&card) = state.players[defender.index()].library.first() else {
                     break;
                 };
-                event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+                event::try_propose_and_commit(
+                    state,
+                    ProposedEvent::zone_change(card, Zone::Exile),
+                )?;
                 if state.engine.halted.is_some() {
                     return Ok(true);
                 }
@@ -934,7 +961,7 @@ pub(crate) fn drive(
             Ok(false)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state)?;
             Ok(false)
         }
     }

@@ -27,6 +27,7 @@ use crate::state::{
     AbilitySourceContractV4, FaceDownV1, GameState, ObjectLinkV4, SpellCastRouteV4, StackItemKind,
     Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -357,7 +358,7 @@ fn exile_top_face_down_playable(
     count: usize,
     expiry: PlayPermissionExpiry,
     flameshape: bool,
-) {
+) -> ChargeV1 {
     let cards: Vec<ObjectId> = state.players[player.index()]
         .library
         .iter()
@@ -365,16 +366,16 @@ fn exile_top_face_down_playable(
         .take(count)
         .collect();
     if cards.is_empty() {
-        return;
+        return Ok(());
     }
     let history_start = state.engine.event_history.len();
     let batch = cards
         .iter()
         .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
         .collect();
-    event::propose_and_commit_batch(state, batch);
+    event::try_propose_and_commit_batch(state, batch)?;
     if state.engine.halted.is_some() {
-        return;
+        return Ok(());
     }
     for card in cards {
         if state.objects.get(card).zone != Zone::Exile {
@@ -427,6 +428,7 @@ fn exile_top_face_down_playable(
                 flameshape,
             });
     }
+    Ok(())
 }
 
 // ---- Card programs ------------------------------------------------------------------
@@ -1006,21 +1008,22 @@ fn fanatic_return(
     controller: PlayerId,
     card: ObjectId,
     copied_def: Option<u16>,
-) {
+) -> ChargeV1 {
     let gy_link = live_link(state, card);
     {
         let c7a = c7a_state(state);
         c7a.pending_lifelink_entry = Some(gy_link);
         c7a.pending_metamorph_copy = copied_def.map(|def| (gy_link, def));
     }
-    event::propose_and_commit(
+    event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change_to_battlefield_under_controller(card, controller),
-    );
+    )?;
     if let Some(eternal) = state.eternal_v1.as_mut() {
         eternal.c7a.pending_lifelink_entry = None;
         eternal.c7a.pending_metamorph_copy = None;
     }
+    Ok(())
 }
 
 fn chandra_card_was_cast(state: &GameState, card: ObjectLinkV4) -> bool {
@@ -1038,19 +1041,26 @@ fn chandra_card_was_cast(state: &GameState, card: ObjectLinkV4) -> bool {
     })
 }
 
-fn chandra_deal_two(ctx: &ExecCtx, state: &mut GameState) {
-    event::propose_and_commit(
+fn chandra_deal_two(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    event::try_propose_and_commit(
         state,
         ProposedEvent::damage(ctx.source, Target::Player(ctx.controller.opponent()), 2),
-    );
+    )
 }
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C7aOpV1::ScarlettCantBlockV1 => {
             let Some(Target::Player(player)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.ability_source_contract.is_some_and(|source| {
                 crate::engine::effect_target_is_legal_from_ability_source(
@@ -1062,7 +1072,7 @@ pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     0,
                 )
             }) {
-                return;
+                return Ok(());
             }
             let turn = TurnV1::now(state);
             let entries = &mut c7a_state(state).cant_block_players;
@@ -1077,7 +1087,7 @@ pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 1,
                 PlayPermissionExpiry::EndOfTurn,
                 false,
-            );
+            )?;
         }
         C7aOpV1::GandalfNoncreatureV1 => {
             if let Some(contract) = ctx.ability_source_contract {
@@ -1111,11 +1121,11 @@ pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 2,
                 PlayPermissionExpiry::AsLongAsExiled,
                 true,
-            );
+            )?;
         }
         C7aOpV1::IntiReflexiveV1 => {
             let Some(Target::Object(creature)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !ctx.ability_source_contract.is_some_and(|source| {
@@ -1129,7 +1139,7 @@ pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     )
                 })
             {
-                return;
+                return Ok(());
             }
             let _ = event::add_plus_one_counters(state, creature, ctx.controller, 1);
             if state.objects.get(creature).zone == Zone::Battlefield {
@@ -1144,14 +1154,14 @@ pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C7aOpV1::MalcolmCounterV1 => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let link = ObjectLinkV4 {
                 object: contract.source,
                 zone_change_count: contract.zone_change_count,
             };
             if !link_live_in(state, link, Zone::Battlefield) {
-                return;
+                return Ok(());
             }
             let counters = &mut c7a_state(state).chorus_counters;
             if let Some((_, count)) = counters.iter_mut().find(|(recorded, _)| *recorded == link) {
@@ -1165,7 +1175,7 @@ pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 if let Some(eternal) = state.eternal_v1.as_mut() {
                     eternal.c7a.chandra_paid_casts.retain(|link| link != card);
                 }
-                chandra_deal_two(ctx, state);
+                chandra_deal_two(ctx, state)?;
             }
         }
         C7aOpV1::ChandraEmblemV1 => {
@@ -1178,7 +1188,7 @@ pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C7aOpV1::ChandraEmblemDamageV1 => {
             let Some(target) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !ctx.ability_source_contract.is_some_and(|source| {
@@ -1192,7 +1202,7 @@ pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     )
                 })
             {
-                return;
+                return Ok(());
             }
             event::propose_and_commit(state, ProposedEvent::damage(ctx.source, target, 5));
         }
@@ -1206,6 +1216,7 @@ pub(crate) fn execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             ));
         }
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -1215,6 +1226,19 @@ pub(crate) fn drive(
     op: &C7aOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+    })
+}
+
+pub(crate) fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &C7aOpV1,
+    path: Vec<u16>,
+) -> Result<bool, BoundCrossedV1> {
+    crossed_v1(state)?;
     let controller = continuation.ctx.controller;
     match op {
         C7aOpV1::FanaticEntryV1 => {
@@ -1274,7 +1298,7 @@ pub(crate) fn drive(
                     return Ok(true);
                 }
             }
-            fanatic_return(state, controller, card, None);
+            fanatic_return(state, controller, card, None)?;
             Ok(false)
         }
         C7aOpV1::IntiAttackV1 => {
@@ -1311,15 +1335,15 @@ pub(crate) fn drive(
         }
         C7aOpV1::ChandraExileCastOrBurnV1 => {
             let Some(&card) = state.players[controller.index()].library.first() else {
-                chandra_deal_two(&continuation.ctx, state);
+                chandra_deal_two(&continuation.ctx, state)?;
                 return Ok(false);
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
             if state.engine.halted.is_some() {
                 return Ok(false);
             }
             if state.objects.get(card).zone != Zone::Exile {
-                chandra_deal_two(&continuation.ctx, state);
+                chandra_deal_two(&continuation.ctx, state)?;
                 return Ok(false);
             }
             let link = live_link(state, card);
@@ -1350,11 +1374,11 @@ pub(crate) fn drive(
                     .chandra_paid_casts
                     .retain(|recorded| *recorded != link);
             }
-            chandra_deal_two(&continuation.ctx, state);
+            chandra_deal_two(&continuation.ctx, state)?;
             Ok(false)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state)?;
             Ok(false)
         }
     }
@@ -1369,6 +1393,23 @@ pub(crate) fn finish_selection(
     kind: &C7aChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_selection(state, continuation, choice, kind, bindings).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+pub(crate) fn try_finish_selection(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    kind: &C7aChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     let player = choice.player;
     match kind {
         C7aChoiceV1::FanaticMetamorphCopyV1 { card } => {
@@ -1385,7 +1426,7 @@ pub(crate) fn finish_selection(
             let copied_def = bindings
                 .first()
                 .map(|chosen| state.objects.get(chosen.object).card_def);
-            fanatic_return(state, player, card.object, copied_def);
+            fanatic_return(state, player, card.object, copied_def)?;
             Ok(false)
         }
         C7aChoiceV1::IntiAttackDiscardV1 => {

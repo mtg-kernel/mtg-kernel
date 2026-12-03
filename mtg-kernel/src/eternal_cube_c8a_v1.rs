@@ -66,6 +66,7 @@ use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, SpellCastRouteV4, StackItem,
     StackItemKind, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -922,6 +923,13 @@ pub(crate) fn quote_allowed(
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C8aOpV1::BonecrusherDamageV1 { player } => {
             event::propose_and_commit(
@@ -932,17 +940,17 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         C8aOpV1::TransformFrontToBackV1 => {
             let Some(contract) = ctx.ability_source_contract else {
                 halt(state, ctx.source);
-                return;
+                return Ok(());
             };
             let Some(live) = state.objects.try_get(contract.source) else {
-                return;
+                return Ok(());
             };
             if live.zone != Zone::Battlefield
                 || live.zone_change_count != contract.zone_change_count
                 || live.card_def != contract.card_def
                 || live.owner != contract.owner
             {
-                return;
+                return Ok(());
             }
             // CR 701.28a / 701.28f / 712.9: only a real transforming double-faced
             // permanent on its front face can transform in place; non-DFC clones
@@ -960,33 +968,33 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     .transform_face
                     .is_none()
             {
-                return;
+                return Ok(());
             }
             event::propose_and_commit(state, ProposedEvent::transform_in_place(contract.source, 1));
         }
         C8aOpV1::JaceMaybeTransformV1 => {
             if graveyard_cards(state, ctx.controller).len() < 5 {
-                return;
+                return Ok(());
             }
             let Some(contract) = ctx.ability_source_contract else {
                 halt(state, ctx.source);
-                return;
+                return Ok(());
             };
             let Some(live) = state.objects.try_get(contract.source) else {
-                return;
+                return Ok(());
             };
             if live.zone != Zone::Battlefield
                 || live.zone_change_count != contract.zone_change_count
                 || live.v4.face_index != 0
             {
-                return;
+                return Ok(());
             }
             let owner = live.owner;
             let is_token = live.v4.is_token;
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(contract.source, Zone::Exile),
-            );
+            )?;
             // CR 712.14a: check the exiled card's own physical transforming back
             // face AFTER the zone change has unwound any copy effect so a
             // single-faced clone or modal double-faced card stays in exile.
@@ -996,15 +1004,15 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 && exiled_def.name != JENNIFER_WALTERS;
             if !is_token && has_back_face && state.objects.get(contract.source).zone == Zone::Exile
             {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::transformed_battlefield_return(contract.source, 1, owner),
-                );
+                )?;
             }
         }
         C8aOpV1::JacePlusOneV1 => {
             let Some(Target::Object(creature)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !ctx.ability_source_contract.is_some_and(|source| {
@@ -1018,7 +1026,7 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     )
                 })
             {
-                return;
+                return Ok(());
             }
             let link = live_link(state, creature);
             c8a_state(state).jace_weakened.push(JaceWeakenV1 {
@@ -1028,7 +1036,7 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C8aOpV1::JaceMinusThreeV1 => {
             let Some(Target::Object(card)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !ctx.ability_source_contract.is_some_and(|source| {
@@ -1044,7 +1052,7 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     )
                 })
             {
-                return;
+                return Ok(());
             }
             let entry = JaceGraveyardCastV1 {
                 card: live_link(state, card),
@@ -1066,17 +1074,17 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C8aOpV1::SheHulkCommitDamageV1 { amount } => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let source_link = ObjectLinkV4 {
                 object: contract.source,
                 zone_change_count: contract.zone_change_count,
             };
             if she_hulk_already_used(state, source_link) {
-                return;
+                return Ok(());
             }
             let Some(target) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !crate::engine::effect_target_is_legal_from_ability_source(
@@ -1088,7 +1096,7 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     0,
                 )
             {
-                return;
+                return Ok(());
             }
             let now = TurnV1::now(state);
             c8a_state(state).she_hulk_used.push((source_link, now));
@@ -1096,7 +1104,7 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         C8aOpV1::RegrowthV1 => {
             let Some(Target::Object(card)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || !crate::engine::effect_target_is_legal(
@@ -1108,14 +1116,14 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     0,
                 )
             {
-                return;
+                return Ok(());
             }
             event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Hand));
         }
         C8aOpV1::EmeritusAbundancePrepareV1 => {
             // Intervening-if rechecked on resolution (CR 603.4).
             if controlled_land_count(state, ctx.controller) < 8 {
-                return;
+                return Ok(());
             }
             if let Some(source) = live_ability_source(ctx, state) {
                 crate::eternal_vintage_e7b_v1::prepare(state, source);
@@ -1129,6 +1137,7 @@ pub(crate) fn execute(op: &C8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             halt(state, ctx.source);
         }
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -1138,6 +1147,22 @@ pub(crate) fn drive(
     op: &C8aOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+pub(crate) fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &C8aOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     match op {
         C8aOpV1::RevealingEyeTransformV1 => {
             let Some(Target::Player(opponent)) = continuation.ctx.targets.first().copied() else {
@@ -1283,7 +1308,7 @@ pub(crate) fn drive(
                 return Ok(false);
             }
             if cards.len() == 8 {
-                exile_eight_and_prepare(state, &continuation.ctx, &cards);
+                exile_eight_and_prepare(state, &continuation.ctx, &cards)?;
                 return Ok(false);
             }
             let bindings: Vec<EffectObjectBinding> =
@@ -1305,23 +1330,23 @@ pub(crate) fn drive(
             Ok(true)
         }
         _ => {
-            execute(op, &continuation.ctx, state);
+            try_execute(op, &continuation.ctx, state)?;
             Ok(false)
         }
     }
 }
 
-fn exile_eight_and_prepare(state: &mut GameState, ctx: &ExecCtx, cards: &[ObjectId]) {
+fn exile_eight_and_prepare(state: &mut GameState, ctx: &ExecCtx, cards: &[ObjectId]) -> ChargeV1 {
     if cards.len() != 8 {
-        return;
+        return Ok(());
     }
     let batch = cards
         .iter()
         .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
         .collect();
-    event::propose_and_commit_batch(state, batch);
+    event::try_propose_and_commit_batch(state, batch)?;
     if state.engine.halted.is_some() {
-        return;
+        return Ok(());
     }
     let all_exiled = cards
         .iter()
@@ -1331,6 +1356,7 @@ fn exile_eight_and_prepare(state: &mut GameState, ctx: &ExecCtx, cards: &[Object
             crate::eternal_vintage_e7b_v1::prepare(state, source);
         }
     }
+    crossed_v1(state)
 }
 
 /// Applies an answered C8a resolution choice.
@@ -1341,6 +1367,23 @@ pub(crate) fn finish_selection(
     kind: &C8aChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_selection(state, continuation, choice, kind, bindings).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+pub(crate) fn try_finish_selection(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    kind: &C8aChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     match kind {
         C8aChoiceV1::RevealingEyeChooseNonlandV1 { opponent } => {
             let Some(card) = bindings.first() else {
@@ -1350,7 +1393,7 @@ pub(crate) fn finish_selection(
             if !link_live_in(state, binding_link(card), Zone::Hand)
                 || state.objects.get(card.object).owner != *opponent
             {
-                return Err("Revealing Eye chosen card left the opponent's hand".to_string());
+                return Err("Revealing Eye chosen card left the opponent's hand".into());
             }
             if !crate::eternal_cube_c9c_v1::opponent_effect_cant_cause_discard_or_sacrifice(
                 state,
@@ -1370,17 +1413,17 @@ pub(crate) fn finish_selection(
         }
         C8aChoiceV1::EmeritusIdeationExileEightV1 => {
             if bindings.len() != 8 {
-                return Err("Emeritus of Ideation must exile exactly eight cards".to_string());
+                return Err("Emeritus of Ideation must exile exactly eight cards".into());
             }
             let cards: Vec<ObjectId> = bindings.iter().map(|b| b.object).collect();
             for &binding in &bindings {
                 if !link_live_in(state, binding_link(&binding), Zone::Graveyard)
                     || state.objects.get(binding.object).owner != choice.player
                 {
-                    return Err("Emeritus of Ideation chosen card left the graveyard".to_string());
+                    return Err("Emeritus of Ideation chosen card left the graveyard".into());
                 }
             }
-            exile_eight_and_prepare(state, &continuation.ctx, &cards);
+            exile_eight_and_prepare(state, &continuation.ctx, &cards)?;
             Ok(false)
         }
     }
