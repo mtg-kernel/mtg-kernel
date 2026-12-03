@@ -17965,6 +17965,9 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             Ok(Some(decision)) => return decision,
             Ok(None) => {}
             Err(_) => {
+                if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
+                    return terminal;
+                }
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 continue;
@@ -23043,6 +23046,9 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
 
         let pending = state.engine.pending_triggers.remove(0);
         if let Err(_error) = push_trigger_onto_stack(state, pending.clone()) {
+            if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
+                return Some(terminal);
+            }
             #[cfg(test)]
             eprintln!("Trigger placement rejected: {_error}");
             state.engine.halted = Some((
@@ -23896,10 +23902,16 @@ fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(
     stop_if_crossed!();
     crate::drakuseth_damage_source_v76::publish(state, stack_item_id)?;
     stop_if_crossed!();
-    crate::extra_turn_v1::record_trigger_publication(state, &finalized);
+    // The record's charge may cross: the tail then stops at this trigger's
+    // source, as after every hook above.
+    crate::extra_turn_v1::record_trigger_publication(state, &finalized).defer_crossing_v1();
     stop_if_crossed!();
     #[cfg(feature = "eternal-fixtures")]
-    crate::copy_entry_v1::record_triggered_ability(state, &finalized)?;
+    if let Err(crate::step_bound_v1::StopV1::Refused(refusal)) =
+        crate::copy_entry_v1::record_triggered_ability(state, &finalized)
+    {
+        return Err(refusal);
+    }
     stop_if_crossed!();
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "trigger publication tail");
@@ -25779,12 +25791,17 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
                         .v4
                         .source_contract
                         .is_some_and(|contract| contract.zone_change_count == live_generation)
-            }) && {
-                let ceased = event::cease_to_exist(state, source);
-                faebloom_ceased = ceased;
-                !ceased
-            } {
-                return Err("the virtual spell copy could not cease to exist".to_string());
+            }) {
+                match event::try_cease_to_exist(state, source) {
+                    Ok(true) => faebloom_ceased = true,
+                    Ok(false) => {
+                        return Err("the virtual spell copy could not cease to exist".to_string());
+                    }
+                    Err(crossed) => {
+                        crossed.settle_at(state, source);
+                        return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+                    }
+                }
             }
             crate::eternal_vintage_e7b_v1::forget_prepare_copy(state, source);
         }
@@ -25816,7 +25833,7 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
 pub(crate) fn counter_stack_item_by_id(
     state: &mut GameState,
     stack_item_id: StackItemId,
-) -> Result<Option<StackItem>, String> {
+) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
     counter_stack_item_by_id_to_zone(state, stack_item_id, Zone::Graveyard)
 }
 
@@ -25827,10 +25844,20 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     state: &mut GameState,
     stack_item_id: StackItemId,
     counter_zone: Zone,
-) -> Result<Option<StackItem>, String> {
+) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
+    let countered = counter_stack_item_in_zone(state, stack_item_id, counter_zone);
+    crate::step_bound_v1::crossed_v1(state)?;
+    countered
+}
+
+fn counter_stack_item_in_zone(
+    state: &mut GameState,
+    stack_item_id: StackItemId,
+    counter_zone: Zone,
+) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
     // Its enclosing replays are work of this interval.
-    crate::step_bound_v1::validate_metered_v1(state, crate::drake_hatcher_v1::custody::validate)
-        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
+    crate::step_bound_v1::validate_metered_v1(state, crate::drake_hatcher_v1::custody::validate)?;
     if crate::drake_hatcher_v1::custody::relevant(state)
         && !crate::linked_aura_operation_v1::locally_owned(state)
     {
@@ -25849,7 +25876,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     crate::krenko_v1::validate_state(state)?;
     crate::fishing_pole_v39::lifecycle::validate_state(state)?;
     if stack_item_id == StackItemId::default() {
-        return Err("cannot counter an unstamped stack incarnation".to_string());
+        return Err("cannot counter an unstamped stack incarnation".into());
     }
     let positions = state
         .stack
@@ -25860,7 +25887,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     let position = match positions.as_slice() {
         [] => return Ok(None),
         [position] => *position,
-        _ => return Err("duplicate private stack-incarnation ids".to_string()),
+        _ => return Err("duplicate private stack-incarnation ids".into()),
     };
     let item = state.stack[position].clone();
     let hunter_counter_owner =
@@ -25932,18 +25959,26 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
         state,
         fake_death_counter_owner,
     )?;
+    crate::step_bound_v1::crossed_v1(state)?;
     if temporal_owner.is_some() && item.is_copy {
         if let Some(plan) = departure.take() {
-            apply_spell_departure(state, plan)?;
+            let departed = apply_spell_departure(state, plan);
+            crate::step_bound_v1::crossed_v1(state)?;
+            departed?;
         }
     } else {
         state.stack.remove(position);
         #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
+        {
+            crate::eternal_legacy_e7a_v1::note_countered_stack_item(state, &item);
+            crate::step_bound_v1::crossed_v1(state)?;
+        }
         #[cfg(feature = "eternal-fixtures")]
-        crate::copy_entry_v1::record_ability_countered_if_relevant(state, &item);
+        crate::copy_entry_v1::record_ability_countered_if_relevant(state, &item)?;
         crate::fiend_artisan_receipts_v1::record_countered(state, &item);
+        crate::step_bound_v1::crossed_v1(state)?;
         crate::etali_primal_storm_receipts_v1::record_countered(state, &item);
+        crate::step_bound_v1::crossed_v1(state)?;
     }
     if let Some(owner) = niv_counter {
         niv_mizzet_resolution_v1::counter(state, owner)?;
@@ -25960,25 +25995,25 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
             .event_history
             .push(CommittedEvent::CuratorFinishedV1 {
                 entry_history_index,
-            })
-            .defer_crossing_v1();
+            })?;
     }
     crate::harvester_receipts_v1::record_dispatch(
         state,
         &item,
         crate::harvester_receipts_v1::OutcomeV1::Countered,
     );
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::harvester_receipts_v1::record_finished(
         state,
         &item,
         crate::harvester_receipts_v1::OutcomeV1::Countered,
     );
+    crate::step_bound_v1::crossed_v1(state)?;
     if let Some(stack_item_id) = copied_counter {
         state
             .engine
             .event_history
-            .push(CommittedEvent::CopiedTokenSacrificeFinishedV1 { stack_item_id })
-            .defer_crossing_v1();
+            .push(CommittedEvent::CopiedTokenSacrificeFinishedV1 { stack_item_id })?;
     }
     if greatwurm_counter {
         crate::greatwurm_receipts_v1::record_dispatch(
@@ -25986,18 +26021,19 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
             item.v4.stack_item_id,
             crate::greatwurm_receipts_v1::DispatchV1::Countered,
         );
+        crate::step_bound_v1::crossed_v1(state)?;
         crate::greatwurm_receipts_v1::record_end(
             state,
             item.v4.stack_item_id,
             crate::greatwurm_receipts_v1::EndV1::Countered,
         );
+        crate::step_bound_v1::crossed_v1(state)?;
         state
             .engine
             .event_history
             .push(CommittedEvent::GreatwurmFinishedV1 {
                 stack_item_id: item.v4.stack_item_id,
-            })
-            .defer_crossing_v1();
+            })?;
     }
     if let Some(capture_history_index) = lathril_counter_capture {
         state
@@ -26005,8 +26041,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
             .event_history
             .push(CommittedEvent::LathrilCombatCounteredV1 {
                 capture_history_index,
-            })
-            .defer_crossing_v1();
+            })?;
     }
     crate::fake_your_own_death_v50::death_custody::finish_counter(state, fake_death_counter)?;
     crate::ajani_full_v42::lifecycle::record_removed(state, ajani_counter_owner.as_ref(), true)?;
@@ -26040,13 +26075,15 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
             crate::fake_your_own_death_v50::spell_custody::RemovalV50::Countered,
         )?;
     }
-    crate::extra_turn_v1::record_countered(state, temporal_owner);
+    crate::extra_turn_v1::record_countered(state, temporal_owner)?;
     crate::banishing_light_v1::record_removed(
         state,
         banishing_owner,
         crate::banishing_light_v1::RemovalV1::Countered,
     );
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::banishing_light_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::stromkirk_dispatch_v1::counter_removed(state, stromkirk_counter_owner.as_ref(), &item)?;
     crate::vampire_gourmand_dispatch_v2::counter_removed(
         state,
@@ -26096,6 +26133,7 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
         fixed_removal_owner,
         crate::fixed_source_damage_v3::OutcomeV3::Countered,
     )?;
+    crate::step_bound_v1::crossed_v1(state)?;
     effect::frenzied_goblin_resolution_v1::complete_unstarted(
         state,
         &item,
@@ -26104,9 +26142,12 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     effect::kaito_cunning_v75::record_not_resolved(state, &item, true)?;
     effect::chandra_flameshaper_v1::record_not_resolved(state, &item, true)?;
     crate::source_power_activation_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
     crate::authority_of_the_consuls_v1::record_countered(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::cerberus_capture_v1::record_countered(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::librarian_activation_v1::record_countered(state, &item, librarian_counter_owner)?;
     if let Some(owner) = ajani_counter_owner {
         crate::ajani_full_v42::lifecycle::complete(state, owner, None)?;
@@ -26117,9 +26158,13 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
         crate::fishing_pole_v39::lifecycle::complete(state, owner, None)?;
     }
     crate::librarian_activation_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::authority_of_the_consuls_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::cerberus_capture_v1::finish(state, &item);
+    crate::step_bound_v1::crossed_v1(state)?;
     crate::wildwood_capture_v1::close(state, &item, true);
+    crate::step_bound_v1::crossed_v1(state)?;
     if let Some(departure) = departure {
         apply_spell_departure(state, departure)?;
     }
@@ -26316,7 +26361,9 @@ fn apply_live_stack_spell_departure_placed(
         )?;
     }
     apply_spell_departure(state, departure)?;
-    crate::extra_turn_v1::record_other_departure(state, temporal_owner);
+    if crate::extra_turn_v1::record_other_departure(state, temporal_owner).is_err() {
+        return Ok(true);
+    }
     Ok(true)
 }
 
@@ -27544,6 +27591,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
     let temporal_owner = match temporal_owner {
         Some(owner) if item.kind == StackItemKind::ActivatedAbility => {
             if crate::extra_turn_v1::schedule_owned(state, owner).is_err() {
+                if stop_crossed_resolution_v1(state, &item) {
+                    return ResolutionProgress::Suspended;
+                }
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
@@ -27580,6 +27630,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         let scheduled = temporal_owner
             .is_some_and(|owner| crate::extra_turn_v1::schedule_owned(state, owner).is_ok());
         if !scheduled {
+            if stop_crossed_resolution_v1(state, &item) {
+                return ResolutionProgress::Suspended;
+            }
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -27749,6 +27802,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         if program != Some(crate::extra_turn_v1::recipe())
             || crate::extra_turn_v1::schedule_owned(state, owner).is_err()
         {
+            if stop_crossed_resolution_v1(state, &item) {
+                return ResolutionProgress::Suspended;
+            }
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -27887,6 +27943,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                     && state.engine.pending_optional_cost.is_none() =>
             {
                 if finish_resolved_stack_item(state, &item).is_err() {
+                    if stop_crossed_resolution_v1(state, &item) {
+                        return ResolutionProgress::Suspended;
+                    }
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                     return ResolutionProgress::Suspended;
@@ -28089,7 +28148,11 @@ fn advance_step(state: &mut GameState) {
                         state.turn += 1;
                     }
                 }
-                Err(_) => {
+                Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+                    crossed.settle(state);
+                    return;
+                }
+                Err(crate::step_bound_v1::StopV1::Refused(_)) => {
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                     return;
@@ -33289,6 +33352,7 @@ fn finish_optional_trigger_targets(state: &mut GameState) -> Result<(), String> 
     // to fail after the pending trigger was removed.
     let pending = state.engine.pending_triggers.remove(0);
     if push_trigger_onto_stack(state, pending.clone()).is_err() {
+        crate::step_bound_v1::crossed_native_v1(state)?;
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -34296,7 +34360,9 @@ pub(crate) fn copy_spell_for(
     copy.v4.paid_cost_refs = Vec::new();
     copy.v4.optional_additional_cost_paid = None;
     state.stack.push(copy);
-    crate::extra_turn_v1::record_publication(state, copy_stack_item);
+    if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
+        return None;
+    }
     if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
         || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(
             state,
@@ -34737,7 +34803,9 @@ fn create_spell_copy(state: &mut GameState, pending: &PendingSpellCopy) -> (Obje
         source_contract,
     );
     state.stack.push(copy);
-    crate::extra_turn_v1::record_publication(state, copy_stack_item);
+    if crate::extra_turn_v1::record_publication(state, copy_stack_item).is_err() {
+        return (copy_source, copy_stack_item);
+    }
     if crate::faebloom_trick_v43::publish_spell(state, copy_stack_item).is_err()
         || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(
             state,
@@ -35467,7 +35535,7 @@ fn apply_choose_paid_spell_copy(state: &mut GameState, option: u16) -> Result<()
 
 fn enter_spell_copy_retarget(state: &mut GameState, pending: &PendingSpellCopy) {
     let (copy_source, copy_stack_item) = create_spell_copy(state, pending);
-    if state.engine.halted.is_some() {
+    if state.engine.halted.is_some() || crate::step_bound_v1::work_exceeded_v1(state) {
         return;
     }
     let live = state
@@ -36416,7 +36484,12 @@ fn begin_cast_ex(
     {
         let mut scene = state.clone();
         materialize_begin_cast_v1(&mut scene, player, spell_id, forced_cast_method);
+        if crate::step_bound_v1::work_exceeded_v1(&scene) {
+            *state = scene;
+            return;
+        }
         if let Err(source) = validate_battlefield_pt(&scene) {
+            state.engine.event_history.set_step_budget_v1(scene.engine.event_history.step_budget_v1());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }
@@ -36505,7 +36578,13 @@ fn materialize_begin_cast_with_quote_v1(
         None
     };
     let sphinx_lore_choice = if forced_cast_method.is_none() && muldrotha_announcement.is_none() {
-        sphinx_lore_cast_v1::seed(state, spell_id, player)
+        match sphinx_lore_cast_v1::seed(state, spell_id, player) {
+            Ok(choice) => choice,
+            Err(crossed) => {
+                crossed.settle_at(state, spell_id);
+                return;
+            }
+        }
     } else {
         None
     };
@@ -37221,7 +37300,14 @@ fn finalize_owned_cast(
         mana_spent,
     );
     let greatwurm_payment_v1 = greatwurm_cast_v1::record_paid(state, greatwurm_payment_input)?;
-    let sphinx_lore_cast_v1 = sphinx_lore_cast_v1::record_finalized(state, &pending)?;
+    let sphinx_lore_cast_v1 = match sphinx_lore_cast_v1::record_finalized(state, &pending) {
+        Ok(receipt) => receipt,
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            crossed.settle_at(state, pending.spell);
+            return Ok(());
+        }
+        Err(crate::step_bound_v1::StopV1::Refused(error)) => return Err(error),
+    };
     let omniscience_cast_v1 = omniscience_cast_v1::record_finalized(state, &pending)?;
     muldrotha_v1::record_cast(state, &pending)?;
     #[cfg(feature = "eternal-fixtures")]
@@ -37309,10 +37395,13 @@ fn finalize_owned_cast(
         };
         let loss = if x_value > 0 {
             let start = state.engine.event_history.len();
-            event::propose_and_commit(
+            if let Err(crossed) = event::try_propose_and_commit(
                 state,
                 ProposedEvent::life_payment(pending.controller, i32::from(x_value)),
-            );
+            ) {
+                crossed.settle_at(state, pending.spell);
+                return Ok(());
+            }
             Some(
                 state
                     .engine
@@ -37333,7 +37422,7 @@ fn finalize_owned_cast(
         } else {
             None
         };
-        state
+        if let Err(crossed) = state
             .engine
             .event_history
             .push(CommittedEvent::CastLifeXPaidV1 {
@@ -37344,7 +37433,10 @@ fn finalize_owned_cast(
                 loss,
                 bloodletters,
             })
-            .defer_crossing_v1();
+        {
+            crossed.settle_at(state, pending.spell);
+            return Ok(());
+        }
     }
     #[cfg(feature = "eternal-fixtures")]
     if (cast_method != CastMethodV4::Omen
@@ -37549,7 +37641,9 @@ fn finalize_owned_cast(
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(());
     }
-    crate::extra_turn_v1::record_publication(state, stack_item_id);
+    if crate::extra_turn_v1::record_publication(state, stack_item_id).is_err() {
+        return Ok(());
+    }
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cards_v1::e3::note_cast(state, stack_item_id);
     crate::faebloom_trick_v43::publish_spell(state, stack_item_id)?;
@@ -38647,17 +38741,22 @@ fn push_paid_activation(
         return;
     }
     #[cfg(feature = "eternal-fixtures")]
-    if crate::copy_entry_v1::record_activated_ability(
+    if let Err(stop) = crate::copy_entry_v1::record_activated_ability(
         state,
         stack_item_id,
         frozen.payment_history_start,
-    )
-    .is_err()
-    {
-        state.engine.halted = Some((
-            UnsupportedMechanic::InvalidEffectContinuation,
-            pending.source,
-        ));
+    ) {
+        match stop {
+            crate::step_bound_v1::StopV1::Crossed(crossed) => {
+                crossed.settle_at(state, pending.source);
+            }
+            crate::step_bound_v1::StopV1::Refused(_) => {
+                state.engine.halted = Some((
+                    UnsupportedMechanic::InvalidEffectContinuation,
+                    pending.source,
+                ));
+            }
+        }
         return;
     }
     if let Some(revealed) = frozen.martyr_revealed {
@@ -38729,7 +38828,10 @@ fn push_paid_activation(
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "activation publication hooks");
     #[cfg(feature = "eternal-fixtures")]
-    crate::extra_turn_v1::record_publication(state, stack_item_id);
+    if let Err(crossed) = crate::extra_turn_v1::record_publication(state, stack_item_id) {
+        crossed.settle_at(state, pending.source);
+        return;
+    }
     crate::source_power_activation_v1::record_paid(state, stack_item_id);
     if crate::source_power_activation_v1::bombardment::mark_paid(
         state,
@@ -51117,3 +51219,27 @@ mod effective_keywords_parity_tests;
 #[cfg(test)]
 #[path = "engine/issued_admission_v1_tests.rs"]
 mod issued_admission_v1_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_copy_receipts_tests.rs"]
+mod t17_copy_receipts_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_cast_receipts_tests.rs"]
+mod t17_cast_receipts_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_extra_turn_tests.rs"]
+mod t17_extra_turn_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_zone_change_tests.rs"]
+mod t17_zone_change_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_draw_continuation_tests.rs"]
+mod t17_draw_continuation_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_control_change_tests.rs"]
+mod t17_control_change_tests;

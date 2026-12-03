@@ -647,6 +647,11 @@ pub(crate) mod deferred_sites_v1 {
 }
 
 impl BoundCrossedV1 {
+    /// Pass a crossing through a native caller whose error type is `String`.
+    pub(crate) fn into_native_v1(self) -> String {
+        RECONSTRUCTION_CROSSED_V1.into()
+    }
+
     /// Record the crossing on the world that carries the work: the bound
     /// halt, or the precedence an earlier halt or natural terminal keeps.
     pub(crate) fn settle(self, state: &mut GameState) -> Option<ObjectId> {
@@ -732,7 +737,7 @@ impl StopV1 {
     /// enclosing boundary settles it; a refusal stays itself.
     pub(crate) fn into_native_v1(self) -> String {
         match self {
-            Self::Crossed(_crossed) => RECONSTRUCTION_CROSSED_V1.into(),
+            Self::Crossed(crossed) => crossed.into_native_v1(),
             Self::Refused(refusal) => refusal,
         }
     }
@@ -1384,6 +1389,64 @@ fn halt_source(state: &GameState) -> Option<ObjectId> {
 /// Steps taken so far in the current driver call (zero at a boundary).
 pub fn steps_since_decision_v1(state: &GameState) -> u64 {
     state.engine.event_history.step_budget_v1().steps
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) mod receipt_tests_v1 {
+    use super::*;
+    use crate::event::CommittedEvent;
+    use crate::event_history_v1::StepBudgetV1;
+
+    pub(crate) fn start_at(state: &mut GameState, steps: u64) {
+        state.engine.event_history.set_step_budget_v1(StepBudgetV1 {
+            steps,
+            ..StepBudgetV1::default()
+        });
+    }
+
+    /// Find a new receipt in a small fixture, then run with that receipt
+    /// as step 65,536 and 65,537. The next charge, if any, can cross in the
+    /// first case. In the second case the crossing receipt must be last.
+    pub(crate) fn around_receipt<T>(
+        origin: &GameState,
+        run: impl Fn(&mut GameState) -> T,
+        receipt: impl Fn(&CommittedEvent) -> bool,
+    ) -> ((GameState, T), (GameState, T)) {
+        let history_start = origin.engine.event_history.len();
+        let find = |state: &GameState| {
+            state.engine.event_history.range_v2(history_start..state.engine.event_history.len())
+                .iter()
+                .position(&receipt)
+                .map(|at| history_start + at)
+        };
+        let mut pilot = origin.clone();
+        start_at(&mut pilot, 0);
+        run(&mut pilot);
+        let expected = find(&pilot).expect("fixture commits the selected receipt");
+        let cost = steps_since_decision_v1(&pilot);
+        assert!((1..=128).contains(&cost), "fixture cost: {cost}");
+
+        for remaining in 0..cost {
+            let mut crossed = origin.clone();
+            start_at(&mut crossed, STEP_BOUND_V1 - remaining);
+            let stopped = run(&mut crossed);
+            if find(&crossed) != Some(expected) {
+                continue;
+            }
+            assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
+            assert_eq!(crossed.engine.event_history.len(), expected + 1);
+            assert_eq!(
+                crossed.engine.event_history.get(expected),
+                pilot.engine.event_history.get(expected),
+            );
+            let mut below = origin.clone();
+            start_at(&mut below, STEP_BOUND_V1 - remaining - 1);
+            let continued = run(&mut below);
+            assert_eq!(find(&below), Some(expected));
+            return ((below, continued), (crossed, stopped));
+        }
+        panic!("the selected receipt was not reached at the boundary");
+    }
 }
 
 /// Where charges past a crossing come from (tests only): the call site of

@@ -1,8 +1,7 @@
 //! Select and bind the permission and cost of a graveyard cast before paying it.
 use super::*;
 use crate::effect::sphinx_lore_v1 as lore;
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, StopV1};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RouteV1 {
@@ -359,9 +358,12 @@ pub(super) fn seed(
     state: &mut GameState,
     id: ObjectId,
     player: PlayerId,
-) -> Option<(ChoiceV1, RouteV1)> {
+) -> Result<Option<(ChoiceV1, RouteV1)>, BoundCrossedV1> {
+    crossed_v1(state)?;
     let routes = routes(state, id, player);
-    let first = *routes.first()?;
+    let Some(&first) = routes.first() else {
+        return Ok(None);
+    };
     let o = state.objects.get(id);
     let options = OptionsV1 {
         spell: id,
@@ -379,15 +381,14 @@ pub(super) fn seed(
     state
         .engine
         .event_history
-        .push(CommittedEvent::SphinxLoreCastOptionsV1 { options })
-        .defer_crossing_v1();
-    Some((
+        .push(CommittedEvent::SphinxLoreCastOptionsV1 { options })?;
+    Ok(Some((
         ChoiceV1 {
             options_history_index: index,
             selected,
         },
         first,
-    ))
+    )))
 }
 pub(super) fn selected_method(route: RouteV1) -> CastMethodV4 {
     method(route)
@@ -504,7 +505,8 @@ pub(super) fn answer(state: &mut GameState, p: &PendingCast, index: u16) -> Resu
 pub(super) fn record_finalized(
     state: &mut GameState,
     p: &PendingCast,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<u64>, StopV1> {
+    crossed_v1(state)?;
     let Some(choice) = p.sphinx_lore_v1 else {
         return Ok(None);
     };
@@ -525,8 +527,7 @@ pub(super) fn record_finalized(
             choice,
             source: p.source_contract,
             stack_item_id,
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(Some(index))
 }
 pub(super) fn validate_finalized(

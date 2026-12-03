@@ -752,7 +752,11 @@ fn vintage_state(state: &mut GameState) -> &mut VintageStateV1 {
 
 pub(crate) fn finish_coveted_jewel_transfer(ctx: &ExecCtx, state: &mut GameState) {
     if let Some(jewel) = live_ability_source(ctx, state) {
-        crate::standard_cards_v1::gain_control(state, jewel, ctx.controller.opponent());
+        if crate::standard_cards_v1::try_gain_control(state, jewel, ctx.controller.opponent())
+            .is_err()
+        {
+            return;
+        }
         crate::engine::attempt_untap(state, jewel);
     }
 }
@@ -798,7 +802,9 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         VintageOpV1::BindCounterCastSpellV1 => halt(state, ctx.source),
         VintageOpV1::CounterCastSpellV1 { spell } => {
-            if crate::engine::counter_stack_item_by_id(state, *spell).is_err() {
+            if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                crate::engine::counter_stack_item_by_id(state, *spell)
+            {
                 halt(state, ctx.source);
             }
         }
@@ -1040,7 +1046,9 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::pay_plan(state, player, &plan);
                 }
                 None => {
-                    if crate::engine::counter_stack_item_by_id(state, *spell).is_err() {
+                    if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+                        crate::engine::counter_stack_item_by_id(state, *spell)
+                    {
                         halt(state, ctx.source);
                     }
                 }
@@ -2055,7 +2063,9 @@ fn first_spell_triggers(state: &mut GameState, events: &[CommittedEvent]) -> Vec
             continue;
         }
         if crate::eternal_opening_v1::record_first_spell_processed(state, caster, *spell).is_err() {
-            halt(state, *spell);
+            if !crate::step_bound_v1::work_exceeded_v1(state) {
+                halt(state, *spell);
+            }
             return Vec::new();
         }
         let vintage = vintage_state(state);

@@ -651,11 +651,15 @@ fn shuffle(state: &mut GameState, player: PlayerId) -> Result<(), String> {
 }
 
 /// Puts `card` onto the battlefield under `controller`'s control.
-fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: PlayerId) {
-    event::propose_and_commit(
+fn put_onto_battlefield(
+    state: &mut GameState,
+    card: ObjectId,
+    controller: PlayerId,
+) -> crate::step_bound_v1::ChargeV1 {
+    event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change_to_battlefield_under_controller(card, controller),
-    );
+    )
 }
 
 // ---- Programs named by the card database -------------------------------------------
@@ -1382,8 +1386,8 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     .retain(|(host, _)| *host != aura_link);
                 return;
             }
-            put_onto_battlefield(state, card.object, ctx.controller);
-            if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+            if put_onto_battlefield(state, card.object, ctx.controller).is_err()
+                || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {
                 return;
@@ -1443,13 +1447,15 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             }
             // The common pre-batch copy hook may suspend this resolution before entry.
-            put_onto_battlefield(state, card, ctx.controller);
-            if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+            if put_onto_battlefield(state, card, ctx.controller).is_err()
+                || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {
                 return;
             }
             if life > 0 {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Reanimate life-loss effect");
                 crate::effect::execute(
                     &EffectOp::LoseLife {
                         player: PlayerRef::Controller,
@@ -1477,8 +1483,8 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             else {
                 return;
             };
-            put_onto_battlefield(state, card, ctx.controller);
-            if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+            if put_onto_battlefield(state, card, ctx.controller).is_err()
+                || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {
                 return;
@@ -1527,7 +1533,8 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             );
             if let Some(card) = legal_object_target(ctx, state, 0, spec) {
                 let owner = state.objects.get(card).owner;
-                put_onto_battlefield(state, card, owner);
+                // No further work is needed in this leaf.
+                let _ = put_onto_battlefield(state, card, owner);
             }
         }
         E7aOpV1::GoblinWelderV1 => goblin_welder_effect(ctx, state),
@@ -2255,7 +2262,9 @@ pub(crate) fn finish_selection(
     match kind {
         E7aChoiceV1::GhostQuarterSearchV1 => {
             if let Some(card) = bindings.first() {
-                put_onto_battlefield(state, card.object, player);
+                put_onto_battlefield(state, card.object, player).map_err(|crossed| {
+                    crate::step_bound_v1::StopV1::Crossed(crossed).into_native_v1()
+                })?;
             }
             shuffle(state, player)?;
             Ok(false)

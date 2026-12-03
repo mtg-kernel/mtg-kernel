@@ -87,21 +87,30 @@ pub(crate) fn counter_target_controller(ctx: &ExecCtx, state: &GameState) -> Opt
 
 /// Ertai's first mode before its draw: counter the target. The drawer is the
 /// target's controller, saved before the counter; `None` draws nothing.
-pub(crate) fn counter_stack_target(ctx: &ExecCtx, state: &mut GameState) -> Option<PlayerId> {
-    let controller = counter_target_controller(ctx, state)?;
+pub(crate) fn counter_stack_target(
+    ctx: &ExecCtx,
+    state: &mut GameState,
+) -> Result<Option<PlayerId>, crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
+    let Some(controller) = counter_target_controller(ctx, state) else {
+        return Ok(None);
+    };
     let Some(crate::state::StackTargetContractV4::StackItem { stack_item_id, .. }) =
         ctx.target_contracts.first().copied()
     else {
-        return None;
+        return Ok(None);
     };
-    if crate::engine::counter_stack_item_by_id(state, stack_item_id).is_err() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            ctx.source,
-        ));
-        return None;
+    match crate::engine::counter_stack_item_by_id(state, stack_item_id) {
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => Err(crossed),
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ctx.source,
+            ));
+            Ok(None)
+        }
+        Ok(_) => Ok(Some(controller)),
     }
-    Some(controller)
 }
 
 /// The current controller of Ertai's legal permanent target.
@@ -115,8 +124,14 @@ pub(crate) fn destroy_target_controller(ctx: &ExecCtx, state: &GameState) -> Opt
 
 /// Ertai's second mode before its draw: destroy the target. The drawer is
 /// its controller, saved before the destruction; `None` draws nothing.
-pub(crate) fn destroy_target(ctx: &ExecCtx, state: &mut GameState) -> Option<PlayerId> {
-    let controller = destroy_target_controller(ctx, state)?;
+pub(crate) fn destroy_target(
+    ctx: &ExecCtx,
+    state: &mut GameState,
+) -> Result<Option<PlayerId>, crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
+    let Some(controller) = destroy_target_controller(ctx, state) else {
+        return Ok(None);
+    };
     crate::effect::execute(
         &EffectOp::DestroyObject {
             object: crate::effect::ObjectRef::Target(0),
@@ -124,7 +139,8 @@ pub(crate) fn destroy_target(ctx: &ExecCtx, state: &mut GameState) -> Option<Pla
         ctx,
         state,
     );
-    Some(controller)
+    crate::step_bound_v1::crossed_v1(state)?;
+    Ok(Some(controller))
 }
 
 pub(crate) fn execute(op: LegendEffectV1, ctx: &ExecCtx, state: &mut GameState) {
@@ -220,7 +236,7 @@ pub(crate) fn execute(op: LegendEffectV1, ctx: &ExecCtx, state: &mut GameState) 
         }
         LegendEffectV1::BindJodahCast | LegendEffectV1::JodahCastSnapshot(_) => {}
         LegendEffectV1::CounterStackTargetAndDraw => {
-            if let Some(controller) = counter_stack_target(ctx, state) {
+            if let Ok(Some(controller)) = counter_stack_target(ctx, state) {
                 crate::event::propose_and_commit(
                     state,
                     crate::event::ProposedEvent::draw(controller),
@@ -228,7 +244,7 @@ pub(crate) fn execute(op: LegendEffectV1, ctx: &ExecCtx, state: &mut GameState) 
             }
         }
         LegendEffectV1::DestroyTargetAndDraw => {
-            if let Some(controller) = destroy_target(ctx, state) {
+            if let Ok(Some(controller)) = destroy_target(ctx, state) {
                 crate::event::propose_and_commit(
                     state,
                     crate::event::ProposedEvent::draw(controller),

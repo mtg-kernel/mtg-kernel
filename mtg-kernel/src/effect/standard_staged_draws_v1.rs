@@ -158,7 +158,9 @@ pub(super) fn drive(
                 return Ok(false);
             }
             // The drawer was saved before the target left the stack.
-            if let Some(drawer) = legends::counter_stack_target(&ctx, state) {
+            if let Some(drawer) = legends::counter_stack_target(&ctx, state)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?
+            {
                 if state.engine.halted.is_none()
                     && !stage(state, continuation, leaf, path, drawer, 1)
                 {
@@ -174,7 +176,9 @@ pub(super) fn drive(
                 return Ok(false);
             }
             // The drawer was saved before the target was destroyed.
-            if let Some(drawer) = legends::destroy_target(&ctx, state) {
+            if let Some(drawer) = legends::destroy_target(&ctx, state)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?
+            {
                 if state.engine.halted.is_none()
                     && !stage(state, continuation, leaf, path, drawer, 1)
                 {

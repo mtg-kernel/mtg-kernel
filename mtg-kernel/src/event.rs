@@ -3967,6 +3967,7 @@ pub(crate) fn try_propose_and_commit(
     state: &mut GameState,
     event: ProposedEvent,
 ) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     #[cfg(test)]
     let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
     propose_event(state, event, false);
@@ -5450,7 +5451,9 @@ fn commit_with_entry_batch_and_source_color(
             if *object == copy.physical.source && *from == copy.physical.zone)
     });
     if let Some(copy) = metamorph_mage_copy.as_mut() {
-        copy.record_prepared(state);
+        if copy.record_prepared(state).is_err() {
+            return;
+        }
     }
     let entry_history_index = state.engine.event_history.len();
     if let CommittedEvent::Damage { source, target, .. } = &committed {
@@ -6428,7 +6431,7 @@ impl FinalZonePtPlanV1 {
                 // boost by merely writing v4.chosen_color.
                 let mut metamorph_mage_copy = metamorph_mage_copy;
                 if let Some(copy) = metamorph_mage_copy.as_mut() {
-                    copy.record_prepared(scene);
+                    copy.record_prepared(scene).map_err(|_| object)?;
                 }
                 let entry_index = scene.engine.event_history.len();
                 if scene
@@ -6988,22 +6991,29 @@ fn materialize_event_v1(
                     crate::gorehorn_damage_v1::before_departure(state, z.object);
                     crate::drakuseth_damage_source_v76::before_departure(state, z.object);
                     crate::equipment_damage_source_v4::before_departure(state, z.object);
-                    if z.to_zone != Zone::Battlefield {
-                        crate::source_power_activation_v1::bombardment::before_departure(
+                    if z.to_zone != Zone::Battlefield
+                        && crate::source_power_activation_v1::bombardment::before_departure(
                             state, z.object,
-                        );
+                        )
+                        .is_err()
+                    {
+                        return None;
                     }
                 }
                 #[cfg(feature = "standard-magezero-fixtures")]
-                if departure_power.is_some() {
+                let departure = if departure_power.is_some() {
                     crate::standard_keywords_v1::before_zone_change_with_power(
                         state,
                         z.object,
                         z.to_zone,
                         departure_power,
-                    );
+                    )
                 } else {
-                    crate::standard_keywords_v1::before_zone_change(state, z.object, z.to_zone);
+                    crate::standard_keywords_v1::before_zone_change(state, z.object, z.to_zone)
+                };
+                #[cfg(feature = "standard-magezero-fixtures")]
+                if departure.is_err() {
+                    return None;
                 }
                 if from == Zone::Battlefield
                     && abilities_removed_before.unwrap_or_else(|| {
@@ -7017,7 +7027,9 @@ fn materialize_event_v1(
                         zone_change_count: state.objects.get(z.object).zone_change_count,
                     };
                     state.engine.event_log.push(marker.clone());
-                    state.engine.event_history.push(marker).defer_crossing_v1();
+                    if state.engine.event_history.push(marker).is_err() {
+                        return None;
+                    }
                 }
                 #[cfg(feature = "eternal-fixtures")]
                 if from == Zone::Battlefield {
@@ -7701,6 +7713,7 @@ pub(crate) fn try_propose_and_commit_batch(
     state: &mut GameState,
     events: Vec<ProposedEvent>,
 ) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     #[cfg(test)]
     let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
     propose_and_commit_batch_unaudited(state, events);
@@ -8406,7 +8419,11 @@ fn commit_batch_survivors_native(
     crate::gorehorn_damage_v1::before_batch_departures(state, &survivors);
     crate::drakuseth_damage_source_v76::before_batch_departures(state, &survivors);
     crate::equipment_damage_source_v4::before_batch_departures(state, &survivors);
-    crate::source_power_activation_v1::bombardment::before_batch_departures(state, &survivors);
+    if crate::source_power_activation_v1::bombardment::before_batch_departures(state, &survivors)
+        .is_err()
+    {
+        return;
+    }
     crate::ashroot_animist_v1::before_batch_departures(state, &survivors);
     #[cfg(feature = "eternal-fixtures")]
     {
@@ -8846,7 +8863,9 @@ pub(crate) fn commit_sacrifice_death_group_v1(state: &mut GameState, chosen: &[O
             .collect::<Vec<_>>(),
     );
     for &object in chosen {
-        crate::source_power_activation_v1::bombardment::before_departure(state, object);
+        if crate::source_power_activation_v1::bombardment::before_departure(state, object).is_err() {
+            return;
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_cube_c9a_v1::before_departure(state, object, Zone::Graveyard, false);
     }
@@ -9042,7 +9061,9 @@ pub(crate) fn commit_sba_death_batch_v1(
             .collect::<Vec<_>>(),
     );
     for &object in &dying {
-        crate::source_power_activation_v1::bombardment::before_departure(state, object);
+        if crate::source_power_activation_v1::bombardment::before_departure(state, object).is_err() {
+            return;
+        }
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_cube_c9a_v1::before_departure(state, object, Zone::Graveyard, false);
     }
@@ -10325,6 +10346,14 @@ fn refresh_alesha_raid_power_lki(
 /// its leaves-the-battlefield return still resolves from the row by source
 /// contract.
 pub fn cease_to_exist(state: &mut GameState, id: ObjectId) -> bool {
+    try_cease_to_exist(state, id).unwrap_or(false)
+}
+
+pub(crate) fn try_cease_to_exist(
+    state: &mut GameState,
+    id: ObjectId,
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     let temporal_copy = state
         .stack
         .iter()
@@ -10360,10 +10389,12 @@ pub fn cease_to_exist(state: &mut GameState, id: ObjectId) -> bool {
                 .push(CommittedEvent::ExtraTurnVirtualCeasedV1 {
                     source,
                     stack_item_id,
-                })
-                .defer_crossing_v1();
+                })?;
         }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "virtual object relations");
         crate::banishing_light_v1::record_recipient_ceased(state, &banishing_records);
+        crate::step_bound_v1::crossed_v1(state)?;
         state.forget_hand_object(id);
         state.clear_object_relations(id);
         state
@@ -10371,7 +10402,7 @@ pub fn cease_to_exist(state: &mut GameState, id: ObjectId) -> bool {
             .linked_exile_records
             .retain(|record| record.exiled != id);
     }
-    removed
+    Ok(removed)
 }
 
 /// Returns whether `id` was actually present in `zone`'s list before being

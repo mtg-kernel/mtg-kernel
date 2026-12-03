@@ -1685,7 +1685,11 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let amount = crate::engine::stack_spell_mana_value(state, &item);
-            if crate::engine::counter_stack_item_by_id(state, item.v4.stack_item_id).is_err() {
+            let countered = crate::engine::counter_stack_item_by_id(state, item.v4.stack_item_id);
+            if crate::step_bound_v1::work_exceeded_v1(state) {
+                return;
+            }
+            if countered.is_err() {
                 halt(state, ctx.source);
                 return;
             }

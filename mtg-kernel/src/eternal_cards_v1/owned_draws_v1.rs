@@ -585,13 +585,17 @@ impl JournalV1 {
 }
 
 pub(crate) fn record(state: &mut GameState, journal: JournalV1) {
+    try_record(state, journal).defer_crossing_v1();
+}
+
+fn try_record(state: &mut GameState, journal: JournalV1) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     state
         .engine
         .event_history
         .push(CommittedEvent::EternalOwnedDrawV1 {
             journal: Box::new(journal),
         })
-        .defer_crossing_v1();
 }
 
 pub(crate) fn has_started(state: &GameState, item: StackItemId) -> bool {
@@ -784,6 +788,7 @@ pub(crate) fn begin_jewel_combat(
     state: &mut GameState,
     pending: &mut EffectContinuation,
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let Some((InstructionV1::JewelCombat, source)) = selected(state, pending) else {
         return Err("Coveted Jewel lost its original combat trigger".into());
     };
@@ -799,7 +804,8 @@ pub(crate) fn begin_jewel_combat(
             source,
             count,
             extra,
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     } else if draw_uninterrupted(state, drawer, count) {
         eternal_vintage_v1::finish_coveted_jewel_transfer(&pending.ctx, state);
     }
@@ -824,20 +830,22 @@ pub(crate) fn begin_outcome(
     source: StackSourceContractV4,
     returned_from: usize,
     count: u32,
-) {
+) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let drawer = pending.ctx.controller;
     if !dredge::owned_draw_needs_stage(state, drawer, count) {
         draw_uninterrupted(state, drawer, count);
-        return;
+        return crate::step_bound_v1::crossed_native_v1(state);
     }
     let returned_at = state.engine.event_history.len();
-    record(
+    try_record(
         state,
         JournalV1::OutcomeReturnedV1 {
             item: pending.resolving_item.v4.stack_item_id,
             start: returned_from,
         },
-    );
+    )
+    .map_err(|crossed| crate::step_bound_v1::StopV1::Crossed(crossed).into_native_v1())?;
     let extra = crate::event::draw_instruction_extra(state, drawer, count);
     start_instruction(
         state,
@@ -846,7 +854,8 @@ pub(crate) fn begin_outcome(
         SourceV1::Spell(source),
         count,
         extra,
-    );
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)
 }
 
 pub(crate) fn begin(
@@ -855,6 +864,7 @@ pub(crate) fn begin(
     op: &EternalOpV1,
     path: &[u16],
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let (instruction, source) =
         selected(state, pending).ok_or("Eternal draw lost its original source")?;
     if InstructionV1::from_op(op) != Some(instruction)
@@ -903,27 +913,29 @@ pub(crate) fn begin(
         }
         _ => instruction.count(state, &pending.ctx),
     };
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if total == 0 {
         finish_instruction(state, pending, instruction);
         return Ok(());
     }
     // Freeze Curie's base power before a draw or dredge can change it.
     if let Some(combat_at) = instruction.curie_combat(state, source) {
-        record(
+        try_record(
             state,
             JournalV1::CurieDrawCount {
                 item: pending.resolving_item.v4.stack_item_id,
                 combat_at,
                 count: total,
             },
-        );
+        )
+        .map_err(|crossed| crate::step_bound_v1::StopV1::Crossed(crossed).into_native_v1())?;
     }
     let drawer = instruction
         .drawer(&pending.ctx)
         .ok_or("Eternal draw lost its original drawer")?;
     let extra = crate::event::draw_instruction_extra(state, drawer, total);
-    start_instruction(state, pending, instruction, source, total, extra);
-    Ok(())
+    start_instruction(state, pending, instruction, source, total, extra)
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)
 }
 
 fn start_instruction(
@@ -933,14 +945,14 @@ fn start_instruction(
     source: SourceV1,
     total: u32,
     extra: u32,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     start_with(state, pending, instruction, source, total, |started| {
         if extra == 0 {
             JournalV1::Started(started)
         } else {
             JournalV1::StartedWithRiddlerV1 { started, extra }
         }
-    });
+    })
 }
 
 fn start_with(
@@ -950,7 +962,8 @@ fn start_with(
     source: SourceV1,
     total: u32,
     journal: impl FnOnce(StartedV1) -> JournalV1,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let started_at = state.engine.event_history.len();
     let started = StartedV1 {
         item: pending.resolving_item.v4.stack_item_id,
@@ -961,12 +974,13 @@ fn start_with(
         initial_library_len: (instruction == InstructionV1::Tamiyo)
             .then_some(state.players[pending.ctx.controller.index()].library.len()),
     };
-    record(state, journal(started));
+    try_record(state, journal(started))?;
     state.eternal_owned_draw_progress_v1 = Some(ProgressV1 {
         started_at,
         completed: 0,
     });
     stage(pending, instruction, 0);
+    Ok(())
 }
 
 fn progress(
@@ -1043,6 +1057,7 @@ pub(crate) fn complete(
     ordinal: u32,
     path: &[u16],
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let (progress, started, attempts) =
         progress(state, pending).ok_or("Eternal draw lost its native start")?;
     if ordinal != progress.completed
@@ -1056,13 +1071,14 @@ pub(crate) fn complete(
         .drawer(&pending.ctx)
         .ok_or("Eternal draw lost its original drawer")?;
     let completed = ordinal + 1;
-    record(
+    try_record(
         state,
         JournalV1::Completed {
             started_at: progress.started_at,
             ordinal,
         },
-    );
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     let terminal = draw_won_game(state, drawer);
     if terminal || completed == attempts {
         state.eternal_owned_draw_progress_v1 = None;
@@ -1098,7 +1114,8 @@ pub(crate) fn complete(
                         shuffled_at,
                         drawer.opponent(),
                         started.source,
-                    );
+                    )
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                 }
                 InstructionV1::Room {
                     kind: rooms::KindV1::MadWizard,

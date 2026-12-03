@@ -582,7 +582,9 @@ fn materialize_validated_copy_snapshot(
     validate_spell_source_contract_fields(state, &copy)?;
     state.stack.push(copy);
     log_final_targeting_events(state, id)?;
-    crate::extra_turn_v1::record_publication(state, id);
+    if let Err(crossed) = crate::extra_turn_v1::record_publication(state, id) {
+        crossed.settle_at(state, source);
+    }
     Ok(())
 }
 

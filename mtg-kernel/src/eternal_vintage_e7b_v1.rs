@@ -1432,7 +1432,12 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 if crate::engine::apply_live_stack_spell_departure(state, spell, Zone::Exile)
                     .is_err()
                 {
-                    halt(state, ctx.source);
+                    if !crate::step_bound_v1::work_exceeded_v1(state) {
+                        halt(state, ctx.source);
+                    }
+                    return;
+                }
+                if crate::step_bound_v1::work_exceeded_v1(state) {
                     return;
                 }
             }
@@ -1552,7 +1557,9 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             )
             .is_err()
             {
-                halt(state, ctx.source);
+                if !crate::step_bound_v1::work_exceeded_v1(state) {
+                    halt(state, ctx.source);
+                }
             }
         }
         E7bOpV1::UroSacrificeUnlessEscapedV1 => {
@@ -1579,10 +1586,15 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             event::propose_and_commit(state, ProposedEvent::mana_add(ctx.controller, vec![*color]));
         }
         E7bOpV1::GainControlOfTargetV1 => {
-            if let Some(artifact) = bound_target_in(ctx, state, 0, Zone::Battlefield) {
-                if crate::engine::object_has_type(state, artifact, CardType::Artifact) {
-                    crate::standard_cards_v1::gain_control(state, artifact, ctx.controller);
-                }
+            let Some(artifact) = bound_target_in(ctx, state, 0, Zone::Battlefield) else {
+                return;
+            };
+            if crate::engine::object_has_type(state, artifact, CardType::Artifact) {
+                let Ok(()) =
+                    crate::standard_cards_v1::try_gain_control(state, artifact, ctx.controller)
+                else {
+                    return;
+                };
             }
         }
         E7bOpV1::DackEmblemV1 => {
@@ -1594,8 +1606,10 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7bOpV1::GainControlOfPermanentsV1 { permanents } => {
             for permanent in permanents {
-                if link_live_in(state, *permanent, Zone::Battlefield) {
-                    crate::standard_cards_v1::gain_control(state, permanent.object, ctx.controller);
+                if link_live_in(state, *permanent, Zone::Battlefield)
+                    && crate::standard_cards_v1::try_gain_control(state, permanent.object, ctx.controller).is_err()
+                {
+                    return;
                 }
             }
         }
@@ -2245,18 +2259,23 @@ pub(crate) fn finish_selection(
     match kind {
         E7bChoiceV1::DredgeV1 => {
             #[cfg(feature = "eternal-fixtures")]
-            crate::effect::retain_legacy_draw_offer(state, continuation, choice);
+            let native_error = |crossed| crate::step_bound_v1::StopV1::Crossed(crossed).into_native_v1();
+            #[cfg(feature = "eternal-fixtures")]
+            crate::effect::retain_legacy_draw_offer(state, continuation, choice).map_err(native_error)?;
             crate::eternal_cards_v1::owned_draws_v1::staged::note_attempt(
                 state,
                 continuation,
                 &choice.path,
                 player,
             );
+            crate::step_bound_v1::crossed_native_v1(state)?;
             #[cfg(feature = "eternal-fixtures")]
-            crate::effect::record_draw_replacement_choice(state, continuation, choice, true);
+            crate::effect::record_draw_replacement_choice(state, continuation, choice, true)
+                .map_err(native_error)?;
             dredge::finish(state, continuation, choice, chosen);
+            crate::step_bound_v1::crossed_native_v1(state)?;
             #[cfg(feature = "eternal-fixtures")]
-            dredge::stop_after_choice_draw(state, continuation, player, &choice.path);
+            dredge::stop_after_choice_draw(state, continuation, player, &choice.path)?;
             Ok(false)
         }
         E7bChoiceV1::JaceOrHullbreacherV1 => {

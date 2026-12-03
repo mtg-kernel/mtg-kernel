@@ -1990,7 +1990,12 @@ fn counter_spell_item(state: &mut GameState, item: StackItemId, source: ObjectId
         .stack
         .iter()
         .any(|entry| entry.v4.stack_item_id == item && entry.kind == StackItemKind::Spell);
-    if present && crate::engine::counter_stack_item_by_id(state, item).is_err() {
+    if present
+        && matches!(
+            crate::engine::counter_stack_item_by_id(state, item),
+            Err(crate::step_bound_v1::StopV1::Refused(_))
+        )
+    {
         halt(state, source);
     }
 }
@@ -2570,7 +2575,12 @@ fn counter_target_ability(ctx: &ExecCtx, state: &mut GameState) {
                 StackItemKind::ActivatedAbility | StackItemKind::TriggeredAbility
             )
     });
-    if is_ability && crate::engine::counter_stack_item_by_id(state, item).is_err() {
+    if is_ability
+        && matches!(
+            crate::engine::counter_stack_item_by_id(state, item),
+            Err(crate::step_bound_v1::StopV1::Refused(_))
+        )
+    {
         halt(state, ctx.source);
     }
 }
@@ -2596,7 +2606,9 @@ fn counter_triggered_ability_or_colorless_spell(ctx: &ExecCtx, state: &mut GameS
         _ => None,
     };
     if let Some(item) = item {
-        if crate::engine::counter_stack_item_by_id(state, item).is_err() {
+        if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+            crate::engine::counter_stack_item_by_id(state, item)
+        {
             halt(state, ctx.source);
         }
     }

@@ -1,7 +1,5 @@
 //! Recover the count at entry to a staged draw from its generating effect and committed events.
 use super::*;
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 
 /// Mark the beginning of the generating batch. Its zone changes, including
 /// replacements to exile, determine the count independently of the draw frame.
@@ -154,17 +152,18 @@ pub(crate) fn retain_legacy_draw_offer(
     state: &mut GameState,
     pending: &EffectContinuation,
     choice: &crate::eternal_cards_v1::e3::E3ChoiceV1,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     use crate::eternal_cards_v1::owned_draws_v1::staged;
+    crate::step_bound_v1::crossed_v1(state)?;
     if state.eternal_owned_draw_progress_v1.is_some()
         || !staged::tracks(state, pending, choice.player)
         || !staged::unmarked_before(state, pending, state.engine.event_history.len())
         || definition_has_nonterminal_discard(state, pending)
     {
-        return;
+        return Ok(());
     }
     let Ok(root) = validated_definition_owned_root_effect(state, pending) else {
-        return;
+        return Ok(());
     };
     if legacy_choice_matches(
         state,
@@ -176,7 +175,7 @@ pub(crate) fn retain_legacy_draw_offer(
         draw_choice_attempts(choice),
     ) != Some(true)
     {
-        return;
+        return Ok(());
     }
     state
         .engine
@@ -187,7 +186,6 @@ pub(crate) fn retain_legacy_draw_offer(
             player: choice.player,
             attempts: draw_choice_attempts(choice),
         })
-        .defer_crossing_v1();
 }
 
 /// The draw kinds whose replacement choices the released interpreter paused

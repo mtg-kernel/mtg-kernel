@@ -2115,7 +2115,8 @@ pub(crate) fn drive(
             let cards = library_cards(state, controller, |_| true);
             if cards.is_empty() {
                 shuffle(state, controller)?;
-                give_talisman(state, talisman, controller);
+                give_talisman(state, talisman, controller)
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                 return Ok(false);
             }
             offer(
@@ -2137,12 +2138,18 @@ pub(crate) fn drive(
 }
 
 /// Wishclaw Talisman: "An opponent gains control of this artifact."
-fn give_talisman(state: &mut GameState, talisman: Option<ObjectLinkV4>, player: PlayerId) {
+fn give_talisman(
+    state: &mut GameState,
+    talisman: Option<ObjectLinkV4>,
+    player: PlayerId,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     if let Some(talisman) = talisman {
         if link_live_in(state, talisman, Zone::Battlefield) {
-            crate::standard_cards_v1::gain_control(state, talisman.object, player.opponent());
+            crate::standard_cards_v1::try_gain_control(state, talisman.object, player.opponent())?;
         }
     }
+    Ok(())
 }
 
 /// Applies an answered choice of this module.
@@ -2279,13 +2286,15 @@ pub(crate) fn finish_selection(
         }
         E8aChoiceV1::AnyCardSearchV1 { talisman } => {
             if let Some(card) = chosen {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::zone_change(card.object, Zone::Hand),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             shuffle(state, player)?;
-            give_talisman(state, *talisman, player);
+            give_talisman(state, *talisman, player)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             Ok(false)
         }
         E8aChoiceV1::OverlordReturnV1 => {

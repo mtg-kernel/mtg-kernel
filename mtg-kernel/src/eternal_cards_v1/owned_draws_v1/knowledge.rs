@@ -296,8 +296,8 @@ pub(crate) fn begin(
         SourceV1::Spell(source),
         1,
         extra,
-    );
-    Ok(())
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)
 }
 /// Reconstruct this instruction's count from public zone events. Later dredges
 /// can change the current graveyards but cannot change the captured count.
@@ -369,7 +369,8 @@ pub(super) fn finish_first(
             source,
             count,
             extra,
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }

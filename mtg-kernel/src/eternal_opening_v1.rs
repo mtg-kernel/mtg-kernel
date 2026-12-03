@@ -1,6 +1,5 @@
 //! A native, opt-in owner for actions taken from kept opening hands.
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{crossed_native_v1, crossed_v1, BoundCrossedV1, StopV1};
 use crate::{
     card_def::{CardDef, CARD_DEFS},
     engine::{Action, Decision},
@@ -154,7 +153,8 @@ pub(crate) fn record_first_spell_processed(
     if actual != spell || cast_player(state, cast_at) != Some(player) {
         return Err("first spell processing lost its exact published cast".into());
     }
-    publish(state, RecordV1::FirstSpellProcessed { cast_at });
+    publish(state, RecordV1::FirstSpellProcessed { cast_at })
+        .map_err(|crossed| StopV1::Crossed(crossed).into_native_v1())?;
     Ok(())
 }
 
@@ -235,14 +235,14 @@ fn initial_deal_precedes(state: &GameState, at: usize) -> bool {
     draws.next().is_none()
 }
 
-fn publish(state: &mut GameState, record: RecordV1) -> usize {
+fn publish(state: &mut GameState, record: RecordV1) -> Result<usize, BoundCrossedV1> {
+    crossed_v1(state)?;
     let at = state.engine.event_history.len();
     state
         .engine
         .event_history
-        .push(CommittedEvent::EternalOpeningV1 { record })
-        .defer_crossing_v1();
-    at
+        .push(CommittedEvent::EternalOpeningV1 { record })?;
+    Ok(at)
 }
 
 pub(crate) fn enabled(state: &GameState) -> bool {
@@ -262,6 +262,7 @@ pub(crate) fn requires_successor(state: &GameState) -> bool {
 /// Enable the shared Eternal opening window immediately after the native
 /// alternating deal. Owns the preceding London mulligans as part of setup.
 pub fn enable_eternal_opening_v1(state: &mut GameState) -> Result<(), String> {
+    crossed_native_v1(state)?;
     if !cfg!(feature = "eternal-fixtures")
         || !initial_scene(state)
         || requires_successor(state)
@@ -279,7 +280,8 @@ pub fn enable_eternal_opening_v1(state: &mut GameState) -> Result<(), String> {
     }
     crate::london_mulligan_v1::enable_london_mulligans_v1(state)?;
     let starting_player = state.starting_player;
-    let enabled_at = publish(state, RecordV1::Enabled(starting_player));
+    let enabled_at = publish(state, RecordV1::Enabled(starting_player))
+        .map_err(|crossed| StopV1::Crossed(crossed).into_native_v1())?;
     state.eternal_opening_v1 = Some(OpeningV1 {
         enabled_at,
         phase: Phase::London,
@@ -547,6 +549,7 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
 }
 
 pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, String> {
+    crossed_native_v1(state)?;
     let Some(opening) = state.eternal_opening_v1 else {
         return Ok(None);
     };
@@ -561,7 +564,8 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
         let input_at = publish(
             state,
             RecordV1::Kept(Box::new(InputV1 { hands, candidates })),
-        );
+        )
+        .map_err(|crossed| StopV1::Crossed(crossed).into_native_v1())?;
         state.eternal_opening_v1 = Some(OpeningV1 {
             phase: Phase::Choosing { input_at },
             ..opening
@@ -577,6 +581,38 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
     }))
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[test]
+fn kept_opening_receipt_stops_before_choosing_phase() {
+    use crate::engine::{advance_until_decision_in_driver_v1, UnsupportedMechanic};
+    use crate::step_bound_v1::receipt_tests_v1::around_receipt;
+
+    let island = crate::card_def::card_id_by_name("Island").unwrap();
+    let mut state = GameState::new_from_libraries(&[island; 8], &[island; 8], crate::rl::card_name, 17);
+    for _ in 0..7 {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            event::try_propose_and_commit(&mut state, ProposedEvent::draw(player)).unwrap();
+        }
+    }
+    enable_eternal_opening_v1(&mut state).unwrap();
+    for _ in 0..2 {
+        crate::london_mulligan_v1::answer(
+            &mut state,
+            Action::ChooseLondonMulligan { mulligan: false },
+        )
+        .unwrap();
+    }
+    assert!(crate::london_mulligan_v1::drain_or_decide(&mut state).unwrap().is_none());
+
+    let ((below, menu), (crossed, stopped)) = around_receipt(&state, advance_until_decision_in_driver_v1, |event| {
+        matches!(event, CommittedEvent::EternalOpeningV1 { record: RecordV1::Kept(_) })
+    });
+    assert!(matches!(menu, Decision::ChooseEternalOpeningV1 { .. }));
+    assert!(matches!(below.eternal_opening_v1.unwrap().phase, Phase::Choosing { .. }));
+    assert_eq!(stopped, Decision::Halted { mechanic: UnsupportedMechanic::StepBoundExceeded, source: ObjectId(0) });
+    assert_eq!(crossed.eternal_opening_v1.unwrap().phase, Phase::London);
+}
+
 pub(crate) fn owns_action(state: &GameState) -> bool {
     state
         .eternal_opening_v1
@@ -588,6 +624,7 @@ pub(crate) fn owns_action(state: &GameState) -> bool {
 }
 
 pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String> {
+    crossed_native_v1(state)?;
     let opening = state
         .eternal_opening_v1
         .ok_or("missing Eternal opening owner")?;
@@ -609,10 +646,14 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             match opening_action(source.card_def) {
                 Some(OpeningAction::Enter) => {
                     let before = scene.engine.event_history.len();
-                    event::propose_and_commit(
+                    if let Err(crossed) = event::try_propose_and_commit(
                         &mut scene,
                         ProposedEvent::zone_change(object, Zone::Battlefield),
-                    );
+                    ) {
+                        crossed.settle_at(&mut scene, object);
+                        *state = scene;
+                        return Ok(());
+                    }
                     if scene.engine.halted.is_some() {
                         return Err("native Eternal opening entry halted".into());
                     }
@@ -633,6 +674,11 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
                 }
                 Some(OpeningAction::Reveal) => {
                     crate::eternal_vintage_v1::reveal_chancellor_from_opening(&mut scene, source)?;
+                    if let Err(crossed) = crossed_v1(&scene) {
+                        crossed.settle_at(&mut scene, object);
+                        *state = scene;
+                        return Ok(());
+                    }
                     RecordV1::Revealed(source)
                 }
                 None => return Err("invalid Eternal opening definition".into()),
@@ -641,7 +687,22 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
         _ => return Err("only the original Eternal opening actions are legal".into()),
     };
     let finish = matches!(record, RecordV1::Finished(p) if p != state.starting_player);
-    let at = publish(&mut scene, record);
+    let receipt_source = match &record {
+        RecordV1::Entered { source, .. } | RecordV1::Revealed(source) => Some(source.source),
+        _ => None,
+    };
+    let at = match publish(&mut scene, record) {
+        Ok(at) => at,
+        Err(crossed) => {
+            if let Some(source) = receipt_source {
+                crossed.settle_at(&mut scene, source);
+            } else {
+                crossed.settle(&mut scene);
+            }
+            *state = scene;
+            return Ok(());
+        }
+    };
     if finish {
         scene.eternal_opening_v1 = Some(OpeningV1 {
             phase: Phase::Complete {
@@ -651,7 +712,10 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             ..opening
         });
     }
-    validate(&scene)?;
+    if let Err(error) = validate(&scene) {
+        state.engine.event_history.set_step_budget_v1(scene.engine.event_history.step_budget_v1());
+        return Err(error);
+    }
     *state = scene;
     Ok(())
 }

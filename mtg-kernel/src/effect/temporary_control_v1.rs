@@ -80,10 +80,15 @@ fn involuntary_employment_program() -> EffectOp {
     printed_program().expect("Treasure Token in CARD_DEFS")
 }
 
-fn transfer(state: &mut GameState, object: ObjectId, controller: PlayerId) {
+fn transfer(
+    state: &mut GameState,
+    object: ObjectId,
+    controller: PlayerId,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let previous = state.objects.get(object).controller;
     if previous == controller {
-        return;
+        return Ok(());
     }
     // 506.4: changing control removes the permanent from combat.
     state.engine.combat.remove_from_combat(object);
@@ -95,10 +100,15 @@ fn transfer(state: &mut GameState, object: ObjectId, controller: PlayerId) {
     live.controller = controller;
     // 302.6: the new controller has not controlled it since their turn began.
     live.summoning_sick = true;
-    crate::full_text_v1::record_control_gained(state, object);
+    crate::full_text_v1::record_control_gained(state, object)
 }
 
-pub(super) fn gain_control(ctx: &ExecCtx, index: usize, state: &mut GameState) {
+pub(super) fn gain_control(
+    ctx: &ExecCtx,
+    index: usize,
+    state: &mut GameState,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     if !ctx.target_incarnation_matches(index, state)
         || !crate::engine::effect_target_is_legal(
             state,
@@ -109,18 +119,19 @@ pub(super) fn gain_control(ctx: &ExecCtx, index: usize, state: &mut GameState) {
             index,
         )
     {
-        return;
+        return Ok(());
     }
     let Some(Target::Object(object)) = ctx.targets.get(index).copied() else {
-        return;
+        return Ok(());
     };
     let live = state.objects.get(object);
     let previous_controller = live.controller;
     let object_zone_change_count = live.zone_change_count;
     let timestamp = crate::engine::next_timestamp(state);
     authority::install(state, ctx, object, timestamp);
+    crate::step_bound_v1::crossed_v1(state)?;
     if state.engine.halted.is_some() {
-        return;
+        return Ok(());
     }
     state
         .engine
@@ -132,7 +143,7 @@ pub(super) fn gain_control(ctx: &ExecCtx, index: usize, state: &mut GameState) {
             controller: ctx.controller,
             timestamp,
         });
-    transfer(state, object, ctx.controller);
+    transfer(state, object, ctx.controller)
 }
 
 /// Every supported control producer has the same expiry. Reversing application
@@ -141,6 +152,9 @@ pub(super) fn gain_control(ctx: &ExecCtx, index: usize, state: &mut GameState) {
 /// and reentered objects never inherit the old record (400.7).
 pub(crate) fn expire_at_cleanup(state: &mut GameState) {
     authority::expire(state);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let effects: Vec<_> = state
         .engine
         .until_end_of_turn
@@ -172,7 +186,9 @@ pub(crate) fn expire_at_cleanup(state: &mut GameState) {
                 && live.zone_change_count == incarnation
                 && live.controller == controller
         }) {
-            transfer(state, object, previous);
+            if transfer(state, object, previous).is_err() {
+                return;
+            }
         }
     }
 }

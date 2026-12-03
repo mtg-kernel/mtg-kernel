@@ -403,7 +403,8 @@ pub(crate) fn resolve(
             turn,
         },
     );
-    crate::engine::counter_stack_item_by_id(state, target_item)?
+    crate::engine::counter_stack_item_by_id(state, target_item)
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
         .ok_or("Denial target disappeared before counter")?;
     note(
         state,
@@ -871,7 +872,8 @@ pub(crate) fn begin_draw(
             SourceV1::Spell(source),
             u32::from(count),
             extra,
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }
