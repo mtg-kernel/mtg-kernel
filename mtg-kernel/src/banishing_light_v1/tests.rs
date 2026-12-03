@@ -774,7 +774,7 @@ fn step_bound_sacrifice_crossing_stages_no_linked_replay_both_seats() {
         assert_eq!(counts, Default::default());
         assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
         assert!(matches!(
-            crossed.engine.event_history.iter().last(),
+            crossed.engine.event_history.last(),
             Some(CommittedEvent::Sacrificed { .. })
         ));
         assert_eq!(crossed.objects.get(victim).zone, Zone::Battlefield);
@@ -788,7 +788,7 @@ fn step_bound_sacrifice_crossing_stages_no_linked_replay_both_seats() {
         set_prior_steps(&mut inside, STEP_BOUND_V1);
         assert!(event::try_propose_and_commit_batch(&mut inside, batch.clone()).is_err());
         assert!(matches!(
-            inside.engine.event_history.iter().last(),
+            inside.engine.event_history.last(),
             Some(CommittedEvent::BanishingAuraOperationStartedV1 { .. })
         ));
         assert!(crate::linked_aura_operation_v1::locally_owned(&inside));
