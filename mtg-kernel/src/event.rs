@@ -5878,7 +5878,12 @@ fn commit_with_entry_batch_and_source_color(
                 return;
             }
             state.engine.event_log.push(capture.clone());
-            state.engine.event_history.push(capture).defer_crossing_v1();
+            // A capture's receipt that crosses ends the loop: no later
+            // capture is bound or appended (the crossing stays latched for
+            // the boundary).
+            if state.engine.event_history.push(capture).is_err() {
+                return;
+            }
         }
     }
     if crate::step_bound_v1::work_exceeded_v1(state) {
