@@ -558,6 +558,71 @@ fn special_action_companion_crossing_stops_at_the_move_to_hand() {
     );
 }
 
+/// Plot (a special action; Slickshot Show-Off is in the pool): every charge
+/// of the plot action (its payment, the move to exile and the trigger
+/// collection that 4c24d1d7d stops after) is made the crossing in turn.
+/// Nothing is charged or written after it, and the next driver call returns
+/// a bound halt without appending; a crossing after the card was plotted
+/// names the card.
+#[test]
+fn special_action_plot_every_crossing_stops_before_the_priority_writes() {
+    let mut state = world();
+    let card = put(&mut state, P0, "Slickshot Show-Off", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+    let decision = advance_until_decision(&mut state);
+    assert!(
+        matches!(&decision, Decision::CastSpellOrPass { plot_actions, .. } if plot_actions.contains(&card)),
+        "{decision:?}"
+    );
+    let run = |s: &mut GameState| step(s, Action::PlotSpell(card));
+    let mut pilot = state.clone();
+    start_at(&mut pilot, 0);
+    assert_eq!(run(&mut pilot), Ok(()));
+    assert_eq!(pilot.objects.get(card).zone, Zone::Exile);
+    assert!(pilot.objects.get(card).plotted_turn.is_some());
+    let cost = steps_since_decision_v1(&pilot);
+    assert!((1..=4096).contains(&cost), "plot cost {cost}");
+    for spare in 0..cost {
+        let mut crossed = state.clone();
+        start_at(&mut crossed, STEP_BOUND_V1 - spare);
+        late_charges_v1::take();
+        late_writes_v1::take();
+        let stopped = run(&mut crossed);
+        let late_charges = late_charges_v1::take();
+        let late_writes = late_writes_v1::take();
+        assert!(
+            late_charges.is_empty(),
+            "crossing {spare}: charges after it: {late_charges:?}"
+        );
+        assert!(
+            late_writes.is_empty(),
+            "crossing {spare}: writes after it: {late_writes:?}"
+        );
+        assert_eq!(
+            steps_since_decision_v1(&crossed),
+            STEP_BOUND_V1 + 1,
+            "crossing {spare}: {stopped:?}"
+        );
+        let events = crossed.engine.event_history.len();
+        let next = advance_until_decision(&mut crossed);
+        assert!(
+            matches!(
+                next,
+                Decision::Halted {
+                    mechanic: BOUND_HALT,
+                    ..
+                }
+            ),
+            "crossing {spare}: {next:?}"
+        );
+        assert_eq!(crossed.engine.event_history.len(), events);
+        if crossed.objects.get(card).plotted_turn.is_some() {
+            assert_eq!(next, bound_halt(card), "crossing {spare}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Row-level driver tests: A1 rows whose boundary test calls the executor arm
 // with a hand-built context, run here from a legal cast or activation.

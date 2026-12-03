@@ -240,19 +240,28 @@ fn flash_metamorph_prepared_copy_crossing_names_flash_not_the_brainstorm_below()
     assert_eq!(at_limit.engine.halted, None);
     assert_eq!(at_limit.engine.event_history, control.engine.event_history);
     assert_eq!(at_limit.state_hash(), control.state_hash());
-    for state in [&mut control, &mut at_limit] {
-        let next = advance_until_decision(state);
+    // The answer leaves Flash's payment choice pending in both runs. The
+    // driver issues it from a low count; at the exact fit the next driver
+    // call would continue the same interval, so it is not called there.
+    for state in [&control, &at_limit] {
         assert!(
-            matches!(next, Decision::ChooseEffectOption { source, .. } if source == menu.flash),
-            "{next:?}; stack {:?}; pending effect {:?}",
-            stack_ids(state),
-            state
-                .engine
-                .pending_effect
-                .as_ref()
-                .map(|pending| &pending.choice)
+            matches!(
+                state
+                    .engine
+                    .pending_effect
+                    .as_ref()
+                    .and_then(|pending| pending.choice.as_ref()),
+                Some(crate::effect::PendingEffectChoice::ChooseOption { .. })
+            ),
+            "stack {:?}",
+            stack_ids(state)
         );
     }
+    let next = advance_until_decision(&mut control);
+    assert!(
+        matches!(next, Decision::ChooseEffectOption { source, .. } if source == menu.flash),
+        "{next:?}"
+    );
 
     // The receipt is step 65,536 (the next charge crosses) and 65,537.
     let (below, at, first_crossed) = menu.answer(STEP_BOUND_V1 - cost);

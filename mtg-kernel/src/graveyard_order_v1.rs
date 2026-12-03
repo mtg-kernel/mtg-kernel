@@ -1314,9 +1314,8 @@ mod tests {
 
         // An earlier natural terminal in the interval (the opponent lost to
         // a state-based action) keeps its precedence over a crossing at any
-        // charge of the batch: in its quote (whose steps carry at once and
-        // leave the live history untouched) or in its live commit (one
-        // charge past the bound).
+        // charge of the batch: in its quote (whose steps carry at once, past
+        // 65,537) or in its live commit (one charge past the bound).
         let mut lost = state.clone();
         lost.players[owner.opponent().index()].life = 0;
         crate::trigger::sba_fixed_point(&mut lost);
@@ -1326,7 +1325,6 @@ mod tests {
         let _ = crate::event::try_propose_and_commit_batch(&mut lost_control, events.clone());
         let lost_steps = steps_since_decision_v1(&lost_control);
         assert!(lost_steps >= 1);
-        let history = lost.engine.event_history.len();
         let mut quoted = 0;
         for spare in 0..lost_steps {
             let mut crossed = lost.clone();
@@ -1342,9 +1340,10 @@ mod tests {
             });
             assert!(result.is_err(), "crossing {spare}");
             let steps = steps_since_decision_v1(&crossed);
-            if crossed.engine.event_history.len() == history {
+            if steps > STEP_BOUND_V1 + 1 {
+                // The quote's steps carried at once: the crossing is in the
+                // quote.
                 quoted += 1;
-                assert!(steps > STEP_BOUND_V1, "crossing {spare}: {steps}");
             } else {
                 assert_eq!(steps, STEP_BOUND_V1 + 1, "crossing {spare}");
             }

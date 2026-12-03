@@ -919,22 +919,54 @@ fn guide_of_souls_counter_crossing_grants_no_flying_or_angel_type() {
     state.eternal_v1.get_or_insert_with(Default::default).energy[0] = 3;
     declare_attack(&mut state, vec![angler]);
     // Pay {E}{E}{E}; the reflexive trigger targets the attacking Angler.
-    play_until(
-        &mut state,
-        |state, decision| {
-            at_priority(decision)
-                && state.stack.last().is_some_and(|item| {
-                    item.source == guide
-                        && item.kind == StackItemKind::TriggeredAbility
-                        && item.targets == vec![Target::Object(angler)]
-                })
-        },
-        &Answers {
-            x: Some(0),
-            target: Some(Target::Object(angler)),
-            ..Answers::default()
-        },
-    );
+    let answers = Answers {
+        x: Some(0),
+        target: Some(Target::Object(angler)),
+        ..Answers::default()
+    };
+    let mut paid = false;
+    for _ in 0..16 {
+        let decision = advance_until_decision(&mut state);
+        if at_priority(&decision)
+            && state.stack.last().is_some_and(|item| {
+                item.source == guide
+                    && item.kind == StackItemKind::TriggeredAbility
+                    && item.targets == vec![Target::Object(angler)]
+            })
+        {
+            break;
+        }
+        if paid && at_priority(&decision) && state.stack.is_empty() {
+            panic!(
+                "no reflexive trigger after the payment: energy {}, queued {:?}, pending {:?}, attackers {:?}, step {:?}, last events {:?}",
+                crate::eternal_cards_v1::energy(&state, P0),
+                state
+                    .eternal_v1
+                    .as_ref()
+                    .map(|e| e.e5b.queued_triggers.len()),
+                state
+                    .engine
+                    .pending_triggers
+                    .iter()
+                    .map(|trigger| (trigger.source, trigger.target_spec))
+                    .collect::<Vec<_>>(),
+                state.engine.combat.attackers,
+                state.step,
+                state
+                    .engine
+                    .event_history
+                    .range_v2(state.engine.event_history.len().saturating_sub(6)..)
+            );
+        }
+        let action = answers
+            .answer(&decision)
+            .unwrap_or_else(|| match &decision {
+                Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => Action::Pass,
+                other => panic!("unexpected fixture decision: {other:?}"),
+            });
+        paid |= matches!(action, Action::ChooseEffectOption(_));
+        issue_and_step_for_test(&mut state, action).unwrap();
+    }
     let counter = |event: &CommittedEvent| matches!(event, CommittedEvent::PlusOneCountersAdded { object, .. } if *object == angler);
     let angel = |scene: &GameState| {
         (
