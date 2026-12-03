@@ -270,8 +270,17 @@ fn activation<X>(
     )
 }
 
+/// Answers the issued target choice, then runs the driver's advance after
+/// it, where the activation's cost payment and publication finish; returns
+/// the answer's result. A crossing in the answer itself leaves no advance.
 fn choose(target: ObjectId) -> impl Fn(&mut GameState) -> Result<(), String> {
-    move |state| issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+    move |state| {
+        let answered = step(state, Action::ChooseTarget(Target::Object(target)));
+        if answered.is_ok() && crossed_v1(state).is_ok() {
+            advance_until_decision_in_driver_v1(state);
+        }
+        answered
+    }
 }
 
 /// Answers the target and returns the world with the paid activation on the
