@@ -2792,6 +2792,12 @@ fn with_member_v1(bytes: &[u8], member: &str) -> Vec<u8> {
     changed
 }
 
+/// The SHA-256 of the file at `path`, for a file of any size (`pin` caps a
+/// receipt at 16 MiB, and a v1 JSON checkpoint is larger).
+fn file_sha256_v1(path: &Path) -> String {
+    digest(&fs::read(path).unwrap())
+}
+
 /// Replaces every occurrence of `old` in the file at `path` with `new`.
 fn replace_in_file_v1(path: &Path, old: &str, new: &str) {
     let text = fs::read_to_string(path).unwrap();
@@ -2876,7 +2882,7 @@ fn audits_refuse_a_run_class_member_in_an_output_checkpoint() {
         ("ex1", "EX1/W5"),
     ] {
         fs::write(&checkpoint.path, with_member_v1(&checkpoint_bytes, member)).unwrap();
-        let checkpoint_sha256 = pin(&checkpoint.path).unwrap().sha256;
+        let checkpoint_sha256 = file_sha256_v1(&checkpoint.path);
         replace_in_file_v1(&update.path, &checkpoint.sha256, &checkpoint_sha256);
         let update_sha256 = pin(&update.path).unwrap().sha256;
         replace_in_file_v1(&receipt_path, &update.sha256, &update_sha256);
@@ -2926,7 +2932,10 @@ fn verification_refuses_a_run_class_member_in_the_start_checkpoint() {
     .unwrap();
     let mut continued = config.clone();
     continued.initial_source = ExpandedModelSourceV1 {
-        checkpoint: Some(pin(&start).unwrap()),
+        checkpoint: Some(PinnedFileV1 {
+            sha256: file_sha256_v1(&start),
+            path: start.clone(),
+        }),
         ..config.initial_source.clone()
     };
     continued.iterations = config.iterations[1..2].to_vec();
