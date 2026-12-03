@@ -4039,6 +4039,9 @@ impl GameState {
             host_link,
         )
         .map_err(|_| source)?;
+        if crate::step_bound_v1::crossed_v1(self).is_err() {
+            return Ok(());
+        }
         if crate::doubling_season_v48::requires_successor(self) {
             crate::season_token_attachment_v48::record(
                 self,

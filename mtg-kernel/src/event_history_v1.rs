@@ -1575,7 +1575,10 @@ impl EventHistoryV1 {
         self.settle();
         self.counts[event.kind_v1() as usize] += 1;
         self.events.push(event);
-        self.note_step_v1()
+        let charge = self.note_step_v1();
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        crate::step_bound_v1::receipt_tests_v1::observe_move(self, &charge);
+        charge
     }
 
     /// Inserts one committed event: a metered charge, like [`Self::push`].

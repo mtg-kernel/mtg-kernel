@@ -474,7 +474,8 @@ pub(crate) fn resolve(state: &mut GameState, owner: OwnerV1, ctx: &ExecCtx) -> R
         (0..count)
             .map(|_| ProposedEvent::create_token(token, owner.item.controller))
             .collect(),
-    );
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         return Err("Krenko entry batch halted".into());
     }

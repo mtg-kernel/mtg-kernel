@@ -910,7 +910,11 @@ pub(crate) fn capture_wave(state: &GameState, events: &[event::ProposedEvent]) -
     WaveV75 { members }
 }
 impl WaveV75 {
-    pub(crate) fn finish(self, state: &mut GameState, start: usize) -> Result<(), String> {
+    pub(crate) fn finish(
+        self,
+        state: &mut GameState,
+        start: usize,
+    ) -> Result<(), crate::step_bound_v1::StopV1> {
         // Each observer sees each final source-to-player Damage occurrence once.
         let mut consumed = std::collections::BTreeSet::new();
         for (source, creature, player, amount) in self.members {
@@ -942,11 +946,7 @@ impl WaveV75 {
             let event = E::KaitoCunningV75 {
                 journal: Box::new(journal),
             };
-            state
-                .engine
-                .event_history
-                .push(event.clone())
-                .defer_crossing_v1();
+            state.engine.event_history.push(event.clone())?;
             state.engine.event_log.push(event);
         }
         Ok(())

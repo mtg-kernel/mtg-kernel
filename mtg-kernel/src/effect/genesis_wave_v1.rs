@@ -1049,7 +1049,8 @@ pub(crate) fn apply(
         .collect();
     let entry_start = u64::try_from(state.engine.event_history.len())
         .map_err(|_| "Genesis Wave entry history width")?;
-    event::batch_with_linked_aura_attachments_v1(state, events, c.attachments.clone());
+    event::batch_with_linked_aura_attachments_v1(state, events, c.attachments.clone())
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         return Err("Genesis Wave simultaneous entry halted".into());
     }

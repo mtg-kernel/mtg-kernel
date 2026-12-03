@@ -60,13 +60,15 @@ fn rows(state: &GameState) -> impl Iterator<Item = (usize, &JournalV76)> {
         })
 }
 fn append(state: &mut GameState, journal: JournalV76) {
+    try_append(state, journal).defer_crossing_v1();
+}
+fn try_append(state: &mut GameState, journal: JournalV76) -> crate::step_bound_v1::ChargeV1 {
     state
         .engine
         .event_history
         .push(E::DrakusethDamageSourceV76 {
             journal: Box::new(journal),
         })
-        .defer_crossing_v1();
 }
 pub(crate) fn owns_definition(id: u16) -> bool {
     cfg!(all(
@@ -183,24 +185,31 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
     publication(state, id)?;
     Ok(())
 }
-pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedEvent]) {
+pub(crate) fn before_batch_departures(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> crate::step_bound_v1::ChargeV1 {
     let mut seen = Vec::new();
     for e in events {
         if let ProposedEvent::ZoneChange(z) = e {
             if z.to_zone != Zone::Battlefield && !seen.contains(&z.object) {
                 seen.push(z.object);
-                before_departure(state, z.object);
+                before_departure(state, z.object)?;
             }
         }
     }
+    Ok(())
 }
-pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
+pub(crate) fn before_departure(
+    state: &mut GameState,
+    id: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
     let Some(live) = state
         .objects
         .try_get(id)
         .filter(|o| o.zone == Zone::Battlefield)
     else {
-        return;
+        return Ok(());
     };
     let original = |s: AbilitySourceContractV4| {
         s.source == id
@@ -218,16 +227,16 @@ pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
             .iter()
             .any(|p| p.source_contract.is_some_and(original))
     {
-        return;
+        return Ok(());
     }
     // Freeze an entire simultaneous departure set before the first move.
     if rows(state).any(|(i,j)|matches!(j,JournalV76::Departure{facts,..}
         if facts.source.source==id && facts.source.zone_change_count==live.zone_change_count
         && !state.engine.event_history.range_v2(i+1..).iter().any(|e|matches!(e,E::ZoneChange{object,..}if *object==id))))
-    {return}
+    {return Ok(())}
     let snapshot = Box::new(live.clone());
     let facts = crate::source_power_activation_v1::capture_damage_source(state, id);
-    append(state, JournalV76::Departure { snapshot, facts });
+    try_append(state, JournalV76::Departure { snapshot, facts })
 }
 fn departure(
     state: &GameState,

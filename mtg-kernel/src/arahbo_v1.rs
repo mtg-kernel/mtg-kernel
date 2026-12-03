@@ -122,7 +122,7 @@ impl EntryBatchV1 {
             });
         }
     }
-    pub(crate) fn finish(self, state: &mut GameState) {
+    pub(crate) fn finish(self, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
         for mut entry in self.entries {
             let live = state.objects.get(entry.object);
             if live.zone == Zone::Battlefield
@@ -134,8 +134,9 @@ impl EntryBatchV1 {
                 entry.snapshot.controller = original_controller;
                 entry.snapshot.v4.is_token |= original_token;
             }
-            record_entry(state, entry);
+            record_entry(state, entry)?;
         }
+        Ok(())
     }
 }
 pub(crate) fn enabled() -> bool {
@@ -152,13 +153,13 @@ pub(crate) fn record_single_entry(state: &mut GameState, index: usize) {
         return;
     };
     batch.record(state, index);
-    batch.finish(state);
+    batch.finish(state).defer_crossing_v1();
 }
-fn record_entry(state: &mut GameState, entry: EntryV1) {
+fn record_entry(state: &mut GameState, entry: EntryV1) -> crate::step_bound_v1::ChargeV1 {
     let live = state.objects.get(entry.object);
     if live.zone != Zone::Battlefield || live.zone_change_count != entry.snapshot.zone_change_count
     {
-        return;
+        return Ok(());
     }
     let cat = crate::card_def::Subtype::Cat
         .is_in_subtype_ids(&crate::engine::effective_subtype_ids(state, entry.object));
@@ -195,8 +196,7 @@ fn record_entry(state: &mut GameState, entry: EntryV1) {
             effective_cat: cat,
             was_token: token,
             sources: sources.clone(),
-        })
-        .defer_crossing_v1();
+        })?;
     for (source, root) in sources {
         let capture = CaptureV1 {
             history_index: state.engine.event_history.len() as u64,
@@ -205,13 +205,10 @@ fn record_entry(state: &mut GameState, entry: EntryV1) {
             root,
         };
         let marker = CommittedEvent::ArahboTokenCaptureV1 { capture };
-        state
-            .engine
-            .event_history
-            .push(marker.clone())
-            .defer_crossing_v1();
+        state.engine.event_history.push(marker.clone())?;
         state.engine.event_log.push(marker);
     }
+    Ok(())
 }
 pub(crate) fn capture_at(state: &GameState, index: u64) -> Result<&CaptureV1, String> {
     let at = usize::try_from(index).map_err(|_| "Arahbo capture index overflow")?;

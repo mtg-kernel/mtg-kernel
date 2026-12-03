@@ -12,7 +12,7 @@ use crate::eternal_vintage_e7b_v1::dredge;
 use crate::event::{self, CommittedEvent};
 use crate::ids::PlayerId;
 use crate::state::{GameState, StackItemKind, StackSourceContractV4, Zone};
-use crate::step_bound_v1::BoundCrossedV1;
+use crate::step_bound_v1::StopV1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +100,7 @@ pub(crate) fn begin(
     state: &mut GameState,
     pending: &mut EffectContinuation,
     path: &[u16],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     let source = selected(state, pending).ok_or("Echo of Eons lost its original spell")?;
     let item = pending.resolving_item.v4.stack_item_id;
     if !path.is_empty()
@@ -125,8 +125,7 @@ pub(crate) fn begin(
         #[cfg(test)]
         crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Echo shuffle receipt");
         *at = state.engine.event_history.len();
-        try_record(state, JournalV1::EchoShuffleCommittedV1 { item, commit })
-            .map_err(BoundCrossedV1::into_native_v1)?;
+        try_record(state, JournalV1::EchoShuffleCommittedV1 { item, commit })?;
     }
     let shuffled_at = state.engine.event_history.len();
     #[cfg(test)]
@@ -141,8 +140,7 @@ pub(crate) fn begin(
             shuffles,
             first_extra,
         },
-    )
-    .map_err(BoundCrossedV1::into_native_v1)?;
+    )?;
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Echo draw instruction");
     start_instruction(
@@ -156,7 +154,7 @@ pub(crate) fn begin(
         7,
         first_extra,
     )
-    .map_err(BoundCrossedV1::into_native_v1)
+    .map_err(StopV1::from)
 }
 
 pub(super) fn start_draws(

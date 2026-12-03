@@ -737,7 +737,7 @@ fn step_bound_sacrifice_crossing_stages_no_linked_replay_both_seats() {
     use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
 
     for actor in [PlayerId::P0, PlayerId::P1] {
-        let (state, _source, aura, _host) = linked_aura(actor);
+        let (state, source, aura, _host) = linked_aura(actor);
         let mut state = state;
         let victim = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
         let batch = vec![ProposedEvent::zone_change(victim, Zone::Graveyard)];
@@ -780,18 +780,33 @@ fn step_bound_sacrifice_crossing_stages_no_linked_replay_both_seats() {
         assert_eq!(crossed.objects.get(victim).zone, Zone::Battlefield);
         assert_bound_halt(&mut crossed);
 
-        // Any other enclosing append that already crossed reaches the linked
-        // replay's entry guard, which stops before validation or staging.
+        // The first charge inside a linked batch leaves its staged runner in place.
+        let mut inside = state.clone();
+        let mut ctx = crate::effect::ExecCtx::no_targets(source, actor);
+        ctx.stack_item_id = Some(crate::ids::StackItemId(1));
+        crate::eternal_premodern_p3d_v1::enter_resolution(&mut inside, &ctx);
+        set_prior_steps(&mut inside, STEP_BOUND_V1);
+        assert!(event::try_propose_and_commit_batch(&mut inside, batch.clone()).is_err());
+        assert!(matches!(
+            inside.engine.event_history.iter().last(),
+            Some(CommittedEvent::BanishingAuraOperationStartedV1 { .. })
+        ));
+        assert!(crate::linked_aura_operation_v1::locally_owned(&inside));
+        assert_eq!(
+            inside.engine.event_history.step_budget_v1().halt_source,
+            Some(source)
+        );
+        assert_bound_halt(&mut inside);
+        take_bound_work_counts_v1();
+
+        // A crossing at entry returns to the batch caller before staging.
         let mut enclosed = state.clone();
         set_prior_steps(&mut enclosed, STEP_BOUND_V1 + 1);
-        event::propose_and_commit_batch(&mut enclosed, batch.clone());
-        let counts = take_bound_work_counts_v1();
-        assert_eq!(
-            counts.crossed_stages, 0,
-            "a crossed interval staged a replay"
-        );
-        assert_eq!((counts.entry_crossings, counts.stages), (1, 0));
+        let crossed =
+            event::try_propose_and_commit_batch(&mut enclosed, batch.clone()).unwrap_err();
+        assert_eq!(take_bound_work_counts_v1(), Default::default());
         assert_eq!(enclosed.objects.get(victim).zone, Zone::Battlefield);
+        crossed.settle(&mut enclosed);
         assert_bound_halt(&mut enclosed);
     }
 }

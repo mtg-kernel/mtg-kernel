@@ -233,14 +233,18 @@ impl RecorderV49 {
         Some(original)
     }
     pub(crate) fn finish(self, state: &mut GameState) {
+        self.try_finish(state).defer_crossing_v1();
+    }
+
+    pub(crate) fn try_finish(self, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
         let end = state.engine.event_history.len();
         let actual = losses(state, self.start, end).expect("actual committed interval exists");
         if actual.is_empty() {
-            return;
+            return Ok(());
         }
         let observers = observers(state);
         if observers.is_empty() && !self.retain_empty_observers {
-            return;
+            return Ok(());
         }
         let mut observer_state = state.clone();
         observer_state.engine.event_history.clear();
@@ -258,8 +262,7 @@ impl RecorderV49 {
                     original_world: self.original_world,
                     observer_world,
                 }),
-            })
-            .defer_crossing_v1();
+            })?;
         let batch_index = state.engine.event_history.len() as u64;
         let captures = observers
             .iter()
@@ -282,20 +285,16 @@ impl RecorderV49 {
                     observers,
                     input_history_index,
                 }),
-            })
-            .defer_crossing_v1();
+            })?;
         for observer in captures {
             let capture = CommittedEvent::ConquerorCapturedV49 {
                 batch_history_index: batch_index,
                 observer_index: observer,
             };
-            state
-                .engine
-                .event_history
-                .push(capture.clone())
-                .defer_crossing_v1();
+            state.engine.event_history.push(capture.clone())?;
             state.engine.event_log.push(capture);
         }
+        Ok(())
     }
 }
 impl BatchV49 {

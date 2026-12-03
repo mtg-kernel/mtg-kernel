@@ -782,7 +782,8 @@ pub(crate) fn drive(
             // shuffles their hand and graveyard into their library; the
             // draws and the untap are the program's next instructions.
             crate::eternal_legacy_e7a_v1::mark_self_exile(&continuation.ctx, state);
-            crate::eternal_legacy_e7a_v1::shuffle_echo_libraries(state)?;
+            crate::eternal_legacy_e7a_v1::shuffle_echo_libraries(state)
+                .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
             Ok(false)
         }
         C1aOpV1::StopIfWonV1 => {

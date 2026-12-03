@@ -822,7 +822,10 @@ impl TokenInputV48 {
             .collect()
     }
 }
-pub(crate) fn record_token_input(state: &mut GameState, mut input: TokenInputV48) -> u64 {
+pub(crate) fn record_token_input(
+    state: &mut GameState,
+    mut input: TokenInputV48,
+) -> Result<u64, crate::step_bound_v1::BoundCrossedV1> {
     input.index = state.engine.event_history.len() as u64;
     let index = input.index;
     state
@@ -830,9 +833,8 @@ pub(crate) fn record_token_input(state: &mut GameState, mut input: TokenInputV48
         .event_history
         .push(crate::event::CommittedEvent::TokenCreationInputV48 {
             input: Box::new(input),
-        })
-        .defer_crossing_v1();
-    index
+        })?;
+    Ok(index)
 }
 
 /// Intrinsic input binding on the actual issued counter occurrence. The
@@ -1118,7 +1120,7 @@ pub(crate) fn record_token_creation(
     start: usize,
     input: u64,
     original: Vec<TokenRequestV48>,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     if original.is_empty() {
         return Ok(());
     }
@@ -1144,9 +1146,8 @@ pub(crate) fn record_token_creation(
                 original,
                 created,
             }),
-        })
-        .defer_crossing_v1();
-    validate_token_journals(state)
+        })?;
+    validate_token_journals(state).map_err(crate::step_bound_v1::StopV1::from)
 }
 
 struct TokenJournalsValidKeyV48;

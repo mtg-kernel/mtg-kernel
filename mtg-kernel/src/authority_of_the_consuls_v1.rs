@@ -99,10 +99,11 @@ impl EntryBatchV1 {
     pub(crate) fn record(&mut self, index: usize) {
         self.entries.push(index);
     }
-    pub(crate) fn finish(self, state: &mut GameState) {
+    pub(crate) fn finish(self, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
         for index in self.entries {
-            record_entry(state, index);
+            record_entry(state, index)?;
         }
+        Ok(())
     }
 }
 pub(crate) fn enters_tapped_from_observers(
@@ -129,18 +130,21 @@ pub(crate) fn enters_tapped(state: &GameState, object: ObjectId, controller: Pla
 
 /// Capture only actual committed creature entries. The beneficiary and exact
 /// source are fixed before later departure, control changes or event-log drain.
-pub(crate) fn record_entry(state: &mut GameState, entry_history_index: usize) {
+pub(crate) fn record_entry(
+    state: &mut GameState,
+    entry_history_index: usize,
+) -> crate::step_bound_v1::ChargeV1 {
     if !enabled() {
-        return;
+        return Ok(());
     }
     let Some(entry) = state.engine.event_history.get(entry_history_index) else {
-        return;
+        return Ok(());
     };
     let Some(object) = crate::trigger::battlefield_entry_object(entry) else {
-        return;
+        return Ok(());
     };
     if !crate::engine::object_has_type(state, object, CardType::Creature) {
-        return;
+        return Ok(());
     }
     let entrant = state.objects.get(object);
     let entrant_controller = entrant.controller;
@@ -156,7 +160,7 @@ pub(crate) fn record_entry(state: &mut GameState, entry_history_index: usize) {
         .map(|(source, _)| AbilitySourceContractV4::capture(state, source))
         .collect();
     if sources.is_empty() {
-        return;
+        return Ok(());
     }
     let observer_authority_index =
         u64::try_from(state.engine.event_history.len()).expect("bounded history");
@@ -169,9 +173,8 @@ pub(crate) fn record_entry(state: &mut GameState, entry_history_index: usize) {
             entrant_controller,
             visibility,
             sources: sources.clone(),
-        })
-        .defer_crossing_v1();
-    crate::authority_public_capture_v1::record_entry(state, observer_authority_index);
+        })?;
+    crate::authority_public_capture_v1::record_entry(state, observer_authority_index)?;
     for source in sources {
         let capture = AuthorityEntryCaptureV1 {
             history_index: u64::try_from(state.engine.event_history.len())
@@ -184,8 +187,9 @@ pub(crate) fn record_entry(state: &mut GameState, entry_history_index: usize) {
         };
         let event = CommittedEvent::AuthorityEntryCaptureV1 { capture };
         state.engine.event_log.push(event.clone());
-        state.engine.event_history.push(event).defer_crossing_v1();
+        state.engine.event_history.push(event)?;
     }
+    Ok(())
 }
 
 fn capture_at(state: &GameState, index: u64) -> Result<&AuthorityEntryCaptureV1, String> {

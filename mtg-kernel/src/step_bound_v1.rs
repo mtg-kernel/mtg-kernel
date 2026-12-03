@@ -448,25 +448,23 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
     } else {
         record_overrun_v1(staged)
     };
-    // Carry the work and terminal while keeping the receiving effect's source.
+    let staged_budget = staged.engine.event_history.step_budget_v1();
+    if overrun.is_none() && staged_budget.steps > bound() {
+        // An earlier halt or natural result keeps the staged world as it stood at the crossing.
+        std::mem::swap(state, staged);
+        return true;
+    }
+    // When only the work is transferred, keep the receiving effect's source.
     let budget = crate::event_history_v1::StepBudgetV1 {
         staged_effect_source: state
             .engine
             .event_history
             .step_budget_v1()
             .staged_effect_source,
-        ..staged.engine.event_history.step_budget_v1()
+        ..staged_budget
     };
     if overrun.is_some() {
         carry_replay_budget_v1(state, budget);
-        return true;
-    }
-    if budget.steps > bound() {
-        // Crossed, but an earlier halt or a natural terminal established in
-        // the staged world keeps precedence: that world, as it stood at the
-        // crossing, is the terminal one. No further work runs on either.
-        staged.engine.event_history.set_step_budget_v1(budget);
-        std::mem::swap(state, staged);
         return true;
     }
     state.engine.event_history.set_step_budget_v1(budget);
@@ -502,12 +500,29 @@ pub(crate) fn try_staged_effect_v1(
     charge
 }
 
+/// A batch may run inside a quote or while its caller holds the resolving item.
+pub(crate) fn batch_effect_source_v1(state: &GameState) -> Option<ObjectId> {
+    state
+        .engine
+        .event_history
+        .step_budget_v1()
+        .staged_effect_source
+        .or_else(|| crate::eternal_premodern_p3d_v1::resolving_source(state))
+}
+
 /// The terminal of an interval that crossed, settled on `state`: the bound
 /// halt with its first source, or the earlier halt or natural result that
 /// keeps precedence. `None` only when nothing crossed.
 pub(crate) fn crossed_terminal_v1(state: &mut GameState) -> Option<Decision> {
+    crossed_terminal_at_v1(state, None)
+}
+
+pub(crate) fn crossed_terminal_at_v1(
+    state: &mut GameState,
+    source: Option<ObjectId>,
+) -> Option<Decision> {
     // Also the state-aware boundary that snapshots an earlier halt.
-    if record_overrun_v1(state).is_none() && !work_exceeded_v1(state) {
+    if record_overrun_at(state, source).is_none() && !work_exceeded_v1(state) {
         return None;
     }
     Some(
@@ -704,7 +719,15 @@ impl BoundCrossedV1 {
 
     /// Settle on a live world and return what the driver will return.
     pub(crate) fn settle_decision(self, state: &mut GameState) -> Decision {
-        crossed_terminal_v1(state).unwrap_or(Decision::Halted {
+        self.settle_decision_at(state, None)
+    }
+
+    pub(crate) fn settle_decision_at(
+        self,
+        state: &mut GameState,
+        source: Option<ObjectId>,
+    ) -> Decision {
+        crossed_terminal_at_v1(state, source).unwrap_or(Decision::Halted {
             mechanic: UnsupportedMechanic::StepBoundExceeded,
             source: ObjectId(0),
         })
@@ -1445,6 +1468,33 @@ pub(crate) mod receipt_tests_v1 {
     use crate::event::CommittedEvent;
     use crate::event_history_v1::StepBudgetV1;
 
+    use crate::state::Zone;
+
+    thread_local! {
+        static WATCHED_MOVE: std::cell::Cell<Option<(ObjectId, Zone, Zone)>> = const { std::cell::Cell::new(None) };
+        pub(crate) static MOVE_CHARGE: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn watch_move(object: ObjectId, from: Zone, to: Zone) {
+        WATCHED_MOVE.set(Some((object, from, to)));
+        MOVE_CHARGE.set(None);
+    }
+
+    pub(crate) fn observe_move(
+        history: &crate::event_history_v1::EventHistoryV1,
+        charge: &ChargeV1,
+    ) {
+        let Some(watched) = WATCHED_MOVE.get() else {
+            return;
+        };
+        if matches!(history.last(), Some(CommittedEvent::ZoneChange { object, from, to, .. })
+            if (*object, *from, *to) == watched)
+        {
+            MOVE_CHARGE.set(Some((history.step_budget_v1().steps, charge.is_err())));
+            WATCHED_MOVE.set(None);
+        }
+    }
+
     pub(crate) fn start_at(state: &mut GameState, steps: u64) {
         state.engine.event_history.set_step_budget_v1(StepBudgetV1 {
             steps,
@@ -1462,7 +1512,10 @@ pub(crate) mod receipt_tests_v1 {
     ) -> ((GameState, T), (GameState, T)) {
         let history_start = origin.engine.event_history.len();
         let find = |state: &GameState| {
-            state.engine.event_history.range_v2(history_start..state.engine.event_history.len())
+            state
+                .engine
+                .event_history
+                .range_v2(history_start..state.engine.event_history.len())
                 .iter()
                 .position(&receipt)
                 .map(|at| history_start + at)
@@ -2338,6 +2391,66 @@ mod tests {
             mechanic: UnsupportedMechanic::StepBoundExceeded,
             source: actual,
         } if actual == source));
+    }
+
+    #[test]
+    fn staged_terminal_keeps_its_source_and_meter_at_the_crossing() {
+        use crate::event::CommittedEvent;
+        use crate::event_history_v1::StepBudgetV1;
+        use crate::ids::PlayerId;
+
+        for earlier_halt in [true, false] {
+            let mut live = opening_state();
+            let enclosing = live.players[0].library[0];
+            let held = live.players[1].library[0];
+            assert_ne!(enclosing, held);
+            live.engine.event_history.set_step_budget_v1(StepBudgetV1 {
+                steps: STEP_BOUND_V1,
+                staged_effect_source: Some(enclosing),
+                ..Default::default()
+            });
+            let mut staged = live.clone();
+            let halt = (UnsupportedMechanic::InvalidEffectContinuation, enclosing);
+            let charge = try_staged_effect_v1(&mut live, &mut staged, held, |quote| {
+                if earlier_halt {
+                    establish_halt_v1(quote, halt);
+                } else {
+                    quote.players[0].has_lost = true;
+                }
+                quote
+                    .engine
+                    .event_history
+                    .push(CommittedEvent::UpkeepBegan {
+                        player: PlayerId::P0,
+                    })
+            });
+            assert!(charge.is_err());
+            let budget = StepBudgetV1 {
+                steps: STEP_BOUND_V1 + 1,
+                staged_effect_source: Some(held),
+                halt_before_overrun: earlier_halt.then_some(halt),
+                ..Default::default()
+            };
+            assert_eq!(live.engine.event_history.step_budget_v1(), budget);
+            assert!(matches!(
+                live.engine.event_history.last(),
+                Some(CommittedEvent::UpkeepBegan {
+                    player: PlayerId::P0
+                })
+            ));
+            let terminal = if earlier_halt {
+                Decision::Halted {
+                    mechanic: halt.0,
+                    source: halt.1,
+                }
+            } else {
+                Decision::GameOver {
+                    winner: Some(PlayerId::P1),
+                }
+            };
+            assert_eq!(crossed_terminal_v1(&mut live), Some(terminal));
+            assert_eq!(live.engine.event_history.step_budget_v1(), budget);
+        }
     }
 
     #[test]

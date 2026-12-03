@@ -323,7 +323,8 @@ pub(crate) fn shield_operation(
     state: &mut GameState,
     replacement: &ActiveReplacement,
     amount: i32,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     if !crate::twinflame_tyrant_v1::combat::shield_is_owned(state, replacement) && !boundaries(state).any(|b| b.pending.as_deref().and_then(|p| p.choice.as_ref())
         .is_some_and(|c| matches!(c, PendingEffectChoice::ChooseOption {
             purpose: EffectOptionChoicePurpose::CrystalPreventionV1 { choice }, ..
@@ -355,8 +356,7 @@ pub(crate) fn shield_operation(
     state
         .engine
         .event_history
-        .push(CommittedEvent::CrystalShieldOperationV1 { operation })
-        .defer_crossing_v1();
+        .push(CommittedEvent::CrystalShieldOperationV1 { operation })?;
     Ok(())
 }
 fn collect_expected_shields(
@@ -2463,7 +2463,12 @@ fn drive_owned(state: &mut GameState, owner: &OwnerV1) -> Result<ResumableProgre
                 }
                 let start = state.engine.event_history.len();
                 let survivors = batch_survivors(&capture.initial_outcomes, &capture.ctx)?;
-                crate::event::commit_crystal_prepared_batch(state, survivors, &capture, owner);
+                if let Err(crossed) =
+                    crate::event::commit_crystal_prepared_batch(state, survivors, &capture, owner)
+                {
+                    crossed.settle_at(state, capture.ctx.source);
+                    return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+                }
                 if state.engine.halted.is_some() {
                     state.engine.pending_effect = Some(pending);
                     return Err("Crystal complete batch commit halted".into());
@@ -5703,7 +5708,12 @@ pub(crate) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
                 .history_index;
             let start = state.engine.event_history.len();
             let survivors = batch_survivors(&progress.outcomes, &capture.ctx)?;
-            crate::event::commit_crystal_prepared_batch(state, survivors, &capture, &owner);
+            if let Err(crossed) =
+                crate::event::commit_crystal_prepared_batch(state, survivors, &capture, &owner)
+            {
+                crossed.settle_at(state, capture.ctx.source);
+                return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+            }
             if state.engine.halted.is_some() {
                 return Err("Crystal answered simultaneous batch halted".into());
             }

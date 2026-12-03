@@ -4,8 +4,6 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::rl::CardStableRefV1;
 use crate::state::{GameObject, GameState, Zone};
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 /// Private original entry visibility, owned by the observer journal rather
@@ -38,7 +36,10 @@ pub struct EntryPublicFactsV1 {
     pub(crate) entrant_snapshot: String,
 }
 
-pub(crate) fn record_entry(state: &mut GameState, observer_authority_index: u64) {
+pub(crate) fn record_entry(
+    state: &mut GameState,
+    observer_authority_index: u64,
+) -> crate::step_bound_v1::ChargeV1 {
     let CommittedEvent::AuthorityEntryObserversV1 { entrant, .. } =
         &state.engine.event_history[observer_authority_index as usize]
     else {
@@ -59,7 +60,6 @@ pub(crate) fn record_entry(state: &mut GameState, observer_authority_index: u64)
         .engine
         .event_history
         .push(CommittedEvent::AuthorityEntryPublicFactsV1 { capture })
-        .defer_crossing_v1();
 }
 
 pub(crate) fn facts_at(

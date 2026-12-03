@@ -88,7 +88,10 @@ fn needs_departure(state: &GameState, id: ObjectId) -> bool {
             })
 }
 /// Before any member of a simultaneous departure group changes continuous effects.
-pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedEvent]) {
+pub(crate) fn before_batch_departures(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> crate::step_bound_v1::ChargeV1 {
     let captures: Vec<_> = events
         .iter()
         .filter_map(|event| {
@@ -110,11 +113,21 @@ pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedE
         })
         .collect();
     for (source, owner, power) in captures {
-        record(state, source, owner, power);
+        record(state, source, owner, power)?;
     }
+    Ok(())
 }
-fn record(state: &mut GameState, source: ObjectLinkV4, owner: PlayerId, power: i32) {
-    if state.engine.event_history.scan_for_v1(&[EventKindV1::AshrootPowerBeforeDepartureV1]).iter().any(|event| matches!(event,CommittedEvent::AshrootPowerBeforeDepartureV1 { source: old,.. } if *old == source)) { return; }
+fn record(
+    state: &mut GameState,
+    source: ObjectLinkV4,
+    owner: PlayerId,
+    power: i32,
+) -> crate::step_bound_v1::ChargeV1 {
+    if state.engine.event_history.scan_for_v1(&[EventKindV1::AshrootPowerBeforeDepartureV1]).iter().any(|event| {
+        matches!(event, CommittedEvent::AshrootPowerBeforeDepartureV1 { source: old, .. } if *old == source)
+    }) {
+        return Ok(());
+    }
     state
         .engine
         .event_history
@@ -123,18 +136,14 @@ fn record(state: &mut GameState, source: ObjectLinkV4, owner: PlayerId, power: i
             owner,
             power,
         })
-        .defer_crossing_v1();
-}
-pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
-    before_departure_with_power(state, id, None);
 }
 pub(crate) fn before_departure_with_power(
     state: &mut GameState,
     id: ObjectId,
     frozen: Option<i32>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     if !needs_departure(state, id) {
-        return;
+        return Ok(());
     }
     let live = state.objects.get(id);
     let source = ObjectLinkV4 {
@@ -143,7 +152,7 @@ pub(crate) fn before_departure_with_power(
     };
     let owner = live.owner;
     let power = frozen.unwrap_or_else(|| crate::engine::effective_power(state, id));
-    record(state, source, owner, power);
+    record(state, source, owner, power)
 }
 pub(crate) fn validate_trigger(
     state: &GameState,
@@ -321,7 +330,7 @@ mod tests {
             let source = AbilitySourceContractV4::capture(&state, id);
             assert_eq!(sample_power(&state, source).unwrap(), 1);
             let before = serde_json::to_vec(&state).unwrap();
-            before_departure(&mut state, id);
+            before_departure_with_power(&mut state, id, None).unwrap();
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
             crate::effect::install_temporary_boost(
                 &mut state,

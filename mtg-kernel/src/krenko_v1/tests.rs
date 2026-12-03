@@ -74,7 +74,8 @@ fn registered_token_batch_has_one_complete_entry_roster_and_original_controller_
             (0..3)
                 .map(|_| ProposedEvent::create_token(token, actor))
                 .collect(),
-        );
+        )
+        .expect("fixture batch fits");
         let created = state.engine.event_history[before..]
             .iter()
             .filter_map(|e| match e {
@@ -159,7 +160,8 @@ fn genuine_complete_token_batch_keeps_garruk_post_anthem_power_and_whole_roster_
             (0..3)
                 .map(|_| ProposedEvent::create_token(token, actor))
                 .collect(),
-        );
+        )
+        .expect("fixture batch fits");
         let entries = state.engine.event_history[start..]
             .iter()
             .filter_map(|e| match e {

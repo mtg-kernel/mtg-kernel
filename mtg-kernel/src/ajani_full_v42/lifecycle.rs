@@ -514,7 +514,8 @@ pub(crate) fn complete(
                     (0..count)
                         .map(|_| ProposedEvent::create_token(token, item.controller))
                         .collect(),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             _ => return Err("Ajani unknown removed root".into()),
         }

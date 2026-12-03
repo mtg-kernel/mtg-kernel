@@ -218,6 +218,163 @@ fn bombardment_fixture() -> (GameState, ObjectId) {
 }
 
 #[test]
+fn pest_infestation_batch_stops_on_sol_ring_receipt() {
+    use crate::eternal_premodern_p3d_v1::departure_batch_sizes;
+    use crate::step_bound_v1::{
+        crossed_v1, late_charges_v1,
+        receipt_tests_v1::{start_at, watch_move, MOVE_CHARGE},
+        steps_since_decision_v1, STEP_BOUND_V1,
+    };
+
+    let mut state = world();
+    let ring = put(&mut state, PlayerId::P0, "Sol Ring", Zone::Battlefield);
+    let ruby = put(&mut state, PlayerId::P1, "Mox Ruby", Zone::Battlefield);
+    let infestation = put(&mut state, PlayerId::P0, "Pest Infestation", Zone::Hand);
+    assert_ne!(infestation, ObjectId(0));
+    state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 4;
+    begin_cast(&mut state, PlayerId::P0, infestation);
+    apply_pending_cast_effect_option(&mut state, 2).unwrap();
+    apply_choose_target(&mut state, Target::Object(ring)).unwrap();
+    apply_choose_target(&mut state, Target::Object(ruby)).unwrap();
+    finalize_cast(&mut state, Vec::new()).unwrap();
+    for _ in 0..2 {
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    }
+    assert_eq!(state.engine.priority_passes, [true, true]);
+    assert_eq!(departure_batch_sizes(&state), None);
+
+    let run = |prior| {
+        let mut branch = state.clone();
+        start_at(&mut branch, prior);
+        watch_move(ring, Zone::Battlefield, Zone::Graveyard);
+        late_charges_v1::take();
+        let decision = advance_until_decision_in_driver_v1(&mut branch);
+        let receipt = MOVE_CHARGE.take().expect("live Sol Ring departure");
+        assert!(late_charges_v1::take().is_empty());
+        (branch, decision, receipt)
+    };
+    let pest_token = card_def::card_id_by_name("Pest Token").unwrap();
+    let pests = |state: &GameState| {
+        state
+            .objects
+            .iter()
+            .filter(|(_, live)| live.card_def == pest_token && live.zone == Zone::Battlefield)
+            .count()
+    };
+
+    let (control, priority, (ring_step, crossed)) = run(0);
+    assert!(matches!(priority, Decision::CastSpellOrPass { .. }));
+    assert!(!crossed);
+    let total = steps_since_decision_v1(&control);
+    assert!((1..total).contains(&ring_step));
+    let (fit, finished, receipt) = run(STEP_BOUND_V1 - total);
+    assert_eq!(finished, priority);
+    assert_eq!(receipt, (STEP_BOUND_V1 - total + ring_step, false));
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert!(crossed_v1(&fit).is_ok());
+    assert_eq!(fit.objects.get(ring).zone, Zone::Graveyard);
+    assert_eq!(fit.objects.get(ruby).zone, Zone::Graveyard);
+    assert_eq!(pests(&fit), 4);
+    assert_eq!(departure_batch_sizes(&fit), None);
+
+    // The receipt fits at the limit even though later charges in the interval cross.
+    let (_, _, receipt) = run(STEP_BOUND_V1 - ring_step);
+    assert_eq!(receipt, (STEP_BOUND_V1, false));
+    let (mut stopped, decision, receipt) = run(STEP_BOUND_V1 + 1 - ring_step);
+    assert_eq!(receipt, (STEP_BOUND_V1 + 1, true));
+    assert_eq!(steps_since_decision_v1(&stopped), STEP_BOUND_V1 + 1);
+    assert_eq!(stopped.objects.get(ring).zone, Zone::Graveyard);
+    assert_eq!(stopped.objects.get(ruby).zone, Zone::Battlefield);
+    assert_eq!(
+        stopped.objects.get(ruby).zone_change_count,
+        state.objects.get(ruby).zone_change_count
+    );
+    assert_eq!(pests(&stopped), 0);
+    assert_eq!(departure_batch_sizes(&stopped), Some((0, 0)));
+    assert!(matches!(stopped.engine.event_history.last(),
+        Some(CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Graveyard, .. })
+        if *object == ring));
+    let terminal = Decision::Halted {
+        mechanic: UnsupportedMechanic::StepBoundExceeded,
+        source: infestation,
+    };
+    assert_eq!(decision, terminal);
+    assert_eq!(
+        stopped.engine.event_history.step_budget_v1().halt_source,
+        Some(infestation)
+    );
+    let history_len = stopped.engine.event_history.len();
+    assert_eq!(advance_until_decision(&mut stopped), terminal);
+    assert_eq!(stopped.engine.event_history.len(), history_len);
+    assert!(late_charges_v1::take().is_empty());
+}
+
+#[test]
+fn hallow_keeps_nishobas_damage_batch_open_at_a_member_crossing() {
+    use crate::eternal_pauper_pf1c_v1::{self as pf1c, Pf1cOpV1};
+    use crate::event::{self, ProposedEvent};
+    let mut state = world();
+    let ring = put(&mut state, PlayerId::P0, "Sol Ring", Zone::Battlefield);
+    let nishoba = put(
+        &mut state,
+        PlayerId::P1,
+        "Phantom Nishoba",
+        Zone::Battlefield,
+    );
+    state.objects.get_mut(nishoba).counters.plus1_plus1 = 7;
+    let bolt = put(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
+    let hallow = put(&mut state, PlayerId::P1, "Hallow", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    begin_cast(&mut state, PlayerId::P0, bolt);
+    apply_choose_target(&mut state, Target::Player(PlayerId::P1)).unwrap();
+    finalize_cast(&mut state, Vec::new()).unwrap();
+    let mut ctx = ExecCtx::no_targets(hallow, PlayerId::P1);
+    ctx.targets.push(Target::Object(bolt));
+    ctx.target_contracts
+        .push(StackTargetContractV4::capture(&state, Target::Object(bolt)));
+    pf1c::execute(&Pf1cOpV1::HallowShieldV1, &ctx, &mut state);
+    assert_eq!(pf1c::hallow_shield_count(&state), 1);
+
+    let events = vec![
+        ProposedEvent::damage(bolt, Target::Player(PlayerId::P1), 1),
+        ProposedEvent::damage(ring, Target::Object(nishoba), 1),
+        ProposedEvent::zone_change(ring, Zone::Graveyard),
+    ];
+    assert!(pf1c::batch_has_covered_damage(&state, &events));
+    let apply = |world: &mut GameState| event::try_propose_and_commit_batch(world, events.clone());
+    let mut control = state.clone();
+    apply(&mut control).unwrap();
+    assert_eq!(control.objects.get(nishoba).counters.plus1_plus1, 6);
+    assert!(control
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .p2c
+        .nishoba_batch
+        .is_none());
+    assert_eq!(control.players[1].life, state.players[1].life + 1);
+
+    let (_, (stopped, charge)) = around_receipt(
+        &state,
+        apply,
+        |event| matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to: Zone::Graveyard, .. } if *object == ring),
+    );
+    assert!(charge.is_err());
+    let batch = stopped
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .p2c
+        .nishoba_batch
+        .as_ref()
+        .unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].object, nishoba);
+    assert_eq!(stopped.players[1].life, state.players[1].life);
+}
+
+#[test]
 fn pest_infestation_stops_at_bombardment_departure_before_tokens() {
     let (state, bombardment) = bombardment_fixture();
     assert_pest_boundary(state, bombardment, |event| {

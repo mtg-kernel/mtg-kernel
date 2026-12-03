@@ -14,7 +14,7 @@ fn empty_registered_path_preserves_serde_hash_and_event_history_both_seats() {
         );
         let bytes = serde_json::to_vec(&state).unwrap();
         let hash = state.state_hash();
-        before_departure(&mut state, source);
+        before_departure(&mut state, source).unwrap();
         before_protected_departures(&mut state, &[source], &[]);
         validate_state(&state).unwrap();
         assert!(public_sources(&state).unwrap().is_empty());
