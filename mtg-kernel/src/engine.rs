@@ -19795,6 +19795,11 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return None;
             }
+            // A crossing removal receipt ends the resumption: no finish hook
+            // or departure follows it.
+            if stop_crossed_at_v1(state, item.source) {
+                return crate::step_bound_v1::crossed_terminal_v1(state);
+            }
             crate::source_power_activation_v1::finish(state, &item);
             crate::text_color_change_v1::remove_capture(state, item.v4.stack_item_id);
             let finished = if let Some(owner) = inspiration_owner.as_ref() {
@@ -23452,9 +23457,14 @@ fn log_final_targeting_events(
     }
     // A copy is neither cast nor put on the stack by its controller's
     // announcement, so retargeting one never commits a crime.
+    // A crossing crime marker ends the markers like a targeting marker: the
+    // caller stops at its latch.
     #[cfg(feature = "standard-magezero-fixtures")]
-    if !item.is_copy && crate::standard_keywords_v1::targets_commit_crime(state, item) {
-        event::log_crime(state, item.controller, stack_item_id);
+    if !item.is_copy
+        && crate::standard_keywords_v1::targets_commit_crime(state, item)
+        && event::log_crime(state, item.controller, stack_item_id).is_err()
+    {
+        return Ok(());
     }
     Ok(())
 }
@@ -27698,6 +27708,11 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
         }
+        // A crossing in the departure or a receipt ends the resolution: no
+        // later receipt or finish hook follows it.
+        if stop_crossed_resolution_v1(state, &item) {
+            return ResolutionProgress::Suspended;
+        }
         crate::banishing_light_v1::finish(state, &item);
         if crate::fixed_source_damage_v3::record_removed(
             state,
@@ -27708,6 +27723,9 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         {
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
+            return ResolutionProgress::Suspended;
+        }
+        if stop_crossed_resolution_v1(state, &item) {
             return ResolutionProgress::Suspended;
         }
         crate::source_power_activation_v1::finish(state, &item);
@@ -28678,6 +28696,12 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     continue;
                 }
                 event::add_lore_counters_rule(state, saga, 1).expect("supported Saga counters fit");
+                // A crossing chapter marker ends the step entry, settled with
+                // that Saga: no later Saga, Mana Drain trigger or trigger
+                // collection follows.
+                if stop_crossed_at_v1(state, saga) {
+                    return;
+                }
             }
             // Mana Drain: "At the beginning of your next main phase".
             #[cfg(feature = "eternal-fixtures")]
@@ -28769,6 +28793,11 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                         UnsupportedMechanic::InvalidEffectContinuation,
                         source.source,
                     ));
+                    return;
+                }
+                // A crossing monarch marker ends the step entry, settled
+                // with the designation's source.
+                if stop_crossed_at_v1(state, source.source) {
                     return;
                 }
             }
@@ -35706,14 +35735,21 @@ fn apply_choose_spell_copy_payment(state: &mut GameState, pay: bool) -> Result<(
         enter_spell_copy_retarget(state, &pending);
         return Ok(());
     }
-    state
+    let receipt = state
         .engine
         .event_history
         .push(CommittedEvent::SpellCopyCostPaidV1 {
             parent: pending.resolving_stack_item,
             player: pending.player,
-        })
-        .defer_crossing_v1();
+        });
+    // A crossing payment receipt ends the answer: the copy stays at its
+    // payment stage, and the crossing settles with the resolving spell.
+    if let Err(crossed) = receipt {
+        if let Ok((_, parent)) = pending_spell_copy_parent(state, &pending) {
+            crossed.settle_at(state, parent.source);
+        }
+        return Ok(());
+    }
     state
         .engine
         .pending_spell_copy
@@ -36692,6 +36728,9 @@ fn plot_spell(state: &mut GameState, player: PlayerId, id: ObjectId) {
     }
     state.objects.get_mut(id).plotted_turn = Some(state.turn_key_v1());
     collect_and_queue_triggers(state);
+    if stop_crossed_at_v1(state, id) {
+        return;
+    }
     state.engine.priority_passes = [false, false];
     state.priority_player = player;
 }
@@ -39108,7 +39147,14 @@ fn push_paid_activation(
         ));
         return;
     }
-    crate::fixed_source_damage_v3::record_paid(state, stack_item_id, frozen.fixed_departure);
+    // A crossing paid receipt ends the publication with the activation's
+    // source: no ability use, marker, receipt or priority follows it.
+    if let Err(crossed) =
+        crate::fixed_source_damage_v3::record_paid(state, stack_item_id, frozen.fixed_departure)
+    {
+        crossed.settle_at(state, pending.source);
+        return;
+    }
     // Final targeting validates mandatory paid ownership. Ajani's original
     // payment and use must be recorded before that finalized-row boundary.
     let ajani_paid = frozen.ajani_payment_owner.is_some();

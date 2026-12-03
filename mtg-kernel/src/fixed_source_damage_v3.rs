@@ -382,9 +382,13 @@ pub(crate) fn capture_departure(
         .defer_crossing_v1();
     Ok(history_index)
 }
-pub(crate) fn record_paid(state: &mut GameState, id: StackItemId, departure: Option<u32>) {
+pub(crate) fn record_paid(
+    state: &mut GameState,
+    id: StackItemId,
+    departure: Option<u32>,
+) -> crate::step_bound_v1::ChargeV1 {
     let Some(departure) = departure else {
-        return;
+        return Ok(());
     };
     let history_index =
         u32::try_from(state.engine.event_history.len()).expect("bounded fixed payment history");
@@ -405,7 +409,6 @@ pub(crate) fn record_paid(state: &mut GameState, id: StackItemId, departure: Opt
         .push(CommittedEvent::FixedDamagePaidV3 {
             payment: Box::new(payment),
         })
-        .defer_crossing_v1();
 }
 fn payment(state: &GameState, id: StackItemId) -> Result<&PaidV3, String> {
     let mut rows = state

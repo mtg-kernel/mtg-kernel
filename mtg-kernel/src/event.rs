@@ -6049,7 +6049,10 @@ fn commit_with_entry_batch_and_source_color(
                 .lore
                 .min(i16::try_from(chapters).unwrap_or(i16::MAX));
             for chapter in 1..=count {
-                log_saga_chapter(state, source, chapter as u8);
+                // A crossing chapter marker ends the entry here.
+                if log_saga_chapter(state, source, chapter as u8).is_err() {
+                    return;
+                }
             }
         } else if crate::trigger::saga_has_chapter_abilities(state, source) {
             // 715.3a: the entry counter is the Saga's own ability, which a
@@ -9216,19 +9219,20 @@ pub(crate) fn log_spell_cast_with_targets(
     }
 }
 
-/// Logs a crime committed by one completed targeting action.
+/// Logs a crime committed by one completed targeting action. Returns the
+/// marker's crossing signal.
 #[cfg(feature = "standard-magezero-fixtures")]
-pub fn log_crime(state: &mut GameState, player: PlayerId, targeting_stack_item: StackItemId) {
+pub fn log_crime(
+    state: &mut GameState,
+    player: PlayerId,
+    targeting_stack_item: StackItemId,
+) -> crate::step_bound_v1::ChargeV1 {
     let committed = CommittedEvent::CrimeCommitted {
         player,
         targeting_stack_item,
     };
     state.engine.event_log.push(committed.clone());
-    state
-        .engine
-        .event_history
-        .push(committed)
-        .defer_crossing_v1();
+    state.engine.event_history.push(committed)
 }
 
 /// Logs one final targeting marker after the enclosing spell or ability has
@@ -9305,8 +9309,12 @@ pub fn log_combat_damage_to_player(
 }
 
 /// Logs the nonreplaceable chapter marker immediately after a lore counter
-/// is placed by the Saga rules action.
-pub fn log_saga_chapter(state: &mut GameState, source: ObjectId, chapter: u8) {
+/// is placed by the Saga rules action. Returns the marker's crossing signal.
+pub fn log_saga_chapter(
+    state: &mut GameState,
+    source: ObjectId,
+    chapter: u8,
+) -> crate::step_bound_v1::ChargeV1 {
     let object = state.objects.get(source);
     let committed = CommittedEvent::SagaChapter {
         source,
@@ -9315,11 +9323,7 @@ pub fn log_saga_chapter(state: &mut GameState, source: ObjectId, chapter: u8) {
         chapter,
     };
     state.engine.event_log.push(committed.clone());
-    state
-        .engine
-        .event_history
-        .push(committed)
-        .defer_crossing_v1();
+    state.engine.event_history.push(committed)
 }
 
 /// Logs the nonreplaceable marker for the beginning of `player`'s own
@@ -9429,6 +9433,7 @@ pub fn log_monarch_trigger(
     };
     let committed = CommittedEvent::MonarchTrigger { binding };
     state.engine.event_log.push(committed.clone());
+    // A crossing marker stays latched: the end step's caller stops there.
     state
         .engine
         .event_history
@@ -10466,7 +10471,11 @@ fn add_lore_counters_with_origin(
         .map_or(0, |saga| saga.chapter_effects.len());
     state.objects.get_mut(source).counters.lore = after;
     for chapter in (before.max(0) + 1)..=after.min(i16::try_from(chapters).unwrap_or(i16::MAX)) {
-        log_saga_chapter(state, source, chapter as u8);
+        // A crossing chapter marker ends the markers; the caller stops at
+        // its latch.
+        if log_saga_chapter(state, source, chapter as u8).is_err() {
+            return Ok(());
+        }
     }
     Ok(())
 }

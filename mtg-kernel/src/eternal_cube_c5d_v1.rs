@@ -579,7 +579,7 @@ fn stage_balance(
     mut remove: Vec<EffectObjectBinding>,
     players: &[PlayerId],
     path: Vec<u16>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     for (index, &player) in players.iter().enumerate() {
         if crate::eternal_cube_c9c_v1::opponent_effect_cant_cause_discard_or_sacrifice(
             state,
@@ -613,13 +613,18 @@ fn stage_balance(
         );
         return Ok(true);
     }
-    apply_balance(state, part, &remove);
+    apply_balance(state, part, &remove)?;
     Ok(false)
 }
 
 /// Discards or sacrifices `remove` (those still where they were counted),
-/// both players' cards in one batch.
-fn apply_balance(state: &mut GameState, part: BalancePartV1, remove: &[EffectObjectBinding]) {
+/// both players' cards in one batch. A crossing sacrifice marker ends the
+/// sacrifice there: no later marker and no batch follow it.
+fn apply_balance(
+    state: &mut GameState,
+    part: BalancePartV1,
+    remove: &[EffectObjectBinding],
+) -> crate::step_bound_v1::ChargeV1 {
     let live = remove
         .iter()
         .copied()
@@ -627,20 +632,23 @@ fn apply_balance(state: &mut GameState, part: BalancePartV1, remove: &[EffectObj
         .map(|binding| binding.object)
         .collect::<Vec<_>>();
     if live.is_empty() {
-        return;
+        return Ok(());
     }
     match part {
-        BalancePartV1::Hand => crate::engine::commit_discarded_cards(state, &live),
+        BalancePartV1::Hand => {
+            crate::engine::commit_discarded_cards(state, &live);
+            Ok(())
+        }
         BalancePartV1::Lands | BalancePartV1::Creatures => {
             for &object in &live {
-                event::log_sacrifice(state, object);
+                event::log_sacrifice_owned(state, object, None)?;
             }
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 live.iter()
                     .map(|&object| ProposedEvent::zone_change(object, Zone::Graveyard))
                     .collect(),
-            );
+            )
         }
     }
 }
@@ -1342,7 +1350,6 @@ pub(crate) fn try_drive(
                 .min()
                 .unwrap_or(0);
             stage_balance(state, continuation, *part, keep, Vec::new(), &players, path)
-                .map_err(StopV1::from)
         }
         C5dOpV1::PalantirMillV1 => {
             drive_palantir_mill(state, continuation, &path);
@@ -1404,7 +1411,6 @@ pub(crate) fn try_finish_selection(
                 later,
                 choice.path.clone(),
             )
-            .map_err(StopV1::from)
         }
         C5dChoiceV1::VoteV1 { votes, later } => {
             let mut votes = votes.clone();
