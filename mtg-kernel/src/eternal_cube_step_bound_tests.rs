@@ -65,7 +65,8 @@ impl Operation {
         match self {
             Self::Leaf(op) if op.drives_in_resumable() => e3::drive(state, held, op, vec![]),
             Self::Leaf(op) => {
-                eternal_cards_v1::execute(op, &held.ctx, state);
+                // The crossing signal stays latched for the test's checks.
+                let _ = eternal_cards_v1::execute(op, &held.ctx, state);
                 Ok(false)
             }
             Self::Answer(choice, selected) => e3::finish_selection(state, held, choice, selected),
