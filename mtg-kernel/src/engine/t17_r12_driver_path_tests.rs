@@ -556,10 +556,12 @@ fn special_action_companion_crossing_stops_at_the_move_to_hand() {
 }
 
 /// Plot (a special action; Slickshot Show-Off is in the pool): every charge
-/// of the plot action (its payment, the move to exile and the trigger
-/// collection that 4c24d1d7d stops after) is made the crossing in turn.
-/// Nothing is charged or written after it, and the next driver call returns
-/// the bound halt naming the plotted card without appending.
+/// of the answer (its admission, then the plot action's payment, the move to
+/// exile and the trigger collection that 4c24d1d7d stops after) is made the
+/// crossing in turn. Nothing is charged or written after it, and the next
+/// driver call returns the bound halt without appending. A crossing in the
+/// plot action names the plotted card; one in the answer's own admission,
+/// before the action starts, leaves the card and the pool untouched.
 #[test]
 fn special_action_plot_every_crossing_stops_before_the_priority_writes() {
     let mut state = world();
@@ -579,6 +581,7 @@ fn special_action_plot_every_crossing_stops_before_the_priority_writes() {
     assert!(pilot.objects.get(card).plotted_turn.is_some());
     let cost = steps_since_decision_v1(&pilot);
     assert!((1..=4096).contains(&cost), "plot cost {cost}");
+    let mut named = 0;
     for spare in 0..cost {
         let mut crossed = state.clone();
         start_at(&mut crossed, STEP_BOUND_V1 - spare);
@@ -601,13 +604,30 @@ fn special_action_plot_every_crossing_stops_before_the_priority_writes() {
             "crossing {spare}: {stopped:?}"
         );
         let events = crossed.engine.event_history.len();
+        let next = advance_until_decision(&mut crossed);
+        assert_eq!(crossed.engine.event_history.len(), events);
+        if next == bound_halt(card) {
+            named += 1;
+            continue;
+        }
+        // Only the answer's own admission, before the plot action starts,
+        // crosses with no source of its own.
         assert_eq!(
-            advance_until_decision(&mut crossed),
-            bound_halt(card),
+            next,
+            bound_halt(ObjectId(0)),
             "crossing {spare}: {stopped:?}"
         );
-        assert_eq!(crossed.engine.event_history.len(), events);
+        assert_eq!(
+            crossed.objects.get(card).zone,
+            Zone::Hand,
+            "crossing {spare}"
+        );
+        assert_eq!(
+            crossed.players[0].mana_pool, state.players[0].mana_pool,
+            "crossing {spare}"
+        );
     }
+    assert!(named >= 1, "no crossing fell in the plot action");
 }
 
 // ---------------------------------------------------------------------------
