@@ -395,7 +395,7 @@ fn pest_infestation_stops_at_innocence_departure_before_tokens() {
 }
 
 /// Casts Pest Infestation through the driver with `targets` chosen in order
-/// and the largest offered X, and returns with the spell on the stack.
+/// and X equal to their number, and returns with the spell on the stack.
 ///
 /// With an empty stack the cast is the driver's `CastSpell` answer. Above
 /// Goblin Bombardment's waiting ability the sorcery is not castable, so that
@@ -413,7 +413,9 @@ fn cast_pest_infestation(state: &mut GameState, spell: ObjectId, targets: &[Obje
         // The driver finishes the cast once its last choice is answered.
         let decision = advance_until_decision(state);
         if state.engine.pending_cast.is_none() {
-            assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
+            let item = state.stack.last().expect("the cast finished");
+            assert_eq!(item.source, spell);
+            assert_eq!(usize::from(item.v4.x_value), targets.len());
             return;
         }
         let action = match &decision {
@@ -426,11 +428,11 @@ fn cast_pest_infestation(state: &mut GameState, spell: ObjectId, targets: &[Obje
             Decision::ChooseTargets {
                 can_finish: true, ..
             } => Action::FinishEffectSelection,
-            Decision::ChooseEffectOption {
-                source,
-                option_count,
-                ..
-            } if *source == spell => Action::ChooseEffectOption(option_count - 1),
+            // Option i announces X = minimum + i, and the minimum is the
+            // number of chosen targets: option 0 is X equal to it.
+            Decision::ChooseEffectOption { source, .. } if *source == spell => {
+                Action::ChooseEffectOption(0)
+            }
             _ => panic!(
                 "unexpected decision casting Pest Infestation after {picked} targets: {decision:?}"
             ),

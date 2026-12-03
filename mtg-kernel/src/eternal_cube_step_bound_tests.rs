@@ -1073,8 +1073,8 @@ fn paid_pest_infestation_stops_during_the_two_target_batch() {
     let spell = put(&mut state, P0, "Pest Infestation", Zone::Hand);
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 4;
-    // Targets come before X ("up to X" needs a payable X); then the
-    // largest offered X.
+    // Targets come before X ("up to X" needs a payable X); then X equal to
+    // the number of targets.
     engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
     let targets = [first, second];
     let mut picked = 0;
@@ -1094,11 +1094,11 @@ fn paid_pest_infestation_stops_during_the_two_target_batch() {
             Decision::ChooseTargets {
                 can_finish: true, ..
             } => Action::FinishEffectSelection,
-            Decision::ChooseEffectOption {
-                source,
-                option_count,
-                ..
-            } if *source == spell => Action::ChooseEffectOption(option_count - 1),
+            // Option i announces X = minimum + i, and the minimum is the
+            // number of chosen targets: option 0 is X equal to it.
+            Decision::ChooseEffectOption { source, .. } if *source == spell => {
+                Action::ChooseEffectOption(0)
+            }
             _ => panic!(
                 "unexpected decision casting Pest Infestation after {picked} targets: {decision:?}"
             ),
@@ -1107,6 +1107,7 @@ fn paid_pest_infestation_stops_during_the_two_target_batch() {
     }
     assert!(state.engine.pending_cast.is_none());
     assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
+    assert_eq!(state.stack.last().unwrap().v4.x_value, 2);
     let (fit, _, stopped) = paid_boundary(
         state,
         spell,

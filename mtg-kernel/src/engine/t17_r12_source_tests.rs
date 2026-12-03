@@ -241,8 +241,17 @@ fn flash_metamorph_prepared_copy_crossing_names_flash_not_the_brainstorm_below()
     assert_eq!(at_limit.engine.event_history, control.engine.event_history);
     assert_eq!(at_limit.state_hash(), control.state_hash());
     for state in [&mut control, &mut at_limit] {
-        assert!(matches!(advance_until_decision(state),
-            Decision::ChooseEffectOption { source, .. } if source == menu.flash));
+        let next = advance_until_decision(state);
+        assert!(
+            matches!(next, Decision::ChooseEffectOption { source, .. } if source == menu.flash),
+            "{next:?}; stack {:?}; pending effect {:?}",
+            stack_ids(state),
+            state
+                .engine
+                .pending_effect
+                .as_ref()
+                .map(|pending| &pending.choice)
+        );
     }
 
     // The receipt is step 65,536 (the next charge crosses) and 65,537.

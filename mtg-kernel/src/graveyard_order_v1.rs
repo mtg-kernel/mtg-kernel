@@ -1313,8 +1313,10 @@ mod tests {
         }
 
         // An earlier natural terminal in the interval (the opponent lost to
-        // a state-based action) keeps its precedence over the quote's
-        // crossing.
+        // a state-based action) keeps its precedence over a crossing at any
+        // charge of the batch: in its quote (whose steps carry at once and
+        // leave the live history untouched) or in its live commit (one
+        // charge past the bound).
         let mut lost = state.clone();
         lost.players[owner.opponent().index()].life = 0;
         crate::trigger::sba_fixed_point(&mut lost);
@@ -1324,17 +1326,39 @@ mod tests {
         let _ = crate::event::try_propose_and_commit_batch(&mut lost_control, events.clone());
         let lost_steps = steps_since_decision_v1(&lost_control);
         assert!(lost_steps >= 1);
-        for _ in 0..(STEP_BOUND_V1 - lost_steps + 1) {
-            lost.engine.event_history.note_step_v1().defer_crossing_v1();
+        let history = lost.engine.event_history.len();
+        let mut quoted = 0;
+        for spare in 0..lost_steps {
+            let mut crossed = lost.clone();
+            for _ in 0..(STEP_BOUND_V1 - spare) {
+                crossed
+                    .engine
+                    .event_history
+                    .note_step_v1()
+                    .defer_crossing_v1();
+            }
+            let result = with_bound_v1(STEP_BOUND_V1, || {
+                crate::event::try_propose_and_commit_batch(&mut crossed, events.clone())
+            });
+            assert!(result.is_err(), "crossing {spare}");
+            let steps = steps_since_decision_v1(&crossed);
+            if crossed.engine.event_history.len() == history {
+                quoted += 1;
+                assert!(steps > STEP_BOUND_V1, "crossing {spare}: {steps}");
+            } else {
+                assert_eq!(steps, STEP_BOUND_V1 + 1, "crossing {spare}");
+            }
+            assert!(
+                crossed.engine.graveyard_order_v1.pending.is_none(),
+                "crossing {spare}"
+            );
+            assert_eq!(
+                advance_until_decision(&mut crossed),
+                terminal,
+                "crossing {spare}"
+            );
         }
-        let result = with_bound_v1(STEP_BOUND_V1, || {
-            crate::event::try_propose_and_commit_batch(&mut lost, events.clone())
-        });
-        assert!(result.is_err());
-        assert_eq!(steps_since_decision_v1(&lost), STEP_BOUND_V1 + 1);
-        assert!(lost.engine.graveyard_order_v1.pending.is_none());
-        assert_eq!(lost.objects.get(source).zone, Zone::Hand);
-        assert_eq!(advance_until_decision(&mut lost), terminal);
+        assert!(quoted >= 1, "no crossing fell in the quote");
     }
 
     #[test]

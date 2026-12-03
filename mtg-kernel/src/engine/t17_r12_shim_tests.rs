@@ -148,6 +148,15 @@ fn play_until(
 ) -> Decision {
     for _ in 0..64 {
         let decision = advance_until_decision(state);
+        // Shown only when the test fails.
+        eprintln!(
+            "play_until: {decision:?}; stack {:?}",
+            state
+                .stack
+                .iter()
+                .map(|item| (item.source, item.kind, item.targets.clone()))
+                .collect::<Vec<_>>()
+        );
         if stop(state, &decision) {
             return decision;
         }
@@ -303,6 +312,18 @@ fn resolve_at_bound(
 ) -> ((GameState, Decision), (GameState, Decision)) {
     pass_both(state);
     at_bound(state, source, advance_until_decision_in_driver_v1, receipt)
+}
+
+/// Answers the issued decision with `action`, then runs the driver's advance
+/// after it (where a resumed program finishes) unless the answer crossed.
+fn answer_and_advance(
+    state: &mut GameState,
+    action: Action,
+) -> (Result<(), String>, Option<Decision>) {
+    let answered = step(state, action);
+    let next = (answered.is_ok() && crossed_v1(state).is_ok())
+        .then(|| advance_until_decision_in_driver_v1(state));
+    (answered, next)
 }
 
 // ---------------------------------------------------------------------------
@@ -949,14 +970,26 @@ fn phyrexian_metamorph_copy_entry_crossing_leaves_no_copy_record() {
         },
         &Answers::default(),
     );
-    // The answer that completes the selection runs the entry: choosing the
-    // Elves, or finishing after choosing them.
+    // The answer that completes the selection (choosing the Elves, or
+    // finishing after choosing them) lets the driver's advance after it run
+    // the entry.
     let choose = Action::ChooseEffectTarget(Target::Object(elves));
     let mut probe = state.clone();
     step(&mut probe, choose.clone()).unwrap();
+    let next = advance_until_decision(&mut probe);
     let action = if probe.objects.get(metamorph).zone == Zone::Battlefield {
         choose
     } else {
+        assert!(
+            matches!(
+                next,
+                Decision::ChooseEffectTargets {
+                    can_finish: true,
+                    ..
+                }
+            ),
+            "{next:?}"
+        );
         issue_and_step_for_test(&mut state, choose).unwrap();
         assert!(matches!(
             advance_until_decision(&mut state),
@@ -971,10 +1004,10 @@ fn phyrexian_metamorph_copy_entry_crossing_leaves_no_copy_record() {
     let ((fit, done), (crossed, stopped)) = at_bound(
         &state,
         metamorph,
-        |s: &mut GameState| step(s, action.clone()),
+        |s: &mut GameState| answer_and_advance(s, action.clone()),
         moved(metamorph, Zone::Stack, Zone::Battlefield),
     );
-    assert_eq!(done, Ok(()));
+    assert_eq!(done.0, Ok(()));
     assert_eq!(copies(&fit), 1);
     assert_eq!(
         fit.objects.get(metamorph).card_def,
@@ -1024,10 +1057,10 @@ fn anointed_peacekeeper_naming_entry_crossing_leaves_no_naming_record() {
     let ((fit, done), (crossed, stopped)) = at_bound(
         &state,
         keeper,
-        |s: &mut GameState| step(s, Action::ChooseEffectOption(0)),
+        |s: &mut GameState| answer_and_advance(s, Action::ChooseEffectOption(0)),
         moved(keeper, Zone::Stack, Zone::Battlefield),
     );
-    assert_eq!(done, Ok(()));
+    assert_eq!(done.0, Ok(()));
     let chosen = named(&fit);
     assert_eq!(chosen.len(), 1);
     assert_eq!(chosen[0].1, names[0]);

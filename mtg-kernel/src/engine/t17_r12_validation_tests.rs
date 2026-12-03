@@ -107,6 +107,12 @@ fn retrace_with_alternative_cost(
             drain_pending_cast_or_decide(s)
         });
         let decision = advance_until_decision(state);
+        // The driver finishes the cast once its last choice is answered.
+        if state.engine.pending_cast.is_none() {
+            assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
+            assert!(picked <= picks.len());
+            return previews;
+        }
         let action = match &decision {
             Decision::ChooseTargets { legal_targets, .. } => {
                 let target = target.expect("the spell targets");
