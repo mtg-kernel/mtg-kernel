@@ -107,6 +107,13 @@ pub(crate) fn sample_genesis_checkpoint_v69(
     next.engine
         .event_history
         .set_step_budget_v1(state.engine.event_history.step_budget_v1());
+    // The replay staged its world with no issuance, which admits no answer.
+    // The sampled world is changed outside its driver: like a world restored
+    // from bytes, its first answer reissues the decision under that answer's
+    // meter.
+    next.engine
+        .event_history
+        .set_issuance_v1(crate::step_bound_v1::IssuanceV1::Restored);
     *state = next;
     Ok(())
 }
