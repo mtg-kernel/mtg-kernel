@@ -857,3 +857,220 @@ fn flush_out_omen_departure_crossing_does_not_shuffle() {
         "no shuffle after the crossing"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Round 12 audit, 1bed2a050: Guide of Souls, Phyrexian Metamorph (the copy
+// entry), Anointed Peacekeeper (the naming entry) and Avatar of Burgeoning
+// Echoes.
+// ---------------------------------------------------------------------------
+
+/// Passes priority to the declare attackers step and attacks with
+/// `attackers`.
+fn declare_attack(state: &mut GameState, attackers: Vec<ObjectId>) {
+    for _ in 0..8 {
+        match advance_until_decision(state) {
+            Decision::DeclareAttackers { eligible, .. } => {
+                assert!(
+                    attackers.iter().all(|attacker| eligible.contains(attacker)),
+                    "{eligible:?}"
+                );
+                issue_and_step_for_test(state, Action::DeclareAttackers(attackers)).unwrap();
+                return;
+            }
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(state, Action::Pass).unwrap();
+            }
+            other => panic!("unexpected decision before attacks: {other:?}"),
+        }
+    }
+    panic!("the fixture did not reach the declare attackers step");
+}
+
+#[test]
+fn guide_of_souls_counter_crossing_grants_no_flying_or_angel_type() {
+    let mut state = world();
+    let guide = put(&mut state, P0, "Guide of Souls", Zone::Battlefield);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    // Three energy to pay for the attack trigger.
+    state.eternal_v1.get_or_insert_with(Default::default).energy[0] = 3;
+    declare_attack(&mut state, vec![angler]);
+    // Pay {E}{E}{E}; the reflexive trigger targets the attacking Angler.
+    play_until(
+        &mut state,
+        |state, decision| {
+            at_priority(decision)
+                && state.stack.last().is_some_and(|item| {
+                    item.source == guide
+                        && item.kind == StackItemKind::TriggeredAbility
+                        && item.targets == vec![Target::Object(angler)]
+                })
+        },
+        &Answers {
+            x: Some(0),
+            target: Some(Target::Object(angler)),
+            ..Answers::default()
+        },
+    );
+    let counter = |event: &CommittedEvent| matches!(event, CommittedEvent::PlusOneCountersAdded { object, .. } if *object == angler);
+    let angel = |scene: &GameState| {
+        (
+            has_effective_keyword(scene, angler, crate::card_def::Keywords::FLYING),
+            has_effective_subtype(scene, angler, crate::card_def::Subtype::Angel),
+        )
+    };
+    assert_eq!(angel(&state), (false, false));
+    let ((fit, _), (crossed, stopped)) = resolve_at_bound(&mut state, guide, counter);
+    assert_eq!(fit.objects.get(angler).counters.plus1_plus1, 2);
+    assert_eq!(angel(&fit), (true, true));
+    // The first counter crosses: no second counter, no flying, no Angel.
+    assert!(
+        crossed.objects.get(angler).counters.plus1_plus1 < 2,
+        "{stopped:?}"
+    );
+    assert_eq!(angel(&crossed), (false, false));
+}
+
+#[test]
+fn phyrexian_metamorph_copy_entry_crossing_leaves_no_copy_record() {
+    let mut state = world();
+    let elves = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let metamorph = put(&mut state, P0, "Phyrexian Metamorph", Zone::Hand);
+    let own_def = state.objects.get(metamorph).card_def;
+    pool(&mut state, P0, &[ManaColor::U], 3);
+    cast(&mut state, metamorph, &Answers::default());
+    play_until(
+        &mut state,
+        |_, decision| {
+            matches!(decision, Decision::ChooseEffectTargets { source, legal_targets, .. }
+                if *source == metamorph && legal_targets.contains(&Target::Object(elves)))
+        },
+        &Answers::default(),
+    );
+    // The answer that completes the selection runs the entry: choosing the
+    // Elves, or finishing after choosing them.
+    let choose = Action::ChooseEffectTarget(Target::Object(elves));
+    let mut probe = state.clone();
+    step(&mut probe, choose.clone()).unwrap();
+    let action = if probe.objects.get(metamorph).zone == Zone::Battlefield {
+        choose
+    } else {
+        issue_and_step_for_test(&mut state, choose).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectTargets {
+                can_finish: true,
+                ..
+            }
+        ));
+        Action::FinishEffectSelection
+    };
+    let copies = |scene: &GameState| records(scene, |e| e.vintage.copies.len());
+    let ((fit, done), (crossed, stopped)) = at_bound(
+        &state,
+        metamorph,
+        |s: &mut GameState| step(s, action.clone()),
+        moved(metamorph, Zone::Stack, Zone::Battlefield),
+    );
+    assert_eq!(done, Ok(()));
+    assert_eq!(copies(&fit), 1);
+    assert_eq!(
+        fit.objects.get(metamorph).card_def,
+        fit.objects.get(elves).card_def
+    );
+    assert_eq!(
+        crossed.objects.get(metamorph).zone,
+        Zone::Battlefield,
+        "{stopped:?}"
+    );
+    assert_eq!(copies(&crossed), 0);
+    assert_eq!(crossed.objects.get(metamorph).card_def, own_def);
+}
+
+#[test]
+fn anointed_peacekeeper_naming_entry_crossing_leaves_no_naming_record() {
+    let mut state = world();
+    let keeper = put(&mut state, P0, "Anointed Peacekeeper", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 2);
+    cast(&mut state, keeper, &Answers::default());
+    // A letter with at least two names, so the name is its own answer.
+    let (group, names) = crate::eternal_vintage_v1::nameable_definitions()
+        .iter()
+        .enumerate()
+        .find(|(_, names)| names.len() >= 2)
+        .expect("a letter with two names");
+    let is_keeper_option = |decision: &Decision| matches!(decision, Decision::ChooseEffectOption { source, .. } if *source == keeper);
+    play_until(
+        &mut state,
+        |_, decision| is_keeper_option(decision),
+        &Answers::default(),
+    );
+    issue_and_step_for_test(
+        &mut state,
+        Action::ChooseEffectOption(u16::try_from(group).unwrap()),
+    )
+    .unwrap();
+    let decision = advance_until_decision(&mut state);
+    assert!(is_keeper_option(&decision), "{decision:?}");
+    let named = |scene: &GameState| {
+        scene
+            .eternal_v1
+            .as_ref()
+            .map(|e| e.vintage.chosen_names.clone())
+            .unwrap_or_default()
+    };
+    let ((fit, done), (crossed, stopped)) = at_bound(
+        &state,
+        keeper,
+        |s: &mut GameState| step(s, Action::ChooseEffectOption(0)),
+        moved(keeper, Zone::Stack, Zone::Battlefield),
+    );
+    assert_eq!(done, Ok(()));
+    let chosen = named(&fit);
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0].1, names[0]);
+    assert_eq!(
+        crossed.objects.get(keeper).zone,
+        Zone::Battlefield,
+        "{stopped:?}"
+    );
+    assert!(named(&crossed).is_empty());
+}
+
+#[test]
+fn avatar_of_burgeoning_echoes_jace_token_crossing_puts_no_loyalty() {
+    let mut state = world();
+    let avatar = put(
+        &mut state,
+        P0,
+        "Avatar of Burgeoning Echoes",
+        Zone::Battlefield,
+    );
+    let land = put(&mut state, P0, "Island", Zone::Hand);
+    assert!(at_priority(&advance_until_decision(&mut state)));
+    issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
+    trigger_on_top(&mut state, avatar, &Answers::default());
+    let jace = token_def("Jace Token");
+    let created = |scene: &GameState| {
+        scene
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                CommittedEvent::CreateToken {
+                    object, token_def, ..
+                } if *token_def == jace => Some(*object),
+                _ => None,
+            })
+            .last()
+            .expect("a Jace token")
+    };
+    let ((fit, _), (crossed, stopped)) = resolve_at_bound(&mut state, avatar, token_for(jace, P0));
+    let token = created(&fit);
+    assert_eq!(crate::planeswalker_v1::loyalty(&fit, token), Some(2));
+    let token = created(&crossed);
+    assert_eq!(
+        crate::planeswalker_v1::loyalty(&crossed, token).unwrap_or(0),
+        0,
+        "{stopped:?}"
+    );
+}
