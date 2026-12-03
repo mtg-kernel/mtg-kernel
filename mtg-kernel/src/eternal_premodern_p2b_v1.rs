@@ -528,7 +528,8 @@ pub(crate) fn execute(op: &P2bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             else {
                 return;
             };
-            crate::engine::pay_effect_mana(ctx.controller, colors, generic, state);
+            // A crossing in the payment stays latched for the dispatcher.
+            let _ = crate::engine::pay_effect_mana(ctx.controller, colors, generic, state);
         }
         P2bOpV1::SacrificeSourceV1 => {
             if let Some(source) = live_ability_source(ctx, state) {

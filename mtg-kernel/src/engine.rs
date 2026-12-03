@@ -31903,7 +31903,9 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
 /// Resolves one definition-owned ninjutsu effect. The returned attacker was
 /// paid before this ability reached the stack. Resolution still requires the
 /// same live post-blockers combat, and only the exact revealed hand
-/// incarnation can become a tapped attacking permanent.
+/// incarnation can become a tapped attacking permanent. Production callers
+/// use the typed form below; the engine tests keep this one.
+#[cfg(test)]
 pub(crate) fn put_ninjutsu_source_onto_battlefield_attacking(
     state: &mut GameState,
     source: ObjectId,
