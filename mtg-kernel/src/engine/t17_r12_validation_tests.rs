@@ -179,12 +179,8 @@ fn force_of_will_retrace_validation_previews_settle_at_force_of_will() {
     let blue = put(&mut state, P0, "Brainstorm", Zone::Hand);
     let land = put(&mut state, P0, "Forest", Zone::Hand);
     let force = put(&mut state, P0, "Force of Will", Zone::Graveyard);
-    let previews = retrace_with_alternative_cost(
-        &mut state,
-        force,
-        Some(Target::Object(bolt)),
-        &[land, blue],
-    );
+    let previews =
+        retrace_with_alternative_cost(&mut state, force, Some(Target::Object(bolt)), &[land, blue]);
     assert!(previews >= 1, "no validation preview charged");
 }
 
