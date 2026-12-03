@@ -466,10 +466,11 @@ pub(crate) fn finish(
             let Some(card) = bindings.first().copied() else {
                 return Ok(false);
             };
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change_to_battlefield_under_controller(card.object, player),
-            );
+            )
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {
@@ -479,6 +480,8 @@ pub(crate) fn finish(
                 return Ok(false);
             }
             let creature = bind(state, card.object);
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Flash payment choice");
             push(
                 continuation,
                 EffectOp::Choice {

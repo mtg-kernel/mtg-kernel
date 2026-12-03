@@ -51225,6 +51225,10 @@ mod issued_admission_v1_tests;
 mod t17_copy_receipts_tests;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_noncast_entry_tests.rs"]
+mod t17_noncast_entry_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_cast_receipts_tests.rs"]
 mod t17_cast_receipts_tests;
 

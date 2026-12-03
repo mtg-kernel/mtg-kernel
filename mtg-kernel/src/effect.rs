@@ -15894,7 +15894,13 @@ fn drive_resumable_in_departure_scope_v1(
                                     )
                                 })
                                 .collect();
-                            event::propose_and_commit_batch(&mut staged, events);
+                            crate::step_bound_v1::try_staged_effect_v1(
+                                state,
+                                &mut staged,
+                                continuation.ctx.source,
+                                |staged| event::try_propose_and_commit_batch(staged, events),
+                            )
+                            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                         }
                         LibrarySearchDestinationV1::BattlefieldTappedUntapWithFourLandsV1 => {
                             for &binding in &selected {

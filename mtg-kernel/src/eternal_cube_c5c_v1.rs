@@ -666,7 +666,8 @@ fn corpse_dance_resolve(ctx: &ExecCtx, state: &mut GameState) {
         return;
     };
     put_onto_battlefield(state, card, controller);
-    if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+    if crate::step_bound_v1::work_exceeded_v1(state)
+        || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
         || state.engine.halted.is_some()
     {
         return;

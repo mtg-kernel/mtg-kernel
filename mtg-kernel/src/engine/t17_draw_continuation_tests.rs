@@ -4,7 +4,11 @@ use crate::eternal_cards_v1::e3::E3ChoiceKindV1;
 use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
 use crate::eternal_vintage_e7b_v1::E7bChoiceV1;
 use crate::policy_observation_v6::tests::put;
-use crate::step_bound_v1::receipt_tests_v1::around_receipt;
+use crate::step_bound_v1::{
+    late_writes_v1,
+    receipt_tests_v1::{around_receipt, start_at},
+    steps_since_decision_v1, STEP_BOUND_V1,
+};
 
 fn world() -> GameState {
     let mut state = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 17);
@@ -55,6 +59,183 @@ fn replacement_world() -> GameState {
     );
     put(&mut state, PlayerId::P1, "Hullbreacher", Zone::Battlefield);
     state
+}
+
+fn draw_boundary_world() -> GameState {
+    let mut state = replacement_world();
+    let jace = crate::eternal_cards_v1::e3::jace_draw_replacement_source(&state, PlayerId::P0)
+        .expect("Jace is on the battlefield");
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, jace, 4);
+    state
+}
+
+fn resolve_draw_at_limit(origin: &GameState) -> GameState {
+    let mut control = origin.clone();
+    start_at(&mut control, 0);
+    assert_eq!(
+        resolve_top_of_stack(&mut control),
+        ResolutionProgress::Suspended
+    );
+    let mut at_limit = origin.clone();
+    start_at(
+        &mut at_limit,
+        STEP_BOUND_V1 - steps_since_decision_v1(&control),
+    );
+    assert_eq!(
+        resolve_top_of_stack(&mut at_limit),
+        ResolutionProgress::Suspended
+    );
+    assert_eq!(steps_since_decision_v1(&at_limit), STEP_BOUND_V1);
+    assert_eq!(at_limit.engine.halted, None);
+    assert!(at_limit.engine.pending_effect.is_some());
+    assert_eq!(at_limit.engine.event_history, control.engine.event_history);
+    assert_eq!(at_limit.state_hash(), control.state_hash());
+    assert_eq!(
+        at_limit.diagnostic_state_hash(),
+        control.diagnostic_state_hash()
+    );
+    control
+}
+
+fn draw_receipt_boundary(
+    origin: &GameState,
+    source: ObjectId,
+    receipt: &CommittedEvent,
+    guarded_sites: &[&str],
+) -> GameState {
+    assert_ne!(source, ObjectId(0));
+    let run = |state: &mut GameState| {
+        late_writes_v1::take();
+        let result = resolve_top_of_stack(state);
+        let writes = late_writes_v1::take();
+        if state.engine.event_history.last() == Some(receipt) {
+            assert!(
+                writes.iter().all(|site| !guarded_sites.contains(site)),
+                "{writes:?}"
+            );
+        }
+        result
+    };
+    let ((below, continued), (crossed, stopped)) =
+        around_receipt(origin, run, |event| event == receipt);
+    for (world, result) in [(&below, continued), (&crossed, stopped)] {
+        assert_eq!(result, ResolutionProgress::Suspended);
+        assert_eq!(steps_since_decision_v1(world), STEP_BOUND_V1 + 1);
+        assert_eq!(
+            world.engine.halted,
+            Some((UnsupportedMechanic::StepBoundExceeded, source))
+        );
+    }
+    assert_eq!(crossed.engine.event_history.last(), Some(receipt));
+    assert!(crossed.stack.is_empty());
+    assert!(crossed.engine.pending_effect.is_none());
+    assert!(crossed.eternal_owned_draw_progress_v1.is_none());
+    assert_eq!(crossed.objects.len(), origin.objects.len());
+    for (after, before) in crossed.players.iter().zip(&origin.players) {
+        assert_eq!(after.draws_this_turn, before.draws_this_turn);
+        assert_eq!(after.has_lost, before.has_lost);
+    }
+    below
+}
+
+fn check_shuffle_receipts(name: &str, blue: u8, generic: u8) {
+    let mut state = draw_boundary_world();
+    put(
+        &mut state,
+        PlayerId::P0,
+        "Quantum Riddler",
+        Zone::Battlefield,
+    );
+    put(&mut state, PlayerId::P1, "Plains", Zone::Graveyard);
+    let spell = put(&mut state, PlayerId::P0, name, Zone::Hand);
+    state.players[0].mana_pool[ManaColor::U.pool_index()] = blue;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = generic;
+    begin_cast(&mut state, PlayerId::P0, spell);
+    finalize_cast(&mut state, Vec::new()).unwrap();
+    let control = resolve_draw_at_limit(&state);
+    let receipts: Vec<_> = control
+        .engine
+        .event_history
+        .iter()
+        .filter(|event| {
+            matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
+            if matches!(journal.as_ref(), JournalV1::EchoShuffleCommittedV1 { .. }
+                | JournalV1::EchoShuffledV1 { first_extra: 1, .. }
+                | JournalV1::StartedWithRiddlerV1 { extra: 1, .. }))
+        })
+        .collect();
+    assert_eq!(receipts.len(), 4);
+    for receipt in &receipts[..2] {
+        assert!(
+            matches!(receipt, CommittedEvent::EternalOwnedDrawV1 { journal }
+            if matches!(journal.as_ref(), JournalV1::EchoShuffleCommittedV1 { .. }))
+        );
+    }
+    assert_ne!(receipts[0], receipts[1]);
+    assert!(
+        matches!(receipts[2], CommittedEvent::EternalOwnedDrawV1 { journal }
+        if matches!(journal.as_ref(), JournalV1::EchoShuffledV1 { first_extra: 1, .. }))
+    );
+    assert!(
+        matches!(receipts[3], CommittedEvent::EternalOwnedDrawV1 { journal }
+        if matches!(journal.as_ref(), JournalV1::StartedWithRiddlerV1 { extra: 1, .. }))
+    );
+    for pair in receipts.windows(2) {
+        let below = draw_receipt_boundary(
+            &state,
+            spell,
+            pair[0],
+            &[
+                "Echo shuffle receipt",
+                "Echo draw replacement count",
+                "Echo draw instruction",
+            ],
+        );
+        assert_eq!(below.engine.event_history.last(), Some(pair[1]));
+    }
+}
+
+#[test]
+fn echo_of_eons_shuffle_receipts_stop_before_the_next_receipt_or_draw() {
+    check_shuffle_receipts("Echo of Eons", 2, 4);
+}
+
+#[test]
+fn timetwister_shuffle_receipts_stop_before_the_next_receipt_or_draw() {
+    check_shuffle_receipts("Timetwister", 1, 2);
+}
+
+#[test]
+fn kaito_conditional_draw_stops_at_its_staging_and_generated_receipts() {
+    let mut state = draw_boundary_world();
+    let kaito = put(
+        &mut state,
+        PlayerId::P0,
+        "Kaito, Bane of Nightmares",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, kaito, 4);
+    event::propose_and_commit(&mut state, event::ProposedEvent::life_loss(PlayerId::P1, 2));
+    begin_activation(&mut state, PlayerId::P0, kaito, 1);
+    finalize_activation(&mut state);
+    let control = resolve_draw_at_limit(&state);
+    let receipts: Vec<_> = control.engine.event_history.iter().filter(|event| {
+        matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
+            if matches!(journal.as_ref(), JournalV1::StandardStagedDrawV1 { drawer: PlayerId::P0, count: 1, .. }
+                | JournalV1::GeneratedDrawV1 { .. }))
+    }).collect();
+    let [staging, generated] = receipts.as_slice() else {
+        panic!("expected Kaito's staging and generated-draw receipts");
+    };
+    let guarded = [
+        "generated draw replacement lookup",
+        "standard draw follow-up frames",
+    ];
+    let below = draw_receipt_boundary(&state, kaito, staging, &guarded);
+    assert_eq!(below.engine.event_history.last(), Some(*generated));
+    // After the generated receipt the next charge runs the queued draw frame.
+    let below = draw_receipt_boundary(&state, kaito, generated, &guarded);
+    assert_eq!(below.engine.event_history.last(), Some(*generated));
 }
 
 #[test]

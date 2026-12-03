@@ -1,8 +1,8 @@
 //! Echo shuffles both libraries before its two ordered draw instructions.
 
 use super::{
-    completed_attempts, has_started, record, start_instruction, InstructionV1, JournalV1, SourceV1,
-    StartedV1,
+    completed_attempts, has_started, start_instruction, try_record, InstructionV1, JournalV1,
+    SourceV1, StartedV1,
 };
 use crate::card_def::CARD_DEFS;
 use crate::effect::{EffectContinuation, EffectFrame};
@@ -12,6 +12,7 @@ use crate::eternal_vintage_e7b_v1::dredge;
 use crate::event::{self, CommittedEvent};
 use crate::ids::PlayerId;
 use crate::state::{GameState, StackItemKind, StackSourceContractV4, Zone};
+use crate::step_bound_v1::BoundCrossedV1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,14 +120,19 @@ pub(crate) fn begin(
         eternal_legacy_e7a_v1::draw_echo_cards(state);
         return Ok(());
     }
-    let shuffles = commits.map(|commit| {
-        let at = state.engine.event_history.len();
-        record(state, JournalV1::EchoShuffleCommittedV1 { item, commit });
-        at
-    });
+    let mut shuffles = [0; 2];
+    for (at, commit) in shuffles.iter_mut().zip(commits) {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Echo shuffle receipt");
+        *at = state.engine.event_history.len();
+        try_record(state, JournalV1::EchoShuffleCommittedV1 { item, commit })
+            .map_err(BoundCrossedV1::into_native_v1)?;
+    }
     let shuffled_at = state.engine.event_history.len();
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Echo draw replacement count");
     let first_extra = event::draw_instruction_extra(state, first, 7);
-    record(
+    try_record(
         state,
         JournalV1::EchoShuffledV1 {
             item,
@@ -135,7 +141,10 @@ pub(crate) fn begin(
             shuffles,
             first_extra,
         },
-    );
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Echo draw instruction");
     start_instruction(
         state,
         pending,
@@ -147,7 +156,7 @@ pub(crate) fn begin(
         7,
         first_extra,
     )
-    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)
+    .map_err(BoundCrossedV1::into_native_v1)
 }
 
 pub(super) fn start_draws(

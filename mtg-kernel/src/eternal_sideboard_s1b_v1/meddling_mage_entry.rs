@@ -329,6 +329,13 @@ fn cast_receipt_matches(
             if *spell == source.source && *controller == source.controller)
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    // A staged search can discard the receipt along with its preview.
+    pub(crate) static FIRST_PREPARED_CHARGE: std::cell::Cell<Option<(ObjectId, u64, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl MetamorphCopyV1 {
     pub(crate) fn refresh_show_origin(&mut self, state: &GameState) {
         if let Some(origin) = &mut self.show_and_tell {
@@ -410,11 +417,24 @@ impl MetamorphCopyV1 {
                 || self.vial.is_some() && matches!(name, Some("Standstill" | "Aether Vial")))
     }
 
-    pub(crate) fn record_prepared(&mut self, state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
+    pub(crate) fn record_prepared(
+        &mut self,
+        state: &mut GameState,
+    ) -> crate::step_bound_v1::ChargeV1 {
         crate::step_bound_v1::crossed_v1(state)?;
         if self.needs_prepared_receipt() {
             self.prepared_at = Some(state.engine.event_history.len());
-            record_metered(state, JournalV1::NoncastCopyPrepared { copy: self.clone() })?;
+            let charge =
+                record_metered(state, JournalV1::NoncastCopyPrepared { copy: self.clone() });
+            #[cfg(all(test, feature = "eternal-fixtures"))]
+            if FIRST_PREPARED_CHARGE.get().is_none() {
+                FIRST_PREPARED_CHARGE.set(Some((
+                    self.physical.source,
+                    crate::step_bound_v1::steps_since_decision_v1(state),
+                    charge.is_err(),
+                )));
+            }
+            charge?;
         }
         Ok(())
     }

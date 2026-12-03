@@ -588,7 +588,10 @@ pub(crate) fn record(state: &mut GameState, journal: JournalV1) {
     try_record(state, journal).defer_crossing_v1();
 }
 
-fn try_record(state: &mut GameState, journal: JournalV1) -> crate::step_bound_v1::ChargeV1 {
+pub(crate) fn try_record(
+    state: &mut GameState,
+    journal: JournalV1,
+) -> crate::step_bound_v1::ChargeV1 {
     crate::step_bound_v1::crossed_v1(state)?;
     state
         .engine

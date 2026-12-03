@@ -4046,6 +4046,12 @@ pub(crate) fn with_copy_resolution<T>(
         }),
     );
     let result = execute(state);
+    // A crossed replay discards its runner when it returns to settlement.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return result;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "copy resolution restore");
     if let Some(runner) = state.engine.linked_aura_operation_v1.runtime.as_mut() {
         runner.copy_resolution = previous;
     }

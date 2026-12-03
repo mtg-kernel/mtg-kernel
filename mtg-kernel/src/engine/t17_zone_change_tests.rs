@@ -71,6 +71,44 @@ fn oust_stops_at_elk_departure_before_life_gain() {
 }
 
 #[test]
+fn goblin_engineer_return_stops_in_the_resolving_ability_scope() {
+    let mut state = world();
+    let engineer = put(
+        &mut state,
+        PlayerId::P0,
+        "Goblin Engineer",
+        Zone::Battlefield,
+    );
+    let fodder = put(&mut state, PlayerId::P0, "Sol Ring", Zone::Battlefield);
+    let target = put(&mut state, PlayerId::P0, "Mind Stone", Zone::Graveyard);
+    assert_ne!(engineer, ObjectId(0));
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    begin_activation(&mut state, PlayerId::P0, engineer, 0);
+    apply_choose_target(&mut state, Target::Object(target)).unwrap();
+    apply_choose_cost_target(&mut state, fodder).unwrap();
+    finalize_activation(&mut state);
+    assert_eq!(state.stack.last().unwrap().source, engineer);
+
+    let ((below, _), (crossed, stopped)) = around_receipt(&state, resolve_top_of_stack, |event| {
+        matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Graveyard, to: Zone::Battlefield, .. }
+            if *object == target)
+    });
+    assert!(crate::eternal_premodern_p3d_v1::resolving_ability_source(&below).is_none());
+    assert_eq!(stopped, ResolutionProgress::Suspended);
+    assert_eq!(crossed.objects.get(target).zone, Zone::Battlefield);
+    assert_eq!(
+        crate::eternal_premodern_p3d_v1::resolving_ability_source(&crossed)
+            .unwrap()
+            .source,
+        engineer
+    );
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, engineer))
+    );
+}
+
+#[test]
 fn oko_exchange_stops_after_first_ordered_control_receipt() {
     let mut state = GameState::new_from_libraries_with_graveyard_order_v1(
         &[],
