@@ -11593,7 +11593,7 @@ fn choose_escape_extra_exile(state: &mut GameState, target: Target) -> Result<()
         .pending_cast
         .clone()
         .ok_or("no cast is choosing escape cards")?;
-    validate_pending_cast(state, &pending)?;
+    validate_pending_cast_live_v1(state, &pending)?;
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     let candidates = escape_extra_exile_candidates(&pending, def, state)
         .ok_or("the escape exile choice is not open")?;
@@ -11620,7 +11620,7 @@ fn finish_escape_extra_exile(state: &mut GameState) -> Result<(), String> {
         .pending_cast
         .clone()
         .ok_or("no cast is choosing escape cards")?;
-    validate_pending_cast(state, &pending)?;
+    validate_pending_cast_live_v1(state, &pending)?;
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     if escape_extra_exile_candidates(&pending, def, state).is_none() {
         return Err("the escape exile choice is not open".to_string());
@@ -20078,6 +20078,36 @@ pub(crate) fn validate_pending_cast(
     state: &GameState,
     pending: &PendingCast,
 ) -> Result<(), String> {
+    validate_pending_cast_metered(
+        state,
+        pending,
+        &crate::step_bound_v1::PreviewMeterV1::detached(),
+    )
+}
+
+/// [`validate_pending_cast`] on the live world inside a driver call: the
+/// compound-cost preview's steps are this interval's (STANDARD criterion
+/// 5). A crossing in them settles at the spell and returns the
+/// reconstruction marker, which the answer's boundary takes as the crossing.
+fn validate_pending_cast_live_v1(
+    state: &mut GameState,
+    pending: &PendingCast,
+) -> Result<(), String> {
+    let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+    let result = validate_pending_cast_metered(state, pending, &meter);
+    if meter.carry_to(state) {
+        stop_crossed_at_v1(state, pending.spell);
+        return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+    }
+    result
+}
+
+/// [`validate_pending_cast`] whose compound-cost preview charges `meter`.
+pub(crate) fn validate_pending_cast_metered(
+    state: &GameState,
+    pending: &PendingCast,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> Result<(), String> {
     if pending
         .wide_x_value_v59
         .is_some_and(|x| x <= u16::from(u8::MAX))
@@ -20855,13 +20885,7 @@ pub(crate) fn validate_pending_cast(
                 || pending.cast_mode.is_none()
                 || pending.kicked.is_none()
                 || active_spec.is_none_or(|spec| !pending_cast_targeting_is_complete(pending, spec))
-                || !costs.can_finish(
-                    state,
-                    pending,
-                    first,
-                    &pending.sacrifice_chosen,
-                    &crate::step_bound_v1::PreviewMeterV1::detached(),
-                )
+                || !costs.can_finish(state, pending, first, &pending.sacrifice_chosen, meter)
             {
                 return Err("invalid compound object payment prefix or stage".into());
             }
@@ -21189,7 +21213,14 @@ fn decide_cast_x(
 
 fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
     let pending = state.engine.pending_cast.clone()?;
-    if let Err(_error) = validate_pending_cast(state, &pending) {
+    // The validation's compound-cost preview charges this interval; a
+    // crossing in it ends the decision at the spell.
+    let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+    let validated = validate_pending_cast_metered(state, &pending, &meter);
+    if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+        return crate::step_bound_v1::crossed_terminal_v1(state);
+    }
+    if let Err(_error) = validated {
         #[cfg(test)]
         eprintln!("native pending cast {:?} rejected: {_error}", pending.spell);
         state.engine.halted = Some((
@@ -33253,7 +33284,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 .pending_cast
                 .clone()
                 .ok_or("no spell is currently being cast")?;
-            validate_pending_cast(state, &pending)?;
+            validate_pending_cast_live_v1(state, &pending)?;
             if pending.cast_mode.is_some() {
                 return Err("this cast's mode has already been chosen".to_string());
             }
@@ -33290,7 +33321,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 .pending_cast
                 .clone()
                 .ok_or("no spell is currently being cast")?;
-            validate_pending_cast(state, &pending)?;
+            validate_pending_cast_live_v1(state, &pending)?;
             if pending.kicked.is_some() {
                 return Err("this cast's kicker has already been chosen".to_string());
             }
@@ -33307,9 +33338,10 @@ pub(crate) fn step_without_linked_aura_v1(
             let pending = state
                 .engine
                 .pending_cast
-                .as_ref()
+                .clone()
                 .ok_or("no spell is currently being cast")?;
-            validate_pending_cast(state, pending)?;
+            validate_pending_cast_live_v1(state, &pending)?;
+            let pending = &pending;
             if pending.kicked.is_none() {
                 return Err("spell mode chosen before the kicker stage completed".to_string());
             }
@@ -33614,7 +33646,7 @@ fn apply_choose_optional_additional_cost(
         .pending_cast
         .clone()
         .ok_or("no cast is choosing an optional additional cost")?;
-    validate_pending_cast(state, &pending)?;
+    validate_pending_cast_live_v1(state, &pending)?;
     if pending.kicked.is_none() || pending.optional_additional_cost_paid.is_some() {
         return Err("optional additional cost is not the active cast stage".to_string());
     }
@@ -33648,7 +33680,7 @@ fn apply_choose_collect_evidence_target(
         .pending_cast
         .clone()
         .ok_or("no cast is selecting Collect Evidence cards")?;
-    validate_pending_cast(state, &pending)?;
+    validate_pending_cast_live_v1(state, &pending)?;
     if pending_cast_action_stage(state, &pending)?
         != PendingCastActionStage::ChooseCollectEvidenceCard
     {
@@ -33682,7 +33714,7 @@ fn finish_optional_cast_or_collect_evidence(state: &mut GameState) -> Result<(),
         .pending_cast
         .clone()
         .ok_or("no cast has a finishable selection")?;
-    validate_pending_cast(state, &pending)?;
+    validate_pending_cast_live_v1(state, &pending)?;
     if pending_cast_action_stage(state, &pending)?
         == PendingCastActionStage::ChooseCollectEvidenceCard
     {
@@ -33712,7 +33744,7 @@ fn finish_optional_cast_targets(state: &mut GameState) -> Result<(), String> {
         .pending_cast
         .clone()
         .ok_or("no cast is selecting optional targets")?;
-    validate_pending_cast(state, &pending)?;
+    validate_pending_cast_live_v1(state, &pending)?;
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     let spec = selected_spell_target_spec(
         def,
@@ -33836,7 +33868,7 @@ fn finish_optional_activation_targets(state: &mut GameState) -> Result<(), Strin
 /// untapped controlled Gate.
 fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), String> {
     if let Some(pending) = state.engine.pending_cast.clone() {
-        validate_pending_cast(state, &pending)?;
+        validate_pending_cast_live_v1(state, &pending)?;
         let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
         if let Some(costs) = compound_cast_cost_v1::Costs::pending(state, &pending, def) {
             if let Some(first) = pending.graveyard_cost_first_v1 {
@@ -37475,9 +37507,10 @@ fn finalize_cast(state: &mut GameState, discarded: Vec<ObjectId>) -> Result<(), 
     let staged = state
         .engine
         .pending_cast
-        .as_ref()
+        .clone()
         .ok_or("finalize_cast requires a pending cast")?;
-    validate_pending_cast(state, staged)?;
+    validate_pending_cast_live_v1(state, &staged)?;
+    let staged = &staged;
     let staged_method = state
         .stack
         .last()
