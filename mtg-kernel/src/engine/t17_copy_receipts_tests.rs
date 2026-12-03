@@ -177,3 +177,43 @@ fn oath_metamorph_prepared_receipt_stops_before_milling_revealed_prefix() {
         Some((UnsupportedMechanic::StepBoundExceeded, oath))
     );
 }
+
+/// A1 row A49 (Animate Dead): its entry trigger's publication commits the
+/// copy-entry receipt in the trigger publication tail. Made the crossing
+/// (step 65,537), placement stops at Animate Dead's source; at step 65,536
+/// the receipt does not cross.
+#[test]
+fn animate_dead_publication_stops_before_placing_waiting_triggers() {
+    let mut state = world();
+    let animate = put(&mut state, PlayerId::P0, "Animate Dead", Zone::Hand);
+    let corpse = put(&mut state, PlayerId::P0, "Llanowar Elves", Zone::Graveyard);
+    assert_ne!(animate, ObjectId(0));
+    state.players[0].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
+    state.players[0].mana_pool[crate::mana::ManaColor::C.pool_index()] = 1;
+    issue_and_step_for_test(&mut state, Action::CastSpell(animate)).unwrap();
+    issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(corpse))).unwrap();
+    assert_eq!(state.stack.last().map(|item| item.source), Some(animate));
+    resolve_top_of_stack(&mut state);
+    collect_and_queue_triggers(&mut state);
+    assert!(state
+        .engine
+        .pending_triggers
+        .iter()
+        .any(|trigger| trigger.source == animate));
+    state.engine.priority_passes = [true, false];
+
+    let ((below, _), (crossed, halt)) =
+        around_receipt(&state, drain_pending_triggers_or_decide, |event| {
+            matches!(event, CommittedEvent::CopyProducerAbilityPublishedV1 { publication }
+                if publication.source.source == animate)
+        });
+    assert_eq!(below.engine.priority_passes, [false, false]);
+    assert_eq!(crossed.engine.priority_passes, [true, false]);
+    assert_eq!(
+        halt,
+        Some(Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: animate,
+        })
+    );
+}
