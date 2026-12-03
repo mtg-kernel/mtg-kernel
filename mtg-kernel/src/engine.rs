@@ -18655,7 +18655,13 @@ fn remaining_cast_payment_is_payable(
     if let Some(costs) = compound_cast_cost_v1::Costs::pending(state, pending, def) {
         return pending.graveyard_cost_first_v1.is_some_and(|first| {
             pending.sacrifice_chosen.len() == costs.count()
-                && costs.can_finish(state, pending, first, &pending.sacrifice_chosen)
+                && costs.can_finish(
+                    state,
+                    pending,
+                    first,
+                    &pending.sacrifice_chosen,
+                    &crate::step_bound_v1::PreviewMeterV1::detached(),
+                )
         });
     }
     let Some(choices) = selected.component_choices_v1(
@@ -20844,7 +20850,13 @@ pub(crate) fn validate_pending_cast(
                 || pending.cast_mode.is_none()
                 || pending.kicked.is_none()
                 || active_spec.is_none_or(|spec| !pending_cast_targeting_is_complete(pending, spec))
-                || !costs.can_finish(state, pending, first, &pending.sacrifice_chosen)
+                || !costs.can_finish(
+                    state,
+                    pending,
+                    first,
+                    &pending.sacrifice_chosen,
+                    &crate::step_bound_v1::PreviewMeterV1::detached(),
+                )
             {
                 return Err("invalid compound object payment prefix or stage".into());
             }
@@ -21511,12 +21523,28 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         if compound_cast_cost_v1::Costs::waiting_for_x(&pending, def) {
             return decide_cast_x(state, &pending, def, staged_method);
         }
+        // The payment previews carry their charges to this interval; one
+        // that crosses ends the decision at the spell.
+        let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
         if let Some(first) = pending.graveyard_cost_first_v1 {
             if pending.sacrifice_chosen.len() < costs.count() {
-                return Some(costs.next(state, &pending, first));
+                let decision = costs.next(state, &pending, first, &meter);
+                if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+                    return crate::step_bound_v1::crossed_terminal_v1(state);
+                }
+                return Some(decision);
             }
         } else {
-            let orders = [false, true].map(|first| costs.can_finish(state, &pending, first, &[]));
+            let mut orders = [false; 2];
+            for (order, first) in orders.iter_mut().zip([false, true]) {
+                if meter.crossed() {
+                    break;
+                }
+                *order = costs.can_finish(state, &pending, first, &[], &meter);
+            }
+            if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+                return crate::step_bound_v1::crossed_terminal_v1(state);
+            }
             match orders {
                 [true, true] => {
                     return Some(Decision::ChooseEffectOption {
@@ -33771,7 +33799,14 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
                 if pending.sacrifice_chosen.len() < costs.count() {
                     let mut picks = pending.sacrifice_chosen.clone();
                     picks.push(id);
-                    if !costs.can_finish(state, &pending, first, &picks) {
+                    // The admitted answer's preview carries its charges; a
+                    // crossing there ends the answer at the spell.
+                    let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+                    let payable = costs.can_finish(state, &pending, first, &picks, &meter);
+                    if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+                        return Ok(());
+                    }
+                    if !payable {
                         return Err("invalid compound payment object".into());
                     }
                     let binding = (costs.optional_pick_index(first)
@@ -36430,11 +36465,17 @@ fn apply_pending_cast_effect_option(
         PendingCastActionStage::ChooseCompoundCostOrder => {
             let costs = compound_cast_cost_v1::Costs::pending(state, &pending, def)
                 .ok_or("missing compound cost")?;
-            if option_index > 1
-                || ![false, true]
-                    .into_iter()
-                    .all(|first| costs.can_finish(state, &pending, first, &[]))
-            {
+            let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+            let offered = option_index <= 1
+                && [false, true].into_iter().all(|first| {
+                    !meter.crossed() && costs.can_finish(state, &pending, first, &[], &meter)
+                });
+            // The admitted answer's previews carry their charges; a crossing
+            // there ends the answer at the spell.
+            if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+                return Ok(());
+            }
+            if !offered {
                 return Err("compound cost order is not offered".into());
             }
             state

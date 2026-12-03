@@ -615,6 +615,61 @@ pub(crate) fn with_processing_source_v1<T>(
     result
 }
 
+/// The meter of a discarded preview: scratch copies of the live world that
+/// the preview pays on. A carried meter starts at the live interval's steps
+/// and adds each scratch copy's work to it, so the owner keeps the
+/// preview's charges (R10: a discarded preview carries its charges back)
+/// and the first crossing ends the preview: nothing after it may run. A
+/// detached meter starts at zero and is never carried: the read-only,
+/// uncharged checks before an answer's admission (round 9).
+pub(crate) struct PreviewMeterV1 {
+    steps: std::cell::Cell<u64>,
+}
+
+impl PreviewMeterV1 {
+    pub(crate) fn carried(state: &GameState) -> Self {
+        Self {
+            steps: std::cell::Cell::new(state.engine.event_history.step_budget_v1().steps),
+        }
+    }
+
+    pub(crate) fn detached() -> Self {
+        Self {
+            steps: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Runs `work` on `scratch` from this meter's steps and keeps the steps
+    /// it spent.
+    pub(crate) fn run<T>(
+        &self,
+        scratch: &mut GameState,
+        work: impl FnOnce(&mut GameState) -> T,
+    ) -> T {
+        let mut budget = scratch.engine.event_history.step_budget_v1();
+        budget.steps = self.steps.get();
+        scratch.engine.event_history.set_step_budget_v1(budget);
+        let result = work(scratch);
+        self.steps
+            .set(scratch.engine.event_history.step_budget_v1().steps);
+        result
+    }
+
+    /// The preview's work crossed the bound: it stops at once.
+    pub(crate) fn crossed(&self) -> bool {
+        self.steps.get() > bound()
+    }
+
+    /// Carries the preview's steps to the live world. True when they
+    /// crossed: the caller settles at its own source and stops.
+    pub(crate) fn carry_to(&self, state: &mut GameState) -> bool {
+        let mut budget = state.engine.event_history.step_budget_v1();
+        budget.steps = budget.steps.max(self.steps.get());
+        state.engine.event_history.set_step_budget_v1(budget);
+        self.crossed()
+    }
+}
+
 /// Event appends may cross the budget between two metered loop passes.
 #[inline]
 pub(crate) fn work_exceeded_v1(state: &GameState) -> bool {
