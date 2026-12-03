@@ -51508,6 +51508,14 @@ mod t17_r12_source_tests;
 #[path = "engine/t17_r12_open_sites_tests.rs"]
 mod t17_r12_open_sites_tests;
 
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[path = "engine/t17_r12_fixed_damage_tests.rs"]
+mod t17_r12_fixed_damage_tests;
+
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_noncast_entry_tests.rs"]
 mod t17_noncast_entry_tests;
