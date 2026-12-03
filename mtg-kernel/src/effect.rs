@@ -14350,7 +14350,16 @@ fn drive_resumable_inner_with_native_row_v1(
         .as_ref()
         .map(|item| item.ctx.source);
     let enclosing = crate::eternal_premodern_p3d_v1::enter_pending_resolution(state);
-    let result = drive_resumable_in_departure_scope_v1(state, supplied_owner);
+    // The interpreter holds the continuation (it is on no stack): a nested
+    // preview or staged scene that settles a crossing names its source, not
+    // an item underneath (r4 review finding 2: Flash's Metamorph entry over
+    // a Brainstorm).
+    let result = match source {
+        Some(source) => with_resolving_source_v1(state, source, |state| {
+            drive_resumable_in_departure_scope_v1(state, supplied_owner)
+        }),
+        None => drive_resumable_in_departure_scope_v1(state, supplied_owner),
+    };
     // A legacy leaf can still return a refusal with a latched crossing.
     // Settle before restoring the scope, while the resolving item is held.
     let result = match crossed_v1(state).map_err(StopV1::from).and(result) {
@@ -22358,9 +22367,14 @@ fn execute_with_native_row_v1(
 ) -> ChargeV1 {
     crossed_v1(state)?;
     let enclosing = crate::eternal_premodern_p3d_v1::enter_resolution(state, ctx);
-    // Unconverted leaves can still return success with a latched crossing.
-    let charge = execute_in_departure_scope_v1(op, ctx, state, native_proof)
-        .and_then(|()| crossed_v1(state));
+    // While the effect runs, a nested preview or staged scene that settles a
+    // crossing names this effect's source, not an item under it on the
+    // stack (r4 review finding 2). Unconverted leaves can still return
+    // success with a latched crossing.
+    let charge = with_resolving_source_v1(state, ctx.source, |state| {
+        execute_in_departure_scope_v1(op, ctx, state, native_proof)
+    })
+    .and_then(|()| crossed_v1(state));
     if let Err(crossed) = charge {
         crossed.settle_at(state, ctx.source);
         return crossed_v1(state);
