@@ -1555,10 +1555,9 @@ pub(crate) fn execute(op: &E7bOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
                 placement,
             )
             .is_err()
+                && !crate::step_bound_v1::work_exceeded_v1(state)
             {
-                if !crate::step_bound_v1::work_exceeded_v1(state) {
-                    halt(state, ctx.source);
-                }
+                halt(state, ctx.source);
             }
         }
         E7bOpV1::UroSacrificeUnlessEscapedV1 => {

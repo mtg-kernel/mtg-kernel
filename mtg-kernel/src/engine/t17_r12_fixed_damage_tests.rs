@@ -72,13 +72,8 @@ fn at_receipt<T: std::fmt::Debug>(
 ) -> BoundRuns<T> {
     let start = origin.engine.event_history.len();
     let find = |state: &GameState| {
-        (start..state.engine.event_history.len()).find(|&at| {
-            state
-                .engine
-                .event_history
-                .get(at)
-                .is_some_and(|event| receipt(event))
-        })
+        (start..state.engine.event_history.len())
+            .find(|&at| state.engine.event_history.get(at).is_some_and(&receipt))
     };
 
     let mut pilot = origin.clone();
