@@ -248,8 +248,19 @@ fn animate_dead_publication_stops_before_placing_waiting_triggers() {
     state.players[0].mana_pool[crate::mana::ManaColor::C.pool_index()] = 1;
     issue_and_step_for_test(&mut state, Action::CastSpell(animate)).unwrap();
     issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(corpse))).unwrap();
+    // The driver finishes the cast (its payment and publication) after the
+    // last answer; until then the spell on the stack is the cast's
+    // placeholder.
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert!(state.engine.pending_cast.is_none());
     assert_eq!(state.stack.last().map(|item| item.source), Some(animate));
-    resolve_top_of_stack(&mut state);
+    assert_eq!(
+        resolve_top_of_stack(&mut state),
+        ResolutionProgress::Complete
+    );
     collect_and_queue_triggers(&mut state);
     assert!(
         state

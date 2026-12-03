@@ -396,15 +396,26 @@ fn pest_infestation_stops_at_innocence_departure_before_tokens() {
 
 /// Casts Pest Infestation through the driver with `targets` chosen in order
 /// and the largest offered X, and returns with the spell on the stack.
+///
+/// With an empty stack the cast is the driver's `CastSpell` answer. Above
+/// Goblin Bombardment's waiting ability the sorcery is not castable, so that
+/// fixture starts the cast with `begin_cast` (Sol's probe: the departure of
+/// a source whose ability waits below the resolving spell; the driver then
+/// issues and checks every later answer).
 fn cast_pest_infestation(state: &mut GameState, spell: ObjectId, targets: &[ObjectId]) {
-    issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+    if state.stack.is_empty() {
+        issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+    } else {
+        begin_cast(state, PlayerId::P0, spell);
+    }
     let mut picked = 0;
     for _ in 0..16 {
+        // The driver finishes the cast once its last choice is answered.
+        let decision = advance_until_decision(state);
         if state.engine.pending_cast.is_none() {
             assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
             return;
         }
-        let decision = advance_until_decision(state);
         let action = match &decision {
             Decision::ChooseTargets { legal_targets, .. } if picked < targets.len() => {
                 let target = Target::Object(targets[picked]);

@@ -2,12 +2,15 @@
 //! invokes the card executor arms the A1 boundary tests call directly.
 //!
 //! Each test casts or activates a pool card from those rows through the
-//! production entry, resolves it with `advance_until_decision` (or answers
-//! its issued decision with `step`), and puts the row's receipt at step
-//! 65,537 of the decision interval: the receipt's charge crosses, nothing is
+//! production entry, resolves it with the driver's advance (or answers its
+//! issued decision with `step`), and puts the row's receipt at step 65,537
+//! of the decision interval: the receipt's charge crosses, nothing is
 //! charged or written after it, and the driver's bound halt names the first
 //! source without appending. The same run at an exact fit (its last charge
-//! is step 65,536) completes normally.
+//! is step 65,536) completes normally. The measured runs use
+//! `advance_until_decision_in_driver_v1`, the public driver's body without
+//! its final budget handoff, so the interval's step count stays readable;
+//! the next public driver call then returns the bound halt.
 //!
 //! Paths: spell resolution (Sunfall), activated-ability resolution (Chandra,
 //! Torch of Defiance's loyalty ability; Memory Jar's sacrifice ability),
@@ -141,7 +144,7 @@ fn offered_selection(
 fn answer_with(card: ObjectId) -> impl Fn(&mut GameState) -> (Result<(), String>, Decision) {
     move |s: &mut GameState| {
         let answered = step(s, Action::ChooseEffectTarget(Target::Object(card)));
-        (answered, advance_until_decision(s))
+        (answered, advance_until_decision_in_driver_v1(s))
     }
 }
 
@@ -238,14 +241,18 @@ fn at_move_bound<T: std::fmt::Debug + PartialEq>(
             "the crossed transaction published its receipt: {stopped:?}"
         ),
     }
+    let events = crossed.engine.event_history.len();
+    assert_eq!(
+        advance_until_decision(&mut crossed),
+        bound_halt(source),
+        "{stopped:?}"
+    );
+    assert_eq!(crossed.engine.event_history.len(), events);
     assert_eq!(
         crossed.engine.halted,
         Some((BOUND_HALT, source)),
         "{stopped:?}"
     );
-    let events = crossed.engine.event_history.len();
-    assert_eq!(advance_until_decision(&mut crossed), bound_halt(source));
-    assert_eq!(crossed.engine.event_history.len(), events);
     Bound {
         pilot: (pilot, piloted),
         fit: (fit, completed),
@@ -269,7 +276,7 @@ fn spell_resolution_sunfall_exile_crossing_stops_before_incubating() {
     let bound = at_move_bound(
         &state,
         sunfall,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (elf, Zone::Battlefield, Zone::Exile),
         Commit::Published,
     );
@@ -302,7 +309,7 @@ fn loyalty_ability_resolution_chandra_exile_crossing_stops_before_the_burn() {
     let bound = at_move_bound(
         &state,
         chandra,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (land, Zone::Library, Zone::Exile),
         Commit::Published,
     );
@@ -334,7 +341,7 @@ fn memory_jar_activation_and_delayed_return_crossings_stop_their_batches() {
     let exiled = at_move_bound(
         &state,
         jar,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (island, Zone::Hand, Zone::Exile),
         Commit::Published,
     );
@@ -353,7 +360,7 @@ fn memory_jar_activation_and_delayed_return_crossings_stop_their_batches() {
     let returned = at_move_bound(
         &state,
         jar,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (island, Zone::Exile, Zone::Hand),
         Commit::Published,
     );
@@ -386,7 +393,7 @@ fn entry_trigger_resolution_endurance_crossing_stops_before_randomizing() {
     let bound = at_move_bound(
         &state,
         endurance,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (second, Zone::Graveyard, Zone::Library),
         Commit::Published,
     );
@@ -423,7 +430,7 @@ fn resumed_choice_expressive_iteration_hand_crossing_stops_before_the_bottom_cho
     let answer = Action::ChooseEffectTarget(Target::Object(card));
     let run = |s: &mut GameState| {
         let answered = step(s, answer.clone());
-        (answered, advance_until_decision(s))
+        (answered, advance_until_decision_in_driver_v1(s))
     };
     let bound = at_move_bound(
         &state,
@@ -468,7 +475,7 @@ fn staged_search_entomb_crossing_discards_the_move_and_the_shuffle() {
     );
     let run = |s: &mut GameState| {
         let answered = step(s, Action::ChooseEffectTarget(Target::Object(card)));
-        (answered, advance_until_decision(s))
+        (answered, advance_until_decision_in_driver_v1(s))
     };
     let bound = at_move_bound(
         &state,
@@ -583,7 +590,7 @@ fn fractured_identity_exile_crossing_stops_before_the_copy() {
     let bound = at_move_bound(
         &state,
         spell,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (ring, Zone::Battlefield, Zone::Exile),
         Commit::Published,
     );
@@ -611,7 +618,7 @@ fn boomerang_basics_return_crossing_stops_before_the_draw() {
     let bound = at_move_bound(
         &state,
         spell,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (ring, Zone::Battlefield, Zone::Hand),
         Commit::Published,
     );
@@ -638,7 +645,7 @@ fn keen_eyed_curator_exile_crossing_ends_the_activation() {
     let bound = at_move_bound(
         &state,
         curator,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (bolt, Zone::Graveyard, Zone::Exile),
         Commit::Published,
     );
@@ -664,7 +671,7 @@ fn jace_ultimate_library_crossing_stops_before_the_hand_batch() {
     let bound = at_move_bound(
         &state,
         jace,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (library, Zone::Library, Zone::Exile),
         Commit::Published,
     );
@@ -687,7 +694,7 @@ fn grist_insect_mill_crossing_stops_before_the_loyalty_and_the_repeat() {
     let bound = at_move_bound(
         &state,
         grist,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (insect, Zone::Library, Zone::Graveyard),
         Commit::Published,
     );
@@ -714,7 +721,7 @@ fn palace_jailer_exile_crossing_stops_before_recording_the_incarnation() {
     let bound = at_move_bound(
         &state,
         jailer,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (elf, Zone::Battlefield, Zone::Exile),
         Commit::Published,
     );
@@ -740,7 +747,7 @@ fn displacer_kitten_exile_crossing_stops_before_the_return() {
     let bound = at_move_bound(
         &state,
         kitten,
-        advance_until_decision,
+        advance_until_decision_in_driver_v1,
         (ring, Zone::Battlefield, Zone::Exile),
         Commit::Published,
     );

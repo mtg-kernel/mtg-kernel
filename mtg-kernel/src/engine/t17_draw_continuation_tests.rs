@@ -73,6 +73,9 @@ fn replacement_world() -> GameState {
     state
 }
 
+/// The replacement world with loyalty on Jace: a Jace with no loyalty is
+/// put into its owner's graveyard by the next state-based action check, and
+/// Hullbreacher's replacement then applies alone, with no choice.
 fn draw_boundary_world() -> GameState {
     let mut state = replacement_world();
     let jace = crate::eternal_cards_v1::e3::jace_draw_replacement_source(&state, PlayerId::P0)
@@ -431,7 +434,7 @@ fn frog_owned_draw_completion_keeps_progress_when_its_receipt_crosses() {
 }
 
 fn frog_trigger() -> (GameState, ObjectId) {
-    let mut state = replacement_world();
+    let mut state = draw_boundary_world();
     let frog = put(&mut state, PlayerId::P0, "Psychic Frog", Zone::Battlefield);
     assert_ne!(frog, ObjectId(0));
     state.step = Step::DeclareAttackers;
@@ -446,7 +449,7 @@ fn frog_trigger() -> (GameState, ObjectId) {
 
 #[test]
 fn fear_draw_answer_receipt_stops_before_jace_draw_commit() {
-    let mut state = replacement_world();
+    let mut state = draw_boundary_world();
     let fear = put(&mut state, PlayerId::P0, "Fear of Missing Out", Zone::Hand);
     let discard = put(&mut state, PlayerId::P0, "Island", Zone::Hand);
     put(&mut state, PlayerId::P0, "Island", Zone::Hand);
@@ -481,7 +484,7 @@ fn fear_draw_answer_receipt_stops_before_jace_draw_commit() {
 
 #[test]
 fn legacy_brainstorm_offer_stops_before_recording_draw_attempt() {
-    let mut state = replacement_world();
+    let mut state = draw_boundary_world();
     put(
         &mut state,
         PlayerId::P0,

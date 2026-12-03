@@ -108,8 +108,10 @@ fn retrace_with_alternative_cost(
         });
         let decision = advance_until_decision(state);
         let action = match &decision {
-            Decision::ChooseTargets { .. } => {
-                Action::ChooseTarget(target.expect("the spell targets"))
+            Decision::ChooseTargets { legal_targets, .. } => {
+                let target = target.expect("the spell targets");
+                assert!(legal_targets.contains(&target), "{decision:?}");
+                Action::ChooseTarget(target)
             }
             Decision::ChooseCastMode { options, .. } => {
                 assert!(options.contains(&CastMode::Alternative), "{decision:?}");
@@ -133,7 +135,9 @@ fn retrace_with_alternative_cost(
         previews += sweep(state, spell, &format!("answer {round} {action:?}"), |s| {
             step(s, action.clone())
         });
-        step(state, action).unwrap();
+        if let Err(error) = step(state, action.clone()) {
+            panic!("answer {round} {action:?} to {decision:?}: {error}");
+        }
     }
     panic!("the cast did not finish");
 }
@@ -155,7 +159,7 @@ fn gush_retrace_validation_previews_settle_at_gush() {
 #[test]
 fn force_of_will_retrace_validation_previews_settle_at_force_of_will() {
     let mut state = world();
-    // P1's spell on the stack is the target.
+    // P1's spell on the stack is the target (a spell target is its object).
     let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
     state.players[1].mana_pool[ManaColor::R.pool_index()] = 1;
     state.priority_player = P1;
@@ -175,11 +179,10 @@ fn force_of_will_retrace_validation_previews_settle_at_force_of_will() {
     let blue = put(&mut state, P0, "Brainstorm", Zone::Hand);
     let land = put(&mut state, P0, "Forest", Zone::Hand);
     let force = put(&mut state, P0, "Force of Will", Zone::Graveyard);
-    let target = state.stack.last().unwrap().v4.stack_item_id;
     let previews = retrace_with_alternative_cost(
         &mut state,
         force,
-        Some(Target::StackItem(target)),
+        Some(Target::Object(bolt)),
         &[land, blue],
     );
     assert!(previews >= 1, "no validation preview charged");
@@ -205,11 +208,10 @@ fn daze_retrace_validation_previews_settle_at_daze() {
     let island = put(&mut state, P0, "Island", Zone::Battlefield);
     let land = put(&mut state, P0, "Forest", Zone::Hand);
     let daze = put(&mut state, P0, "Daze", Zone::Graveyard);
-    let target = state.stack.last().unwrap().v4.stack_item_id;
     let previews = retrace_with_alternative_cost(
         &mut state,
         daze,
-        Some(Target::StackItem(target)),
+        Some(Target::Object(bolt)),
         &[land, island],
     );
     assert!(previews >= 1, "no validation preview charged");

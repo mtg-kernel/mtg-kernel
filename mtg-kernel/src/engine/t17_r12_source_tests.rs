@@ -108,6 +108,15 @@ fn bounded<T>(
 
 // ---- 8cb74946b: a running effect names its own source -------------------------
 
+/// The stack's items by source and stack id.
+fn stack_ids(state: &GameState) -> Vec<(ObjectId, crate::ids::StackItemId)> {
+    state
+        .stack
+        .iter()
+        .map(|item| (item.source, item.v4.stack_item_id))
+        .collect()
+}
+
 /// Flash resolving over a Brainstorm: Flash puts Phyrexian Metamorph onto
 /// the battlefield and the Metamorph copies Mind Stone.
 struct FlashOverBrainstorm {
@@ -161,15 +170,15 @@ impl FlashOverBrainstorm {
         for _ in 0..24 {
             let action = match advance_until_decision(&mut self.state) {
                 Decision::ChooseEffectTargets { source, .. } if source == self.metamorph => {
-                    // Flash left the stack to resolve; the Brainstorm stays.
+                    // Flash stays on top while its effect waits for this
+                    // choice; the Brainstorm stays below it.
+                    let stack = stack_ids(&self.state);
+                    assert_eq!(stack.len(), 2, "{stack:?}");
                     assert_eq!(
-                        self.state
-                            .stack
-                            .iter()
-                            .map(|item| (item.source, item.v4.stack_item_id))
-                            .collect::<Vec<_>>(),
-                        vec![(self.underneath.source, self.underneath.v4.stack_item_id)]
+                        stack[0],
+                        (self.underneath.source, self.underneath.v4.stack_item_id)
                     );
+                    assert_eq!(stack[1].0, self.flash, "{stack:?}");
                     return;
                 }
                 Decision::ChooseEffectTargets { source, .. } if source == self.flash => {
@@ -254,14 +263,9 @@ fn flash_metamorph_prepared_copy_crossing_names_flash_not_the_brainstorm_below()
                 .staged_effect_source,
             Some(menu.flash)
         );
-        assert_eq!(
-            state
-                .stack
-                .iter()
-                .map(|item| (item.source, item.v4.stack_item_id))
-                .collect::<Vec<_>>(),
-            vec![(menu.underneath.source, menu.underneath.v4.stack_item_id)]
-        );
+        // The stack is as it was at the issued choice: Flash, still
+        // resolving, over the Brainstorm.
+        assert_eq!(stack_ids(state), stack_ids(&menu.state));
         assert_eq!(state.objects.get(brainstorm).zone, Zone::Stack);
     }
     assert!(

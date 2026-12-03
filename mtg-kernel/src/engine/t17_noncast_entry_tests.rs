@@ -237,6 +237,12 @@ fn breach_copy_receipt_stops_before_timestamp_haste_and_sacrifice() {
 #[test]
 fn tinker_copy_receipt_keeps_tinkers_source_before_shuffling_or_publishing_the_move() {
     for (with_spell_underneath, nested_preview) in [(true, false), (false, false), (true, true)] {
+        // The nested preview needs Consuming Aberration on the battlefield,
+        // a card only the Limited card table registers: a build without it
+        // has no fixture for that variant.
+        if nested_preview && card_def::card_id_by_name("Consuming Aberration").is_none() {
+            continue;
+        }
         let mut menu = CopyMenu::new("Tinker", Zone::Hand, Zone::Library, "Mind Stone");
         if nested_preview {
             put(&mut menu.state, P0, "Island", Zone::Graveyard);

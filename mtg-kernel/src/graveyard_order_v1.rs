@@ -1291,11 +1291,16 @@ mod tests {
                 assert!(branch.engine.graveyard_order_v1.pending.is_none());
                 assert_eq!(branch.objects.get(source).zone, Zone::Hand);
                 assert!(branch.engine.graveyard_order_v1.runner.is_some());
-                // The quote ran on its own copy: the live departure scope is
-                // as it was before the batch.
+                // The crossing is the batch's last charge, in the live
+                // commit after its departure scope opened: the scope stays
+                // as it was at the crossing, with no departure recorded in it.
+                assert_eq!(
+                    crate::eternal_premodern_p3d_v1::departure_batch_sizes(&state),
+                    None
+                );
                 assert_eq!(
                     crate::eternal_premodern_p3d_v1::departure_batch_sizes(&branch),
-                    crate::eternal_premodern_p3d_v1::departure_batch_sizes(&state)
+                    Some((0, 0))
                 );
                 assert_eq!(
                     advance_until_decision(&mut branch),

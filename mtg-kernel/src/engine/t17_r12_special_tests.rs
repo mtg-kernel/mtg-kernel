@@ -245,7 +245,11 @@ fn goblin_engineer_search_move_crossing_does_not_shuffle() {
     let ((fit, _), (crossed, _)) = bounded(
         &state,
         engineer,
-        |state| step(state, Action::ChooseEffectTarget(Target::Object(ring))),
+        // The answer resumes the effect in the driver's advance after it.
+        |state| {
+            let answered = step(state, Action::ChooseEffectTarget(Target::Object(ring)));
+            (answered, advance_until_decision_in_driver_v1(state))
+        },
         moved(ring, Zone::Library, Zone::Graveyard),
     );
     assert_eq!(fit.objects.get(ring).zone, Zone::Graveyard);
@@ -287,7 +291,11 @@ fn manifest_dread_entry_crossing_leaves_no_record_or_graveyard_batch() {
     let ((fit, _), (crossed, _)) = bounded(
         &state,
         oculus,
-        |state| step(state, Action::ChooseEffectTarget(Target::Object(chosen))),
+        // The answer resumes the effect in the driver's advance after it.
+        |state| {
+            let answered = step(state, Action::ChooseEffectTarget(Target::Object(chosen)));
+            (answered, advance_until_decision_in_driver_v1(state))
+        },
         moved(chosen, Zone::Library, Zone::Battlefield),
     );
     assert!(crate::eternal_legacy_e7a_v1::manifested(&fit, chosen));

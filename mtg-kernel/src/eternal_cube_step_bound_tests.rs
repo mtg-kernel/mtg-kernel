@@ -1079,10 +1079,11 @@ fn paid_pest_infestation_stops_during_the_two_target_batch() {
     let targets = [first, second];
     let mut picked = 0;
     for _ in 0..16 {
+        // The driver finishes the cast once its last choice is answered.
+        let decision = engine::advance_until_decision(&mut state);
         if state.engine.pending_cast.is_none() {
             break;
         }
-        let decision = engine::advance_until_decision(&mut state);
         let action = match &decision {
             Decision::ChooseTargets { legal_targets, .. } if picked < targets.len() => {
                 let target = Target::Object(targets[picked]);

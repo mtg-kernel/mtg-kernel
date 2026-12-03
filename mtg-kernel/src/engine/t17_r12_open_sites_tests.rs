@@ -149,7 +149,8 @@ fn bombardment_crime_marker_crossing_ends_the_activation() {
     let bombardment = put(&mut state, P0, "Goblin Bombardment", Zone::Battlefield);
     let fodder = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
     // Answer the activation's choices through the driver; keep the world
-    // before the answer that puts the ability on the stack.
+    // before the answer whose interval (the answer and the driver's advance
+    // after it) puts the ability on the stack.
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -159,6 +160,7 @@ fn bombardment_crime_marker_crossing_ends_the_activation() {
     for _ in 0..8 {
         let before = state.clone();
         step(&mut state, action.clone()).unwrap();
+        let decision = advance_until_decision(&mut state);
         if state
             .stack
             .last()
@@ -167,7 +169,7 @@ fn bombardment_crime_marker_crossing_ends_the_activation() {
             last = Some((before, action));
             break;
         }
-        action = match advance_until_decision(&mut state) {
+        action = match decision {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&Target::Player(P1)));
                 Action::ChooseTarget(Target::Player(P1))
@@ -195,10 +197,13 @@ fn bombardment_crime_marker_crossing_ends_the_activation() {
     let ((fit, done), (crossed, stopped)) = at_bound(
         &before,
         bombardment,
-        |s: &mut GameState| step(s, action.clone()),
+        |s: &mut GameState| {
+            let answered = step(s, action.clone());
+            (answered, advance_until_decision_in_driver_v1(s))
+        },
         crime,
     );
-    assert_eq!(done, Ok(()));
+    assert_eq!(done.0, Ok(()));
     assert_eq!(fit.stack.last().unwrap().source, bombardment);
     assert_eq!(fit.objects.get(fodder).zone, Zone::Graveyard);
     // The crossing marker is the activation's last work: the latch after the
@@ -294,9 +299,18 @@ fn saga_chapter_marker_crossing_ends_the_precombat_main_entry() {
     for saga in sagas {
         assert_eq!(fit.objects.get(saga).counters.lore, 1);
     }
+    // Both chapter triggers are collected at an exact fit: on the stack, or
+    // pending for their controller's order.
     assert!(
-        fit.stack.iter().any(|item| item.source == second),
-        "both chapter triggers are collected at an exact fit"
+        fit.stack.iter().any(|item| item.source == second)
+            || fit
+                .engine
+                .pending_triggers
+                .iter()
+                .any(|trigger| trigger.source == second),
+        "both chapter triggers are collected at an exact fit: stack {:?}, pending {:?}",
+        fit.stack,
+        fit.engine.pending_triggers
     );
     // The first Saga's counter and marker only: no lore counter for the
     // second, no trigger collection.

@@ -22111,6 +22111,12 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
     }
 
     if let Err(_error) = finalize_cast(state, Vec::new()) {
+        // A crossing in the finalization (its live validation's preview
+        // settles at the spell) is the interval's terminal, not an invalid
+        // continuation.
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return crate::step_bound_v1::crossed_terminal_v1(state);
+        }
         #[cfg(test)]
         eprintln!(
             "native finalized cast {:?} rejected: {_error}",
@@ -25787,9 +25793,6 @@ pub(crate) fn stack_targets_still_legal(
     Ok(legalities.is_empty() || legalities.iter().any(|&legal| legal))
 }
 
-/// Target slots whose live object became a copy or stopped being one before
-/// resolution (`live.card_def != contract.card_def`) and still satisfies the
-/// stack item's targeting restriction at resolution (CR 608.2b, 707.4, 400.7).
 /// The execution context of a resolving stack item, as the resolution
 /// driver builds it (`resolve_top_of_stack`). `niv_damage_origin_v1` and
 /// `copy_legal_targets_v1` are the driver's resolution-time inputs: the
@@ -25829,6 +25832,9 @@ pub(crate) fn resolution_exec_ctx_v1(
     }
 }
 
+/// Target slots whose live object became a copy or stopped being one before
+/// resolution (`live.card_def != contract.card_def`) and still satisfies the
+/// stack item's targeting restriction at resolution (CR 608.2b, 707.4, 400.7).
 pub(crate) fn copy_legal_targets_v1(
     state: &GameState,
     item: &StackItem,

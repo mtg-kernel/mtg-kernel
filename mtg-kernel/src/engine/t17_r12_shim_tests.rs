@@ -481,7 +481,10 @@ fn generous_plunderer_treasure_crossing_queues_no_gift_trigger() {
         "the gift is offered at an exact fit: {completed:?}"
     );
     assert!(!gift_queued(&crossed), "{stopped:?}");
-    assert_eq!(stopped.1, None);
+    // The Treasure is made in the driver's advance after the answer (the
+    // resumed continuation): that advance returns the bound halt at the
+    // Plunderer, with no gift trigger queued.
+    assert_eq!(stopped.1, Some(bound_halt(plunderer)), "{stopped:?}");
 }
 
 // ---------------------------------------------------------------------------
