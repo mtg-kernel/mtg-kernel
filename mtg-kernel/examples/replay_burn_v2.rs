@@ -3994,6 +3994,11 @@ mod tests {
             exiled_ever: std::collections::HashSet::new(),
         };
         let mut surface = HarnessSurfaceV2::new();
+        // As in the walk, the surface issues the decision before the answer.
+        assert!(matches!(
+            surface.next_decision(&mut state),
+            SurfaceDecision::Decision(Decision::ChooseOptionalCost { .. })
+        ));
 
         apply_choose_optional_cost(&mut surface, &mut state, &mut ctx, PlayerId::P0)
             .expect("ChooseOptionalCost must be legal here");
@@ -4091,6 +4096,11 @@ mod tests {
             exiled_ever: std::collections::HashSet::new(),
         };
         let mut surface = HarnessSurfaceV2::new();
+        // As in the walk, the surface issues the decision before the answer.
+        assert!(matches!(
+            surface.next_decision(&mut state),
+            SurfaceDecision::Decision(Decision::ChooseOptionalCost { .. })
+        ));
 
         apply_choose_optional_cost(&mut surface, &mut state, &mut ctx, PlayerId::P0)
             .expect("ChooseOptionalCost must be legal here");
@@ -4250,6 +4260,11 @@ mod tests {
             exiled_ever: std::collections::HashSet::new(),
         };
         let mut surface = HarnessSurfaceV2::new();
+        // As in the walk, the surface issues the decision before the answer.
+        assert!(matches!(
+            surface.next_decision(&mut state),
+            SurfaceDecision::Decision(Decision::ChooseCastMode { .. })
+        ));
 
         apply_choose_cast_mode(
             &mut surface,
@@ -4461,6 +4476,11 @@ mod tests {
         // `state.engine.pending_triggers[..group_len].to_vec()`), so a
         // synthetic test has to establish it explicitly.
         state.engine.pending_triggers = pending.clone();
+        // As in `run()`, the driver has raised (issued) the order decision.
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::OrderTriggers { .. }
+        ));
         match check_trigger_commutativity(&state, &pending) {
             CommutativityCheck::Commutative => {}
             CommutativityCheck::Noncommutative(detail) => {
@@ -4568,6 +4588,11 @@ mod tests {
             },
         ];
         state.engine.pending_triggers = pending.clone();
+        // As in `run()`, the driver has raised (issued) the order decision.
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::OrderTriggers { .. }
+        ));
         match check_trigger_commutativity(&state, &pending) {
             CommutativityCheck::Noncommutative(detail) => {
                 assert!(detail.contains("has_lost=true"), "expected one permutation to show the SBA-loss branch, got: {detail}");
