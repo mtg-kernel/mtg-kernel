@@ -39,6 +39,20 @@ fn context(state: &GameState, source: ObjectId) -> ExecCtx {
     ctx
 }
 
+/// The context the resolution driver (`engine::resolve_top_of_stack`)
+/// builds for `item`, read while the item is still on top: the production
+/// copy of the stack item's fields. The driver's three resolution-time
+/// fields are checked to have their defaults here: no Niv-Mizzet damage
+/// origin, no copy-legal target slot, and no temporary-control spell.
+fn driver_context(state: &GameState, item: &StackItem) -> ExecCtx {
+    assert_eq!(state.stack.last(), Some(item));
+    assert!(event::niv_damage_origin_for_resolving_item_v1(state, item).is_none());
+    let legal = vec![true; item.targets.len()];
+    assert!(crate::engine::copy_legal_targets_v1(state, item, &legal).is_empty());
+    assert!(!temporary_control_v1::owns_spell(state, item));
+    crystal_prevention_v1::context(item)
+}
+
 fn target(state: &GameState, ctx: &mut ExecCtx, object: ObjectId) {
     let target = Target::Object(object);
     ctx.targets.push(target);
@@ -645,12 +659,16 @@ fn etali_stops_the_until_hit_scan_on_its_first_exile() {
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    let item = state.stack.pop().expect("Etali's ETB is on the stack");
+    let item = state
+        .stack
+        .last()
+        .cloned()
+        .expect("Etali's ETB is on the stack");
     assert_eq!(item.source, etali);
+    let ctx = driver_context(&state, &item);
+    // The driver pops the row before it begins the resolution.
+    assert_eq!(state.stack.pop().as_ref(), Some(&item));
     let op = item.inline_effect.as_ref().unwrap();
-    let mut ctx = context(&state, etali);
-    ctx.stack_item_id = Some(item.v4.stack_item_id);
-    ctx.ability_source_contract = item.v4.ability_source_contract;
     let run = |state: &mut GameState| begin_resumable_resolution(op, &ctx, item.clone(), state);
     let (fit, crossed) =
         staged_frame_boundary(&state, etali, run, moved(land, Zone::Library, Zone::Exile));
@@ -695,14 +713,13 @@ fn binding_owns_the_crossing_while_bombardments_paid_activation_is_underneath() 
                     item.source == binding && item.kind == StackItemKind::TriggeredAbility
                 }) =>
             {
-                let item = state.stack.pop().unwrap();
+                let item = state.stack.last().cloned().unwrap();
+                let ctx = driver_context(&state, &item);
+                assert_eq!((ctx.source, ctx.controller), (binding, P0));
+                // The driver pops the row before it runs the program.
+                assert_eq!(state.stack.pop().as_ref(), Some(&item));
                 assert_eq!(state.stack.last().unwrap().source, bombardment);
                 let program = item.inline_effect.unwrap();
-                let mut ctx = ExecCtx::no_targets(binding, P0);
-                ctx.stack_item_id = Some(item.v4.stack_item_id);
-                ctx.ability_source_contract = item.v4.ability_source_contract;
-                ctx.targets = item.targets;
-                ctx.target_contracts = item.v4.target_contracts;
                 let (fit, crossed) = native_boundary(&state, &ctx, program, |event| {
                     matches!(event, CommittedEvent::SourceDamageBeforeLeavingV1 { damage_source }
                         if damage_source.source.source == bombardment)
