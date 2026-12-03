@@ -1484,7 +1484,7 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
             }
         }
         E8aOpV1::LichsRelicPayV1 => {
-            if !crate::engine::pay_effect_mana(ctx.controller, &[], 2, state) {
+            if !crate::engine::pay_effect_mana(ctx.controller, &[], 2, state)? {
                 // The option is offered only while the payment is possible.
                 halt(state, ctx.source);
                 return Ok(());

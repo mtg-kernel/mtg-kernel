@@ -2297,8 +2297,10 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let artifact = crate::engine::object_has_type(state, card.object, CardType::Artifact);
-            if !pay_effect_cast_mana(controller, colored, generic, state, artifact) {
-                return Ok(false);
+            match pay_effect_cast_mana(controller, colored, generic, state, artifact) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(crossed) => return Err(crossed.into_native_v1()),
             }
             let offered = offer_paid_cast(state, continuation, card, path);
             if offered {

@@ -1623,7 +1623,11 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         E7aOpV1::TabernaclePayV1 => {
-            if !crate::engine::pay_effect_mana(ctx.controller, &[], 1, state) {
+            // A crossing stays latched for the enclosing dispatcher.
+            if matches!(
+                crate::engine::pay_effect_mana(ctx.controller, &[], 1, state),
+                Ok(false)
+            ) {
                 // The option is offered only while the payment is possible.
                 halt(state, ctx.source);
             }
@@ -3339,8 +3343,10 @@ fn suspend(
     if live.zone != Zone::Hand || live.owner != player {
         return Err("suspend needs the card in its owner's hand".to_string());
     }
-    if !crate::engine::pay_effect_mana(player, &[ManaColor::G], 0, state) {
-        return Err("suspend's {G} is not payable".to_string());
+    match crate::engine::pay_effect_mana(player, &[ManaColor::G], 0, state) {
+        Ok(true) => {}
+        Ok(false) => return Err("suspend's {G} is not payable".to_string()),
+        Err(crossed) => return Err(crossed.into_native_v1()),
     }
     event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
     if state.objects.get(source).zone != Zone::Exile {

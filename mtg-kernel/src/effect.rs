@@ -15248,8 +15248,13 @@ fn drive_resumable_in_departure_scope_v1(
                     if path.last() == Some(&0) {
                         continue;
                     }
-                    if !crate::engine::pay_effect_mana(player, &colored, generic, state) {
-                        return Err("accepted optional mana payment became unpayable".into());
+                    match crate::engine::pay_effect_mana(player, &colored, generic, state) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err("accepted optional mana payment became unpayable".into())
+                        }
+                        // The driver settles it at the held continuation's source.
+                        Err(crossed) => return Err(crossed.into_native_v1()),
                     }
                     frenzied_goblin_resolution_v1::record_payment(state, &continuation.ctx)?;
                     continuation

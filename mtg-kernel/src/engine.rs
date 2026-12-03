@@ -8816,16 +8816,19 @@ pub(crate) fn can_pay_effect_cast_mana(
 
 /// Commits the exact deterministic plan preflighted by
 /// `can_pay_effect_mana`. No priority or trigger checkpoint occurs here.
+/// `Ok(false)`: the plan is no longer payable. A crossing in the payment is
+/// returned (see [`pay_effect_mana_v1`]).
 pub(crate) fn pay_effect_mana(
     player: PlayerId,
     colored: &[mana::ManaColor],
     generic: u8,
     state: &mut GameState,
-) -> bool {
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
     pay_effect_mana_v1(player, colored, generic, state, false)
 }
 
-/// Commits the plan preflighted by `can_pay_effect_cast_mana`.
+/// Commits the plan preflighted by `can_pay_effect_cast_mana`, like
+/// [`pay_effect_mana`].
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(crate) fn pay_effect_cast_mana(
     player: PlayerId,
@@ -8833,26 +8836,32 @@ pub(crate) fn pay_effect_cast_mana(
     generic: u8,
     state: &mut GameState,
     artifact_spell: bool,
-) -> bool {
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
     pay_effect_mana_v1(player, colored, generic, state, !artifact_spell)
 }
 
+/// A crossing in a Treasure's activation (its tap, sacrifice or mana) ends
+/// the payment there: the unit that activation would have added is not
+/// consumed, and no later Treasure or pool mana is spent. A crossing in the
+/// pool payment is returned too, never reported as paid.
 fn pay_effect_mana_v1(
     player: PlayerId,
     colored: &[mana::ManaColor],
     generic: u8,
     state: &mut GameState,
     nonartifact_cast: bool,
-) -> bool {
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
     let Some(plan) = effect_mana_plan(player, colored, generic, state, nonartifact_cast) else {
-        return false;
+        return Ok(false);
     };
     for (id, color) in plan.treasures {
         // Use the real printed tap/sacrifice activation and committed events.
         // Resolution remains atomic: queued triggers/SBAs wait for completion.
-        if activate_mana_ability_for_with_checkpoint(state, player, id, color, &[], false).is_err()
-        {
-            return false;
+        let activated =
+            activate_mana_ability_for_with_checkpoint(state, player, id, color, &[], false);
+        crate::step_bound_v1::crossed_v1(state)?;
+        if activated.is_err() {
+            return Ok(false);
         }
         // Each exact recipe produces one unit used by this cost. Consume it
         // before the next activation, retaining the native pool capacity and
@@ -8860,7 +8869,8 @@ fn pay_effect_mana_v1(
         state.players[player.index()].mana_pool[color.pool_index()] -= 1;
     }
     pay_plan(state, player, &plan.ordinary);
-    true
+    crate::step_bound_v1::crossed_v1(state)?;
+    Ok(true)
 }
 
 /// Whether the generic component payer can solve this exact ordered shape.
@@ -16956,10 +16966,16 @@ fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result
         if crate::step_bound_v1::crossed_v1(state).is_err() {
             return Ok(());
         }
-    } else if !can_turn_face_up(state, player, id)
-        || !pay_effect_mana(player, &[ManaColor::G], 4, state)
-    {
-        return Err("turn-face-up cost is not payable".into());
+    } else {
+        if !can_turn_face_up(state, player, id) {
+            return Err("turn-face-up cost is not payable".into());
+        }
+        match pay_effect_mana(player, &[ManaColor::G], 4, state) {
+            Ok(true) => {}
+            Ok(false) => return Err("turn-face-up cost is not payable".into()),
+            // As after the plan payment above: the crossing stays latched.
+            Err(_) => return Ok(()),
+        }
     }
     let object = state.objects.get_mut(id);
     object.v4.face_down_v1 = None;

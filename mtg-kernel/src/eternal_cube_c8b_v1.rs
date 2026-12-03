@@ -1660,8 +1660,7 @@ fn try_execute(op: &C8bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         C8bOpV1::VaultbornDeathCopyV1 => return resolve_vaultborn_death_copy(ctx, state),
         C8bOpV1::SaheeliCopyV1 => resolve_saheeli_copy(ctx, state),
         C8bOpV1::SpringheartPayAndCopyV1 { host } => {
-            let paid = crate::engine::pay_effect_mana(ctx.controller, &[ManaColor::G], 1, state);
-            crossed_v1(state)?;
+            let paid = crate::engine::pay_effect_mana(ctx.controller, &[ManaColor::G], 1, state)?;
             let created = if paid && link_live_in(state, *host, Zone::Battlefield) {
                 if let Some(values) = capture_battlefield_copiable_values(state, host.object) {
                     let producer = ctx
