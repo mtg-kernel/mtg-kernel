@@ -890,7 +890,10 @@ fn a_crossing_recovery_publishes_nothing_and_stops_its_replays() {
     use crate::state::Zone;
     let tapped_by_it = matches!(
         (seen(&**original), seen(&**output)),
-        (Some((Zone::Battlefield, false)), Some((Zone::Battlefield, true)))
+        (
+            Some((Zone::Battlefield, false)),
+            Some((Zone::Battlefield, true))
+        )
     );
     let no_object = source == crate::ids::ObjectId(0);
     eprintln!(
