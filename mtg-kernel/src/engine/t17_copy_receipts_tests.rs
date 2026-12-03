@@ -34,6 +34,62 @@ fn welder_publication_stops_before_priority_writes() {
     );
 }
 
+/// Goblin Welder's resolution commits its swap through the typed sacrifice
+/// batch: the sacrifice receipt as step 65,537 ends the resolution before
+/// any swap move, settled with Goblin Welder; at an exact fit the swap
+/// happens.
+#[test]
+fn welder_resolution_sacrifice_receipt_stops_before_the_swap() {
+    use crate::step_bound_v1::{
+        receipt_tests_v1::start_at, steps_since_decision_v1, STEP_BOUND_V1,
+    };
+    let mut state = world();
+    let welder = put(&mut state, PlayerId::P0, "Goblin Welder", Zone::Battlefield);
+    let rock = put(&mut state, PlayerId::P1, "Mind Stone", Zone::Battlefield);
+    let donor = put(&mut state, PlayerId::P1, "Sol Ring", Zone::Graveyard);
+    begin_activation(&mut state, PlayerId::P0, welder, 0);
+    apply_choose_target(&mut state, Target::Object(rock)).unwrap();
+    apply_choose_target(&mut state, Target::Object(donor)).unwrap();
+    finalize_activation(&mut state);
+    assert_eq!(state.stack.last().map(|item| item.source), Some(welder));
+    for _ in 0..2 {
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    }
+    assert_eq!(state.engine.priority_passes, [true, true]);
+
+    // The exact fit: the swap happens.
+    let mut pilot = state.clone();
+    start_at(&mut pilot, 0);
+    advance_until_decision_in_driver_v1(&mut pilot);
+    let cost = steps_since_decision_v1(&pilot);
+    let mut fit = state.clone();
+    start_at(&mut fit, STEP_BOUND_V1 - cost);
+    advance_until_decision_in_driver_v1(&mut fit);
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert_eq!(fit.engine.halted, None);
+    assert_eq!(fit.objects.get(rock).zone, Zone::Graveyard);
+    assert_eq!(fit.objects.get(donor).zone, Zone::Battlefield);
+
+    let (_, (crossed, halt)) = around_receipt(
+        &state,
+        advance_until_decision_in_driver_v1,
+        |event| matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == rock),
+    );
+    assert_eq!(
+        halt,
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: welder,
+        }
+    );
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, welder))
+    );
+    assert_eq!(crossed.objects.get(rock).zone, Zone::Battlefield);
+    assert_eq!(crossed.objects.get(donor).zone, Zone::Graveyard);
+}
+
 #[test]
 fn oath_publication_stops_before_placing_waiting_triggers() {
     let mut state = world();

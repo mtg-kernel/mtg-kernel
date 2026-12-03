@@ -85,6 +85,20 @@ fn at_bound<T: std::fmt::Debug>(
     assert!(crossed_v1(&fit).is_ok());
     assert_eq!(fit.engine.halted, None, "{completed:?}");
     assert_eq!(find(&fit), Some(expected));
+    let receipts = |scene: &GameState, end: usize| {
+        scene
+            .engine
+            .event_history
+            .range_v2(start..end)
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        receipts(&fit, fit.engine.event_history.len()),
+        receipts(&pilot, pilot.engine.event_history.len()),
+        "the exact fit commits the pilot's receipts"
+    );
 
     for remaining in 0..cost {
         let mut crossed = state.clone();
@@ -109,6 +123,11 @@ fn at_bound<T: std::fmt::Debug>(
         assert!(
             late_writes.is_empty(),
             "writes after the crossing: {late_writes:?}"
+        );
+        assert_eq!(
+            receipts(&crossed, expected + 1),
+            receipts(&pilot, expected + 1),
+            "every receipt up to the crossing one is the pilot's"
         );
         assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
         let events = crossed.engine.event_history.len();
@@ -202,8 +221,12 @@ fn balance_sacrifice_marker_crossing_ends_the_sacrifice_before_its_batch() {
             .count()
     };
     let first_marker = |event: &CommittedEvent| matches!(event, CommittedEvent::Sacrificed { object, .. } if lands.contains(object));
-    let ((fit, _), (crossed, stopped)) =
-        at_bound(&state, balance, advance_until_decision, first_marker);
+    let ((fit, _), (crossed, stopped)) = at_bound(
+        &state,
+        balance,
+        advance_until_decision_in_driver_v1,
+        first_marker,
+    );
     assert_eq!(sacrifices(&fit), 2);
     for land in lands {
         assert_eq!(fit.objects.get(land).zone, Zone::Graveyard);
@@ -249,7 +272,8 @@ fn saga_chapter_marker_crossing_ends_the_precombat_main_entry() {
         sagas[0]
     };
     let chapter = |event: &CommittedEvent| matches!(event, CommittedEvent::SagaChapter { source, chapter: 1, .. } if *source == first);
-    let ((fit, _), (crossed, stopped)) = at_bound(&state, first, advance_until_decision, chapter);
+    let ((fit, _), (crossed, stopped)) =
+        at_bound(&state, first, advance_until_decision_in_driver_v1, chapter);
     assert_eq!(fit.step, Step::Main1);
     for saga in sagas {
         assert_eq!(fit.objects.get(saga).counters.lore, 1);
@@ -283,7 +307,8 @@ fn monarch_end_step_marker_crossing_ends_the_step_entry() {
     assert_eq!(state.engine.halted, None);
     pass_both(&mut state);
     let marker = |event: &CommittedEvent| matches!(event, CommittedEvent::MonarchTrigger { binding } if binding.player == P0);
-    let ((fit, _), (crossed, stopped)) = at_bound(&state, jailer, advance_until_decision, marker);
+    let ((fit, _), (crossed, stopped)) =
+        at_bound(&state, jailer, advance_until_decision_in_driver_v1, marker);
     assert_eq!(fit.step, Step::End);
     assert!(
         !fit.stack.is_empty() || !fit.engine.pending_triggers.is_empty(),

@@ -1287,6 +1287,12 @@ mod tests {
                 assert!(branch.engine.graveyard_order_v1.pending.is_none());
                 assert_eq!(branch.objects.get(source).zone, Zone::Hand);
                 assert!(branch.engine.graveyard_order_v1.runner.is_some());
+                // The quote ran on its own copy: the live departure scope is
+                // as it was before the batch.
+                assert_eq!(
+                    crate::eternal_premodern_p3d_v1::departure_batch_sizes(&branch),
+                    crate::eternal_premodern_p3d_v1::departure_batch_sizes(&state)
+                );
                 assert_eq!(
                     advance_until_decision(&mut branch),
                     Decision::Halted {
@@ -1296,6 +1302,30 @@ mod tests {
                 );
             }
         }
+
+        // An earlier natural terminal in the interval (the opponent lost to
+        // a state-based action) keeps its precedence over the quote's
+        // crossing.
+        let mut lost = state.clone();
+        lost.players[owner.opponent().index()].life = 0;
+        crate::trigger::sba_fixed_point(&mut lost);
+        let terminal = crate::engine::check_game_over(&lost).expect("the opponent lost");
+        lost.engine.event_history.take_step_budget_v1();
+        let mut lost_control = lost.clone();
+        let _ = crate::event::try_propose_and_commit_batch(&mut lost_control, events.clone());
+        let lost_steps = steps_since_decision_v1(&lost_control);
+        assert!(lost_steps >= 1);
+        for _ in 0..(STEP_BOUND_V1 - lost_steps + 1) {
+            lost.engine.event_history.note_step_v1().defer_crossing_v1();
+        }
+        let result = with_bound_v1(STEP_BOUND_V1, || {
+            crate::event::try_propose_and_commit_batch(&mut lost, events.clone())
+        });
+        assert!(result.is_err());
+        assert_eq!(steps_since_decision_v1(&lost), STEP_BOUND_V1 + 1);
+        assert!(lost.engine.graveyard_order_v1.pending.is_none());
+        assert_eq!(lost.objects.get(source).zone, Zone::Hand);
+        assert_eq!(advance_until_decision(&mut lost), terminal);
     }
 
     #[test]
@@ -1394,6 +1424,38 @@ mod tests {
         });
     }
 
+    /// R11 (typed adapters): a live batch crossing after an earlier natural
+    /// terminal in the interval keeps that terminal's precedence.
+    #[test]
+    fn step_bound_direct_batch_crossing_keeps_an_earlier_natural_terminal() {
+        use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
+
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready(owner);
+            let first = put(&mut state, owner, "Island", Zone::Library);
+            let second = put(&mut state, owner, "Swamp", Zone::Library);
+            let events = vec![
+                ProposedEvent::zone_change(first, Zone::Graveyard),
+                ProposedEvent::zone_change(second, Zone::Graveyard),
+            ];
+            // The opponent loses to a state-based action earlier in the
+            // interval (704.5a).
+            state.players[owner.opponent().index()].life = 0;
+            crate::trigger::sba_fixed_point(&mut state);
+            let terminal = crate::engine::check_game_over(&state).expect("the opponent lost");
+            let mut budget = state.engine.event_history.step_budget_v1();
+            budget.steps = STEP_BOUND_V1;
+            state.engine.event_history.set_step_budget_v1(budget);
+            take_order_constructions_v1();
+            let result = crate::event::try_propose_and_commit_batch(&mut state, events);
+            assert!(result.is_err(), "the first append crosses");
+            assert_eq!(take_order_constructions_v1(), 0);
+            assert!(state.engine.graveyard_order_v1.pending.is_none());
+            assert!(steps_since_decision_v1(&state) > STEP_BOUND_V1);
+            assert_eq!(advance_until_decision(&mut state), terminal);
+        }
+    }
+
     #[test]
     fn step_bound_direct_batch_settles_its_crossing_before_building_the_order() {
         use crate::step_bound_v1::{steps_since_decision_v1, STEP_BOUND_V1};
@@ -1427,10 +1489,15 @@ mod tests {
                 branch.engine.event_history.set_step_budget_v1(budget);
                 crate::event::propose_and_commit_batch(&mut branch, events.clone());
                 if prior_steps + batch_steps == STEP_BOUND_V1 {
-                    // Exactly the bound: the order is exposed as before.
+                    // Exactly the bound: the order is exposed as before, and
+                    // the batch restored the departure scope it installed.
                     assert_eq!(take_order_constructions_v1(), 1);
                     assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1);
                     assert!(branch.engine.halted.is_none());
+                    assert_eq!(
+                        crate::eternal_premodern_p3d_v1::departure_batch_sizes(&branch),
+                        None
+                    );
                     assert_eq!(
                         branch.engine.graveyard_order_v1.pending,
                         control.engine.graveyard_order_v1.pending
@@ -1443,6 +1510,13 @@ mod tests {
                 assert!(steps_since_decision_v1(&branch) > STEP_BOUND_V1);
                 if prior_steps + batch_steps == STEP_BOUND_V1 + 1 {
                     assert_eq!(steps_since_decision_v1(&branch), STEP_BOUND_V1 + 1);
+                    // The crossing append is inside the survivors' commit: the
+                    // batch returns with the scope it installed (an empty
+                    // batch outside a resolution), unrestored.
+                    assert_eq!(
+                        crate::eternal_premodern_p3d_v1::departure_batch_sizes(&branch),
+                        Some((0, 0))
+                    );
                 }
                 assert!(branch.engine.graveyard_order_v1.pending.is_none());
                 let source = branch
@@ -1499,6 +1573,39 @@ mod tests {
             take_stages_v1();
             assert_eq!(steps_since_decision_v1(&fits), STEP_BOUND_V1);
             assert_eq!(fits, control);
+
+            // An entry whose interval already crossed: the typed sibling
+            // returns before any check, copy, stage or receipt.
+            let mut entered = state.clone();
+            let mut budget = entered.engine.event_history.step_budget_v1();
+            budget.steps = STEP_BOUND_V1 + 1;
+            entered.engine.event_history.set_step_budget_v1(budget);
+            let before = entered.clone();
+            let crossed = crate::event::try_propose_and_commit_sacrifice_batch(
+                &mut entered,
+                victim,
+                batch.clone(),
+            )
+            .unwrap_err();
+            assert_eq!(take_stages_v1(), (0, 0));
+            assert_eq!(entered, before, "a crossed entry changed the world");
+            assert_eq!(steps_since_decision_v1(&entered), STEP_BOUND_V1 + 1);
+            crossed.settle(&mut entered);
+            let source = entered
+                .engine
+                .event_history
+                .step_budget_v1()
+                .halt_source
+                .expect("the settlement records its source");
+            let events_before = entered.engine.event_history.len();
+            assert_eq!(
+                advance_until_decision(&mut entered),
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::StepBoundExceeded,
+                    source,
+                }
+            );
+            assert_eq!(entered.engine.event_history.len(), events_before);
 
             // The sacrifice append is the crossing (65,537).
             let mut crossed_state = state.clone();

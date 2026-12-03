@@ -51508,6 +51508,10 @@ mod t17_r12_source_tests;
 #[path = "engine/t17_r12_open_sites_tests.rs"]
 mod t17_r12_open_sites_tests;
 
+#[cfg(test)]
+#[path = "engine/t17_r12_entry_tests.rs"]
+mod t17_r12_entry_tests;
+
 #[cfg(all(
     test,
     feature = "limited-fdn-fixtures",

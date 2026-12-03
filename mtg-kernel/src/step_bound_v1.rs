@@ -1591,14 +1591,22 @@ pub(crate) mod receipt_tests_v1 {
             }
             assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
             assert_eq!(crossed.engine.event_history.len(), expected + 1);
-            assert_eq!(
-                crossed.engine.event_history.get(expected),
-                pilot.engine.event_history.get(expected),
-            );
+            // Every receipt up to the crossing one is the pilot's.
+            let prior = |state: &GameState| {
+                state
+                    .engine
+                    .event_history
+                    .range_v2(history_start..expected + 1)
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(prior(&crossed), prior(&pilot));
             let mut below = origin.clone();
             start_at(&mut below, STEP_BOUND_V1 - remaining - 1);
             let continued = run(&mut below);
             assert_eq!(find(&below), Some(expected));
+            assert_eq!(prior(&below), prior(&pilot));
             return ((below, continued), (crossed, stopped));
         }
         panic!("the selected receipt was not reached at the boundary");
