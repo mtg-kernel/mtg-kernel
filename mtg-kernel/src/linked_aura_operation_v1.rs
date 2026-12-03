@@ -3916,7 +3916,10 @@ pub(crate) fn resolve_show_and_tell(
             .as_mut()
             .unwrap()
             .show_and_tell_entries = proposals;
-        crate::event::propose_and_commit_batch(state, events);
+        // A crossing in the entry batch ends the resolution there: the
+        // entries record is not cleared after it.
+        crate::event::try_propose_and_commit_batch(state, events)
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
         state
             .engine
             .linked_aura_operation_v1

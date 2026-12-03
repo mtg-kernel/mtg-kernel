@@ -439,7 +439,16 @@ pub(crate) fn execute(op: &P2cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let value = CARD_DEFS
                 .get(usize::from(state.objects.get(card).card_def))
                 .map_or(0, |def| i32::from(def.mana_value));
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Battlefield));
+            // A crossing at the reanimation stays latched for the enclosing
+            // dispatcher, which settles it at Death's source: no life loss.
+            if event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(card, Zone::Battlefield),
+            )
+            .is_err()
+            {
+                return;
+            }
             if value > 0 {
                 event::propose_and_commit(state, ProposedEvent::life_loss(ctx.controller, value));
             }

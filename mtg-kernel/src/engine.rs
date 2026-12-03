@@ -16985,7 +16985,11 @@ fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result
         zone_change_count: object.zone_change_count,
     };
     state.engine.event_log.push(event.clone());
-    state.engine.event_history.push(event).defer_crossing_v1();
+    // A crossing at the receipt stops here, settled at the permanent.
+    if let Err(crossed) = state.engine.event_history.push(event) {
+        crossed.settle_at(state, id);
+        return Ok(());
+    }
     // A Bane of the Living owes its X (Premodern wave P2a).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_premodern_p2a_v1::statics::turned_face_up(state, id);
@@ -16993,6 +16997,9 @@ fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result
         return Ok(());
     }
     collect_and_queue_triggers(state);
+    if stop_crossed_at_v1(state, id) {
+        return Ok(());
+    }
     state.engine.priority_passes = [false, false];
     state.priority_player = player;
     Ok(())
@@ -33068,7 +33075,13 @@ pub(crate) fn step_without_linked_aura_v1(
             #[cfg(feature = "eternal-fixtures")]
             if crate::eternal_lurrus_v1::is_companion_source(state, source) {
                 crate::eternal_lurrus_v1::put_companion_into_hand(state, p, source)?;
+                if stop_crossed_at_v1(state, source) {
+                    return Ok(());
+                }
                 collect_and_queue_triggers(state);
+                if stop_crossed_at_v1(state, source) {
+                    return Ok(());
+                }
                 state.engine.priority_passes = [false, false];
                 state.priority_player = p;
                 return Ok(());
@@ -33078,7 +33091,13 @@ pub(crate) fn step_without_linked_aura_v1(
             #[cfg(feature = "eternal-fixtures")]
             if crate::eternal_pauper_e6a_v1::is_foretell_action(state, source, index) {
                 crate::eternal_pauper_e6a_v1::foretell(state, p, source)?;
+                if stop_crossed_at_v1(state, source) {
+                    return Ok(());
+                }
                 collect_and_queue_triggers(state);
+                if stop_crossed_at_v1(state, source) {
+                    return Ok(());
+                }
                 state.engine.priority_passes = [false, false];
                 state.priority_player = p;
                 return Ok(());
@@ -33088,7 +33107,13 @@ pub(crate) fn step_without_linked_aura_v1(
             #[cfg(feature = "eternal-fixtures")]
             if crate::eternal_legacy_e8a_v1::statics::is_special_activation(state, source, index) {
                 crate::eternal_legacy_e8a_v1::statics::special_activation(state, p, source)?;
+                if stop_crossed_at_v1(state, source) {
+                    return Ok(());
+                }
                 collect_and_queue_triggers(state);
+                if stop_crossed_at_v1(state, source) {
+                    return Ok(());
+                }
                 state.engine.priority_passes = [false, false];
                 state.priority_player = p;
                 return Ok(());
@@ -33098,7 +33123,13 @@ pub(crate) fn step_without_linked_aura_v1(
             #[cfg(feature = "eternal-fixtures")]
             if crate::eternal_legacy_e7a_v1::is_special_activation(state, source, index) {
                 crate::eternal_legacy_e7a_v1::special_activation(state, p, source)?;
+                if stop_crossed_at_v1(state, source) {
+                    return Ok(());
+                }
                 collect_and_queue_triggers(state);
+                if stop_crossed_at_v1(state, source) {
+                    return Ok(());
+                }
                 state.engine.priority_passes = [false, false];
                 state.priority_player = p;
                 return Ok(());

@@ -2291,10 +2291,12 @@ pub(crate) fn finish_selection(
         }
         E7aChoiceV1::EngineerSearchV1 => {
             if let Some(card) = bindings.first() {
-                event::propose_and_commit(
+                // A crossing at the move ends the search before the shuffle.
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::zone_change(card.object, Zone::Graveyard),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             shuffle(state, player)?;
             Ok(false)
@@ -2330,14 +2332,16 @@ pub(crate) fn finish_selection(
             if looked.iter().any(|card| !binding_live(state, *card)) {
                 return Err("manifest dread's cards left the library".to_string());
             }
-            manifest(state, player, chosen.object);
+            manifest(state, player, chosen.object)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             let rest = looked
                 .iter()
                 .filter(|card| card.object != chosen.object)
                 .map(|card| ProposedEvent::zone_change(card.object, Zone::Graveyard))
                 .collect::<Vec<_>>();
             if !rest.is_empty() {
-                event::propose_and_commit_batch(state, rest);
+                event::try_propose_and_commit_batch(state, rest)
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             Ok(false)
         }
@@ -2345,20 +2349,26 @@ pub(crate) fn finish_selection(
 }
 
 /// Puts `card` onto the battlefield face down as a 2/2 creature under
-/// `player`'s control; only `player` may look at it.
-fn manifest(state: &mut GameState, player: PlayerId, card: ObjectId) {
+/// `player`'s control; only `player` may look at it. A crossing at the entry
+/// is returned before the manifested record.
+fn manifest(
+    state: &mut GameState,
+    player: PlayerId,
+    card: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
     let ProposedEvent::ZoneChange(mut entry) =
         ProposedEvent::zone_change_to_battlefield_under_controller(card, player)
     else {
         unreachable!("manifest uses a native zone change");
     };
     entry.battlefield_manifested_v1 = true;
-    event::propose_and_commit(state, ProposedEvent::ZoneChange(entry));
+    event::try_propose_and_commit(state, ProposedEvent::ZoneChange(entry))?;
     if state.objects.get(card).zone != Zone::Battlefield {
-        return;
+        return Ok(());
     }
     let link = live_link(state, card);
     e7a_state(state).manifested.push(link);
+    Ok(())
 }
 
 // ---- Hooks: triggers ----------------------------------------------------------------
@@ -3275,7 +3285,14 @@ fn activate_arena(state: &mut GameState, player: PlayerId, source: ObjectId) -> 
     let plan = crate::mana::can_pay_excluding_source(&cost, 0, player, state, source)
         .ok_or("Arena of Glory's {R} is not payable")?;
     crate::engine::pay_plan(state, player, &plan);
-    event::propose_and_commit(state, ProposedEvent::tap(source));
+    // A crossing in the payment or at the tap ends the activation there: no
+    // exert mark and no mana. The crossing stays latched for the engine's
+    // special-action arm, which settles it at this land.
+    if crate::step_bound_v1::crossed_v1(state).is_err()
+        || event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
+    {
+        return Ok(());
+    }
     state.objects.get_mut(source).v4.skip_next_untap = true;
     let unit = crate::mana::RestrictedManaUnitV1 {
         color: ManaColor::R,
