@@ -597,7 +597,8 @@ fn import_template() -> FastActorSessionV1 {
 
 /// The payload of `exported`, made from a session over `native`'s position,
 /// round-trips through its bytes, imports, presents a decision, and steps
-/// its first legal action: the published payload loads and play resumes.
+/// its first legal action without a halt (`resume_with`): the published
+/// payload loads and play resumes.
 #[cfg(not(all(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
@@ -618,15 +619,40 @@ fn import_and_resume(
     let mut imported = payload
         .import()
         .unwrap_or_else(|error| panic!("{at}: the payload imports: {error}"));
-    let FastActorResponseV1::Decision(decision) = imported.current_response() else {
-        panic!(
-            "{at}: the imported root is not a decision: {:?}",
-            imported.current_response()
-        );
+    resume_with(&mut imported, 0).unwrap_or_else(|error| panic!("{at}: {error}"));
+}
+
+/// Steps candidate `index` of `session`'s current decision. Play must go on:
+/// a halt comes back from `step` as a terminal classified `Halted`
+/// (rl.rs:1884-1888), not as an error, so it is refused here too.
+#[cfg(not(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+)))]
+fn resume_with(
+    session: &mut FastActorSessionV1,
+    index: u32,
+) -> Result<FastActorResponseV1, String> {
+    let FastActorResponseV1::Decision(decision) = session.current_response() else {
+        return Err(format!(
+            "the current response is not a decision: {:?}",
+            session.current_response()
+        ));
     };
-    imported
-        .step(decision.episode_id, decision.step, 0)
-        .unwrap_or_else(|error| panic!("{at}: the first decision steps: {error:?}"));
+    let response = session
+        .step(decision.episode_id, decision.step, index)
+        .map_err(|error| format!("the decision does not step: {error:?}"))?;
+    match &response {
+        FastActorResponseV1::Terminal(terminal)
+            if terminal.terminal_classification == crate::rl::TerminalClassificationV1::Halted =>
+        {
+            Err(format!(
+                "play halts after the decision: {}",
+                terminal.terminal_reason
+            ))
+        }
+        _ => Ok(response),
+    }
 }
 
 /// #1065 round 10, the lead's item 1: a spell copy's creation and departure
@@ -1028,6 +1054,94 @@ fn sage_token_positions_export_only_payloads_that_resume() {
     refuses(&state, "the original waits");
     pass_until_stack_empty(&mut state);
     refuses(&state, "the original resolved");
+}
+
+/// Review of round 11: the resume check refuses play that halts. `step`
+/// returns a halt as a terminal classified `Halted`, not as an error, so a
+/// check of step errors alone passes it. Here a Sage of the Skies token's
+/// origin names a parent incarnation no cast made, as an exported token's
+/// can (#1128). The position loads, and P0 casts Lightning Bolt; aiming it
+/// at the token halts play, and `resume_with` reports that.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn resume_check_refuses_play_that_halts() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::rl::{ActionSemanticV1, TargetRefV1};
+    use crate::state::Target;
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let lists = [
+        vec![
+            id("Lightning Bolt"),
+            id("Sage of the Skies"),
+            id("Lightning Bolt"),
+        ],
+        vec![id("Lightning Bolt"), id("Island"), id("Island")],
+    ];
+    let mut state = copy_game(&lists, &ALTERNATE_THREE);
+    let bolt = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
+    let sage = hand_card(&state, PlayerId::P0, id("Sage of the Skies"));
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(bolt)).unwrap();
+    step(
+        &mut state,
+        Action::ChooseTarget(Target::Player(PlayerId::P1)),
+    )
+    .unwrap();
+    pass_until_stack_empty(&mut state);
+    state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
+    step(&mut state, Action::CastSpell(sage)).unwrap();
+    let token = loop {
+        let decision = advance_until_decision(&mut state);
+        if let Some(token) = state.players[0]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|id| state.objects.get(*id).spell_copy_origin.is_some())
+        {
+            break token;
+        }
+        match decision {
+            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            other => panic!("unexpected decision while the copy resolves: {other:?}"),
+        }
+    };
+    let second = hand_card(&state, PlayerId::P0, id("Lightning Bolt"));
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    let origin = state.objects.get(token).spell_copy_origin.unwrap();
+    state.objects.get_mut(token).spell_copy_origin = Some(crate::state::SpellCopyOriginV4 {
+        parent_stack_zone_change_count: 0,
+        ..origin
+    });
+    let mut session =
+        FastActorSessionV1::import_infoset_with_surface_v1(&import_template(), state, 0, None);
+    let offered = |session: &FastActorSessionV1, wanted: &dyn Fn(&ActionSemanticV1) -> bool| {
+        let semantics = session.diagnostic_current_action_semantics().unwrap();
+        let index = semantics
+            .iter()
+            .position(wanted)
+            .unwrap_or_else(|| panic!("the action is offered: {semantics:?}"));
+        u32::try_from(index).unwrap()
+    };
+    let cast = offered(
+        &session,
+        &|semantic| matches!(semantic, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == second.0),
+    );
+    resume_with(&mut session, cast).expect("casting the Bolt goes on");
+    let aim = offered(&session, &|semantic| {
+        matches!(
+            semantic,
+            ActionSemanticV1::ChooseTarget {
+                target: TargetRefV1::Object { object },
+                ..
+            } if object.arena_id == token.0
+        )
+    });
+    let error = resume_with(&mut session, aim).unwrap_err();
+    assert!(error.contains("play halts after the decision"), "{error}");
 }
 
 /// Issue 751: the state of [`bounced_token_state`] after the state-based

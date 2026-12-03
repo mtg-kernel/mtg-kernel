@@ -3302,9 +3302,10 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
 /// The stack identities of rows whose resolution has begun and waits on a
 /// choice. The engine puts such a row back on the stack until the choice is
 /// made (608.2): a resumable effect's resolving item, Chain Lightning's
-/// resolving parent, an ability or spell finishing after a discard, a spell
-/// finishing after an optional cost, and the parent of a cast made during
-/// its resolution.
+/// resolving parent, an ability, effect or spell finishing after a discard,
+/// a spell waiting on its optional cost (the choice, the sacrifice, or the
+/// discard that pays it), and the parent of a cast made during its
+/// resolution. Every discard resume is listed, so a new one has to be placed.
 fn paused_resolution_items_v1(state: &GameState) -> std::collections::BTreeSet<u64> {
     let mut ids = std::collections::BTreeSet::new();
     let spell_rows = |source: ObjectId| {
@@ -3326,8 +3327,21 @@ fn paused_resolution_items_v1(state: &GameState) -> std::collections::BTreeSet<u
             | DiscardResume::FinishEffectContinuation { stack_item_id, .. } => {
                 ids.insert(stack_item_id.0);
             }
-            DiscardResume::FinishSpellResolution { source, .. } => ids.extend(spell_rows(*source)),
-            _ => {}
+            DiscardResume::FinishSpellResolution { source, .. }
+            | DiscardResume::FinishOptionalCost {
+                spell_resume: Some((source, _)),
+                ..
+            } => ids.extend(spell_rows(*source)),
+            // No resolving row: cleanup's discard, a cast's or an
+            // activation's cost, an optional cost outside a spell's
+            // resolution, and Time Stop's cleanup discard.
+            DiscardResume::None
+            | DiscardResume::FinishCast { .. }
+            | DiscardResume::FinishActivation { .. }
+            | DiscardResume::FinishOptionalCost {
+                spell_resume: None, ..
+            }
+            | DiscardResume::TimeStopCleanupV1 => {}
         }
     }
     let spell_resumes = [
@@ -47253,16 +47267,142 @@ mod tests {
         );
         // ...unless its resolution has begun and waits on a choice: the
         // engine keeps that row on the stack (608.2), and it may already
-        // have removed the copy (review of round 10, A1).
-        let mut paused = pending.clone();
-        paused.engine.pending_discard = Some(PendingDiscard {
+        // have removed the copy (review of round 10, A1). Each form of pause
+        // counts (review of round 11); a resumable effect's is played
+        // through in `a_resolution_paused_on_a_choice_removed_the_lower_sibling_copy`.
+        let row_id = StackItemId(pending.engine.next_stack_item_id);
+        let mut spell_pending = pending.clone();
+        let spell = {
+            let row = spell_pending.stack.last_mut().unwrap();
+            row.kind = StackItemKind::Spell;
+            row.source
+        };
+        assert_eq!(
+            validate_spell_copy_departure_order_v1(&spell_pending)
+                .unwrap_err()
+                .0,
+            first
+        );
+        let discard = |base: &GameState, resume: DiscardResume| {
+            let mut paused = base.clone();
+            paused.engine.pending_discard = Some(PendingDiscard {
+                player: PlayerId::P0,
+                count: 1,
+                resume,
+            });
+            paused
+        };
+        let nothing = || EffectOp::Sequence(vec![]);
+        let optional_discard = |spell_resume| DiscardResume::FinishOptionalCost {
+            source: spell,
+            controller: PlayerId::P0,
+            then: Box::new(nothing()),
+            spell_resume,
+        };
+        let mut forms = vec![
+            (
+                "an ability finishing after a discard",
+                discard(
+                    &pending,
+                    DiscardResume::FinishAbilityResolution {
+                        stack_item_id: row_id,
+                    },
+                ),
+            ),
+            (
+                "an effect continuing after a discard",
+                discard(
+                    &pending,
+                    DiscardResume::FinishEffectContinuation {
+                        stack_item_id: row_id,
+                        path: vec![],
+                        original_hand: vec![],
+                    },
+                ),
+            ),
+            (
+                "a spell finishing after a discard",
+                discard(
+                    &spell_pending,
+                    DiscardResume::FinishSpellResolution {
+                        source: spell,
+                        to_zone: Zone::Graveyard,
+                    },
+                ),
+            ),
+            (
+                "a spell's optional cost paid by a discard",
+                discard(
+                    &spell_pending,
+                    optional_discard(Some((spell, Zone::Graveyard))),
+                ),
+            ),
+        ];
+        let mut optional = spell_pending.clone();
+        optional.engine.pending_optional_cost = Some(PendingOptionalCost {
             player: PlayerId::P0,
-            count: 1,
-            resume: DiscardResume::FinishAbilityResolution {
-                stack_item_id: StackItemId(pending.engine.next_stack_item_id),
-            },
+            source: spell,
+            discard: 1,
+            sacrifice_lands: 1,
+            return_permanent_filter: None,
+            discard_payable: true,
+            sacrifice_payable: true,
+            return_permanent_payable: false,
+            then: nothing(),
+            otherwise: None,
+            spell_resume: Some((spell, Zone::Graveyard)),
         });
-        assert!(validate_spell_copy_departure_order_v1(&paused).is_ok());
+        forms.push(("a spell waiting on its optional cost", optional));
+        let mut sacrifice = spell_pending.clone();
+        sacrifice.engine.pending_optional_cost_sacrifice = Some(PendingOptionalCostSacrifice {
+            player: PlayerId::P0,
+            source: spell,
+            remaining: 1,
+            chosen: vec![],
+            then: nothing(),
+            spell_resume: Some((spell, Zone::Graveyard)),
+        });
+        forms.push(("a spell's optional cost paid by a sacrifice", sacrifice));
+        let mut chain = spell_pending.clone();
+        chain.engine.pending_spell_copy = Some(PendingSpellCopy {
+            resolving_stack_item: row_id,
+            resolving_source: spell,
+            resolving_source_zone_change_count: 0,
+            player: PlayerId::P0,
+            inherited_target: Target::Player(PlayerId::P1),
+            inherited_target_contract: None,
+            stage: SpellCopyStage::Payment,
+            copy_source: None,
+            copy_stack_item: None,
+        });
+        forms.push(("Chain Lightning's resolving parent", chain));
+        let mut cast = spell_pending.clone();
+        let mut standard = crate::standard_cards_v1::StandardStateV1::default();
+        standard.resolution_play = Some(resolution_cast_v1::ResolutionPlayV1 {
+            parent: row_id,
+            parent_index: cast.stack.len() - 1,
+            suspended: None,
+            permission: None,
+            deferred_triggers: vec![],
+            kicked_source: None,
+            authorization: None,
+        });
+        cast.standard_v1 = Some(standard);
+        forms.push(("the parent of a cast made during its resolution", cast));
+        for (form, paused) in &forms {
+            assert!(
+                validate_spell_copy_departure_order_v1(paused).is_ok(),
+                "{form}"
+            );
+        }
+        // An optional cost outside a spell's resolution keeps no row.
+        let outside = discard(&spell_pending, optional_discard(None));
+        assert_eq!(
+            validate_spell_copy_departure_order_v1(&outside)
+                .unwrap_err()
+                .0,
+            first
+        );
         // ...unless a cast the history places after the departure was
         // issued before it.
         let mut later = swapped.clone();
