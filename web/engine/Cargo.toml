@@ -1,0 +1,27 @@
+[package]
+name = "mtgk-web-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mtg-kernel = { git = "https://github.com/mtg-kernel/mtg-kernel.git", rev = "b10699af92d264783ad3d8ecb7188afb8c5f13ce" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[patch.crates-io]
+mimalloc = { path = "shims/mimalloc" }
+zstd = { path = "shims/zstd" }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

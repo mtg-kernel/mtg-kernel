@@ -1,0 +1,12 @@
+[package]
+name = "mimalloc"
+version = "0.1.43"
+edition = "2021"
+publish = false
+description = "Stand-in for mimalloc in the demotape WebAssembly build: forwards to the system allocator."
+
+[lib]
+path = "lib.rs"
+
+[features]
+default = []
