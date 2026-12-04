@@ -2461,8 +2461,9 @@ fn spell_copy_parent_casts_v1(
 /// either, unless the history shows a cast of it without a receipt naming
 /// it: more `SpellCast` markers of the parent than receipts. That is a cast
 /// from a build before receipts, or one whose receipt an infoset export
-/// replaced with a template (`is_infoset_cast_tombstone`). Such a cast, like
-/// a parent with no receipt at all, shows nothing to read.
+/// replaced with a template (`is_infoset_cast_tombstone`). Its incarnation
+/// must precede the receipts naming the parent. Such a cast, like a parent
+/// with no receipt at all, shows nothing to read.
 fn spell_copy_parent_cast_v1(
     state: &GameState,
     origin: SpellCopyOriginV4,
@@ -2477,13 +2478,18 @@ fn spell_copy_parent_cast_v1(
         (Some(_), Some(_)) => Err(unmade()),
         (None, _) => {
             let history = &state.engine.event_history;
-            let receipts = history
-                .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-                .filter(|(_, event)| {
-                    matches!(event, CommittedEvent::PublishedCastIdentityV1 { receipt }
-                        if receipt.spell == origin.parent)
-                })
-                .count();
+            let mut receipts = 0;
+            for (_, event) in history.of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1]) {
+                let CommittedEvent::PublishedCastIdentityV1 { receipt } = event else {
+                    continue;
+                };
+                if receipt.spell == origin.parent {
+                    if origin.parent_stack_zone_change_count >= receipt.stack_zone_change_count {
+                        return Err(unmade());
+                    }
+                    receipts += 1;
+                }
+            }
             let casts = history
                 .of_kinds_v2(&[EventKindV1::SpellCast])
                 .filter(|(_, event)| {
@@ -3083,8 +3089,9 @@ fn replay_owned_spell_row_v1(
 ///
 /// Every record's stack incarnation is one the allocator issued (no later
 /// than its saved counter) and the copy's own: no cast receipt, no other
-/// copy's record and no stack row but its own spell row holds it. Live
-/// copies keep their creation order on the stack.
+/// copy's record and no stack row but its own spell row holds it. An
+/// infoset template keeps the identity but hides the copy object. Live
+/// copies keep their creation order and sit above their live parent.
 ///
 /// Casts and copies take their stack incarnations from one allocator, and
 /// each publishes its record before the next one is issued: a cast its
@@ -3109,7 +3116,8 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
     };
     let mut cast_so_far: Option<StackItemId> = None;
     let mut created_so_far: Option<(ObjectId, StackItemId)> = None;
-    for (_, event) in history.of_kinds_v2(&[
+    let mut cast = std::collections::BTreeMap::new();
+    for (at, event) in history.of_kinds_v2(&[
         EventKindV1::SpellCopyCreatedV1,
         EventKindV1::PublishedCastIdentityV1,
     ]) {
@@ -3119,7 +3127,9 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                 stack_item_id,
                 ..
             } => {
-                if cast_so_far.is_some_and(|cast| cast >= *stack_item_id) {
+                if cast_so_far.is_some_and(|cast| cast >= *stack_item_id)
+                    || created_so_far.is_some_and(|(_, created)| created >= *stack_item_id)
+                {
                     return out_of_order(*copy);
                 }
                 created_so_far = Some((*copy, *stack_item_id));
@@ -3133,88 +3143,132 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                     return out_of_order(copy);
                 }
                 cast_so_far = cast_so_far.max(Some(receipt.stack_item_id));
+                cast.insert(receipt.stack_item_id, at);
             }
             _ => {}
         }
     }
     let mut created = std::collections::BTreeSet::new();
     let mut ceased = std::collections::BTreeSet::new();
-    let mut last_created: Option<(ObjectId, StackItemId)> = None;
-    let cast: std::collections::BTreeSet<StackItemId> = history
-        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-        .filter_map(|(_, event)| match event {
-            CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt.stack_item_id),
-            _ => None,
-        })
-        .collect();
-    // Each stack incarnation belongs to one copy across all its records, and
-    // a stack row holding it is that copy's own spell row.
-    let mut holder_of: std::collections::BTreeMap<StackItemId, ObjectId> =
-        std::collections::BTreeMap::new();
-    let mut creation_of: std::collections::BTreeMap<StackItemId, ObjectId> =
-        std::collections::BTreeMap::new();
-    for (_, event) in history.of_kinds_v2(&[
+    let mut last_created: Option<ObjectId> = None;
+    // An export can give one copy's creation and cease distinct templates.
+    // They agree on the stack identity, which cannot also name a visible copy.
+    let mut holder_of = std::collections::BTreeMap::new();
+    let mut template_ceased = std::collections::BTreeSet::new();
+    let mut creation_of = std::collections::BTreeMap::new();
+    let allocated =
+        |id: StackItemId| id != StackItemId::default() && id.0 <= state.engine.next_stack_item_id;
+    let prepare_error = |source| {
+        (
+            source,
+            "Prepare copy departure does not follow its exact cast".to_string(),
+        )
+    };
+    for (at, event) in history.of_kinds_v2(&[
         EventKindV1::SpellCopyCreatedV1,
         EventKindV1::SpellCopyCeasedV1,
+        EventKindV1::PrepareCopyCeasedV1,
     ]) {
-        let (copy, id) = match event {
-            CommittedEvent::SpellCopyCreatedV1 { copy, .. }
-            | CommittedEvent::SpellCopyCeasedV1 { copy, .. }
-                if is_infoset_template_v1(state, *copy) =>
-            {
-                continue;
-            }
+        let (copy, id, creation) = match event {
             CommittedEvent::SpellCopyCreatedV1 {
                 copy,
                 stack_item_id,
                 ..
-            } => {
-                creation_of.insert(*stack_item_id, *copy);
-                (*copy, *stack_item_id)
-            }
+            } => (*copy, *stack_item_id, true),
             CommittedEvent::SpellCopyCeasedV1 {
                 copy,
                 stack_item_id,
-            } => (*copy, *stack_item_id),
+            } => (*copy, *stack_item_id, false),
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                let Some(&published_at) = cast.get(stack_item_id) else {
+                    return Err(prepare_error(ObjectId(0)));
+                };
+                // The adjacent marker identifies the spell even if the
+                // receipt names an infoset template.
+                let Some(CommittedEvent::SpellCast { spell, .. }) = history.get(published_at + 1)
+                else {
+                    return Err(prepare_error(ObjectId(0)));
+                };
+                let spell = *spell;
+                let source = state
+                    .objects
+                    .try_get(spell)
+                    .ok_or_else(|| prepare_error(ObjectId(0)))?;
+                // Authenticate this receipt, including the uniqueness of
+                // its departure, through the detached Prepare cast check.
+                if !allocated(*stack_item_id)
+                    || at <= published_at
+                    || source.zone != Zone::Stack
+                    || current_spell_cast_marker(state, spell) != Some(published_at + 1)
+                    || !ceased_prepare_cast_v1(state, spell, source)
+                        .map_err(|error| (spell, error))?
+                {
+                    return Err(prepare_error(spell));
+                }
+                continue;
+            }
             _ => continue,
         };
-        if holder_of
-            .insert(id, copy)
-            .is_some_and(|holder| holder != copy)
+        let template = is_infoset_template_v1(state, copy);
+        let holder = (!template).then_some(copy);
+        if !allocated(id)
+            || cast.contains_key(&id)
+            || holder_of
+                .insert(id, holder)
+                .is_some_and(|seen| seen != holder)
         {
             return Err((
                 source_of(copy),
                 "a spell copy record names a stack incarnation no copy was given".into(),
             ));
         }
+        if template && !creation && !template_ceased.insert(id) {
+            return Err((
+                source_of(copy),
+                "spell copy has duplicate records of one kind".into(),
+            ));
+        }
+        if creation && !template {
+            creation_of.insert(id, copy);
+        }
     }
-    let row_of: std::collections::BTreeMap<StackItemId, (ObjectId, bool)> = state
-        .stack
-        .iter()
-        .map(|item| {
-            (
-                item.v4.stack_item_id,
-                (item.source, item.kind == StackItemKind::Spell),
-            )
-        })
-        .collect();
-    let allocated =
-        |id: StackItemId| id != StackItemId::default() && id.0 <= state.engine.next_stack_item_id;
-    let own = |id: StackItemId, copy: ObjectId| {
-        allocated(id)
-            && !cast.contains(&id)
-            && row_of
-                .get(&id)
-                .is_none_or(|&(holder, spell)| holder == copy && spell)
+    let mut row_of = std::collections::BTreeMap::new();
+    let mut spell_at = std::collections::BTreeMap::new();
+    for (at, row) in state.stack.iter().enumerate() {
+        row_of.insert(row.v4.stack_item_id, row);
+        if row.kind == StackItemKind::Spell {
+            spell_at.insert(row.source, at);
+        }
+    }
+    let owns_row = |id: StackItemId, copy: ObjectId| {
+        row_of
+            .get(&id)
+            .is_none_or(|row| row.source == copy && row.kind == StackItemKind::Spell)
     };
     // A copy is put on top of the stack when it is created, and a row
     // returns to its own place when a resolution suspends, so live copies
     // keep their creation order on the stack.
     let mut below: Option<StackItemId> = None;
-    for row in &state.stack {
-        if row.kind != StackItemKind::Spell
-            || creation_of.get(&row.v4.stack_item_id) != Some(&row.source)
-        {
+    for (at, row) in state.stack.iter().enumerate() {
+        if row.kind != StackItemKind::Spell {
+            continue;
+        }
+        let below_parent = state
+            .objects
+            .try_get(row.source)
+            .and_then(|source| source.spell_copy_origin)
+            .is_some_and(|origin| {
+                spell_at
+                    .get(&origin.parent)
+                    .is_some_and(|&parent_at| at < parent_at)
+                    && state.objects.try_get(origin.parent).is_some_and(|parent| {
+                        parent.zone_change_count == origin.parent_stack_zone_change_count
+                    })
+            });
+        if below_parent {
+            return Err((row.source, "spell copy row sits below its parent".into()));
+        }
+        if creation_of.get(&row.v4.stack_item_id) != Some(&row.source) {
             continue;
         }
         if below.is_some_and(|id| id >= row.v4.stack_item_id) {
@@ -3229,7 +3283,7 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
         EventKindV1::SpellCopyCreatedV1,
         EventKindV1::SpellCopyCeasedV1,
     ]) {
-        let (copy, named, first, in_order, issued) = match event {
+        let (copy, named, first, in_order, owns_stack_row) = match event {
             CommittedEvent::SpellCopyCreatedV1 { copy, .. }
             | CommittedEvent::SpellCopyCeasedV1 { copy, .. }
                 if is_infoset_template_v1(state, *copy) =>
@@ -3241,9 +3295,8 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                 stack_item_id,
                 origin,
             } => {
-                let in_order =
-                    last_created.is_none_or(|(object, id)| object < *copy && id < *stack_item_id);
-                last_created = Some((*copy, *stack_item_id));
+                let in_order = last_created.is_none_or(|object| object < *copy);
+                last_created = Some(*copy);
                 (
                     *copy,
                     state
@@ -3252,7 +3305,7 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                         .is_some_and(|object| object.spell_copy_origin == Some(*origin)),
                     created.insert(*copy),
                     in_order,
-                    own(*stack_item_id, *copy),
+                    owns_row(*stack_item_id, *copy),
                 )
             }
             CommittedEvent::SpellCopyCeasedV1 {
@@ -3268,7 +3321,7 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                     .any(|item| item.kind == StackItemKind::Spell && item.source == *copy),
                 ceased.insert(*copy),
                 true,
-                own(*stack_item_id, *copy),
+                owns_row(*stack_item_id, *copy),
             ),
             _ => continue,
         };
@@ -3291,7 +3344,7 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                 "spell copy creations are out of their allocation order".into(),
             ));
         }
-        if !issued {
+        if !owns_stack_row {
             return Err((
                 source,
                 "a spell copy record names a stack incarnation no copy was given".into(),
@@ -3415,6 +3468,8 @@ fn paused_resolution_items_v1(state: &GameState) -> std::collections::BTreeSet<u
 /// another spell only by targeting it or by ending the turn (Time Stop,
 /// whose disposal exempts the copies it takes); abilities (Ward) hold
 /// identities with no positioned record.
+///
+/// Restore validates the records first, including each Prepare departure.
 fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
     let history = &state.engine.event_history;
     let mut targeted = std::collections::BTreeSet::new();
@@ -3440,6 +3495,7 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
         std::collections::BTreeMap::new();
     let mut creations = Vec::new();
     let mut apart = Vec::new();
+    let mut damage_window = std::collections::BTreeMap::new();
     for (at, event) in history.of_kinds_v2(&[
         EventKindV1::SpellCopyCreatedV1,
         EventKindV1::PublishedCastIdentityV1,
@@ -3453,7 +3509,9 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
                 stack_item_id,
                 origin,
             } => {
-                issued_at.insert(stack_item_id.0, (at, Some(origin.parent_card_def)));
+                issued_at
+                    .entry(stack_item_id.0)
+                    .or_insert((at, Some(origin.parent_card_def)));
                 if !is_infoset_template_v1(state, *copy) {
                     creations.push((*copy, *stack_item_id, at, *origin));
                 }
@@ -3463,12 +3521,20 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
                     crate::cast_identity_v1::PublicIdentityV1::Known { card_def } => Some(card_def),
                     crate::cast_identity_v1::PublicIdentityV1::Concealed { .. } => None,
                 };
-                issued_at.insert(receipt.stack_item_id.0, (at, printing));
+                issued_at
+                    .entry(receipt.stack_item_id.0)
+                    .or_insert((at, printing));
                 apart.push(at);
             }
-            CommittedEvent::ZoneChange { .. }
-            | CommittedEvent::SpellCopyCeasedV1 { .. }
-            | CommittedEvent::PrepareCopyCeasedV1 { .. } => apart.push(at),
+            CommittedEvent::ZoneChange { .. } | CommittedEvent::PrepareCopyCeasedV1 { .. } => {
+                apart.push(at)
+            }
+            CommittedEvent::SpellCopyCeasedV1 { copy, .. }
+                if !is_infoset_template_v1(state, *copy) =>
+            {
+                apart.push(at);
+                damage_window.entry(*copy).or_insert((None, Some(at)));
+            }
             _ => {}
         }
     }
@@ -3497,9 +3563,7 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
     let mut exits = Vec::with_capacity(creations.len());
     let mut disposed = Vec::with_capacity(creations.len());
     for &(copy, id, created_at, _) in &creations {
-        let departure = spell_copy_departures_v1(state, copy)
-            .next()
-            .map(|(at, _)| at);
+        let departure = damage_window.get(&copy).and_then(|&(_, left)| left);
         let disposal = match departure {
             Some(_) => None,
             None => {
@@ -3520,20 +3584,7 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
         });
         exits.push(left);
         disposed.push(disposal.is_some());
-    }
-    // A copy's targets are final while its row is on the stack
-    // (`log_final_targeting_events`): after its creation, before it leaves.
-    for (index, &(copy, id, created_at, _)) in creations.iter().enumerate() {
-        if targeting_at.get(&id).is_some_and(|positions| {
-            positions
-                .iter()
-                .any(|&at| at < created_at || exits[index].is_some_and(|left| at > left))
-        }) {
-            return Err((
-                copy,
-                "spell copy targets lie outside its time on the stack".into(),
-            ));
-        }
+        damage_window.insert(copy, (Some(created_at), departure.or(disposal)));
     }
     for (index, &(lower, _, lower_at, origin)) in creations.iter().enumerate() {
         let Some(left) = exits[index] else {
@@ -3592,6 +3643,41 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
                 lower,
                 "spell copy departures are out of their stack order".into(),
             ));
+        }
+    }
+    // A copy's targets are final while its row is on the stack
+    // (`log_final_targeting_events`): after its creation, before it leaves.
+    for (index, &(copy, id, created_at, _)) in creations.iter().enumerate() {
+        if targeting_at.get(&id).is_some_and(|positions| {
+            positions
+                .iter()
+                .any(|&at| at < created_at || exits[index].is_some_and(|left| at > left))
+        }) {
+            return Err((
+                copy,
+                "spell copy targets lie outside its time on the stack".into(),
+            ));
+        }
+    }
+    // A copy that resolves as a permanent can deal damage after entry.
+    // Ceasing or end-turn disposal ends that object's time as a source.
+    if !damage_window.is_empty() {
+        for (at, event) in history.of_kinds_v2(&[EventKindV1::Damage]) {
+            let CommittedEvent::Damage { source, .. } = event else {
+                continue;
+            };
+            if damage_window
+                .get(source)
+                .is_some_and(|&(created_at, left)| {
+                    created_at.is_some_and(|created_at| at < created_at)
+                        || left.is_some_and(|left| at > left)
+                })
+            {
+                return Err((
+                    *source,
+                    "spell copy damage lies outside its time on the stack".into(),
+                ));
+            }
         }
     }
     Ok(())
@@ -47108,12 +47194,9 @@ mod tests {
         (state, [first, second])
     }
 
-    /// The two Storm copies of a Weather the Storm cast after two Lightning
-    /// Bolts, which Storm puts on the stack together, after everything
-    /// resolved. As in `storm_counterspell_fixture`, P0 casts each spell
-    /// while holding priority: `resolve_the_stack` ends with P0 passing on
-    /// the empty stack, so no cast can follow it.
-    fn weather_with_two_ceased_storm_copies() -> (GameState, [ObjectId; 2]) {
+    /// Weather the Storm and both copies are still on the stack, after the
+    /// Storm trigger resolves. P0 casts each spell while holding priority.
+    fn weather_with_two_live_storm_copies() -> (GameState, ObjectId, [ObjectId; 2]) {
         let mut state = ready_game_in_main1(0);
         let bolts = [(); 2].map(|()| put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt"));
         let weather = put_in_hand(&mut state, PlayerId::P0, "Weather the Storm");
@@ -47133,25 +47216,44 @@ mod tests {
             ));
         }
         step(&mut state, Action::CastSpell(weather)).unwrap();
-        resolve_the_stack(&mut state);
-        assert_eq!(state.objects.get(weather).zone, Zone::Graveyard);
+        for _ in 0..2 {
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            step(&mut state, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.objects.get(weather).zone, Zone::Stack);
         let copies: Vec<ObjectId> = state
-            .objects
+            .stack
             .iter()
-            .filter(|(_, object)| {
-                object
+            .filter(|row| {
+                state
+                    .objects
+                    .get(row.source)
                     .spell_copy_origin
                     .is_some_and(|origin| origin.parent == weather)
             })
-            .map(|(id, _)| id)
+            .map(|row| row.source)
             .collect();
         let &[first, second] = copies.as_slice() else {
             panic!("Storm made {} copies", copies.len());
         };
-        for copy in [first, second] {
+        (state, weather, [first, second])
+    }
+
+    fn weather_with_two_ceased_storm_copies() -> (GameState, [ObjectId; 2]) {
+        let (mut state, weather, copies) = weather_with_two_live_storm_copies();
+        resolve_the_stack(&mut state);
+        assert_eq!(state.objects.get(weather).zone, Zone::Graveyard);
+        for copy in copies {
             assert_eq!(state.objects.get(copy).zone, Zone::Stack);
         }
-        (state, [first, second])
+        (state, copies)
     }
 
     /// Exchanges the arena objects `a` and `b` in every copy creation and
@@ -47263,6 +47365,292 @@ mod tests {
         let early_event = history.remove(early);
         history.insert(early, late_event);
         history.insert(late, early_event);
+    }
+
+    #[test]
+    fn template_named_copy_records_retain_their_stack_identity() {
+        let (state, _, copy) = bolt_with_a_ceased_copy(PlayerId::P1, |_, _| {});
+        let (created_at, id, origin) = spell_copy_creation_v1(&state, copy).unwrap().unwrap();
+        let (ceased_at, _) = spell_copy_departures_v1(&state, copy).next().unwrap();
+        let mut redacted = state.clone();
+        let created_template = push_history_template(&mut redacted, PlayerId::P1);
+        let ceased_template = push_history_template(&mut redacted, PlayerId::P1);
+        redacted.engine.event_history[created_at] = CommittedEvent::SpellCopyCreatedV1 {
+            copy: created_template,
+            stack_item_id: id,
+            origin,
+        };
+        redacted.engine.event_history[ceased_at] = CommittedEvent::SpellCopyCeasedV1 {
+            copy: ceased_template,
+            stack_item_id: id,
+        };
+        assert_restores(&redacted);
+
+        let cast_id = state.stack.last().unwrap().v4.stack_item_id;
+        for invalid in [
+            StackItemId(0),
+            StackItemId(state.engine.next_stack_item_id + 1),
+            cast_id,
+            id,
+        ] {
+            let mut forged = state.clone();
+            let template = push_history_template(&mut forged, PlayerId::P1);
+            forged
+                .engine
+                .event_history
+                .push(CommittedEvent::SpellCopyCeasedV1 {
+                    copy: template,
+                    stack_item_id: invalid,
+                });
+            let mut restored = serde_round_trip(&forged);
+            assert_eq!(
+                validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+                (
+                    template,
+                    "a spell copy record names a stack incarnation no copy was given".to_string()
+                )
+            );
+            assert_restore_halts(&mut restored, template);
+        }
+    }
+
+    #[test]
+    fn template_creation_cannot_hide_an_earlier_creation_from_a_receipt() {
+        let mut state = ready_game_in_main1(0);
+        state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
+        let [parent, other] =
+            [(); 2].map(|()| put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt"));
+        let cast_bolt = |state: &mut GameState, bolt| {
+            step(state, Action::CastSpell(bolt)).unwrap();
+            step(state, Action::ChooseTarget(Target::Player(PlayerId::P1))).unwrap();
+            assert!(matches!(
+                advance_until_decision(state),
+                Decision::CastSpellOrPass { .. }
+            ));
+        };
+        cast_bolt(&mut state, parent);
+        let hidden_id = next_stack_item_id(&mut state);
+        cast_bolt(&mut state, other);
+        let (copy, _) = copy_spell_for(&mut state, parent, PlayerId::P0).unwrap();
+        assert_restores(&state);
+
+        let (created_at, _, origin) = spell_copy_creation_v1(&state, copy).unwrap().unwrap();
+        let (receipt_at, mut receipt) = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .find_map(|(at, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == other => {
+                    Some((at, *receipt))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(receipt_at < created_at);
+        receipt.spell_cast_history_index += 2;
+
+        // In both cases, an intervening template with a lower identity used
+        // to hide the preceding creation when the later receipt was checked.
+        for collision in [false, true] {
+            let mut forged = state.clone();
+            let template = push_history_template(&mut forged, PlayerId::P0);
+            let first = if collision {
+                CommittedEvent::SpellCopyCreatedV1 {
+                    copy: push_history_template(&mut forged, PlayerId::P0),
+                    stack_item_id: receipt.stack_item_id,
+                    origin,
+                }
+            } else {
+                forged.engine.event_history.remove(created_at)
+            };
+            let history = &mut forged.engine.event_history;
+            history[receipt_at] = CommittedEvent::PublishedCastIdentityV1 { receipt };
+            history.insert(receipt_at, first);
+            history.insert(
+                receipt_at + 1,
+                CommittedEvent::SpellCopyCreatedV1 {
+                    copy: template,
+                    stack_item_id: hidden_id,
+                    origin,
+                },
+            );
+            let mut restored = serde_round_trip(&forged);
+            assert_eq!(
+                validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+                (
+                    template,
+                    "spell copy creations are out of their allocation order".to_string()
+                )
+            );
+            assert_restore_halts(&mut restored, template);
+        }
+    }
+
+    #[test]
+    fn a_departure_without_a_prepare_cast_cannot_separate_sibling_copies() {
+        let (mut state, [_, second]) = bolt_with_two_ceased_sibling_copies();
+        let (second_at, _, _) = spell_copy_creation_v1(&state, second).unwrap().unwrap();
+        swap_copy_departures(&mut state);
+        state.engine.event_history.insert(
+            second_at,
+            CommittedEvent::PrepareCopyCeasedV1 {
+                stack_item_id: StackItemId(0),
+            },
+        );
+        let mut restored = serde_round_trip(&state);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+            (
+                ObjectId(0),
+                "Prepare copy departure does not follow its exact cast".to_string()
+            )
+        );
+        assert_restore_halts(&mut restored, ObjectId(0));
+    }
+
+    #[test]
+    fn a_template_cease_cannot_separate_sibling_copies() {
+        // FDN builds alone cannot place Weather the Storm's trigger.
+        if cfg!(all(
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        )) {
+            return;
+        }
+        let (mut state, [first, second]) = weather_with_two_ceased_storm_copies();
+        let (_, first_id, _) = spell_copy_creation_v1(&state, first).unwrap().unwrap();
+        let (second_at, _, _) = spell_copy_creation_v1(&state, second).unwrap().unwrap();
+        let template = push_history_template(&mut state, PlayerId::P0);
+        swap_copy_departures(&mut state);
+        state.engine.event_history.insert(
+            second_at,
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy: template,
+                // Use the unrecorded identity immediately before the copies.
+                stack_item_id: StackItemId(first_id.0 - 1),
+            },
+        );
+        let mut restored = serde_round_trip(&state);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+            (
+                first,
+                "spell copy departures are out of their stack order".to_string()
+            )
+        );
+        assert_restore_halts(&mut restored, first);
+    }
+
+    #[test]
+    fn a_live_spell_copy_sits_above_its_parent() {
+        let (mut state, parent, _, copy) = two_bolts_with_a_copy();
+        let (child, _) = copy_spell_for(&mut state, copy, PlayerId::P0).unwrap();
+        assert_eq!(
+            state.objects.get(child).spell_copy_origin.unwrap().parent,
+            copy
+        );
+        assert_restores(&state);
+
+        assert_eq!(state.stack[0].source, parent);
+        let row = state.stack.remove(2);
+        assert_eq!(row.source, copy);
+        state.stack.insert(0, row);
+        let mut restored = serde_round_trip(&state);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+            (copy, "spell copy row sits below its parent".to_string())
+        );
+        assert_restore_halts(&mut restored, copy);
+    }
+
+    #[test]
+    fn live_storm_copies_restore_above_their_parent() {
+        // FDN builds alone cannot place Weather the Storm's trigger.
+        if cfg!(all(
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        )) {
+            return;
+        }
+        let (state, weather, [first, second]) = weather_with_two_live_storm_copies();
+        assert_eq!(
+            state
+                .stack
+                .iter()
+                .rev()
+                .take(3)
+                .map(|row| row.source)
+                .collect::<Vec<_>>(),
+            [second, first, weather]
+        );
+        assert_restores(&state);
+    }
+
+    #[test]
+    fn spell_copy_damage_follows_creation_and_precedes_its_cease() {
+        let (state, _, copy) = bolt_with_a_ceased_copy(PlayerId::P1, |_, _| {});
+        assert_restores(&state);
+        let (created_at, _, _) = spell_copy_creation_v1(&state, copy).unwrap().unwrap();
+        let (ceased_at, _) = spell_copy_departures_v1(&state, copy).next().unwrap();
+        let damage_at = state
+            .engine
+            .event_history
+            .iter()
+            .position(
+                |event| matches!(event, CommittedEvent::Damage { source, .. } if *source == copy),
+            )
+            .unwrap();
+        assert!(created_at < damage_at && damage_at < ceased_at);
+        for (from, to) in [(damage_at, created_at), (ceased_at, damage_at)] {
+            let mut forged = state.clone();
+            let history = &mut forged.engine.event_history;
+            let event = history.remove(from);
+            history.insert(to, event);
+            let mut restored = serde_round_trip(&forged);
+            assert_eq!(
+                validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+                (
+                    copy,
+                    "spell copy damage lies outside its time on the stack".to_string()
+                )
+            );
+            assert_restore_halts(&mut restored, copy);
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn resolved_sage_copy_restores_with_a_template_parent_receipt() {
+        let mut state = ready_game_in_main1(0);
+        let (_, sage, token) = fence_sage_and_token(&mut state);
+        assert_eq!(state.objects.get(token).zone, Zone::Battlefield);
+        let (at, mut receipt) = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .find_map(|(at, event)| match event {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == sage => {
+                    Some((at, *receipt))
+                }
+                _ => None,
+            })
+            .unwrap();
+        receipt.spell = push_history_template(&mut state, receipt.owner);
+        receipt.origin_zone_change_count = 0;
+        receipt.stack_zone_change_count = 0;
+        state.engine.event_history[at] = CommittedEvent::PublishedCastIdentityV1 { receipt };
+        assert_restores(&state);
+    }
+
+    fn push_history_template(state: &mut GameState, owner: PlayerId) -> ObjectId {
+        state
+            .objects
+            .push(crate::infoset_v1::export::template_object_v1(
+                owner,
+                card_id_by_name("Mountain").unwrap(),
+                Zone::Command,
+                0,
+            ))
     }
 
     /// Review round 10, second read. Stack identities are issued in order:
@@ -48226,11 +48614,13 @@ mod tests {
     /// one a cast made: never 0, and the one its receipt names whenever its
     /// casts have receipts. A cast of it without a receipt naming it (a
     /// `SpellCast` beyond its receipts: from a build before receipts, or
-    /// replaced by an infoset export) may be the named one.
+    /// replaced by an infoset export) can name an earlier incarnation.
     #[test]
     fn spell_copy_parent_incarnation_is_one_a_cast_made() {
         let mut state = ready_game_in_main1(1);
         let bolt = put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
+        // A prior cast and return to hand account for the first two moves.
+        state.objects.get_mut(bolt).zone_change_count = 2;
         step(&mut state, Action::CastSpell(bolt)).unwrap();
         step(
             &mut state,
@@ -48260,9 +48650,10 @@ mod tests {
                 controller: PlayerId::P0,
             },
         );
-        assert!(spell_copy_parent_cast_v1(&earlier, named(cast + 1))
+        assert!(spell_copy_parent_cast_v1(&earlier, named(cast - 2))
             .unwrap()
             .is_none());
+        assert!(spell_copy_parent_cast_v1(&earlier, named(cast + 1)).is_err());
         assert!(spell_copy_parent_cast_v1(&earlier, named(0)).is_err());
     }
 
@@ -48802,6 +49193,7 @@ mod tests {
             state.stack[0].v4.target_contracts,
             "a copy inherits the parent's exact target contract before any retarget"
         );
+        assert_restores(&state);
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::ChooseSpellCopyRetarget { player: PlayerId::P1, copy: c } if c == copy
