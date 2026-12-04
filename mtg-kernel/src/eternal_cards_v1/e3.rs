@@ -2182,13 +2182,41 @@ pub(crate) fn cavern_permits(state: &GameState, cavern: ObjectId, spell_subtypes
 /// (Cavern of Souls' creature type, Soporific Springs' life payment), as a
 /// decision for the next one.
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::Decision> {
+    entry_choice_issuer_v1(state).map(|(_, decision)| decision)
+}
+
+/// Which issuer of this chain owns a pending as-enters or Miracle choice
+/// (FlatV9 interposed effect authority, design v8 B23 and B25). `Other` names
+/// every issuer the pool cannot reach, which FlatV9 never admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryChoiceIssuerV1 {
+    Miracle,
+    MoxDiamond,
+    /// Soporific Springs' land faces and the shocklands: the life fee.
+    EntryLifePayment {
+        fee: u8,
+    },
+    Painter,
+    MultiversalPassageType,
+    ViviOrnitier,
+    PhantasmalImageCopy,
+    SuperiorSpiderManCopy,
+    Other,
+}
+
+/// [`entry_choice_decision`] with the issuer that produced the decision, in
+/// the chain's exact order. Reads only.
+pub(crate) fn entry_choice_issuer_v1(
+    state: &GameState,
+) -> Option<(EntryChoiceIssuerV1, crate::engine::Decision)> {
+    use EntryChoiceIssuerV1 as I;
     // Miracle: whether to reveal a card drawn as its owner's first.
     if let Some(decision) = crate::eternal_legacy_e5b_v1::pending_decision(state) {
-        return Some(decision);
+        return Some((I::Miracle, decision));
     }
     // Mox Diamond's discard.
     if let Some(decision) = crate::eternal_legacy_e7a_v1::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::MoxDiamond, decision));
     }
     if let Some(entering) = live_springs_entry(state) {
         let player = state.objects.get(entering.object).controller;
@@ -2200,76 +2228,95 @@ pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::
         } else {
             1
         };
-        return Some(crate::engine::Decision::ChooseEffectOption {
-            player,
-            source: entering.object,
-            option_count,
-        });
+        return Some((
+            I::EntryLifePayment {
+                fee: u8::try_from(cost).unwrap_or(u8::MAX),
+            },
+            crate::engine::Decision::ChooseEffectOption {
+                player,
+                source: entering.object,
+                option_count,
+            },
+        ));
     }
     // Pithing Needle: "As this artifact enters, choose a card name."
     if let Some(decision) = crate::eternal_lurrus_v1::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // Serra's Emissary: "As this creature enters, choose a card type."
     if let Some(decision) = crate::eternal_e5a_v1::statics::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // The draw step's dredge choice; Phyrexian Revoker's name.
     if let Some(decision) = crate::eternal_vintage_e7b_v1::statics::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // Valgavoth's Lair's color.
     if let Some(decision) = crate::eternal_legacy_e8a_v1::statics::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // Echoing Deeps' copy; Painter's Servant's color.
     if let Some(decision) = crate::eternal_legacy_e9a_v1::statics::entry_choice_decision(state) {
-        return Some(decision);
+        let issuer = if crate::eternal_legacy_e9a_v1::statics::painter_needs_color_v1(state) {
+            I::Painter
+        } else {
+            I::Other
+        };
+        return Some((issuer, decision));
     }
     // Bane of the Living's X (Premodern wave P2a).
     if let Some(decision) = crate::eternal_premodern_p2a_v1::statics::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // Shared Triumph's creature type (Premodern wave P2d).
     if let Some(decision) = crate::eternal_premodern_p2d_v1::statics::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // Engineered Plague's creature type (Premodern sideboard wave P3b).
     if let Some(decision) = crate::eternal_premodern_p3b_v1::statics::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // Winter Orb's untap step land (Premodern sideboard wave P3e).
     if let Some(decision) = crate::eternal_premodern_p3e_v1::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // Phyrexian Processor's life payment (Premodern sideboard wave P3f).
     if let Some(decision) = crate::eternal_premodern_p3f_v1::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // Alpine Moon's land name (Legacy sideboard wave S1g).
     if let Some(decision) = crate::eternal_sideboard_s1g_v1::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::Other, decision));
     }
     // Multiversal Passage's basic land type (Vintage Cube wave C2a).
     if let Some(decision) = crate::eternal_cube_c2a_v1::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::MultiversalPassageType, decision));
     }
     // Vivi Ornitier's dynamic mana combination choice (Vintage Cube wave C7b).
     if let Some(decision) = crate::eternal_cube_c7b_v1::entry_choice_decision(state) {
-        return Some(decision);
+        return Some((I::ViviOrnitier, decision));
     }
     // Phantasmal Image and Superior Spider-Man as-enters copies (Vintage Cube
     // wave C8b).
     if let Some(decision) = crate::eternal_cube_c8b_v1::entry_choice_decision(state) {
-        return Some(decision);
+        let issuer = match crate::eternal_cube_c8b_v1::entry_copy_choice_v1(state) {
+            Some((true, _)) => I::PhantasmalImageCopy,
+            Some((false, _)) => I::SuperiorSpiderManCopy,
+            None => I::Other,
+        };
+        return Some((issuer, decision));
     }
     let cavern = cavern_needing_type(state)?;
     let player = state.objects.get(cavern).controller;
-    Some(crate::engine::Decision::ChooseEffectOption {
-        player,
-        source: cavern,
-        option_count: u16::try_from(cavern_type_options(state, player).len()).unwrap_or(u16::MAX),
-    })
+    Some((
+        I::Other,
+        crate::engine::Decision::ChooseEffectOption {
+            player,
+            source: cavern,
+            option_count: u16::try_from(cavern_type_options(state, player).len())
+                .unwrap_or(u16::MAX),
+        },
+    ))
 }
 
 fn cavern_needing_type(state: &GameState) -> Option<ObjectId> {

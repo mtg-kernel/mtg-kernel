@@ -2969,6 +2969,7 @@ fn retention_run_config_v1(
     ];
     NativeExpandedTrainingRunV1 {
         card_semantics: None,
+        trajectory_archive: Default::default(),
         schema: "mtg-kernel-native-expanded-training-run/v1".into(),
         initial_source,
         opponents: vec![],

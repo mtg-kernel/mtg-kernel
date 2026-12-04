@@ -354,19 +354,30 @@ class RustParityTests(unittest.TestCase):
     the checked-in golden fixture follows the contract freeze."""
 
     def test_rust_cases_match_bit_for_bit(self):
-        import os
-        path = os.environ.get("MTG_KERNEL_FLAT_V9_PARITY_OUT")
-        if not path:
-            self.skipTest("MTG_KERNEL_FLAT_V9_PARITY_OUT is not set")
+        from flat_v9_exports import export_path
+
+        path = export_path("MTG_KERNEL_FLAT_V9_PARITY_OUT")
         fixture = json.loads(Path(path).read_text())
         self.assertEqual(fixture["schema"], "flat-policy-v9-parity-cases-1")
+        seats = ("p0", "p1")
+        keys = []
+        for case in fixture["cases"]:
+            observation = case["observation"]
+            actor = observation["acting_player"]
+            self.assertIn(actor, seats)
+            opponent = observation["projection"]["battlefield"][1 - seats.index(actor)]
+            # The exported card names are elided. Lotus Petal is the only
+            # artifact on the opponent's battlefield in charge_fixture_v1.
+            artifacts = [card for card in opponent if card["characteristics"]["type_flags"]["artifact"]]
+            self.assertEqual(len(artifacts), 1, f"{actor}: expected one Lotus Petal")
+            keys.append((actor, artifacts[0]["counters"].get("charge", 0)))
+        self.assertCountEqual(keys, [(seat, charge) for seat in seats for charge in (0, 3)])
         self.assert_rust_matches(fixture)
 
     def test_cube_rust_cases_match_bit_for_bit(self):
-        import os
-        path = os.environ.get("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT")
-        if not path:
-            self.skipTest("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT is not set")
+        from flat_v9_exports import export_path
+
+        path = export_path("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT")
         fixture = json.loads(Path(path).read_text())
         self.assertEqual(fixture["schema"], "flat-policy-v9-cube-parity-cases-1")
         self.assertEqual([case["label"] for case in fixture["cases"]],
@@ -378,9 +389,15 @@ class RustParityTests(unittest.TestCase):
         self.assert_rust_matches(fixture)
 
     def assert_rust_matches(self, fixture):
+        from test_features_v10 import TENSORS
+
         self.assertEqual(fixture["feature_contract_digest"], v12.feature_contract_fingerprint())
         self.assertTrue(fixture["cases"])
         for index, case in enumerate(fixture["cases"]):
+            # Every tensor and the pairing, never only the names a case
+            # supplies (round 7 pre-review, finding 3).
+            self.assertEqual(sorted(case["tensor"]), sorted((*TENSORS, "pairing_node_indices")),
+                             f"case {index}: the exported tensors")
             encoded = v12.encode_decision(case["observation"], case["legal_actions"])
             for name, expected in case["tensor"].items():
                 actual = getattr(encoded, name)

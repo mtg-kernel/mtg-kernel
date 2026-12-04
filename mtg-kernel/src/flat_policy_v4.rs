@@ -55,6 +55,17 @@ pub struct FlatScoringExtensionsV4 {
     /// the CubeV1 action rows `native_flat_tensorizer_v2::ActionRowsV3`
     /// names; false for every frozen mode, which keeps refusing them.
     pub cube_flat_action_v1: bool,
+    /// The decision was encoded inside the FlatV9 action-coverage scope
+    /// (`flat_policy_v6::v9_scope_v1`, design v8 B2) of a CubeV1 session.
+    /// The native tensorizer admits the FlatV9 Cube rows (legend and
+    /// stack-item targets) only when it is set, so FlatV4, V7 and V8 scoring
+    /// of the same Cube session keeps refusing them.
+    pub cube_flat_action_v9: bool,
+    /// FlatV9 stack-item targets (design v8 B20): the appended detached
+    /// rows of departed or divergent captured sources, group
+    /// HistoricalStackTarget. Each is also in `appended_object_indices`.
+    /// Empty unless `cube_flat_action_v9`.
+    pub cube_v9_stack_target_rows: Vec<u32>,
 }
 
 /// Public London facts at a pregame decision, actor-relative `[self,
@@ -133,10 +144,20 @@ impl FastActorSessionV1 {
                     actor,
                 )
                 .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
-            let frozen_v7 = crate::policy_observation_v7::policy_observation_extensions_v7(
-                self.game_state(),
-                actor,
-            )
+            // Inside the FlatV9 scope the Cube builders accept a life-payment
+            // Ward, so the frozen rows are compared with that flag set too
+            // (design v8 B7); outside it the frozen builder keeps refusing.
+            let frozen_v7 = if crate::flat_policy_v6::in_v9_scope_v1() {
+                crate::policy_observation_v7::policy_observation_extensions_v7_accepting_life_ward(
+                    self.game_state(),
+                    actor,
+                )
+            } else {
+                crate::policy_observation_v7::policy_observation_extensions_v7(
+                    self.game_state(),
+                    actor,
+                )
+            }
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
             // The common builder is golden-bound. Prove its frozen rows are
             // exactly the separately produced Cube rows before consuming them.
@@ -159,6 +180,8 @@ impl FastActorSessionV1 {
             .flat_london_pregame_v7()
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
         decision.extensions.cube_flat_action_v1 = self.is_cube_v1();
+        decision.extensions.cube_flat_action_v9 =
+            self.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1();
         Ok(decision)
     }
 }

@@ -220,24 +220,14 @@ pub(crate) struct PolicyObservationStorageV8 {
     pub extensions: PolicyObservationExtensionsV8,
 }
 
-pub(crate) fn observation_storage_v8(
+/// The life-payment Ward records of `state`: the pending payment at the
+/// payer's own `CounterUnlessPaysLife` Boolean, and every queued life Ward
+/// trigger on the stack, bound to its validated targeter
+/// (`effect::validated_life_ward_observation_targeter`). Shared by the V8
+/// observation and the FlatV9 extension (`flat_policy_v6.rs`, design v8 B8).
+pub(crate) fn life_ward_payments_v8(
     state: &GameState,
-    actor: PlayerId,
-    base: crate::rl::PolicyObservationStorageV6,
-) -> Result<PolicyObservationStorageV8> {
-    // Discover identities from the projection, never from hidden objects.
-    let mut sources = projected_card_sources(&base);
-    let v7 = crate::policy_observation_v7::policy_observation_extensions_v7_from_v6(
-        state,
-        actor,
-        base.extensions.clone(),
-    )?;
-    sources.extend(
-        v7.historical_public_sources
-            .iter()
-            .map(|row| row.source.clone()),
-    );
-    let ward_life_card_traits = life_ward_card_traits(state, sources)?;
+) -> Result<(Option<WardLifePaymentV8>, Vec<QueuedWardLifePaymentV8>)> {
     let payment = |trigger: &StackItem| -> Result<Option<WardLifePaymentV8>> {
         crate::effect::validated_life_ward_observation_targeter(state, trigger)
             .map_err(RlContractError)?
@@ -290,6 +280,28 @@ pub(crate) fn observation_storage_v8(
                 })?);
         }
     }
+    Ok((pending_ward_life_payment, queued_ward_life_payments))
+}
+
+pub(crate) fn observation_storage_v8(
+    state: &GameState,
+    actor: PlayerId,
+    base: crate::rl::PolicyObservationStorageV6,
+) -> Result<PolicyObservationStorageV8> {
+    // Discover identities from the projection, never from hidden objects.
+    let mut sources = projected_card_sources(&base);
+    let v7 = crate::policy_observation_v7::policy_observation_extensions_v7_from_v6(
+        state,
+        actor,
+        base.extensions.clone(),
+    )?;
+    sources.extend(
+        v7.historical_public_sources
+            .iter()
+            .map(|row| row.source.clone()),
+    );
+    let ward_life_card_traits = life_ward_card_traits(state, sources)?;
+    let (pending_ward_life_payment, queued_ward_life_payments) = life_ward_payments_v8(state)?;
     Ok(PolicyObservationStorageV8 {
         base,
         extensions: PolicyObservationExtensionsV8 {

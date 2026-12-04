@@ -17,7 +17,10 @@
 //! so Windows guarantees synced file data and an atomic no-replace namespace
 //! operation during execution, but not survival of that directory entry across
 //! sudden power loss. The same namespace-durability limitation applies on other
-//! non-Unix targets.
+//! non-Unix targets. A caller whose later step depends on a directory entry
+//! (a deletion that must not outlive the receipt naming it) calls
+//! [`sync_directory_namespace_v1`] first, which flushes a directory handle on
+//! Windows and admits only NTFS and ReFS on a local fixed volume there.
 //!
 //! All operations are path based. Parent and file identities are revalidated at
 //! every material boundary on Windows and Unix, and symlink/reparse ancestors
@@ -260,6 +263,177 @@ mod windows_identity_v1 {
             information_size: u32,
         ) -> i32;
         fn CloseHandle(object: HandleV1) -> i32;
+        fn FlushFileBuffers(file: HandleV1) -> i32;
+        fn GetVolumeInformationByHandleW(
+            file: HandleV1,
+            volume_name: *mut u16,
+            volume_name_size: u32,
+            volume_serial_number: *mut u32,
+            maximum_component_length: *mut u32,
+            file_system_flags: *mut u32,
+            file_system_name: *mut u16,
+            file_system_name_size: u32,
+        ) -> i32;
+        fn GetVolumePathNameW(
+            file_name: *const u16,
+            volume_path_name: *mut u16,
+            buffer_length: u32,
+        ) -> i32;
+        fn GetDriveTypeW(root_path_name: *const u16) -> u32;
+    }
+
+    const GENERIC_WRITE_V1: u32 = 0x4000_0000;
+
+    /// The drive type (`GetDriveTypeW`) of the volume holding the
+    /// NUL-terminated path `wide`, read at the volume's mount point.
+    fn drive_type_v1(wide: &[u16]) -> Result<u32, DurablePublicationErrorV1> {
+        let mut root = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated; `root` is writable for its stated
+        // length in u16 units.
+        let success =
+            unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+        if success == 0 {
+            return Err(DurablePublicationErrorV1::with_io(
+                DurablePublicationErrorKindV1::UnsupportedPlatform,
+                "cannot read the directory's volume mount point",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let length = root
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(root.len());
+        root.truncate(length);
+        // A drive-letter mount point is queried without its `\\?\` prefix.
+        let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+        if root.starts_with(&verbatim) && root.get(verbatim.len() + 1) == Some(&u16::from(b':')) {
+            root.drain(..verbatim.len());
+        }
+        root.push(0);
+        // SAFETY: `root` is a NUL-terminated mount point path.
+        Ok(unsafe { GetDriveTypeW(root.as_ptr()) })
+    }
+
+    /// Closes a live handle once, when the flush below returns.
+    struct OwnedHandleV1(HandleV1);
+
+    impl Drop for OwnedHandleV1 {
+        fn drop(&mut self) {
+            // SAFETY: the handle was returned live by CreateFileW and is
+            // closed exactly once, here. A failed close cannot be reported
+            // from drop; the flush result was already decided.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// The filesystem name of the volume `handle` lies on ("NTFS", "ReFS").
+    fn file_system_name_v1(handle: HandleV1) -> Result<String, DurablePublicationErrorV1> {
+        let mut name = [0u16; 64];
+        // SAFETY: `handle` is live; the name buffer is writable for its stated
+        // length in u16 units and every other out pointer is null, which the
+        // documented ABI admits for unwanted values.
+        let success = unsafe {
+            GetVolumeInformationByHandleW(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if success == 0 {
+            return Err(DurablePublicationErrorV1::with_io(
+                DurablePublicationErrorKindV1::UnsupportedPlatform,
+                "cannot read the directory's filesystem name",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let length = name
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(name.len());
+        Ok(String::from_utf16_lossy(&name[..length]))
+    }
+
+    /// Flushes the directory at `path`, which must still be `expected`,
+    /// through a handle opened for writing with backup semantics (the only
+    /// way to open a directory handle). Refuses a filesystem other than NTFS
+    /// or ReFS before flushing (`super::journaled_file_system_v1`).
+    pub(super) fn flush_directory_v1(
+        path: &Path,
+        expected: ObjectIdentityV1,
+    ) -> Result<(), DurablePublicationErrorV1> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(DurablePublicationErrorV1::new(
+                DurablePublicationErrorKindV1::UnsupportedPlatform,
+                "Windows path contains an embedded NUL",
+            ));
+        }
+        wide.push(0);
+        // SAFETY: `wide` is NUL-terminated and all remaining pointers are null
+        // or Windows constants with the documented CreateFileW ABI.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE_V1,
+                FILE_SHARE_READ_V1 | FILE_SHARE_WRITE_V1 | FILE_SHARE_DELETE_V1,
+                std::ptr::null_mut(),
+                OPEN_EXISTING_V1,
+                FILE_FLAG_OPEN_REPARSE_POINT_V1 | FILE_FLAG_BACKUP_SEMANTICS_V1,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE_V1 {
+            return Err(DurablePublicationErrorV1::with_io(
+                DurablePublicationErrorKindV1::ParentNamespaceSync,
+                format!("cannot open directory {} for a flush", path.display()),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let handle = OwnedHandleV1(handle);
+        if from_handle_v1(handle.0)? != expected {
+            return Err(DurablePublicationErrorV1::new(
+                DurablePublicationErrorKindV1::ParentChanged,
+                "directory identity changed before its flush",
+            ));
+        }
+        let file_system = file_system_name_v1(handle.0)?;
+        if !super::journaled_file_system_v1(&file_system) {
+            return Err(DurablePublicationErrorV1::new(
+                DurablePublicationErrorKindV1::UnsupportedPlatform,
+                format!(
+                    "directory durability is established only on NTFS or ReFS; {} is on {file_system}",
+                    path.display()
+                ),
+            ));
+        }
+        let drive_type = drive_type_v1(&wide)?;
+        if !super::local_fixed_drive_type_v1(drive_type) {
+            return Err(DurablePublicationErrorV1::new(
+                DurablePublicationErrorKindV1::UnsupportedPlatform,
+                format!(
+                    "directory durability is established only on a local fixed volume; {} is on \
+                     drive type {drive_type}",
+                    path.display()
+                ),
+            ));
+        }
+        // SAFETY: `handle` is live and was opened with GENERIC_WRITE, which
+        // FlushFileBuffers requires.
+        if unsafe { FlushFileBuffers(handle.0) } == 0 {
+            return Err(DurablePublicationErrorV1::with_io(
+                DurablePublicationErrorKindV1::ParentNamespaceSync,
+                format!("cannot flush directory {}", path.display()),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
     }
 
     fn from_handle_v1(handle: HandleV1) -> Result<ObjectIdentityV1, DurablePublicationErrorV1> {
@@ -1012,6 +1186,69 @@ pub(crate) fn sync_parent_namespace_v1(
     // See the module-level platform guarantee. Revalidation still closes the
     // observable identity boundary even though std cannot flush this namespace.
     revalidate_parent_v1(parent)
+}
+
+/// The Windows filesystems whose directory entries a directory flush makes
+/// durable: NTFS and ReFS log every namespace change (create, link, delete)
+/// in a write-ahead metadata journal that a flush commits and that recovery
+/// replays in order. Any other filesystem (FAT32, exFAT, network
+/// redirectors) is refused by [`sync_directory_namespace_v1`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn journaled_file_system_v1(name: &str) -> bool {
+    matches!(name, "NTFS" | "ReFS")
+}
+
+/// The Windows drive types (`GetDriveTypeW`) on which a directory flush is
+/// trusted: a local fixed volume (DRIVE_FIXED, 3) only. Removable media,
+/// network redirectors, optical drives, RAM disks and unknown or missing
+/// roots are refused, whatever filesystem name they report.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn local_fixed_drive_type_v1(drive_type: u32) -> bool {
+    drive_type == 3
+}
+
+/// Makes the namespace of the existing directory `path` durable before a
+/// later operation that depends on it, such as a deletion that must never
+/// outlive the receipt naming it (the light trajectory archive's prune).
+///
+/// Unix: the directory's `sync_all` (fsync), after the parent chain is
+/// captured and revalidated. Windows: `FlushFileBuffers` on a handle to the
+/// captured directory opened for writing with backup semantics, after its
+/// identity is rechecked through that handle; only on NTFS or ReFS
+/// ([`journaled_file_system_v1`]) on a local fixed volume
+/// ([`local_fixed_drive_type_v1`]), and anything else is refused. Other
+/// targets are refused. A process-kill test exercises the call, not its
+/// guarantee: no test here establishes ordering across power loss.
+pub(crate) fn sync_directory_namespace_v1(
+    path: impl AsRef<Path>,
+) -> Result<(), DurablePublicationErrorV1> {
+    let parent = capture_existing_publication_parent_v1(path)?;
+    flush_directory_namespace_v1(&parent)
+}
+
+#[cfg(unix)]
+fn flush_directory_namespace_v1(
+    parent: &ValidatedPublicationParentV1,
+) -> Result<(), DurablePublicationErrorV1> {
+    sync_parent_namespace_v1(parent)
+}
+
+#[cfg(windows)]
+fn flush_directory_namespace_v1(
+    parent: &ValidatedPublicationParentV1,
+) -> Result<(), DurablePublicationErrorV1> {
+    revalidate_parent_v1(parent)?;
+    windows_identity_v1::flush_directory_v1(&parent.canonical_path, parent.identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn flush_directory_namespace_v1(
+    _parent: &ValidatedPublicationParentV1,
+) -> Result<(), DurablePublicationErrorV1> {
+    Err(DurablePublicationErrorV1::new(
+        DurablePublicationErrorKindV1::UnsupportedPlatform,
+        "directory namespace durability is unavailable on this platform",
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1945,6 +2182,44 @@ mod tests {
                 }
                 Err(error) => panic!("cannot create Windows test symlink: {error}"),
             }
+        }
+    }
+
+    /// The directory flush a dependent deletion waits for: it succeeds on an
+    /// ordinary directory of the test volume (NTFS or ReFS on a local fixed
+    /// volume on Windows, which it checks) and refuses a missing path or a
+    /// file, like parent capture. Only NTFS and ReFS on a local fixed volume
+    /// are admitted on Windows. A process test cannot show
+    /// survival across power loss; this exercises the call and its gates.
+    #[test]
+    fn a_directory_namespace_sync_flushes_a_captured_directory_and_refuses_others() {
+        let directory = TestDirectoryV1::new("directory-sync");
+        sync_directory_namespace_v1(directory.path()).unwrap();
+        let nested = directory.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("entry"), b"named").unwrap();
+        sync_directory_namespace_v1(&nested).unwrap();
+        assert_eq!(
+            sync_directory_namespace_v1(directory.path().join("missing"))
+                .unwrap_err()
+                .kind(),
+            DurablePublicationErrorKindV1::InvalidParent
+        );
+        assert_eq!(
+            sync_directory_namespace_v1(nested.join("entry"))
+                .unwrap_err()
+                .kind(),
+            DurablePublicationErrorKindV1::InvalidParent
+        );
+        assert!(local_fixed_drive_type_v1(3));
+        // Unknown, no root, removable, remote, optical and RAM disk.
+        for refused in [0, 1, 2, 4, 5, 6] {
+            assert!(!local_fixed_drive_type_v1(refused), "{refused}");
+        }
+        assert!(journaled_file_system_v1("NTFS"));
+        assert!(journaled_file_system_v1("ReFS"));
+        for refused in ["FAT32", "exFAT", "FAT", "ntfs", "", "NTFS "] {
+            assert!(!journaled_file_system_v1(refused), "{refused:?}");
         }
     }
 

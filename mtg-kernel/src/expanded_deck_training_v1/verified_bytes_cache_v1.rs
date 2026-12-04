@@ -48,6 +48,15 @@
 //! again. The other process-cache comparisons (`holds_bytes_v1`) and durable
 //! publication follow the same switch. The mode only ever turns on, never off.
 //!
+//! Strict reads (`strict_reads_v1`) suspend the resident shortcuts while a
+//! guard is held: no reader takes held bytes for a file it has not read, so
+//! every pinned read in the process reads the whole file and checks it (by
+//! hashing, or by a full comparison with bytes hashed against the same pin).
+//! The archive audits (`trajectory_archive_v1`) hold one for their whole run,
+//! so an audit in a process that trained with resident reads still checks
+//! the bytes on disk. Readers meanwhile only take longer; the resident mode
+//! itself, and so run admission, is unchanged.
+//!
 //! Each cache counts its lookups, hits, misses by reason, digests, records,
 //! copies, evictions and resident serves (`VerifiedBytesStatsV1`), for the
 //! diagnostics file (`opponent_cache_diagnostics_v1`); no count is read by
@@ -59,7 +68,7 @@ use super::opponent_cache_diagnostics_v1::{
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -159,6 +168,9 @@ pub(crate) struct VerifiedBytesCacheV1 {
     held: Mutex<HeldV1>,
     /// Resident reads (module docs): set once by a run, never cleared.
     resident: AtomicBool,
+    /// Strict-read guards held (`strict_reads_v1`); while any is, no
+    /// resident shortcut is taken.
+    strict: AtomicUsize,
     /// Runs admitted to this cache (`enter_run_v1`); the lock also orders
     /// every change of `resident`.
     runs: Mutex<RunCountsV1>,
@@ -183,6 +195,17 @@ enum RunReadsKindV1 {
     Reread,
     ResidentPending,
     Resident,
+}
+
+/// A strict-read guard (`VerifiedBytesCacheV1::strict_reads_v1`).
+pub(crate) struct StrictReadsV1<'a> {
+    cache: &'a VerifiedBytesCacheV1,
+}
+
+impl Drop for StrictReadsV1<'_> {
+    fn drop(&mut self) {
+        self.cache.strict.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A run's admission to a cache (`enter_run_v1`), held until the run
@@ -236,6 +259,7 @@ impl VerifiedBytesCacheV1 {
             entry_limit,
             held: Mutex::new(HeldV1::default()),
             resident: AtomicBool::new(false),
+            strict: AtomicUsize::new(0),
             runs: Mutex::new(RunCountsV1::default()),
             stats: VerifiedBytesStatsV1::default(),
             #[cfg(test)]
@@ -420,6 +444,19 @@ impl VerifiedBytesCacheV1 {
         self.resident.load(Ordering::SeqCst)
     }
 
+    /// Whether a reader may take a resident shortcut now: resident reads are
+    /// on and no strict-read guard is held (`strict_reads_v1`).
+    pub(crate) fn serves_resident_v1(&self) -> bool {
+        self.resident_v1() && self.strict.load(Ordering::SeqCst) == 0
+    }
+
+    /// Suspends every resident shortcut of this cache until the returned
+    /// guard drops (module docs): each pinned read then reads its whole file.
+    pub(crate) fn strict_reads_v1(&self) -> StrictReadsV1<'_> {
+        self.strict.fetch_add(1, Ordering::SeqCst);
+        StrictReadsV1 { cache: self }
+    }
+
     /// Admits a run to this cache for the life of the returned guard, before
     /// the run's first pinned read. Resident reads belong to the cache, which
     /// a process shares, and never turn off, so one cache does not serve both
@@ -463,14 +500,15 @@ impl VerifiedBytesCacheV1 {
     /// With resident reads on, the bytes held for `path` and `sha256` when
     /// they are exactly `file_length` long: a reader that has checked the
     /// file's metadata returns them instead of reading the file. `None`
-    /// (mode off, nothing held, a different length) means read as before.
+    /// (mode off, strict reads held, nothing held, a different length) means
+    /// read as before.
     pub(crate) fn resident_bytes_v1(
         &self,
         path: &Path,
         sha256: &str,
         file_length: u64,
     ) -> Option<Arc<Vec<u8>>> {
-        if !self.resident_v1() {
+        if !self.serves_resident_v1() {
             return None;
         }
         let served = self
