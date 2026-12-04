@@ -1020,10 +1020,20 @@ impl FastActorSessionV1 {
         &self,
         expected: FastActorDecisionV1,
     ) -> Result<&FlatActionDecisionCacheV2, FlatActionDecisionSliceErrorV1> {
-        let current = self
+        let live = self
             .current
             .as_ref()
             .ok_or(FlatActionDecisionSliceErrorV1::NoCurrentDecision)?;
+        // As the V4 slice does (design v8 B3): outside the V9 scope a CubeV1
+        // decision whose live list is exactly what B5 stores is checked with
+        // the candidates base stored. B5 may store the V9-compatible order
+        // (a search under the search tie rule, a legend menu), which these
+        // checks would otherwise refuse earlier and differently than base
+        // did. Any other live list is checked as it is.
+        let frozen = (self.is_cube_v1() && !crate::flat_policy_v6::in_v9_scope_v1())
+            .then(|| frozen_prepared_current_v1(self, live))
+            .flatten();
+        let current = frozen.as_ref().unwrap_or(live);
         flat_validate_expected_decision_v1(self, current, expected).inspect_err(|error| {
             capture_action_error_v3(self, current, "expected_decision_binding", error, None);
         })?;
@@ -1037,7 +1047,7 @@ impl FastActorSessionV1 {
             capture_action_error_v3(self, current, "stored_prepare_error", &error, None);
             return Err(error);
         }
-        let cache = current
+        let cache = live
             .flat_action_cache_v2
             .as_ref()
             .ok_or(FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
