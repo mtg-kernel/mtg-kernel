@@ -508,10 +508,18 @@ fn legacy_brainstorm_offer_stops_before_recording_draw_attempt() {
     });
     answer_jace_choice(&mut state, false);
 
-    let ((below, _), (crossed, stopped)) =
-        around_receipt(&state, resume_owned_pending_effect, |event| {
-            matches!(event, CommittedEvent::ResolutionDrawChoiceOfferedV1 { .. })
-        });
+    let ((below, _), (crossed, (stopped, writes))) = around_receipt(
+        &state,
+        |state| {
+            late_writes_v1::take();
+            let stopped = resume_owned_pending_effect(state);
+            (stopped, late_writes_v1::take())
+        },
+        |event| matches!(event, CommittedEvent::ResolutionDrawChoiceOfferedV1 { .. }),
+    );
+    // The draw attempt's history scans do not run after the offer crossed
+    // (a42db810a returns the offer push's crossing).
+    assert!(!writes.contains(&"staged draw attempt scan"), "{writes:?}");
     let attempted = |state: &GameState| {
         state.engine.event_history.iter().any(|event| {
             matches!(event,
