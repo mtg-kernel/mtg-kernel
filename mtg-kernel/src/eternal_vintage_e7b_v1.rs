@@ -2804,7 +2804,8 @@ pub(crate) fn prepare(state: &mut GameState, creature: ObjectId) {
     let e7b = e7b_state(state);
     e7b.prepared.push((link, copy));
     e7b.prepare_copies.push(copy);
-    maintain_prepared(state);
+    // A crossing stays latched for the caller, which settles it.
+    let _crossed = maintain_prepared(state);
 }
 
 /// A cast of a prepare spell's copy: its creature stops being prepared.
