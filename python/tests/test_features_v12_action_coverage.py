@@ -105,11 +105,8 @@ RUN_FAMILIES = {
         "cr-ir-dack-chain-gingerbrute-token-decline", "cr-ir-dack-oculus-pay", "cr-ir-chain-plain",
         "cr-ir-outstanding-old-controller",
     ),
-    "C/R family P": ("cr-p-shelldock-taken", "cr-p-memory-jar", "cr-p-scarlett"),
+    "C/R family P": ("cr-p-shelldock-taken", "cr-p-memory-jar", "cr-p-scarlett", "cr-damage-range-multi-blocker"),
 }
-# Ruling B-F: no Cube session enables foundations combat, so the damage
-# range is unreachable in M3. Its rows stay refused by the reference.
-UNREACHABLE = ("p-damage-range",)
 # The base successes on which the reference keeps V7's refusal of a pending
 # effect beside waiting pending triggers (features_v7.py:2717). B26 requires
 # V12's validator copy to equal V7's apart from exceptions (a)-(f), so it
@@ -356,9 +353,6 @@ class ActionCoverageParityTests(unittest.TestCase):
             result = outcome(case, detail_differences=pinned)
             if result != "matches":
                 print(f"{label}: {result}")
-            name = label.rsplit("-", 1)[0]
-            if name in UNREACHABLE:
-                continue
             if pinned:
                 self.assertEqual(case.get("admitted"), False, label)
                 self.assertTrue(explained_base_difference(case, result), (label, result))

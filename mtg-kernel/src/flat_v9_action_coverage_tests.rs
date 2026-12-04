@@ -2367,6 +2367,95 @@ fn damage_range_v1(actor: PlayerId) -> FastActorSessionV1 {
     FastActorSessionV1::from_cube_v1_fixture_state(state)
 }
 
+/// The production Cube reset enables Foundations combat. An attacking Myr
+/// Enforcer blocked by two creatures chooses how to divide its four damage.
+fn damage_range_multi_blocker_v1(actor: PlayerId) -> RunV1 {
+    let mut state = cube_ready_v1(actor);
+    let attacker = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    for _ in 0..2 {
+        put(
+            &mut state,
+            actor.opponent(),
+            "Myr Enforcer",
+            Zone::Battlefield,
+        );
+    }
+    let mut run = RunV1::cube(
+        label_v1("cr-damage-range-multi-blocker", actor),
+        actor,
+        state,
+    );
+    run.pass_until("declare the attacker", |menu| {
+        matches!(
+            menu.first(),
+            Some(ActionSemanticV1::ChooseAttackerInclusion { .. })
+        )
+    });
+    run.take("include the attacker", |row| {
+        matches!(
+            row,
+            ActionSemanticV1::ChooseAttackerInclusion { include: true, .. }
+        )
+    });
+    run.pass_until("declare the blockers", |menu| {
+        matches!(
+            menu.first(),
+            Some(ActionSemanticV1::ChooseBlockerInclusion { .. })
+        )
+    });
+    for _ in 0..2 {
+        run.take("include a blocker", |row| {
+            matches!(
+                row,
+                ActionSemanticV1::ChooseBlockerInclusion { include: true, .. }
+            )
+        });
+    }
+    run.pass_until("assign combat damage", |menu| {
+        matches!(
+            menu.first(),
+            Some(ActionSemanticV1::ChooseCombatDamageRange {
+                actor: chooser,
+                source,
+                recipient: TargetRefV1::Object { .. },
+                minimum: 0,
+                maximum: 4,
+                split_at: 2,
+                ..
+            }) if *chooser == PlayerSeatV1::from(actor) && source.arena_id == attacker.0
+        )
+    });
+    assert!(
+        matches!(
+            run.state().engine.combat.blocked_by.as_slice(),
+            [(source, blockers)] if *source == attacker && blockers.len() == 2
+        ),
+        "{}",
+        run.text()
+    );
+    run.take("choose the upper half", |row| {
+        matches!(
+            row,
+            ActionSemanticV1::ChooseCombatDamageRange {
+                upper_half: true,
+                ..
+            }
+        )
+    });
+    run.expect("the narrowed damage range", |menu| {
+        matches!(
+            menu.first(),
+            Some(ActionSemanticV1::ChooseCombatDamageRange {
+                minimum: 3,
+                maximum: 4,
+                split_at: 3,
+                ..
+            })
+        )
+    });
+    run
+}
+
 /// `actor` casts Force of Will for its alternative cost over their own
 /// Lightning Bolt: the exile-from-hand cost menu.
 fn force_of_will_v1(actor: PlayerId) -> FastActorSessionV1 {
@@ -2847,6 +2936,12 @@ fn flat_v9_coverage_p_damage_range_encodes() {
 }
 
 #[test]
+fn flat_v9_coverage_p_damage_range_on_the_production_reset_encodes() {
+    let runs = SEATS.map(damage_range_multi_blocker_v1);
+    assert_admitted_v1(&runs, &[]);
+}
+
+#[test]
 fn flat_v9_coverage_p_force_of_will_pitch_encodes() {
     for actor in SEATS {
         assert_encodes_v1(
@@ -2976,6 +3071,7 @@ fn coverage_cases_v1() {
             tidebinder_with_hidden_trigger_v1(actor, false),
             menace_blocks_v1(actor, true),
             menace_blocks_v1(actor, false),
+            damage_range_multi_blocker_v1(actor),
             tidebinder_fetchland_v1(actor),
             tinker_mox_diamond_without_lands_v1(actor),
             tidebinder_hidden_source_menu_v1(actor),

@@ -148,8 +148,8 @@ ACTION_COVERAGE_CONTRACT = {
         "L": "choose_legend_permanent rows and member edges, members in public battlefield order",
         "S": "choose_target with target kind 3, StackTarget edges, captured-identity rows, rule H",
         "W": "life Ward subroles 38 and 39 with the typed successor's layout and order",
-        "P": "attack target, exile-from-hand cost, single option, Doomsday selection, forced menace "
-             "inclusions, staged trigger order, pending-trigger history records and face-down grants",
+        "P": "attack target, damage range, exile-from-hand cost, single option, Doomsday selection, "
+             "forced menace inclusions, staged trigger order, pending-trigger history records and face-down grants",
         "C": "a physical Phyrexian Metamorph's noncast copy and option menus, bound to the checkpoint's "
              "choice; option rows carry the copied donor",
         "R1": "a departed hideaway link dropped on the exact exported pair",
@@ -198,6 +198,10 @@ ACTION_COVERAGE_ENCODING = {
                       "trigger index, extra payer (3) and life / 32",
     "pending_trigger_rows": "one unlinked pending-context row per record at stack length + 1 + position, its "
                             "subrole-35 edge before the generic Ward edges",
+    "damage_range_row": "choose_effect_boolean uses the recipient's target columns. The Source reference is "
+                        "followed by TargetObject for an object recipient. The number, minimum, maximum and "
+                        "value columns carry split_at, minimum, maximum and upper_half. The hash uses "
+                        "choose_combat_damage_range with recipient, split_at and upper_half",
     "copy_option_row": "choose_effect_option; Source then one Card reference to the copied donor; canonical "
                        "copy_of",
     "copy_entry_library": "a Tinker entrant the chooser does not know is its one-card decision-local library",
@@ -775,6 +779,7 @@ def _encode_unstaged_nodes(observation: dict[str, Any], legal_actions: list[dict
 
 LEGEND_ACTION_KIND = "choose_legend_permanent"
 ATTACK_TARGET_ACTION_KIND = "choose_attack_target"
+DAMAGE_RANGE_ACTION_KIND = "choose_combat_damage_range"
 EXILE_FROM_HAND_COST_KIND = "ExileFromHandV1"
 SUBROLE_WARD_LIFE_PENDING = 38
 SUBROLE_WARD_LIFE_QUEUED = 39
@@ -1479,6 +1484,18 @@ def _without_pending_trigger_records(base: dict[str, Any]) -> dict[str, Any]:
 # -- Action rows (B11, B30) ------------------------------------------------------
 
 
+_DAMAGE_RANGE_SEMANTIC = frozen_v4.ObjectSpec({
+    "action_kind": frozen_v4.E([DAMAGE_RANGE_ACTION_KIND]),
+    "actor": frozen_v4.Seat(),
+    "source": frozen_v4.CARD_STABLE_REF,
+    "recipient": frozen_v4.TARGET_REF,
+    "minimum": frozen_v4.I(frozen_v4.MODEL_INPUT, maximum=frozen_v4.I32_MAX),
+    "maximum": frozen_v4.I(frozen_v4.MODEL_INPUT, maximum=frozen_v4.I32_MAX),
+    "split_at": frozen_v4.I(frozen_v4.MODEL_INPUT, maximum=frozen_v4.I32_MAX),
+    "upper_half": frozen_v4.B(frozen_v4.MODEL_INPUT),
+})
+
+
 def _action_columns(semantic: dict[str, Any], actor: str) -> list[float]:
     """The explicit columns of features_v7.py's ``_action_features`` for a
     semantic, without its classification; the caller appends the hash."""
@@ -1586,6 +1603,30 @@ def _attack_target_row(action: dict[str, Any], actor: str,
     return _hashed_row(_action_columns(pseudo, actor), canonical), rows, tokens, nodes
 
 
+def _damage_range_row(action: dict[str, Any], actor: str,
+                      registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """B30: ChooseEffectBoolean with the recipient's target columns, the
+    split and bounds, and Source followed by an object recipient's reference."""
+    semantic = action["semantic"]
+    recipient = semantic["recipient"]
+    pseudo = {"action_kind": "choose_effect_boolean", "actor": semantic["actor"], "source": semantic["source"],
+              "target": recipient, "number": semantic["split_at"], "minimum": semantic["minimum"],
+              "maximum": semantic["maximum"], "value": semantic["upper_half"]}
+    canonical = frozen_v4._canonical_model_value(
+        semantic, _DAMAGE_RANGE_SEMANTIC, ("legal_action", "semantic"), frozen_v4._CanonicalContext(actor),
+    )
+    references = [("source", semantic["source"])]
+    if recipient["target_kind"] == "object":
+        references.append(("target_object", recipient["object"]))
+    rows, tokens, nodes = [], [], []
+    for role, ref in references:
+        row, token = frozen_v4._action_ref_row(role, 0, ref, actor, 0)
+        rows.append(row)
+        tokens.append(token)
+        nodes.append(registry.resolve(ref))
+    return _hashed_row(_action_columns(pseudo, actor), canonical), rows, tokens, nodes
+
+
 def _exile_from_hand_row(action: dict[str, Any], actor: str,
                          registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
     """Rust's Cube pitch-cost row (B30): the frozen cost slots all zero and
@@ -1635,6 +1676,8 @@ def _row_kind(action: dict[str, Any]) -> str:
         return "stack_target"
     if kind == ATTACK_TARGET_ACTION_KIND:
         return "attack_target"
+    if kind == DAMAGE_RANGE_ACTION_KIND:
+        return "damage_range"
     if kind == "choose_cost_target" and semantic.get("cost_kind") == EXILE_FROM_HAND_COST_KIND:
         return "exile_from_hand"
     if kind == "choose_effect_option" and semantic.get("option_count") == 1:
@@ -1677,6 +1720,11 @@ def _classify_action_v12(action: dict[str, Any], row_kind: str, actor: str) -> N
             _validate_card_ref(target["object"], path + ("target", "object"))
         if semantic["attacker"]["controller"] != semantic["actor"] or semantic["attacker"]["zone"] != "Battlefield":
             raise FeatureSchemaError("an attack target belongs to the actor's own attacker")
+    elif row_kind == "damage_range":
+        _DAMAGE_RANGE_SEMANTIC.validate(semantic, path)
+        minimum, maximum = semantic["minimum"], semantic["maximum"]
+        if minimum >= maximum or semantic["split_at"] != minimum + (maximum - minimum) // 2:
+            raise FeatureSchemaError("combat damage choice must bisect a range of at least two amounts")
     elif row_kind == "exile_from_hand":
         if (set(semantic) != {"action_kind", "actor", "source", "candidate", "cost_kind", "remaining"}
                 or semantic["actor"] not in frozen_v4.SEATS
@@ -1725,6 +1773,12 @@ def _validate_legal_actions_v12(actions: Any, actor: str) -> list[str]:
         kinds.append(row_kind)
     if "legend" in kinds and set(kinds) != {"legend"}:
         raise FeatureSchemaError("a legend menu holds only legend rows")
+    if "damage_range" in kinds:
+        if kinds != ["damage_range", "damage_range"]:
+            raise FeatureSchemaError("a combat damage menu offers two halves of one range")
+        lower, upper = (action["semantic"] for action in actions)
+        if lower["upper_half"] or upper != {**lower, "upper_half": True}:
+            raise FeatureSchemaError("combat damage choices must offer the lower half, then the upper half")
     return kinds
 
 
@@ -2030,6 +2084,8 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
             row, refs, tokens, nodes = _legend_row(action, actor, registry, admission, index)
         elif row_kind == "attack_target":
             row, refs, tokens, nodes = _attack_target_row(action, actor, registry)
+        elif row_kind == "damage_range":
+            row, refs, tokens, nodes = _damage_range_row(action, actor, registry)
         elif row_kind == "exile_from_hand":
             row, refs, tokens, nodes = _exile_from_hand_row(action, actor, registry)
         elif row_kind == "copy_option":
