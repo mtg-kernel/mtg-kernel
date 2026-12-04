@@ -9,7 +9,10 @@
 
 use super::*;
 use crate::policy_observation_v6::tests::put;
-use crate::step_bound_v1::receipt_tests_v1::around_receipt;
+use crate::step_bound_v1::{
+    receipt_tests_v1::{scoped_watch_move, MOVE_CHARGE},
+    STEP_BOUND_V1,
+};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -159,34 +162,28 @@ fn absorbing_metamorph_bombardment_loan_returns_the_stack_at_a_resumed_crossing(
         "{pick:?}"
     );
     assert!(state.stack.iter().any(|item| item == &activation));
-    // Picking the Equipment only records the selection; finishing it resumes
-    // the paused entry trigger.
-    step(&mut state, Action::ChooseEffectTarget(Target::Object(sash))).unwrap();
-    let finish = advance_until_decision(&mut state);
-    assert!(
-        matches!(
-            finish,
-            Decision::ChooseEffectTargets {
-                selected_count: 1,
-                ..
-            }
-        ),
-        "{finish:?}"
-    );
     let paused = state.clone();
 
-    // The search result is the resumed frame's first receipt.
-    let ((below, fit), (mut crossed, stopped)) = around_receipt(
-        &paused,
-        |state| step(state, Action::FinishEffectSelection),
-        |event| {
-            matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Library, to: Zone::Hand, .. }
-                if *object == sash)
-        },
-    );
-    fit.unwrap();
-    assert!(below.objects.get(sash).zone == Zone::Hand);
-    let _ = stopped;
+    // The search result, the Equipment's move to hand, is the resumed frame's
+    // first receipt. The pause holds a staged source, so only the step count
+    // of the budget changes.
+    let pick_at = |steps: u64| {
+        let mut state = paused.clone();
+        let mut budget = state.engine.event_history.step_budget_v1();
+        budget.steps = steps;
+        state.engine.event_history.set_step_budget_v1(budget);
+        let _watch = scoped_watch_move(sash, Zone::Library, Zone::Hand);
+        step(&mut state, Action::ChooseEffectTarget(Target::Object(sash))).unwrap();
+        let charge = MOVE_CHARGE.get().expect("the search moved the Equipment");
+        (state, charge)
+    };
+    let (_, (move_step, pilot_crossed)) = pick_at(0);
+    assert!(!pilot_crossed);
+    let (fit, charge) = pick_at(STEP_BOUND_V1 - move_step);
+    assert_eq!(charge, (STEP_BOUND_V1, false));
+    assert_eq!(fit.objects.get(sash).zone, Zone::Hand);
+    let (mut crossed, charge) = pick_at(STEP_BOUND_V1 + 1 - move_step);
+    assert_eq!(charge, (STEP_BOUND_V1 + 1, true));
     // The loaned row is returned before the crossing propagates: the public
     // stack is the one the resume started from, the paid activation included.
     assert_eq!(crossed.stack, paused.stack);
