@@ -50,6 +50,7 @@ use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItem, StackItemKind,
     Target, Zone,
 };
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
@@ -624,8 +625,13 @@ fn shuffle(state: &mut GameState, player: PlayerId) -> Result<(), String> {
 }
 
 /// Puts `card` onto the battlefield under `controller`'s control, tapped
-/// if `tapped`.
-fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: PlayerId, tapped: bool) {
+/// if `tapped`. A crossing in the move is returned: the caller stops.
+fn put_onto_battlefield(
+    state: &mut GameState,
+    card: ObjectId,
+    controller: PlayerId,
+    tapped: bool,
+) -> ChargeV1 {
     let proposed = ProposedEvent::zone_change_to_battlefield_under_controller(card, controller);
     let proposed = match proposed {
         ProposedEvent::ZoneChange(mut change) if tapped => {
@@ -634,7 +640,7 @@ fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: Playe
         }
         other => other,
     };
-    event::propose_and_commit(state, proposed);
+    event::try_propose_and_commit(state, proposed)
 }
 
 /// Destroys `object` through the engine's destroy leaf (indestructible and
@@ -1297,7 +1303,8 @@ pub(crate) fn execute(op: &E9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         E9aOpV1::PoxwalkersReturnV1 => {
             if let Some(card) = graveyard_ability_source(ctx, state) {
                 let owner = state.objects.get(card).owner;
-                put_onto_battlefield(state, card, owner, true);
+                // The return is the ability's last work.
+                put_onto_battlefield(state, card, owner, true).defer_crossing_v1();
             }
         }
         E9aOpV1::BridgeZombieV1 => {
@@ -1756,7 +1763,9 @@ pub(crate) fn finish_selection(
         }
         E9aChoiceV1::ZenithSearchV1 => {
             if let Some(card) = chosen {
-                put_onto_battlefield(state, card.object, player, false);
+                // A crossing at the move ends the search before the shuffle.
+                put_onto_battlefield(state, card.object, player, false)
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             shuffle(state, player)?;
             #[cfg(feature = "eternal-fixtures")]

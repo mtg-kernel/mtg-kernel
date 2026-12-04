@@ -17148,7 +17148,20 @@ fn can_turn_face_up(state: &GameState, player: PlayerId, id: ObjectId) -> bool {
         && card_def::CARD_DEFS[object.card_def as usize].name == "Flourishing Bloom-Kin"
         && can_pay_effect_mana(player, &[ManaColor::G], 4, state)
 }
+/// The turn-face-up special action. A crossing anywhere in it (its payment,
+/// the receipt, the hooks and the trigger collection) that names no source
+/// of its own names the permanent, as plot names the plotted card.
 fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result<(), String> {
+    crate::step_bound_v1::with_processing_source_v1(state, id, |state| {
+        turn_face_up_scoped(state, player, id)
+    })
+}
+
+fn turn_face_up_scoped(
+    state: &mut GameState,
+    player: PlayerId,
+    id: ObjectId,
+) -> Result<(), String> {
     let manifested_cost = if cfg!(feature = "eternal-fixtures") {
         crate::eternal_legacy_e7a_v1::turn_face_up_cost(state, id)
     } else {
@@ -17161,7 +17174,10 @@ fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result
         let plan = mana::can_pay_excluding_sources(&cost, 0, player, state, &[])
             .ok_or("turn-face-up cost is not payable")?;
         pay_plan(state, player, &plan);
-        if crate::step_bound_v1::crossed_v1(state).is_err() {
+        // The payment may be the crossing: nothing turns face up after it,
+        // and the halt names the permanent. The processing source alone is
+        // not enough: it ends with this call, before `step` settles.
+        if stop_crossed_at_v1(state, id) {
             return Ok(());
         }
     } else {
@@ -17171,8 +17187,12 @@ fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result
         match pay_effect_mana(player, &[ManaColor::G], 4, state) {
             Ok(true) => {}
             Ok(false) => return Err("turn-face-up cost is not payable".into()),
-            // As after the plan payment above: the crossing stays latched.
-            Err(_) => return Ok(()),
+            // As after the plan payment above (a Treasure's own activation
+            // may already have named itself: the first source stays).
+            Err(crossed) => {
+                crossed.settle_at(state, id);
+                return Ok(());
+            }
         }
     }
     let object = state.objects.get_mut(id);
@@ -38168,11 +38188,16 @@ fn finalize_owned_cast(
         || !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name))
         && cast_method != CastMethodV4::Bestow
     {
-        crate::eternal_e5a_v1::permissions::pay_citadel_life(
+        // A crossing in the life payment ends the cast's payment there: no
+        // finalized method, binding, targets or source contract is written.
+        if let Err(crossed) = crate::eternal_e5a_v1::permissions::pay_citadel_life(
             state,
             pending.spell,
             pending.controller,
-        );
+        ) {
+            crossed.settle_at(state, pending.spell);
+            return Ok(());
+        }
     }
 
     let mut paid_cost_objects = object_cost_chosen;
@@ -51979,6 +52004,10 @@ mod t17_r13_sweep_i1_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r13_sweep_i2_tests.rs"]
 mod t17_r13_sweep_i2_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r13_sweep_i3_tests.rs"]
+mod t17_r13_sweep_i3_tests;
 
 #[cfg(all(
     test,
