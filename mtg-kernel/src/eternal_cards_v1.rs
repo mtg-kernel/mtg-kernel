@@ -2599,7 +2599,7 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
-    if crossed_v1(state).is_err() {
+    if step_bound_v1::crossed_v1(state).is_err() {
         return Vec::new();
     }
     let mut triggers = legacy_delayed_triggers(state, events);
@@ -2628,7 +2628,7 @@ pub(crate) fn delayed_triggers(
         state, events,
     ));
     let e9b = crate::eternal_e9b_v1::delayed_triggers(state, events);
-    if crossed_v1(state).is_err() {
+    if step_bound_v1::crossed_v1(state).is_err() {
         return Vec::new();
     }
     #[cfg(test)]
@@ -2643,7 +2643,7 @@ pub(crate) fn delayed_triggers(
     // Queues into wave P1a's queue, which is drained below.
     crate::eternal_premodern_p2c_v1::delayed_triggers(state, events);
     let p1b = crate::eternal_premodern_p1b_v1::delayed_triggers(state, events);
-    if crossed_v1(state).is_err() {
+    if step_bound_v1::crossed_v1(state).is_err() {
         return Vec::new();
     }
     #[cfg(test)]
@@ -2676,7 +2676,7 @@ pub(crate) fn delayed_triggers(
         state, events,
     ));
     let p1a = crate::eternal_premodern_p1a_v1::delayed_triggers(state, events);
-    if crossed_v1(state).is_err() {
+    if step_bound_v1::crossed_v1(state).is_err() {
         return Vec::new();
     }
     #[cfg(test)]

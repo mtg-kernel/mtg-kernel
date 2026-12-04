@@ -185,7 +185,7 @@ pub(crate) fn capture(
     );
     if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
         crossed.settle_at(state, source.source);
-        return Err(crossed.into_native_v1());
+        return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
     }
     #[cfg(test)]
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill capture recipe");
