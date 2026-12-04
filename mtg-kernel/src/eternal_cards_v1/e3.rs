@@ -1005,13 +1005,15 @@ fn try_finish_selection(
             kind,
             bindings,
         ),
-        E3ChoiceKindV1::C1aV1(kind) => crate::eternal_cube_c1a_v1::finish_selection(
-            state,
-            continuation,
-            choice,
-            kind,
-            bindings,
-        ),
+        E3ChoiceKindV1::C1aV1(kind) => {
+            return crate::eternal_cube_c1a_v1::finish_selection(
+                state,
+                continuation,
+                choice,
+                kind,
+                bindings,
+            );
+        }
         E3ChoiceKindV1::C1cV1(kind) => crate::eternal_cube_c1c_v1::finish_selection(
             state,
             continuation,

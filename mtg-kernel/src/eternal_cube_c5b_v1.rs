@@ -609,18 +609,21 @@ fn run_titania_return(ctx: &ExecCtx, state: &mut GameState) {
 
 /// Otharri: the experience counter, then one Rebel token tapped and
 /// attacking for each counter (Adeline's tokens, one creation each).
-fn run_otharri_attack(ctx: &ExecCtx, state: &mut GameState) {
+fn run_otharri_attack(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let slot = &mut c5b_state(state).experience[ctx.controller.index()];
     *slot = slot.saturating_add(1);
     let count = *slot;
     let rebel = token_id(REBEL_TOKEN);
     for _ in 0..count {
-        crate::effect::execute(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Otharri Rebel loop");
+        crate::effect::try_execute_v1(
             &EffectOp::CreateTokenTappedAndAttacking { token_def: rebel },
             ctx,
             state,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Runs one of this module's leaves in synchronous execution.
@@ -635,7 +638,7 @@ pub(crate) fn try_execute(op: &C5bOpV1, ctx: &ExecCtx, state: &mut GameState) ->
     match op {
         C5bOpV1::ShuffleSourceIntoLibraryV1 => return run_shuffle_source(ctx, state),
         C5bOpV1::TitaniaReturnV1 => run_titania_return(ctx, state),
-        C5bOpV1::OtharriAttackV1 => run_otharri_attack(ctx, state),
+        C5bOpV1::OtharriAttackV1 => return run_otharri_attack(ctx, state),
         // These ask a player, so they only run in `drive`.
         C5bOpV1::BattlesphereAttackV1 | C5bOpV1::TorstenRevealV1 => {}
     }

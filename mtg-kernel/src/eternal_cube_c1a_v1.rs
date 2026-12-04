@@ -526,7 +526,7 @@ fn discard_and_make_spirits(
     ctx: &ExecCtx,
     state: &mut GameState,
     cards: &[EffectObjectBinding],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     let cards = cards
         .iter()
         .copied()
@@ -542,20 +542,25 @@ fn discard_and_make_spirits(
         }
     }
     crate::engine::commit_discarded_cards(state, &cards);
+    crossed_v1(state)?;
     if state.engine.halted.is_some() || types.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Occult Epiphany Spirit setup");
     let token = crate::card_def::card_id_by_name("White Flying Spirit Token")
         .ok_or("the White Flying Spirit Token row is missing")?;
     for _ in 0..types.len() {
-        crate::effect::execute(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Occult Epiphany Spirit loop");
+        crate::effect::try_execute_v1(
             &EffectOp::CreateToken {
                 token_def: token,
                 controller: PlayerRef::Controller,
             },
             ctx,
             state,
-        );
+        )?;
     }
     Ok(())
 }
@@ -894,7 +899,7 @@ pub(crate) fn finish_selection(
     _choice: &E3ChoiceV1,
     kind: &C1aChoiceV1,
     bindings: Vec<EffectObjectBinding>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     match kind {
         C1aChoiceV1::OccultDiscardV1 => {
             let ctx = continuation.ctx.clone();
