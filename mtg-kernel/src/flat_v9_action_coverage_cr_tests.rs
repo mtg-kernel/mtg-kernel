@@ -1396,12 +1396,8 @@ fn flat_v9_cr_r3_partial_blocker_scan_holds_b21() {
         let label = label_v1("cr-r3-partial-blocks", actor);
         std::fs::write(
             root.join(format!("{label}.json")),
-            serde_json::to_vec(&recorded_record_v1(
-                &label,
-                "cube-engine-windows-fixture",
-                &visits,
-            ))
-            .unwrap(),
+            serde_json::to_vec(&recorded_record_v1(&label, SESSION_CUBE_RESET_V1, &visits))
+                .unwrap(),
         )
         .unwrap();
     }
@@ -2333,6 +2329,57 @@ fn dack_oculus_v1(actor: PlayerId, pay: bool) -> RunV1 {
     run
 }
 
+/// At the priority window after Dack's emblem takes the manifest, the actor
+/// cracks Polluted Delta above Chain Lightning's old-controller target.
+fn dack_oculus_fetch_tie_v1(actor: PlayerId) -> (RunV1, [ObjectId; 2]) {
+    let (mut state, manifested) = manifested_state_v1(actor, "Forest");
+    dack_emblem_v1(&mut state, actor);
+    let bolt = put(&mut state, actor, "Chain Lightning", Zone::Hand);
+    let delta = put(&mut state, actor, "Polluted Delta", Zone::Battlefield);
+    let islands = fetch_tie_islands_v1(&mut state, actor);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 3)]);
+    let mut run = RunV1::cube(label_v1("cr-ir-dack-oculus-fetch-tie", actor), actor, state);
+    run.take("cast Chain Lightning", cast_v1(bolt));
+    run.take(
+        "target the manifested creature",
+        object_target_v1(manifested),
+    );
+    for _ in 0..8 {
+        if run.state().objects.get(manifested).controller == actor {
+            break;
+        }
+        run.take("pass for the emblem trigger", is_pass_v1);
+    }
+    assert_eq!(run.state().objects.get(manifested).controller, actor);
+    assert!(
+        matches!(run.state().stack.as_slice(), [item] if item.source == bolt),
+        "Chain Lightning is still on the stack\n{}",
+        run.text()
+    );
+    run.take("crack Polluted Delta", activate_v1(delta, None));
+    run.pass_until("the Delta's search", |menu| {
+        menu.iter().any(object_target_v1(islands[1]))
+    });
+    run.visit();
+    (run, islands)
+}
+
+#[test]
+fn flat_v9_cr_ir_face_down_grant_search_tie() {
+    for actor in SEATS {
+        let (run, expected_order) = dack_oculus_fetch_tie_v1(actor);
+        assert_cr_admitted_v1(std::slice::from_ref(&run));
+        let visit = run.visits.last().unwrap();
+        assert_eq!(
+            visit.predecessor,
+            OutcomeV1::Refuses(FlatDecisionErrorV2::InconsistentReference),
+            "{}",
+            run.text()
+        );
+        assert_fetch_tie_v1(&run, expected_order);
+    }
+}
+
 /// B43: Dack's emblem takes an Oculus manifest. Through the payment and the
 /// copy's target selection both seats encode, and the new controller's view
 /// at the payment carries its grant of the card it now looks at.
@@ -2890,43 +2937,103 @@ fn flat_v9_cr_p_scarlett_knowledge_outlives_the_permission() {
     }
 }
 
-/// R1 with a decision-local library: after Boseiju destroys the Isle, the
-/// actor cracks Polluted Delta. Of the two eligible Islands, the second
-/// added to the library is already known to the actor.
-pub(super) fn shelldock_fetch_tie_v1(actor: PlayerId) -> (RunV1, [ObjectId; 2]) {
-    let mut state = shelldock_v1(actor, IsleEndV1::Destroyed).state().clone();
-    let delta = put(&mut state, actor, "Polluted Delta", Zone::Battlefield);
-    let unknown = put(&mut state, actor, "Island", Zone::Library);
-    let known = put(&mut state, actor, "Island", Zone::Library);
+/// Adds two fetchable Islands and reveals the one added second. Returns
+/// the expected search order, with the known Island first.
+fn fetch_tie_islands_v1(state: &mut GameState, actor: PlayerId) -> [ObjectId; 2] {
+    let unknown = put(state, actor, "Island", Zone::Library);
+    let known = put(state, actor, "Island", Zone::Library);
     let position = state.players[actor.index()]
         .library
         .iter()
         .position(|&card| card == known)
         .unwrap();
     state.reveal_library_position(actor, actor, position);
+    [known, unknown]
+}
+
+/// R1 with a decision-local library: after Boseiju destroys the Isle, the
+/// actor cracks Polluted Delta with one known and one unknown Island.
+pub(super) fn shelldock_fetch_tie_v1(actor: PlayerId) -> (RunV1, [ObjectId; 2]) {
+    let mut state = shelldock_v1(actor, IsleEndV1::Destroyed).state().clone();
+    let delta = put(&mut state, actor, "Polluted Delta", Zone::Battlefield);
+    let islands = fetch_tie_islands_v1(&mut state, actor);
     let mut run = RunV1::cube(label_v1("cr-r1-shelldock-fetch-tie", actor), actor, state);
     run.pass_until("the Delta's activation", |menu| {
         menu.iter().any(activate_v1(delta, None))
     });
     run.take("crack Polluted Delta", activate_v1(delta, None));
     run.pass_until("the Delta's search", |menu| {
-        menu.iter().any(object_target_v1(unknown))
+        menu.iter().any(object_target_v1(islands[1]))
     });
     run.visit();
-    (run, [known, unknown])
+    (run, islands)
 }
 
 /// The known Island leads the projected library, legal targets and
 /// executable menu. B21 detects an arena-id tie break even when both
 /// copies have the same card identity.
+fn assert_fetch_tie_v1(run: &RunV1, expected_order: [ObjectId; 2]) {
+    use crate::flat_policy_v6::rule_h_v1::switches::NO_SEARCH_TIE;
+    let visit = run.visits.last().unwrap();
+    assert_eq!(visit.seat, "actor", "{}", run.text());
+    let observation = &visit.export.as_ref().unwrap()["observation"];
+    let library: Vec<u64> = observation["extensions"]["decision_local_library"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["stable"]["arena_id"].as_u64().unwrap())
+        .collect();
+    let choice = &observation["projection"]["engine_context"]["pending_effect"]["choice"];
+    let legal: Vec<u64> = choice["legal_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|target| target["object"]["arena_id"].as_u64().unwrap())
+        .collect();
+    let menu: Vec<u64> = run
+        .menu()
+        .iter()
+        .filter_map(|row| match row {
+            ActionSemanticV1::ChooseEffectTarget {
+                target: TargetRefV1::Object { object },
+                ..
+            } => Some(u64::from(object.arena_id)),
+            _ => None,
+        })
+        .collect();
+    let expected_order = expected_order.map(|id| u64::from(id.0));
+    assert_eq!(library, expected_order, "the known Island comes first");
+    assert_eq!(legal, expected_order, "{}", run.text());
+    assert_eq!(menu, expected_order, "{}", run.text());
+
+    let digest = |seed| {
+        let (objects, stack_items) = renumbering_v1(run.state(), seed);
+        imported_digest_v1(&relabeled_session_v1(&run.session, &objects, &stack_items))
+            .unwrap_or_else(|error| panic!("{} seed {seed}: {error}", run.label))
+    };
+    let base = visit.digest.as_deref().unwrap();
+    for seed in 0..=32 {
+        assert_eq!(digest(seed), base, "{} seed {seed}", run.label);
+    }
+    NO_SEARCH_TIE.with(|switch| {
+        let previous = switch.replace(true);
+        let disabled = digest(0);
+        let detected = (1..=32).any(|seed| digest(seed) != disabled);
+        switch.set(previous);
+        assert!(
+            detected,
+            "{}: B21 detects the disabled search tie rule",
+            run.label
+        );
+    });
+}
+
 #[test]
 fn flat_v9_cr_r1_departed_hideaway_search_tie() {
-    use crate::flat_policy_v6::rule_h_v1::switches::NO_SEARCH_TIE;
     for actor in SEATS {
         let (run, expected_order) = shelldock_fetch_tie_v1(actor);
         assert_cr_admitted_v1(std::slice::from_ref(&run));
         let visit = run.visits.last().unwrap();
-        assert_eq!(visit.seat, "actor", "{}", run.text());
         assert_eq!(
             visit.predecessor,
             OutcomeV1::Refuses(FlatDecisionErrorV2::InvalidReference),
@@ -2934,52 +3041,7 @@ fn flat_v9_cr_r1_departed_hideaway_search_tie() {
             run.text()
         );
         assert_eq!(hideaway_links_v1(visit), 1, "{}", run.text());
-        let observation = &visit.export.as_ref().unwrap()["observation"];
-        let library: Vec<u64> = observation["extensions"]["decision_local_library"]["cards"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|card| card["stable"]["arena_id"].as_u64().unwrap())
-            .collect();
-        let choice = &observation["projection"]["engine_context"]["pending_effect"]["choice"];
-        let legal: Vec<u64> = choice["legal_targets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|target| target["object"]["arena_id"].as_u64().unwrap())
-            .collect();
-        let menu: Vec<u64> = run
-            .menu()
-            .iter()
-            .filter_map(|row| match row {
-                ActionSemanticV1::ChooseEffectTarget {
-                    target: TargetRefV1::Object { object },
-                    ..
-                } => Some(u64::from(object.arena_id)),
-                _ => None,
-            })
-            .collect();
-        let expected_order = expected_order.map(|id| u64::from(id.0));
-        assert_eq!(library, expected_order, "the known Island comes first");
-        assert_eq!(legal, expected_order, "{}", run.text());
-        assert_eq!(menu, expected_order, "{}", run.text());
-
-        let digest = |seed| {
-            let (objects, stack_items) = renumbering_v1(run.state(), seed);
-            imported_digest_v1(&relabeled_session_v1(&run.session, &objects, &stack_items))
-                .unwrap_or_else(|error| panic!("{} seed {seed}: {error}", run.label))
-        };
-        let base = digest(0);
-        for seed in 1..=32 {
-            assert_eq!(digest(seed), base, "{} seed {seed}", run.label);
-        }
-        NO_SEARCH_TIE.with(|switch| {
-            let previous = switch.replace(true);
-            let disabled = digest(0);
-            let detected = (1..=32).any(|seed| digest(seed) != disabled);
-            switch.set(previous);
-            assert!(detected, "B21 detects the disabled search tie rule");
-        });
+        assert_fetch_tie_v1(&run, expected_order);
     }
 }
 
@@ -3119,6 +3181,7 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
         dack_chain_lightning_v1(actor, "Gingerbrute Token", true),
         dack_chain_lightning_v1(actor, "Gingerbrute Token", false),
         dack_oculus_v1(actor, true),
+        dack_oculus_fetch_tie_v1(actor).0,
         chain_lightning_plain_v1(actor),
         outstanding_old_controller_v1(actor),
         shelldock_taken_v1(actor),

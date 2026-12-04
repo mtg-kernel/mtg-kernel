@@ -102,8 +102,8 @@ RUN_FAMILIES = {
     "C/R family I": (
         "cr-i-flash-image-manifest-lightning-bolt", "cr-ir-dack-chain-myr-enforcer-pay",
         "cr-ir-dack-chain-myr-enforcer-decline", "cr-ir-dack-chain-gingerbrute-token-pay",
-        "cr-ir-dack-chain-gingerbrute-token-decline", "cr-ir-dack-oculus-pay", "cr-ir-chain-plain",
-        "cr-ir-outstanding-old-controller",
+        "cr-ir-dack-chain-gingerbrute-token-decline", "cr-ir-dack-oculus-pay",
+        "cr-ir-dack-oculus-fetch-tie", "cr-ir-chain-plain", "cr-ir-outstanding-old-controller",
     ),
     "C/R family P": ("cr-p-shelldock-taken", "cr-p-memory-jar", "cr-p-scarlett", "cr-damage-range-multi-blocker"),
 }
@@ -937,6 +937,37 @@ class ActionCoverageParityTests(unittest.TestCase):
             with self.subTest(case=case["label"]):
                 self.assertTrue(case["rust"].startswith(("Refuses(", "TensorRefuses(")), case["rust"])
                 self.assertEqual(outcome(case), "refuses: " + RELATION_ERROR)
+
+    def test_admitted_fetches_require_known_island_first(self):
+        """Reverse the two equally classified Islands throughout each menu.
+        Only the tie rule distinguishes this from a valid search order."""
+        self.fixture_only()
+        for run in ("cr-r1-shelldock-fetch-tie", "cr-ir-dack-oculus-fetch-tie"):
+            for seat in SEATS:
+                prefix = f"{run}-{seat}/actor/"
+                with self.subTest(run=run, seat=seat):
+                    cases = [case for case in self.fixture["encoded"]
+                             if case["label"].startswith(prefix) and case["label"].count("/") == 2
+                             and case["observation"]["extensions"]["decision_local_library"] is not None]
+                    self.assertEqual(len(cases), 1)
+                    case = cases[0]
+                    self.assertTrue(case["admitted"])
+                    self.assertEqual(outcome(case), "matches")
+                    observation, actions = copy.deepcopy((case["observation"], case["legal_actions"]))
+                    cards = observation["extensions"]["decision_local_library"]["cards"]
+                    choice = observation["projection"]["engine_context"]["pending_effect"]["choice"]
+                    legal = choice["legal_targets"]
+                    self.assertEqual(len(cards), 2)
+                    self.assertEqual(len(legal), 2)
+                    self.assertEqual([row["semantic"]["target"] for row in actions[:2]], legal)
+                    cards.reverse()
+                    legal.reverse()
+                    actions[:2] = actions[:2][::-1]
+                    for index, row in enumerate(actions[:2]):
+                        row["selected_index"] = index
+                    with self.assertRaisesRegex(v12.FeatureSchemaError,
+                                                "a tied visible class lists the chooser's known library cards first"):
+                        v12.encode_decision(observation, actions)
 
     def test_a_case_without_its_tensors_never_matches(self):
         """Round 7 pre-review, finding 3: a comparison checks the expected

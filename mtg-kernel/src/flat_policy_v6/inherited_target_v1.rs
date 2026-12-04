@@ -91,12 +91,14 @@ fn live_controller_v1(observation: &ObservationV6) -> Option<crate::rl::PlayerSe
 
 /// Extends each face-down grant to every other reference of its
 /// incarnation in the observation (same arena id and zone change count).
-fn extend_face_down_grants_v1(observation: &mut ObservationV6) {
+/// Returns whether it added a grant, which is B43's observation admission
+/// even when no spell-copy choice is pending.
+pub(super) fn extend_face_down_grants_v1(observation: &mut ObservationV6) -> bool {
     if observation.known_face_down_cards.is_empty() {
-        return;
+        return false;
     }
     let Ok(value) = serde_json::to_value(&*observation) else {
-        return;
+        return false;
     };
     let mut references = Vec::new();
     collect_references_v1(&value, &mut references);
@@ -120,7 +122,9 @@ fn extend_face_down_grants_v1(observation: &mut ObservationV6) {
             }
         }
     }
+    let changed = !extended.is_empty();
     observation.known_face_down_cards.extend(extended);
+    changed
 }
 
 /// How many stable references in `value` equal `reference` exactly.

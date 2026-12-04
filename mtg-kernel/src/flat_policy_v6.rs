@@ -25,9 +25,11 @@
 
 use crate::card_def::{CardType, Keywords, ManaSpendRestrictionDef};
 use crate::flat_policy_v2::{FlatDecisionErrorV2, FlatObjectGroupV2, FlatObjectSourceKindV2};
+use crate::ids::PlayerId;
 use crate::policy_observation_v6::ObservationV6;
+use crate::policy_surface_v5::PolicySurfaceV5;
 use crate::rl::{CardPublicV2, CardStableRefV1, PlayPermissionExpiryV2, PlayerSeatV1};
-use crate::state::GameState;
+use crate::state::{GameState, Target};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 
@@ -52,7 +54,6 @@ pub(crate) use interposed_v1::{interposed_source_v1, InterposedEffectChoiceV1};
 pub(crate) use legend_v1::{
     current_legend_group_v1, legend_groups_v1, legend_keep_position_v1, legend_public_order_v1,
 };
-pub(crate) use stack_targets_v1::search_tie_rule_active_v1;
 
 /// Width of the FlatV9 columns appended to each object row.
 pub(crate) const FLAT_V9_OBJECT_EXTRA_DIM_V1: usize = 33;
@@ -82,6 +83,7 @@ pub(crate) const TURNS_BEGUN_BOUND_V1: u32 = 16;
 thread_local! {
     static RELAXED_V1: Cell<bool> = const { Cell::new(false) };
     static V9_SCOPE_V1: Cell<bool> = const { Cell::new(false) };
+    static SEARCH_TIE_V1: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Holds the FlatV9 action-coverage scope for the current thread (design
@@ -114,6 +116,83 @@ pub(crate) fn in_v9_scope_v1() -> bool {
     V9_SCOPE_V1.with(Cell::get)
 }
 
+/// Shares one ordering decision among the observation and extension builders
+/// during a V9 encode. A probe holds the same scope with ordering off.
+struct SearchTieScopeV1(Option<bool>);
+
+impl SearchTieScopeV1 {
+    fn new(active: bool) -> Self {
+        Self(SEARCH_TIE_V1.with(|cell| cell.replace(Some(active))))
+    }
+}
+
+impl Drop for SearchTieScopeV1 {
+    fn drop(&mut self) {
+        SEARCH_TIE_V1.with(|cell| cell.set(self.0));
+    }
+}
+
+/// B20 applies to a decision-local search with a FlatV9-only admission.
+/// W and S can coexist with a search via their stack state. R1 and IR can
+/// coexist via a departed link or a face-down reference that needs a grant.
+/// Legend, stack-item target, interposed option and spell-copy menus are
+/// separate prompts. Search rows use the historical resolving source and
+/// library or public graveyard cards, outside R2/R3's ordinary face-down
+/// action objects. C's copy-entry library has a single entrant.
+pub(crate) fn search_tie_rule_active_v1(state: &GameState, actor: PlayerId, cube: bool) -> bool {
+    if !in_v9_scope_v1() || rule_h_v1::search_tie_disabled_v1() {
+        return false;
+    }
+    if let Some(active) = SEARCH_TIE_V1.with(Cell::get) {
+        return active;
+    }
+    if !matches!(
+        state
+            .engine
+            .pending_effect
+            .as_ref()
+            .and_then(|pending| pending.choice.as_ref()),
+        Some(crate::effect::PendingEffectChoice::SelectTargets { player, .. }) if *player == actor
+    ) {
+        return false;
+    }
+    let stack_admission = additions_v1::life_ward_present_v1(state)
+        || state.stack.iter().any(|item| {
+            item.targets
+                .iter()
+                .any(|target| matches!(target, Target::StackItem(_)))
+        });
+    // Skip the observation probe when none of the coexistence routes can
+    // apply. For R1 and IR, validate with the same producers as sanitization.
+    if !stack_admission
+        && !hideaway_v1::may_drop_departed_link_v1(state)
+        && !state.objects.iter().any(|(_, card)| {
+            card.v4
+                .face_down_v1
+                .is_some_and(|face| face.lookers & (1 << actor.index()) != 0)
+        })
+    {
+        return false;
+    }
+    let _probe = SearchTieScopeV1::new(false);
+    let surface = PolicySurfaceV5::new_for_session();
+    let observation = if cube {
+        crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
+            state, &surface, actor, 0, 0, 0, 1,
+        )
+    } else {
+        crate::rl::observe_policy_v6_unhashed_for_flat_policy(state, &surface, actor, 0, 0, 0, 1)
+    };
+    // Ordering just permutes the search references. Surface context uses
+    // live references, so the fresh surface preserves R1 and IR's evidence.
+    observation.is_ok_and(|mut raw| {
+        raw.extensions.decision_local_library.is_some()
+            && (stack_admission
+                || !hideaway_v1::departed_hideaway_links_v1(state, &raw).is_empty()
+                || inherited_target_v1::extend_face_down_grants_v1(&mut raw))
+    })
+}
+
 /// Whether a CubeV1 decision's stored candidates may follow a different
 /// order under the FlatV9 normalizer than under the frozen one, although the
 /// frozen preparation succeeded (design v8 B5): only the public legend and
@@ -136,7 +215,7 @@ pub(crate) fn v9_preparation_reorders_v1(
         let _scope = v9_scope_v1();
         origin
             .actor(state)
-            .is_some_and(|actor| stack_targets_v1::search_tie_rule_active_v1(state, actor, true))
+            .is_some_and(|actor| search_tie_rule_active_v1(state, actor, true))
     }
 }
 
@@ -757,14 +836,12 @@ impl crate::rl_session::FastActorSessionV1 {
         buffers: &mut crate::flat_policy_v2::FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV9, FlatDecisionErrorV2> {
         let _scope = v9_scope_v1();
+        let state = self.game_state();
+        let actor = crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player);
+        let _search_tie =
+            SearchTieScopeV1::new(search_tie_rule_active_v1(state, actor, self.is_cube_v1()));
         let observation = self.flat_policy_observation_raw_v4(expected)?;
-        let extension = extension_v1(self.game_state(), &observation)?;
-        // Reuse the raw observation's R1 decision for the inner V4 action
-        // slice and its comparison of Cube and frozen extension rows.
-        let _search_tie = hideaway_v1::DepartedSearchTieScopeV1::new(
-            observation.extensions.decision_local_library.is_some()
-                && !extension.departed_hideaway_links.is_empty(),
-        );
+        let extension = extension_v1(state, &observation)?;
         let mut columns = columns_v1(&observation, &extension)?;
         let mut v4 = {
             let _relaxed = relaxed_scope_v1();

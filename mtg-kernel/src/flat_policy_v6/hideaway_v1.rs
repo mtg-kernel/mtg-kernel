@@ -11,13 +11,11 @@
 //! extension exports exactly the dropped pairs, so the Python reference drops
 //! only a relation equal to one of them.
 
-use crate::ids::{ObjectId, PlayerId};
+use crate::ids::ObjectId;
 use crate::policy_observation_v6::ObservationV6;
-use crate::policy_surface_v5::PolicySurfaceV5;
 use crate::rl::{CardStableRefV1, ObjectRelationPublicV4};
 use crate::state::{GameState, Zone};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
 
 /// The hideaway producers whose source a link may name (A2 R1). Only
 /// Shelldock Isle is in the Cube pool.
@@ -31,65 +29,16 @@ pub(crate) struct DepartedHideawayLinkV1 {
     pub(crate) exiled_by: CardStableRefV1,
 }
 
-thread_local! {
-    static DEPARTED_SEARCH_TIE_V1: Cell<Option<bool>> = const { Cell::new(None) };
-}
-
-/// Holds the R1 search tie decision through an observation probe or a V9
-/// encode, so nested extension builders use the same answer.
-pub(super) struct DepartedSearchTieScopeV1(Option<bool>);
-
-impl DepartedSearchTieScopeV1 {
-    pub(super) fn new(active: bool) -> Self {
-        Self(DEPARTED_SEARCH_TIE_V1.with(|cell| cell.replace(Some(active))))
-    }
-}
-
-impl Drop for DepartedSearchTieScopeV1 {
-    fn drop(&mut self) {
-        DEPARTED_SEARCH_TIE_V1.with(|cell| cell.set(self.0));
-    }
-}
-
-/// Whether the chooser's search drops a departed hideaway link. The V9
-/// observation and the candidate preparer both need this answer before
-/// ordering the library. Probe the raw observation with R1 ordering off:
-/// sorting the library and targets only permutes references. Surface
-/// reshape context carries live references, so a fresh surface cannot omit
-/// a reference to the exiler's departed incarnation.
-pub(super) fn search_tie_v1(state: &GameState, actor: PlayerId, cube: bool) -> bool {
-    if let Some(active) = DEPARTED_SEARCH_TIE_V1.with(Cell::get) {
-        return active;
-    }
-    if !matches!(
-        state
-            .engine
-            .pending_effect
-            .as_ref()
-            .and_then(|pending| pending.choice.as_ref()),
-        Some(crate::effect::PendingEffectChoice::SelectTargets { player, .. }) if *player == actor
-    ) || !state.exile.iter().any(|&id| {
+/// A cheap prerequisite for the search-order probe. The actual admission
+/// still requires a link from `departed_hideaway_links_v1`.
+pub(super) fn may_drop_departed_link_v1(state: &GameState) -> bool {
+    state.exile.iter().any(|&id| {
         state
             .objects
             .try_get(id)
             .and_then(|card| card.v4.face_down_v1)
             .and_then(|face| face.hidden_by)
             .is_some_and(|link| exiler_departed_v1(state, link.object, link.zone_change_count))
-    }) {
-        return false;
-    }
-    let _probe = DepartedSearchTieScopeV1::new(false);
-    let surface = PolicySurfaceV5::new_for_session();
-    let observation = if cube {
-        crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
-            state, &surface, actor, 0, 0, 0, 1,
-        )
-    } else {
-        crate::rl::observe_policy_v6_unhashed_for_flat_policy(state, &surface, actor, 0, 0, 0, 1)
-    };
-    observation.is_ok_and(|raw| {
-        raw.extensions.decision_local_library.is_some()
-            && !departed_hideaway_links_v1(state, &raw).is_empty()
     })
 }
 

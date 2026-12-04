@@ -714,16 +714,18 @@ def _encode_unstaged_nodes(observation: dict[str, Any], legal_actions: list[dict
     # C/R addendum v3 B42-B43: the actor's face-down grants, then the
     # inherited copy target's live controller, both decided on the raw
     # observation; the grants then extend across each incarnation.
-    face_down = raw.pop("known_face_down_cards", [])
-    _validate_face_down_grants(raw, face_down)
+    face_down_grants = raw.pop("known_face_down_cards", [])
+    _validate_face_down_grants(raw, face_down_grants)
     controller = _inherited_live_controller(raw)
     if controller is not None:
         raw = copy.deepcopy(raw)
         raw["projection"]["engine_context"]["pending_spell_copy"]["inherited_target"]["object"]["controller"] = (
             controller)
-    face_down = _extended_face_down_grants(raw, face_down)
+    face_down = _extended_face_down_grants(raw, face_down_grants)
     rows, state = columns(raw, extension)
-    admission = replace(_admission(raw, extension, legal_actions), inherited_rewrite=controller is not None)
+    admission = _admission(raw, extension, legal_actions,
+                           extends_face_down_grants=len(face_down) > len(face_down_grants))
+    admission = replace(admission, inherited_rewrite=controller is not None)
     relaxed = sanitize_observation(raw, extension.get("departed_hideaway_links"))
     public_menu, grants = _legacy_action_menu(legal_actions)
     # B42: every reference to a granted incarnation carries the real card, in
@@ -807,9 +809,8 @@ class _AdmissionV12:
     trigger_targets: bool = False
     """Ruling B-F: the first pending trigger's own target menu."""
     search_tie: bool = False
-    """B20's search tie rule: a life-payment Ward or a stack-item target on
-    the stack, or a decision-local library with a departed hideaway link
-    that R1 drops (``stack_targets_v1.rs`` ``search_tie_rule_active_v1``)."""
+    """B20's tie rule for a search the base refuses on stack or observation
+    evidence (``flat_policy_v6.rs`` ``search_tie_rule_active_v1``)."""
     inherited_rewrite: bool = False
     """(g) C/R addendum v3 B43 gave the inherited copy target its live
     controller on the raw observation."""
@@ -1916,7 +1917,8 @@ def _first_trigger_target_menu(observation: dict[str, Any], actions: list[dict[s
                and action["semantic"].get("source") == source for action in actions)
 
 
-def _admission(raw: dict[str, Any], extension: dict[str, Any], actions: list[dict[str, Any]]) -> _AdmissionV12:
+def _admission(raw: dict[str, Any], extension: dict[str, Any], actions: list[dict[str, Any]], *,
+               extends_face_down_grants: bool) -> _AdmissionV12:
     engine = raw["projection"]["engine_context"]
     legend = current = None
     if "pending_legend_rule" in engine:
@@ -1927,13 +1929,16 @@ def _admission(raw: dict[str, Any], extension: dict[str, Any], actions: list[dic
     copy_entry = extension.get("copy_entry_choice")
     if copy_entry is not None:
         _validate_copy_entry_shape(copy_entry)
-    stack_targets = bool(_stack_targets(raw)) or (
+    stack_observation = bool(_stack_targets(raw))
+    stack_targets = stack_observation or (
         isinstance(actions, list) and any(_is_stack_target_row(action) for action in actions))
-    search_tie = (
-        bool(_stack_targets(raw))
+    # W and S observation, R1 and IR can coexist with a library search.
+    # IR requires a grant extension to another reference of the incarnation.
+    search_tie = raw["extensions"].get("decision_local_library") is not None and (
+        stack_observation
         or extension.get("ward_life_payments") is not None
-        or (bool(extension.get("departed_hideaway_links"))
-            and raw["extensions"].get("decision_local_library") is not None)
+        or bool(extension.get("departed_hideaway_links"))
+        or extends_face_down_grants
     )
     return _AdmissionV12(marker=marker, copy_entry=copy_entry, legend=legend, legend_current=current or 0, stack_targets=stack_targets,
                          trigger_targets=legend is None and _first_trigger_target_menu(raw, actions),

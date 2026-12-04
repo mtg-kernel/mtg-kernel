@@ -7702,12 +7702,15 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
                     // decision only FlatV9 admits, a tied card the chooser
                     // already knows comes first, by known position, so no
                     // arena id orders a card the observation distinguishes.
-                    let tie_rule = crate::flat_policy_v6::search_tie_rule_active_v1(
+                    let tie_knowledge = if crate::flat_policy_v6::search_tie_rule_active_v1(
                         state,
                         acting_player,
                         text_mode == ObservationTextModeV2::CubeFlatV1,
-                    );
-                    let knowledge = state.known_library_cards(acting_player, library_owner);
+                    ) {
+                        state.known_library_cards(acting_player, library_owner)
+                    } else {
+                        &[]
+                    };
                     cards.sort_by_key(|card| {
                         (
                             card.stable.card_db_id,
@@ -7720,18 +7723,13 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
                                 Target::Object(id) if id.0 == card.stable.arena_id)
                                 })
                                 .unwrap_or(usize::MAX),
-                            if tie_rule {
-                                knowledge
-                                    .iter()
-                                    .find(|entry| {
-                                        entry.object.0 == card.stable.arena_id
-                                            && entry.zone_change_count
-                                                == card.stable.zone_change_count
-                                    })
-                                    .map_or(u32::MAX, |entry| entry.position)
-                            } else {
-                                0
-                            },
+                            tie_knowledge
+                                .iter()
+                                .find(|entry| {
+                                    entry.object.0 == card.stable.arena_id
+                                        && entry.zone_change_count == card.stable.zone_change_count
+                                })
+                                .map_or(u32::MAX, |entry| entry.position),
                             card.stable.arena_id,
                         )
                     });
