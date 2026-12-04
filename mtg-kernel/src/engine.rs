@@ -33902,12 +33902,21 @@ pub(crate) fn step_without_linked_aura_v1(
         Action::ChooseEffectOption(option_index) => {
             if state.engine.pending_land_play.is_some() {
                 apply_choose_land_color(state, option_index)
-            } else if cfg!(feature = "eternal-fixtures")
-                && crate::eternal_cards_v1::e3::entry_choice_pending(state)
+            } else if let Some(Decision::ChooseEffectOption { source, .. }) =
+                cfg!(feature = "eternal-fixtures")
+                    .then(|| crate::eternal_cards_v1::e3::entry_choice_decision(state))
+                    .flatten()
             {
-                crate::eternal_cards_v1::e3::answer_entry_choice(state, option_index)?;
-                collect_and_queue_triggers(state);
-                Ok(())
+                step_bound_v1::with_processing_source_v1(state, source, |state| {
+                    let answer = crate::eternal_cards_v1::e3::answer_entry_choice(state, option_index);
+                    if stop_crossed_at_v1(state, source) {
+                        return Ok(());
+                    }
+                    answer?;
+                    collect_and_queue_triggers(state);
+                    stop_crossed_at_v1(state, source);
+                    Ok(())
+                })
             } else if state.engine.pending_cast.is_some() {
                 apply_pending_cast_effect_option(state, option_index)
             } else if let Some(pending) = state.engine.pending_activation.as_ref() {
