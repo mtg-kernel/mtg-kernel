@@ -8795,6 +8795,8 @@ fn commit_batch_survivors_native(
         if let Err(crossed) = crossed_v1(state) {
             if is_combat {
                 crossed.settle_at(state, source);
+                // The settled crossing stays latched for the caller.
+                return crossed_v1(state);
             }
             return Err(crossed);
         }

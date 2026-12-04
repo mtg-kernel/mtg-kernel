@@ -415,9 +415,14 @@ pub(crate) fn begin_next_turn(state: &mut GameState) -> Result<bool, StopV1> {
             active_player: player,
         });
     if let Err(crossed) = began {
-        if let Some(source) = source {
-            crossed.settle_at(state, source);
-        }
+        let crossed = match source {
+            Some(source) => {
+                crossed.settle_at(state, source);
+                crate::step_bound_v1::crossed_v1(state)
+                    .expect_err("a settled crossing stays latched")
+            }
+            None => crossed,
+        };
         return Err(crossed.into());
     }
     state.extra_turn_v1 = Some(after);
