@@ -52048,6 +52048,10 @@ mod t17_r13_m_cx3_tests;
 #[path = "engine/t17_r13_m_cx4_tests.rs"]
 mod t17_r13_m_cx4_tests;
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r13_gap_cx6_tests.rs"]
+mod t17_r13_gap_cx6_tests;
+
 #[cfg(all(
     test,
     feature = "limited-fdn-fixtures",
