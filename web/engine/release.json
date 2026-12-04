@@ -1,0 +1,20 @@
+{
+  "tag": "web-engine-basilisk3-v1",
+  "assets": [
+    {
+      "name": "engine.wasm.gz",
+      "bytes": 8064157,
+      "sha256": "d694ee9bcfb015f261c92442879af851c3d28593a4656ec86bb9771d46b99117"
+    },
+    {
+      "name": "basilisk-3.bin",
+      "bytes": 741960,
+      "sha256": "605b2e78701db20eb122b6eb8e0feaa3a8287ed4e42b072f474775a8e45f16dd"
+    },
+    {
+      "name": "basilisk-3.manifest.json",
+      "bytes": 459,
+      "sha256": "6d08e64ce91798ccd0f31da9356869fd4d650a2c99e9639cb31346cc78dc7435"
+    }
+  ]
+}

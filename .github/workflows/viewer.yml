@@ -1,10 +1,10 @@
 name: Viewer
 on:
   pull_request:
-    paths: ['viewer/**', 'python/tools/viewer_*', 'python/tests/test_viewer_*', '.github/workflows/viewer.yml']
+    paths: ['viewer/**', 'site/**', 'web/**', 'python/tools/viewer_*', 'python/tests/test_viewer_*', '.github/workflows/viewer.yml']
   push:
     branches: [main]
-    paths: ['viewer/**', 'python/tools/viewer_*', '.github/workflows/viewer.yml']
+    paths: ['viewer/**', 'site/**', 'web/**', 'python/tools/viewer_*', '.github/workflows/viewer.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,13 +23,19 @@ jobs:
       - run: npm install --global npm@11.18.0
       - run: npm ci
         working-directory: viewer
-      - run: npm test && npm run build
+      - run: npm test && npm run build -- --base=/mtg-kernel/studio/
         working-directory: viewer
       - run: python3 -m unittest discover -s python/tests -p 'test_viewer_*.py'
       - run: npx playwright install --with-deps chromium
         working-directory: viewer
       - run: npm run test:browser
         working-directory: viewer
+      - name: Verify live engine release and replay a fixed seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 web/engine/materialize_release.py
+          node web/engine/smoke.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -63,11 +69,21 @@ jobs:
           tag=$(python3 -c "import json; print(json.load(open('viewer/demo-release.json'))['tag'])")
           gh release download "$tag" --pattern 'viewer-demo.zip' --dir /tmp/viewer-demo
           python3 python/tools/viewer_demo_pack_v1.py unpack /tmp/viewer-demo/viewer-demo.zip viewer/public/demo --release viewer/demo-release.json
-      - run: npm run build
+      - run: npm run build -- --base=/mtg-kernel/studio/
         working-directory: viewer
+      - name: Materialize verified live engine release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 web/engine/materialize_release.py
+      - name: Assemble Pages site
+        run: |
+          pages="$RUNNER_TEMP/live-pages"
+          python3 site/scripts/assemble.py --out "$pages"
+          mv viewer/dist "$pages/studio"
+          mv "$pages/studio/blog" "$pages/blog"
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
-          path: viewer/dist
+          path: ${{ runner.temp }}/live-pages
       - id: deploy
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
