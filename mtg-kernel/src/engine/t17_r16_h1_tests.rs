@@ -78,6 +78,42 @@ fn psychic_frog_discard_and_sba_crossings_name_the_activation_source() {
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn faithless_looting_departure_crossing_names_the_resolving_spell() {
+    let (state, looting, choices) = faithless_looting_discard();
+
+    let run =
+        |starting_steps| discard_at(&state, starting_steps, &choices[..2], looting, Zone::Stack);
+    let (_, (departure_step, pilot_crossed)) = run(0);
+    assert!(!pilot_crossed);
+
+    let (_, charge) = run(STEP_BOUND_V1 - departure_step);
+    assert_eq!(charge, (STEP_BOUND_V1, false));
+
+    let (mut crossed, charge) = run(STEP_BOUND_V1 + 1 - departure_step);
+    assert_eq!(charge, (STEP_BOUND_V1 + 1, true));
+    assert!(crossed.stack.is_empty());
+    assert_eq!(crossed.objects.get(looting).zone, Zone::Graveyard);
+    assert_bound_halt(&mut crossed, looting, "spell departure receipt");
+}
+
+/// The trigger checkpoint after Faithless Looting's departure still belongs
+/// to the spell: with the departure at 65,536, its first SBA sweep is the
+/// crossing, and the halt names Looting, not a fallback source.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn faithless_looting_post_departure_checkpoint_names_the_resolving_spell() {
+    let (state, looting, choices) = faithless_looting_discard();
+    let run =
+        |starting_steps| discard_at(&state, starting_steps, &choices[..2], looting, Zone::Stack);
+    let (_, (departure_step, _)) = run(0);
+    let (mut crossed, charge) = run(STEP_BOUND_V1 - departure_step);
+    assert_eq!(charge, (STEP_BOUND_V1, false));
+    assert!(crossed.stack.is_empty());
+    assert_eq!(crossed.objects.get(looting).zone, Zone::Graveyard);
+    assert_bound_halt(&mut crossed, looting, "post-departure checkpoint");
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn faithless_looting_discard() -> (GameState, ObjectId, Vec<ObjectId>) {
     let mut state = world();
     let looting = put(&mut state, PlayerId::P0, "Faithless Looting", Zone::Hand);
     put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
@@ -98,18 +134,5 @@ fn faithless_looting_departure_crossing_names_the_resolving_spell() {
             if *source == looting
     ));
     assert_eq!(state.stack.last().map(|item| item.source), Some(looting));
-
-    let run =
-        |starting_steps| discard_at(&state, starting_steps, &choices[..2], looting, Zone::Stack);
-    let (_, (departure_step, pilot_crossed)) = run(0);
-    assert!(!pilot_crossed);
-
-    let (_, charge) = run(STEP_BOUND_V1 - departure_step);
-    assert_eq!(charge, (STEP_BOUND_V1, false));
-
-    let (mut crossed, charge) = run(STEP_BOUND_V1 + 1 - departure_step);
-    assert_eq!(charge, (STEP_BOUND_V1 + 1, true));
-    assert!(crossed.stack.is_empty());
-    assert_eq!(crossed.objects.get(looting).zone, Zone::Graveyard);
-    assert_bound_halt(&mut crossed, looting, "spell departure receipt");
+    (state, looting, choices)
 }
