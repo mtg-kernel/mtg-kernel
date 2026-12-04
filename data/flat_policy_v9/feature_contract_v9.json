@@ -213,7 +213,7 @@
   "feature_registry_version": "rust-observation-v12-action-v8-registry-2",
   "feature_schema_version": "actor-relative-v12-python-3",
   "features_source_path": "python/mtg_kernel_rl/features_v12.py",
-  "features_source_sha256": "de00a4a6725cfe550e6643b7f6d48ea5c17fb0c8caa07dad7374a7d3f77faef3",
+  "features_source_sha256": "28abf1bebd4f47e68e2aa5efb7e7a991201e05e66374a02625a775a382c845b8",
   "legal_action_schema": 5,
   "model_contract_version": "kernel-policy-value-net-9",
   "predecessor_features_source_path": "python/mtg_kernel_rl/features_v11.py",

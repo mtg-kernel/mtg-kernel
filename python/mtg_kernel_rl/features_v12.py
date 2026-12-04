@@ -363,6 +363,10 @@ def sanitize_observation(observation: dict[str, Any],
     cleared, and the departed hideaway links Rust exported dropped (C/R
     addendum v3 B40)."""
     observation = copy.deepcopy(observation)
+    # The production Cube reset (London windows) plays Foundations combat,
+    # and every observation then carries its public assignment view. No
+    # native FlatV9 tensor reads it, so the reference drops it too.
+    observation["projection"].pop("foundations_combat", None)
     if hideaway_links:
         _drop_departed_hideaway_links(observation, hideaway_links)
     projection = observation["projection"]
