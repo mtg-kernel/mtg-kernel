@@ -8899,6 +8899,18 @@ fn read_checkpoint_metadata_v1<T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(&view).map_err(err)
 }
 
+/// The top-level member names of the checkpoint `pin` names, any learner's
+/// (a sealed record opened, a container's JSON document, a v1 JSON file), read
+/// as every metadata probe reads it (`read_checkpoint_metadata_v1`, which
+/// checks the file against its pin) with each value skipped unparsed. The
+/// trajectory archive audits require an accepted run's checkpoints to record
+/// no member of a run class beyond the ordinary update.
+pub(crate) fn checkpoint_member_names_v1(pin: &PinnedFileV1) -> Result<Vec<String>, String> {
+    let members: std::collections::BTreeMap<String, serde::de::IgnoredAny> =
+        read_checkpoint_metadata_v1(pin)?;
+    Ok(members.into_keys().collect())
+}
+
 /// Metadata views (`checkpoint_container_v1::metadata_view_v1`) of checkpoint
 /// files this process checked, by their pinned SHA-256: a view is a pure
 /// function of the file's bytes, so a probe of the same pin (after the same
@@ -9069,10 +9081,10 @@ fn check_pinned_len_in_v1(
 
 /// Whether `file.pin.path` is a regular file of exact byte length `file.len`
 /// whose contents match `file.pin.sha256` (`holds_pinned_in_v1` under the
-/// process verified-bytes memo).
+/// process verified-bytes memo, whose strict reads read the file).
 pub(super) fn holds_pinned_v1(file: &PinnedOpponentFileV1) -> bool {
     let cache = verified_bytes_cache_v1::global_v1();
-    holds_pinned_in_v1(cache, file, cache.resident_v1())
+    holds_pinned_in_v1(cache, file, cache.serves_resident_v1())
 }
 
 pub(super) fn holds_pinned_in_v1(
