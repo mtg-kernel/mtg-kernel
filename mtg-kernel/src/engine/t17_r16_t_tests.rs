@@ -159,12 +159,26 @@ fn absorbing_metamorph_bombardment_loan_returns_the_stack_at_a_resumed_crossing(
         "{pick:?}"
     );
     assert!(state.stack.iter().any(|item| item == &activation));
+    // Picking the Equipment only records the selection; finishing it resumes
+    // the paused entry trigger.
+    step(&mut state, Action::ChooseEffectTarget(Target::Object(sash))).unwrap();
+    let finish = advance_until_decision(&mut state);
+    assert!(
+        matches!(
+            finish,
+            Decision::ChooseEffectTargets {
+                selected_count: 1,
+                ..
+            }
+        ),
+        "{finish:?}"
+    );
     let paused = state.clone();
 
     // The search result is the resumed frame's first receipt.
     let ((below, fit), (mut crossed, stopped)) = around_receipt(
         &paused,
-        |state| step(state, Action::ChooseEffectTarget(Target::Object(sash))),
+        |state| step(state, Action::FinishEffectSelection),
         |event| {
             matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Library, to: Zone::Hand, .. }
                 if *object == sash)
