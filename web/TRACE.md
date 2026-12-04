@@ -25,7 +25,7 @@ type Info = {
 
 Use a decimal string for the seed, including values above JavaScript's safe integer range. It must fit in a uint64. Deck IDs are case-sensitive. Select from `Wildfire`, `Rally`, `Affinity`, `Elves`, `Spy`, `Burn`, `CawGates` and `Faeries`. Identical decks and either starting seat are valid.
 
-Both URLs should be absolute or resolved against the worker module. The supplied assets are `engine.wasm.gz` and `basilisk-3.bin`. The JS module accepts an uncompressed file or gzip. Serve the worker and module as JavaScript. For cross-origin assets, allow reads via CORS. The bit-verification step uses Web Crypto in a secure context such as HTTPS or localhost.
+Both URLs should be absolute or resolved against the worker module. The supplied assets are `engine.wasm.gz` and `basilisk-3.bin`. The JS module accepts an uncompressed file or gzip. It verifies the module size and SHA-256 after decompression and before compilation. Serve the worker and module as JavaScript. For cross-origin assets, allow reads via CORS. The bit-verification step uses Web Crypto in a secure context such as HTTPS or localhost.
 
 ## Trace
 

@@ -7,9 +7,9 @@ import { join } from "node:path";
 // Run the files in dist with the same read-only WASI implementation as the
 // browser. The baseline backend receives private files only in this process.
 const dist = new URL("./dist/", import.meta.url);
-const { createEngine, instantiateEngine, decompress } = await import(new URL("engine.js", dist));
+const { compileEngine, createEngine, instantiateEngine, decompress } = await import(new URL("engine.js", dist));
 const [module, bot] = await Promise.all([
-  readFile(new URL("engine.wasm.gz", dist)).then(decompress).then(bytes => WebAssembly.compile(bytes)),
+  readFile(new URL("engine.wasm.gz", dist)).then(compileEngine),
   readFile(new URL("basilisk-3.bin", dist)).then(decompress),
 ]);
 const hash = value => createHash("sha256").update(value).digest("hex");

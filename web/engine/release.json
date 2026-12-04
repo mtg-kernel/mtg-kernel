@@ -4,7 +4,11 @@
     {
       "name": "engine.wasm.gz",
       "bytes": 8064157,
-      "sha256": "d694ee9bcfb015f261c92442879af851c3d28593a4656ec86bb9771d46b99117"
+      "sha256": "d694ee9bcfb015f261c92442879af851c3d28593a4656ec86bb9771d46b99117",
+      "uncompressed": {
+        "bytes": 34015138,
+        "sha256": "4de1e8b88b5d885e5fffe3ecb1c1bd25cf2a790e3d8ebf02bd33eaa409c2f509"
+      }
     },
     {
       "name": "basilisk-3.bin",

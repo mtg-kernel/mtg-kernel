@@ -3,7 +3,6 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export MSYS_NO_PATHCONV=1
 export CARGO_INCREMENTAL=0
-PYTHON="$(command -v python3 || command -v python)"
 export CARGO_PROFILE_RELEASE_OPT_LEVEL="${WASM_OPT_LEVEL:-s}"
 label="${BUILD_LABEL:-engine-${CARGO_PROFILE_RELEASE_OPT_LEVEL}}"
 if [[ -n "${DEMOTAPE_ROOT:-}" ]]; then
@@ -26,6 +25,10 @@ case "$phase" in
   wasm|export|package|all) ;;
   *) echo "Usage: bash build.sh [wasm|export|package|all] [native-source.json]" >&2; exit 2 ;;
 esac
+
+if [[ "$phase" == wasm || "$phase" == all || ( "$phase" == export && -n "${DEMOTAPE_ROOT:-}" ) ]]; then
+  PYTHON="$(command -v python3 || command -v python)"
+fi
 
 if [[ "$phase" == wasm || "$phase" == all ]]; then
   # Rust panic locations also carry compiler source paths in stripped WASM.

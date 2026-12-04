@@ -1,7 +1,10 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const kernel = "b10699af92d264783ad3d8ecb7188afb8c5f13ce";
-const botSHA256 = "605b2e78701db20eb122b6eb8e0feaa3a8287ed4e42b072f474775a8e45f16dd";
+export const MODULE_SHA256 = "4de1e8b88b5d885e5fffe3ecb1c1bd25cf2a790e3d8ebf02bd33eaa409c2f509";
+export const MODULE_BYTES = 34_015_138;
+export const BOT_SHA256 = "605b2e78701db20eb122b6eb8e0feaa3a8287ed4e42b072f474775a8e45f16dd";
+export const BOT_BYTES = 741_960;
 const featureContract = "1f894f0dcaaeb4e5ac0233e3f39d866c0dddca494f1afc8152107bded0551a4d";
 const featureEncoding = "4c592d136a74240f40b12c638203ab1758ed3cd63748ab7cd2788a60a78850a3";
 const embeddingRows = 193;
@@ -68,7 +71,7 @@ function be(value, width) {
 }
 
 async function leanFiles(lean) {
-  if (lean.byteLength !== 741960 || await sha256(lean) !== botSHA256) {
+  if (lean.byteLength !== BOT_BYTES || await sha256(lean) !== BOT_SHA256) {
     throw new Error("Basilisk 3 weights differ from the verified export");
   }
   const layout = [
@@ -343,6 +346,17 @@ export async function decompress(bytes) {
   }
 }
 
+export async function compileEngine(bytes) {
+  const wasm = await decompress(bytes);
+  if (wasm.byteLength !== MODULE_BYTES) {
+    throw new Error("Basilisk 3 WASM byte count differs from the pinned module.");
+  }
+  if (await sha256(wasm) !== MODULE_SHA256) {
+    throw new Error("Basilisk 3 WASM SHA-256 differs from the pinned module.");
+  }
+  return WebAssembly.compile(wasm);
+}
+
 export async function instantiateEngine(module, files) {
   const runtime = wasi(files);
   const instance = await WebAssembly.instantiate(module, { wasi_snapshot_preview1: runtime.imports });
@@ -392,12 +406,12 @@ export async function createEngine(module, weights) {
 async function fetchBytes(url) {
   const response = await fetch(url);
   if (!response.ok) throw new Error("Could not load " + url + " (HTTP " + response.status + ")");
-  return decompress(await response.arrayBuffer());
+  return response.arrayBuffer();
 }
 
 export async function loadEngine(wasmUrl, botUrl) {
   const [wasm, bot] = await Promise.all([fetchBytes(wasmUrl), fetchBytes(botUrl)]);
-  return createEngine(await WebAssembly.compile(wasm), bot);
+  return createEngine(await compileEngine(wasm), await decompress(bot));
 }
 
 export function playGame(engine, { seed, decks, startingSeat }) {
