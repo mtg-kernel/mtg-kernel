@@ -364,6 +364,11 @@ pub(crate) fn resolve_owned(
     if crate::engine::stop_crossed_at_v1(state, item.source) {
         return Ok(());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(
+        state,
+        "Conqueror gain after replay borrow",
+    );
     let start = state.engine.event_history.len();
     if let Err(crossed) = crate::event::try_propose_and_commit(
         state,

@@ -85,6 +85,90 @@ mod limited {
     use crate::fake_your_own_death_v50::spell_custody::JournalV50;
     use crate::fishing_pole_v39::lifecycle::JournalV39;
 
+    #[test]
+    fn legend_departure_receipt_crossing_stops_before_building_the_move_batch() {
+        let mut state = world();
+        let equipped = put(&mut state, P0, "Zul Ashur, Lich Lord", Zone::Battlefield);
+        put(&mut state, P0, "High Fae Trickster", Zone::Battlefield);
+        let rod = put(&mut state, P0, "Black Mage's Rod", Zone::Battlefield);
+        state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+        activate(&mut state, rod, 0);
+        before_resolution(
+            &mut state,
+            rod,
+            StackItemKind::ActivatedAbility,
+            &[Target::Object(equipped)],
+        );
+        step(&mut state, Action::Pass).unwrap();
+        assert!(state.objects.get(equipped).attachments.contains(&rod));
+
+        let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+        let keep = put(&mut state, P0, "Zul Ashur, Lich Lord", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        cast(&mut state, bolt);
+        assert!(
+            matches!(advance_until_decision(&mut state), Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Player(P1)))
+        );
+        step(&mut state, Action::ChooseTarget(Target::Player(P1))).unwrap();
+        state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 2;
+        cast(&mut state, keep);
+        before_resolution(&mut state, keep, StackItemKind::Spell, &[]);
+        assert!(
+            matches!(answer_and_advance(&mut state, Action::Pass), Decision::ChooseLegendPermanent { candidates, .. }
+            if candidates.contains(&equipped) && candidates.contains(&keep))
+        );
+        assert_eq!(state.stack.last().unwrap().source, equipped);
+
+        let ((fit, _), (crossed, _)) = at_bound(
+            &state,
+            equipped,
+            |state| answer_and_advance(state, Action::ChooseLegendPermanent(keep)),
+            |event| matches!(event, CommittedEvent::EquipmentDamageDepartureV4 { .. }),
+        );
+        assert_eq!(fit.objects.get(equipped).zone, Zone::Graveyard);
+        assert_eq!(crossed.objects.get(equipped).zone, Zone::Battlefield);
+    }
+
+    #[test]
+    fn conqueror_borrow_crossing_stops_before_the_actual_gain() {
+        let mut state = world();
+        let conqueror = put(&mut state, P0, "Bloodthirsty Conqueror", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 5;
+        cast(&mut state, conqueror);
+        before_resolution(&mut state, conqueror, StackItemKind::Spell, &[]);
+        step(&mut state, Action::Pass).unwrap();
+        let drake = put(&mut state, P0, "Drake Hatcher", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+        cast(&mut state, drake);
+        before_resolution(&mut state, drake, StackItemKind::Spell, &[]);
+        step(&mut state, Action::Pass).unwrap();
+        assert!(crate::drake_hatcher_v1::custody::relevant(&state));
+
+        let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        cast(&mut state, bolt);
+        before_resolution(
+            &mut state,
+            bolt,
+            StackItemKind::Spell,
+            &[Target::Player(P1)],
+        );
+        step(&mut state, Action::Pass).unwrap();
+        before_resolution(&mut state, conqueror, StackItemKind::TriggeredAbility, &[]);
+        let (fit, crossed) = resolve_at_bound(&state, conqueror, |event| {
+            matches!(event, CommittedEvent::ConquerorGainReplayBorrowV49 { .. })
+        });
+        assert_eq!(
+            fit.players[P0.index()].life,
+            state.players[P0.index()].life + 3
+        );
+        assert_eq!(
+            crossed.players[P0.index()].life,
+            state.players[P0.index()].life
+        );
+    }
+
     fn next_trigger_after_pass(state: &mut GameState) -> ObjectId {
         if let Decision::OrderTriggers { pending, .. } = answer_and_advance(state, Action::Pass) {
             answer_and_advance(state, Action::OrderTriggers((0..pending.len()).collect()));
