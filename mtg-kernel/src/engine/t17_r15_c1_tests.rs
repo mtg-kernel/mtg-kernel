@@ -311,7 +311,9 @@ fn iceberg_sacrifice_crossing_stops_before_the_move_or_scry_frame() {
 
 fn cast_acererak(state: &mut GameState) -> ObjectId {
     let acererak = put(state, P0, dungeons::ACERERAK, Zone::Hand);
-    pay_from_pool(state, P0, ManaColor::B, 2);
+    if !crate::eternal_cards_v1::e3::aluren_flash(state, acererak) {
+        pay_from_pool(state, P0, ManaColor::B, 2);
+    }
     issue_and_step_for_test(state, Action::CastSpell(acererak)).unwrap();
     acererak
 }
