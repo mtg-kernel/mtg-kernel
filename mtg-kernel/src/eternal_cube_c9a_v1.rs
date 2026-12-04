@@ -1657,6 +1657,11 @@ fn try_drive(
                 .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
                 .collect();
             event::try_propose_and_commit_batch(state, events)?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Crabomination castable roster",
+            );
             let castable: Vec<EffectObjectBinding> = to_exile
                 .into_iter()
                 .filter(|&card| {

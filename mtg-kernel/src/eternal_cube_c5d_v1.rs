@@ -956,6 +956,11 @@ fn stage_copy(
         event::try_propose_and_commit_batch(state, vec![copy_proposal(template, player)])?;
         return Ok(false);
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(
+        state,
+        "Fractured Identity Aura host setup",
+    );
     let count = crate::doubling_season_v48::ReplacementInputV48::capture(state, player)
         .replaced_token_count(1)?;
     let hosts = aura_hosts(state, template);

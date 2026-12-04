@@ -50,6 +50,7 @@ struct Case {
 struct Outcome {
     state: GameState,
     held: EffectContinuation,
+    late_work: Vec<&'static str>,
 }
 
 enum Operation {
@@ -216,31 +217,32 @@ impl Case {
         let op = op.into();
         let initial = self.held();
         let run = |state: &mut GameState| {
+            late_writes_v1::take();
             let mut held = initial.clone();
             let result = op.run(state, &mut held);
-            (held, result)
+            (held, result, late_writes_v1::take())
         };
         let mut control = self.state.clone();
         start_at(&mut control, 0);
-        let (control_held, control_result) = run(&mut control);
+        let (control_held, control_result, _) = run(&mut control);
         assert!(control_result.is_ok(), "{control_result:?}");
         assert_eq!(control.engine.halted, None);
         let cost = steps_since_decision_v1(&control);
 
         let mut fit = self.state.clone();
         start_at(&mut fit, STEP_BOUND_V1 - cost);
-        let (fit_held, fit_result) = run(&mut fit);
+        let (fit_held, fit_result, fit_work) = run(&mut fit);
         assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
         assert_eq!(fit_result, control_result);
         assert_eq!(fit_held, control_held);
         assert_eq!(fit, control);
 
-        let (_, (stopped, (held, result, late))) = around_receipt(
+        let (_, (stopped, ((held, result, late_work), late))) = around_receipt(
             &self.state,
             |state| {
                 late_charges_v1::take();
-                let (held, result) = run(state);
-                (held, result, late_charges_v1::take())
+                let outcome = run(state);
+                (outcome, late_charges_v1::take())
             },
             receipt,
         );
@@ -253,10 +255,12 @@ impl Case {
             Outcome {
                 state: fit,
                 held: fit_held,
+                late_work: fit_work,
             },
             Outcome {
                 state: stopped,
                 held,
+                late_work,
             },
         )
     }
@@ -595,12 +599,26 @@ fn torsten_stops_before_bottoming_the_unselected_card() {
 
 #[test]
 fn sunfall_stops_before_incubating() {
-    let mut case = Case::new("Sunfall", Zone::Stack);
-    let elf = put(&mut case.state, P1, "Llanowar Elves", Zone::Battlefield);
+    let mut state = ready_state();
+    let elf = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+    let sunfall = put(&mut state, P0, "Sunfall", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::W.pool_index()] = 2;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(sunfall)).unwrap();
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let item = state.stack.last().unwrap().clone();
+    assert_eq!((item.source, item.kind), (sunfall, StackItemKind::Spell));
+    let case = Case { state, item };
     let (fit, stopped) = case.boundary(
         EternalOpV1::C5cV1(C5cOpV1::SunfallV1),
         moved(elf, Zone::Battlefield, Zone::Exile),
     );
+    let work = stopped.late_work;
+    assert!(!work.contains(&"Sunfall exile tally"), "{work:?}");
+    assert!(fit.late_work.is_empty(), "{:?}", fit.late_work);
     assert_eq!(fit.state.players[0].battlefield.len(), 1);
     assert!(stopped.state.players[0].battlefield.is_empty());
 }

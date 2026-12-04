@@ -10377,6 +10377,8 @@ fn try_commit_cost_components_from_plan_v1(
             CostComponent::Crew(_) => {
                 crate::standard_cards_v1::record_crew(state, source, object_cost_chosen);
                 for &object in object_cost_chosen {
+                    #[cfg(test)]
+                    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "crew tap loop");
                     event::try_propose_and_commit(state, ProposedEvent::tap(object))?;
                 }
             }
@@ -17208,6 +17210,8 @@ fn turn_face_up_scoped(
         crossed.settle_at(state, id);
         return Ok(());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "turned face up hooks");
     // A Bane of the Living owes its X (Premodern wave P2a).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_premodern_p2a_v1::statics::turned_face_up(state, id);

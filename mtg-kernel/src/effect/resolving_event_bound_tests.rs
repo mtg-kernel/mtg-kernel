@@ -4,6 +4,7 @@ use crate::event::CommittedEvent;
 use crate::mana::ManaColor;
 use crate::policy_observation_v6::tests::put;
 use crate::step_bound_v1::{
+    late_writes_v1,
     receipt_tests_v1::{around_receipt, start_at},
     steps_since_decision_v1, STEP_BOUND_V1,
 };
@@ -136,6 +137,16 @@ fn native_boundary(
     op: EffectOp,
     receipt: impl Fn(&CommittedEvent) -> bool,
 ) -> (GameState, GameState) {
+    let (fit, crossed, _) = native_boundary_with_work(origin, ctx, op, receipt);
+    (fit, crossed)
+}
+
+fn native_boundary_with_work(
+    origin: &GameState,
+    ctx: &ExecCtx,
+    op: EffectOp,
+    receipt: impl Fn(&CommittedEvent) -> bool,
+) -> (GameState, GameState, Vec<&'static str>) {
     let run = |state: &mut GameState| try_execute_v1(&op, ctx, state);
     let mut control = origin.clone();
     start_at(&mut control, 0);
@@ -151,7 +162,15 @@ fn native_boundary(
     assert_eq!(fit.state_hash(), control.state_hash());
     assert_eq!(fit.engine.event_history, control.engine.event_history);
 
-    let (_, (mut crossed, result)) = around_receipt(origin, run, receipt);
+    let (_, (mut crossed, (result, work))) = around_receipt(
+        origin,
+        |state| {
+            late_writes_v1::take();
+            let result = run(state);
+            (result, late_writes_v1::take())
+        },
+        receipt,
+    );
     assert!(result.is_err());
     assert_source(&crossed, ctx.source);
     let len = crossed.engine.event_history.len();
@@ -160,7 +179,7 @@ fn native_boundary(
     assert_source(&crossed, ctx.source);
     assert_eq!(crossed.engine.event_history.len(), len);
     assert_eq!(crossed.state_hash(), hash);
-    (fit, crossed)
+    (fit, crossed, work)
 }
 
 #[test]
@@ -223,12 +242,23 @@ fn confidant_stops_before_the_hand_reveal_and_life_loss() {
 fn incubate_stops_before_the_counter_placement() {
     let mut state = world();
     let source = put(&mut state, P0, "Sunfall", Zone::Hand);
-    let (fit, crossed) = native_boundary(
+    state.players[0].mana_pool[ManaColor::W.pool_index()] = 2;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let item = state.stack.last().unwrap();
+    assert_eq!((item.source, item.kind), (source, StackItemKind::Spell));
+    let ctx = driver_context(&state, item);
+    let (fit, crossed, work) = native_boundary_with_work(
         &state,
-        &ability(&state, source, StackItemKind::Spell),
+        &ctx,
         EffectOp::Incubate { amount: 2 },
         created("Incubator Token"),
     );
+    assert!(!work.contains(&"incubate token lookup"), "{work:?}");
     let token = tokens(&fit, "Incubator Token")[0];
     assert_eq!(fit.objects.get(token).counters.plus1_plus1, 2);
     assert_eq!(crossed.objects.get(token).counters.plus1_plus1, 0);

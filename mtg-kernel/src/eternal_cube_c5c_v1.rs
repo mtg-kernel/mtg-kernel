@@ -623,6 +623,8 @@ fn exile_all_creatures(state: &mut GameState) -> Result<u32, BoundCrossedV1> {
     if state.engine.halted.is_some() || crate::graveyard_order_v1::paused(state) {
         return Ok(0);
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Sunfall exile tally");
     let exiled = creatures
         .iter()
         .filter(|&&link| !link_live_in(state, link, Zone::Battlefield))

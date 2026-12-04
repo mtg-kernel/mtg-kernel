@@ -8,7 +8,7 @@ use crate::eternal_cards_v1::EternalOpV1;
 use crate::eternal_legacy_e5b_v1::E5bOpV1;
 use crate::policy_observation_v6::tests::put;
 use crate::step_bound_v1::{
-    crossed_terminal_v1, late_charges_v1,
+    crossed_terminal_v1, late_charges_v1, late_writes_v1,
     receipt_tests_v1::{around_receipt, start_at},
     steps_since_decision_v1, STEP_BOUND_V1,
 };
@@ -198,10 +198,14 @@ fn turned_face_up_receipt_stops_before_hooks_triggers_and_priority_writes() {
     assert!(available_activatable_abilities(P0, &state).contains(&(angel, 255)));
     state.engine.priority_passes = [true, false];
 
-    let ((fit, completed), (crossed, stopped)) = bounded(
+    let ((fit, (completed, _)), (crossed, (stopped, work))) = bounded(
         &state,
         angel,
-        |state| step_without_linked_aura_v1(state, Action::ActivateAbility(angel, 255)),
+        |state| {
+            late_writes_v1::take();
+            let result = step_without_linked_aura_v1(state, Action::ActivateAbility(angel, 255));
+            (result, late_writes_v1::take())
+        },
         |event| matches!(event, CommittedEvent::TurnedFaceUp { object, .. } if *object == angel),
     );
     completed.unwrap();
@@ -209,6 +213,7 @@ fn turned_face_up_receipt_stops_before_hooks_triggers_and_priority_writes() {
     assert_eq!(fit.engine.priority_passes, [false, false]);
 
     stopped.unwrap();
+    assert!(!work.contains(&"turned face up hooks"), "{work:?}");
     assert!(crossed.objects.get(angel).v4.face_down_v1.is_none());
     assert_eq!(
         crossed.engine.pending_triggers,

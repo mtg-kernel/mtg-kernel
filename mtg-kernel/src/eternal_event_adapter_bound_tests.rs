@@ -4,17 +4,18 @@
 
 use crate::card_def::card_id_by_name;
 use crate::effect::{EffectContinuation, EffectObjectBinding, EffectOp, ExecCtx};
-use crate::engine::{self, Decision, UnsupportedMechanic};
+use crate::engine::{self, Action, Decision, UnsupportedMechanic};
 use crate::eternal_cards_v1::{self, EternalOpV1};
 use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
+use crate::mana::ManaColor;
 use crate::policy_observation_v6::tests::put;
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, ObservationNoteKindV1, StackItem,
     StackItemKind, StackTargetContractV4, Step, Target, Zone,
 };
 use crate::step_bound_v1::{
-    crossed_terminal_v1, late_charges_v1,
+    crossed_terminal_v1, late_charges_v1, late_writes_v1,
     receipt_tests_v1::{around_receipt, start_at},
     steps_since_decision_v1, STEP_BOUND_V1,
 };
@@ -78,6 +79,42 @@ fn context(
     assert!(engine::copy_legal_targets_v1(state, &item, &legal).is_empty());
     let ctx = engine::resolution_exec_ctx_v1(state, &item, None, Vec::new());
     Resolving { item, ctx }
+}
+
+/// Put the card's real trigger on the stack, then take the item as the
+/// resolution driver does before running its effect.
+fn live_trigger_context(state: &mut GameState, source: ObjectId) -> Resolving {
+    for _ in 0..16 {
+        let action = match engine::advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } => {
+                if let Some(item) = state.stack.last().filter(|item| {
+                    item.source == source && item.kind == StackItemKind::TriggeredAbility
+                }) {
+                    let niv = crate::event::niv_damage_origin_for_resolving_item_v1(state, item);
+                    let legal = vec![true; item.targets.len()];
+                    let copy_legal = engine::copy_legal_targets_v1(state, item, &legal);
+                    let ctx = engine::resolution_exec_ctx_v1(state, item, niv, copy_legal);
+                    return Resolving {
+                        item: state.stack.pop().unwrap(),
+                        ctx,
+                    };
+                }
+                Action::Pass
+            }
+            Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } if spell == source => {
+                assert!(legal_targets.contains(&Target::Player(P1)));
+                Action::ChooseTarget(Target::Player(P1))
+            }
+            other => panic!("expected the fixture's trigger, got {other:?}"),
+        };
+        engine::step(state, action).unwrap();
+    }
+    panic!("fixture trigger was not put on the stack");
 }
 
 fn spell(state: &mut GameState, name: &str) -> ObjectId {
@@ -563,22 +600,36 @@ fn barrowgoyf_and_crabomination_stop_before_offering_a_choice() {
         ),
     ] {
         let mut state = world();
-        let source = put(&mut state, P0, name, Zone::Battlefield);
-        let (card, targets) = if destination == Zone::Exile {
-            (
-                put(&mut state, P1, "Sol Ring", Zone::Hand),
-                vec![Target::Player(P1)],
-            )
+        let (source, card) = if destination == Zone::Exile {
+            let source = put(&mut state, P0, name, Zone::Hand);
+            let card = put(&mut state, P1, "Sol Ring", Zone::Hand);
+            state.players[0].mana_pool[ManaColor::B.pool_index()] = 2;
+            state.players[0].mana_pool[ManaColor::C.pool_index()] = 4;
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+            (source, card)
         } else {
-            (put(&mut state, P0, "Llanowar Elves", Zone::Library), vec![])
+            let source = put(&mut state, P0, name, Zone::Battlefield);
+            let card = put(&mut state, P0, "Llanowar Elves", Zone::Library);
+            put(&mut state, P1, "Lightning Bolt", Zone::Graveyard);
+            state.step = Step::DeclareAttackers;
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+                .unwrap();
+            (source, card)
         };
-        let ctx = context(&state, source, StackItemKind::TriggeredAbility, &targets);
-        let ((_, (done, fit)), (_, (stopped, crossed))) = at_receipt(
+        let ctx = live_trigger_context(&mut state, source);
+        let ((_, (done, fit, _)), (_, (stopped, crossed, work))) = at_receipt(
             &state,
             source,
-            |s| run_frame(s, &ctx, &op),
+            |state| {
+                late_writes_v1::take();
+                let (result, pending) = run_frame(state, &ctx, &op);
+                (result, pending, late_writes_v1::take())
+            },
             moved(card, destination),
         );
+        if destination == Zone::Exile {
+            assert!(!work.contains(&"Crabomination castable roster"), "{work:?}");
+        }
         assert_eq!(done, Ok(true));
         assert!(stopped.is_err());
         assert!(fit.choice.is_some());
@@ -855,16 +906,23 @@ fn oath_stops_at_an_ordinary_creature_entry_before_milling_the_prefix() {
     use crate::eternal_e5a_v1::E5aOpV1;
     let mut state = world();
     let source = put(&mut state, P0, "Oath of Druids", Zone::Battlefield);
+    put(&mut state, P1, "Jackal Pup", Zone::Battlefield);
     let prefix = put(&mut state, P0, "Island", Zone::Library);
     let creature = put(&mut state, P0, "Llanowar Elves", Zone::Library);
-    let ctx = context(&state, source, StackItemKind::TriggeredAbility, &[]);
+    state.step = Step::Untap;
+    let ctx = live_trigger_context(&mut state, source);
     let op = EternalOpV1::E5aV1(E5aOpV1::OathRevealV1 { player: P0 });
-    let ((fit, (done, _)), (crossed, (stopped, _))) = at_receipt(
+    let ((fit, (done, _)), (crossed, (stopped, work))) = at_receipt(
         &state,
         source,
-        |s| run_frame(s, &ctx, &op),
+        |state| {
+            late_writes_v1::take();
+            let (result, _) = run_frame(state, &ctx, &op);
+            (result, late_writes_v1::take())
+        },
         moved(creature, Zone::Battlefield),
     );
+    assert!(!work.contains(&"Oath revealed prefix"), "{work:?}");
     assert_eq!(done, Ok(false));
     assert!(stopped.is_err());
     assert_eq!(fit.objects.get(prefix).zone, Zone::Graveyard);

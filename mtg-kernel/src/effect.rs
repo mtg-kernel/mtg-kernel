@@ -24106,6 +24106,8 @@ fn execute_in_departure_scope_v1(
                 ctx.source,
                 event::ProposedEvent::create_token(incubator, ctx.controller),
             )?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "incubate token lookup");
             let created = state
                 .engine
                 .event_log
