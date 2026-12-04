@@ -38555,6 +38555,11 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
     {
         let mut scene = state.clone();
         let materialized = materialize_aborted_cast_v1(&mut scene, &pending, cast_method);
+        if stop_crossed_at_v1(&mut scene, pending.spell) {
+            // Carry the settled source and budget from the discarded scene.
+            crate::step_bound_v1::carry_staged_work_v1(state, &mut scene);
+            return;
+        }
         if let Err(source) = validate_battlefield_pt(&scene) {
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
@@ -38562,8 +38567,14 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
         *state = scene;
         materialized
     } else {
-        materialize_aborted_cast_v1(state, &pending, cast_method)
+        let materialized = materialize_aborted_cast_v1(state, &pending, cast_method);
+        if stop_crossed_at_v1(state, pending.spell) {
+            return;
+        }
+        materialized
     };
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "aborted cast continuation");
     let AbortedCastSceneV1 {
         was_face_down,
         owner,
@@ -38773,15 +38784,23 @@ fn materialize_aborted_cast_v1(
             zone_change_count,
         );
     }
-    let rollback_from = state.engine.event_history.len();
-    crate::effect::harvester_v1::record_rollback(state, pending, harvester_rollback);
-    record_paid_cost_card_cast_abort_v1(state, pending.spell, rollback_from);
-    tinybones_v72::aborted(state, pending);
-    AbortedCastSceneV1 {
+    let materialized = AbortedCastSceneV1 {
         was_face_down,
         owner,
         to_zone,
+    };
+    let rollback_from = state.engine.event_history.len();
+    crate::effect::harvester_v1::record_rollback(state, pending, harvester_rollback);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return materialized;
     }
+    record_paid_cost_card_cast_abort_v1(state, pending.spell, rollback_from);
+    if crate::step_bound_v1::crossed_v1(state).is_ok() {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Tinybones abort journal");
+        tinybones_v72::aborted(state, pending);
+    }
+    materialized
 }
 
 /// Commit the private reveal, mana, sacrifice and publication together. A

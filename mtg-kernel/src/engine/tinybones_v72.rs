@@ -950,6 +950,9 @@ pub(super) fn aborted(state: &mut GameState, p: &PendingCast) {
             );
         }
     }
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     if let Some(origin) = p
         .source_contract
         .spell_cast_origin
