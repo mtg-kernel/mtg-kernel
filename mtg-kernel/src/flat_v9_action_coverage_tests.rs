@@ -3852,6 +3852,77 @@ fn relabeled_session_v1(
     )
 }
 
+#[test]
+fn flat_v9_rebuild_keeps_renumbered_spell_copy_records() {
+    use crate::event::CommittedEvent;
+    use crate::state::Target;
+
+    let actor = PlayerId::P0;
+    let mut state = ready_v1(actor);
+    let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
+    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+    engine::step(
+        &mut state,
+        Action::ChooseTarget(Target::Player(actor.opponent())),
+    )
+    .unwrap();
+    assert!(matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let cast = state.stack.last().unwrap().v4.stack_item_id;
+    let (first, first_row) = engine::copy_spell_for(&mut state, bolt, actor).unwrap();
+    let (second, second_row) = engine::copy_spell_for(&mut state, bolt, actor).unwrap();
+
+    let (mut objects, _) = renumbering_v1(&state, 0);
+    objects.swap(first.0 as usize, second.0 as usize);
+    let stack_items = std::collections::BTreeMap::from([
+        (cast.0, second_row.0),
+        (first_row.0, first_row.0),
+        (second_row.0, cast.0),
+    ]);
+
+    // Rebuild while both copies are live, then again after the top copy
+    // ceases. The same renumbering must apply to its saved departure.
+    for after_departure in [false, true] {
+        if after_departure {
+            for _ in 0..2 {
+                assert!(matches!(
+                    engine::advance_until_decision(&mut state),
+                    Decision::CastSpellOrPass { .. }
+                ));
+                engine::step(&mut state, Action::Pass).unwrap();
+            }
+            engine::advance_until_decision(&mut state);
+            assert!(!state.stack.iter().any(|item| item.source == second));
+        }
+        let run = RunV1::new("copy-record-renumbering".into(), actor, state.clone());
+        let rebuilt = relabeled_session_v1(&run.session, &objects, &stack_items);
+        assert!(matches!(
+            rebuilt.current_response(),
+            crate::rl_session::FastActorResponseV1::Decision(_)
+        ));
+        assert_eq!(
+            rebuilt.diagnostic_current_action_semantics().unwrap(),
+            run.menu()
+        );
+        let restored = rebuilt.game_state();
+        let expected_top = if after_departure { first } else { second };
+        assert_eq!(
+            restored.stack.last().unwrap().source.0,
+            objects[expected_top.0 as usize]
+        );
+        assert_eq!(
+            restored.engine.event_history.iter().any(|event| {
+                matches!(event, CommittedEvent::SpellCopyCeasedV1 { copy, stack_item_id }
+                    if copy.0 == objects[second.0 as usize] && *stack_item_id == cast)
+            }),
+            after_departure
+        );
+    }
+}
+
 /// The FlatV9 tensor digest of a rebuilt session's live decision; B21 needs
 /// it on both sides, so a refusal or a missing decision is an error.
 fn imported_digest_v1(session: &FastActorSessionV1) -> Result<String, String> {

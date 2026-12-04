@@ -1467,13 +1467,6 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
         );
         let mut stripped = state.clone();
         assert_eq!(stripped.stack.pop().unwrap().source, enroot);
-        stripped
-            .eternal_v1
-            .as_mut()
-            .unwrap()
-            .e7b
-            .prepare_copies
-            .clear();
         let mut stripped = serde_json::from_slice(&serde_json::to_vec(&stripped).unwrap()).unwrap();
         assert!(engine::step(&mut stripped, Action::Pass)
             .unwrap_err()
@@ -1539,11 +1532,7 @@ fn prepared_spell_copies_cease_when_removed_from_the_stack() {
         );
         let mut without_departure =
             serde_json::from_slice(&serde_json::to_vec(&without_departure).unwrap()).unwrap();
-        assert!(matches!(
-            engine::advance_until_decision(&mut without_departure),
-            Decision::Halted { mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation, source }
-                if source == enroot
-        ));
+        assert_eq!(next(&mut without_departure), next(&mut state.clone()));
 
         let mut restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert_eq!(next(&mut restored), next(&mut state));

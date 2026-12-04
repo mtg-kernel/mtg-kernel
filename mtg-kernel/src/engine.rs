@@ -2508,15 +2508,16 @@ fn spell_copy_parent_cast_v1(
 
 /// Whether the copy `object` names a physical parent whose cast the history
 /// shows with no receipt naming it (a build before receipts, or a receipt an
-/// infoset export replaced with a template): an earlier, distinct card, not
-/// a copy, named by a `SpellCast` marker.
+/// infoset export replaced with a template). The distinct physical parent
+/// must have a cast marker before the copy was made.
 fn parent_cast_without_receipt_v1(
     state: &GameState,
     object: ObjectId,
     origin: SpellCopyOriginV4,
+    created_at: usize,
 ) -> bool {
     !origin.parent_was_copy
-        && origin.parent.0 < object.0
+        && origin.parent != object
         && state
             .objects
             .try_get(origin.parent)
@@ -2525,8 +2526,9 @@ fn parent_cast_without_receipt_v1(
             .engine
             .event_history
             .of_kinds_v2(&[EventKindV1::SpellCast])
-            .any(|(_, event)| {
-                matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == origin.parent)
+            .any(|(at, event)| {
+                at < created_at
+                    && matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == origin.parent)
             })
 }
 
@@ -2874,8 +2876,8 @@ fn spell_copy_parent_matches_v1(
     origin: SpellCopyOriginV4,
     parent: &crate::state::GameObject,
 ) -> Result<bool, String> {
-    if let Some((created_at, created, recorded)) = spell_copy_creation_v1(state, child)? {
-        if recorded != origin || !copy_follows_its_parent_v1(state, origin, created_at, created)? {
+    if let Some((created_at, _, recorded)) = spell_copy_creation_v1(state, child)? {
+        if recorded != origin || !copy_follows_its_parent_v1(state, origin, created_at)? {
             return Ok(false);
         }
     }
@@ -2905,13 +2907,9 @@ fn spell_copy_parent_matches_v1(
             .is_none_or(|row| crate::eternal_vintage_e7b_v1::spell_caster(state, row).is_some()))
 }
 
-/// Whether the copy created at history position `created_at`, with stack
-/// incarnation `created`, follows the parent `origin` names. Every producer
-/// copies a parent that was already published on the stack: a physical
-/// parent by its cast receipt in the incarnation the origin names, a parent
-/// copy by its own creation record. So that publication comes earlier in the
-/// history and took an earlier stack incarnation from the allocator. A
-/// parent from a build before receipts or copy records shows no publication.
+/// A copy follows its parent's publication, the cast receipt for a physical
+/// spell or the creation record for another copy. Older saves may have no
+/// publication for the parent.
 ///
 /// A copy of a copy is made while its parent copy is on the stack or
 /// resolving (`copy_spell_for`, Lutri, Chain Lightning's
@@ -2928,27 +2926,21 @@ fn copy_follows_its_parent_v1(
     state: &GameState,
     origin: SpellCopyOriginV4,
     created_at: usize,
-    created: StackItemId,
 ) -> Result<bool, String> {
     if origin.parent_was_copy {
         let after_parent =
-            spell_copy_creation_v1(state, origin.parent)?.is_none_or(|(parent_at, parent, _)| {
-                parent_at < created_at
-                    && parent < created
-                    && !stack_emptied_between_v1(state, parent_at, created_at)
+            spell_copy_creation_v1(state, origin.parent)?.is_none_or(|(parent_at, _, _)| {
+                parent_at < created_at && !stack_emptied_between_v1(state, parent_at, created_at)
             });
         let before_parent_left = spell_copy_departures_v1(state, origin.parent)
             .next()
             .is_none_or(|(left, _)| created_at < left);
         return Ok(after_parent && before_parent_left);
     }
-    let Some((cast_at, receipt)) = spell_copy_parent_cast_v1(state, origin)? else {
+    let Some((cast_at, _)) = spell_copy_parent_cast_v1(state, origin)? else {
         return Ok(true);
     };
-    if cast_at >= created_at
-        || receipt.stack_item_id >= created
-        || stack_emptied_between_v1(state, cast_at, created_at)
-    {
+    if cast_at >= created_at || stack_emptied_between_v1(state, cast_at, created_at) {
         return Ok(false);
     }
     Ok(!(copies_itself_on_the_stack_v1(origin.parent_card_def)
@@ -2980,19 +2972,17 @@ fn validate_ceased_spell_copy_v1(state: &GameState, copy: ObjectId) -> Result<()
         (Some(_), Some(_)) => Err("spell copy departure does not follow its creation".into()),
         // A copy created before the records that ceased after them: its
         // departure still follows its parent's publication (the cast
-        // receipt, or the parent copy's creation), with a later stack
-        // incarnation.
-        (None, Some((ceased_at, ceased))) => {
+        // receipt, or the parent copy's creation) in the history.
+        (None, Some((ceased_at, _))) => {
             let Some(origin) = state.objects.get(copy).spell_copy_origin else {
                 return Ok(());
             };
-            let parent = if origin.parent_was_copy {
-                spell_copy_creation_v1(state, origin.parent)?.map(|(at, id, _)| (at, id))
+            let parent_at = if origin.parent_was_copy {
+                spell_copy_creation_v1(state, origin.parent)?.map(|(at, _, _)| at)
             } else {
-                spell_copy_parent_cast_v1(state, origin)?
-                    .map(|(at, receipt)| (at, receipt.stack_item_id))
+                spell_copy_parent_cast_v1(state, origin)?.map(|(at, _)| at)
             };
-            if parent.is_some_and(|(at, id)| at >= ceased_at || id >= ceased) {
+            if parent_at.is_some_and(|at| at >= ceased_at) {
                 return Err("spell copy departure precedes its parent".into());
             }
             Ok(())
@@ -3081,24 +3071,13 @@ fn replay_owned_spell_row_v1(
 /// onto another object would otherwise leave its copy without one, which
 /// alone is a save from before the records.
 ///
-/// Creations also keep the order their producers made them in: each one
-/// appends the copy's arena object, then takes the next stack incarnation,
-/// then publishes the creation. So later creations name later arena objects
-/// and later stack incarnations, and copies with the same origin (Storm
-/// siblings) cannot exchange their records.
-///
 /// Every record's stack incarnation is one the allocator issued (no later
 /// than its saved counter) and the copy's own: no cast receipt, no other
 /// copy's record and no stack row but its own spell row holds it. An
 /// infoset template keeps the identity but hides the copy object. Live
 /// copies sit above their live parent, and spells with records keep their
-/// allocation order on the stack.
-///
-/// Casts and copies take their stack incarnations from one allocator, and
-/// each publishes its record before the next one is issued: a cast its
-/// receipt when it completes (nothing is copied while a spell is being
-/// cast), a copy its creation at once. So creations and cast receipts also
-/// increase together in history order.
+/// recorded order on the stack. Rebuilding a state can change the numbers
+/// of its objects and stack incarnations without changing that order.
 fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
     let history = &state.engine.event_history;
     // A record naming no object halts on no particular source.
@@ -3109,57 +3088,19 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
             ObjectId(0)
         }
     };
-    let out_of_order = |copy: ObjectId| -> Result<(), (ObjectId, String)> {
-        Err((
-            source_of(copy),
-            "spell copy creations are out of their allocation order".to_string(),
-        ))
-    };
-    let mut cast_so_far: Option<StackItemId> = None;
-    let mut created_so_far: Option<(ObjectId, StackItemId)> = None;
-    let mut cast = std::collections::BTreeMap::new();
-    for (at, event) in history.of_kinds_v2(&[
-        EventKindV1::SpellCopyCreatedV1,
-        EventKindV1::PublishedCastIdentityV1,
-    ]) {
-        match event {
-            CommittedEvent::SpellCopyCreatedV1 {
-                copy,
-                stack_item_id,
-                origin,
-            } => {
-                if usize::from(origin.parent_card_def) >= card_def::CARD_DEFS.len()
-                    && is_infoset_template_v1(state, *copy)
-                {
-                    return Err((
-                        source_of(*copy),
-                        "a spell copy record names no matching parent printing".into(),
-                    ));
-                }
-                if cast_so_far.is_some_and(|cast| cast >= *stack_item_id)
-                    || created_so_far.is_some_and(|(_, created)| created >= *stack_item_id)
-                {
-                    return out_of_order(*copy);
-                }
-                created_so_far = Some((*copy, *stack_item_id));
-            }
-            // A receipt an infoset export replaced with a template keeps its
-            // stack incarnation and its place.
+    // A receipt an infoset export replaced with a template keeps its stack
+    // incarnation and its place.
+    let cast: std::collections::BTreeMap<_, _> = history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .filter_map(|(at, event)| match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
-                if let Some((copy, _)) =
-                    created_so_far.filter(|(_, created)| *created >= receipt.stack_item_id)
-                {
-                    return out_of_order(copy);
-                }
-                cast_so_far = cast_so_far.max(Some(receipt.stack_item_id));
-                cast.insert(receipt.stack_item_id, at);
+                Some((receipt.stack_item_id, at))
             }
-            _ => {}
-        }
-    }
+            _ => None,
+        })
+        .collect();
     let mut created = std::collections::BTreeSet::new();
     let mut ceased = std::collections::BTreeSet::new();
-    let mut last_created: Option<ObjectId> = None;
     // An export can give one copy's creation and cease distinct templates.
     // They agree on the stack identity, which cannot also name a visible copy.
     let mut holder_of = std::collections::BTreeMap::new();
@@ -3182,8 +3123,18 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
             CommittedEvent::SpellCopyCreatedV1 {
                 copy,
                 stack_item_id,
-                ..
-            } => (*copy, *stack_item_id, true),
+                origin,
+            } => {
+                if usize::from(origin.parent_card_def) >= card_def::CARD_DEFS.len()
+                    && is_infoset_template_v1(state, *copy)
+                {
+                    return Err((
+                        source_of(*copy),
+                        "a spell copy record names no matching parent printing".into(),
+                    ));
+                }
+                (*copy, *stack_item_id, true)
+            }
             CommittedEvent::SpellCopyCeasedV1 {
                 copy,
                 stack_item_id,
@@ -3243,8 +3194,11 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                 "spell copy has duplicate records of one kind".into(),
             ));
         }
-        if creation && !template {
-            creation_of.insert(id, copy);
+        if creation && creation_of.insert(id, (holder, at)).is_some() {
+            return Err((
+                source_of(copy),
+                "spell copy has duplicate records of one kind".into(),
+            ));
         }
     }
     let mut row_of = std::collections::BTreeMap::new();
@@ -3262,7 +3216,7 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
     };
     // A cast or copy goes on top of the stack. A resolving row kept for a
     // choice returns to its own place, so those rows keep their order.
-    let mut below: Option<StackItemId> = None;
+    let mut below = None;
     for (at, row) in state.stack.iter().enumerate() {
         if row.kind != StackItemKind::Spell {
             continue;
@@ -3283,22 +3237,27 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
             return Err((row.source, "spell copy row sits below its parent".into()));
         }
         let id = row.v4.stack_item_id;
-        if creation_of.get(&id) != Some(&row.source) && !cast.contains_key(&id) {
+        let Some(recorded_at) = creation_of
+            .get(&id)
+            .filter(|(holder, _)| *holder == Some(row.source))
+            .map(|&(_, at)| at)
+            .or_else(|| cast.get(&id).copied())
+        else {
             continue;
-        }
-        if below.is_some_and(|below| below >= id) {
+        };
+        if below.is_some_and(|below| below >= recorded_at) {
             return Err((
                 row.source,
-                "spell rows are out of their allocation order".into(),
+                "spell rows are out of their recorded stack order".into(),
             ));
         }
-        below = Some(id);
+        below = Some(recorded_at);
     }
     for (_, event) in history.of_kinds_v2(&[
         EventKindV1::SpellCopyCreatedV1,
         EventKindV1::SpellCopyCeasedV1,
     ]) {
-        let (copy, named, first, in_order, owns_stack_row) = match event {
+        let (copy, named, first, owns_stack_row) = match event {
             CommittedEvent::SpellCopyCreatedV1 {
                 copy,
                 stack_item_id,
@@ -3308,26 +3267,21 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                 copy,
                 stack_item_id,
             } if is_infoset_template_v1(state, *copy) => {
-                (*copy, true, true, true, owns_row(*stack_item_id, *copy))
+                (*copy, true, true, owns_row(*stack_item_id, *copy))
             }
             CommittedEvent::SpellCopyCreatedV1 {
                 copy,
                 stack_item_id,
                 origin,
-            } => {
-                let in_order = last_created.is_none_or(|object| object < *copy);
-                last_created = Some(*copy);
-                (
-                    *copy,
-                    state
-                        .objects
-                        .try_get(*copy)
-                        .is_some_and(|object| object.spell_copy_origin == Some(*origin)),
-                    created.insert(*copy),
-                    in_order,
-                    owns_row(*stack_item_id, *copy),
-                )
-            }
+            } => (
+                *copy,
+                state
+                    .objects
+                    .try_get(*copy)
+                    .is_some_and(|object| object.spell_copy_origin == Some(*origin)),
+                created.insert(*copy),
+                owns_row(*stack_item_id, *copy),
+            ),
             CommittedEvent::SpellCopyCeasedV1 {
                 copy,
                 stack_item_id,
@@ -3340,7 +3294,6 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                     .iter()
                     .any(|item| item.kind == StackItemKind::Spell && item.source == *copy),
                 ceased.insert(*copy),
-                true,
                 owns_row(*stack_item_id, *copy),
             ),
             _ => continue,
@@ -3356,12 +3309,6 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
             return Err((
                 source,
                 "spell copy has duplicate records of one kind".into(),
-            ));
-        }
-        if !in_order {
-            return Err((
-                source,
-                "spell copy creations are out of their allocation order".into(),
             ));
         }
         if !owns_stack_row {
@@ -3474,9 +3421,9 @@ fn paused_resolution_items_v1(state: &GameState) -> std::collections::BTreeSet<u
 /// or, as a resolved permanent, at its entry. Its targets are final only
 /// while it is on the stack.
 ///
-/// Stack identities are issued in order, so an identity issued after one
-/// whose record follows the departure was issued after it too, and cannot
-/// have removed the lower copy.
+/// The records place casts and copies in time. An identity with no record
+/// and no unresolved row could belong to an ability that already resolved;
+/// its number cannot place that ability before or after a departure.
 ///
 /// Siblings are copies with one origin made together: no zone change,
 /// departure or cast comes between their creations (Storm and Thousand-Year
@@ -3519,8 +3466,7 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
     }
     // Each identity a record places, with the printing of its stack object
     // (a concealed cast shows none).
-    let mut issued_at: std::collections::BTreeMap<u64, (usize, Option<u16>)> =
-        std::collections::BTreeMap::new();
+    let mut issued = std::collections::BTreeMap::new();
     let mut creations = Vec::new();
     let mut apart = Vec::new();
     let mut damage_window = std::collections::BTreeMap::new();
@@ -3537,9 +3483,7 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
                 stack_item_id,
                 origin,
             } => {
-                issued_at
-                    .entry(stack_item_id.0)
-                    .or_insert((at, Some(origin.parent_card_def)));
+                issued.insert(at, (*stack_item_id, Some(origin.parent_card_def)));
                 if !is_infoset_template_v1(state, *copy) {
                     creations.push((*copy, *stack_item_id, at, *origin));
                 }
@@ -3549,9 +3493,7 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
                     crate::cast_identity_v1::PublicIdentityV1::Known { card_def } => Some(card_def),
                     crate::cast_identity_v1::PublicIdentityV1::Concealed { .. } => None,
                 };
-                issued_at
-                    .entry(receipt.stack_item_id.0)
-                    .or_insert((at, printing));
+                issued.insert(at, (receipt.stack_item_id, printing));
                 apart.push(at);
             }
             CommittedEvent::ZoneChange { .. } | CommittedEvent::PrepareCopyCeasedV1 { .. } => {
@@ -3585,6 +3527,7 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
         .map(|row| row.v4.stack_item_id.0)
         .filter(|id| !paused.contains(id))
         .collect();
+    let unplaced_remover = std::cell::OnceCell::new();
     // Each copy's exit, and whether an end-turn disposal took it (with the
     // whole stack, whatever its order; the resolving spell that ended the
     // turn records its own departure afterwards).
@@ -3621,7 +3564,7 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
         if disposed[index] || printing_copies_itself_resolving_v1(origin.parent_card_def) {
             continue;
         }
-        let above: Vec<StackItemId> = creations[index + 1..]
+        let above: Vec<_> = creations[index + 1..]
             .iter()
             .zip(&exits[index + 1..])
             .filter(|((_, _, created_at, sibling), exit)| {
@@ -3630,43 +3573,43 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
                     && *created_at < left
                     && exit.is_none_or(|exit| exit > left)
             })
-            .map(|((_, id, _, _), _)| *id)
+            .map(|((_, id, at, _), _)| (*id, *at))
             .collect();
-        let Some(upper) = above.iter().max().map(|id| id.0) else {
+        let Some(&(_, upper_at)) = above.last() else {
             continue;
         };
         if printing_may_target_spell_v1(origin.parent_card_def)
             && (!printing_spell_targets_recorded_v1(origin.parent_card_def)
-                || above.iter().any(|id| targeted.contains(&(lower, *id))))
+                || above.iter().any(|(id, _)| targeted.contains(&(lower, *id))))
         {
             continue;
         }
-        let issued_later = issued_at
-            .range(upper + 1..)
-            .find(|&(_, &(at, _))| at > left)
-            .map_or(state.engine.next_stack_item_id + 1, |(&id, _)| id);
-        // A later identity could have removed the lower copy only once it
-        // left the stack or while its resolution waits on a choice (one
-        // still there otherwise has not resolved), and only if no record
-        // places it (an ability, such as a Ward trigger) or it is a spell
-        // that can target a spell and, where spell targets are recorded,
-        // targeted the lower copy.
-        let could_remove = |id: u64| {
-            !on_stack.contains(&id)
-                && match issued_at.get(&id) {
-                    None => true,
-                    Some(&(at, printing)) => {
-                        at < left
-                            && printing.is_none_or(|card_def| {
-                                printing_may_target_spell_v1(card_def)
-                                    && (!printing_spell_targets_recorded_v1(card_def)
-                                        || targeted.contains(&(lower, StackItemId(id))))
-                            })
-                    }
-                }
+        let removed = issued
+            .range((
+                std::ops::Bound::Excluded(upper_at),
+                std::ops::Bound::Excluded(left),
+            ))
+            .any(|(_, &(id, printing))| {
+                !on_stack.contains(&id.0)
+                    && printing.is_none_or(|card_def| {
+                        printing_may_target_spell_v1(card_def)
+                            && (!printing_spell_targets_recorded_v1(card_def)
+                                || targeted.contains(&(lower, id)))
+                    })
+            });
+        let unresolved_order = || {
+            // The allocator gives out one identity per stack object. If a
+            // cast, copy or unresolved row accounts for each identity, no
+            // unrecorded stack object can explain this departure.
+            let accounted: std::collections::BTreeSet<_> = issued
+                .values()
+                .map(|(id, _)| id.0)
+                .chain(on_stack.iter().copied())
+                .filter(|id| (1..=state.engine.next_stack_item_id).contains(id))
+                .collect();
+            (accounted.len() as u64) < state.engine.next_stack_item_id
         };
-        let removed = (upper + 1..issued_later).any(could_remove);
-        if !removed {
+        if !removed && !*unplaced_remover.get_or_init(unresolved_order) {
             return Err((
                 lower,
                 "spell copy departures are out of their stack order".into(),
@@ -6917,6 +6860,7 @@ fn detached_cast_publication_v1(
         return Err("detached spell lost its cast identity receipt".into());
     };
     if receipt.stack_item_id == StackItemId::default()
+        || receipt.stack_item_id.0 > state.engine.next_stack_item_id
         || state
             .stack
             .iter()
@@ -6950,31 +6894,44 @@ fn ceased_prepare_cast_v1(
     // against the original publication and the exact Prepare incarnation.
     let Some(SpellCastOriginV4 {
         origin_zone: Zone::Exile,
-        origin_zone_change_count: 0,
+        origin_zone_change_count,
         route:
             SpellCastRouteV4::ExilePermission {
                 holder,
-                permission_zone_change_count: 0,
+                permission_zone_change_count,
             },
         finalized_method: Some(CastMethodV4::Normal),
     }) = source.v4.spell_cast_origin
     else {
         return Ok(false);
     };
-    if !crate::eternal_vintage_e7b_v1::is_prepare_spell_definition(source.card_def)
+    // The generated object starts in exile at generation zero. Infoset
+    // exports start their renumbered generations at one.
+    if origin_zone_change_count > 1
+        || permission_zone_change_count != origin_zone_change_count
+        || source.zone_change_count != origin_zone_change_count + 1
+        || !crate::eternal_vintage_e7b_v1::is_prepare_spell_definition(source.card_def)
         || source.spell_copy_origin.is_some()
-        || source.zone_change_count != 1
         || crate::eternal_vintage_e7b_v1::is_prepare_copy(state, object)
+        || crate::eternal_vintage_e7b_v1::read_state(state)
+            .is_none_or(|e7b| e7b.prepared.iter().any(|(_, copy)| *copy == object))
+        || state
+            .engine
+            .exile_play_permissions
+            .iter()
+            .any(|permission| permission.object == object)
         || object_in_any_zone_list(state, object)
     {
         return Ok(false);
     }
     let receipt = detached_cast_publication_v1(state, object)?;
     let mut departures = prepare_departures_v1(state, receipt.stack_item_id);
-    let Some(ceased_at) = departures.next() else {
-        return Ok(false);
-    };
-    if departures.next().is_some() || (ceased_at as u64) <= receipt.spell_cast_history_index {
+    // Older saves retain the cast and the unlisted object after its Prepare
+    // permission is removed. If a departure was recorded, it must be unique
+    // and follow the cast.
+    if departures.next().is_some_and(|at| {
+        at as u64 <= receipt.spell_cast_history_index || departures.next().is_some()
+    }) {
         return Err("Prepare copy departure does not follow its exact cast".into());
     }
     if receipt.controller != holder
@@ -6991,7 +6948,7 @@ fn ceased_prepare_cast_v1(
 fn native_optional_cost_offers_v1(
     state: &GameState,
     stack_item_id: StackItemId,
-) -> impl Iterator<Item = (usize, &StackItem)> + '_ {
+) -> impl Iterator<Item = (usize, StackItemId, &StackItem)> + '_ {
     state
         .engine
         .event_history
@@ -7000,15 +6957,17 @@ fn native_optional_cost_offers_v1(
             CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
                 stack_item_id: offered,
                 item,
-            } if *offered == stack_item_id => Some((at, &**item)),
+            } if *offered == stack_item_id || item.v4.stack_item_id == stack_item_id => {
+                Some((at, *offered, &**item))
+            }
             _ => None,
         })
 }
 
 /// Authenticates the spell an optional-cost continuation will move once its
-/// resolution finishes. The native resolver records the offer and keeps the
-/// spell's own row on the stack, so a restore must show both. A row from
-/// before resolution, or a spell without its row, cannot claim the offer.
+/// resolution finishes. The resolver keeps the spell's own row on the stack.
+/// Older saves already have that row and the printed continuation. A saved
+/// offer, when present, must name that same row and follow the cast.
 fn validate_optional_cost_spell_resume_v1(
     state: &GameState,
     object: ObjectId,
@@ -7049,18 +7008,22 @@ fn validate_optional_cost_spell_resume_v1(
     if stack_item_id == StackItemId::default() || item.v4.stack_item_id != stack_item_id {
         return Err("resolving spell row does not own its cast receipt".into());
     }
-    let mut offers = native_optional_cost_offers_v1(state, stack_item_id);
-    let offered = match (offers.next(), offers.next()) {
-        (Some((at, offered)), None) if (at as u64) > receipt.spell_cast_history_index => offered,
-        _ => return Err("resolving spell lost its native resolution cost offer".into()),
-    };
     // The resolver keeps exactly the row it resolved, on top of the stack,
     // until the cost is answered.
     if state.stack.last() != Some(item) {
         return Err("resolving spell row is no longer the top of the stack".into());
     }
-    if item != offered {
-        return Err("resolving spell row differs from the row its offer kept".into());
+    let mut offers = native_optional_cost_offers_v1(state, stack_item_id);
+    if let Some((at, offered_id, offered)) = offers.next() {
+        if offered_id != stack_item_id
+            || at as u64 <= receipt.spell_cast_history_index
+            || offers.next().is_some()
+        {
+            return Err("resolution cost offer does not follow its exact cast".into());
+        }
+        if item != offered {
+            return Err("resolving spell row differs from the row its offer kept".into());
+        }
     }
 
     let def = card_def::CARD_DEFS
@@ -7322,7 +7285,9 @@ pub(crate) fn validate_restored_cast_receipts_v1(
                 Ok(())
             }
             None => match spell_copy_parent_cast_v1(state, origin) {
-                Ok(None) if parent_cast_without_receipt_v1(state, object, origin) => Ok(()),
+                Ok(None) if parent_cast_without_receipt_v1(state, object, origin, created_at) => {
+                    Ok(())
+                }
                 Ok(_) => authenticate_resolved_permanent_copy(state, object, origin),
                 Err(error) => Err(error),
             },
@@ -43355,7 +43320,6 @@ mod tests {
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        let mut early = state.clone();
         let cast_id = state.stack.last().unwrap().v4.stack_item_id;
         let offer = pass_until_stack_resolves(&mut state);
         assert!(matches!(offer, Decision::ChooseOptionalCost { .. }));
@@ -43363,16 +43327,29 @@ mod tests {
         let row = state.stack.last().unwrap();
         assert_eq!((row.source, row.v4.stack_item_id), (robbery, cast_id));
 
-        // A row from before resolution cannot claim the offer.
-        early.engine.pending_optional_cost = state.engine.pending_optional_cost.clone();
-        let mut early = serde_resolving_spell(&early, robbery);
+        // The resolving spell made exactly one offer.
+        let offer_record = state
+            .engine
+            .event_history
+            .iter()
+            .find(|event| {
+                matches!(
+                    event,
+                    CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
+                )
+            })
+            .unwrap()
+            .clone();
+        let mut duplicate = state.clone();
+        duplicate.engine.event_history.push(offer_record);
+        let mut duplicate = serde_resolving_spell(&duplicate, robbery);
         assert!(step(
-            &mut early.clone(),
+            &mut duplicate.clone(),
             Action::ChooseOptionalCost(OptionalCostChoice::Decline)
         )
         .unwrap_err()
-        .contains("lost its native resolution cost offer"));
-        assert_restore_halts(&mut early, robbery);
+        .contains("resolution cost offer does not follow its exact cast"));
+        assert_restore_halts(&mut duplicate, robbery);
 
         // Nor can the native offer once its spell has lost the row.
         let mut rowless = serde_rowless_spell(&state, robbery);
@@ -43414,7 +43391,13 @@ mod tests {
             projection,
             serde_json::json!(["Highway Robbery", true, 1, [true, "Graveyard"], 1, 1, false]),
         );
-        assert_restore_halts(&mut legacy, robbery);
+        assert_eq!(advance_until_decision(&mut legacy), offer);
+        step(
+            &mut legacy,
+            Action::ChooseOptionalCost(OptionalCostChoice::Decline),
+        )
+        .unwrap();
+        assert_eq!(legacy.objects.get(robbery).zone, Zone::Graveyard);
 
         let mut native = serde_resolving_spell(&state, robbery);
         assert_eq!(advance_until_decision(&mut native), offer);
@@ -47403,27 +47386,20 @@ mod tests {
         exchanged
     }
 
-    /// Copies with one origin differ only in the order their producer made
-    /// them: it appends each copy's arena object, takes its stack
-    /// incarnation and publishes its creation, one copy at a time. Two such
-    /// ceased copies (Storm's, and two copies of one Bolt) with their arena
-    /// objects exchanged in both their creation and departure records give
-    /// the earlier creation the later object. Each copy's own records still
-    /// agree and no record is removed, but restore refuses the exchange. As
-    /// a save from before the records, both pairs restore.
+    /// A consistent change of object labels preserves the two copies' records.
+    /// Changing just the order of their departures can contradict the stack.
     #[test]
-    fn cast_receipt_restore_keeps_sibling_copy_records_in_allocation_order() {
-        let mut cases = vec![bolt_with_two_ceased_sibling_copies()];
+    fn cast_receipt_restore_checks_sibling_copy_departures() {
+        let mut cases = vec![(bolt_with_two_ceased_sibling_copies(), false)];
         // FDN builds alone cannot place Weather the Storm's trigger, as the
         // merge base's Storm tests there show.
         if !cfg!(all(
             feature = "limited-fdn-fixtures",
             not(feature = "standard-magezero-fixtures")
         )) {
-            cases.push(weather_with_two_ceased_storm_copies());
+            cases.push((weather_with_two_ceased_storm_copies(), true));
         }
-        for (state, [first, second]) in cases {
-            assert!(first < second);
+        for ((state, [first, second]), has_unrecorded_trigger) in cases {
             assert_eq!(
                 state.objects.get(first).spell_copy_origin,
                 state.objects.get(second).spell_copy_origin
@@ -47434,29 +47410,26 @@ mod tests {
             assert_restores(&recordless);
             let mut exchanged = state.clone();
             assert_eq!(exchange_copy_records(&mut exchanged, first, second), 4);
-            let mut exchanged = serde_round_trip(&exchanged);
-            assert!(step(&mut exchanged.clone(), Action::Pass)
-                .unwrap_err()
-                .contains("out of their allocation order"));
-            assert_restore_halts(&mut exchanged, first);
+            assert_restores(&exchanged);
 
-            // Review round 10. Only the two departures exchanged, each in
-            // the other's place: the lower copy then leaves first while its
-            // sibling is still above it. Neither a Bolt copy nor a Weather
-            // the Storm copy can target a spell, so the upper one cannot have
-            // removed the lower one, and no stack object was issued after it
-            // that could have. (A sibling that can target a spell could; see
-            // the departure-order check.)
+            // The lower copy leaves first while its sibling is still above
+            // it. Neither can target a spell. Storm used an identity with
+            // no cast or copy record, so there the saved history cannot
+            // place every possible remover.
             assert!(!printing_may_target_spell_v1(
                 state.objects.get(first).card_def
             ));
             let mut swapped = state.clone();
             swap_copy_departures(&mut swapped);
-            let mut swapped = serde_round_trip(&swapped);
-            assert!(step(&mut swapped.clone(), Action::Pass)
-                .unwrap_err()
-                .contains("out of their stack order"));
-            assert_restore_halts(&mut swapped, first);
+            if has_unrecorded_trigger {
+                assert_restores(&swapped);
+            } else {
+                let mut swapped = serde_round_trip(&swapped);
+                assert!(step(&mut swapped.clone(), Action::Pass)
+                    .unwrap_err()
+                    .contains("out of their stack order"));
+                assert_restore_halts(&mut swapped, first);
+            }
 
             // One copy's matching records naming a stack incarnation beyond
             // the saved allocator.
@@ -47650,19 +47623,28 @@ mod tests {
         assert!(receipt_at < created_at);
         receipt.spell_cast_history_index += 2;
 
-        // In both cases, an intervening template with a lower identity used
-        // to hide the preceding creation when the later receipt was checked.
+        // A template can neither hide a disagreement with live stack order
+        // nor claim the cast's stack identity.
         for collision in [false, true] {
             let mut altered = state.clone();
             let template = push_history_template(&mut altered, PlayerId::P0);
-            let first = if collision {
-                CommittedEvent::SpellCopyCreatedV1 {
-                    copy: push_history_template(&mut altered, PlayerId::P0),
-                    stack_item_id: receipt.stack_item_id,
-                    origin,
-                }
+            let (first, refused, reason) = if collision {
+                let other_template = push_history_template(&mut altered, PlayerId::P0);
+                (
+                    CommittedEvent::SpellCopyCreatedV1 {
+                        copy: other_template,
+                        stack_item_id: receipt.stack_item_id,
+                        origin,
+                    },
+                    other_template,
+                    "a spell copy record names a stack incarnation no copy was given",
+                )
             } else {
-                altered.engine.event_history.remove(created_at)
+                (
+                    altered.engine.event_history.remove(created_at),
+                    copy,
+                    "spell rows are out of their recorded stack order",
+                )
             };
             let history = &mut altered.engine.event_history;
             history[receipt_at] = CommittedEvent::PublishedCastIdentityV1 { receipt };
@@ -47678,12 +47660,9 @@ mod tests {
             let mut restored = serde_round_trip(&altered);
             assert_eq!(
                 validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
-                (
-                    template,
-                    "spell copy creations are out of their allocation order".to_string()
-                )
+                (refused, reason.to_string())
             );
-            assert_restore_halts(&mut restored, template);
+            assert_restore_halts(&mut restored, refused);
         }
     }
 
@@ -47711,24 +47690,25 @@ mod tests {
 
     #[test]
     fn a_template_cease_cannot_separate_sibling_copies() {
-        // FDN builds alone cannot place Weather the Storm's trigger.
-        if cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) {
-            return;
-        }
-        let (mut state, [first, second]) = weather_with_two_ceased_storm_copies();
-        let (_, first_id, _) = spell_copy_creation_v1(&state, first).unwrap().unwrap();
+        let (mut state, [first, second]) = bolt_with_two_ceased_sibling_copies();
+        let (first_at, _, origin) = spell_copy_creation_v1(&state, first).unwrap().unwrap();
         let (second_at, _, _) = spell_copy_creation_v1(&state, second).unwrap().unwrap();
         let template = push_history_template(&mut state, PlayerId::P0);
+        let stack_item_id = next_stack_item_id(&mut state);
         swap_copy_departures(&mut state);
         state.engine.event_history.insert(
             second_at,
             CommittedEvent::SpellCopyCeasedV1 {
                 copy: template,
-                // Use the unrecorded identity immediately before the copies.
-                stack_item_id: StackItemId(first_id.0 - 1),
+                stack_item_id,
+            },
+        );
+        state.engine.event_history.insert(
+            first_at,
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy: template,
+                stack_item_id,
+                origin,
             },
         );
         let mut restored = serde_round_trip(&state);
@@ -47777,7 +47757,7 @@ mod tests {
             validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
             (
                 other,
-                "spell rows are out of their allocation order".to_string()
+                "spell rows are out of their recorded stack order".to_string()
             )
         );
         assert_restore_halts(&mut restored, other);
@@ -47905,32 +47885,22 @@ mod tests {
         })
     }
 
-    /// Review round 10, second read. Stack identities are issued in order:
-    /// one issued after a cast that the history places after the departure
-    /// was issued after it too, and cannot have removed the lower copy. And
-    /// creations and cast receipts keep that order between them.
+    /// Copy departures keep the stack's order when the history places all
+    /// possible removers. An unresolved row cannot remove a copy. A row
+    /// already resolving or an unrecorded ability could.
     #[test]
-    fn spell_copy_records_keep_the_allocation_order_with_casts() {
-        // FDN builds alone cannot place Weather the Storm's trigger.
-        if cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) {
-            return;
-        }
-        let (state, [first, second]) = weather_with_two_ceased_storm_copies();
-        // Nothing was issued after the second copy.
-        assert_eq!(
-            spell_copy_creation_v1(&state, second).unwrap().unwrap().1,
-            StackItemId(state.engine.next_stack_item_id)
-        );
-        let receipts: Vec<usize> = (0..state.engine.event_history.len())
-            .filter(|&at| {
-                event_variant_name(state.engine.event_history.get(at).unwrap())
-                    == "PublishedCastIdentityV1"
-            })
-            .collect();
-        assert!(receipts.len() >= 3);
+    fn spell_copy_departure_order_uses_recorded_removers() {
+        let (state, [first, second]) = bolt_with_two_ceased_sibling_copies();
+        let (_, CommittedEvent::PublishedCastIdentityV1 { receipt }) = state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+            .next()
+            .unwrap()
+        else {
+            panic!("expected a cast receipt");
+        };
+        let receipt = *receipt;
         let mut swapped = state.clone();
         swap_copy_departures(&mut swapped);
         assert_eq!(
@@ -48108,38 +48078,31 @@ mod tests {
                 .0,
             first
         );
-        // ...unless a cast the history places after the departure was
-        // issued before it.
+        // A cast the history places after the departure could not remove the
+        // copy. Another identity with no record remains possible.
         let mut later = swapped.clone();
-        let Some(CommittedEvent::PublishedCastIdentityV1 { mut receipt }) =
-            later.engine.event_history.get(receipts[0]).cloned()
-        else {
-            panic!("expected a cast receipt");
-        };
-        later.engine.next_stack_item_id += 1;
-        receipt.stack_item_id = StackItemId(later.engine.next_stack_item_id);
+        let mut later_receipt = receipt;
+        later_receipt.stack_item_id = next_stack_item_id(&mut later);
         later
             .engine
             .event_history
-            .push(CommittedEvent::PublishedCastIdentityV1 { receipt });
-        later.engine.next_stack_item_id += 1;
+            .push(CommittedEvent::PublishedCastIdentityV1 {
+                receipt: later_receipt,
+            });
         assert_eq!(
             validate_spell_copy_departure_order_v1(&later)
                 .unwrap_err()
                 .0,
             first
         );
+        next_stack_item_id(&mut later);
+        assert!(validate_spell_copy_departure_order_v1(&later).is_ok());
         // A cast before the departure that cannot target a spell (a Bolt at
         // a player) could not have removed the lower copy; a concealed cast
         // could have.
         let mut bolt_above = swapped.clone();
-        let Some(CommittedEvent::PublishedCastIdentityV1 { mut receipt }) =
-            bolt_above.engine.event_history.get(receipts[0]).cloned()
-        else {
-            panic!("expected a cast receipt");
-        };
-        bolt_above.engine.next_stack_item_id += 1;
-        receipt.stack_item_id = StackItemId(bolt_above.engine.next_stack_item_id);
+        let mut receipt = receipt;
+        receipt.stack_item_id = next_stack_item_id(&mut bolt_above);
         let departure = (0..bolt_above.engine.event_history.len())
             .find(|&at| {
                 matches!(bolt_above.engine.event_history.get(at),
@@ -48164,32 +48127,12 @@ mod tests {
             CommittedEvent::PublishedCastIdentityV1 { receipt },
         );
         assert!(validate_spell_copy_departure_order_v1(&concealed).is_ok());
-
-        // The first Bolt's receipt moved after both creations, keeping its
-        // earlier stack incarnation.
-        let mut moved = state.clone();
-        let receipt = moved.engine.event_history.remove(receipts[0]);
-        moved.engine.event_history.push(receipt);
-        assert_eq!(
-            validate_spell_copy_records_v1(&moved).unwrap_err(),
-            (
-                second,
-                "spell copy creations are out of their allocation order".to_string()
-            )
-        );
-        assert!(validate_spell_copy_records_v1(&state).is_ok());
     }
 
     #[test]
     fn linked_cost_choice_leaves_a_counterspell_unresolved() {
-        // FDN builds alone cannot place Weather the Storm's trigger.
-        if cfg!(all(
-            feature = "limited-fdn-fixtures",
-            not(feature = "standard-magezero-fixtures")
-        )) {
-            return;
-        }
-        let (mut original, _, [first, second]) = weather_with_two_live_storm_copies();
+        let (mut original, parent, _, first) = two_bolts_with_a_copy();
+        let (second, _) = copy_spell_for(&mut original, parent, PlayerId::P0).unwrap();
         let counterspell = put_in_hand(&mut original, PlayerId::P0, "Counterspell");
         original.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
         step(&mut original, Action::CastSpell(counterspell)).unwrap();
@@ -48244,8 +48187,7 @@ mod tests {
     /// Weather the Storm. P0 declines to pay for the first copy, which ceases
     /// at once, and Confluence's row stays on the stack while P0 decides for
     /// the second (608.2). Saved there, the position restores and play goes
-    /// on: the paused Confluence removed the lower copy. The same row before
-    /// its resolution began still does not count.
+    /// on: the paused Confluence removed the lower copy.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn a_resolution_paused_on_a_choice_removed_the_lower_sibling_copy() {
@@ -48398,15 +48340,6 @@ mod tests {
         let decision = advance_until_decision(&mut restored);
         assert!(restored.engine.halted.is_none(), "{decision:?}");
         assert!(restored.stack.iter().any(|row| row.source == second));
-        // Confluence's row before its resolution began does not count.
-        let mut unpaused = state.clone();
-        unpaused.engine.pending_effect = None;
-        assert_eq!(
-            validate_spell_copy_departure_order_v1(&unpaused)
-                .unwrap_err()
-                .0,
-            first
-        );
     }
 
     /// Review of round 10: a live copy whose physical parent has left the
@@ -48984,11 +48917,10 @@ mod tests {
             ));
             step(&mut state, Action::Pass).unwrap();
         }
-        let (created_at, created, origin) =
-            spell_copy_creation_v1(&state, second).unwrap().unwrap();
-        assert!(copy_follows_its_parent_v1(&state, origin, created_at, created).unwrap());
+        let (created_at, _, origin) = spell_copy_creation_v1(&state, second).unwrap().unwrap();
+        assert!(copy_follows_its_parent_v1(&state, origin, created_at).unwrap());
         let (parent_left, _) = spell_copy_departures_v1(&state, first).next().unwrap();
-        assert!(!copy_follows_its_parent_v1(&state, origin, parent_left + 1, created).unwrap());
+        assert!(!copy_follows_its_parent_v1(&state, origin, parent_left + 1).unwrap());
 
         assert!(validate_ceased_spell_copy_v1(&state, first).is_ok());
         let mut early = state.clone();
@@ -49042,7 +48974,7 @@ mod tests {
             validate_spell_copy_records_v1(&altered).unwrap_err(),
             (
                 first,
-                "spell rows are out of their allocation order".to_string()
+                "spell rows are out of their recorded stack order".to_string()
             )
         );
 
@@ -49080,9 +49012,8 @@ mod tests {
             )
         );
         // A copy made after the stack emptied following its parent's cast.
-        let (created_at, created, origin) =
-            spell_copy_creation_v1(&state, second).unwrap().unwrap();
-        assert!(copy_follows_its_parent_v1(&state, origin, created_at, created).unwrap());
+        let (created_at, _, origin) = spell_copy_creation_v1(&state, second).unwrap().unwrap();
+        assert!(copy_follows_its_parent_v1(&state, origin, created_at).unwrap());
         let mut stepped = state.clone();
         stepped.engine.event_history.insert(
             created_at,
@@ -49090,7 +49021,7 @@ mod tests {
                 player: PlayerId::P0,
             },
         );
-        assert!(!copy_follows_its_parent_v1(&stepped, origin, created_at + 1, created).unwrap());
+        assert!(!copy_follows_its_parent_v1(&stepped, origin, created_at + 1).unwrap());
     }
 
     /// Any object of the state, to stand for a targeted permanent.

@@ -975,7 +975,23 @@ fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
     // This is the engine's first offer, before either viewer has taken a
     // surface action. The template gives the importer a fresh surface.
     let template = import_template();
+    let mut before_offer_records = state.clone();
+    before_offer_records.engine.event_history.retain(|event| {
+        !matches!(
+            event,
+            CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
+        )
+    });
     for viewer in [PlayerId::P0, PlayerId::P1] {
+        let legacy = export_v1_default(&token_input(&before_offer_records, viewer, &lists))
+            .expect("the earlier offer layout exports");
+        import_and_resume(
+            &template,
+            &before_offer_records,
+            &legacy,
+            viewer,
+            "optional cost before offer records",
+        );
         for (mode, export) in EXPORT_MODES {
             let at = format!("{viewer:?} {mode}");
             let exported = export(&token_input(&state, viewer, &lists))
