@@ -4,32 +4,74 @@ use crate::eternal_cards_v1::e3::{self, E3ChoiceV1};
 use crate::eternal_legacy_e8a_v1::E8aOpV1;
 use crate::eternal_vintage_e7b_v1::E7bOpV1;
 
-/// The held resolution of `source`'s spell or ability running `op`. Sneak
-/// Attack's and Wishclaw Talisman's programs are activated abilities; any
-/// other item has its `default_kind`. An ability item's inline program is
-/// `op`, as in the fixture this replaces.
-fn held(
-    state: &GameState,
-    source: ObjectId,
-    targets: &[Target],
-    op: &EternalOpV1,
-) -> EffectContinuation {
-    let activation = matches!(
-        op,
-        EternalOpV1::SneakAttackV1 | EternalOpV1::E8aV1(E8aOpV1::WishclawSearchV1)
-    );
-    let kind = if activation {
-        StackItemKind::ActivatedAbility
-    } else {
-        default_kind(state, source)
-    };
-    let mut row = resolving_item(state, source, kind, targets);
-    if kind != StackItemKind::Spell {
-        row.inline_effect = Some(EffectOp::StandardV1(standard(op.clone())));
+/// The only item on the stack, `source`'s spell or ability of `kind`, taken
+/// off the stack to resolve, as `resolve_top_of_stack` pops it.
+fn resolving(state: &mut GameState, source: ObjectId, kind: StackItemKind) -> StackItem {
+    let item = state.stack.pop().unwrap();
+    assert_eq!((item.source, item.kind), (source, kind));
+    assert!(state.stack.is_empty());
+    item
+}
+
+/// Puts `mana` in P0's pool.
+fn add_mana(state: &mut GameState, mana: &[(ManaColor, u8)]) {
+    for &(color, amount) in mana {
+        state.players[0].mana_pool[color.pool_index()] = amount;
     }
-    let context = resolution_context(state, &row);
+}
+
+/// Casts `spell` from P0's hand, paying from `mana`, and takes the spell to
+/// resolve.
+fn cast_spell(state: &mut GameState, spell: ObjectId, mana: &[(ManaColor, u8)]) -> StackItem {
+    add_mana(state, mana);
+    begin_cast(state, P0, spell);
+    finalize_cast(state, Vec::new()).unwrap();
+    resolving(state, spell, StackItemKind::Spell)
+}
+
+/// Activates `source`'s ability `index`, paying from `mana`, and takes the
+/// ability to resolve.
+fn activate_ability(
+    state: &mut GameState,
+    source: ObjectId,
+    index: u8,
+    mana: &[(ManaColor, u8)],
+) -> StackItem {
+    add_mana(state, mana);
+    begin_activation(state, P0, source, index);
+    finalize_activation(state);
+    resolving(state, source, StackItemKind::ActivatedAbility)
+}
+
+/// Moves `source` from P0's hand onto the battlefield. The driver's trigger
+/// placement puts its entry trigger on the stack with `targets`, leaving an
+/// open "up to one" slot empty, and the trigger is taken to resolve.
+fn enter_with_trigger(state: &mut GameState, source: ObjectId, targets: &[Target]) -> StackItem {
+    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Battlefield));
+    collect_and_queue_triggers(state);
+    let mut chosen = targets.iter();
+    while let Some(decision) = drain_pending_triggers_or_decide(state) {
+        assert!(
+            matches!(&decision, Decision::ChooseTargets { spell, .. } if *spell == source),
+            "{decision:?}"
+        );
+        match chosen.next() {
+            Some(&target) => apply_choose_target(state, target).unwrap(),
+            None => finish_optional_trigger_targets(state).unwrap(),
+        }
+    }
+    assert!(chosen.next().is_none());
+    let item = resolving(state, source, StackItemKind::TriggeredAbility);
+    assert_eq!(item.targets, targets);
+    item
+}
+
+/// The held resolution of `item`, a spell or ability the driver put on the
+/// stack, with the context the driver builds for it.
+fn held(state: &GameState, item: StackItem) -> EffectContinuation {
+    let context = resolution_context(state, &item);
     EffectContinuation {
-        resolving_item: row,
+        resolving_item: item,
         ctx: context,
         frames: Vec::new(),
         choice: None,
@@ -50,11 +92,10 @@ fn take_choice(continuation: &mut EffectContinuation) -> E3ChoiceV1 {
 
 fn offer(
     state: &mut GameState,
-    source: ObjectId,
-    targets: &[Target],
+    item: StackItem,
     op: EternalOpV1,
 ) -> (EffectContinuation, E3ChoiceV1) {
-    let mut pending = held(state, source, targets, &op);
+    let mut pending = held(state, item);
     assert!(e3::drive(state, &mut pending, &op, vec![]).unwrap());
     let choice = take_choice(&mut pending);
     (pending, choice)
@@ -73,9 +114,21 @@ fn imprint_and_sneak_stop_before_registering_the_moved_card() {
                 Zone::Battlefield,
             )
         };
-        let source = put(&mut state, P0, name, Zone::Battlefield);
+        // Chrome Mox's imprint is its entry trigger; Sneak Attack's is its
+        // {R} ability.
+        let zone = if imprint {
+            Zone::Hand
+        } else {
+            Zone::Battlefield
+        };
+        let source = put(&mut state, P0, name, zone);
         let card = put(&mut state, P0, "Wild Mongrel", Zone::Hand);
-        let (pending, choice) = offer(&mut state, source, &[], op);
+        let item = if imprint {
+            enter_with_trigger(&mut state, source, &[])
+        } else {
+            activate_ability(&mut state, source, 0, &[(ManaColor::R, 1)])
+        };
+        let (pending, choice) = offer(&mut state, item, op);
         let (fits, crossed) = boundary(
             &state,
             source,
@@ -110,7 +163,8 @@ fn doomsday_stops_in_the_exile_batch_or_before_the_next_chosen_grave_card() {
     ];
     let discarded = put(&mut state, P0, "Island", Zone::Library);
     let next_discard = put(&mut state, P0, "Swamp", Zone::Library);
-    let (pending, choice) = offer(&mut state, source, &[], EternalOpV1::DoomsdayPileV1);
+    let item = cast_spell(&mut state, source, &[(ManaColor::B, 3)]);
+    let (pending, choice) = offer(&mut state, item, EternalOpV1::DoomsdayPileV1);
     let selected = chosen.map(Target::Object);
     for in_batch in [false, true] {
         let (first, from, to) = if in_batch {
@@ -150,7 +204,8 @@ fn doomsday_stops_in_the_exile_batch_or_before_the_next_chosen_grave_card() {
             Zone::Graveyard
         };
         let fifth = put(&mut state, P0, "Island", fifth_zone);
-        let (pending, choice) = offer(&mut state, source, &[], EternalOpV1::DoomsdayPileV1);
+        let item = cast_spell(&mut state, source, &[(ManaColor::B, 3)]);
+        let (pending, choice) = offer(&mut state, item, EternalOpV1::DoomsdayPileV1);
         let mut pile = kept.to_vec();
         pile.push(fifth);
         pile.reverse();
@@ -180,13 +235,14 @@ fn doomsday_stops_in_the_exile_batch_or_before_the_next_chosen_grave_card() {
 #[test]
 fn atraxa_stops_after_the_first_chosen_card_reaches_hand() {
     let mut state = world();
-    let source = put(&mut state, P0, "Atraxa, Grand Unifier", Zone::Battlefield);
+    let source = put(&mut state, P0, "Atraxa, Grand Unifier", Zone::Hand);
     let first = put(&mut state, P0, "Island", Zone::Library);
     // A revealed card no pick can take, above the second pick: it goes to
     // the bottom only after both picks reach the hand.
     let bottom = put(&mut state, P0, "Island", Zone::Library);
     let second = put(&mut state, P0, "Wild Mongrel", Zone::Library);
-    let (mut pending, choice) = offer(&mut state, source, &[], EternalOpV1::AtraxaRevealV1);
+    let item = enter_with_trigger(&mut state, source, &[]);
+    let (mut pending, choice) = offer(&mut state, item, EternalOpV1::AtraxaRevealV1);
     assert!(
         e3::finish_selection(&mut state, &mut pending, &choice, &[Target::Object(first)]).unwrap()
     );
@@ -233,14 +289,36 @@ fn stoneforge_wishclaw_and_cloak_stop_before_their_following_effects() {
         ),
     ] {
         let mut state = world();
-        let source = put(&mut state, P0, name, Zone::Battlefield);
+        let source = put(&mut state, P0, name, Zone::Hand);
         let card = put(&mut state, owner, picked, from);
+        let wishclaw = op == E8aOpV1::WishclawSearchV1;
+        if wishclaw {
+            // Three more library cards, so the shuffle after the search
+            // draws randomness, and an opponent's Wan Shi Tong, Librarian,
+            // which records the search as the library is shuffled.
+            for other in ["Swamp", "Daze", "Gush"] {
+                put(&mut state, P0, other, Zone::Library);
+            }
+            put(&mut state, P1, "Wan Shi Tong, Librarian", Zone::Battlefield);
+        }
         let targets = if op == E8aOpV1::CloakAndDaggerV1 {
             vec![Target::Player(P1)]
         } else {
             vec![]
         };
-        let (pending, choice) = offer(&mut state, source, &targets, EternalOpV1::E8aV1(op.clone()));
+        // Stoneforge Mystic's search and Cloak and Dagger's exile are entry
+        // triggers. Wishclaw Talisman enters with its three wish counters and
+        // its search is its {1}, {T} ability.
+        let item = if wishclaw {
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(source, Zone::Battlefield),
+            );
+            activate_ability(&mut state, source, 0, &[(ManaColor::C, 1)])
+        } else {
+            enter_with_trigger(&mut state, source, &targets)
+        };
+        let (pending, choice) = offer(&mut state, item, EternalOpV1::E8aV1(op.clone()));
         let (fits, crossed) = boundary(
             &state,
             source,
@@ -261,6 +339,29 @@ fn stoneforge_wishclaw_and_cloak_stop_before_their_following_effects() {
         };
         assert!(tail(&fits), "{name}");
         assert!(!tail(&crossed), "{name}");
+        if wishclaw {
+            // The library is shuffled and the search recorded before control
+            // changes (eternal_legacy_e8a_v1.rs `shuffle`): neither happens
+            // after the crossing.
+            let searches = |s: &GameState| {
+                s.eternal_v1
+                    .as_ref()
+                    .map_or(0, |e| e.c8c.librarian_search_triggers.len())
+            };
+            let library = |s: &GameState| {
+                let mut cards = s.players[0].library.clone();
+                cards.retain(|&other| other != card);
+                cards
+            };
+            assert_eq!(searches(&fits), searches(&state) + 1);
+            assert_eq!(crossed.legacy_rng(), state.legacy_rng());
+            assert_eq!(
+                crossed.environment_randomization_v2(),
+                state.environment_randomization_v2()
+            );
+            assert_eq!(library(&crossed), library(&state));
+            assert_eq!(searches(&crossed), searches(&state));
+        }
     }
 }
 
@@ -281,10 +382,8 @@ fn minsc_sacrifice_and_reflexive_damage_stop_before_their_journals() {
     finalize_activation(&mut state);
     let row = state.stack.pop().unwrap();
     let op = EternalOpV1::E7bV1(E7bOpV1::MinscSacrificeV1);
-    let mut pending = held(&state, source, &[], &op);
     // The resolving item is the actual loyalty activation.
-    pending.ctx = resolution_context(&state, &row);
-    pending.resolving_item = row;
+    let mut pending = held(&state, row);
     assert!(e3::drive(&mut state, &mut pending, &op, vec![]).unwrap());
     let choice = take_choice(&mut pending);
     let (mut paid, crossed) = boundary(
