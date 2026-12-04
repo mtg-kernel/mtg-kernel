@@ -123,15 +123,6 @@ fn play_until(
 ) -> Decision {
     for _ in 0..64 {
         let decision = advance_until_decision(state);
-        // Shown only when the test fails.
-        eprintln!(
-            "play_until: {decision:?}; stack {:?}",
-            state
-                .stack
-                .iter()
-                .map(|item| (item.source, item.kind, item.targets.clone()))
-                .collect::<Vec<_>>()
-        );
         if stop(state, &decision) {
             return decision;
         }

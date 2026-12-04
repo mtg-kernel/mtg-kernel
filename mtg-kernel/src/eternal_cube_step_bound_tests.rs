@@ -1046,7 +1046,7 @@ fn paid_boundary(
     mut origin: GameState,
     spell: ObjectId,
     receipt: impl Fn(&CommittedEvent) -> bool,
-) -> (GameState, Decision, GameState) {
+) -> (GameState, Decision, GameState, Vec<&'static str>) {
     assert!(matches!(
         engine::advance_until_decision(&mut origin),
         Decision::CastSpellOrPass { .. }
@@ -1055,26 +1055,23 @@ fn paid_boundary(
     engine::issue_and_step_for_test(&mut origin, Action::Pass).unwrap();
     engine::issue_and_step_for_test(&mut origin, Action::Pass).unwrap();
     assert_eq!(origin.engine.priority_passes, [true, true]);
-    let advance = engine::advance_until_decision_in_driver_v1;
+    let advance = |state: &mut GameState| {
+        late_charges_v1::take();
+        late_writes_v1::take();
+        let decision = engine::advance_until_decision_in_driver_v1(state);
+        (decision, late_charges_v1::take(), late_writes_v1::take())
+    };
     let mut control = origin.clone();
     start_at(&mut control, 0);
-    let expected = advance(&mut control);
+    let (expected, _, _) = advance(&mut control);
     assert!(control.engine.halted.is_none());
     let cost = steps_since_decision_v1(&control);
     let mut fit = origin.clone();
     start_at(&mut fit, STEP_BOUND_V1 - cost);
-    assert_eq!(advance(&mut fit), expected);
+    assert_eq!(advance(&mut fit).0, expected);
     assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
     assert_eq!(fit, control);
-    let (_, (stopped, (decision, late))) = around_receipt(
-        &origin,
-        |state| {
-            late_charges_v1::take();
-            let decision = advance(state);
-            (decision, late_charges_v1::take())
-        },
-        receipt,
-    );
+    let (_, (stopped, (decision, late, writes))) = around_receipt(&origin, advance, receipt);
     assert!(late.is_empty(), "{late:?}");
     assert_eq!(
         decision,
@@ -1084,7 +1081,7 @@ fn paid_boundary(
         }
     );
     assert_source(&stopped, spell);
-    (fit, expected, stopped)
+    (fit, expected, stopped, writes)
 }
 
 #[test]
@@ -1098,7 +1095,7 @@ fn paid_path_reports_the_instant_above_another_spell() {
     state.players[caster.index()].mana_pool[ManaColor::W.pool_index()] = 1;
     engine::issue_and_step_for_test(&mut state, Action::CastSpell(path)).unwrap();
     engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(elf))).unwrap();
-    let (fit, decision, stopped) =
+    let (fit, decision, stopped, _) =
         paid_boundary(state, path, moved(elf, Zone::Battlefield, Zone::Exile));
     assert!(
         matches!(decision, Decision::ChooseEffectOption { player, option_count: 2, .. }
@@ -1153,14 +1150,15 @@ fn paid_pest_infestation_stops_during_the_two_target_batch() {
     assert!(state.engine.pending_cast.is_none());
     assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
     assert_eq!(state.stack.last().unwrap().v4.x_value, 2);
-    late_writes_v1::take();
-    let (fit, _, stopped) = paid_boundary(
+    let (fit, _, stopped, writes) = paid_boundary(
         state,
         spell,
         moved(first, Zone::Battlefield, Zone::Graveyard),
     );
-    // No run reaches the token setup after its batch crossed.
-    assert!(!late_writes_v1::take().contains(&"Pest Infestation token setup"));
+    assert!(
+        !writes.contains(&"Pest Infestation token setup"),
+        "{writes:?}"
+    );
     let token = crate::card_def::card_id_by_name("Pest Token").unwrap();
     let pests = |state: &GameState| {
         state

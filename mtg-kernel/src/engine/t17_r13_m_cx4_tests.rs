@@ -93,16 +93,40 @@ fn tinker_at_sacrifice() -> (GameState, ObjectId, ObjectId, ObjectId) {
 
     answer_priority(&mut state, Action::CastSpell(tinker));
     assert_eq!(state.stack.last().map(|item| item.source), Some(tinker));
-    // Stage a mana shortfall after the legal announcement. Black Lotus
-    // requires an explicit mana action and stays available to sacrifice.
-    // Issue the cost choice on this world with its actual payment resources.
+    let artifact_choice = |state: &mut GameState| {
+        let decision = advance_until_decision(state);
+        assert!(
+            matches!(&decision, Decision::ChooseCostTargets { player: P0, source, candidates, .. }
+                if *source == tinker && candidates.contains(&lotus) && candidates.contains(&bauble)),
+            "expected Tinker's artifact choice, got {decision:?}"
+        );
+        decision
+    };
+
+    // The funded cast really sacrifices the selected Lotus as its artifact cost.
+    let mut paid = state.clone();
+    let decision = artifact_choice(&mut paid);
+    answer(&mut paid, &decision, Action::ChooseCostTarget(lotus));
+    assert!(matches!(
+        advance_until_decision(&mut paid),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert!(paid.engine.pending_cast.is_none());
+    let item = paid.stack.last().unwrap();
+    assert_eq!(item.source, tinker);
+    assert!(item
+        .v4
+        .paid_cost_refs
+        .iter()
+        .any(|card| card.object == lotus));
+    assert_eq!(paid.objects.get(lotus).zone, Zone::Graveyard);
+    assert_eq!(paid.objects.get(bauble).zone, Zone::Battlefield);
+
+    // Stage a shortfall on the abort branch after announcing Tinker legally.
+    // The issued answer selects Lotus, but payment planning fails before it
+    // can commit the sacrifice. Lotus's mana activation is a priority action.
     state.players[P0.index()].mana_pool[blue] = 0;
-    let decision = advance_until_decision(&mut state);
-    assert!(
-        matches!(&decision, Decision::ChooseCostTargets { player: P0, source, candidates, .. }
-            if *source == tinker && candidates.contains(&lotus) && candidates.contains(&bauble)),
-        "expected Tinker's artifact choice, got {decision:?}"
-    );
+    let decision = artifact_choice(&mut state);
     assert!(decision_offers_v1(
         &state,
         &decision,

@@ -234,8 +234,7 @@ fn seasoned_pyromancer_first_elemental_crossing_stops_before_next_token() {
     assert_eq!(tokens(&crossed, ELEMENTAL).len(), 1);
 }
 
-#[test]
-fn seasoned_cryomancer_first_tap_crossing_stops_before_counters_and_next_target() {
+fn cryomancer_before_stun() -> (GameState, ObjectId, ObjectId, ObjectId) {
     let mut state = world();
     put(&mut state, P0, "Lightning Bolt", Zone::Library);
     put(&mut state, P0, "Llanowar Elves", Zone::Library);
@@ -254,6 +253,12 @@ fn seasoned_cryomancer_first_tap_crossing_stops_before_counters_and_next_target(
         state.stack.last().unwrap().targets.as_slice(),
         &[Target::Object(first), Target::Object(second)]
     );
+    (state, source, first, second)
+}
+
+#[test]
+fn seasoned_cryomancer_first_tap_crossing_stops_before_counters_and_next_target() {
+    let (state, source, first, second) = cryomancer_before_stun();
     let tap = |event: &CommittedEvent| matches!(event, CommittedEvent::Tap { object } if *object == first);
     let (fit, crossed) = at_bound(&state, source, tap);
 
@@ -264,6 +269,22 @@ fn seasoned_cryomancer_first_tap_crossing_stops_before_counters_and_next_target(
     }
     assert!(crossed.objects.get(first).tapped);
     assert!(!crossed.objects.get(second).tapped);
+}
+
+#[test]
+fn seasoned_cryomancer_second_tap_crossing_keeps_only_the_first_stun_counter() {
+    let (state, source, first, second) = cryomancer_before_stun();
+    // Stun counters have no receipt, so cross on the next target's tap.
+    let tap = |event: &CommittedEvent| matches!(event, CommittedEvent::Tap { object } if *object == second);
+    let (fit, crossed) = at_bound(&state, source, tap);
+
+    for target in [first, second] {
+        assert!(fit.objects.get(target).tapped);
+        assert!(crossed.objects.get(target).tapped);
+        assert_eq!(fit.objects.get(target).counters.stun, 1);
+    }
+    assert_eq!(crossed.objects.get(first).counters.stun, 1);
+    assert_eq!(crossed.objects.get(second).counters.stun, 0);
 }
 
 fn assert_c6b_discard_stopped(before: &GameState, crossed: &GameState, cards: [ObjectId; 2]) {

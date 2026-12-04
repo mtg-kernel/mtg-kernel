@@ -490,10 +490,18 @@ fn live_frame_boundary(
     receipt: impl Fn(&CommittedEvent) -> bool,
 ) -> (GameState, GameState) {
     let (fit, _) = fit_frame(state, drive_resumable_inner);
-    crate::step_bound_v1::late_writes_v1::take();
-    let (_, (crossed, result)) = around_receipt(state, drive_resumable_inner, receipt);
+    let (_, (crossed, (result, writes))) = around_receipt(
+        state,
+        |state| {
+            late_writes_v1::take();
+            let result = drive_resumable_inner(state);
+            (result, late_writes_v1::take())
+        },
+        receipt,
+    );
     assert!(
-        !crate::step_bound_v1::late_writes_v1::take().contains(&"hand-to-library next selection")
+        !writes.contains(&"hand-to-library next selection"),
+        "{writes:?}"
     );
     assert!(result.is_err());
     assert_source(&crossed, source);

@@ -11,7 +11,7 @@
 //! (`run_batch_quote` called at event.rs:8308) and only then commits it live.
 //! The quote moves Mind Stone first, so the first Mind Stone zone-change
 //! receipt of the interval is the quote's own charge. The tests find that
-//! charge's step with `receipt_tests_v1::watch_move` and start the interval
+//! charge's step with `receipt_tests_v1::scoped_watch_move` and start the interval
 //! so that it is step 65,537.
 //!
 //! The Welder's ability resolves above a Lightning Bolt. The resolving item
@@ -31,7 +31,7 @@ use crate::graveyard_order_v1::quoting_entry_scene;
 use crate::policy_observation_v6::tests::put;
 use crate::step_bound_v1::{
     late_charges_v1, late_writes_v1,
-    receipt_tests_v1::{start_at, watch_move, MOVE_CHARGE},
+    receipt_tests_v1::{scoped_watch_move, start_at, MOVE_CHARGE},
     steps_since_decision_v1, STEP_BOUND_V1,
 };
 
@@ -140,7 +140,7 @@ fn welder_swap_crossing_inside_the_entry_quote_keeps_the_raw_scope_and_the_held_
     let run = |prior: u64| {
         let mut branch = state.clone();
         start_at(&mut branch, prior);
-        watch_move(rock, Zone::Battlefield, Zone::Graveyard);
+        let _watch = scoped_watch_move(rock, Zone::Battlefield, Zone::Graveyard);
         late_charges_v1::take();
         late_writes_v1::take();
         let decision = advance_until_decision_in_driver_v1(&mut branch);
@@ -245,17 +245,18 @@ fn welder_quote_crossing_after_an_earlier_loss_leaves_the_quote_world_live() {
     let run = |prior: u64| {
         let mut branch = state.clone();
         start_at(&mut branch, prior);
-        watch_move(rock, Zone::Battlefield, Zone::Graveyard);
+        let _watch = scoped_watch_move(rock, Zone::Battlefield, Zone::Graveyard);
         late_charges_v1::take();
         late_writes_v1::take();
-        resolve_top_of_stack(&mut branch);
+        let progress = resolve_top_of_stack(&mut branch);
         let receipt = MOVE_CHARGE.take().expect("the swap moves Mind Stone");
         assert!(late_charges_v1::take().is_empty());
         assert!(late_writes_v1::take().is_empty());
-        (branch, receipt)
+        (branch, progress, receipt)
     };
 
-    let (control, (quote_step, crossed)) = run(0);
+    let (control, progress, (quote_step, crossed)) = run(0);
+    assert_eq!(progress, ResolutionProgress::Complete);
     assert!(!crossed);
     let total = steps_since_decision_v1(&control);
     assert!((1..total).contains(&quote_step));
@@ -264,8 +265,21 @@ fn welder_quote_crossing_after_an_earlier_loss_leaves_the_quote_world_live() {
     assert_eq!(moves_of(&control, history_start, rock), 1);
     assert!(!quoting_entry_scene(&control));
 
+    // At the whole-resolution exact fit, the live batch completes and the
+    // earlier game result is still the next exposed decision.
+    let (mut fit, progress, (_, crossed)) = run(STEP_BOUND_V1 - total);
+    assert_eq!(progress, ResolutionProgress::Complete);
+    assert!(!crossed);
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert_eq!(fit.engine.halted, None);
+    assert_eq!(fit, control);
+    assert_eq!(departure_batch_sizes(&fit), None);
+    assert_eq!(advance_until_decision(&mut fit), terminal);
+    assert_eq!(fit.engine.event_history, control.engine.event_history);
+
     // The quote's receipt is step 65,537.
-    let (mut swapped, receipt) = run(STEP_BOUND_V1 + 1 - quote_step);
+    let (mut swapped, progress, receipt) = run(STEP_BOUND_V1 + 1 - quote_step);
+    assert_eq!(progress, ResolutionProgress::Suspended);
     assert_eq!(receipt, (STEP_BOUND_V1 + 1, true));
     // No charge follows the crossing.
     assert_eq!(steps_since_decision_v1(&swapped), STEP_BOUND_V1 + 1);

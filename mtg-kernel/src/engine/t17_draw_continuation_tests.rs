@@ -215,7 +215,7 @@ fn echo_and_timetwister_stop_before_shuffling_the_player_whose_return_crosses() 
     use crate::environment_randomization_v2::PhysicalOwnerV2;
     use crate::step_bound_v1::{
         late_charges_v1,
-        receipt_tests_v1::{watch_move, MOVE_CHARGE},
+        receipt_tests_v1::{scoped_watch_move, MOVE_CHARGE},
     };
 
     let island = card_def::card_id_by_name("Island").unwrap();
@@ -249,7 +249,7 @@ fn echo_and_timetwister_stop_before_shuffling_the_player_whose_return_crosses() 
             let run = |prior| {
                 let mut branch = state.clone();
                 start_at(&mut branch, prior);
-                watch_move(card, from, Zone::Library);
+                let _watch = scoped_watch_move(card, from, Zone::Library);
                 late_charges_v1::take();
                 let decision = advance_until_decision_in_driver_v1(&mut branch);
                 let receipt = MOVE_CHARGE.take().expect("card returned to its library");
@@ -364,12 +364,18 @@ fn brainstorm_miracle_receipt_stops_before_staging_its_remainder() {
     );
     cast(&mut state, brain, ManaColor::U, 0);
 
-    crate::step_bound_v1::late_writes_v1::take();
-    let ((below, continued), (crossed, stopped)) =
-        around_receipt(&state, resolve_top_of_stack, |event| {
+    let ((below, (continued, _)), (crossed, (stopped, writes))) = around_receipt(
+        &state,
+        |state| {
+            late_writes_v1::take();
+            let progress = resolve_top_of_stack(state);
+            (progress, late_writes_v1::take())
+        },
+        |event| {
             matches!(event, CommittedEvent::MiracleDrawSuspendedV1 { drawn, remaining: 2, .. }
                 if drawn.object == fanatic)
-        });
+        },
+    );
     assert_eq!(continued, ResolutionProgress::Suspended);
     assert!(matches!(
         below.engine.pending_effect.unwrap().frames.last(),
@@ -378,7 +384,7 @@ fn brainstorm_miracle_receipt_stops_before_staging_its_remainder() {
     assert_eq!(stopped, ResolutionProgress::Suspended);
     assert!(crossed.engine.pending_effect.is_none());
     assert!(crossed.stack.is_empty());
-    assert!(!crate::step_bound_v1::late_writes_v1::take().contains(&"miracle remainder frame"));
+    assert!(!writes.contains(&"miracle remainder frame"), "{writes:?}");
     assert_eq!(crossed.objects.get(fanatic).zone, Zone::Hand);
     assert_eq!(
         crossed.engine.halted,

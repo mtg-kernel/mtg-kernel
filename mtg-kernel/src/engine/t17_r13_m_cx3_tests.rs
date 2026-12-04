@@ -45,6 +45,30 @@ fn activate_loyalty(
     source
 }
 
+fn stack_combat_trigger(state: &mut GameState, source: ObjectId, target: Option<Target>) {
+    for _ in 0..2 {
+        issue_and_step_for_test(state, Action::Pass).unwrap();
+    }
+    let mut decision = advance_until_decision(state);
+    if let Some(target) = target {
+        assert!(matches!(
+            decision,
+            Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&target)
+        ));
+        step(state, Action::ChooseTarget(target)).unwrap();
+        decision = advance_until_decision(state);
+    }
+    assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.step, Step::BeginCombat);
+    let item = state
+        .stack
+        .last()
+        .expect("the combat trigger is on the stack");
+    assert_eq!(item.source, source);
+    assert_eq!(item.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(item.targets, target.into_iter().collect::<Vec<_>>());
+}
+
 fn resolve_at_counter_boundary(
     state: &GameState,
     source: ObjectId,
@@ -161,4 +185,44 @@ fn nissa_plus_one_crossing_stops_before_untapping_and_animating() {
         crossed.engine.next_effect_timestamp,
         state.engine.next_effect_timestamp
     );
+}
+
+#[test]
+fn ouroboroid_crossing_stops_before_placing_counters_on_the_next_creature() {
+    let mut state = world();
+    let first = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let ouroboroid = put(&mut state, P0, "Ouroboroid", Zone::Battlefield);
+    state.objects.get_mut(ouroboroid).counters.plus1_plus1 = 2;
+    stack_combat_trigger(&mut state, ouroboroid, None);
+
+    let (fits, crossed) = resolve_at_counter_boundary(&state, ouroboroid, first, 3);
+    assert_eq!(fits.objects.get(first).counters.plus1_plus1, 3);
+    assert_eq!(fits.objects.get(ouroboroid).counters.plus1_plus1, 5);
+    assert_eq!(crossed.objects.get(first).counters.plus1_plus1, 3);
+    assert_eq!(crossed.objects.get(ouroboroid).counters.plus1_plus1, 2);
+}
+
+#[test]
+fn okoye_crossing_stops_before_marking_the_chosen_creature() {
+    let mut state = world();
+    let okoye = put(
+        &mut state,
+        P0,
+        "Okoye, Mighty and Adored",
+        Zone::Battlefield,
+    );
+    let creature = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    stack_combat_trigger(&mut state, okoye, Some(Target::Object(creature)));
+
+    let (fits, crossed) = resolve_at_counter_boundary(&state, okoye, creature, 1);
+    assert_eq!(fits.objects.get(creature).counters.plus1_plus1, 1);
+    let marks = &fits.eternal_v1.as_ref().unwrap().c4b.okoye_marks;
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].creature, creature);
+    assert_eq!(marks[0].source.source, okoye);
+    assert_eq!(crossed.objects.get(creature).counters.plus1_plus1, 1);
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|eternal| eternal.c4b.okoye_marks.is_empty()));
 }

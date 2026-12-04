@@ -1548,6 +1548,30 @@ pub(crate) mod receipt_tests_v1 {
         MOVE_CHARGE.set(None);
     }
 
+    #[must_use = "keep the guard alive until the move charge has been read"]
+    pub(crate) struct MoveWatchV1 {
+        watched: Option<(ObjectId, Zone, Zone)>,
+        charge: Option<(u64, bool)>,
+        _thread_bound: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Drop for MoveWatchV1 {
+        fn drop(&mut self) {
+            WATCHED_MOVE.set(self.watched);
+            MOVE_CHARGE.set(self.charge);
+        }
+    }
+
+    pub(crate) fn scoped_watch_move(object: ObjectId, from: Zone, to: Zone) -> MoveWatchV1 {
+        let restore = MoveWatchV1 {
+            watched: WATCHED_MOVE.get(),
+            charge: MOVE_CHARGE.get(),
+            _thread_bound: std::marker::PhantomData,
+        };
+        watch_move(object, from, to);
+        restore
+    }
+
     pub(crate) fn observe_move(
         history: &crate::event_history_v1::EventHistoryV1,
         charge: &ChargeV1,
