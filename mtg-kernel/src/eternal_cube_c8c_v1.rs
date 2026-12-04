@@ -77,7 +77,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1, StandardTriggerV1
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, ObjectStateV4, SpellCastRouteV4, Target, Zone,
 };
-use crate::step_bound_v1::{crossed_v1, BoundCrossedV1};
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use targets::C8cTargetV1;
@@ -1708,13 +1708,13 @@ pub(crate) fn drive(
                 .unwrap_or(0);
             if x > 0 {
                 if let Some(librarian) = live_ability_source(&continuation.ctx, state) {
-                    event::add_plus_one_counters(
+                    event::try_add_plus_one_counters(
                         state,
                         librarian,
                         continuation.ctx.controller,
                         i32::from(x),
                     )
-                    .map_err(|error| error.to_string())?;
+                    .map_err(StopV1::into_native_v1)?;
                 }
             }
             let draws = u32::from(x / 2);
@@ -1731,8 +1731,8 @@ pub(crate) fn drive(
         }
         C8cOpV1::LibrarianSearchTriggerV1 => {
             if let Some(librarian) = live_ability_source(&continuation.ctx, state) {
-                event::add_plus_one_counters(state, librarian, continuation.ctx.controller, 1)
-                    .map_err(|error| error.to_string())?;
+                event::try_add_plus_one_counters(state, librarian, continuation.ctx.controller, 1)
+                    .map_err(StopV1::into_native_v1)?;
             }
             crate::eternal_vintage_e7b_v1::dredge::drive_draws(
                 state,

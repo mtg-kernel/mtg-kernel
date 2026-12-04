@@ -2906,7 +2906,8 @@ pub(crate) fn log_plus_one_counters_added(
     player: PlayerId,
     count: i32,
 ) {
-    log_plus_one_counters_added_with_input_v48(state, object, player, count, None);
+    log_plus_one_counters_added_with_input_v48(state, object, player, count, None)
+        .defer_crossing_v1();
 }
 fn log_plus_one_counters_added_with_input_v48(
     state: &mut GameState,
@@ -2914,9 +2915,10 @@ fn log_plus_one_counters_added_with_input_v48(
     player: PlayerId,
     count: i32,
     input: Option<u64>,
-) {
+) -> ChargeV1 {
+    crossed_v1(state)?;
     if count <= 0 || !cfg!(feature = "limited-fdn-fixtures") {
-        return;
+        return Ok(());
     }
     let committed = CommittedEvent::PlusOneCountersAdded {
         object,
@@ -2926,24 +2928,40 @@ fn log_plus_one_counters_added_with_input_v48(
         replacement_input_v48: crate::doubling_season_v48::CounterInputRefV48(input),
     };
     state.engine.event_log.push(committed.clone());
-    state
-        .engine
-        .event_history
-        .push(committed.clone())
-        .defer_crossing_v1();
+    state.engine.event_history.push(committed.clone())?;
     crate::wildwood_scourge_v1::capture_counter_event(state, &committed);
+    crossed_v1(state)
 }
 
-/// Exact checked placement, shared by counter doubling and ordinary effects.
+/// Native adapter for callers that leave a latched crossing to their boundary.
+/// Callers that continue the effect use `try_add_plus_one_counters`.
 pub(crate) fn add_plus_one_counters(
     state: &mut GameState,
     object: ObjectId,
     player: PlayerId,
     count: i32,
 ) -> Result<(), String> {
+    match try_add_plus_one_counters(state, object, player, count) {
+        Ok(()) => Ok(()),
+        Err(StopV1::Refused(error)) => Err(error),
+        Err(StopV1::Crossed(crossed)) => {
+            Err(crossed).defer_crossing_v1();
+            Ok(())
+        }
+    }
+}
+
+/// Exact checked placement, with the crossing distinct from a placement error.
+pub(crate) fn try_add_plus_one_counters(
+    state: &mut GameState,
+    object: ObjectId,
+    player: PlayerId,
+    count: i32,
+) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     let live = state.objects.get(object);
     if live.zone != Zone::Battlefield || count < 0 {
-        return Err("invalid +1/+1 counter placement".to_string());
+        return Err("invalid +1/+1 counter placement".into());
     }
     let original = count;
     let replacement =
@@ -2972,7 +2990,7 @@ pub(crate) fn add_plus_one_counters(
     } else {
         None
     };
-    let input_index = replacement_input.map(|mut input| {
+    let input_index = if let Some(mut input) = replacement_input {
         input.index = state.engine.event_history.len() as u64;
         let at = input.index;
         state
@@ -2980,21 +2998,14 @@ pub(crate) fn add_plus_one_counters(
             .event_history
             .push(CommittedEvent::PlusCounterInputV48 {
                 input: Box::new(input),
-            })
-            .defer_crossing_v1();
-        at
-    });
-    // The input receipt may be the crossing: no counter, log or placement
-    // receipt follows it; the caller stops at the same latch.
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return Ok(());
-    }
+            })?;
+        Some(at)
+    } else {
+        None
+    };
     state.objects.get_mut(object).counters.plus1_plus1 = total;
     let counter_event = state.engine.event_history.len() as u64;
-    log_plus_one_counters_added_with_input_v48(state, object, player, count, input_index);
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return Ok(());
-    }
+    log_plus_one_counters_added_with_input_v48(state, object, player, count, input_index)?;
     if let Some(input) = input_index {
         let index = state.engine.event_history.len() as u64;
         state
@@ -3012,8 +3023,7 @@ pub(crate) fn add_plus_one_counters(
                     after: total,
                     counter_event,
                 }),
-            })
-            .defer_crossing_v1();
+            })?;
     }
     Ok(())
 }

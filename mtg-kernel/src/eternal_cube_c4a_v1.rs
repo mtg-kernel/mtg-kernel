@@ -674,7 +674,10 @@ pub(crate) fn try_execute(op: &C4aOpV1, ctx: &ExecCtx, state: &mut GameState) ->
                 if state.objects.get(object).zone != Zone::Battlefield {
                     continue;
                 }
-                if event::add_plus_one_counters(state, object, ctx.controller, counters).is_err() {
+                if let Err(stop) =
+                    event::try_add_plus_one_counters(state, object, ctx.controller, counters)
+                {
+                    stop.into_crossing_v1()?;
                     halt(state, ctx.source);
                     return Ok(());
                 }

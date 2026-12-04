@@ -1141,7 +1141,8 @@ pub(crate) fn try_execute(op: &C7aOpV1, ctx: &ExecCtx, state: &mut GameState) ->
             {
                 return Ok(());
             }
-            let _ = event::add_plus_one_counters(state, creature, ctx.controller, 1);
+            event::try_add_plus_one_counters(state, creature, ctx.controller, 1)
+                .or_else(StopV1::into_crossing_v1)?;
             if state.objects.get(creature).zone == Zone::Battlefield {
                 crate::effect::install_temporary_boost(
                     state,

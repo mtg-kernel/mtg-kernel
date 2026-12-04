@@ -948,8 +948,12 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(object) = legal_object_target(ctx, state) else {
                 return;
             };
-            if event::add_plus_one_counters(state, object, ctx.controller, 3).is_err() {
-                halt(state, ctx.source);
+            if let Err(stop) = event::try_add_plus_one_counters(state, object, ctx.controller, 3) {
+                if let Err(crossed) = stop.into_crossing_v1() {
+                    crossed.settle_at(state, ctx.source);
+                } else {
+                    halt(state, ctx.source);
+                }
                 return;
             }
             if !crate::engine::object_has_type(state, object, CardType::Creature) {

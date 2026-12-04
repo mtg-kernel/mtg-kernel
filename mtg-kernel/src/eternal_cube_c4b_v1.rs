@@ -934,11 +934,16 @@ fn run_ouroboroid(ctx: &ExecCtx, state: &mut GameState) {
         if state.objects.get(creature).zone != Zone::Battlefield {
             continue;
         }
-        if event::add_plus_one_counters(state, creature, ctx.controller, power).is_err() {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
+        if let Err(stop) = event::try_add_plus_one_counters(state, creature, ctx.controller, power)
+        {
+            if let Err(crossed) = stop.into_crossing_v1() {
+                crossed.settle_at(state, ctx.source);
+            } else {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ctx.source,
+                ));
+            }
             return;
         }
     }
@@ -961,11 +966,15 @@ fn run_okoye_combat(ctx: &ExecCtx, state: &mut GameState) {
         return;
     }
     let zone_change_count = live.zone_change_count;
-    if event::add_plus_one_counters(state, creature, ctx.controller, 1).is_err() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            ctx.source,
-        ));
+    if let Err(stop) = event::try_add_plus_one_counters(state, creature, ctx.controller, 1) {
+        if let Err(crossed) = stop.into_crossing_v1() {
+            crossed.settle_at(state, ctx.source);
+        } else {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ctx.source,
+            ));
+        }
         return;
     }
     let source = ctx

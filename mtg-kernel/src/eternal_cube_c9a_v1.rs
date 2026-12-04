@@ -1393,8 +1393,14 @@ pub(crate) fn execute(op: &C9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .collect();
             for creature in creatures {
-                if event::add_plus_one_counters(state, creature, ctx.controller, 1).is_err() {
-                    halt(state, ctx.source);
+                if let Err(stop) =
+                    event::try_add_plus_one_counters(state, creature, ctx.controller, 1)
+                {
+                    if let Err(crossed) = stop.into_crossing_v1() {
+                        crossed.settle_at(state, ctx.source);
+                    } else {
+                        halt(state, ctx.source);
+                    }
                     return;
                 }
             }

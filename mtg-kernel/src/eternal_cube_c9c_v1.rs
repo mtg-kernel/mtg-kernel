@@ -773,12 +773,12 @@ fn try_execute(op: &C9cOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     crossed_v1(state)?;
     match op {
         C9cOpV1::ElspethPlusOneV1 => resolve_elspeth_plus_one(ctx, state),
-        C9cOpV1::ElspethZeroV1 => resolve_elspeth_zero(ctx, state),
+        C9cOpV1::ElspethZeroV1 => return resolve_elspeth_zero(ctx, state),
         C9cOpV1::ElspethMinusThreeV1 => resolve_elspeth_minus_three(ctx, state),
         C9cOpV1::GristPlusOneV1 => return resolve_grist_plus_one(ctx, state),
         C9cOpV1::GristMinusTwoDestroyV1 => resolve_grist_minus_two_destroy(ctx, state),
         C9cOpV1::GristMinusFiveV1 => resolve_grist_minus_five(ctx, state),
-        C9cOpV1::NissaPlusOneV1 => resolve_nissa_plus_one(ctx, state),
+        C9cOpV1::NissaPlusOneV1 => return resolve_nissa_plus_one(ctx, state),
         C9cOpV1::TamiyoPlusOneNamedV1 { named } => {
             return resolve_tamiyo_plus_one(ctx, state, *named)
         }
@@ -1043,7 +1043,7 @@ fn resolve_elspeth_plus_one(ctx: &ExecCtx, state: &mut GameState) {
     event::propose_and_commit(state, ProposedEvent::create_token(soldier, ctx.controller));
 }
 
-fn resolve_elspeth_zero(ctx: &ExecCtx, state: &mut GameState) {
+fn resolve_elspeth_zero(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let creatures: Vec<ObjectLinkV4> = battlefield_objects(state)
         .into_iter()
         .filter(|&object| {
@@ -1053,23 +1053,26 @@ fn resolve_elspeth_zero(ctx: &ExecCtx, state: &mut GameState) {
         .map(|object| live_link(state, object))
         .collect();
     if creatures.is_empty() {
-        return;
+        return Ok(());
     }
     for &link in &creatures {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Elspeth counter iteration");
         if !link_live_in(state, link, Zone::Battlefield) {
             continue;
         }
-        if event::add_plus_one_counters(state, link.object, ctx.controller, 1).is_err() {
+        if let Err(stop) = event::try_add_plus_one_counters(state, link.object, ctx.controller, 1) {
+            stop.into_crossing_v1()?;
             halt(state, ctx.source);
-            return;
+            return Ok(());
         }
         if state.engine.halted.is_some() {
-            return;
+            return Ok(());
         }
     }
     let Some(expires_at_turn) = until_players_next_turn_expiry(state, ctx.controller) else {
         halt(state, ctx.source);
-        return;
+        return Ok(());
     };
     let timestamp = crate::engine::next_timestamp(state);
     for link in creatures {
@@ -1097,6 +1100,7 @@ fn resolve_elspeth_zero(ctx: &ExecCtx, state: &mut GameState) {
             effect.keywords.0,
         )
     });
+    Ok(())
 }
 
 fn resolve_elspeth_minus_three(ctx: &ExecCtx, state: &mut GameState) {
@@ -1225,12 +1229,12 @@ fn resolve_grist_minus_five(ctx: &ExecCtx, state: &mut GameState) {
     }
 }
 
-fn resolve_nissa_plus_one(ctx: &ExecCtx, state: &mut GameState) {
+fn resolve_nissa_plus_one(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(source_contract) = ctx.ability_source_contract else {
-        return;
+        return Ok(());
     };
     let Some(Target::Object(land)) = ctx.targets.first().copied() else {
-        return;
+        return Ok(());
     };
     if !ctx.target_incarnation_matches(0, state)
         || !crate::engine::effect_target_is_legal_from_ability_source(
@@ -1242,20 +1246,22 @@ fn resolve_nissa_plus_one(ctx: &ExecCtx, state: &mut GameState) {
             0,
         )
     {
-        return;
+        return Ok(());
     }
     let link = live_link(state, land);
-    if event::add_plus_one_counters(state, land, ctx.controller, 3).is_err() {
+    if let Err(stop) = event::try_add_plus_one_counters(state, land, ctx.controller, 3) {
+        stop.into_crossing_v1()?;
         halt(state, ctx.source);
-        return;
+        return Ok(());
     }
     if state.engine.halted.is_some() || !link_live_in(state, link, Zone::Battlefield) {
-        return;
+        return Ok(());
     }
     if state.objects.get(land).tapped {
         let _ = crate::engine::attempt_untap(state, land);
+        crossed_v1(state)?;
         if state.engine.halted.is_some() || !link_live_in(state, link, Zone::Battlefield) {
-            return;
+            return Ok(());
         }
     }
     let timestamp = crate::engine::next_timestamp(state);
@@ -1265,6 +1271,7 @@ fn resolve_nissa_plus_one(ctx: &ExecCtx, state: &mut GameState) {
             land: link,
             timestamp,
         });
+    Ok(())
 }
 
 fn resolve_tamiyo_plus_one(ctx: &ExecCtx, state: &mut GameState, named: u16) -> ChargeV1 {
