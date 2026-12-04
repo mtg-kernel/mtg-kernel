@@ -1,5 +1,4 @@
 use super::*;
-use crate::eternal_cube_c4c_v1::C4cOpV1;
 use crate::eternal_legacy_e8a_v1::{CloakExileV1, E8aOpV1};
 use crate::eternal_vintage_e7b_v1::E7bOpV1;
 
@@ -282,6 +281,34 @@ fn swift_reconfiguration_stops_before_attachment() {
     assert!(crossed.objects.get(target).attachments.is_empty());
 }
 
+fn incubator_from_sunfall(state: &mut GameState) -> ObjectId {
+    put(state, P1, "Llanowar Elves", Zone::Battlefield);
+    let sunfall = put(state, P0, "Sunfall", Zone::Hand);
+    state.players[P0.index()].mana_pool[ManaColor::W.pool_index()] = 2;
+    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+    issue_and_step_for_test(state, Action::CastSpell(sunfall)).unwrap();
+    drive_to_item(state, sunfall, StackItemKind::Spell, None, &[]);
+    assert_eq!(resolve_top_of_stack(state), ResolutionProgress::Complete);
+
+    let [incubator] = state.players[P0.index()].battlefield.as_slice() else {
+        panic!("Sunfall created one token");
+    };
+    let incubator = *incubator;
+    let token = state.objects.get(incubator);
+    assert_eq!(
+        token.card_def,
+        card_def::card_id_by_name("Incubator Token").unwrap()
+    );
+    assert_eq!(token.counters.plus1_plus1, 1);
+
+    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+    issue_and_step_for_test(state, Action::ActivateAbility(incubator, 0)).unwrap();
+    drive_to_item(state, incubator, StackItemKind::ActivatedAbility, None, &[]);
+    assert_eq!(resolve_top_of_stack(state), ResolutionProgress::Complete);
+    assert_eq!(state.objects.get(incubator).v4.face_index, 1);
+    incubator
+}
+
 #[test]
 fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
     for (token, doubled, transformed) in [
@@ -290,9 +317,8 @@ fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
         ("Incubator Token", false, true),
     ] {
         let mut state = world();
-        // Anger lets the newly cast Chariot attack once it is crewed.
-        put(&mut state, P0, "Anger", Zone::Graveyard);
-        put(&mut state, P0, "Mountain", Zone::Battlefield);
+        let incubator = transformed.then(|| incubator_from_sunfall(&mut state));
+        let greaves = put(&mut state, P0, "Lightning Greaves", Zone::Battlefield);
         let source = put(&mut state, P0, "Esika's Chariot", Zone::Hand);
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
@@ -323,21 +349,15 @@ fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
             .collect();
         assert_eq!(cats.len(), 2);
         let def = card_def::card_id_by_name(token).unwrap();
-        let original = if transformed {
-            event::propose_and_commit(&mut state, ProposedEvent::create_token(def, P0));
-            let original = *state.players[0].battlefield.last().unwrap();
-            event::add_plus_one_counters(&mut state, original, P0, 1).unwrap();
-            event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(original, 1));
+        let original = incubator.unwrap_or(cats[0]);
+        if transformed {
             put(
                 &mut state,
                 P0,
                 "Staff of the Storyteller",
                 Zone::Battlefield,
             );
-            original
-        } else {
-            cats[0]
-        };
+        }
         if doubled {
             let elspeth = put(&mut state, P0, "Elspeth, Storm Slayer", Zone::Battlefield);
             crate::planeswalker_v1::add_loyalty_counters(&mut state, elspeth, 5);
@@ -372,32 +392,41 @@ fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
             resolve_top_of_stack(&mut state),
             ResolutionProgress::Complete
         );
+
+        // Equip the crewed Chariot so it can attack on the turn it enters.
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(greaves, 0)).unwrap();
+        drive_to_item(
+            &mut state,
+            greaves,
+            StackItemKind::ActivatedAbility,
+            Some(Target::Object(source)),
+            &[],
+        );
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
         assert!(can_attack(&state, source));
-        let context = stack_context(
+        drive_to_item(
             &mut state,
             source,
             StackItemKind::TriggeredAbility,
             Some(Target::Object(original)),
             &[source],
         );
-        let (fits, crossed) = boundary(
-            &state,
-            source,
-            |s| {
-                standard_cards_v1::execute(
-                    &standard(EternalOpV1::C4cV1(C4cOpV1::ChariotCopyV1)),
-                    &context,
-                    s,
-                )
-            },
-            |e| {
-                if transformed {
-                    matches!(e, CommittedEvent::Transformed { object, face_index: 1 } if *object != original)
-                } else {
-                    matches!(e, CommittedEvent::CreateToken { token_def, .. } if *token_def == def)
-                }
-            },
+        assert_eq!(
+            state.stack.last().unwrap().targets,
+            [Target::Object(original)]
         );
+        let (fits, crossed) = boundary(&state, source, resolve_top_of_stack, |e| {
+            if transformed {
+                matches!(e, CommittedEvent::Transformed { object, face_index: 1 } if *object != original)
+            } else {
+                matches!(e, CommittedEvent::CreateToken { token_def, .. } if *token_def == def)
+            }
+        });
+        assert!(fits.stack.is_empty());
+        assert!(crossed.stack.is_empty());
         let copies = |s: &GameState| {
             s.players[0]
                 .battlefield

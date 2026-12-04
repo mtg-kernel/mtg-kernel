@@ -2,7 +2,7 @@ use super::*;
 use crate::policy_observation_v6::tests::put;
 use crate::step_bound_v1::{
     late_charges_v1, late_writes_v1,
-    receipt_tests_v1::{start_at, watch_move, MOVE_CHARGE},
+    receipt_tests_v1::{scoped_watch_move, start_at, MOVE_CHARGE},
     steps_since_decision_v1, STEP_BOUND_V1,
 };
 
@@ -106,10 +106,15 @@ fn brightglass_gearhulk_carries_a_crossing_in_the_staged_search() {
     };
     let mut pilot = state.clone();
     start_at(&mut pilot, 0);
-    watch_move(first, Zone::Library, Zone::Hand);
-    let completed = resolve(&mut pilot);
+    let (completed, (move_step, overrun)) = {
+        let _watch = scoped_watch_move(first, Zone::Library, Zone::Hand);
+        let completed = resolve(&mut pilot);
+        (
+            completed,
+            MOVE_CHARGE.take().expect("the search moves the first pick"),
+        )
+    };
     assert!(matches!(completed, Decision::CastSpellOrPass { .. }));
-    let (move_step, overrun) = MOVE_CHARGE.take().expect("the search moves the first pick");
     let cost = steps_since_decision_v1(&pilot);
     assert!(!overrun);
     assert!((1..=128).contains(&cost));
@@ -129,13 +134,16 @@ fn brightglass_gearhulk_carries_a_crossing_in_the_staged_search() {
     // live history and journal still contain exactly their pre-answer data.
     let mut crossed = state.clone();
     start_at(&mut crossed, STEP_BOUND_V1 + 1 - move_step);
-    watch_move(first, Zone::Library, Zone::Hand);
     late_charges_v1::take();
     late_writes_v1::take();
-    let halted = resolve(&mut crossed);
+    let (halted, charge) = {
+        let _watch = scoped_watch_move(first, Zone::Library, Zone::Hand);
+        let halted = resolve(&mut crossed);
+        (halted, MOVE_CHARGE.take())
+    };
     let late_charges = late_charges_v1::take();
     let late_writes = late_writes_v1::take();
-    assert_eq!(MOVE_CHARGE.take(), Some((STEP_BOUND_V1 + 1, true)));
+    assert_eq!(charge, Some((STEP_BOUND_V1 + 1, true)));
     assert_eq!(
         halted,
         Decision::Halted {

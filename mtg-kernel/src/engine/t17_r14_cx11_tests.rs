@@ -140,13 +140,43 @@ fn fireblast_multi_sacrifice_stops_before_linked_batch_end() {
     );
 }
 
-/// These completed non-compound announcements have one advance pass before
-/// final preparation. Sweep the projection's independently counted receipts
-/// in the finishing call, and check the whole call at an exact fit.
-fn projection_crossings(state: &GameState, spell: ObjectId, receipts: u64) -> GameState {
+/// Sweep the scratch receipts and the first live payment receipt in the
+/// finishing call, which starts with one advance pass.
+fn projection_crossings(
+    state: &GameState,
+    spell: ObjectId,
+    taps: &[(ObjectId, ManaColor)],
+    sacrifices: &[ObjectId],
+) -> GameState {
     let pending = state.engine.pending_cast.as_ref().unwrap();
     let definition = &card_def::CARD_DEFS[usize::from(state.objects.get(spell).card_def)];
     assert!(compound_cast_cost_v1::Costs::pending(state, pending, definition).is_none());
+
+    // Count the selected mana payment and sacrifices from their direct commits.
+    // Preparation projects mana once and sacrifices twice, first to prepare
+    // the nonmana group and then to apply it on the payment projection.
+    let history_start = state.engine.event_history.len();
+    let mut projected = state.clone();
+    projected.engine.pending_cast = None;
+    projected.engine.pending_discard = None;
+    start_at(&mut projected, 0);
+    let plan = mana::PaymentPlan {
+        taps: taps.to_vec(),
+        ..Default::default()
+    };
+    assert_eq!(usize::from(pay_plan(&mut projected, P0, &plan)), taps.len());
+    let mana_steps = steps_since_decision_v1(&projected);
+    if !sacrifices.is_empty() {
+        commit_sacrifice(&mut projected, sacrifices);
+    }
+    let sacrifice_steps = steps_since_decision_v1(&projected) - mana_steps;
+    let receipts = mana_steps + 2 * sacrifice_steps;
+    assert!(receipts > 0);
+    let direct_payment = projected.engine.event_history.range_v2(history_start..);
+    let first_payment = direct_payment
+        .iter()
+        .next()
+        .expect("the direct payment commits a receipt");
 
     let mut pilot = state.clone();
     start_at(&mut pilot, 0);
@@ -165,7 +195,7 @@ fn projection_crossings(state: &GameState, spell: ObjectId, receipts: u64) -> Ga
     assert_eq!(fit, pilot);
 
     let halt = bound_halt(spell);
-    for receipt in 1..=receipts {
+    for receipt in 1..=receipts + 1 {
         let mut crossed = state.clone();
         start_at(&mut crossed, STEP_BOUND_V1 - receipt);
         late_charges_v1::take();
@@ -173,25 +203,49 @@ fn projection_crossings(state: &GameState, spell: ObjectId, receipts: u64) -> Ga
         assert_eq!(
             advance_until_decision_in_driver_v1(&mut crossed),
             halt,
-            "projection receipt {receipt}"
+            "payment receipt {receipt}"
         );
         assert_eq!(steps_since_decision_v1(&crossed), STEP_BOUND_V1 + 1);
         assert_eq!(
             crossed.engine.halted,
             Some((UnsupportedMechanic::StepBoundExceeded, spell))
         );
-        assert_eq!(
-            crossed.engine.event_history, state.engine.event_history,
-            "projection receipt {receipt} escaped scratch"
-        );
-        assert_eq!(crossed.engine.event_log, state.engine.event_log);
-        assert_eq!(crossed.objects, state.objects);
+        if receipt <= receipts {
+            assert_eq!(
+                crossed.engine.event_history, state.engine.event_history,
+                "projection receipt {receipt} escaped scratch"
+            );
+            assert_eq!(crossed.engine.event_log, state.engine.event_log);
+            assert_eq!(crossed.objects, state.objects);
+            assert_eq!(
+                crossed.engine.pending_cast.as_ref().map(|cast| cast.spell),
+                Some(spell)
+            );
+        } else {
+            // At the next budget, all projections finish and the first live
+            // payment receipt commits as the crossing.
+            assert_eq!(
+                crossed.engine.event_history.len(),
+                history_start + 1,
+                "the first live payment follows {receipts} projected receipts"
+            );
+            assert_eq!(crossed.engine.event_history.last(), Some(first_payment));
+            assert_eq!(
+                crossed
+                    .engine
+                    .event_log
+                    .strip_prefix(state.engine.event_log.as_slice()),
+                Some(std::slice::from_ref(first_payment))
+            );
+            let mut expected_objects = state.objects.clone();
+            if let CommittedEvent::Tap { object } = first_payment {
+                expected_objects.get_mut(*object).tapped = true;
+            }
+            assert_eq!(crossed.objects, expected_objects);
+            assert!(crossed.engine.pending_cast.is_none());
+        }
         assert_eq!(crossed.players, state.players);
         assert_eq!(crossed.stack, state.stack);
-        assert_eq!(
-            crossed.engine.pending_cast.as_ref().map(|cast| cast.spell),
-            Some(spell)
-        );
         assert_eq!(crossed.hand_knowledge, state.hand_knowledge);
         assert_eq!(
             crossed.observation_journal.notes(),
@@ -202,14 +256,8 @@ fn projection_crossings(state: &GameState, spell: ObjectId, receipts: u64) -> Ga
         assert_eq!(crossed, stopped);
         let charges = late_charges_v1::take();
         let writes = late_writes_v1::take();
-        assert!(
-            charges.is_empty(),
-            "projection receipt {receipt}: {charges:?}"
-        );
-        assert!(
-            writes.is_empty(),
-            "projection receipt {receipt}: {writes:?}"
-        );
+        assert!(charges.is_empty(), "payment receipt {receipt}: {charges:?}");
+        assert!(writes.is_empty(), "payment receipt {receipt}: {writes:?}");
     }
     fit
 }
@@ -218,9 +266,7 @@ fn projection_crossings(state: &GameState, spell: ObjectId, receipts: u64) -> Ga
 fn fireblast_from_hand_carries_both_base_payment_projections() {
     let mut state = world();
     let (fireblast, mountains) = stage_fireblast(&mut state);
-    // The preparation and the base application each commit a sacrifice and
-    // a zone change for each Mountain on separate copies.
-    let fit = projection_crossings(&state, fireblast, 8);
+    let fit = projection_crossings(&state, fireblast, &[], &mountains);
     assert_eq!(
         fit.stack.last().unwrap().v4.cast_method,
         Some(CastMethodV4::Alternative)
@@ -239,9 +285,7 @@ fn crop_rotation_carries_the_mana_and_additional_payment_projections() {
     issue_and_step_for_test(&mut state, Action::CastSpell(rotation)).unwrap();
     choose_cost(&mut state, rotation, island, 1);
 
-    // One Forest tap and mana addition, then a sacrifice and zone change
-    // in each of the two projections of the additional cost.
-    let fit = projection_crossings(&state, rotation, 6);
+    let fit = projection_crossings(&state, rotation, &[(forest, ManaColor::G)], &[island]);
     assert!(fit.objects.get(forest).tapped);
     assert_eq!(fit.objects.get(island).zone, Zone::Graveyard);
 }
@@ -261,9 +305,14 @@ fn monstrous_emergence_mana_projection_stops_before_the_hand_reveal() {
     assert!(!state.hand_knowledge_by_name_v2);
     assert!(!PaidCostRefV4::capture(&state, revealed).visible_to(P1));
 
-    // Two land taps with their mana additions. The reveal writes knowledge
-    // and observation notes, so it needs the latch but does not cause a charge.
-    let fit = projection_crossings(&state, emergence, 4);
+    // In this fixture the reveal writes knowledge and observation notes
+    // without charging a receipt.
+    let fit = projection_crossings(
+        &state,
+        emergence,
+        &[(forest, ManaColor::G), (island, ManaColor::U)],
+        &[],
+    );
     assert!(fit.objects.get(forest).tapped);
     assert!(fit.objects.get(island).tapped);
     assert_eq!(fit.objects.get(revealed).zone, Zone::Hand);
