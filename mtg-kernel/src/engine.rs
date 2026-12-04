@@ -47395,16 +47395,16 @@ mod tests {
             cast_id,
             id,
         ] {
-            let mut forged = state.clone();
-            let template = push_history_template(&mut forged, PlayerId::P1);
-            forged
+            let mut altered = state.clone();
+            let template = push_history_template(&mut altered, PlayerId::P1);
+            altered
                 .engine
                 .event_history
                 .push(CommittedEvent::SpellCopyCeasedV1 {
                     copy: template,
                     stack_item_id: invalid,
                 });
-            let mut restored = serde_round_trip(&forged);
+            let mut restored = serde_round_trip(&altered);
             assert_eq!(
                 validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
                 (
@@ -47454,18 +47454,18 @@ mod tests {
         // In both cases, an intervening template with a lower identity used
         // to hide the preceding creation when the later receipt was checked.
         for collision in [false, true] {
-            let mut forged = state.clone();
-            let template = push_history_template(&mut forged, PlayerId::P0);
+            let mut altered = state.clone();
+            let template = push_history_template(&mut altered, PlayerId::P0);
             let first = if collision {
                 CommittedEvent::SpellCopyCreatedV1 {
-                    copy: push_history_template(&mut forged, PlayerId::P0),
+                    copy: push_history_template(&mut altered, PlayerId::P0),
                     stack_item_id: receipt.stack_item_id,
                     origin,
                 }
             } else {
-                forged.engine.event_history.remove(created_at)
+                altered.engine.event_history.remove(created_at)
             };
-            let history = &mut forged.engine.event_history;
+            let history = &mut altered.engine.event_history;
             history[receipt_at] = CommittedEvent::PublishedCastIdentityV1 { receipt };
             history.insert(receipt_at, first);
             history.insert(
@@ -47476,7 +47476,7 @@ mod tests {
                     origin,
                 },
             );
-            let mut restored = serde_round_trip(&forged);
+            let mut restored = serde_round_trip(&altered);
             assert_eq!(
                 validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
                 (
@@ -47604,11 +47604,11 @@ mod tests {
             .unwrap();
         assert!(created_at < damage_at && damage_at < ceased_at);
         for (from, to) in [(damage_at, created_at), (ceased_at, damage_at)] {
-            let mut forged = state.clone();
-            let history = &mut forged.engine.event_history;
+            let mut altered = state.clone();
+            let history = &mut altered.engine.event_history;
             let event = history.remove(from);
             history.insert(to, event);
-            let mut restored = serde_round_trip(&forged);
+            let mut restored = serde_round_trip(&altered);
             assert_eq!(
                 validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
                 (
