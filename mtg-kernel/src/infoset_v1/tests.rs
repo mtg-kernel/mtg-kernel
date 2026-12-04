@@ -477,6 +477,15 @@ fn bounced_token_in_hand_exports_in_every_later_mode() {
 /// the players drew in `draws` order (each draw takes the top of that
 /// player's list).
 fn copy_game(lists: &[Vec<u16>; 2], draws: &[PlayerId]) -> crate::state::GameState {
+    copy_game_starting(lists, draws, PlayerId::P0)
+}
+
+/// The starting player's first main phase, after the specified draws.
+fn copy_game_starting(
+    lists: &[Vec<u16>; 2],
+    draws: &[PlayerId],
+    starting: PlayerId,
+) -> crate::state::GameState {
     use crate::card_def::CARD_DEFS;
     use crate::engine::{advance_until_decision, step, Action, Decision};
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -485,7 +494,7 @@ fn copy_game(lists: &[Vec<u16>; 2], draws: &[PlayerId]) -> crate::state::GameSta
         &lists[1],
         |id| CARD_DEFS[usize::from(id)].name.to_string(),
         1,
-        PlayerId::P0,
+        starting,
     );
     state.reveal_meaning_v3.enable();
     for player in draws {
@@ -503,10 +512,7 @@ fn copy_game(lists: &[Vec<u16>; 2], draws: &[PlayerId]) -> crate::state::GameSta
     assert!(
         matches!(
             decision,
-            Decision::CastSpellOrPass {
-                player: PlayerId::P0,
-                ..
-            }
+            Decision::CastSpellOrPass { player, .. } if player == starting
         ),
         "{decision:?}"
     );
@@ -864,6 +870,197 @@ fn bounced_glint_hawk_optional_cost_restores_and_exports_for_owner() {
         1,
         crate::state::Zone::Hand,
     );
+}
+
+#[cfg(feature = "eternal-fixtures")]
+const REANIMATED_HAWK_OFFER: crate::engine::Decision =
+    crate::engine::Decision::ChooseOptionalCost {
+        player: PlayerId::P1,
+        discard_payable: false,
+        sacrifice_payable: false,
+        return_permanent_payable: true,
+    };
+
+/// P1 reanimates P0's Hawk, then P0 regains it with Dominate before its
+/// enters ability resolves. P1 can still return an artifact to pay for it.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn reanimated_glint_hawk_offer() -> (crate::state::GameState, [Vec<u16>; 2]) {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::event::CommittedEvent;
+    use crate::mana::ManaColor;
+    use crate::state::{GameState, StackItemKind, Target, Zone};
+    const P0: PlayerId = PlayerId::P0;
+    const P1: PlayerId = PlayerId::P1;
+
+    let [p0, p1] = [
+        ["Mental Note", "Dominate", "Glint Hawk", "Island", "Plains"],
+        ["Lotus Petal", "Reanimate", "Swamp", "Island", "Forest"],
+    ]
+    .map(|cards| cards.map(|name| card_id_by_name(name).unwrap()));
+    let lists = [p0.to_vec(), p1.to_vec()];
+    let mut state = copy_game_starting(&lists, &[P0, P1, P0, P1], P1);
+    let note = hand_card(&state, P0, p0[0]);
+    let dominate = hand_card(&state, P0, p0[1]);
+    let hawk = state.players[P0.index()].library[0];
+    assert_eq!(state.objects.get(hawk).card_def, p0[2]);
+    let petal = hand_card(&state, P1, p1[0]);
+    let reanimate = hand_card(&state, P1, p1[1]);
+
+    let pass = |state: &mut GameState, expected| {
+        let decision = advance_until_decision(state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { player, .. } if player == expected),
+            "{decision:?}"
+        );
+        step(state, Action::Pass).unwrap();
+    };
+    step(&mut state, Action::CastSpell(petal)).unwrap();
+    pass_until_stack_empty(&mut state);
+    assert_eq!(state.objects.get(petal).zone, Zone::Battlefield);
+
+    // Mill Hawk into a public graveyard without moving it through hand.
+    pass(&mut state, P1);
+    state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(note)).unwrap();
+    pass(&mut state, P0);
+    pass(&mut state, P1);
+    let mill = advance_until_decision(&mut state);
+    assert!(matches!(
+        mill,
+        Decision::ChooseEffectTargets { player: P0, legal_targets, .. }
+            if legal_targets.contains(&Target::Object(hawk))
+    ));
+    step(&mut state, Action::ChooseEffectTarget(Target::Object(hawk))).unwrap();
+    pass_until_stack_empty(&mut state);
+    assert_eq!(state.objects.get(hawk).zone, Zone::Graveyard);
+
+    state.players[P1.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(reanimate)).unwrap();
+    step(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
+    pass(&mut state, P1);
+    pass(&mut state, P0);
+    pass(&mut state, P1);
+    let [trigger] = state.stack.as_slice() else {
+        panic!("only Hawk's enters ability should be on the stack");
+    };
+    assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(trigger.source, hawk);
+    assert_eq!(trigger.controller, P1);
+    assert_eq!(state.objects.get(hawk).controller, P1);
+
+    state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+    step(&mut state, Action::CastSpell(dominate)).unwrap();
+    step(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
+    assert_eq!(pass_until_stack_empty(&mut state), REANIMATED_HAWK_OFFER);
+    let permanent = state.objects.get(hawk);
+    assert_eq!(
+        (permanent.owner, permanent.controller, permanent.zone),
+        (P0, P0, Zone::Battlefield)
+    );
+    assert!(state.engine.event_history.iter().all(|event| !matches!(
+        event,
+        CommittedEvent::ZoneChange { object, from: Zone::Battlefield, .. } if *object == hawk
+    )));
+    let pending = state.engine.pending_optional_cost.as_ref().unwrap();
+    assert_eq!(
+        (pending.source, pending.player, pending.spell_resume),
+        (hawk, P1, None)
+    );
+    (state, lists)
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn reanimated_glint_hawk_offer_restores_after_control_changes() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision, OptionalCostChoice};
+    use crate::state::{GameState, Zone};
+
+    let (native, _) = reanimated_glint_hawk_offer();
+    let hawk = native.engine.pending_optional_cost.as_ref().unwrap().source;
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&native).unwrap()).unwrap();
+    assert_eq!(advance_until_decision(&mut restored), REANIMATED_HAWK_OFFER);
+    step(
+        &mut restored,
+        Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
+    )
+    .unwrap();
+    assert!(restored.engine.pending_optional_cost.is_none());
+    assert_eq!(restored.objects.get(hawk).zone, Zone::Battlefield);
+    assert_eq!(restored.objects.get(hawk).controller, PlayerId::P0);
+    hand_card(
+        &restored,
+        PlayerId::P1,
+        card_id_by_name("Lotus Petal").unwrap(),
+    );
+    assert!(matches!(
+        advance_until_decision(&mut restored),
+        Decision::CastSpellOrPass { .. }
+    ));
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn reanimated_glint_hawk_offer_exports_after_control_changes() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::OptionalCostChoice;
+    use crate::rl::ActionSemanticV1;
+    use crate::state::Zone;
+
+    let (native, lists) = reanimated_glint_hawk_offer();
+    let live = FastActorSessionV1::from_v3_fixture_state(native.clone());
+    for (mode, export) in EXPORT_MODES {
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            let at = format!("{mode}, viewer {viewer:?}");
+            let exported = export(&token_input(&native, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let payload = PayloadV1::new(&exported, &live, viewer, 0).unwrap();
+            let mut imported = PayloadV1::from_bytes(&payload.to_bytes())
+                .and_then(|payload| payload.import())
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            let hawk = imported
+                .game_state()
+                .engine
+                .pending_optional_cost
+                .as_ref()
+                .unwrap()
+                .source;
+            let pay = imported
+                .diagnostic_current_action_semantics()
+                .unwrap()
+                .iter()
+                .position(|action| {
+                    matches!(
+                        action,
+                        ActionSemanticV1::ChooseOptionalCostWhich {
+                            actor: PlayerSeatV1::P1,
+                            choice: OptionalCostChoice::ReturnPermanent,
+                        }
+                    )
+                })
+                .expect("P1 can return the artifact");
+            assert!(
+                matches!(
+                    resume_with(&mut imported, pay as u32)
+                        .unwrap_or_else(|error| panic!("{at}: {error}")),
+                    FastActorResponseV1::Decision(_)
+                ),
+                "{at}"
+            );
+            let resumed = imported.game_state();
+            assert!(resumed.engine.pending_optional_cost.is_none(), "{at}");
+            assert_eq!(resumed.objects.get(hawk).zone, Zone::Battlefield, "{at}");
+            assert_eq!(resumed.objects.get(hawk).controller, PlayerId::P0, "{at}");
+            hand_card(
+                resumed,
+                PlayerId::P1,
+                card_id_by_name("Lotus Petal").unwrap(),
+            );
+        }
+    }
 }
 
 #[cfg(feature = "standard-magezero-fixtures")]

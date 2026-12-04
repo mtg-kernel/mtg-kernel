@@ -3923,6 +3923,70 @@ fn flat_v9_rebuild_keeps_renumbered_spell_copy_records() {
     }
 }
 
+#[test]
+fn flat_v9_rebuild_keeps_reanimated_glint_hawk_offer_after_control_changes() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::OptionalCostChoice;
+    use crate::rl_session::FastActorResponseV1;
+
+    let (state, _) = crate::infoset_v1::reanimated_glint_hawk_offer();
+    let hawk = state.engine.pending_optional_cost.as_ref().unwrap().source;
+    let petal = state.players[PlayerId::P1.index()].battlefield[0];
+    assert_eq!(
+        state.objects.get(petal).card_def,
+        card_id_by_name("Lotus Petal").unwrap()
+    );
+    let live = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
+    let menu = live.diagnostic_current_action_semantics().unwrap();
+    let pay = menu
+        .iter()
+        .position(|action| {
+            matches!(
+                action,
+                ActionSemanticV1::ChooseOptionalCostWhich {
+                    actor: PlayerSeatV1::P1,
+                    choice: OptionalCostChoice::ReturnPermanent,
+                }
+            )
+        })
+        .expect("P1 can return the artifact");
+
+    let (objects, stack_items) = renumbering_v1(live.game_state(), 1);
+    assert!(objects
+        .iter()
+        .enumerate()
+        .any(|(old, &new)| old != new as usize));
+    let mut rebuilt = relabeled_session_v1(&live, &objects, &stack_items);
+    let decision = decision_v1(&rebuilt);
+    assert_eq!(decision.acting_player, PlayerSeatV1::P1);
+    assert_eq!(rebuilt.diagnostic_current_action_semantics().unwrap(), menu);
+    let hawk = ObjectId(objects[hawk.0 as usize]);
+    let petal = ObjectId(objects[petal.0 as usize]);
+    assert_eq!(
+        rebuilt
+            .game_state()
+            .engine
+            .pending_optional_cost
+            .as_ref()
+            .unwrap()
+            .source,
+        hawk
+    );
+
+    let after = rebuilt
+        .step(decision.episode_id, decision.step, pay as u32)
+        .unwrap();
+    assert!(
+        matches!(after, FastActorResponseV1::Decision(_)),
+        "{after:?}"
+    );
+    let resumed = rebuilt.game_state();
+    assert!(resumed.engine.pending_optional_cost.is_none());
+    assert_eq!(resumed.objects.get(hawk).zone, Zone::Battlefield);
+    assert_eq!(resumed.objects.get(hawk).controller, PlayerId::P0);
+    assert_eq!(resumed.objects.get(petal).zone, Zone::Hand);
+}
+
 /// The FlatV9 tensor digest of a rebuilt session's live decision; B21 needs
 /// it on both sides, so a refusal or a missing decision is an error.
 fn imported_digest_v1(session: &FastActorSessionV1) -> Result<String, String> {
