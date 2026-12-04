@@ -52170,6 +52170,10 @@ mod t17_r14_cx10_tests;
 #[path = "engine/t17_r14_cx11_tests.rs"]
 mod t17_r14_cx11_tests;
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r15_a1_tests.rs"]
+mod t17_r15_a1_tests;
+
 #[cfg(all(
     test,
     feature = "limited-fdn-fixtures",
