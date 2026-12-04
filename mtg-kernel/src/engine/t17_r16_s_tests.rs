@@ -434,3 +434,36 @@ fn combat_batch_damage_and_lifelink_use_their_own_sources() {
     assert!(late_charges_v1::take().is_empty());
     assert_eq!(gain_fits.players[0].life, crossed.players[0].life);
 }
+
+#[test]
+fn promoting_an_extra_turn_names_the_queued_time_walk() {
+    let mut state = world();
+    let walk = put(&mut state, P0, "Time Walk", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+    issue_and_step_for_test(&mut state, Action::CastSpell(walk)).unwrap();
+    pass_until(&mut state, |state, decision| {
+        matches!(decision, Decision::CastSpellOrPass { .. })
+            && state.stack.last().is_some_and(|item| item.source == walk)
+    });
+    assert_eq!(
+        resolve_top_of_stack(&mut state),
+        ResolutionProgress::Complete
+    );
+    state.step = Step::End;
+    pass_until(&mut state, |state, _| {
+        state.engine.priority_passes.contains(&true)
+    });
+    step(&mut state, Action::Pass).unwrap();
+
+    let ((fit, _), (crossed, stop)) =
+        around_receipt(&state, advance_until_decision_in_driver_v1, |event| {
+            matches!(event, CommittedEvent::ExtraTurnBeganV1 { .. })
+        });
+    assert_eq!(stop, halt(walk));
+    assert_halt(&crossed, walk);
+    assert_eq!(crossed.extra_turn_v1, state.extra_turn_v1);
+    assert_eq!(crossed.turn_key_v1(), state.turn_key_v1());
+    assert_eq!(fit.turn_key_v1(), state.turn_key_v1() + 1);
+    assert!(fit.extra_turn_v1.unwrap().queued.is_empty());
+}

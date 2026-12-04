@@ -394,7 +394,7 @@ fn extra_turn_scheduled_receipt_stops_before_queueing_turn() {
 
 #[test]
 fn extra_turn_began_receipt_stops_before_advancing_turn() {
-    let (mut state, _) = paid_spell(PlayerId::P0, "Time Walk", 1, 1);
+    let (mut state, walk) = paid_spell(PlayerId::P0, "Time Walk", 1, 1);
     assert_eq!(
         resolve_top_of_stack(&mut state),
         ResolutionProgress::Complete
@@ -406,7 +406,7 @@ fn extra_turn_began_receipt_stops_before_advancing_turn() {
     assert_eq!(below.turn_key_v1(), state.turn_key_v1() + 1);
     assert_eq!(
         crossed.engine.halted,
-        Some((UnsupportedMechanic::StepBoundExceeded, ObjectId(0)))
+        Some((UnsupportedMechanic::StepBoundExceeded, walk))
     );
     assert_eq!(crossed.extra_turn_v1, state.extra_turn_v1);
     assert_eq!(crossed.turn, state.turn);

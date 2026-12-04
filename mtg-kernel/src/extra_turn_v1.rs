@@ -398,13 +398,14 @@ pub(crate) fn begin_next_turn(state: &mut GameState) -> Result<bool, StopV1> {
         return Err("extra turn transition requires completed actual Cleanup".into());
     }
     validate(state)?;
+    let source = previous.queued.last().map(|turn| turn.item.source);
     let (after, round, player) = next(
         previous,
         state.turn,
         state.starting_player,
         state.active_player,
     )?;
-    state
+    let began = state
         .engine
         .event_history
         .push(CommittedEvent::ExtraTurnBeganV1 {
@@ -412,7 +413,13 @@ pub(crate) fn begin_next_turn(state: &mut GameState) -> Result<bool, StopV1> {
             after: after.clone(),
             round,
             active_player: player,
-        })?;
+        });
+    if let Err(crossed) = began {
+        if let Some(source) = source {
+            crossed.settle_at(state, source);
+        }
+        return Err(crossed.into());
+    }
     state.extra_turn_v1 = Some(after);
     state.turn = round;
     state.active_player = player;
