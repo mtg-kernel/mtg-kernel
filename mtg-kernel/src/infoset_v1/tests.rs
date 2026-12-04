@@ -534,6 +534,10 @@ fn hand_card(state: &crate::state::GameState, player: PlayerId, def: u16) -> cra
 
 /// Passes priority until the stack is empty, and returns the decision the
 /// last resolution left.
+#[cfg(not(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+)))]
 fn pass_until_stack_empty(state: &mut crate::state::GameState) -> crate::engine::Decision {
     use crate::engine::{advance_until_decision, step, Action, Decision};
     loop {
@@ -576,6 +580,10 @@ fn live_copy_refusal(viewer: PlayerId) -> (RefusalCodeV1, &'static str) {
 
 /// A session to configure imports with (`PayloadV1::import` builds the same
 /// kind from a payload's deck ids).
+#[cfg(not(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+)))]
 fn import_template() -> FastActorSessionV1 {
     FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(
         1,
@@ -617,6 +625,10 @@ fn import_and_resume(
 /// Steps candidate `index` of `session`'s current decision. Play must go on:
 /// a halt comes back from `step` as a terminal classified `Halted`
 /// (rl.rs:1884-1888), not as an error, so it is refused here too.
+#[cfg(not(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+)))]
 fn resume_with(
     session: &mut FastActorSessionV1,
     index: u32,
@@ -643,6 +655,7 @@ fn resume_with(
     }
 }
 
+#[cfg(feature = "eternal-fixtures")]
 fn check_glint_hawk_after_removal(
     removal: &str,
     color: crate::mana::ManaColor,
@@ -657,26 +670,54 @@ fn check_glint_hawk_after_removal(
 
     let id = |name| card_id_by_name(name).unwrap();
     let lists = [
-        vec![id("Glint Hawk"), id("Lotus Petal"), id("Plains")],
-        vec![id(removal), id("Island"), id("Island")],
+        vec![
+            id("Lotus Petal"),
+            id("Mental Note"),
+            id("Unearth"),
+            id("Glint Hawk"),
+            id("Mountain"),
+            id("Plains"),
+        ],
+        vec![id(removal), id("Island"), id("Forest")],
     ];
     let mut state = copy_game(&lists, &ALTERNATE_THREE);
-    let hawk = hand_card(&state, PlayerId::P0, id("Glint Hawk"));
+    let hawk = state.players[0].library[0];
+    assert_eq!(state.objects.get(hawk).card_def, id("Glint Hawk"));
     let artifact = hand_card(&state, PlayerId::P0, id("Lotus Petal"));
+    let note = hand_card(&state, PlayerId::P0, id("Mental Note"));
+    let unearth = hand_card(&state, PlayerId::P0, id("Unearth"));
     let spell = hand_card(&state, PlayerId::P1, id(removal));
+    let pass_both = |state: &mut GameState| {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            assert!(matches!(
+                advance_until_decision(state),
+                Decision::CastSpellOrPass { player: actor, .. } if actor == player
+            ));
+            step(state, Action::Pass).unwrap();
+        }
+    };
     step(&mut state, Action::CastSpell(artifact)).unwrap();
     pass_until_stack_empty(&mut state);
     assert_eq!(state.objects.get(artifact).zone, Zone::Battlefield);
 
-    state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
-    step(&mut state, Action::CastSpell(hawk)).unwrap();
-    for player in [PlayerId::P0, PlayerId::P1] {
-        assert!(matches!(
-            advance_until_decision(&mut state),
-            Decision::CastSpellOrPass { player: actor, .. } if actor == player
-        ));
-        step(&mut state, Action::Pass).unwrap();
-    }
+    // Bring Hawk in from the graveyard so its offer can name it in the
+    // opponent's export. Casting it from hand would cause a hand refusal.
+    state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(note)).unwrap();
+    pass_both(&mut state);
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::ChooseEffectTargets { player: PlayerId::P0, legal_targets, .. }
+            if legal_targets.contains(&Target::Object(hawk))
+    ));
+    step(&mut state, Action::ChooseEffectTarget(Target::Object(hawk))).unwrap();
+    pass_until_stack_empty(&mut state);
+    assert_eq!(state.objects.get(hawk).zone, Zone::Graveyard);
+
+    state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(unearth)).unwrap();
+    step(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
+    pass_both(&mut state);
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass {
@@ -792,6 +833,7 @@ fn check_glint_hawk_after_removal(
     }
 }
 
+#[cfg(feature = "eternal-fixtures")]
 #[test]
 fn destroyed_glint_hawk_optional_cost_restores_and_exports() {
     check_glint_hawk_after_removal(
@@ -813,6 +855,7 @@ fn exiled_glint_hawk_optional_cost_restores_and_exports() {
     );
 }
 
+#[cfg(feature = "eternal-fixtures")]
 #[test]
 fn bounced_glint_hawk_optional_cost_restores_and_exports_for_owner() {
     check_glint_hawk_after_removal(
@@ -823,6 +866,7 @@ fn bounced_glint_hawk_optional_cost_restores_and_exports_for_owner() {
     );
 }
 
+#[cfg(feature = "standard-magezero-fixtures")]
 #[test]
 fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
     use crate::card_def::card_id_by_name;
