@@ -13,7 +13,7 @@ const brotli9 = bytes => promisify(brotliCompress)(bytes, {
 });
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const dist = new URL("./dist/", import.meta.url);
-const localPath = /(?<![a-z0-9])[a-z]:[/\\]{1,2}(?:users|demotape-|cube-|mtg-|phase[0-9]-|program files)[^\x00-\x20\x7f]*/i;
+const localPath = /(?<![a-z0-9])[a-z]:[/\\]{1,2}(?:users|demotape-|cube-|mtg-|phase[0-9]-|program files)[^\x00-\x20\x7f]*|\/(?:Users|home)\//i;
 
 async function measure(bytes) {
   const [gzip, br] = await Promise.all([gzip9(bytes), brotli9(bytes)]);
@@ -51,8 +51,9 @@ if (process.env.WASM_OPT) {
   const tool = process.env.WASM_OPT;
   const args = [input, "-Oz", "--enable-bulk-memory", "--enable-mutable-globals",
     "--enable-nontrapping-float-to-int", "-o", optimizedPath];
-  const optimized = spawnSync(process.env.WASM_OPT_NODE ? process.execPath : tool,
-    process.env.WASM_OPT_NODE ? [tool, ...args] : args, { stdio: "inherit" });
+  const useNode = process.env.WASM_OPT_NODE === "1";
+  const optimized = spawnSync(useNode ? process.execPath : tool,
+    useNode ? [tool, ...args] : args, { stdio: "inherit" });
   if (optimized.error) throw optimized.error;
   if (optimized.status !== 0) throw new Error("wasm-opt failed");
   binaryen = await wasmVariant(await readFile(optimizedPath));
@@ -66,11 +67,13 @@ for (const file of ["engine.js", "worker.js"]) {
 const shipped = ["engine.wasm.gz", "basilisk-3.bin", "basilisk-3.manifest.json", "engine.js", "worker.js"];
 const assetBytes = await Promise.all(shipped.map(file => stat(new URL(file, dist)).then(({ size }) => size)));
 const dist_bytes = assetBytes.reduce((sum, bytes) => sum + bytes, 0);
-console.log(JSON.stringify({
+const report = JSON.stringify({
   dist_bytes,
-  wasm: selected.sizes,
+  wasm: { ...selected.sizes, gzip_sha256: hash(selected.gzip) },
   selected: selected === raw ? "rust" : "binaryen",
   rust: raw.sizes,
   binaryen: binaryen?.sizes,
   bot: (await measure(bot)).sizes,
-}, null, 2));
+}, null, 2) + "\n";
+await writeFile(new URL("receipt.json", dist), report);
+process.stdout.write(report);

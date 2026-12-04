@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export MSYS_NO_PATHCONV=1
 export CARGO_INCREMENTAL=0
+PYTHON="$(command -v python3 || command -v python)"
 export CARGO_PROFILE_RELEASE_OPT_LEVEL="${WASM_OPT_LEVEL:-s}"
 label="${BUILD_LABEL:-engine-${CARGO_PROFILE_RELEASE_OPT_LEVEL}}"
 if [[ -n "${DEMOTAPE_ROOT:-}" ]]; then
@@ -14,7 +15,7 @@ fi
 # Elsewhere, use the same four-job cap and the pinned Cargo resolution.
 build() {
   if [[ -n "${DEMOTAPE_ROOT:-}" ]]; then
-    python gated_wasm_build.py "$label-$1" "${2}" -j 4 "${@:3}"
+    "$PYTHON" gated_wasm_build.py "$label-$1" "${2}" -j 4 "${@:3}"
   else
     cargo "${2}" -j 4 --locked "${@:3}"
   fi
@@ -30,7 +31,7 @@ if [[ "$phase" == wasm || "$phase" == all ]]; then
   # Rust panic locations also carry compiler source paths in stripped WASM.
   # Remap them without touching any of the kernel's embedded source bytes.
   (
-    CARGO_ENCODED_RUSTFLAGS="$(python - <<'PY'
+    CARGO_ENCODED_RUSTFLAGS="$("$PYTHON" - <<'PY'
 import os
 import shlex
 from pathlib import Path

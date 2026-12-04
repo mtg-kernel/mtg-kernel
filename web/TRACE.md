@@ -6,7 +6,7 @@
 
 ## Worker protocol
 
-Create one module worker and load it once. Requests sent after `ready` play in order. A worker can be reused for any number of games.
+Create one module worker and load it once. Requests sent after `ready` play in order. A worker can be reused for any number of games. If the engine traps, send a new `load` to create a fresh instance.
 
 ```ts
 type Setup = { seed: string; decks: [string, string]; startingSeat: 0 | 1 };
@@ -108,11 +108,11 @@ type Permanent = Obj & {
 - Choices use the kernel's current menu index. The release keeps the Decision Studio labeler crate-private, so the adapter formats the public menu semantics. A cast and its targets can occur in separate decisions. In labels, Player N refers to seat N minus one. In `targets`, player references are `seat:0` or `seat:1`. Other target strings are display names, which can repeat. The five candidates with the highest integer sampling mass use the same denominator of 2^64 as the deployed sampler. Lower engine index breaks a mass tie. The list is truncated and can sum to less than one. The chosen index can be outside the list.
 - A choice with `kind: "reveal_order"` orders cards from a public reveal before a single graveyard move. Consecutive frames for the same source can be grouped into one beat. The Spy fixture has 39 explicit selections for 40 revealed cards. The engine fills in the sole remaining card and commits the entire batch when the final selection resolves.
 - A forced frame has one legal action and no candidates array. A draw or an engine termination without a winner has `winner: null`. Use `reason` to distinguish the kernel's terminal outcomes.
-- The engine identity names the original trained checkpoint state. Module SHA-256 is available in the packaging receipt. Schema 1 omits it from the trace.
+- The engine identity names the original trained checkpoint state. Packaging writes module and bot hashes and sizes to `web/engine/dist/receipt.json`. The module entry includes separate SHA-256 hashes for the raw WASM and shipped gzip file. Schema 1 omits the module hash from the trace.
 
 ## Reactor ABI
 
-The `wasm32-wasip1` reactor exports `memory`, `engine_alloc(len)`, `engine_free(ptr, len)` and `engine_call(ptr, len)`. Invoke the optional `_initialize` once if present. JSON uses UTF-8 and a response envelope of `{"ok":value}` or `{"error":"message"}`. The response packed into the return i64 holds the byte length in the high 32 bits and pointer in the low 32 bits. Free input and output with their original lengths. Keep the instance and call it sequentially.
+The `wasm32-wasip1` reactor exports `memory`, `engine_alloc(len)`, `engine_free(ptr, len)` and `engine_call(ptr, len)`. Invoke the optional `_initialize` once if present. JSON uses UTF-8 and a response envelope of `{"ok":value}` or `{"error":"message"}`. The response packed into the return i64 holds the byte length in the high 32 bits and pointer in the low 32 bits. Free input and output with their original lengths. Call the instance sequentially. Discard the instance on a WASM trap and release its memory by dropping all references.
 
 `engine.js` handles model setup, then sends `{"op":"info"}`, `{"op":"new_game","seed":"130","decks":["Spy","Faeries"],"starting_seat":0}` and `{"op":"play_out"}`. `new_game` replaces the pending game after successful validation. `play_out` consumes that game. A future interactive implementation can add `legal_actions` and `apply` operations with the same ABI. It will need its own seat-visible projection for human play.
 

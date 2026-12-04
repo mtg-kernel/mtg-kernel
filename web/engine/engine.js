@@ -226,7 +226,10 @@ function wasi(files) {
       },
       clock_time_get(clock, _precision, ptr) {
         if (clock !== 0 && clock !== 1) return errno.invalid;
-        writeU64(ptr, BigInt(Math.floor((clock === 0 ? Date.now() : performance.now()) * 1e6)));
+        const nanos = clock === 0
+          ? BigInt(Date.now()) * 1_000_000n
+          : BigInt(Math.floor(performance.now() * 1e6));
+        writeU64(ptr, nanos);
         return errno.success;
       },
       fd_prestat_get(fd, ptr) {
@@ -324,7 +327,7 @@ function wasi(files) {
         writeU32(written, total);
         return errno.success;
       },
-      proc_exit(code) { throw new Error("WASM exited " + code + ": " + diagnostics); },
+      proc_exit(code) { throw new WebAssembly.RuntimeError("WASM exited " + code); },
     },
   };
 }
@@ -332,8 +335,12 @@ function wasi(files) {
 export async function decompress(bytes) {
   const data = new Uint8Array(bytes);
   if (data[0] !== 0x1f || data[1] !== 0x8b) return data;
-  const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  try {
+    const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch (cause) {
+    throw new Error("Could not decompress gzip asset. The download may be incomplete or corrupt.", { cause });
+  }
 }
 
 export async function instantiateEngine(module, files) {
@@ -345,6 +352,7 @@ export async function instantiateEngine(module, files) {
   function callText(request) {
     const input = encoder.encode(JSON.stringify(request));
     const ptr = alloc(input.byteLength) >>> 0;
+    let trapped = false;
     try {
       new Uint8Array(memory.buffer, ptr, input.byteLength).set(input);
       const packed = call(ptr, input.byteLength);
@@ -356,12 +364,13 @@ export async function instantiateEngine(module, files) {
         free(result, length);
       }
     } catch (error) {
-      if (error instanceof WebAssembly.RuntimeError && runtime.diagnostics()) {
-        throw new Error(error.message + ": " + runtime.diagnostics(), { cause: error });
+      trapped = error instanceof WebAssembly.RuntimeError;
+      if (trapped && runtime.diagnostics()) {
+        throw new WebAssembly.RuntimeError(error.message + ": " + runtime.diagnostics(), { cause: error });
       }
       throw error;
     } finally {
-      free(ptr, input.byteLength);
+      if (!trapped) free(ptr, input.byteLength);
     }
   }
   function request(message) {
@@ -373,7 +382,7 @@ export async function instantiateEngine(module, files) {
 }
 
 export async function createEngine(module, weights) {
-  const { files, source } = await leanFiles(weights);
+  const { files, source } = await leanFiles(new Uint8Array(weights));
   const engine = await instantiateEngine(module, files);
   engine.request({ op: "load", source });
   files.clear();
