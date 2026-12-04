@@ -165,8 +165,9 @@ fn absorbing_metamorph_bombardment_loan_returns_the_stack_at_a_resumed_crossing(
     let paused = state.clone();
 
     // The search result, the Equipment's move to hand, is the resumed frame's
-    // first receipt. The pause holds a staged source, so only the step count
-    // of the budget changes.
+    // first receipt. The answer records the pick; the driver then resumes the
+    // paused entry trigger, so the watch covers both. The pause holds a staged
+    // source, so only the step count of the budget changes.
     let pick_at = |steps: u64| {
         let mut state = paused.clone();
         let mut budget = state.engine.event_history.step_budget_v1();
@@ -174,25 +175,26 @@ fn absorbing_metamorph_bombardment_loan_returns_the_stack_at_a_resumed_crossing(
         state.engine.event_history.set_step_budget_v1(budget);
         let _watch = scoped_watch_move(sash, Zone::Library, Zone::Hand);
         step(&mut state, Action::ChooseEffectTarget(Target::Object(sash))).unwrap();
+        let decision = advance_until_decision(&mut state);
         let charge = MOVE_CHARGE.get().expect("the search moved the Equipment");
-        (state, charge)
+        (state, charge, decision)
     };
-    let (_, (move_step, pilot_crossed)) = pick_at(0);
+    let (_, (move_step, pilot_crossed), _) = pick_at(0);
     assert!(!pilot_crossed);
-    let (fit, charge) = pick_at(STEP_BOUND_V1 - move_step);
+    let (fit, charge, _) = pick_at(STEP_BOUND_V1 - move_step);
     assert_eq!(charge, (STEP_BOUND_V1, false));
     assert_eq!(fit.objects.get(sash).zone, Zone::Hand);
-    let (mut crossed, charge) = pick_at(STEP_BOUND_V1 + 1 - move_step);
+    let (crossed, charge, terminal) = pick_at(STEP_BOUND_V1 + 1 - move_step);
     assert_eq!(charge, (STEP_BOUND_V1 + 1, true));
-    // The loaned row is returned before the crossing propagates: the public
-    // stack is the one the resume started from, the paid activation included.
-    assert_eq!(crossed.stack, paused.stack);
-    assert!(crossed.stack.iter().any(|item| item == &activation));
     assert_eq!(
-        advance_until_decision(&mut crossed),
+        terminal,
         Decision::Halted {
             mechanic: UnsupportedMechanic::StepBoundExceeded,
             source: metamorph,
         }
     );
+    // The loaned row is returned before the crossing propagates: the public
+    // stack is the one the resume started from, the paid activation included.
+    assert_eq!(crossed.stack, paused.stack);
+    assert!(crossed.stack.iter().any(|item| item == &activation));
 }
