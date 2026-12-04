@@ -79,13 +79,18 @@ fn absorbing_metamorph_bombardment_loan_returns_the_stack_at_a_resumed_crossing(
     // Reanimate puts the Metamorph onto the battlefield as a copy of Absorbing Man.
     state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
     issue_and_step_for_test(&mut state, Action::CastSpell(reanimate)).unwrap();
+    // The copy is a second legendary Absorbing Man: keep the Metamorph.
     let entered = drive(&mut state, |state, decision| match decision {
         Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(metamorph))),
         Decision::ChooseEffectTargets { source, .. } if *source == metamorph => {
             Some(Action::ChooseEffectTarget(Target::Object(absorbing)))
         }
+        Decision::ChooseLegendPermanent { candidates, .. } if candidates.contains(&metamorph) => {
+            Some(Action::ChooseLegendPermanent(metamorph))
+        }
         other => pass_or_stop(state, other),
     });
+    assert_eq!(state.objects.get(absorbing).zone, Zone::Graveyard);
     assert_eq!(state.objects.get(metamorph).zone, Zone::Battlefield);
     assert_eq!(
         state.objects.get(metamorph).card_def,
