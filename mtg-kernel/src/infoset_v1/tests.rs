@@ -534,10 +534,6 @@ fn hand_card(state: &crate::state::GameState, player: PlayerId, def: u16) -> cra
 
 /// Passes priority until the stack is empty, and returns the decision the
 /// last resolution left.
-#[cfg(not(all(
-    feature = "limited-fdn-fixtures",
-    not(feature = "standard-magezero-fixtures")
-)))]
 fn pass_until_stack_empty(state: &mut crate::state::GameState) -> crate::engine::Decision {
     use crate::engine::{advance_until_decision, step, Action, Decision};
     loop {
@@ -625,10 +621,6 @@ fn import_and_resume(
 /// Steps candidate `index` of `session`'s current decision. Play must go on:
 /// a halt comes back from `step` as a terminal classified `Halted`
 /// (rl.rs:1884-1888), not as an error, so it is refused here too.
-#[cfg(not(all(
-    feature = "limited-fdn-fixtures",
-    not(feature = "standard-magezero-fixtures")
-)))]
 fn resume_with(
     session: &mut FastActorSessionV1,
     index: u32,
@@ -653,6 +645,186 @@ fn resume_with(
         }
         _ => Ok(response),
     }
+}
+
+fn check_glint_hawk_after_removal(
+    removal: &str,
+    color: crate::mana::ManaColor,
+    generic: u8,
+    destination: crate::state::Zone,
+) {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision, OptionalCostChoice};
+    use crate::event::CommittedEvent;
+    use crate::mana::ManaColor;
+    use crate::state::{GameState, StackItemKind, Target, Zone};
+
+    let id = |name| card_id_by_name(name).unwrap();
+    let lists = [
+        vec![id("Glint Hawk"), id("Lotus Petal"), id("Plains")],
+        vec![id(removal), id("Island"), id("Island")],
+    ];
+    let mut state = copy_game(&lists, &ALTERNATE_THREE);
+    let hawk = hand_card(&state, PlayerId::P0, id("Glint Hawk"));
+    let artifact = hand_card(&state, PlayerId::P0, id("Lotus Petal"));
+    let spell = hand_card(&state, PlayerId::P1, id(removal));
+    step(&mut state, Action::CastSpell(artifact)).unwrap();
+    pass_until_stack_empty(&mut state);
+    assert_eq!(state.objects.get(artifact).zone, Zone::Battlefield);
+
+    state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(hawk)).unwrap();
+    for player in [PlayerId::P0, PlayerId::P1] {
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: actor, .. } if actor == player
+        ));
+        step(&mut state, Action::Pass).unwrap();
+    }
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass {
+            player: PlayerId::P0,
+            ..
+        }
+    ));
+    assert_eq!(state.objects.get(hawk).zone, Zone::Battlefield);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].kind, StackItemKind::TriggeredAbility);
+    assert_eq!(state.stack[0].source, hawk);
+
+    step(&mut state, Action::Pass).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass {
+            player: PlayerId::P1,
+            ..
+        }
+    ));
+    state.players[1].mana_pool[color.pool_index()] = 1;
+    state.players[1].mana_pool[ManaColor::C.pool_index()] = generic;
+    step(&mut state, Action::CastSpell(spell)).unwrap();
+    step(&mut state, Action::ChooseTarget(Target::Object(hawk))).unwrap();
+    let offer = pass_until_stack_empty(&mut state);
+    assert_eq!(state.objects.get(hawk).zone, destination);
+    assert_eq!(
+        offer,
+        Decision::ChooseOptionalCost {
+            player: PlayerId::P0,
+            discard_payable: false,
+            sacrifice_payable: false,
+            return_permanent_payable: true,
+        }
+    );
+    let pending = state.engine.pending_optional_cost.as_ref().unwrap();
+    assert_eq!(pending.source, hawk);
+    assert_eq!(pending.spell_resume, None);
+
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(advance_until_decision(&mut restored), offer);
+    step(
+        &mut restored,
+        Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
+    )
+    .unwrap();
+    assert_eq!(restored.objects.get(artifact).zone, Zone::Hand);
+    assert_eq!(restored.objects.get(hawk).zone, destination);
+
+    let entry = state
+        .engine
+        .event_history
+        .iter()
+        .position(|event| {
+            matches!(event, CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. }
+                if *object == hawk)
+        })
+        .expect("Hawk entered before its trigger resolved");
+    let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
+    for viewer in [PlayerId::P0, PlayerId::P1] {
+        let at = format!("{removal}, viewer {viewer:?}");
+        let exported = export_v3(&token_input(&state, viewer, &lists));
+        if destination == Zone::Hand && viewer == PlayerId::P1 {
+            assert_export_refused(
+                exported,
+                RefusalCodeV1::R1,
+                super::export::R1_SAME_NAME_HAND_DETAIL,
+                &at,
+            );
+            continue;
+        }
+        let exported = exported.unwrap_or_else(|error| panic!("{at}: {error:?}"));
+        let pending = exported
+            .state
+            .engine
+            .pending_optional_cost
+            .as_ref()
+            .unwrap();
+        let CommittedEvent::ZoneChange {
+            object,
+            to: Zone::Battlefield,
+            ..
+        } = &exported.state.engine.event_history[entry]
+        else {
+            panic!("{at}: expected Hawk's entry");
+        };
+        assert_ne!(
+            *object, pending.source,
+            "{at}: the entry names the earlier object"
+        );
+        assert!(matches!(
+            exported.handles[object.0 as usize],
+            HandleV1::H { .. }
+        ));
+
+        let payload = PayloadV1::new(&exported, &live, viewer, 0).unwrap();
+        let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+        let mut imported = payload
+            .import()
+            .unwrap_or_else(|error| panic!("{at}: {error}"));
+        // Decline is the first choice and returning the artifact is the second.
+        let response =
+            resume_with(&mut imported, 1).unwrap_or_else(|error| panic!("{at}: {error}"));
+        assert!(
+            matches!(response, FastActorResponseV1::Decision(_)),
+            "{at}: {response:?}"
+        );
+        let resumed = imported.game_state();
+        assert!(resumed.engine.pending_optional_cost.is_none());
+        assert_eq!(resumed.objects.get(pending.source).zone, destination);
+        hand_card(resumed, PlayerId::P0, id("Lotus Petal"));
+    }
+}
+
+#[test]
+fn destroyed_glint_hawk_optional_cost_restores_and_exports() {
+    check_glint_hawk_after_removal(
+        "Cast Down",
+        crate::mana::ManaColor::B,
+        1,
+        crate::state::Zone::Graveyard,
+    );
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn exiled_glint_hawk_optional_cost_restores_and_exports() {
+    check_glint_hawk_after_removal(
+        "Swords to Plowshares",
+        crate::mana::ManaColor::W,
+        0,
+        crate::state::Zone::Exile,
+    );
+}
+
+#[test]
+fn bounced_glint_hawk_optional_cost_restores_and_exports_for_owner() {
+    check_glint_hawk_after_removal(
+        "Snap",
+        crate::mana::ManaColor::U,
+        1,
+        crate::state::Zone::Hand,
+    );
 }
 
 /// #1065 round 10, the lead's item 1: a spell copy's creation and departure

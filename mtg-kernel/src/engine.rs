@@ -6796,8 +6796,6 @@ fn validate_optional_cost_owner_v1(
 /// that ability: the source's controller, its owner, or its controller when
 /// it last left the battlefield (a trigger keeps the controller its source
 /// had when it triggered, and a source that has left reverts to its owner).
-/// An ability triggered by its own source entering needs that entry in the
-/// history preceding the pending offer.
 fn ability_owns_optional_cost_v1(
     state: &GameState,
     source: ObjectId,
@@ -6806,26 +6804,17 @@ fn ability_owns_optional_cost_v1(
     let Some(object) = state.objects.try_get(source) else {
         return false;
     };
-    let triggered = trigger::triggers_for(object.card_def)
+    let triggered = crate::trigger::triggers_for(object.card_def)
         .iter()
-        .map(|ability| {
-            let requires_entry = matches!(
-                ability.condition,
-                trigger::TriggerCondition::Etb
-                    | trigger::TriggerCondition::EtbControlsOtherSubtypeCount { .. }
-                    | trigger::TriggerCondition::EtbIfGraveyardCreatureCardsAtLeast(_)
-                    | trigger::TriggerCondition::EtbAfterControllerAttackedThisTurn
-                    | trigger::TriggerCondition::GarrukOwnEtbFerociousV1
-            );
-            ((ability.effect)(), requires_entry)
-        });
+        .map(|ability| (ability.effect)());
     let activated = card_def::CARD_DEFS
         .get(usize::from(object.card_def))
         .into_iter()
         .flat_map(|def| def.activated_abilities.iter())
-        .map(|ability| ((ability.effect)(), false));
-    let history = &state.engine.event_history;
-    let departed_controller = history
+        .map(|ability| (ability.effect)());
+    let departed_controller = state
+        .engine
+        .event_history
         .of_kinds_v2(&[EventKindV1::ZoneChange])
         .filter_map(|(_, event)| match event {
             CommittedEvent::ZoneChange {
@@ -6842,20 +6831,11 @@ fn ability_owns_optional_cost_v1(
         Some(object.owner),
         departed_controller,
     ];
-    // The pending ability offer follows the committed history in the save.
-    let source_entered = || {
-        history
-            .of_kinds_v2(&[EventKindV1::ZoneChange, EventKindV1::CreateToken])
-            .any(|(_, event)| match event {
-                CommittedEvent::CreateToken { .. } if !object.v4.is_token => false,
-                _ => trigger::battlefield_entry_object(event) == Some(source),
-            })
-    };
-    triggered.chain(activated).any(|(program, requires_entry)| {
+    triggered.chain(activated).any(|program| {
         let instruction = final_printed_instruction_v1(&program);
         payers.iter().flatten().any(|&payer| {
             optional_cost_resume_matches_v1(state, source, payer, resume, instruction)
-        }) && (!requires_entry || source_entered())
+        })
     })
 }
 
@@ -48299,7 +48279,7 @@ mod tests {
     }
 
     #[test]
-    fn glint_hawk_optional_cost_restores_only_with_a_source_entry() {
+    fn glint_hawk_optional_cost_restores_without_a_source_entry() {
         let mut state = ready_game_in_main1(0);
         let hawk = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
         let unplayed = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
@@ -48317,12 +48297,13 @@ mod tests {
         let mut restored = serde_round_trip(&state);
         assert_eq!(advance_until_decision(&mut restored), offer);
 
-        assert_eq!(state.objects.get(unplayed).zone, Zone::Hand);
-        let pending = state.engine.pending_optional_cost.as_mut().unwrap();
+        let mut altered = state;
+        assert_eq!(altered.objects.get(unplayed).zone, Zone::Hand);
+        let pending = altered.engine.pending_optional_cost.as_mut().unwrap();
         assert_eq!(pending.source, hawk);
         pending.source = unplayed;
-        let mut restored = serde_round_trip(&state);
-        assert_restore_halts(&mut restored, unplayed);
+        let mut restored = serde_round_trip(&altered);
+        assert_eq!(advance_until_decision(&mut restored), offer);
     }
 
     /// Review round 10, second read. A copy of a copy is made before its
