@@ -2087,10 +2087,13 @@ mod tests {
     fn a_carry_to_a_crossed_interval_writes_nothing() {
         let at = |steps: u64| {
             let mut state = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 17);
-            state.engine.event_history.set_step_budget_v1(StepBudgetV1 {
-                steps,
-                ..StepBudgetV1::default()
-            });
+            state
+                .engine
+                .event_history
+                .set_step_budget_v1(crate::event_history_v1::StepBudgetV1 {
+                    steps,
+                    ..crate::event_history_v1::StepBudgetV1::default()
+                });
             state
         };
         let mut crossed = at(STEP_BOUND_V1 + 1);

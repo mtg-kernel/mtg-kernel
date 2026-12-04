@@ -255,7 +255,7 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
         P2dOpV1::EarthquakeV1 => {
             let amount = i32::from(ctx.x_value);
             if amount <= 0 {
-                return;
+                return Ok(());
             }
             let mut damage = battlefield(state)
                 .filter(|&object| {
