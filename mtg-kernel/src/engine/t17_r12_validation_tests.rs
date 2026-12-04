@@ -87,6 +87,17 @@ fn sweep<T: std::fmt::Debug>(
     (previews, staged)
 }
 
+/// Whether `state`'s pending compound cast has its order and every pick.
+fn finishing_ready(state: &GameState) -> bool {
+    let Some(pending) = state.engine.pending_cast.as_ref() else {
+        return false;
+    };
+    let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
+    pending.graveyard_cost_first_v1.is_some()
+        && compound_cast_cost_v1::Costs::pending(state, pending, def)
+            .is_some_and(|costs| pending.sacrifice_chosen.len() == costs.count())
+}
+
 /// Casts `spell` from the graveyard with retrace and its alternative cost,
 /// answering targets with `target`, the cast mode with the alternative cost,
 /// the payment order with its first option and each cost pick from
@@ -102,7 +113,7 @@ fn retrace_with_alternative_cost(
     spell: ObjectId,
     target: Option<Target>,
     picks: &[ObjectId],
-) -> (usize, usize) {
+) -> (usize, usize, u64) {
     let mut previews = 0;
     issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     let mut picked = 0;
@@ -111,8 +122,13 @@ fn retrace_with_alternative_cost(
         if state.engine.pending_cast.is_none() {
             assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
             assert!(picked <= picks.len());
-            return (previews, 0);
+            return (previews, 0, 0);
         }
+        // With every pick made, this call finishes the cast; its preview
+        // count comes from the payment's own pieces (both validations, then
+        // the preparation's quote and projected commits).
+        let finishing = finishing_ready(state)
+            .then(|| super::t17_r13_preview_tests::finishing_call_previews(state));
         let (found, staged) = sweep(state, spell, &format!("decision {round}"), |s| {
             drain_pending_cast_or_decide(s)
         });
@@ -122,7 +138,11 @@ fn retrace_with_alternative_cost(
         if state.engine.pending_cast.is_none() {
             assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
             assert!(picked <= picks.len());
-            return (previews, staged);
+            return (
+                previews,
+                staged,
+                finishing.expect("the finishing call's count"),
+            );
         }
         let action = match &decision {
             Decision::ChooseTargets { legal_targets, .. } => {
@@ -169,12 +189,14 @@ fn gush_retrace_validation_previews_settle_at_gush() {
     ];
     let land = put(&mut state, P0, "Forest", Zone::Hand);
     let gush = put(&mut state, P0, "Gush", Zone::Graveyard);
-    let (previews, finishing) =
+    let (previews, finishing, expected) =
         retrace_with_alternative_cost(&mut state, gush, None, &[land, islands[0], islands[1]]);
     assert!(previews >= 1, "no validation preview charged");
-    assert!(
-        finishing >= 1,
-        "the finishing decision's pending cast validation charged no preview"
+    // Each finishing validation's charges, and the preparation's, are
+    // crossings of that call: detaching either validation fails the count.
+    assert_eq!(
+        finishing as u64, expected,
+        "the finishing call's preview crossings"
     );
 }
 
@@ -201,12 +223,14 @@ fn force_of_will_retrace_validation_previews_settle_at_force_of_will() {
     let blue = put(&mut state, P0, "Brainstorm", Zone::Hand);
     let land = put(&mut state, P0, "Forest", Zone::Hand);
     let force = put(&mut state, P0, "Force of Will", Zone::Graveyard);
-    let (previews, finishing) =
+    let (previews, finishing, expected) =
         retrace_with_alternative_cost(&mut state, force, Some(Target::Object(bolt)), &[land, blue]);
     assert!(previews >= 1, "no validation preview charged");
-    assert!(
-        finishing >= 1,
-        "the finishing decision's pending cast validation charged no preview"
+    // Each finishing validation's charges, and the preparation's, are
+    // crossings of that call: detaching either validation fails the count.
+    assert_eq!(
+        finishing as u64, expected,
+        "the finishing call's preview crossings"
     );
 }
 
@@ -230,15 +254,17 @@ fn daze_retrace_validation_previews_settle_at_daze() {
     let island = put(&mut state, P0, "Island", Zone::Battlefield);
     let land = put(&mut state, P0, "Forest", Zone::Hand);
     let daze = put(&mut state, P0, "Daze", Zone::Graveyard);
-    let (previews, finishing) = retrace_with_alternative_cost(
+    let (previews, finishing, expected) = retrace_with_alternative_cost(
         &mut state,
         daze,
         Some(Target::Object(bolt)),
         &[land, island],
     );
     assert!(previews >= 1, "no validation preview charged");
-    assert!(
-        finishing >= 1,
-        "the finishing decision's pending cast validation charged no preview"
+    // Each finishing validation's charges, and the preparation's, are
+    // crossings of that call: detaching either validation fails the count.
+    assert_eq!(
+        finishing as u64, expected,
+        "the finishing call's preview crossings"
     );
 }

@@ -61,11 +61,12 @@ struct Crossing<T> {
     world: GameState,
 }
 
-/// Runs `run` once from zero to count its charges, then makes each charge
-/// the crossing in turn. At every crossing the step count is 65,537,
-/// nothing is charged or written after it, and the next driver call
-/// returns the bound halt without appending.
-fn crossings<T: std::fmt::Debug>(
+/// Runs `run` once from zero to count its charges, then at an exact fit
+/// (its last charge is step 65,536: the call completes as the pilot did,
+/// with no halt), then makes each charge the crossing in turn. At every
+/// crossing the step count is 65,537, nothing is charged or written after
+/// it, and the next driver call returns the bound halt without appending.
+fn crossings<T: std::fmt::Debug + PartialEq>(
     state: &GameState,
     run: impl Fn(&mut GameState) -> T,
 ) -> (u64, Vec<Crossing<T>>) {
@@ -76,6 +77,15 @@ fn crossings<T: std::fmt::Debug>(
     let cost = steps_since_decision_v1(&pilot);
     assert!((1..=4096).contains(&cost), "fixture cost {cost}");
     assert_eq!(pilot.engine.halted, None, "{piloted:?}");
+    let mut fit = state.clone();
+    start_at(&mut fit, STEP_BOUND_V1 - cost);
+    late_writes_v1::take();
+    let fitted = run(&mut fit);
+    assert!(late_writes_v1::take().is_empty());
+    assert_eq!(fitted, piloted, "the exact fit completes as the pilot did");
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert_eq!(fit.engine.halted, None);
+    assert!(crate::step_bound_v1::crossed_v1(&fit).is_ok());
     let mut out = Vec::new();
     for charge in 1..=cost {
         let mut crossed = state.clone();
@@ -416,6 +426,75 @@ fn stage_gate_validation_preview_carries_and_stops_at_the_spell() {
     }
 }
 
+/// The preview charges of the driver call that finishes a compound cast
+/// (its last cost pick answered), from the payment's own pieces rather than
+/// through the preparation: the drain's validation and finalize_cast's
+/// validation (each one compound quote of the complete payment), then the
+/// preparation's quote of the same payment and its projection, where the
+/// mana payment and the compound payment are committed on a discarded copy.
+pub(super) fn finishing_call_previews(state: &GameState) -> u64 {
+    let staged = pending(state);
+    let def = &card_def::CARD_DEFS[state.objects.get(staged.spell).card_def as usize];
+    let costs =
+        compound_cast_cost_v1::Costs::pending(state, &staged, def).expect("a compound cost");
+    let first = staged.graveyard_cost_first_v1.expect("the order is set");
+    assert_eq!(
+        staged.sacrifice_chosen.len(),
+        costs.count(),
+        "every pick made"
+    );
+    let quote = preview_steps(state, |state, meter| {
+        assert!(costs.can_finish(state, &staged, first, &staged.sacrifice_chosen, meter));
+    });
+    let method = finalized_cast_method(
+        &staged,
+        state
+            .stack
+            .last()
+            .and_then(|item| item.v4.cast_method)
+            .unwrap(),
+        def,
+    );
+    let selected = spell_costs_v1::selected_spell_mana_costs_for_source_v1(
+        staged.spell,
+        def,
+        (
+            method,
+            staged.kicked == Some(true),
+            staged.mode_chosen.unwrap_or(0),
+        ),
+        &staged.targets_chosen,
+        staged.controller,
+        state,
+    )
+    .expect("the cast's costs");
+    let modifiers = spell_cost_generic_modifiers_v1(state, selected.types, staged.controller);
+    let (mana, payment) = costs
+        .quote(
+            &selected,
+            state,
+            staged.spell,
+            staged.controller,
+            staged.selected_x_v59().unwrap_or(0),
+            modifiers,
+            &staged.sacrifice_chosen,
+            Some(first),
+            &[],
+            &PreviewMeterV1::detached(),
+        )
+        .expect("the complete payment quotes");
+    let mut projected = state.clone();
+    projected.engine.pending_cast = None;
+    projected.engine.pending_discard = None;
+    start_at(&mut projected, 0);
+    mana.commit(&mut projected, staged.controller, staged.spell);
+    payment.commit(&mut projected, staged.controller, staged.spell);
+    let commits = steps_since_decision_v1(&projected);
+    assert!(quote >= 1 && commits >= 1);
+    // Two validations, then the preparation's quote and its commits.
+    quote + quote + quote + commits
+}
+
 #[test]
 fn finishing_call_validations_and_payment_preparation_carry_and_stop_at_the_spell() {
     let (mut state, fireblast, pick) = fireblast_before_last_pick();
@@ -451,6 +530,13 @@ fn finishing_call_validations_and_payment_preparation_carry_and_stop_at_the_spel
     let (_, all) = crossings(&state, drain_pending_cast_or_decide);
     let previews = previews(&all);
     let sources: Vec<_> = previews.iter().map(|crossing| crossing.source).collect();
+    // The count from the payment's own pieces, independent of the
+    // preparation: its quote and its projected commits.
+    assert_eq!(
+        sources.len() as u64,
+        finishing_call_previews(&state),
+        "{sources:?}"
+    );
     assert_eq!(
         sources.len() as u64,
         validation + validation + preparation,

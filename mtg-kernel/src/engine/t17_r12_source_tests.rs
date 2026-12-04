@@ -430,12 +430,25 @@ fn ordered_graveyard_replay_crossing_names_the_held_source_in_memory_and_the_leg
                 }
             );
             assert_eq!(crossed.engine.event_history.len(), events);
-            origin_halts.push((events, crossed.engine.event_history.last().cloned()));
+            // The whole history at the halt, every receipt before the crossing
+            // included.
+            origin_halts.push(
+                crossed
+                    .engine
+                    .event_history
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
         }
         halts.push(origin_halts);
     }
-    // The same crossings and receipts; only the named source differs.
-    assert_eq!(halts[0], halts[1]);
+    // The same crossings and the same histories, receipt for receipt; only
+    // the named source differs.
+    assert_eq!(halts[0].len(), halts[1].len());
+    for (crossing, (live, restored)) in halts[0].iter().zip(&halts[1]).enumerate() {
+        assert_eq!(live, restored, "crossing {crossing}");
+    }
 }
 
 /// Round 13, review finding B2: a suspended effect batch's checkpoint
