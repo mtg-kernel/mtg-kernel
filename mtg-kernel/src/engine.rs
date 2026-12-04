@@ -3399,7 +3399,15 @@ fn paused_resolution_items_v1(state: &GameState) -> std::collections::BTreeSet<u
     if let Some(pending) = &state.engine.pending_spell_copy {
         ids.insert(pending.resolving_stack_item.0);
     }
+    // A linked checkpoint can also begin while a player pays a cost.
+    // Borrow the original top row only from an advance ready to resolve it.
     if let Some(row) = crate::linked_aura_operation_v1::pending_original_operation(state)
+        .filter(|(original, operation)| {
+            matches!(
+                operation,
+                crate::linked_aura_operation_v1::OperationV1::Advance
+            ) && original.engine.priority_passes == [true, true]
+        })
         .and_then(|(original, _)| original.stack.last())
     {
         ids.insert(row.v4.stack_item_id.0);
@@ -47730,6 +47738,38 @@ mod tests {
             ))
     }
 
+    fn linked_aura_choice_checkpoint(
+        original: GameState,
+        operation: crate::linked_aura_operation_v1::OperationV1,
+        source: ObjectId,
+        aura: ObjectId,
+    ) -> Box<crate::linked_aura_operation_v1::CheckpointV1> {
+        let aura = AbilitySourceContractV4::capture(&original, aura);
+        Box::new(crate::linked_aura_operation_v1::CheckpointV1 {
+            capture_history_index: original.engine.event_history.len() as u64,
+            choice: crate::linked_aura_return_v1::HostChoiceV1 {
+                link: crate::state::LinkedExileRecordV4 {
+                    source: AbilitySourceContractV4::capture(&original, source),
+                    exiled: aura.source,
+                    exiled_card_def: aura.card_def,
+                    exiled_owner: aura.owner,
+                    exiled_zone_change_count: aura.zone_change_count,
+                },
+                departure_history_index: 0,
+                owner: aura.owner,
+                aura: crate::effect::EffectObjectBinding {
+                    object: aura.source,
+                    expected_zone: aura.zone,
+                    expected_zone_change_count: aura.zone_change_count,
+                },
+                original_candidates: vec![],
+            },
+            original: Box::new(original),
+            operation,
+            answers: vec![],
+        })
+    }
+
     /// Review round 10, second read. Stack identities are issued in order:
     /// one issued after a cast that the history places after the departure
     /// was issued after it too, and cannot have removed the lower copy. And
@@ -47910,31 +47950,14 @@ mod tests {
 
         // Departure ordering reads the original world's resolving row.
         let mut linked = pending.clone();
-        let aura = AbilitySourceContractV4::capture(&pending, second);
-        linked.engine.linked_aura_operation_v1.pending =
-            Some(Box::new(crate::linked_aura_operation_v1::CheckpointV1 {
-                original: Box::new(pending.clone()),
-                operation: crate::linked_aura_operation_v1::OperationV1::Advance,
-                answers: vec![],
-                choice: crate::linked_aura_return_v1::HostChoiceV1 {
-                    link: crate::state::LinkedExileRecordV4 {
-                        source: AbilitySourceContractV4::capture(&pending, first),
-                        exiled: aura.source,
-                        exiled_card_def: aura.card_def,
-                        exiled_owner: aura.owner,
-                        exiled_zone_change_count: aura.zone_change_count,
-                    },
-                    departure_history_index: 0,
-                    owner: aura.owner,
-                    aura: crate::effect::EffectObjectBinding {
-                        object: aura.source,
-                        expected_zone: aura.zone,
-                        expected_zone_change_count: aura.zone_change_count,
-                    },
-                    original_candidates: vec![],
-                },
-                capture_history_index: pending.engine.event_history.len() as u64,
-            }));
+        let mut original = pending.clone();
+        original.engine.priority_passes = [true, true];
+        linked.engine.linked_aura_operation_v1.pending = Some(linked_aura_choice_checkpoint(
+            original,
+            crate::linked_aura_operation_v1::OperationV1::Advance,
+            first,
+            second,
+        ));
         forms.push(("a linked Aura owner's choice", linked));
         for (form, paused) in &forms {
             assert!(
@@ -48020,6 +48043,64 @@ mod tests {
             )
         );
         assert!(validate_spell_copy_records_v1(&state).is_ok());
+    }
+
+    #[test]
+    fn linked_cost_choice_leaves_a_counterspell_unresolved() {
+        // FDN builds alone cannot place Weather the Storm's trigger.
+        if cfg!(all(
+            feature = "limited-fdn-fixtures",
+            not(feature = "standard-magezero-fixtures")
+        )) {
+            return;
+        }
+        let (mut original, _, [first, second]) = weather_with_two_live_storm_copies();
+        let counterspell = put_in_hand(&mut original, PlayerId::P0, "Counterspell");
+        original.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
+        step(&mut original, Action::CastSpell(counterspell)).unwrap();
+        step(&mut original, Action::ChooseTarget(Target::Object(first))).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut original),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(
+            original.stack[original.stack.len() - 3..]
+                .iter()
+                .map(|row| row.source)
+                .collect::<Vec<_>>(),
+            [first, second, counterspell]
+        );
+
+        // In the altered history the lower copy left first while the
+        // counterspell was still on the stack during payment of a cost.
+        let payment = put_on_battlefield(&mut original, PlayerId::P0, "Great Furnace");
+        let mut altered = original.clone();
+        altered
+            .stack
+            .retain(|row| ![first, second].contains(&row.source));
+        for copy in [first, second] {
+            let (_, stack_item_id, _) = spell_copy_creation_v1(&original, copy).unwrap().unwrap();
+            altered
+                .engine
+                .event_history
+                .push(CommittedEvent::SpellCopyCeasedV1 {
+                    copy,
+                    stack_item_id,
+                });
+        }
+        altered.engine.linked_aura_operation_v1.pending = Some(linked_aura_choice_checkpoint(
+            original,
+            crate::linked_aura_operation_v1::OperationV1::Step(Action::ChooseCostTarget(payment)),
+            payment,
+            second,
+        ));
+        assert_eq!(
+            validate_spell_copy_departure_order_v1(&altered).unwrap_err(),
+            (
+                first,
+                "spell copy departures are out of their stack order".to_string()
+            )
+        );
     }
 
     /// Review of round 10, A1: a genuine save taken while a resolution waits
