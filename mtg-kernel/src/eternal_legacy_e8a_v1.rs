@@ -1512,6 +1512,8 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
             event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
             if permanent && state.objects.get(card).zone == Zone::Exile {
                 if let Some(source) = live_ability_source(ctx, state) {
+                    #[cfg(test)]
+                    step_bound_v1::late_writes_v1::note_if_crossed(state, "Lion Sash counter");
                     let _ = event::add_plus_one_counters(state, source, ctx.controller, 1);
                 }
             }
@@ -2688,6 +2690,8 @@ pub(crate) fn try_source_left_battlefield(
     }
     e8a_state(state).cloak_exiles = kept;
     for record in returning {
+        #[cfg(test)]
+        step_bound_v1::late_writes_v1::note_if_crossed(state, "Cloak and Dagger return");
         if !link_live_in(state, record.card, Zone::Exile) {
             continue;
         }

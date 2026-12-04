@@ -14,15 +14,28 @@ fn exile_effects_stop_before_their_link_counter_or_life_gain() {
         ("Solitude", SolitudeV1, Zone::Battlefield),
     ] {
         let mut state = world();
-        let source = put(&mut state, P0, name, Zone::Battlefield);
+        // Emperor of Bones's exile is its beginning-of-combat trigger and Lion
+        // Sash's its activated ability, of a permanent already in play. The
+        // others are entry triggers of the creature cast from hand.
+        let cast = !matches!(op, EmperorExileV1 | LionSashExileV1);
+        let zone = if cast { Zone::Hand } else { Zone::Battlefield };
+        let source = put(&mut state, P0, name, zone);
         let target = put(&mut state, P1, "Wild Mongrel", from);
-        let targets = [Target::Object(target)];
-        // Lion Sash's exile is an activated ability; the others are triggered.
-        let context = if op == LionSashExileV1 {
-            activated(&state, source, &targets)
+        let kind = if op == LionSashExileV1 {
+            state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+            issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+            StackItemKind::ActivatedAbility
         } else {
-            ctx(&state, source, &targets)
+            if cast {
+                // {1}{W}{W}, or Solitude's {3}{W}{W}.
+                let generic = if op == SolitudeV1 { 3 } else { 1 };
+                state.players[0].mana_pool[ManaColor::W.pool_index()] = 2;
+                state.players[0].mana_pool[ManaColor::C.pool_index()] = generic;
+                issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+            }
+            StackItemKind::TriggeredAbility
         };
+        let context = stack_context(&mut state, source, kind, Some(Target::Object(target)), &[]);
         let (fits, crossed) = boundary(
             &state,
             source,
@@ -56,7 +69,7 @@ fn exile_effects_stop_before_their_link_counter_or_life_gain() {
 fn cloak_departure_keeps_the_outer_flickerwisp_source_on_a_nested_return() {
     for battlefield in [false, true] {
         let mut state = world();
-        let source = put(&mut state, P0, "Flickerwisp", Zone::Battlefield);
+        let source = put(&mut state, P0, "Flickerwisp", Zone::Hand);
         let cloak = put(
             &mut state,
             P1,
@@ -65,6 +78,19 @@ fn cloak_departure_keeps_the_outer_flickerwisp_source_on_a_nested_return() {
         );
         let first = put(&mut state, P1, "Wild Mongrel", Zone::Exile);
         let second = put(&mut state, P1, "Island", Zone::Exile);
+        // Flickerwisp is cast; its entry trigger targets the Cloak.
+        state.players[0].mana_pool[ManaColor::W.pool_index()] = 2;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+        let context = stack_context(
+            &mut state,
+            source,
+            StackItemKind::TriggeredAbility,
+            Some(Target::Object(cloak)),
+            &[],
+        );
+        // The cards the Cloak exiled, recorded once the trigger is on the
+        // stack.
         for (id, to_battlefield) in [(first, battlefield), (second, false)] {
             let record = CloakExileV1 {
                 source: link(&state, cloak),
@@ -78,7 +104,6 @@ fn cloak_departure_keeps_the_outer_flickerwisp_source_on_a_nested_return() {
                 .cloak_exiles
                 .push(record);
         }
-        let context = ctx(&state, source, &[Target::Object(cloak)]);
         let destination = if battlefield {
             Zone::Battlefield
         } else {
@@ -132,9 +157,25 @@ fn tamiyo_stops_in_exile_before_returning_transformed() {
 #[test]
 fn emrakul_graveyard_batch_stops_before_the_second_move_and_shuffle() {
     let mut state = world();
-    let source = put(&mut state, P0, "Emrakul, the Aeons Torn", Zone::Graveyard);
+    // Two library cards, so a shuffle consumes randomness.
+    for card in ["Plains", "Forest"] {
+        put(&mut state, P0, card, Zone::Library);
+    }
+    let source = put(&mut state, P0, "Emrakul, the Aeons Torn", Zone::Hand);
+    // Emrakul is put into the graveyard first, so its move is the batch's
+    // first.
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(source, Zone::Graveyard),
+    );
     let second = put(&mut state, P0, "Island", Zone::Graveyard);
-    let context = ctx(&state, source, &[]);
+    let context = stack_context(
+        &mut state,
+        source,
+        StackItemKind::TriggeredAbility,
+        None,
+        &[],
+    );
     let (fits, crossed) = boundary(
         &state,
         source,
@@ -149,6 +190,9 @@ fn emrakul_graveyard_batch_stops_before_the_second_move_and_shuffle() {
     );
     assert_eq!(fits.objects.get(second).zone, Zone::Library);
     assert_eq!(crossed.objects.get(second).zone, Zone::Graveyard);
+    // The completed run shuffles the library; the crossed run does not.
+    assert_ne!(fits.legacy_rng(), state.legacy_rng());
+    assert_eq!(crossed.legacy_rng(), state.legacy_rng());
 }
 
 #[test]
@@ -161,7 +205,14 @@ fn ragavan_exiles_without_publishing_permission_on_crossing() {
         Zone::Battlefield,
     );
     let top = state.players[1].library[0];
-    let context = ctx(&state, source, &[]);
+    // Ragavan attacks; its combat damage trigger goes on the stack.
+    let context = stack_context(
+        &mut state,
+        source,
+        StackItemKind::TriggeredAbility,
+        None,
+        &[source],
+    );
     let (fits, crossed) = boundary(
         &state,
         source,
@@ -187,7 +238,14 @@ fn cauldron_exile_stops_before_the_link_is_written() {
     let mut state = world();
     let source = put(&mut state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
     let target = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
-    let context = activated(&state, source, &[Target::Object(target)]);
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    let context = stack_context(
+        &mut state,
+        source,
+        StackItemKind::ActivatedAbility,
+        Some(Target::Object(target)),
+        &[],
+    );
     let (fits, crossed) = boundary(
         &state,
         source,

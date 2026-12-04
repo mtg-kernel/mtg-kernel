@@ -89,10 +89,67 @@ fn ctx(state: &GameState, source: ObjectId, targets: &[Target]) -> ExecCtx {
     resolution_context(state, &item)
 }
 
-/// The context of `source`'s resolving activated ability, with `targets`.
-fn activated(state: &GameState, source: ObjectId, targets: &[Target]) -> ExecCtx {
-    let item = resolving_item(state, source, StackItemKind::ActivatedAbility, targets);
-    resolution_context(state, &item)
+/// Runs the driver and answers its decisions until `source`'s stack item of
+/// `kind` is on top with priority. A target choice takes `target`, which
+/// must be legal; a cast pays its mana cost; `attackers` attack and nothing
+/// blocks; priority is passed.
+fn drive_to_item(
+    state: &mut GameState,
+    source: ObjectId,
+    kind: StackItemKind,
+    target: Option<Target>,
+    attackers: &[ObjectId],
+) {
+    for _ in 0..64 {
+        let decision = advance_until_decision(state);
+        let on_top = state
+            .stack
+            .last()
+            .is_some_and(|item| item.source == source && item.kind == kind);
+        let action = match decision {
+            Decision::CastSpellOrPass { .. } if on_top => return,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseTargets { legal_targets, .. } => {
+                let chosen = target.expect("the fixture names its target");
+                assert!(legal_targets.contains(&chosen), "{legal_targets:?}");
+                Action::ChooseTarget(chosen)
+            }
+            Decision::ChooseCastMode { .. } => Action::ChooseCastMode(CastMode::Normal),
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(attackers.to_vec()),
+            Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+            other => panic!("unexpected decision on the way to the fixture: {other:?}"),
+        };
+        step(state, action).unwrap();
+    }
+    panic!("the fixture's stack item never reached the top of the stack");
+}
+
+/// The context the resolution driver (`resolve_top_of_stack`) builds for
+/// `source`'s actual stack item of `kind`, which a cast, an activation or a
+/// trigger put on the stack through the driver (`drive_to_item`), with
+/// `target` as its only target, if any. As in the driver, the Niv-Mizzet
+/// damage origin is read while the item is on the stack, the item leaves
+/// the stack before its program runs, and the copy-legal target slots come
+/// from the resolution-time target legalities. Both inputs are empty in
+/// these fixtures.
+fn stack_context(
+    state: &mut GameState,
+    source: ObjectId,
+    kind: StackItemKind,
+    target: Option<Target>,
+    attackers: &[ObjectId],
+) -> ExecCtx {
+    drive_to_item(state, source, kind, target, attackers);
+    let top = state.stack.last().unwrap();
+    assert_eq!(top.targets, target.into_iter().collect::<Vec<_>>());
+    let legalities = stack_target_legalities(top, state).unwrap();
+    assert!(legalities.iter().all(|&legal| legal), "{legalities:?}");
+    let niv_damage_origin = event::niv_damage_origin_for_resolving_item_v1(state, top);
+    assert!(niv_damage_origin.is_none());
+    let item = state.stack.pop().unwrap();
+    let copy_legal = copy_legal_targets_v1(state, &item, &legalities);
+    assert!(copy_legal.is_empty());
+    resolution_exec_ctx_v1(state, &item, niv_damage_origin, copy_legal)
 }
 
 fn standard(op: EternalOpV1) -> StandardOpV1 {

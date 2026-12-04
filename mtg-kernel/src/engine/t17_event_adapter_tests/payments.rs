@@ -199,7 +199,14 @@ fn cauldron_mana_stops_on_tap_or_mana_before_recording_the_activation() {
     let cauldron = put(&mut state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
     let host = put(&mut state, P0, "Tolarian Terror", Zone::Battlefield);
     let elf = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
-    let context = activated(&state, cauldron, &[Target::Object(elf)]);
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(cauldron, 0)).unwrap();
+    let context = stack_context(
+        &mut state,
+        cauldron,
+        StackItemKind::ActivatedAbility,
+        Some(Target::Object(elf)),
+        &[],
+    );
     standard_cards_v1::execute(
         &StandardOpV1::ExileTargetCardWithSource,
         &context,
