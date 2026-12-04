@@ -10575,6 +10575,78 @@ mod tests {
         );
     }
 
+    /// R11 map row 44, refusal: a native batch refused inside the departure
+    /// scope it opened restores the non-empty enclosing scope it found. The
+    /// enclosing scope is opened by its only writer, `begin_departure_batch`,
+    /// in the resolution of a stack item taken from the production trigger
+    /// candidate with the driver's context (`resolution_exec_ctx_v1`), so
+    /// Karmic Justice watches it and the departing Mind Stone is recorded.
+    /// The refused batch's own scope records no departing permanent, so a
+    /// cleared scope and an unrestored one both fail. The public batch entry
+    /// runs the same wide-life preflight before any scope opens (:7811),
+    /// which is why this calls `commit_batch_survivors` directly.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn refused_native_batch_restores_a_non_empty_enclosing_departure_scope() {
+        use crate::eternal_premodern_p3d_v1::{
+            begin_departure_batch, departure_batch_sizes, enter_resolution,
+        };
+        use crate::policy_observation_v6::tests::put;
+
+        let mut state = fresh_state();
+        let welder = put(&mut state, PlayerId::P0, "Goblin Welder", Zone::Battlefield);
+        let rock = put(&mut state, PlayerId::P1, "Mind Stone", Zone::Battlefield);
+        put(
+            &mut state,
+            PlayerId::P1,
+            "Karmic Justice",
+            Zone::Battlefield,
+        );
+        let contract = crate::state::AbilitySourceContractV4::capture(&state, welder);
+        let trigger = crate::eternal_cards_v1::delayed_trigger(
+            contract,
+            PlayerId::P0,
+            crate::effect::EffectOp::Sequence(vec![]),
+        );
+        let mut item = crate::engine::pending_trigger_stack_candidate(&state, &trigger).unwrap();
+        item.kind = StackItemKind::ActivatedAbility;
+        let ctx = crate::engine::resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+        assert!(ctx.stack_item_id.is_some());
+        enter_resolution(&mut state, &ctx);
+        let outer = begin_departure_batch(
+            &mut state,
+            &[ProposedEvent::zone_change(rock, Zone::Graveyard)],
+        );
+        assert!(outer.is_none());
+        assert_eq!(departure_batch_sizes(&state), Some((1, 1)));
+
+        let context = EntryBatchCommitContextV1 {
+            garruk_batch: None,
+            arahbo_batch: None,
+            attachments: Vec::new(),
+            raid_history_start: state.engine.event_history.len(),
+            token_input: None,
+            token_requests: Vec::new(),
+        };
+        let charge = commit_batch_survivors(
+            &mut state,
+            vec![ProposedEvent::life_loss_wide_v59(PlayerId::P0, u32::MAX)],
+            None,
+            context,
+            None,
+        );
+        assert!(charge.is_ok());
+        assert_eq!(
+            state.engine.halted,
+            Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ObjectId(0)
+            ))
+        );
+        assert_eq!(departure_batch_sizes(&state), Some((1, 1)));
+        assert_eq!(state.objects.get(rock).zone, Zone::Battlefield);
+    }
+
     #[cfg(feature = "standard-magezero-fixtures")]
     #[test]
     fn heartfire_death_respects_the_pre_zone_change_ability_snapshot() {
