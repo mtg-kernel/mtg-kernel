@@ -4580,11 +4580,20 @@ fn hidden_card_state_v1(
 /// filtered search, for example, adding another legal Island would change
 /// what the chooser sees. Use the engine's pending-choice validator to
 /// select a compatible definition before asking either scorer to encode it.
+/// `state` with hidden card `id` given another definition the engine
+/// accepts, or None when the engine's choice in progress fixes its
+/// definition: when the pending effect or entry operation validates none of
+/// the standard replacements, its replay depends on this card's definition
+/// (Show and Tell's entry operation replays its confirmed answers against
+/// the hands they were given from: "entry replay did not consume every
+/// confirmed answer"), so the card is counted as definition-bound, as a
+/// capture binds one (`definition_bound_cards_v1`), and in
+/// `bound_by_choice`.
 fn substitute_hidden_card_v1(
     state: &GameState,
     id: ObjectId,
     identity: &[u32],
-) -> Result<(u16, GameState), String> {
+) -> Result<Option<(u16, GameState)>, String> {
     static REPLACEMENTS: std::sync::OnceLock<[u16; 7]> = std::sync::OnceLock::new();
     let replacements = REPLACEMENTS.get_or_init(|| {
         [
@@ -4610,22 +4619,32 @@ fn substitute_hidden_card_v1(
         })
         .map(|(index, _)| u16::try_from(index).unwrap())
         .filter(|def| !replacements.contains(def));
-    for card_def in replacements
+    let standard = replacements
+        .iter()
+        .filter(|&&def| def != object.card_def)
+        .count();
+    let mut refusals = 0;
+    for (tried, card_def) in replacements
         .iter()
         .copied()
         .chain(remaining)
         .filter(|&def| def != object.card_def)
+        .enumerate()
     {
         let changed = hidden_card_state_v1(state, id, card_def, identity);
         if changed.engine.pending_effect.is_some()
             || crate::linked_aura_operation_v1::has_pending(&changed)
         {
             if let Err(error) = crate::effect::validate_pending_effect_choice(&changed) {
+                refusals += 1;
+                if tried + 1 == standard && refusals == standard {
+                    return Ok(None);
+                }
                 reason = error;
                 continue;
             }
         }
-        return Ok((card_def, changed));
+        return Ok(Some((card_def, changed)));
     }
     Err(format!(
         "no compatible definition for hidden card {}: {reason}",
@@ -4639,6 +4658,9 @@ struct B21CountsV1 {
     stack_permutations: usize,
     hidden_cards: usize,
     definition_bound: usize,
+    /// Of `definition_bound`, the cards the engine's choice in progress
+    /// binds (`substitute_hidden_card_v1`).
+    bound_by_choice: usize,
     hidden_substitutions: usize,
 }
 
@@ -4731,7 +4753,11 @@ fn check_b21_v1(
     counts.definition_bound = hidden.definition_bound.len();
     counts.hidden_cards = hidden.replaceable.len() + counts.definition_bound;
     for id in hidden.replaceable {
-        let (definition, changed) = substitute_hidden_card_v1(state, id, &identity)?;
+        let Some((definition, changed)) = substitute_hidden_card_v1(state, id, &identity)? else {
+            counts.definition_bound += 1;
+            counts.bound_by_choice += 1;
+            continue;
+        };
         let what = format!("hidden-card-{}", id.0);
         let rebuilt = rebuilt_at_v1(session, changed, &identity, substeps)
             .map_err(|error| format!("{what}: {error}"))?;
@@ -5105,6 +5131,7 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
                     report.coverage.stack_permutations += counts.stack_permutations;
                     report.coverage.hidden_cards += counts.hidden_cards;
                     report.coverage.definition_bound += counts.definition_bound;
+                    report.coverage.bound_by_choice += counts.bound_by_choice;
                     report.coverage.hidden_substitutions += counts.hidden_substitutions;
                 }
                 Err(failure) => report.failures.push(format!("{at}: {failure}")),
@@ -5169,12 +5196,14 @@ fn flat_v9_b21_on_recorded_states() {
         report.visits, report.records, report.checked, report.base_successes, report.pregame
     );
     eprintln!(
-        "B21 checked {} stack permutations in {} visits and {} of {} hidden cards; +         {} hidden definitions are fixed by captured authority",
+        "B21 checked {} stack permutations in {} visits and {} of {} hidden cards; \
+         {} hidden definitions are fixed, {} of them by the engine's choice in progress",
         report.coverage.stack_permutations,
         report.coverage.stack_visits,
         report.coverage.hidden_substitutions,
         report.coverage.hidden_cards,
         report.coverage.definition_bound,
+        report.coverage.bound_by_choice,
     );
     assert_eq!(report.failures, Vec::<String>::new());
     assert_eq!(expected_visits_failure_v1(&report, Some(expected)), None);
@@ -7596,7 +7625,9 @@ fn flat_v9_b21_checks_stack_ids_and_hidden_cards_in_every_record() {
         let illegal = hidden_card_state_v1(session.game_state(), non_candidate, island, &identity);
         assert!(crate::effect::validate_pending_effect_choice(&illegal).is_err());
         let (definition, compatible) =
-            substitute_hidden_card_v1(session.game_state(), non_candidate, &identity).unwrap();
+            substitute_hidden_card_v1(session.game_state(), non_candidate, &identity)
+                .unwrap()
+                .unwrap();
         assert_ne!(definition, island);
         assert_eq!(
             crate::effect::validate_pending_effect_choice(&compatible),
