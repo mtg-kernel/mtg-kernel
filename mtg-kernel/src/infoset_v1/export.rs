@@ -1911,12 +1911,10 @@ fn export_versioned(
     };
     let mut timestamps: BTreeSet<u64> = BTreeSet::new();
     let pinned_set: BTreeSet<ObjectId> = pinned_untracked.iter().copied().collect();
-    // A spell's cast-origin epochs that live state exports (its stack row,
-    // its arena object's own record). A history snapshot of that row (a
-    // Storm cast, a kept optional-cost row) stores the same origin record:
-    // it maps on the same path as the row, so the snapshot stays the row it
-    // copied after the row leaves the stack. Live state already discloses
-    // the epoch, and its counted live reference already sets the base.
+    // The origin and permission epochs a spell's live row and source object
+    // disclose. Copies of that row in the history use the same mapping for
+    // those epochs, including the row kept with an optional-cost offer.
+    // Each matching live reference already counts toward the base.
     let live_cast_origins: BTreeSet<(ObjectId, Vec<u32>)> = refs
         .iter()
         .filter(|(r, region)| *region == "live" && r.cast_receipt)
@@ -2114,6 +2112,7 @@ fn export_versioned(
                 membership: false,
                 turn_scoped: false,
                 announcing: false,
+                in_cast_origin_route: false,
                 container_seq: None,
                 seq_next: 0,
             };
@@ -2697,6 +2696,7 @@ fn collect_refs(
             membership: false,
             turn_scoped: false,
             announcing: false,
+            in_cast_origin_route: false,
             container_seq: None,
             // Apart from the state walk's items.
             seq_next: 1 << 30,
@@ -2755,6 +2755,7 @@ fn rewrite_state(
         membership: false,
         turn_scoped: false,
         announcing: false,
+        in_cast_origin_route: false,
         container_seq: None,
         seq_next: 0,
     };
@@ -2855,6 +2856,7 @@ fn rewrite_timestamps(value: &mut Value, rank: &BTreeMap<u64, u64>) -> Result<()
         membership: false,
         turn_scoped: false,
         announcing: false,
+        in_cast_origin_route: false,
         container_seq: None,
         seq_next: 0,
     };

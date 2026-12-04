@@ -576,10 +576,6 @@ fn live_copy_refusal(viewer: PlayerId) -> (RefusalCodeV1, &'static str) {
 
 /// A session to configure imports with (`PayloadV1::import` builds the same
 /// kind from a payload's deck ids).
-#[cfg(not(all(
-    feature = "limited-fdn-fixtures",
-    not(feature = "standard-magezero-fixtures")
-)))]
 fn import_template() -> FastActorSessionV1 {
     FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(
         1,
@@ -824,6 +820,179 @@ fn bounced_glint_hawk_optional_cost_restores_and_exports_for_owner() {
         crate::mana::ManaColor::U,
         1,
         crate::state::Zone::Hand,
+    );
+}
+
+#[test]
+fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::event::CommittedEvent;
+    use crate::mana::ManaColor;
+    use crate::rl::ActionSemanticV1;
+    use crate::state::{GameState, SpellCastRouteV4, Zone};
+
+    fn alter_offer(state: &mut GameState) {
+        let history = &mut state.engine.event_history;
+        let at = history
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
+                )
+            })
+            .expect("the genuine offer is in the history");
+        let Some(CommittedEvent::SpellResolutionOptionalCostOfferedV1 { item, .. }) =
+            history.get_mut(at)
+        else {
+            panic!("missing offer at {at}");
+        };
+        let origin = item
+            .v4
+            .source_contract
+            .as_mut()
+            .unwrap()
+            .spell_cast_origin
+            .as_mut()
+            .unwrap();
+        let SpellCastRouteV4::ExilePermission {
+            permission_zone_change_count,
+            ..
+        } = &mut origin.route
+        else {
+            panic!("expected Reckless Impulse's permission");
+        };
+        *permission_zone_change_count += 1;
+    }
+
+    const DIFFERENT_OFFER: &str = "resolving spell row differs from the row its offer kept";
+    let id = |name| card_id_by_name(name).unwrap();
+    let lists = [
+        vec![
+            id("Reckless Impulse"),
+            id("Mountain"),
+            id("Highway Robbery"),
+            id("Plains"),
+            id("Forest"),
+        ],
+        vec![id("Island"); 5],
+    ];
+    let mut state = copy_game(
+        &lists,
+        &[PlayerId::P0, PlayerId::P1, PlayerId::P0, PlayerId::P1],
+    );
+    let impulse = hand_card(&state, PlayerId::P0, id("Reckless Impulse"));
+    let robbery = state.players[0].library[0];
+    assert_eq!(state.objects.get(robbery).card_def, id("Highway Robbery"));
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(impulse)).unwrap();
+    pass_until_stack_empty(&mut state);
+    assert_eq!(state.objects.get(robbery).zone, Zone::Exile);
+    let permission_zone_change_count = state.objects.get(robbery).zone_change_count;
+
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(robbery)).unwrap();
+    let offer = loop {
+        match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                step(&mut state, Action::Pass).unwrap();
+            }
+            decision => break decision,
+        }
+    };
+    assert!(
+        matches!(
+            offer,
+            Decision::ChooseOptionalCost {
+                player: PlayerId::P0,
+                discard_payable: true,
+                ..
+            }
+        ),
+        "{offer:?}"
+    );
+    assert_eq!(
+        state
+            .objects
+            .get(robbery)
+            .v4
+            .spell_cast_origin
+            .unwrap()
+            .route,
+        SpellCastRouteV4::ExilePermission {
+            holder: PlayerId::P0,
+            permission_zone_change_count
+        },
+    );
+
+    // This is the engine's first offer, before either viewer has taken a
+    // surface action. The template gives the importer a fresh surface.
+    let template = import_template();
+    for viewer in [PlayerId::P0, PlayerId::P1] {
+        for (mode, export) in EXPORT_MODES {
+            let at = format!("{viewer:?} {mode}");
+            let exported = export(&token_input(&state, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let payload = PayloadV1::new(&exported, &template, viewer, 0).expect("payload");
+            let mut imported = PayloadV1::from_bytes(&payload.to_bytes())
+                .and_then(|payload| payload.import())
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            let source = imported.game_state().stack.last().unwrap().source;
+            let decline = imported
+                .diagnostic_current_action_semantics()
+                .unwrap()
+                .iter()
+                .position(|action| {
+                    matches!(
+                        action,
+                        ActionSemanticV1::ChooseOptionalCostUse {
+                            use_cost: false,
+                            ..
+                        }
+                    )
+                })
+                .expect("decline the offer");
+            let after = resume_with(&mut imported, decline as u32)
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert!(
+                matches!(after, FastActorResponseV1::Decision(_)),
+                "{at}: {after:?}"
+            );
+            let resumed = imported.game_state();
+            assert!(
+                resumed.stack.is_empty() && resumed.engine.pending_optional_cost.is_none(),
+                "{at}"
+            );
+            assert_eq!(resumed.objects.get(source).zone, Zone::Graveyard, "{at}");
+
+            if mode == "v1" && viewer == PlayerId::P0 {
+                let mut altered = exported.state;
+                alter_offer(&mut altered);
+                let mut payload = payload;
+                payload.state = serde_json::to_value(&altered).unwrap();
+                payload.state_sha256 = super::export::canonical_digest_with_schema(
+                    &altered,
+                    &payload.handles,
+                    &payload.schema,
+                );
+                payload.sha256 = payload.envelope_digest();
+                assert_eq!(
+                    payload.import().err(),
+                    Some(format!("payload stack spell: {DIFFERENT_OFFER}"))
+                );
+            }
+        }
+    }
+
+    alter_offer(&mut state);
+    assert_export_refused(
+        export_v1_default(&token_input(&state, PlayerId::P0, &lists)),
+        RefusalCodeV1::R2,
+        &format!("the export's stack continuation does not authenticate: {DIFFERENT_OFFER}"),
+        "altered offer",
     );
 }
 

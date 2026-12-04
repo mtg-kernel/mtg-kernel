@@ -165,6 +165,8 @@ pub(crate) struct WalkerV1<'a> {
     pub turn_scoped: bool,
     /// Walking an announcement (see [`RefV1::announcing`]).
     pub announcing: bool,
+    /// Walking the `route` of a `spell_cast_origin` record.
+    pub in_cast_origin_route: bool,
 }
 
 /// A stack item whose source activated it from the hand at epoch g and paid
@@ -390,6 +392,17 @@ impl WalkerV1<'_> {
             [(Some(_), object, _)] => Some(*object),
             _ => None,
         };
+        // These routes record the spell's permission generation in a map
+        // inside the cast origin. It belongs to the same cast as the origin.
+        let cast_receipt = parent == "spell_cast_origin"
+            || (self.in_cast_origin_route
+                && matches!(
+                    parent,
+                    "ExilePermission"
+                        | "ExileFreePermission"
+                        | "GraveyardPermissionV1"
+                        | "LibraryPermissionV1"
+                ));
         for (k, object, gens) in pairs {
             let generations = gens
                 .iter()
@@ -408,7 +421,7 @@ impl WalkerV1<'_> {
                 generations,
                 paid_cost,
                 detached_paid_v4: if paid_cost { detached_paid_v4 } else { None },
-                cast_receipt: parent == "spell_cast_origin" && k.is_none(),
+                cast_receipt: cast_receipt && k.is_none(),
                 item_self_paid: self.item_self_paid,
                 container: self.container,
                 container_seq: self.container_seq,
@@ -496,11 +509,14 @@ impl WalkerV1<'_> {
                 continue;
             }
             let inherited = self.self_object;
+            let inherited_route = self.in_cast_origin_route;
             if single.is_some() {
                 self.self_object = single;
             }
+            self.in_cast_origin_route |= parent == "spell_cast_origin" && k == "route";
             let walked = self.walk(v, class, &k);
             self.self_object = inherited;
+            self.in_cast_origin_route = inherited_route;
             walked?;
         }
         Ok(())
