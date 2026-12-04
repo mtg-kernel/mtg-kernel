@@ -3230,6 +3230,12 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                 "a spell copy record names a stack incarnation no copy was given".into(),
             ));
         }
+        if template && creation && template_ceased.contains(&id) {
+            return Err((
+                source_of(copy),
+                "spell copy departure does not follow its creation".into(),
+            ));
+        }
         if template && !creation && !template_ceased.insert(id) {
             return Err((
                 source_of(copy),
@@ -3292,11 +3298,16 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
         EventKindV1::SpellCopyCeasedV1,
     ]) {
         let (copy, named, first, in_order, owns_stack_row) = match event {
-            CommittedEvent::SpellCopyCreatedV1 { copy, .. }
-            | CommittedEvent::SpellCopyCeasedV1 { copy, .. }
-                if is_infoset_template_v1(state, *copy) =>
-            {
-                continue;
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy,
+                stack_item_id,
+                ..
+            }
+            | CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            } if is_infoset_template_v1(state, *copy) => {
+                (*copy, true, true, true, owns_row(*stack_item_id, *copy))
             }
             CommittedEvent::SpellCopyCreatedV1 {
                 copy,
@@ -47351,6 +47362,19 @@ mod tests {
         };
         assert_restores(&redacted);
 
+        let mut altered = redacted;
+        let departure = altered.engine.event_history.remove(ceased_at);
+        altered.engine.event_history.insert(created_at, departure);
+        let mut restored = serde_round_trip(&altered);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+            (
+                created_template,
+                "spell copy departure does not follow its creation".to_string()
+            )
+        );
+        assert_restore_halts(&mut restored, created_template);
+
         let cast_id = state.stack.last().unwrap().v4.stack_item_id;
         for invalid in [
             StackItemId(0),
@@ -47367,6 +47391,42 @@ mod tests {
                     copy: template,
                     stack_item_id: invalid,
                 });
+            let mut restored = serde_round_trip(&altered);
+            assert_eq!(
+                validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+                (
+                    template,
+                    "a spell copy record names a stack incarnation no copy was given".to_string()
+                )
+            );
+            assert_restore_halts(&mut restored, template);
+        }
+    }
+
+    #[test]
+    fn template_copy_records_cannot_claim_another_spell_row() {
+        let (mut state, _, _, copy) = two_bolts_with_a_copy();
+        let (created_at, stack_item_id, origin) =
+            spell_copy_creation_v1(&state, copy).unwrap().unwrap();
+        state.engine.event_history.remove(created_at);
+        assert_restores(&state);
+
+        for creation in [true, false] {
+            let mut altered = state.clone();
+            let template = push_history_template(&mut altered, PlayerId::P0);
+            let record = if creation {
+                CommittedEvent::SpellCopyCreatedV1 {
+                    copy: template,
+                    stack_item_id,
+                    origin,
+                }
+            } else {
+                CommittedEvent::SpellCopyCeasedV1 {
+                    copy: template,
+                    stack_item_id,
+                }
+            };
+            altered.engine.event_history.insert(created_at, record);
             let mut restored = serde_round_trip(&altered);
             assert_eq!(
                 validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
