@@ -51992,7 +51992,7 @@ mod tests {
 
     // ---- Cube fence review round 2: negative tests -----------------------------------
 
-    #[cfg(feature = "eternal-fixtures")]
+    #[cfg(feature = "standard-magezero-fixtures")]
     fn fence_pool(state: &mut GameState, player: PlayerId, colors: &[ManaColor], generic: u8) {
         let pool = &mut state.players[player.index()].mana_pool;
         for color in colors {
