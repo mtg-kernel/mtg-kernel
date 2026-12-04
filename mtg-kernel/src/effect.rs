@@ -14403,9 +14403,11 @@ fn shuffle_after_search_move(
             .set_step_budget_v1(staged.engine.event_history.step_budget_v1());
         return Err("library search move halted".into());
     }
-    staged
-        .shuffle_library(player)
-        .map_err(|error| error.to_string())
+    let shuffled = staged.shuffle_library(player);
+    if shuffled.is_err() {
+        crate::step_bound_v1::carry_staged_work_v1(state, staged);
+    }
+    shuffled.map_err(|error| error.to_string())
 }
 
 fn drive_resumable_in_departure_scope_v1(
@@ -16116,7 +16118,18 @@ fn drive_resumable_in_departure_scope_v1(
                         seen.push(binding.object);
                     }
                     let mut staged = state.clone();
-                    commit_zone_change_batch(&mut staged, &selected, Zone::Hand, false)?;
+                    try_commit_staged_zone_change_batch_v1(
+                        state,
+                        &mut staged,
+                        &selected,
+                        Zone::Hand,
+                        false,
+                    )?;
+                    #[cfg(test)]
+                    crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                        &staged,
+                        "multi-card library search completion",
+                    );
                     let mut shown = Vec::new();
                     for binding in selected {
                         if filter.reveals_selected_card()
@@ -21882,7 +21895,14 @@ fn reveal_until_type_to_hand_random_bottom_v1(
             .has_type(card_type)
     }) {
         let selected = prefix.pop().expect("nonempty matching prefix");
-        commit_zone_change_batch(&mut projected, &[selected], Zone::Hand, true)?;
+        try_commit_staged_zone_change_batch_v1(
+            state,
+            &mut projected,
+            &[selected],
+            Zone::Hand,
+            true,
+        )
+        .map_err(StopV1::into_native_v1)?;
         if projected.engine.halted.is_some() {
             return Err("reveal-to-hand move halted".into());
         }
@@ -22268,6 +22288,21 @@ fn try_commit_zone_change_batch_v1(
         .collect();
     event::try_propose_and_commit_batch(state, events)?;
     Ok(())
+}
+
+/// Carry the batch's metered work before an error leaves the staged world.
+fn try_commit_staged_zone_change_batch_v1(
+    state: &mut GameState,
+    staged: &mut GameState,
+    objects: &[EffectObjectBinding],
+    to_zone: Zone,
+    preserve_known_identity: bool,
+) -> Result<(), StopV1> {
+    let result = try_commit_zone_change_batch_v1(staged, objects, to_zone, preserve_known_identity);
+    if result.is_err() {
+        crate::step_bound_v1::carry_staged_work_v1(state, staged);
+    }
+    result
 }
 
 /// A validated top-library prefix is a public count, including when its
@@ -22728,9 +22763,10 @@ fn execute_in_departure_scope_v1(
     }
     match op {
         EffectOp::HarvesterExileAndCopyV1 => {
-            if harvester_v1::execute(state, ctx, native_proof.expect("Harvester native owner"))
-                .is_err()
-            {
+            let result =
+                harvester_v1::execute(state, ctx, native_proof.expect("Harvester native owner"));
+            crossed_v1(state)?;
+            if result.is_err() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
@@ -22871,7 +22907,9 @@ fn execute_in_departure_scope_v1(
         }
         EffectOp::RevealUntilCardTypeToHandRandomBottomV1 { player, card_type } => {
             let player = ctx.resolve_player(*player, state);
-            if reveal_until_type_to_hand_random_bottom_v1(state, player, *card_type).is_err() {
+            let result = reveal_until_type_to_hand_random_bottom_v1(state, player, *card_type);
+            crossed_v1(state)?;
+            if result.is_err() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
@@ -23434,8 +23472,9 @@ fn execute_in_departure_scope_v1(
                 "a multi-card graveyard partition must use the resumable interpreter"
             );
             for (objects, destination) in [(&matching, *matching_to), (&rest, *rest_to)] {
-                commit_zone_change_batch(state, objects, destination, true)
-                    .expect("freshly revealed batch bindings remain valid");
+                let moved = commit_zone_change_batch(state, objects, destination, true);
+                crossed_v1(state)?;
+                moved.expect("freshly revealed batch bindings remain valid");
             }
         }
         EffectOp::MoveObject {
@@ -26486,8 +26525,9 @@ fn execute_in_departure_scope_v1(
                 objects.len() < 2,
                 "a multi-card mill must use the resumable interpreter"
             );
-            commit_public_mill_v1(state, &objects, false)
-                .expect("fresh mill bindings remain valid");
+            let milled = commit_public_mill_v1(state, &objects, false);
+            crossed_v1(state)?;
+            milled.expect("fresh mill bindings remain valid");
         }
         EffectOp::RevealUntilCardTypeAndMill { player, card_type } => {
             let player = ctx.resolve_player(*player, state);
@@ -26500,8 +26540,9 @@ fn execute_in_departure_scope_v1(
             for observer in [PlayerId::P0, PlayerId::P1] {
                 state.reveal_library_top(observer, player, objects.len());
             }
-            commit_public_mill_v1(state, &objects, true)
-                .expect("freshly revealed library prefix remains valid");
+            let milled = commit_public_mill_v1(state, &objects, true);
+            crossed_v1(state)?;
+            milled.expect("freshly revealed library prefix remains valid");
         }
         EffectOp::ShuffleTriggerSourceIntoOwnersLibrary => {
             let Some(source) = ctx.ability_source_contract else {
@@ -30186,6 +30227,7 @@ pub(crate) fn resume_owned_tutelage_v1(
         .insert(owner.position, owner.pending.resolving_item.clone());
     let loaned = state.stack.clone();
     let result = validate_pending_effect_choice(state).and_then(|()| drive_resumable(state));
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let returned = std::mem::replace(&mut state.stack, owner.remaining_stack);
     if returned != loaned {
         return Err("Tutelage loan changed the original stack".into());

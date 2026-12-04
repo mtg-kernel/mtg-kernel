@@ -1175,7 +1175,8 @@ pub(super) fn begin(
                 },
             );
             let start = staged.engine.event_history.len();
-            commit_zone_change_batch(&mut staged, &prefix, Zone::Exile, false)?;
+            try_commit_staged_zone_change_batch_v1(state, &mut staged, &prefix, Zone::Exile, false)
+                .map_err(StopV1::into_native_v1)?;
             let mut cards = Vec::new();
             let mut moves = Vec::new();
             for old in &prefix {

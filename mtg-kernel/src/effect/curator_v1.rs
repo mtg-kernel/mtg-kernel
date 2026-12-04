@@ -852,8 +852,22 @@ pub(crate) fn apply(
                     }
                 }
             } else {
-                commit_zone_change_batch(&mut final_state, &hand, Zone::Hand, true)?;
-                commit_zone_change_batch(&mut final_state, &order, Zone::Graveyard, true)?;
+                try_commit_staged_zone_change_batch_v1(
+                    state,
+                    &mut final_state,
+                    &hand,
+                    Zone::Hand,
+                    true,
+                )
+                .map_err(StopV1::into_native_v1)?;
+                try_commit_staged_zone_change_batch_v1(
+                    state,
+                    &mut final_state,
+                    &order,
+                    Zone::Graveyard,
+                    true,
+                )
+                .map_err(StopV1::into_native_v1)?;
             }
             if final_state.engine.halted.is_some() {
                 return Err("Curator native pile move halted".into());

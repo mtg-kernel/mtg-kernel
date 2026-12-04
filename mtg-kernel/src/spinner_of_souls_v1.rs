@@ -106,9 +106,9 @@ pub(crate) fn resume_owned(
     // Run the unchanged public guard with the authentic row loaned back at
     // its original position. No public choice, action, or restore intervenes.
     let result = crate::effect::resume_resumable_resolution(state);
-    // The closed decline/reveal program never edits the stack. Return the
-    // authentic removed-row state on both Ok and Err, then refuse any changed,
-    // stale, or duplicated row instead of allowing a loan to escape.
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    // On completion or refusal, restore the removed-row state and verify
+    // that the closed decline/reveal program left the loaned stack intact.
     let returned_stack = std::mem::replace(&mut state.stack, owner.remaining_stack);
     if returned_stack != loaned_stack {
         return Err("controlled-death private stack changed before loan return".into());

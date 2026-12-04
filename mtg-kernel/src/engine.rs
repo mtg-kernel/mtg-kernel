@@ -20024,11 +20024,13 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
     // A crossing in the resumed program ends the resolution there, whatever
     // the driver returned: no receipt, finish hook, departure, push-back or
     // priority follows it, and it settles with the resolving item's source.
-    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
-        crossed.settle_at(state, item.source);
-        return crate::step_bound_v1::crossed_terminal_v1(state);
-    }
+    let progress = step_bound_v1::crossed_v1(state)
+        .map_err(StopV1::from)
+        .and(progress.map_err(StopV1::Refused));
     match progress {
+        Err(StopV1::Crossed(crossed)) => {
+            return Some(crossed.settle_decision_at(state, Some(item.source)));
+        }
         Ok(effect::ResumableProgress::Complete(completed)) => {
             #[cfg(test)]
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resumed resolution tail");
@@ -20101,7 +20103,7 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resolution push-back");
             resolution_cast_v1::restore_parent(state, item);
         }
-        Err(_) => {
+        Err(StopV1::Refused(_)) => {
             #[cfg(test)]
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resolution push-back");
             state.stack.push(item.clone());
