@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// The seed every exported state's future random stream starts from.
 pub const INFOSET_RNG_SEED_V1: u64 = 0x5731_5f69_6e66_6f73;
 
+const OPTIONAL_COST_OFFER_V1: &str = "SpellResolutionOptionalCostOfferedV1";
+
 /// The isolated mutants of AC1 (design v7, section 13). Each changes
 /// exactly one rule; the harness runs them on both worlds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
@@ -1226,6 +1228,14 @@ fn export_versioned(
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let mut tagged = tagged_value(state);
+    let live_offer = crate::engine::live_optional_cost_offer_index_v1(state)
+        .map_err(stack_continuation_refusal_v1)?;
+    if let Some(at) = live_offer {
+        // The offer kept an exact copy of the resolving spell's row. Map it
+        // only once, using the live row's links even when a discarded card
+        // or another cast reference has since changed zones.
+        tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] = Value::Null;
+    }
     let detached_receipts = if reveal_evidence_v4.is_some() {
         mark_detached_receipts_v4(state, &mut tagged, v)?
     } else {
@@ -1912,8 +1922,8 @@ fn export_versioned(
     let mut timestamps: BTreeSet<u64> = BTreeSet::new();
     let pinned_set: BTreeSet<ObjectId> = pinned_untracked.iter().copied().collect();
     // The origin and permission epochs a spell's live row and source object
-    // disclose. Copies of that row in the history use the same mapping for
-    // those epochs, including the row kept with an optional-cost offer.
+    // disclose. History records that refer to those same epochs use the
+    // live mapping for them.
     // Each matching live reference already counts toward the base.
     let live_cast_origins: BTreeSet<(ObjectId, Vec<u32>)> = refs
         .iter()
@@ -2055,6 +2065,10 @@ fn export_versioned(
             None
         };
         rewrite_state(&mut tagged, &mut resolve, &mut ts)?;
+    }
+    if let Some(at) = live_offer {
+        tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] =
+            tagged["stack"][state.stack.len() - 1].clone();
     }
 
     // Arena: C objects rewritten, U occupants fresh, H tombstones.
@@ -2342,18 +2356,20 @@ fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
             crate::engine::validate_restored_cast_receipts_v1(&mut restored)
                 .map_err(|(_, error)| error)
         })
-        .map_err(|error| {
-            refuse(
-                RefusalCodeV1::R2,
-                format!("the export's stack continuation does not authenticate: {error}"),
-            )
-        })?;
+        .map_err(stack_continuation_refusal_v1)?;
     crate::engine::validate_resolved_permanent_copies_v1(&restored).map_err(|error| {
         refuse(
             RefusalCodeV1::R2,
             format!("{R2_RESOLVED_COPY_DETAIL_V1}: {error}"),
         )
     })
+}
+
+fn stack_continuation_refusal_v1(error: String) -> ExportErrorV1 {
+    refuse(
+        RefusalCodeV1::R2,
+        format!("the export's stack continuation does not authenticate: {error}"),
+    )
 }
 
 /// The R2 detail of an export whose resolved permanent spell copy would not

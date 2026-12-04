@@ -6951,6 +6951,42 @@ fn native_optional_cost_offers_v1(
         })
 }
 
+fn checked_optional_cost_offer_index_v1(
+    state: &GameState,
+    item: &StackItem,
+    cast_history_index: u64,
+) -> Result<Option<usize>, String> {
+    let id = item.v4.stack_item_id;
+    let mut offers = native_optional_cost_offers_v1(state, id);
+    let Some((at, offered_id, offered)) = offers.next() else {
+        return Ok(None);
+    };
+    if offered_id != id || at as u64 <= cast_history_index || offers.next().is_some() {
+        return Err("resolution cost offer does not follow its exact cast".into());
+    }
+    if item != offered {
+        return Err("resolving spell row differs from the row its offer kept".into());
+    }
+    Ok(Some(at))
+}
+
+/// The offer that still belongs to the resolving spell on top of the stack.
+/// An export can reuse that row's mapping once the original rows agree.
+pub(crate) fn live_optional_cost_offer_index_v1(
+    state: &GameState,
+) -> Result<Option<usize>, String> {
+    let Ok(Some((_, Some((source, _)), _))) = optional_cost_continuation_v1(state) else {
+        return Ok(None);
+    };
+    let Some(item) = state.stack.last().filter(|item| item.source == source) else {
+        return Ok(None);
+    };
+    let Some(cast_at) = current_spell_cast_marker(state, source) else {
+        return Ok(None);
+    };
+    checked_optional_cost_offer_index_v1(state, item, cast_at as u64)
+}
+
 /// Authenticates the spell an optional-cost continuation will move once its
 /// resolution finishes. The resolver keeps the spell's own row on the stack.
 /// Older saves already have that row and the printed continuation. A saved
@@ -7000,18 +7036,7 @@ fn validate_optional_cost_spell_resume_v1(
     if state.stack.last() != Some(item) {
         return Err("resolving spell row is no longer the top of the stack".into());
     }
-    let mut offers = native_optional_cost_offers_v1(state, stack_item_id);
-    if let Some((at, offered_id, offered)) = offers.next() {
-        if offered_id != stack_item_id
-            || at as u64 <= receipt.spell_cast_history_index
-            || offers.next().is_some()
-        {
-            return Err("resolution cost offer does not follow its exact cast".into());
-        }
-        if item != offered {
-            return Err("resolving spell row differs from the row its offer kept".into());
-        }
-    }
+    checked_optional_cost_offer_index_v1(state, item, receipt.spell_cast_history_index)?;
 
     let def = card_def::CARD_DEFS
         .get(usize::from(source.card_def))
