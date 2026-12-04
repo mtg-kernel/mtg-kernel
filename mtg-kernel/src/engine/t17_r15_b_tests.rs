@@ -263,6 +263,108 @@ fn temporary_boost_cannot_write_into_a_crossed_interval() {
 }
 
 #[test]
+fn native_collectors_report_a_crossed_entry_before_reading_the_batch() {
+    type Collect = fn(
+        &mut GameState,
+        &[CommittedEvent],
+    ) -> Result<Vec<crate::trigger::PendingTrigger>, String>;
+    let collectors: [(&str, Collect); 9] = [
+        ("Curator", effect::curator_v1::collect),
+        ("copied token", event::collect_copied_token_end_step_v1),
+        ("Sphinx of Forgotten Lore", effect::sphinx_lore_v1::collect),
+        ("Kaito", effect::kaito_cunning_v75::collect),
+        ("Greatwurm", effect::greatwurm_v1::collect),
+        ("Lathril", event::collect_lathril_v1),
+        (
+            "Thousand-Year Storm",
+            effect::thousand_year_storm_v1::collect,
+        ),
+        ("Sphinx's Tutelage", event::collect_tutelage_v1),
+        ("Kykar", effect::kykar_v1::collect),
+    ];
+
+    let mut state = world();
+    put(&mut state, P0, "Island", Zone::Library);
+    cast_brainstorm(&mut state);
+    let ctx = driver_context(&state);
+
+    let mut fit = state.clone();
+    start_at(&mut fit, STEP_BOUND_V1 - 1);
+    event::propose_draw_attempt(&mut fit, ctx.controller);
+    let events = fit.engine.event_log.clone();
+    for (name, collect) in collectors {
+        assert!(collect(&mut fit, &events).unwrap().is_empty(), "{name}");
+    }
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert_eq!(fit.engine.halted, None);
+
+    arm(&mut state, STEP_BOUND_V1);
+    event::propose_draw_attempt(&mut state, ctx.controller);
+    assert_eq!(state.engine.event_log, events);
+    let before = state.clone();
+    for (name, collect) in collectors {
+        assert!(collect(&mut state, &events).is_err(), "{name}");
+    }
+    assert_eq!(state, before);
+    expect_halt(&mut state, ctx.source);
+}
+
+#[test]
+fn entry_recorders_refuse_before_inspecting_an_already_crossed_scene() {
+    use crate::linked_aura_operation_v1;
+    type Record = fn(&mut GameState, &event::ProposedEvent, ObjectId, usize) -> Result<(), String>;
+    let recorders: [(&str, Record); 3] = [
+        (
+            "Heraldic Banner",
+            linked_aura_operation_v1::commit_entry_color,
+        ),
+        (
+            "Banner of Kinship",
+            linked_aura_operation_v1::commit_kinship_entry,
+        ),
+        ("Meddling Mage", linked_aura_operation_v1::commit_mage_entry),
+    ];
+
+    let mut state = world();
+    let entrant = put(&mut state, P0, "Llanowar Elves", Zone::Hand);
+    let proposal = event::ProposedEvent::zone_change(entrant, Zone::Battlefield);
+    let entry = state.engine.event_history.len();
+    event::try_propose_and_commit(&mut state, proposal.clone()).unwrap();
+    assert_eq!(state.objects.get(entrant).zone, Zone::Battlefield);
+    put(&mut state, P0, "Island", Zone::Library);
+    cast_brainstorm(&mut state);
+    let ctx = driver_context(&state);
+    let cast = state.engine.event_history.iter().position(|event|
+        matches!(event, CommittedEvent::SpellCast { spell, .. } if *spell == ctx.source)).unwrap();
+
+    let mut fit = state.clone();
+    start_at(&mut fit, STEP_BOUND_V1 - 1);
+    event::propose_draw_attempt(&mut fit, ctx.controller);
+    for (name, record) in recorders {
+        assert!(
+            record(&mut fit, &proposal, entrant, entry).is_ok(),
+            "{name}"
+        );
+    }
+    assert!(effect::kaito_cunning_v75::record_cast(&mut fit, cast).is_ok());
+    assert_eq!(steps_since_decision_v1(&fit), STEP_BOUND_V1);
+    assert_eq!(fit.engine.halted, None);
+
+    arm(&mut state, STEP_BOUND_V1);
+    event::propose_draw_attempt(&mut state, ctx.controller);
+    let before = state.clone();
+    for (name, record) in recorders {
+        assert!(
+            record(&mut state, &proposal, entrant, entry).is_err(),
+            "{name}"
+        );
+    }
+    assert!(effect::kaito_cunning_v75::record_cast(&mut state, cast).is_err());
+    assert_eq!(state, before);
+    expect_halt(&mut state, ctx.source);
+}
+
+#[test]
 fn attachment_dispatch_rejects_a_crossed_interval_before_changing_links() {
     let mut origin = world();
     let equipment = put(&mut origin, P0, "Bonesplitter", Zone::Battlefield);
@@ -477,6 +579,43 @@ fn tutelage_collection_stops_before_the_next_receipt_and_collector() {
             )
         },
     );
+}
+
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn partial_collection_returns_the_removed_row_loan_and_names_its_source() {
+    use crate::effect::sphinxs_tutelage_v1_tests as fixture;
+
+    let mut state = fixture::ready(P0, &["Forest"; 4]);
+    let tutelage = fixture::paid_tutelage(&mut state, P0);
+    cast_brainstorm(&mut state);
+    let ctx = driver_context(&state);
+    let (fit, crossed) = at_live_receipt(
+        &state,
+        ctx.source,
+        |branch| {
+            if !event::draw_instruction(branch, ctx.controller, 2) {
+                return;
+            }
+            // The owning collector receives the actual row held by the
+            // resolver. The fixture stages that handoff from the paid stack.
+            let held = branch.stack.pop().unwrap();
+            let before = branch.stack.clone();
+            assert_eq!(held.source, ctx.source);
+            let captures = crate::trigger::capture_triggers_without_sba_owning(branch, &held);
+            assert_eq!(branch.stack, before);
+            if crossed_v1(branch).is_ok() {
+                assert_eq!(captures.len(), 2);
+                assert!(captures.iter().all(|trigger| trigger.source == tutelage));
+            }
+        },
+        |event| matches!(event, CommittedEvent::SphinxsTutelageCollectedV1 { .. }),
+    );
+    assert!(fit.stack.is_empty());
+    assert!(crossed.stack.is_empty());
 }
 
 #[cfg(feature = "limited-fdn-fixtures")]

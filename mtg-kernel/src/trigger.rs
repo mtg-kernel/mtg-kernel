@@ -5574,18 +5574,25 @@ pub(crate) fn capture_triggers_without_sba_owning(
     state: &mut GameState,
     resolving: &crate::state::StackItem,
 ) -> Vec<PendingTrigger> {
-    if crate::step_bound_v1::work_exceeded_v1(state) {
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle_at(state, resolving.source);
         return Vec::new();
     }
     if state.stack.iter().any(|row| row == resolving) {
-        return capture_triggers_without_sba(state);
+        let captures = capture_triggers_without_sba(state);
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+            crossed.settle_at(state, resolving.source);
+            return Vec::new();
+        }
+        return captures;
     }
     let remaining_stack = state.stack.clone();
     let index = crate::engine::resolution_cast_v1::restore_index(state, resolving.v4.stack_item_id);
     state.stack.insert(index, resolving.clone());
     let captures = capture_triggers_without_sba(state);
-    if crate::step_bound_v1::work_exceeded_v1(state) {
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
         state.stack = remaining_stack;
+        crossed.settle_at(state, resolving.source);
         return Vec::new();
     }
     if state.stack.len() != remaining_stack.len() + 1
