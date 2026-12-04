@@ -2997,9 +2997,9 @@ fn validate_ceased_spell_copy_v1(state: &GameState, copy: ObjectId) -> Result<()
 
 /// A virtual copy that an end-turn resolution (Time Stop) exiled with the
 /// rest of the stack, at `disposed_at`. It then ceased (724.1b, 704), so its
-/// arena object keeps the exile zone, and it records no departure. It was
-/// created first, its one move is that exile from the stack, and it
-/// restores against its parent as it was when the copy was made.
+/// arena object keeps the exile zone outside the exile list with no departure
+/// record. Its only move after creation at generation zero was exile from
+/// the stack. It restores against its parent as it was when the copy was made.
 fn validate_time_stop_disposed_copy_v1(
     state: &GameState,
     copy: ObjectId,
@@ -3021,6 +3021,8 @@ fn validate_time_stop_disposed_copy_v1(
     let exiled = matches!(moves.next(), Some((at, Zone::Stack, Zone::Exile))
         if created_at < at && at < disposed_at);
     if source.zone != Zone::Exile
+        || source.zone_change_count != 1
+        || state.exile.contains(&copy)
         || !exiled
         || moves.next().is_some()
         || spell_copy_departures_v1(state, copy).next().is_some()
@@ -3304,8 +3306,11 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
 /// made (608.2): a resumable effect's resolving item, Chain Lightning's
 /// resolving parent, an ability, effect or spell finishing after a discard,
 /// a spell waiting on its optional cost (the choice, the sacrifice, or the
-/// discard that pays it), and the parent of a cast made during its
-/// resolution. Every discard resume is listed, so a new one has to be placed.
+/// discard that pays it), the parent of a cast made during its resolution,
+/// and the resolving row of a linked operation waiting on an Aura owner's
+/// choice. The linked-operation case is defensive because no current card
+/// reaches it with a sibling copy below. Every discard resume is listed,
+/// so a new one has to be placed.
 fn paused_resolution_items_v1(state: &GameState) -> std::collections::BTreeSet<u64> {
     let mut ids = std::collections::BTreeSet::new();
     let spell_rows = |source: ObjectId| {
@@ -3320,6 +3325,11 @@ fn paused_resolution_items_v1(state: &GameState) -> std::collections::BTreeSet<u
     }
     if let Some(pending) = &state.engine.pending_spell_copy {
         ids.insert(pending.resolving_stack_item.0);
+    }
+    if let Some(row) = crate::linked_aura_operation_v1::pending_original_operation(state)
+        .and_then(|(original, _)| original.stack.last())
+    {
+        ids.insert(row.v4.stack_item_id.0);
     }
     if let Some(pending) = &state.engine.pending_discard {
         match &pending.resume {
@@ -5456,10 +5466,34 @@ pub(crate) fn authenticate_resolved_permanent_copy(
     object: ObjectId,
     origin: SpellCopyOriginV4,
 ) -> Result<(), String> {
+    validate_resolved_permanent_copy_ancestry_v1(state, object, origin, None)
+}
+
+/// Restore preserves the ancestry check while accepting phased-out copy
+/// effects and leaving ambiguous battlefield copy layers to targeting.
+fn validate_restored_permanent_copy_v1(
+    state: &GameState,
+    object: ObjectId,
+    origin: SpellCopyOriginV4,
+) -> Result<(), String> {
+    validate_resolved_permanent_copy_ancestry_v1(
+        state,
+        object,
+        origin,
+        Some(origin.parent_card_def),
+    )
+}
+
+fn validate_resolved_permanent_copy_ancestry_v1(
+    state: &GameState,
+    object: ObjectId,
+    origin: SpellCopyOriginV4,
+    restore_printing: Option<u16>,
+) -> Result<(), String> {
     let invalid = || "resolved permanent spell copy lost its exact ancestry".to_string();
     let live = state.objects.try_get(object).ok_or_else(invalid)?;
-    let printing = if live.zone == Zone::Battlefield {
-        crate::standard_cards_v1::archived_copy_printing(
+    let printing = match live.zone {
+        Zone::Battlefield => crate::standard_cards_v1::archived_copy_printing(
             state,
             ObjectLinkV4 {
                 object,
@@ -5467,9 +5501,10 @@ pub(crate) fn authenticate_resolved_permanent_copy(
             },
             live.card_def,
         )
-        .ok_or_else(invalid)?
-    } else {
-        live.card_def
+        .or(restore_printing)
+        .ok_or_else(invalid)?,
+        Zone::Command => restore_printing.unwrap_or(live.card_def),
+        _ => live.card_def,
     };
     if !live.v4.is_token
         || live.spell_copy_origin != Some(origin)
@@ -6700,6 +6735,8 @@ fn validate_optional_cost_owner_v1(
 /// that ability: the source's controller, its owner, or its controller when
 /// it last left the battlefield (a trigger keeps the controller its source
 /// had when it triggered, and a source that has left reverts to its owner).
+/// An ability triggered by its own source entering needs that entry in the
+/// history preceding the pending offer.
 fn ability_owns_optional_cost_v1(
     state: &GameState,
     source: ObjectId,
@@ -6708,17 +6745,26 @@ fn ability_owns_optional_cost_v1(
     let Some(object) = state.objects.try_get(source) else {
         return false;
     };
-    let triggered = crate::trigger::triggers_for(object.card_def)
+    let triggered = trigger::triggers_for(object.card_def)
         .iter()
-        .map(|ability| (ability.effect)());
+        .map(|ability| {
+            let requires_entry = matches!(
+                ability.condition,
+                trigger::TriggerCondition::Etb
+                    | trigger::TriggerCondition::EtbControlsOtherSubtypeCount { .. }
+                    | trigger::TriggerCondition::EtbIfGraveyardCreatureCardsAtLeast(_)
+                    | trigger::TriggerCondition::EtbAfterControllerAttackedThisTurn
+                    | trigger::TriggerCondition::GarrukOwnEtbFerociousV1
+            );
+            ((ability.effect)(), requires_entry)
+        });
     let activated = card_def::CARD_DEFS
         .get(usize::from(object.card_def))
         .into_iter()
         .flat_map(|def| def.activated_abilities.iter())
-        .map(|ability| (ability.effect)());
-    let departed_controller = state
-        .engine
-        .event_history
+        .map(|ability| ((ability.effect)(), false));
+    let history = &state.engine.event_history;
+    let departed_controller = history
         .of_kinds_v2(&[EventKindV1::ZoneChange])
         .filter_map(|(_, event)| match event {
             CommittedEvent::ZoneChange {
@@ -6735,11 +6781,20 @@ fn ability_owns_optional_cost_v1(
         Some(object.owner),
         departed_controller,
     ];
-    triggered.chain(activated).any(|program| {
+    // The pending ability offer follows the committed history in the save.
+    let source_entered = || {
+        history
+            .of_kinds_v2(&[EventKindV1::ZoneChange, EventKindV1::CreateToken])
+            .any(|(_, event)| match event {
+                CommittedEvent::CreateToken { .. } if !object.v4.is_token => false,
+                _ => trigger::battlefield_entry_object(event) == Some(source),
+            })
+    };
+    triggered.chain(activated).any(|(program, requires_entry)| {
         let instruction = final_printed_instruction_v1(&program);
         payers.iter().flatten().any(|&payer| {
             optional_cost_resume_matches_v1(state, source, payer, resume, instruction)
-        })
+        }) && (!requires_entry || source_entered())
     })
 }
 
@@ -7132,7 +7187,7 @@ pub(crate) fn validate_restored_cast_receipts_v1(
             ),
             None => match spell_copy_parent_cast_v1(state, origin) {
                 Ok(None) if parent_cast_without_receipt_v1(state, object, origin) => Ok(()),
-                Ok(_) => authenticate_resolved_permanent_copy(state, object, origin),
+                Ok(_) => validate_restored_permanent_copy_v1(state, object, origin),
                 Err(error) => Err(error),
             },
         }
@@ -19014,12 +19069,10 @@ pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Deci
 }
 
 pub(crate) fn restored_cast_receipt_halt_v1(state: &mut GameState) -> Option<Decision> {
-    validate_restored_cast_receipts_v1(state)
-        .err()
-        .map(|(source, _)| Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source,
-        })
+    let (source, _) = validate_restored_cast_receipts_v1(state).err()?;
+    let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
+    state.engine.halted = Some((mechanic, source));
+    Some(Decision::Halted { mechanic, source })
 }
 
 fn advance_until_decision_unaudited(state: &mut GameState) -> Decision {
@@ -47389,6 +47442,35 @@ mod tests {
         });
         cast.standard_v1 = Some(standard);
         forms.push(("the parent of a cast made during its resolution", cast));
+
+        // Departure ordering reads the original world's resolving row.
+        let mut linked = pending.clone();
+        let aura = AbilitySourceContractV4::capture(&pending, second);
+        linked.engine.linked_aura_operation_v1.pending =
+            Some(Box::new(crate::linked_aura_operation_v1::CheckpointV1 {
+                original: Box::new(pending.clone()),
+                operation: crate::linked_aura_operation_v1::OperationV1::Advance,
+                answers: vec![],
+                choice: crate::linked_aura_return_v1::HostChoiceV1 {
+                    link: crate::state::LinkedExileRecordV4 {
+                        source: AbilitySourceContractV4::capture(&pending, first),
+                        exiled: aura.source,
+                        exiled_card_def: aura.card_def,
+                        exiled_owner: aura.owner,
+                        exiled_zone_change_count: aura.zone_change_count,
+                    },
+                    departure_history_index: 0,
+                    owner: aura.owner,
+                    aura: crate::effect::EffectObjectBinding {
+                        object: aura.source,
+                        expected_zone: aura.zone,
+                        expected_zone_change_count: aura.zone_change_count,
+                    },
+                    original_candidates: vec![],
+                },
+                capture_history_index: pending.engine.event_history.len() as u64,
+            }));
+        forms.push(("a linked Aura owner's choice", linked));
         for (form, paused) in &forms {
             assert!(
                 validate_spell_copy_departure_order_v1(paused).is_ok(),
@@ -47731,6 +47813,156 @@ mod tests {
         let (object, error) = validate_restored_cast_receipts_v1(&mut altered).unwrap_err();
         assert_eq!(object, copy);
         assert!(error.contains("exact parent ancestry"), "{error}");
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn sage_token_equipped_with_aegis() -> (GameState, ObjectId) {
+        fn settle(state: &mut GameState, target: ObjectId) {
+            loop {
+                match pass_until_stack_resolves(state) {
+                    Decision::CastSpellOrPass { .. } => return,
+                    Decision::ChooseTargets { .. } => {
+                        step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                    }
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+            }
+        }
+
+        let mut state = ready_game_in_main1(0);
+        let player = PlayerId::P0;
+        let (_, _, token) = fence_sage_and_token(&mut state);
+        let model = put_on_battlefield(&mut state, player.opponent(), "Llanowar Elves");
+        let aegis = put_in_hand(&mut state, player, "Assimilation Aegis");
+        fence_pool(&mut state, player, &[ManaColor::U, ManaColor::W], 1);
+        step(&mut state, Action::CastSpell(aegis)).unwrap();
+        settle(&mut state, model);
+        assert_eq!(state.objects.get(model).zone, Zone::Exile);
+        fence_pool(&mut state, player, &[ManaColor::W; 2], 0);
+        step(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+        settle(&mut state, token);
+        assert_eq!(
+            state.objects.get(token).card_def,
+            state.objects.get(model).card_def
+        );
+        (state, token)
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn resolved_sage_token_restores_with_an_aegis_copy_while_phased_out() {
+        let (mut state, token) = sage_token_equipped_with_aegis();
+        let copied = state.objects.get(token).card_def;
+        let gates = put_in_hand(&mut state, PlayerId::P0, "Talon Gates of Madara");
+        step(&mut state, Action::PlayLand(gates)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseTargets { .. }
+        ));
+        step(&mut state, Action::ChooseTarget(Target::Object(token))).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.objects.get(token).zone, Zone::Command);
+        assert_eq!(state.objects.get(token).card_def, copied);
+        assert_restores(&state);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn resolved_sage_token_with_ambiguous_copy_layers_restores_but_refuses_targeting() {
+        let (mut state, token) = sage_token_equipped_with_aegis();
+        let live = state.objects.get(token);
+        let host = ObjectLinkV4 {
+            object: token,
+            zone_change_count: live.zone_change_count,
+        };
+        let copied = live.card_def;
+        let saved = crate::eternal_cube_c8b_v1::C8bTempCopyV1 {
+            host,
+            card_def: copied,
+            name: live.name.clone(),
+            color_mask: live.v4.effective_color_mask,
+            subtype_ids: live.v4.effective_subtype_ids.clone(),
+            face_index: live.v4.face_index,
+            prev_mods: None,
+        };
+        // This layer saves the Aegis copy's printing, while Aegis saved Sage.
+        state
+            .eternal_v1
+            .get_or_insert_with(Default::default)
+            .c8b
+            .saheeli_copies
+            .push(saved);
+        assert_eq!(
+            crate::standard_cards_v1::archived_copy_printing(&state, host, copied),
+            None
+        );
+
+        let mut restored = serde_round_trip(&state);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        let bolt = put_in_hand(&mut restored, PlayerId::P0, "Lightning Bolt");
+        fence_pool(&mut restored, PlayerId::P0, &[ManaColor::R], 0);
+        step(&mut restored, Action::CastSpell(bolt)).unwrap();
+        step(&mut restored, Action::ChooseTarget(Target::Object(token))).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut restored),
+            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
+                if source == bolt
+        ));
+    }
+
+    #[test]
+    fn glint_hawk_optional_cost_restores_only_with_a_source_entry() {
+        let mut state = ready_game_in_main1(0);
+        let hawk = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
+        let unplayed = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
+        put_on_battlefield(&mut state, PlayerId::P0, "Ichor Wellspring");
+        state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+        step(&mut state, Action::CastSpell(hawk)).unwrap();
+        let offer = pass_until_stack_resolves(&mut state);
+        assert!(matches!(
+            offer,
+            Decision::ChooseOptionalCost {
+                return_permanent_payable: true,
+                ..
+            }
+        ));
+        let mut restored = serde_round_trip(&state);
+        assert_eq!(advance_until_decision(&mut restored), offer);
+
+        assert_eq!(state.objects.get(unplayed).zone, Zone::Hand);
+        let pending = state.engine.pending_optional_cost.as_mut().unwrap();
+        assert_eq!(pending.source, hawk);
+        pending.source = unplayed;
+        let mut restored = serde_round_trip(&state);
+        assert_restore_halts(&mut restored, unplayed);
+    }
+
+    #[test]
+    fn refused_cast_receipt_restore_records_the_halt() {
+        let (mut state, _, copy) = bolt_with_a_ceased_copy(PlayerId::P1, |_, _| {});
+        state
+            .objects
+            .get_mut(copy)
+            .spell_copy_origin
+            .as_mut()
+            .unwrap()
+            .parent_controller = PlayerId::P1;
+        let mut restored = serde_round_trip(&state);
+        assert!(restored.engine.halted.is_none());
+        assert_restore_halts(&mut restored, copy);
+        assert_eq!(
+            restored.engine.halted,
+            Some((UnsupportedMechanic::InvalidEffectContinuation, copy))
+        );
     }
 
     /// Review round 10, second read. A copy of a copy is made before its
