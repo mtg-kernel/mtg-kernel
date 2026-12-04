@@ -537,7 +537,7 @@ fn execute(
         parse_training_run(&args.run).ok_or("invalid stage, segment or thread count")?;
     let builder_run = format!("b{generation}");
     let is_builder = config.segment == Segment::BuilderOnly;
-    let mut builder_config = if is_builder {
+    let builder_config = if is_builder {
         config.clone()
     } else {
         inputs.config(
@@ -549,7 +549,6 @@ fn execute(
             &data,
         )?
     };
-    builder_config.update_range = config.update_range;
     let tripwire = serde_json::to_value(&config.tripwire)?;
     let mut driver = if generation == 1 {
         if inputs.initial_checkpoint.is_some() {
@@ -598,13 +597,16 @@ fn execute(
                 previous.tripwire_files = Some(evidence.files());
             }
             let saved = verify_run(&previous, builder_entry)?;
+            previous.update_range = saved.update_range;
             previous.workers = saved.workers;
             previous.host = saved.host;
             previous.preflight_open()?;
             let builder = TrainingDriver::open(previous, data.rows.clone(), init)?;
             TrainingDriver::start_pick_phase(&builder, config)?
-        } else {
+        } else if is_builder {
             TrainingDriver::open(config, data.rows, init)?
+        } else {
+            TrainingDriver::open_existing_pick_phase(config, data.rows)?
         }
     } else {
         // D0.12 / D0.18: a restart loads the archived pinned initial checkpoint and draws no seed again.
@@ -662,6 +664,7 @@ fn execute(
                 previous.tripwire_files = Some(evidence.files());
             }
             let saved = verify_run(&previous, builder_entry)?;
+            previous.update_range = saved.update_range;
             previous.workers = saved.workers;
             previous.host = saved.host;
             previous.preflight_open()?;

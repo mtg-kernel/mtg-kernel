@@ -271,5 +271,63 @@ class PartBTest(unittest.TestCase):
             dss.summarise(rows)
 
 
+class Q8SizingTest(unittest.TestCase):
+    def test_incomplete_or_interrupted_ring_supplies_no_sizes(self):
+        self.assertIsNone(dss.q8_sizing(0.10, observed=1023, halted=0, interruption=None))
+        for stop in ("process_death", "hang", "watchdog_stop", "tripwire"):
+            with self.subTest(stop=stop):
+                self.assertIsNone(dss.q8_sizing(0.10, observed=1024, halted=1, interruption=stop))
+
+    def test_excess_halts_require_authorization_at_the_computed_size(self):
+        for halted, needs_authorization in ((51, False), (52, True)):
+            with self.subTest(halted=halted):
+                result = dss.q8_sizing(0.10, observed=1024, halted=halted, interruption=None)
+                self.assertEqual((result.spread, result.f_raw, result.f), (0.10, 1.0, 1.0))
+                self.assertEqual((result.b1_updates, result.k1_updates, result.k2_updates), (128, 256, 256))
+                self.assertEqual(result.switch_update, 384)
+                self.assertEqual(result.halt_share, halted / 1024)
+                self.assertEqual(result.requires_halt_authorization, needs_authorization)
+                self.assertFalse(result.requires_spread_sign_off)
+                self.assertEqual(result.b1_marks, (32, 64, 96, 128))
+                self.assertEqual(result.k1_marks, (64, 128, 192, 256))
+
+    def test_finite_spreads_use_the_floor_and_cap_without_spread_sign_off(self):
+        floor = dss.q8_sizing(0.20, observed=1024, halted=0, interruption=None)
+        self.assertEqual((floor.f_raw, floor.f), (0.25, 0.5))
+        self.assertEqual((floor.b1_updates, floor.k1_updates, floor.switch_update), (64, 128, 192))
+        self.assertEqual(floor.b1_marks, (16, 32, 48, 64))
+        self.assertEqual(floor.k1_marks, (32, 64, 96, 128))
+        self.assertFalse(floor.requires_spread_sign_off)
+
+        cap = dss.q8_sizing(0.04, observed=1024, halted=0, interruption=None)
+        self.assertEqual((cap.f_raw, cap.f), (6.25, 4.0))
+        self.assertEqual((cap.b1_updates, cap.k1_updates, cap.switch_update), (512, 1024, 1536))
+        self.assertEqual(cap.b1_marks, (128, 256, 384, 512))
+        self.assertEqual(cap.k1_marks, (256, 512, 768, 1024))
+        self.assertFalse(cap.requires_spread_sign_off)
+
+        tiny = dss.q8_sizing(1e-200, observed=1024, halted=0, interruption=None)
+        self.assertEqual((tiny.f_raw, tiny.f), (float("inf"), 4.0))
+        self.assertFalse(tiny.requires_spread_sign_off)
+
+    def test_undefined_or_nonpositive_spreads_use_the_cap_with_spread_sign_off(self):
+        for spread in (None, 0.0, -0.1, float("nan"), float("inf"), -float("inf")):
+            with self.subTest(spread=spread):
+                result = dss.q8_sizing(spread, observed=1024, halted=0, interruption=None)
+                self.assertIsNone(result.f_raw)
+                self.assertEqual(result.f, 4.0)
+                self.assertEqual((result.b1_updates, result.k1_updates, result.k2_updates), (512, 1024, 256))
+                self.assertEqual(result.switch_update, 1536)
+                self.assertTrue(result.requires_spread_sign_off)
+                self.assertFalse(result.requires_halt_authorization)
+
+    def test_fractional_dose_steps_include_final_checkpoints(self):
+        result = dss.q8_sizing(0.09, observed=1024, halted=0, interruption=None)
+        self.assertEqual((result.b1_updates, result.k1_updates, result.switch_update), (159, 317, 476))
+        self.assertEqual(result.b1_marks, (40, 80, 120, 159))
+        self.assertEqual(result.k1_marks, (80, 160, 240, 317))
+        self.assertEqual(result.k2_marks, (64, 128, 192, 256))
+
+
 if __name__ == "__main__":
     unittest.main()

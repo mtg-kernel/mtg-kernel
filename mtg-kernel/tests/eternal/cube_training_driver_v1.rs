@@ -546,29 +546,25 @@ fn head_updates_and_optimizer_state_cross_the_segment_boundary() {
             );
         }
     }
-    assert_eq!(initial.model.pick.adam_step, 0);
     assert!(builder_state
         .model
         .build
         .first_moment
         .iter()
         .any(|&value| value != 0));
-    assert_eq!(initial.model.value.adam_step, 0);
-    assert!(initial
-        .model
-        .pick
-        .first_moment
-        .iter()
-        .all(|&value| value == 0));
-    assert!(initial
-        .model
-        .value
-        .second_moment
-        .iter()
-        .all(|&value| value == 0));
+    for state in [&initial.model.pick, &initial.model.value] {
+        assert_eq!(state.adam_step, 0);
+        assert!(state.first_moment.iter().all(|&value| value == 0));
+        assert!(state.second_moment.iter().all(|&value| value == 0));
+    }
     assert_eq!(initial.model.build.adam_step, 1);
-    assert_eq!(picks.league().len(), builder.league().len());
-    assert!(temp.join("k1").join(&picks.league()[0].path).exists());
+    assert_eq!(initial.league, builder_state.league);
+    for entry in &initial.league {
+        assert_eq!(
+            fs::read(temp.join("k1").join(&entry.path)).unwrap(),
+            fs::read(temp.join("b1").join(&entry.path)).unwrap()
+        );
+    }
 
     assert_eq!(
         picks.run_next_update(&cube, &FixturePilot(Arc::new(NaturalPilot))),

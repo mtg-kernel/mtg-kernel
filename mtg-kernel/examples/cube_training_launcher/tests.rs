@@ -287,11 +287,15 @@ struct DyingWorker;
 // Only the duration changes. Both segments use the production pin checks,
 // manifest, boundary, resume, optimizer and league paths.
 fn one_update(args: &Args, spec: &Value) -> ResultBox<Vec<Value>> {
+    run_with_updates(args, spec, 1)
+}
+
+fn run_with_updates(args: &Args, spec: &Value, updates: u64) -> ResultBox<Vec<Value>> {
     fs::write(&args.inputs, spec.to_string())?;
     let inputs: Inputs = serde_json::from_slice(&fs::read(&args.inputs)?)?;
     let data = inputs.load()?;
     let mut config = inputs.config(args, &data)?;
-    config.update_range = [0, 1];
+    config.update_range = [0, updates];
     let mut receipts = Vec::new();
     assert!(execute(args, &inputs, data, config, &Fixture, |r| {
         receipts.push(r);
@@ -369,6 +373,82 @@ fn k1_prepares_from_completed_full_mode_builder_and_runs() {
     let end = one_update(&args, &spec).unwrap().pop().unwrap();
     assert_eq!(end["status"], "complete");
     assert_eq!(end["checkpoint"], 1);
+}
+
+#[test]
+fn k1_uses_pinned_builder_length() {
+    let root = Scratch::new();
+    let (mut args, mut spec, _) = fixture(&root.0);
+    let prepared = one_update(&args, &spec).unwrap();
+    append_training(&mut spec, 5, &prepared[0]);
+    args.prepare = false;
+    let builder_end = one_update(&args, &spec).unwrap().pop().unwrap();
+    assert_eq!(builder_end["checkpoint"], 1);
+
+    args.prepare = true;
+    args.run = "k1".into();
+    spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
+    let pick = run_with_updates(&args, &spec, 2).unwrap();
+    let pick_root = root.0.join("k1");
+    let run_json = fs::read(pick_root.join("run.json")).unwrap();
+    let record: Value = serde_json::from_slice(&run_json).unwrap();
+    assert_eq!(record["update_range"], json!([0, 2]));
+    assert_eq!(
+        record["boundary"]["builder_final_state_sha256"],
+        builder_end["checkpoint_state_sha256"]
+    );
+
+    let journal = pick_root.join("pick-boundary.json");
+    let journal_bytes = fs::read(&journal).unwrap();
+    let initial = pick_root.join("initial/checkpoint.json");
+    let initial_bytes = fs::read(&initial).unwrap();
+    append_training(&mut spec, 6, &pick[0]);
+    args.prepare = false;
+    let pick_end = run_with_updates(&args, &spec, 2).unwrap().pop().unwrap();
+    assert_eq!(pick_end["status"], "complete");
+    assert_eq!(pick_end["checkpoint"], 2);
+    assert_eq!(fs::read(pick_root.join("run.json")).unwrap(), run_json);
+    assert_eq!(fs::read(journal).unwrap(), journal_bytes);
+    assert_eq!(fs::read(initial).unwrap(), initial_bytes);
+}
+
+#[test]
+fn k1_refuses_builder_short_of_its_pinned_end() {
+    let root = Scratch::new();
+    let (mut args, mut spec, _) = fixture(&root.0);
+    let prepared = run_with_updates(&args, &spec, 2).unwrap();
+    append_training(&mut spec, 5, &prepared[0]);
+    args.prepare = false;
+    let inputs: Inputs = serde_json::from_value(spec.clone()).unwrap();
+    let data = inputs.load().unwrap();
+    let mut builder = inputs.config(&args, &data).unwrap();
+    builder.update_range = [0, 2];
+    // Return from the launcher after the first update commits, without stopping B1.
+    let error = execute(&args, &inputs, data, builder, &Fixture, |receipt| {
+        assert_eq!(receipt["status"], "published");
+        assert_eq!(receipt["checkpoint"], 1);
+        Err("fixture finished collecting the first update".into())
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "fixture finished collecting the first update"
+    );
+    assert!(root.0.join("b1/updates/update-0000/commit.json").is_file());
+    assert!(!root.0.join("b1/updates/update-0001").exists());
+    assert!(!root.0.join("b1/runner-active.json").exists());
+
+    args.prepare = true;
+    args.run = "k1".into();
+    spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
+    let error = one_update(&args, &spec).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the pick phase requires a completed builder segment"),
+        "{error}"
+    );
+    assert!(!root.0.join("k1").exists());
 }
 
 fn fixture_git(repo: &Path, args: &[&str]) {
