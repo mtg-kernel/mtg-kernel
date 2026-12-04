@@ -390,8 +390,13 @@ fn undercity_trigger_receipt_crossing_keeps_the_prior_room_marker() {
     let plume = put(&mut state, P0, "White Plume Adventurer", Zone::Hand);
     pay_from_pool(&mut state, P0, ManaColor::W, 2);
     issue_and_step_for_test(&mut state, Action::CastSpell(plume)).unwrap();
+    // Resolving the venture trigger enters the room and commits its trigger receipt.
     final_pass(&mut state, plume, |state| {
-        state.objects.get(plume).zone == Zone::Battlefield
+        matches!(
+            state.stack.last().and_then(|item| item.inline_effect.as_ref()),
+            Some(EffectOp::ResolveInitiativeTrigger { binding })
+                if binding.kind == InitiativeTriggerKindV1::VentureAfterTaking
+        )
     });
     let ((fit, _), (crossed, stopped)) = at_bound(
         &state,
