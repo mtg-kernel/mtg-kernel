@@ -975,3 +975,40 @@ fn a_dirty_helper_mxcsr_takes_no_item_and_fails_the_drain() {
     }
     assert!(crate::deterministic_math_v1::verify_pinned_mxcsr_state_v1().is_ok());
 }
+
+/// Delta §3.2, "Generation check": a backward helper refused by its
+/// generation takes no item, the calling thread drains every item, and the
+/// drain fails once all threads stop (review round 1, finding 5).
+#[test]
+fn a_refused_backward_helper_takes_no_item_and_fails_the_drain_v1() {
+    use crate::cpu_placement_v1::test_support_v1::{on_stale_thread_v1, platform_controller_v1};
+    use crate::cpu_placement_v1::{PlacementModeV1, RoleV1};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let controller = platform_controller_v1(PlacementModeV1::Shared, None).unwrap();
+    let done = AtomicUsize::new(0);
+    let by_helpers = AtomicUsize::new(0);
+    let result = on_stale_thread_v1(controller, RoleV1::Learner, || {
+        drain_in_parallel_v1(
+            (0..64).collect::<Vec<usize>>(),
+            4,
+            ThreadMxcsrCheckV1::Off,
+            || (),
+            |_, _| {
+                done.fetch_add(1, Ordering::SeqCst);
+                if std::thread::current()
+                    .name()
+                    .is_some_and(|name| name.starts_with("native-gae-backward-"))
+                {
+                    by_helpers.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        )
+    });
+    assert_eq!(done.load(Ordering::SeqCst), 64);
+    assert_eq!(
+        by_helpers.load(Ordering::SeqCst),
+        0,
+        "a refused helper took an item"
+    );
+    assert!(format!("{result:?}").contains("CpuPlacement"), "{result:?}");
+}

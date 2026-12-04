@@ -14,6 +14,7 @@ fn insert_unqueued(key: &str, bytes: &[u8], slots: [SlotV1; 2]) -> Arc<Vec<u8>> 
             bytes: Arc::clone(&bytes),
             charge: bytes.len(),
             slots,
+            owner: None,
         },
     );
     bytes
@@ -163,7 +164,8 @@ fn an_entry_is_never_charged_less_than_the_capacity_it_keeps_alive() {
         key,
         Arc::new(roomy),
         record_length,
-        [SlotV1::Gone, SlotV1::Gone]
+        [SlotV1::Gone, SlotV1::Gone],
+        None
     ));
     assert_eq!(state.entries[key].charge, capacity);
     assert!(state.retained_bytes >= capacity);
@@ -173,7 +175,8 @@ fn an_entry_is_never_charged_less_than_the_capacity_it_keeps_alive() {
         key,
         Arc::new(Vec::new()),
         0,
-        [SlotV1::Gone, SlotV1::Gone]
+        [SlotV1::Gone, SlotV1::Gone],
+        None
     ));
     // Dropping the entry gives back exactly what it was charged.
     let held = state.retained_bytes;

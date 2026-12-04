@@ -1,0 +1,101 @@
+name: L1 crash sweeps
+
+# The ignored lag and CPU placement crash sweeps (L1 pipeline M1.1 and M1.2;
+# collab LANES/speed-lead/l1-partition-engine-20261201/BUILD-PLAN-M1.md §4)
+# on GitHub's hosted Linux. They are slow, so the library test group in
+# ci.yml skips them. This workflow runs only them: for pull requests that
+# touch the placement or lag code, and on request. The placed sweep uses the
+# kernel's placement calls on the runner's CPUs.
+
+'on':
+  pull_request:
+    paths:
+      - .github/workflows/l1-sweeps.yml
+      - mtg-kernel/src/cpu_placement_v1.rs
+      - mtg-kernel/src/cpu_placement_v1/**
+      - mtg-kernel/src/bin/native_expanded_training_run_v1.rs
+      - mtg-kernel/tests/native_cpu_placement_cli_v1.rs
+      - mtg-kernel/src/native_expanded_training_run_v1.rs
+      - mtg-kernel/src/native_expanded_training_run_v1/**
+      - mtg-kernel/src/expanded_deck_training_v1.rs
+      - mtg-kernel/src/expanded_deck_training_v1/trajectory_parse_ahead_v1.rs
+      - mtg-kernel/src/expanded_deck_training_v1/phase1_parallel_collection.rs
+      - mtg-kernel/src/expanded_deck_training_v1/ordered_update_preparation.rs
+      - mtg-kernel/src/native_policy_train_step_v1.rs
+      - mtg-kernel/src/native_policy_train_step_v1/gae_v1.rs
+      - mtg-kernel/src/native_policy_train_step_v1/gae_v1/**
+      - mtg-kernel/src/native_policy_train_step_v1/exact_parallel_backward_v1.rs
+      - mtg-kernel/src/native_policy_train_step_v1/exact_parallel_backward_v1/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: l1-sweeps-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  # As in ci.yml: no LTO and parallel codegen. Neither changes program
+  # semantics.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  sweeps:
+    name: Lag and placement crash sweeps on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      # As in ci.yml's test groups: the library test build needs more than
+      # the runner's 16 GB.
+      - name: Add swap space for the library test build
+        run: |
+          sudo fallocate -l 12G /mnt/build.swap
+          sudo chmod 600 /mnt/build.swap
+          sudo mkswap /mnt/build.swap
+          sudo swapon /mnt/build.swap
+          free -m
+
+      - name: Install pinned Rust in a fresh toolchain directory
+        env:
+          RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
+        run: |
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          fdn_rust_channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$fdn_rust_channel"
+          rustup toolchain install "$fdn_rust_channel" --profile minimal --no-self-update
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-tests-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-registry-tests-ubuntu-24.04-
+
+      - name: Reuse the library test group's compiled output
+        uses: ./.github/actions/cargo-build-cache
+        with:
+          scope: tests-workspace-lib
+
+      - name: Build the library tests
+        run: cargo test --release --locked -p mtg-kernel --lib --no-run
+
+      # Each sweep runs one crashed run and its resume per crash point. The
+      # placed sweep repeats the lag sweep under each placement: shared,
+      # priority, and two partitions of the runner's CPUs.
+      - name: Run the lag and placement crash sweeps
+        run: >-
+          cargo test --release --locked -p mtg-kernel --lib --
+          --include-ignored --exact --test-threads 2
+          native_expanded_training_run_v1::tests::collection_policy_lag_tests::a_lag_run_crashed_at_any_publication_resumes_to_the_uninterrupted_result_v1
+          native_expanded_training_run_v1::tests::cpu_placement_tests::a_crashed_placed_lag_run_resumes_to_the_uninterrupted_result_v1

@@ -478,8 +478,23 @@ fn run_group_v1(
 /// [`enter_collector_v1`].
 static GLOBAL: std::sync::OnceLock<InferenceServiceV1> = std::sync::OnceLock::new();
 
+// Test the admission check without starting a GPU worker or changing GLOBAL.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static INSTALLED_FOR_TEST_V1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 std::thread_local! {
     static COLLECTOR: std::cell::RefCell<Option<InferenceClientV1>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the process installed an inference service, without querying it.
+pub(crate) fn global_installed_v1() -> bool {
+    #[cfg(test)]
+    if INSTALLED_FOR_TEST_V1.get() {
+        return true;
+    }
+    GLOBAL.get().is_some()
 }
 
 /// Installs the process's service. Fails if one is already installed.

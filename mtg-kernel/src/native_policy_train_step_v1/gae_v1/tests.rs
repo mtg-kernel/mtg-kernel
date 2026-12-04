@@ -3149,3 +3149,288 @@ fn priority_pass_offset_is_refused_off_the_plain_gae_loss_and_with_bad_marks() {
         assert_eq!(state_bits(&bad), state_bits(&base));
     }
 }
+
+/// `collection_policy_lag_v1`'s gradient point: the step's forward, bit check
+/// and backward evaluate at the point, and its Adam step moves the state's own
+/// parameters and moments. A batch recorded at the point fails the bit check
+/// at the state's own parameters and passes with the point set; the gradient,
+/// loss and gauge are those of a plain step taken at the point; the new state
+/// is Adam's from the state's own parameters and moments with that gradient; a
+/// point equal to the state's own parameters is the plain step bit for bit;
+/// the point lives one step; any other learner path refuses it; and a point
+/// under another gauge anchor is refused.
+#[test]
+fn a_gradient_point_differentiates_there_and_steps_the_state() {
+    let base = model();
+    let targets = [0.25, -0.1];
+    let advantages = [0.2, -0.3];
+    // The point: the base parameters, which played the batch.
+    let behaviour = NativePolicyValueTrainStateV1::new_v1(base.clone()).unwrap();
+    let fixture = Fixture::capture(behaviour.model_v1());
+    let steps = fixture.substeps();
+    let batch = groups(&steps);
+    // The state the step moves: one plain step past the point, so its
+    // parameters and moments differ from the point's.
+    let mut state = behaviour.clone();
+    state
+        .train_step_gae_feature_transfer_v3(&batch, &[0.3, -0.2], &[0.15, -0.4], VC, LR)
+        .unwrap();
+    assert_ne!(state_bits(&state), state_bits(&behaviour));
+
+    // Without the point the recorded rows are not the state's own outputs.
+    let mut unpointed = state.clone();
+    assert!(matches!(
+        unpointed.train_step_gae_feature_transfer_v3(&batch, &targets, &advantages, VC, LR),
+        Err(NativePolicyTrainErrorV1::RecomputedLogitBitsMismatch { .. })
+            | Err(NativePolicyTrainErrorV1::RecomputedValueBitsMismatch { .. })
+    ));
+    assert_eq!(state_bits(&unpointed), state_bits(&state));
+
+    // With it, the step differentiates at the point ...
+    let mut pointed = state.clone();
+    pointed.set_gradient_point_v1(Some(behaviour.model_v1().parameter_snapshot_v1()));
+    let lagged = pointed
+        .train_step_gae_feature_transfer_v3(&batch, &targets, &advantages, VC, LR)
+        .unwrap();
+    assert!(!pointed.gradient_point_pending_v1());
+    let mut at_point = behaviour.clone();
+    let reference = at_point
+        .train_step_gae_feature_transfer_v3(&batch, &targets, &advantages, VC, LR)
+        .unwrap();
+    assert_eq!(lagged.gradients, reference.gradients);
+    assert_eq!(lagged.loss.to_bits(), reference.loss.to_bits());
+    assert_eq!(lagged.policy_sum.to_bits(), reference.policy_sum.to_bits());
+    assert_eq!(lagged.value_sum.to_bits(), reference.value_sum.to_bits());
+    assert_eq!(lagged.selected_outputs, reference.selected_outputs);
+    assert_eq!(
+        lagged.scorer_bias_gauge.raw_gradient_residual.to_bits(),
+        reference.scorer_bias_gauge.raw_gradient_residual.to_bits()
+    );
+    assert_eq!(lagged.adam_step, state.adam_step_v1() + 1);
+    // ... and Adam moves the state's own parameters and moments.
+    let gradients: Vec<Vec<f32>> = reference
+        .gradients
+        .iter()
+        .map(|gradient| gradient.values.clone())
+        .collect();
+    let (mut parameters, mut first, mut second) = adam_update(
+        &state.model_v1().parameter_snapshot_v1(),
+        &gradients,
+        &state.first_moments,
+        &state.second_moments,
+        state.adam_step_v1() + 1,
+        LR,
+        TrainingMathV1::PlatformLibm,
+    )
+    .unwrap();
+    parameters[SCORER_SECOND_BIAS].values[0] = f32::from_bits(state.scorer_bias_anchor_bits);
+    first[SCORER_SECOND_BIAS][0] = 0.0;
+    second[SCORER_SECOND_BIAS][0] = 0.0;
+    let mut expected = Vec::new();
+    for parameter in &parameters {
+        expected.extend(parameter.values.iter().map(|value| value.to_bits()));
+    }
+    for values in first.iter().chain(&second) {
+        expected.extend(values.iter().map(|value| value.to_bits()));
+    }
+    assert_eq!(
+        state_bits(&pointed),
+        (
+            state.adam_step_v1() + 1,
+            state.scorer_bias_anchor_bits,
+            expected
+        )
+    );
+    // The step at the point itself moved the point's state instead.
+    assert_ne!(state_bits(&pointed), state_bits(&at_point));
+
+    // A point equal to the state's own parameters is the plain step.
+    let own_fixture = Fixture::capture(state.model_v1());
+    let own_steps = own_fixture.substeps();
+    let own_batch = groups(&own_steps);
+    let mut own = state.clone();
+    own.set_gradient_point_v1(Some(state.model_v1().parameter_snapshot_v1()));
+    let mut plain = state.clone();
+    assert_eq!(
+        own.train_step_gae_feature_transfer_v3(&own_batch, &targets, &advantages, VC, LR)
+            .unwrap(),
+        plain
+            .train_step_gae_feature_transfer_v3(&own_batch, &targets, &advantages, VC, LR)
+            .unwrap()
+    );
+    assert_eq!(state_bits(&own), state_bits(&plain));
+
+    // Any other learner path refuses a set point and clears it.
+    let mut refused = state.clone();
+    refused.set_gradient_point_v1(Some(behaviour.model_v1().parameter_snapshot_v1()));
+    assert_eq!(
+        refused
+            .train_step_feature_transfer_v3(&batch, VC, LR)
+            .unwrap_err(),
+        NativePolicyTrainErrorV1::CollectionPolicyLag {
+            code: "collection-policy-lag-requires-plain-gae"
+        }
+    );
+    assert!(!refused.gradient_point_pending_v1());
+    assert_eq!(state_bits(&refused), state_bits(&state));
+
+    // A point under another gauge anchor is refused before any work.
+    let mut anchored = state.clone();
+    let mut point = behaviour.model_v1().parameter_snapshot_v1();
+    point[SCORER_SECOND_BIAS].values[0] += 1.0;
+    anchored.set_gradient_point_v1(Some(point));
+    assert_eq!(
+        anchored
+            .train_step_gae_feature_transfer_v3(&batch, &targets, &advantages, VC, LR)
+            .unwrap_err(),
+        NativePolicyTrainErrorV1::CollectionPolicyLag {
+            code: "collection-policy-lag-gradient-point-anchor-differs"
+        }
+    );
+    assert!(!anchored.gradient_point_pending_v1());
+    assert_eq!(state_bits(&anchored), state_bits(&state));
+}
+
+/// CPU placement (L1 partition delta §3.2; review round 1, finding 1): the
+/// update's GAE forward workers and the exact backward's helpers register as
+/// learner threads before any work. Each family is checked in its own
+/// overlap: its first thread registers on the learner set L; the overlap is
+/// then closed from another thread once the worker completes its first
+/// item. The worker and its expectation move to the granted CPUs G.
+#[test]
+fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
+    use crate::cpu_placement_v1::test_support_v1::{platform_controller_v1, with_installed_v1};
+    use crate::cpu_placement_v1::{
+        attach_run_v1, close_overlap_v1, open_overlap_v1, HookCallV1, HookPointV1, PlacementModeV1,
+        RoleV1,
+    };
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+    let controller = platform_controller_v1(PlacementModeV1::Partition, Some(1))
+        .expect("a partition needs two granted CPUs");
+    let (granted, _, learner) = controller.sets_v1();
+    let base = model();
+    let fixture = Fixture::capture(&base);
+    // 399 substeps: two forward workers and one backward helper.
+    let steps = many_substeps(&fixture, 200);
+    let batch = physical_groups(&steps);
+    // Each family's step starts from this state: the fixture's recorded
+    // outputs are the initial model's, which an earlier step would move.
+    let start = NativePolicyValueTrainStateV1::new_v1(base).unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                with_installed_v1(controller, || {
+                    let run = attach_run_v1(false, std::path::Path::new("/never-written"))
+                        .unwrap()
+                        .unwrap();
+                    let generation = controller.attached_v1().unwrap();
+                    for family in ["native-gae-forward-", "native-gae-backward-"] {
+                        let guard = open_overlap_v1(1).unwrap().unwrap();
+                        let (_, token) = guard.helper_v1();
+                        let forced = Arc::new(Mutex::new(None::<i32>));
+                        // Give a backward helper its first item even if the
+                        // run thread would otherwise drain the queue alone.
+                        let (progress_tx, progress_rx) = mpsc::channel();
+                        let progress_rx = Mutex::new(Some(progress_rx));
+                        controller.set_test_hook_v1(Some(Arc::new({
+                            let forced = Arc::clone(&forced);
+                            move |call: &HookCallV1| {
+                                if family == "native-gae-backward-"
+                                    && call.point == HookPointV1::BeforeBackwardMainDrain
+                                {
+                                    if let Some(progress) = progress_rx.lock().unwrap().take() {
+                                        progress
+                                            .recv_timeout(Duration::from_secs(30))
+                                            .expect("a backward helper must complete an item");
+                                    }
+                                    return;
+                                }
+                                if call.point != HookPointV1::WorkerProgress
+                                    || !call
+                                        .name
+                                        .as_deref()
+                                        .is_some_and(|name| name.starts_with(family))
+                                {
+                                    return;
+                                }
+                                assert_eq!(call.role, RoleV1::Learner);
+                                assert_eq!(call.batch, None);
+                                assert_eq!(call.generation, generation);
+                                let mut forced = forced.lock().unwrap();
+                                if forced.is_some() {
+                                    return;
+                                }
+                                let os = controller.os_v1();
+                                let tid = os.tid_v1();
+                                let expected = || {
+                                    controller
+                                        .registered_v1()
+                                        .into_iter()
+                                        .find(|entry| entry.0 == tid)
+                                        .map(|entry| (entry.1, entry.3.mask))
+                                };
+                                assert_eq!(
+                                    expected(),
+                                    Some((RoleV1::Learner, learner)),
+                                    "{family}"
+                                );
+                                assert_eq!(os.mask_v1(tid).unwrap(), learner, "{family}");
+                                std::thread::spawn(move || close_overlap_v1(Some(token)))
+                                    .join()
+                                    .unwrap();
+                                assert_eq!(os.mask_v1(tid).unwrap(), granted, "{family}");
+                                assert_eq!(
+                                    expected(),
+                                    Some((RoleV1::Learner, granted)),
+                                    "{family}"
+                                );
+                                *forced = Some(tid);
+                                progress_tx.send(()).unwrap();
+                            }
+                        })));
+                        let step = profiled_step(&mut start.clone(), &batch, 2);
+                        controller.set_test_hook_v1(None);
+                        step.unwrap();
+                        assert!(
+                            forced.lock().unwrap().is_some(),
+                            "no {family}* thread performed work in the overlap"
+                        );
+                        drop(guard);
+                    }
+                    run.finish_v1(Ok(serde_json::json!({}))).unwrap();
+                })
+            })
+            .join()
+            .unwrap()
+    });
+    let degradations: Vec<_> = controller
+        .history_v1()
+        .into_iter()
+        .filter(|event| event.degradation)
+        .collect();
+    assert!(degradations.is_empty(), "{degradations:?}");
+}
+
+/// Delta §3.2, "Generation check": a GAE forward worker refused by its
+/// generation does no work, so the step fails instead of running the
+/// worker's share unplaced, and the state is unchanged (review round 1,
+/// finding 5).
+#[test]
+fn refused_gae_forward_workers_do_no_work_v1() {
+    use crate::cpu_placement_v1::test_support_v1::{on_stale_thread_v1, platform_controller_v1};
+    use crate::cpu_placement_v1::{PlacementModeV1, RoleV1};
+    let base = model();
+    let fixture = Fixture::capture(&base);
+    let steps = many_substeps(&fixture, 200);
+    let batch = physical_groups(&steps);
+    let mut state = NativePolicyValueTrainStateV1::new_v1(base).unwrap();
+    let before = state_bits(&state);
+    let controller = platform_controller_v1(PlacementModeV1::Shared, None).unwrap();
+    let outcome = on_stale_thread_v1(controller, RoleV1::Learner, || {
+        profiled_step(&mut state, &batch, 2).map(|_| ())
+    });
+    let error = outcome.expect_err("a refused forward worker fails the step");
+    assert!(format!("{error:?}").contains("CpuPlacement"), "{error:?}");
+    assert_eq!(state_bits(&state), before);
+}

@@ -282,6 +282,9 @@ where
     )?;
     let next = AtomicUsize::new(0);
     let first_error = AtomicUsize::new(job_count);
+    // Learner threads under CPU placement (L1 partition delta §3.2): each
+    // registers before any work.
+    let placement = crate::cpu_placement_v1::child_v1(crate::cpu_placement_v1::RoleV1::Learner);
     thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut spawn_error = None;
@@ -294,8 +297,24 @@ where
                 .name(format!("expanded-preparation-{worker}"))
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                    let mut state = state();
+                    let registration = crate::cpu_placement_v1::register_v1(placement);
                     let mut values = Vec::new();
+                    // A worker the generation check refuses prepares nothing:
+                    // the first job it would take fails with that refusal.
+                    if let Err(refused) = registration.work_allowed_v1() {
+                        let ordinal = next.fetch_add(1, Ordering::Relaxed);
+                        if ordinal < job_count {
+                            first_error.fetch_min(ordinal, Ordering::AcqRel);
+                            values.push((ordinal, Err(refused)));
+                        }
+                        let timing = WorkerTimingV1 {
+                            worker,
+                            completed_groups: values.len(),
+                            busy_wall_seconds: 0.0,
+                        };
+                        return (values, timing);
+                    }
+                    let mut state = state();
                     let mut busy = 0.0;
                     loop {
                         let ordinal = next.fetch_add(1, Ordering::Relaxed);

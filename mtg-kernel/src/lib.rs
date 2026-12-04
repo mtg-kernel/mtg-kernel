@@ -343,6 +343,8 @@ mod zul_ashur_v1;
 
 pub mod gourmand_public_v1;
 
+/// `--cpu-partition-v1`: CPU placement of an ordinary training run.
+pub mod cpu_placement_v1;
 mod fiery_annihilation_v1;
 pub mod fiery_public_v1;
 pub(crate) mod high_society_hunter_custody_v45;

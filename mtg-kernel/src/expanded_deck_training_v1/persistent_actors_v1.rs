@@ -455,6 +455,24 @@ pub(crate) struct StagedUpdateV1 {
     elapsed: f64,
 }
 
+#[cfg(test)]
+impl StagedUpdateV1 {
+    /// A staged batch with no slots, bound to `learner`, for refusal tests
+    /// that never consume it.
+    pub(crate) fn empty_for_test_v1(learner: ExpandedSeatBehaviorV1) -> Self {
+        Self {
+            pins: Vec::new(),
+            learner,
+            groups: Vec::new(),
+            budget: Budget::default(),
+            max_tensor_bytes: 0,
+            requested_workers: 0,
+            actual_workers: 0,
+            elapsed: 0.0,
+        }
+    }
+}
+
 impl StagedUpdateV1 {
     pub(super) fn into_groups<'a>(
         self,
