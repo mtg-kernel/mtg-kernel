@@ -990,27 +990,62 @@ const SESSION_FIXTURE_V1: &str = "cube-engine-windows-fixture";
 /// (`RunV1::cube`, `cube_reset_v1`).
 const SESSION_CUBE_RESET_V1: &str = "cube-production-reset";
 
-/// The production Cube reset (`reset_cube_flat_action_v1`, which
-/// `expanded_deck_training_v1.rs` `episode_session_v1` uses for Cube
-/// episodes) with `active` starting: two 40-card Forest decks, dealt and
-/// shuffled with their opening hands and hand knowledge by object, engine
-/// windows for both seats and the Limited40 format, which sets the staged
-/// trigger order of a large group. The C/R addendum's fixture setting (v3
-/// Part B: "on a session from the production Cube reset").
+/// The production Cube reset with engine windows, as the T13 panel's
+/// episodes play it (`expanded_deck_training_v1.rs` `episode_session_v1`
+/// with London mulligans; `recorder_v1::SESSION_T13_V1`):
+/// `reset_cube_pauper_london_windows_deck_format_v1` with `active` starting,
+/// two 40-card Forest decks dealt and shuffled with their opening hands and
+/// hand knowledge by object, learned London mulligans, engine windows for
+/// both seats, the Limited40 format (which sets the staged trigger order of
+/// a large group) and a stack cap of 128. Both seats keep their opening
+/// hands, so the session stands at its first in-game decision. The C/R
+/// addendum's fixture setting (v3 Part B: "on a session from the production
+/// Cube reset").
 fn cube_reset_v1(active: PlayerId) -> FastActorSessionV1 {
     let forest = crate::card_def::card_id_by_name("Forest").unwrap();
-    FastActorSessionV1::reset_cube_flat_action_v1(
+    let mut session = FastActorSessionV1::reset_cube_pauper_london_windows_deck_format_v1(
         11,
         2029,
-        8192,
-        8192,
+        16_384,
+        32_768,
         ["cube-reset-p0".to_string(), "cube-reset-p1".to_string()],
         [vec![forest; 40], vec![forest; 40]],
         active,
+        [crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned; 2],
         [crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1; 2],
         Some(crate::sideboard::DeckFormatV1::Limited40V1),
     )
-    .unwrap()
+    .unwrap();
+    session.set_max_stack_objects(Some(128));
+    let london = |row: &ActionSemanticV1| {
+        matches!(
+            row,
+            ActionSemanticV1::ChooseLondonMulligan { .. }
+                | ActionSemanticV1::ChooseLondonBottom { .. }
+        )
+    };
+    for _ in 0..2 {
+        let menu = session.diagnostic_current_action_semantics().unwrap();
+        let keep = menu
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    ActionSemanticV1::ChooseLondonMulligan {
+                        mulligan: false,
+                        ..
+                    }
+                )
+            })
+            .expect("each seat keeps its opening hand");
+        let d = decision_v1(&session);
+        session
+            .step(d.episode_id, d.step, u32::try_from(keep).unwrap())
+            .unwrap();
+    }
+    let menu = session.diagnostic_current_action_semantics().unwrap();
+    assert!(!menu.iter().any(london), "the game has begun");
+    session
 }
 
 /// `actor`'s first main phase on the production Cube reset's state

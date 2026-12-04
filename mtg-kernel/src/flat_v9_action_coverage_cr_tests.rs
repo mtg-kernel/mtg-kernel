@@ -294,7 +294,9 @@ fn oath_metamorph_v1(actor: PlayerId, copy: bool) -> RunV1 {
 
 /// Reanimate returns the actor's Phyrexian Metamorph with Painter's
 /// Servant and Mox Diamond on the actor's battlefield and four lands in its
-/// hand; the Metamorph copies `donor` and answers its option 1.
+/// hand beside its seven opening Forests; the Metamorph copies `donor` and
+/// answers its option 1. Painter's Servant's option is one of five colors;
+/// Mox Diamond's is one of the eleven land cards in hand, or none.
 fn reanimate_option_v1(actor: PlayerId, donor: &str) -> RunV1 {
     let mut state = cube_ready_v1(actor);
     let spell = put(&mut state, actor, "Reanimate", Zone::Hand);
@@ -321,8 +323,9 @@ fn reanimate_option_v1(actor: PlayerId, donor: &str) -> RunV1 {
     drive_to_copy_menu_v1(&mut run, metamorph, |_| None);
     run.take("copy the donor", object_target_v1(copied));
     run.finish_if_offered();
+    let options = if donor == "Painter's Servant" { 5 } else { 12 };
     run.expect("the copied option", |menu| {
-        options_of_v1(menu, metamorph, 5)
+        options_of_v1(menu, metamorph, options)
     });
     run.answer(1);
     run.settle(|_, _| None);
@@ -2799,8 +2802,9 @@ fn flat_v9_cr_p_retained_hideaway_knowledge() {
     }
 }
 
-/// B42: the actor's Memory Jar exiles both hands face down; each owner then
-/// looks at its own exiled cards, never the other's.
+/// B42: the actor's Memory Jar exiles both hands face down (each seat's seven
+/// opening Forests, an Island and a Lightning Bolt); each owner then looks at
+/// its own nine exiled cards, never the other's.
 fn memory_jar_v1(actor: PlayerId) -> RunV1 {
     let mut state = cube_ready_v1(actor);
     let jar = put(&mut state, actor, "Memory Jar", Zone::Battlefield);
@@ -2830,7 +2834,7 @@ fn flat_v9_cr_p_memory_jar_owners_look_at_their_own_cards() {
                 .find(|visit| visit.seat == seat)
                 .unwrap_or_else(|| panic!("{}", run.text()));
             let grants = grants_v1(last);
-            assert_eq!(grants.len(), 2, "{seat}: {grants:?}\n{}", run.text());
+            assert_eq!(grants.len(), 9, "{seat}: {grants:?}\n{}", run.text());
             let owner = if (seat == "actor") == (actor == PlayerId::P0) {
                 "p0"
             } else {
@@ -3059,11 +3063,12 @@ fn flat_v9_cr_r1_waiting_trigger_keeps_departed_link() {
         let [visit] = run.visits.as_slice() else {
             panic!("one trigger-order decision\n{}", run.text());
         };
+        // Step 2: the session's first two steps are the London keeps.
         assert_eq!(
             (visit.seat, visit.step, visit.outcome),
             (
                 "actor",
-                0,
+                2,
                 OutcomeV1::Refuses(FlatDecisionErrorV2::InvalidReference)
             ),
             "{}",

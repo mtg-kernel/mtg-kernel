@@ -195,9 +195,9 @@ BASE_DIFFERENCES = {
 # that reference check and encodes it (mtg-kernel/mtg-kernel#1121). Any other
 # encoded Rust refusal fails.
 ENCODED_RUST_REFUSALS = frozenset(f"cr-r-face-down-record-{seat}/opponent/step-2" for seat in ("p0", "p1"))
-# TODO(integration): fill in the actor's trigger-ordering steps from the
-# production Cube export. The placeholders cannot match an exported step.
-SHELLDOCK_WAITING_TRIGGER_STEPS = {"p0": -1, "p1": -1}
+# The actor's trigger-ordering decision of the waiting-trigger control, after
+# the production Cube reset's two London keeps.
+SHELLDOCK_WAITING_TRIGGER_STEPS = {"p0": 2, "p1": 2}
 
 
 def with_canonical_known_hands(case: dict) -> dict:
