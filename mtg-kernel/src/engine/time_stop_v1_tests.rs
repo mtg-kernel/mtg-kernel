@@ -534,6 +534,37 @@ fn paid_storm_virtual_time_stop_exiles_original_and_copy_then_copy_ceases_both_s
         }
         moved.engine.event_history.push(again);
         assert_eq!(refusal(&moved), disposal);
+
+        let mut listed_in_exile = state.clone();
+        listed_in_exile.exile.push(copy.source);
+        assert_eq!(refusal(&listed_in_exile), disposal);
+
+        let mut wrong_incarnation = state.clone();
+        wrong_incarnation
+            .objects
+            .get_mut(copy.source)
+            .zone_change_count += 1;
+        assert_eq!(refusal(&wrong_incarnation), disposal);
+
+        let mut altered_journal = state.clone();
+        let saved = altered_journal
+            .engine
+            .event_history
+            .iter_mut()
+            .find_map(|event| match event {
+                CommittedEvent::TimeStopJournalV1 { journal }
+                    if matches!(journal.operation, OperationV1::Dispose { .. }) =>
+                {
+                    Some(journal)
+                }
+                _ => None,
+            })
+            .unwrap();
+        saved.output.history_count += 1;
+        assert_eq!(
+            refusal(&altered_journal),
+            "end-turn original input/output index changed"
+        );
     }
 }
 

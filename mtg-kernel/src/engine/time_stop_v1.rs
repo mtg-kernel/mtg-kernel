@@ -269,6 +269,7 @@ pub(crate) fn disposal_of_copy(
     copy: ObjectId,
     stack_item_id: StackItemId,
 ) -> Result<Option<usize>, String> {
+    validate(state)?;
     let mut found = None;
     for (at, event) in state
         .engine
