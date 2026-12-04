@@ -754,9 +754,9 @@ mod tests {
             }
         }
 
-        const DECODED_BYTES: usize = 192 << 10;
-        // Formatting this token grows the error buffer past 512 KiB.
-        const DEL_BYTES: usize = (512 << 10) / 6 + 1;
+        const DECODED_BYTES: usize = 750 << 10;
+        // Crossing the 14 * 2^17 capacity boundary triggers an old+new move of 3 * 14 * 2^17 bytes.
+        const DEL_BYTES: usize = 305_835;
         let mut trajectory = fixture_v1();
         trajectory.decisions.truncate(1);
         trajectory.decisions[0].tensor = TensorBitsV1::empty_v1();
@@ -769,7 +769,7 @@ mod tests {
             .unwrap();
         json.truncate(terminal + field.len());
         // The escaped quote gives serde_json a live scratch buffer at the terminal error.
-        json.extend_from_slice(&[b'"', b'\\', b'"']);
+        json.extend_from_slice(b"\"\\\"");
         json.extend(std::iter::repeat_n(0x7f, DEL_BYTES));
         json.extend_from_slice(b"\"}");
         assert!(json.len() <= DECODED_BYTES);
@@ -797,6 +797,18 @@ mod tests {
         assert!(
             moving_peak > allowance,
             "possible peak {moving_peak} fits {allowance}"
+        );
+        let scan = scan_json_v1(&json);
+        let typed = typed_size_v1(&json, true);
+        let scratch_span = scan.longest_token.max(scan.depth) + 64;
+        let factor_12_typed = typed - SCRATCH_FACTOR_V1 * scratch_span + 12 * scratch_span;
+        assert!(
+            factor_12_typed <= allowance && factor_12_typed < moving_peak,
+            "factor-12 estimate {factor_12_typed} did not undercharge moving peak {moving_peak} (allowance {allowance})"
+        );
+        assert!(
+            typed >= moving_peak,
+            "typed estimate {typed} is below moving peak {moving_peak}"
         );
 
         let sealed = RecordEnvelopeV1::Zstd1.seal_owned_v1(json).unwrap();
