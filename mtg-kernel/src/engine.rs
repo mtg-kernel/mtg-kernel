@@ -5552,34 +5552,10 @@ pub(crate) fn authenticate_resolved_permanent_copy(
     object: ObjectId,
     origin: SpellCopyOriginV4,
 ) -> Result<(), String> {
-    validate_resolved_permanent_copy_ancestry_v1(state, object, origin, None)
-}
-
-/// Restore preserves the ancestry check while accepting phased-out copy
-/// effects and leaving ambiguous battlefield copy layers to targeting.
-fn validate_restored_permanent_copy_v1(
-    state: &GameState,
-    object: ObjectId,
-    origin: SpellCopyOriginV4,
-) -> Result<(), String> {
-    validate_resolved_permanent_copy_ancestry_v1(
-        state,
-        object,
-        origin,
-        Some(origin.parent_card_def),
-    )
-}
-
-fn validate_resolved_permanent_copy_ancestry_v1(
-    state: &GameState,
-    object: ObjectId,
-    origin: SpellCopyOriginV4,
-    restore_printing: Option<u16>,
-) -> Result<(), String> {
     let invalid = || "resolved permanent spell copy lost its exact ancestry".to_string();
     let live = state.objects.try_get(object).ok_or_else(invalid)?;
-    let printing = match live.zone {
-        Zone::Battlefield => crate::standard_cards_v1::archived_copy_printing(
+    let printing = if live.zone == Zone::Battlefield {
+        crate::standard_cards_v1::archived_copy_printing(
             state,
             ObjectLinkV4 {
                 object,
@@ -5587,10 +5563,9 @@ fn validate_resolved_permanent_copy_ancestry_v1(
             },
             live.card_def,
         )
-        .or(restore_printing)
-        .ok_or_else(invalid)?,
-        Zone::Command => restore_printing.unwrap_or(live.card_def),
-        _ => live.card_def,
+        .ok_or_else(invalid)?
+    } else {
+        live.card_def
     };
     if !live.v4.is_token
         || live.spell_copy_origin != Some(origin)
@@ -7273,7 +7248,7 @@ pub(crate) fn validate_restored_cast_receipts_v1(
             ),
             None => match spell_copy_parent_cast_v1(state, origin) {
                 Ok(None) if parent_cast_without_receipt_v1(state, object, origin) => Ok(()),
-                Ok(_) => validate_restored_permanent_copy_v1(state, object, origin),
+                Ok(_) => authenticate_resolved_permanent_copy(state, object, origin),
                 Err(error) => Err(error),
             },
         }
@@ -48238,37 +48213,54 @@ mod tests {
         (state, token)
     }
 
-    /// Review of round 12, finding 3 (no current card reaches the refused
-    /// layout; the reload rule for a phased-out token is defensive). A Sage
-    /// of the Skies token that Assimilation Aegis made a copy of Llanowar
-    /// Elves phases out (Talon Gates of Madara). The Aegis copy does not
-    /// apply while the token is phased out: it shows its own printing again,
-    /// and the save reloads.
+    #[cfg(feature = "eternal-fixtures")]
+    fn phase_out_with_talon_gates(state: &mut GameState, token: ObjectId) {
+        let gates = put_in_hand(state, PlayerId::P0, "Talon Gates of Madara");
+        step(state, Action::PlayLand(gates)).unwrap();
+        assert!(matches!(
+            advance_until_decision(state),
+            Decision::ChooseTargets { .. }
+        ));
+        step(state, Action::ChooseTarget(Target::Object(token))).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.objects.get(token).zone, Zone::Command);
+    }
+
+    /// The Sage token shows its own printing again while phased out because
+    /// the Assimilation Aegis copy effect applies only on the battlefield.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn resolved_sage_token_restores_while_phased_out_after_an_aegis_copy() {
         let (mut state, token) = sage_token_equipped_with_aegis();
         let origin = state.objects.get(token).spell_copy_origin.unwrap();
         assert_ne!(state.objects.get(token).card_def, origin.parent_card_def);
-        let gates = put_in_hand(&mut state, PlayerId::P0, "Talon Gates of Madara");
-        step(&mut state, Action::PlayLand(gates)).unwrap();
-        assert!(matches!(
-            advance_until_decision(&mut state),
-            Decision::ChooseTargets { .. }
-        ));
-        step(&mut state, Action::ChooseTarget(Target::Object(token))).unwrap();
-        assert!(matches!(
-            pass_until_stack_resolves(&mut state),
-            Decision::CastSpellOrPass { .. }
-        ));
-        assert_eq!(state.objects.get(token).zone, Zone::Command);
+        phase_out_with_talon_gates(&mut state, token);
         assert_eq!(state.objects.get(token).card_def, origin.parent_card_def);
         assert_restores(&state);
     }
 
     #[cfg(feature = "eternal-fixtures")]
     #[test]
-    fn resolved_sage_token_with_ambiguous_copy_layers_restores_but_refuses_targeting() {
+    fn phased_out_sage_token_with_altered_printing_is_refused_at_reload() {
+        let mut genuine = ready_game_in_main1(0);
+        let (_, _, token) = fence_sage_and_token(&mut genuine);
+        phase_out_with_talon_gates(&mut genuine, token);
+        assert_restores(&genuine);
+
+        let mut altered = genuine;
+        altered.objects.get_mut(token).card_def = card_id_by_name("Llanowar Elves").unwrap();
+        let mut restored = serde_round_trip(&altered);
+        let (object, error) = validate_restored_cast_receipts_v1(&mut restored).unwrap_err();
+        assert_eq!(object, token);
+        assert!(error.contains("exact parent ancestry"), "{error}");
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn resolved_sage_token_with_ambiguous_copy_layers_is_refused_at_reload() {
         let (mut state, token) = sage_token_equipped_with_aegis();
         let live = state.objects.get(token);
         let host = ObjectLinkV4 {
@@ -48298,22 +48290,12 @@ mod tests {
         );
 
         let mut restored = serde_round_trip(&state);
-        assert!(matches!(
-            advance_until_decision(&mut restored),
-            Decision::CastSpellOrPass {
-                player: PlayerId::P0,
-                ..
-            }
-        ));
-        let bolt = put_in_hand(&mut restored, PlayerId::P0, "Lightning Bolt");
-        fence_pool(&mut restored, PlayerId::P0, &[ManaColor::R], 0);
-        step(&mut restored, Action::CastSpell(bolt)).unwrap();
-        step(&mut restored, Action::ChooseTarget(Target::Object(token))).unwrap();
-        assert!(matches!(
-            pass_until_stack_resolves(&mut restored),
-            Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
-                if source == bolt
-        ));
+        let (object, error) = validate_restored_cast_receipts_v1(&mut restored).unwrap_err();
+        assert_eq!(object, token);
+        assert!(
+            error.contains("resolved permanent spell copy lost its exact ancestry"),
+            "{error}"
+        );
     }
 
     #[test]
