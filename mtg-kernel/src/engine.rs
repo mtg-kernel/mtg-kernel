@@ -3091,7 +3091,8 @@ fn replay_owned_spell_row_v1(
 /// than its saved counter) and the copy's own: no cast receipt, no other
 /// copy's record and no stack row but its own spell row holds it. An
 /// infoset template keeps the identity but hides the copy object. Live
-/// copies keep their creation order and sit above their live parent.
+/// copies sit above their live parent, and spells with records keep their
+/// allocation order on the stack.
 ///
 /// Casts and copies take their stack incarnations from one allocator, and
 /// each publishes its record before the next one is issued: a cast its
@@ -3259,9 +3260,8 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
             .get(&id)
             .is_none_or(|row| row.source == copy && row.kind == StackItemKind::Spell)
     };
-    // A copy is put on top of the stack when it is created, and a row
-    // returns to its own place when a resolution suspends, so live copies
-    // keep their creation order on the stack.
+    // A cast or copy goes on top of the stack. A resolving row kept for a
+    // choice returns to its own place, so those rows keep their order.
     let mut below: Option<StackItemId> = None;
     for (at, row) in state.stack.iter().enumerate() {
         if row.kind != StackItemKind::Spell {
@@ -3282,16 +3282,17 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
         if below_parent {
             return Err((row.source, "spell copy row sits below its parent".into()));
         }
-        if creation_of.get(&row.v4.stack_item_id) != Some(&row.source) {
+        let id = row.v4.stack_item_id;
+        if creation_of.get(&id) != Some(&row.source) && !cast.contains_key(&id) {
             continue;
         }
-        if below.is_some_and(|id| id >= row.v4.stack_item_id) {
+        if below.is_some_and(|below| below >= id) {
             return Err((
                 row.source,
-                "spell copy rows are out of their creation order".into(),
+                "spell rows are out of their allocation order".into(),
             ));
         }
-        below = Some(row.v4.stack_item_id);
+        below = Some(id);
     }
     for (_, event) in history.of_kinds_v2(&[
         EventKindV1::SpellCopyCreatedV1,
@@ -47621,6 +47622,25 @@ mod tests {
     }
 
     #[test]
+    fn live_casts_and_copies_keep_their_stack_order() {
+        let (state, _, other, _) = two_bolts_with_a_copy();
+        assert_restores(&state);
+
+        // Move the copy below the other Bolt, leaving it above its parent.
+        let mut altered = state;
+        altered.stack.swap(1, 2);
+        let mut restored = serde_round_trip(&altered);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+            (
+                other,
+                "spell rows are out of their allocation order".to_string()
+            )
+        );
+        assert_restore_halts(&mut restored, other);
+    }
+
+    #[test]
     fn live_storm_copies_restore_above_their_parent() {
         // FDN builds alone cannot place Weather the Storm's trigger.
         if cfg!(all(
@@ -48495,14 +48515,14 @@ mod tests {
         let (first, _) = copy_spell_for(&mut live, bolt, PlayerId::P0).unwrap();
         copy_spell_for(&mut live, bolt, PlayerId::P0).unwrap();
         assert!(validate_spell_copy_records_v1(&live).is_ok());
-        let mut reversed = live.clone();
-        let top = reversed.stack.len() - 1;
-        reversed.stack.swap(top, top - 1);
+        let mut altered = live.clone();
+        let top = altered.stack.len() - 1;
+        altered.stack.swap(top, top - 1);
         assert_eq!(
-            validate_spell_copy_records_v1(&reversed).unwrap_err(),
+            validate_spell_copy_records_v1(&altered).unwrap_err(),
             (
                 first,
-                "spell copy rows are out of their creation order".to_string()
+                "spell rows are out of their allocation order".to_string()
             )
         );
 
@@ -49234,6 +49254,7 @@ mod tests {
         assert!(state.objects.get(red1).tapped && state.objects.get(red2).tapped);
         assert_eq!(state.objects.len(), arena_before_copy + 1);
         assert_eq!(state.stack.len(), 2);
+        assert_eq!(state.stack[0].source, bolt);
         let copy = state.stack.last().unwrap().source;
         assert!(state.stack.last().unwrap().is_copy);
         assert_eq!(state.stack.last().unwrap().controller, PlayerId::P1);
