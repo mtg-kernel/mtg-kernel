@@ -33699,7 +33699,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
-                collect_and_queue_triggers(state);
+                step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
@@ -33747,7 +33747,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
-                collect_and_queue_triggers(state);
+                step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
@@ -33772,7 +33772,8 @@ pub(crate) fn step_without_linked_aura_v1(
                 }
             };
             if mana_ability {
-                collect_and_queue_triggers(state);
+                step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+                stop_crossed_at_v1(state, source);
             } else {
                 begin_activation(state, p, source, index);
             }
@@ -37242,7 +37243,10 @@ fn play_land(
     chosen_color: Option<ManaColor>,
     owned_resolution_parent: bool,
 ) -> Result<(), String> {
-    match try_play_land(state, player, id, chosen_color, owned_resolution_parent) {
+    let play = |state: &mut GameState| {
+        try_play_land(state, player, id, chosen_color, owned_resolution_parent)
+    };
+    match step_bound_v1::with_processing_source_v1(state, id, play) {
         Ok(()) => Ok(()),
         Err(StopV1::Refused(reason)) => Err(reason),
         Err(StopV1::Crossed(crossed)) => {
@@ -37320,10 +37324,11 @@ fn try_play_land(
     crate::eternal_cards_v1::e3::note_land_played(state, player, id);
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_e5a_v1::note_land_played(state, player);
-    if resolution_cast_v1::finish_child(state)? {
+    let finished_child = resolution_cast_v1::finish_child(state)?;
+    step_bound_v1::crossed_v1(state)?;
+    if finished_child {
         return Ok(());
     }
-    step_bound_v1::crossed_v1(state)?;
     collect_and_queue_triggers(state);
     step_bound_v1::crossed_v1(state)?;
     state.engine.priority_passes = [false, false];
