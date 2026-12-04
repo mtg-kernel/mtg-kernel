@@ -16,7 +16,13 @@ fn exile_effects_stop_before_their_link_counter_or_life_gain() {
         let mut state = world();
         let source = put(&mut state, P0, name, Zone::Battlefield);
         let target = put(&mut state, P1, "Wild Mongrel", from);
-        let context = ctx(&state, source, &[Target::Object(target)]);
+        let targets = [Target::Object(target)];
+        // Lion Sash's exile is an activated ability; the others are triggered.
+        let context = if op == LionSashExileV1 {
+            activated(&state, source, &targets)
+        } else {
+            ctx(&state, source, &targets)
+        };
         let (fits, crossed) = boundary(
             &state,
             source,
@@ -181,7 +187,7 @@ fn cauldron_exile_stops_before_the_link_is_written() {
     let mut state = world();
     let source = put(&mut state, P0, "Agatha's Soul Cauldron", Zone::Battlefield);
     let target = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
-    let context = ctx(&state, source, &[Target::Object(target)]);
+    let context = activated(&state, source, &[Target::Object(target)]);
     let (fits, crossed) = boundary(
         &state,
         source,

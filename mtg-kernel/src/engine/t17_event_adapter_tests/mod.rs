@@ -30,15 +30,69 @@ fn link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
     }
 }
 
-fn ctx(state: &GameState, source: ObjectId, targets: &[Target]) -> ExecCtx {
-    let mut ctx = ExecCtx::no_targets(source, P0);
-    ctx.ability_source_contract = Some(AbilitySourceContractV4::capture(state, source));
-    ctx.targets = targets.to_vec();
-    ctx.target_contracts = targets
+/// The stack item of `source`'s resolving spell or ability of `kind`, with
+/// `targets`. A nonspell item is the production trigger candidate
+/// (`pending_trigger_stack_candidate`) of a source-bound trigger, with the
+/// ability's kind. A spell item carries no ability source contract and no
+/// inline program, as a cast spell does. Targets and their contracts are
+/// item fields.
+fn resolving_item(
+    state: &GameState,
+    source: ObjectId,
+    kind: StackItemKind,
+    targets: &[Target],
+) -> StackItem {
+    assert_ne!(source, ObjectId(0));
+    let contract = AbilitySourceContractV4::capture(state, source);
+    let trigger =
+        crate::eternal_cards_v1::delayed_trigger(contract, P0, EffectOp::Sequence(vec![]));
+    let mut item = pending_trigger_stack_candidate(state, &trigger).unwrap();
+    item.kind = kind;
+    if kind == StackItemKind::Spell {
+        item.inline_effect = None;
+        item.v4.ability_source_contract = None;
+    }
+    item.targets = targets.to_vec();
+    item.v4.target_contracts = targets
         .iter()
         .map(|&t| StackTargetContractV4::capture(state, t))
         .collect();
-    ctx
+    item
+}
+
+/// The context the resolution driver builds for `item`
+/// (`resolution_exec_ctx_v1`). Its two driver inputs have their defaults
+/// here, as in the driver for these fixtures: no item program has a native
+/// damage op (so no Niv-Mizzet damage origin), and every target still has
+/// its chosen copiable values (so no copy-legal slot).
+fn resolution_context(state: &GameState, item: &StackItem) -> ExecCtx {
+    assert!(event::niv_damage_origin_for_saved_item_v1(state, item).is_none());
+    let legal = vec![true; item.targets.len()];
+    assert!(copy_legal_targets_v1(state, item, &legal).is_empty());
+    resolution_exec_ctx_v1(state, item, None, Vec::new())
+}
+
+/// The kind of `source`'s resolving item when the fixture names none: a
+/// spell for a source in a hand or on the stack, otherwise a triggered
+/// ability.
+fn default_kind(state: &GameState, source: ObjectId) -> StackItemKind {
+    match state.objects.get(source).zone {
+        Zone::Hand | Zone::Stack => StackItemKind::Spell,
+        _ => StackItemKind::TriggeredAbility,
+    }
+}
+
+/// The context of `source`'s resolving spell or triggered ability (see
+/// `default_kind`), with `targets`.
+fn ctx(state: &GameState, source: ObjectId, targets: &[Target]) -> ExecCtx {
+    let item = resolving_item(state, source, default_kind(state, source), targets);
+    resolution_context(state, &item)
+}
+
+/// The context of `source`'s resolving activated ability, with `targets`.
+fn activated(state: &GameState, source: ObjectId, targets: &[Target]) -> ExecCtx {
+    let item = resolving_item(state, source, StackItemKind::ActivatedAbility, targets);
+    resolution_context(state, &item)
 }
 
 fn standard(op: EternalOpV1) -> StandardOpV1 {

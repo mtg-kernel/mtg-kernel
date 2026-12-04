@@ -4,34 +4,30 @@ use crate::eternal_cards_v1::e3::{self, E3ChoiceV1};
 use crate::eternal_legacy_e8a_v1::E8aOpV1;
 use crate::eternal_vintage_e7b_v1::E7bOpV1;
 
+/// The held resolution of `source`'s spell or ability running `op`. Sneak
+/// Attack's and Wishclaw Talisman's programs are activated abilities; any
+/// other item has its `default_kind`. An ability item's inline program is
+/// `op`, as in the fixture this replaces.
 fn held(
     state: &GameState,
     source: ObjectId,
     targets: &[Target],
     op: &EternalOpV1,
 ) -> EffectContinuation {
-    let mut context = ctx(state, source, targets);
-    let stack_item_id = StackItemId(17);
-    context.stack_item_id = Some(stack_item_id);
-    let row = StackItem {
-        kind: StackItemKind::TriggeredAbility,
-        source,
-        controller: P0,
-        targets: targets.to_vec(),
-        is_copy: false,
-        inline_effect: Some(EffectOp::StandardV1(standard(op.clone()))),
-        discarded: Vec::new(),
-        is_flashback: false,
-        mode_chosen: 0,
-        madness_offer: false,
-        kicked: false,
-        v4: StackStateV4 {
-            stack_item_id,
-            ability_source_contract: context.ability_source_contract,
-            target_contracts: context.target_contracts.clone(),
-            ..Default::default()
-        },
+    let activation = matches!(
+        op,
+        EternalOpV1::SneakAttackV1 | EternalOpV1::E8aV1(E8aOpV1::WishclawSearchV1)
+    );
+    let kind = if activation {
+        StackItemKind::ActivatedAbility
+    } else {
+        default_kind(state, source)
     };
+    let mut row = resolving_item(state, source, kind, targets);
+    if kind != StackItemKind::Spell {
+        row.inline_effect = Some(EffectOp::StandardV1(standard(op.clone())));
+    }
+    let context = resolution_context(state, &row);
     EffectContinuation {
         resolving_item: row,
         ctx: context,
@@ -286,8 +282,8 @@ fn minsc_sacrifice_and_reflexive_damage_stop_before_their_journals() {
     let row = state.stack.pop().unwrap();
     let op = EternalOpV1::E7bV1(E7bOpV1::MinscSacrificeV1);
     let mut pending = held(&state, source, &[], &op);
-    pending.ctx.stack_item_id = Some(row.v4.stack_item_id);
-    pending.ctx.ability_source_contract = row.v4.ability_source_contract;
+    // The resolving item is the actual loyalty activation.
+    pending.ctx = resolution_context(&state, &row);
     pending.resolving_item = row;
     assert!(e3::drive(&mut state, &mut pending, &op, vec![]).unwrap());
     let choice = take_choice(&mut pending);
