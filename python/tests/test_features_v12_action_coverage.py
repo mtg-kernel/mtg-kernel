@@ -162,29 +162,33 @@ BASE_DIFFERENCES = {
     f"{name}-{seat}/{role}/step-{step}": (kind, expected)
     for seat in SEATS
     for name, role, step, kind, expected in (
-        ("cr-r1-shelldock-departed", "actor", 5, "relation", "refuses: " + RELATION_ERROR),
-        ("cr-r1-sculler-countered", "actor", 19, "relation", "refuses: " + RELATION_ERROR),
+        # Round 8: the C/R fixtures start from the production Cube reset, so
+        # each run's steps begin after the two London keeps (+2), and the seven
+        # opening Forests in each hand shift the node and feature indices. The
+        # differences are the same: the same card tokens, the same values.
+        ("cr-r1-shelldock-departed", "actor", 7, "relation", "refuses: " + RELATION_ERROR),
+        ("cr-r1-sculler-countered", "actor", 21, "relation", "refuses: " + RELATION_ERROR),
         # The revealed hand rotates three node references and hand edges, swapping two card tokens.
-        ("cr-r1-sculler-countered", "actor", 6, "known hand order",
-         "differs: action_ref_node_indices [(1, 1, 0), (3, 2, 1), (5, 0, 2)], "
-         "edge_source_indices [(4, 1, 0), (5, 2, 1), (6, 0, 2)], "
-         "edge_target_indices [(4, 1, 0), (5, 2, 1), (6, 0, 2)], "
-         "object_card_ids [(0, 440, 67), (2, 67, 440)]"),
+        ("cr-r1-sculler-countered", "actor", 8, "known hand order",
+         "differs: action_ref_node_indices [(1, 15, 14), (3, 16, 15), (5, 14, 16)], "
+         "edge_source_indices [(11, 15, 14), (12, 16, 15), (13, 14, 16)], "
+         "edge_target_indices [(11, 15, 14), (12, 16, 15), (13, 14, 16)], "
+         "object_card_ids [(14, 440, 67), (16, 67, 440)]"),
         # Once Sculler has chosen a card, only the two remaining card tokens swap.
-        ("cr-r1-sculler-countered", "actor", 7, "known hand order",
-         "differs: object_card_ids [(0, 440, 67), (1, 67, 440)]"),
+        ("cr-r1-sculler-countered", "actor", 9, "known hand order",
+         "differs: object_card_ids [(14, 440, 67), (15, 67, 440)]"),
         # Boseiju's departed Isle target above the Isle's ability: 1024.0 vs 0.0.
-        ("cr-r1-shelldock-departed-with-ability", "actor", 6, "target ordinal",
-         "differs: object_features [(490, 1149239296, 0)]"),
-        ("cr-r-swift-crew-lightning-bolt", "opponent", 8, "object cost", "refuses: " + OBJECT_COST_ERROR),
-        ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 8, "object cost", "refuses: " + OBJECT_COST_ERROR),
-        ("cr-r-swift-crew-tidebinder-lightning-bolt", "opponent", 8, "object cost",
+        ("cr-r1-shelldock-departed-with-ability", "actor", 8, "target ordinal",
+         "differs: object_features [(1407, 1149239296, 0)]"),
+        ("cr-r-swift-crew-lightning-bolt", "opponent", 10, "object cost", "refuses: " + OBJECT_COST_ERROR),
+        ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 10, "object cost", "refuses: " + OBJECT_COST_ERROR),
+        ("cr-r-swift-crew-tidebinder-lightning-bolt", "opponent", 10, "object cost",
          "refuses: " + OBJECT_COST_ERROR),
-        ("cr-r-swift-crew-looker-tidebinder-lightning-bolt", "opponent", 8, "object cost",
+        ("cr-r-swift-crew-looker-tidebinder-lightning-bolt", "opponent", 10, "object cost",
          "refuses: " + OBJECT_COST_ERROR),
         # Boseiju's departed Aura target above its granted Crew ability: 1024.0 vs 0.0.
-        ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 14, "target ordinal",
-         "differs: object_features [(1538, 1149239296, 0)]"),
+        ("cr-r-swift-crew-removed-lightning-bolt", "opponent", 16, "target ordinal",
+         "differs: object_features [(2455, 1149239296, 0)]"),
     )
 }
 # Rust refusals the reference encodes: the test-built face-down record (B41's
@@ -194,7 +198,7 @@ BASE_DIFFERENCES = {
 # that refusal (the looker keeps base's outcome); the reference does not make
 # that reference check and encodes it (mtg-kernel/mtg-kernel#1121). Any other
 # encoded Rust refusal fails.
-ENCODED_RUST_REFUSALS = frozenset(f"cr-r-face-down-record-{seat}/opponent/step-2" for seat in ("p0", "p1"))
+ENCODED_RUST_REFUSALS = frozenset(f"cr-r-face-down-record-{seat}/opponent/step-4" for seat in ("p0", "p1"))
 # The actor's trigger-ordering decision of the waiting-trigger control, after
 # the production Cube reset's two London keeps.
 SHELLDOCK_WAITING_TRIGGER_STEPS = {"p0": 2, "p1": 2}
@@ -393,8 +397,8 @@ class ActionCoverageParityTests(unittest.TestCase):
         frozen = v12.frozen_v4
         by_label = {case["label"]: case for case in self.fixture["encoded"]}
         runs = [f"cr-ir-outstanding-old-controller-{seat}/actor" for seat in SEATS]
-        payments = [by_label[f"{run}/step-0"] for run in runs]
-        passes = [by_label[f"{run}/step-1"] for run in runs]
+        payments = [by_label[f"{run}/step-2"] for run in runs]
+        passes = [by_label[f"{run}/step-3"] for run in runs]
 
         def encode_payment(case: dict):
             return v12.encode_decision(case["observation"], case["legal_actions"])
@@ -680,7 +684,7 @@ class ActionCoverageParityTests(unittest.TestCase):
     def test_face_down_grant_requires_a_registered_card(self):
         self.fixture_only()
         case = next(case for case in self.granted_cases()
-                    if case["label"] == "cr-r-swift-crew-lightning-bolt-p0/opponent/step-9")
+                    if case["label"] == "cr-r-swift-crew-lightning-bolt-p0/opponent/step-11")
         observation = copy.deepcopy(case["observation"])
         actions = case["legal_actions"]
         grant = observation["known_face_down_cards"][0]
@@ -696,7 +700,7 @@ class ActionCoverageParityTests(unittest.TestCase):
         frozen = v12.frozen_v4
         by_label = {case["label"]: case for case in self.granted_cases()}
         for seat in SEATS:
-            case = by_label[f"cr-r-swift-crew-removed-lightning-bolt-{seat}/opponent/step-13"]
+            case = by_label[f"cr-r-swift-crew-removed-lightning-bolt-{seat}/opponent/step-15"]
             for live in (True, False):
                 with self.subTest(seat=seat, live=live):
                     observation = copy.deepcopy(case["observation"])
@@ -766,7 +770,7 @@ class ActionCoverageParityTests(unittest.TestCase):
 
         by_label = {case["label"]: case for case in self.fixture["encoded"]}
         cases = (("flash-image-painter-p0/actor/step-8", "interposed_effect_choice", 0),
-                 ("cr-c-reanimate-copy-p0/actor/step-4", "copy_entry_choice", 1))
+                 ("cr-c-reanimate-copy-p0/actor/step-6", "copy_entry_choice", 1))
         for label, marker_key, index in cases:
             with self.subTest(case=label):
                 case = by_label[label]
@@ -912,7 +916,7 @@ class ActionCoverageParityTests(unittest.TestCase):
         cases = [case for case in self.fixture["refused"]
                  if case["label"].startswith("cr-r-swift-crew-looker-tidebinder-")]
         self.assertCountEqual([case["label"] for case in cases],
-                              [f"cr-r-swift-crew-looker-tidebinder-lightning-bolt-{seat}/opponent/step-12"
+                              [f"cr-r-swift-crew-looker-tidebinder-lightning-bolt-{seat}/opponent/step-14"
                                for seat in SEATS])
         for case in cases:
             with self.subTest(case=case["label"]):
@@ -923,7 +927,10 @@ class ActionCoverageParityTests(unittest.TestCase):
 
     def test_a_waiting_hideaway_trigger_keeps_the_departed_link_refused(self):
         """A waiting trigger still names the departed exiler, so its link
-        cannot be dropped at the actor's trigger-ordering decision."""
+        cannot be dropped at the actor's trigger-ordering decision: Rust
+        refuses the unresolved reference and exports no dropped link, and the
+        reference keeps the ExiledBy relation, whose departed endpoint no
+        observed object node resolves."""
         self.fixture_only()
         run = "cr-r1-shelldock-waiting-trigger"
         cases = [case for case in self.fixture["refused"]
@@ -935,8 +942,7 @@ class ActionCoverageParityTests(unittest.TestCase):
         for case in cases:
             with self.subTest(case=case["label"]):
                 self.assertTrue(case["rust"].startswith(("Refuses(", "TensorRefuses(")), case["rust"])
-                expected = "refuses: a departed hideaway link's exiler must be named by nothing else"
-                self.assertEqual(outcome(case), expected)
+                self.assertEqual(outcome(case), "refuses: " + RELATION_ERROR)
 
     def test_a_case_without_its_tensors_never_matches(self):
         """Round 7 pre-review, finding 3: a comparison checks the expected
