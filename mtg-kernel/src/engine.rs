@@ -27930,6 +27930,8 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         obj.damage = 0;
         obj.v4.deathtouch_damage = false;
         obj.v4.temporary_base_pt_v1 = None;
+        obj.v4.crew_timestamp = None;
+        obj.v4.liquimetal_coating_timestamp = None;
         obj.v4.skrelv_grants_v1 = None;
         obj.v4.melira_protection_v1 = None;
         // Only effects with an explicit duration expire at cleanup.
@@ -28371,6 +28373,15 @@ fn bestow_host_counter_bonus(state: &GameState, host: ObjectId) -> i128 {
 /// Effective card-type query for one live object face. Nonbattlefield cards
 /// are always front-face objects because every zone change resets the face.
 pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> bool {
+    if crate::continuous_characteristics_v1::crew_adds_type(state, id, card_type) {
+        return true;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if card_type == CardType::Artifact
+        && crate::eternal_sideboard_s1b_v1::ordered_artifact_added(state, id)
+    {
+        return true;
+    }
     if let Some(timestamp) = crate::continuous_characteristics_v1::land_type_timestamp(state, id) {
         #[cfg(feature = "eternal-fixtures")]
         let overridden_by_swift_reconfig =
@@ -28398,6 +28409,11 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
                 // A Mycosynth Lattice with a later timestamp (wave S1f).
                 || (card_type == CardType::Artifact
                     && crate::eternal_sideboard_s1f_v1::adds_artifact(state, id))
+                || (cfg!(feature = "eternal-fixtures")
+                    && matches!(card_type, CardType::Creature | CardType::Artifact)
+                    && crate::standard_cards_v1::has_resolved_crew_animation(state, id)
+                    && crate::eternal_sideboard_s1e_v1::scream_type_timestamp(state, id, card_type)
+                        .is_some())
                 // A Badgermole Cub earthbend animation with a later timestamp (wave C9a).
                 || (cfg!(feature = "eternal-fixtures")
                     && card_type == CardType::Creature
@@ -28414,14 +28430,16 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
         return true;
     }
     // Unable to Scream: "is a Toy artifact creature ... in addition to its
-    // other types", a face-down host included (wave S1e), unless a later
-    // Swift Reconfiguration removes Creature.
+    // other types", a face-down host included (wave S1e). When an animation
+    // used Crew's effect path, later Layer 4 settings can override Scream.
     #[cfg(feature = "eternal-fixtures")]
     if matches!(card_type, CardType::Artifact | CardType::Creature)
-        && crate::eternal_sideboard_s1e_v1::scream_timestamp(state, id).is_some_and(|scream_ts| {
-            crate::eternal_cube_c9b_v1::swift_reconfiguration_timestamp(state, id)
-                .is_none_or(|sr_ts| scream_ts > sr_ts)
-        })
+        && crate::eternal_sideboard_s1e_v1::scream_type_timestamp(state, id, card_type).is_some_and(
+            |scream_ts| {
+                crate::eternal_cube_c9b_v1::swift_reconfiguration_timestamp(state, id)
+                    .is_none_or(|sr_ts| scream_ts > sr_ts)
+            },
+        )
     {
         return true;
     }
@@ -28483,7 +28501,9 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
     // Liquimetal Coating: "becomes an artifact in addition to its other
     // types" (wave S1b).
     #[cfg(feature = "eternal-fixtures")]
-    if card_type == CardType::Artifact && crate::eternal_sideboard_s1b_v1::artifact_added(state, id)
+    if card_type == CardType::Artifact
+        && crate::eternal_sideboard_s1b_v1::artifact_added(state, id)
+        && !crate::standard_cards_v1::has_resolved_crew_animation(state, id)
     {
         return true;
     }
@@ -28509,9 +28529,6 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
     }
     if crate::continuous_characteristics_v1::creature_override(state, id).is_some() {
         return card_type == CardType::Creature;
-    }
-    if card_type == CardType::Creature && crate::standard_cards_v1::is_crewed_creature(state, id) {
-        return true;
     }
     // An animated land keeps its printed types and gains Creature (and
     // Artifact for Mishra's Foundry).

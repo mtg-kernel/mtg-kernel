@@ -1572,6 +1572,625 @@ fn swift_reconfiguration_types_subtypes_devoted_druid_sba_and_crew_5() {
     assert_eq!(mana(&state, P0, ManaColor::G), 3);
 }
 
+fn oculus_manifest(state: &mut GameState) -> ObjectId {
+    pass_to_player_main1(state, P1);
+    let manifest = state.players[P0.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| state.objects.get(object).v4.face_down_v1.is_some())
+        .expect("Oculus manifested a card");
+    pass_to_player_main1(state, P0);
+    manifest
+}
+
+fn resolve_swift_crew_after_disenchant(state: &mut GameState, host: ObjectId, pilot: ObjectId) {
+    let reconfig = put(state, P0, "Swift Reconfiguration", Zone::Hand);
+    pool(state, P0, &[ManaColor::W], 0);
+    cast(state, reconfig, &[Target::Object(host)]);
+    settled(state);
+    assert!(engine::has_effective_subtype(state, host, Subtype::Vehicle));
+    assert!(engine::object_has_type(state, host, CardType::Artifact));
+    assert!(!engine::object_has_type(state, host, CardType::Creature));
+
+    crew_with(state, host, 253, &[pilot]);
+    let disenchant = put(state, P1, "Disenchant", Zone::Hand);
+    pool(state, P1, &[ManaColor::W], 1);
+    assert!(matches!(
+        next(state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    act(state, Action::Pass);
+    cast(state, disenchant, &[Target::Object(reconfig)]);
+    pass_until(state, |s| zone(s, reconfig) == Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1, "Crew is still on the stack");
+    assert!(engine::object_has_type(state, host, CardType::Creature));
+    assert!(!engine::object_has_type(state, host, CardType::Artifact));
+    settled(state);
+}
+
+fn oko_makes_elk(state: &mut GameState, target: ObjectId) {
+    let oko = put(state, P0, "Oko, Thief of Crowns", Zone::Hand);
+    pool(state, P0, &[ManaColor::U, ManaColor::G], 1);
+    cast(state, oko, &[]);
+    settled(state);
+    activate(state, oko, 1, &[Target::Object(target)]);
+    settled(state);
+}
+
+fn enchant_with_scream(state: &mut GameState, host: ObjectId) -> ObjectId {
+    let scream = put(state, P0, "Unable to Scream", Zone::Hand);
+    pool(state, P0, &[ManaColor::U], 0);
+    cast(state, scream, &[Target::Object(host)]);
+    settled(state);
+    scream
+}
+
+#[test]
+fn swift_reconfiguration_crew_grants_artifact_after_the_aura_is_destroyed() {
+    for face_down in [false, true] {
+        let mut state = plains();
+        let oculus = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+        let host = if face_down {
+            oculus_manifest(&mut state)
+        } else {
+            put(&mut state, P0, "Elvish Mystic", Zone::Battlefield)
+        };
+        resolve_swift_crew_after_disenchant(&mut state, host, oculus);
+        assert!(engine::object_has_type(&state, host, CardType::Artifact));
+        assert!(engine::object_has_type(&state, host, CardType::Creature));
+        assert!(!engine::object_has_type(&state, host, CardType::Land));
+        assert_eq!(state.objects.get(host).v4.face_down_v1.is_some(), face_down);
+
+        pass_until(&mut state, |s| s.step == Step::End);
+        assert!(engine::object_has_type(&state, host, CardType::Artifact));
+        assert!(engine::object_has_type(&state, host, CardType::Creature));
+
+        pass_to_player_main1(&mut state, P1);
+        assert_eq!(zone(&state, host), Zone::Battlefield);
+        assert!(engine::object_has_type(&state, host, CardType::Creature));
+        assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+    }
+}
+
+#[test]
+fn oko_after_crew_removes_artifact_from_a_face_down_elk() {
+    let mut state = plains();
+    let oculus = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let host = oculus_manifest(&mut state);
+    resolve_swift_crew_after_disenchant(&mut state, host, oculus);
+    assert!(engine::object_has_type(&state, host, CardType::Artifact));
+
+    oko_makes_elk(&mut state, host);
+    assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+    assert!(engine::object_has_type(&state, host, CardType::Creature));
+    assert!(!engine::object_has_type(&state, host, CardType::Land));
+    // Oko records the Elk type internally. Face-down subtype reporting is #1120.
+    assert_eq!(
+        state.objects.get(host).v4.effective_subtype_ids,
+        vec![Subtype::Elk.stable_id()]
+    );
+    assert!(state.objects.get(host).v4.face_down_v1.is_some());
+}
+
+#[test]
+fn dress_down_removes_the_mana_ability_of_a_crewed_swift_host() {
+    let mut state = plains();
+    let host = put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    let pilot = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let swift = put(&mut state, P0, "Swift Reconfiguration", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, swift, &[Target::Object(host)]);
+    settled(&mut state);
+    crew_with(&mut state, host, 253, &[pilot]);
+    settled(&mut state);
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, mana_abilities, .. }
+            if mana_abilities.contains(&host)
+    ));
+
+    let dress = put(&mut state, P1, "Dress Down", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::U], 1);
+    act(&mut state, Action::Pass);
+    cast(&mut state, dress, &[]);
+    settled(&mut state);
+    assert_eq!(zone(&state, swift), Zone::Battlefield);
+    assert!(engine::object_has_type(&state, host, CardType::Creature));
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, mana_abilities, .. }
+            if !mana_abilities.contains(&host)
+    ));
+}
+
+#[test]
+fn later_oko_removes_screams_artifact_and_toy_from_a_crewed_manifest() {
+    let mut state = plains();
+    let pilot = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let host = oculus_manifest(&mut state);
+    resolve_swift_crew_after_disenchant(&mut state, host, pilot);
+    let scream = enchant_with_scream(&mut state, host);
+    assert!(engine::has_effective_subtype(&state, host, Subtype::Toy));
+
+    oko_makes_elk(&mut state, host);
+    let assert_elk_types = |state: &GameState| {
+        assert_eq!(zone(state, scream), Zone::Battlefield);
+        assert!(engine::object_has_type(state, host, CardType::Creature));
+        assert!(!engine::object_has_type(state, host, CardType::Artifact));
+        assert!(!engine::has_effective_subtype(state, host, Subtype::Toy));
+        assert_eq!(
+            state.objects.get(host).v4.effective_subtype_ids,
+            vec![Subtype::Elk.stable_id()]
+        );
+    };
+    assert_elk_types(&state);
+    pass_to_player_main1(&mut state, P1);
+    assert!(state.objects.get(host).v4.crew_timestamp.is_none());
+    assert_elk_types(&state);
+    let restored =
+        serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_elk_types(&restored);
+}
+
+#[test]
+fn coating_before_and_after_oko_orders_artifact_on_a_crewed_manifest() {
+    for coating_after_oko in [false, true] {
+        let mut state = plains();
+        let pilot = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+        let host = oculus_manifest(&mut state);
+        resolve_swift_crew_after_disenchant(&mut state, host, pilot);
+        enchant_with_scream(&mut state, host);
+        let coating = put(&mut state, P0, "Liquimetal Coating", Zone::Battlefield);
+        if !coating_after_oko {
+            activate(&mut state, coating, 0, &[Target::Object(host)]);
+            settled(&mut state);
+        }
+        oko_makes_elk(&mut state, host);
+        assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+        if coating_after_oko {
+            activate(&mut state, coating, 0, &[Target::Object(host)]);
+            settled(&mut state);
+        }
+
+        let mut restored =
+            serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(
+            engine::object_has_type(&restored, host, CardType::Artifact),
+            coating_after_oko
+        );
+        assert!(!engine::has_effective_subtype(
+            &restored,
+            host,
+            Subtype::Toy
+        ));
+        let disenchant = put(&mut restored, P0, "Disenchant", Zone::Hand);
+        pool(&mut restored, P0, &[ManaColor::W], 1);
+        assert_eq!(
+            cast_targets(&restored, disenchant).contains(&Target::Object(host)),
+            coating_after_oko
+        );
+        state.objects.get_mut(host).v4.liquimetal_coating_timestamp =
+            Some(state.engine.next_effect_timestamp);
+        let error =
+            serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("invalid Liquimetal Coating timestamp"));
+    }
+}
+
+fn animated_bladewheel_chariot() -> (GameState, ObjectId) {
+    let mut state = plains();
+    let chariot = put(&mut state, P0, "Spring-Loaded Sawblades", Zone::Battlefield);
+    let material = put(&mut state, P0, "Smuggler's Copter", Zone::Battlefield);
+    pool(&mut state, P0, &[ManaColor::W], 3);
+    activate(&mut state, chariot, 0, &[]);
+    settle_choosing(&mut state, material);
+    assert_eq!(zone(&state, material), Zone::Exile);
+    assert_eq!(state.objects.get(chariot).v4.face_index, 1);
+    assert!(!engine::object_has_type(
+        &state,
+        chariot,
+        CardType::Creature
+    ));
+
+    let first = put(&mut state, P0, "Smuggler's Copter", Zone::Battlefield);
+    let second = put(&mut state, P0, "Smuggler's Copter", Zone::Battlefield);
+    assert!(
+        !activatable(&mut state, chariot, 1),
+        "no creature can pay Crew 1"
+    );
+    activate(&mut state, chariot, 2, &[]);
+    settled(&mut state);
+    assert!(state.objects.get(first).tapped);
+    assert!(state.objects.get(second).tapped);
+    assert!(engine::object_has_type(&state, chariot, CardType::Artifact));
+    assert!(engine::object_has_type(&state, chariot, CardType::Creature));
+    (state, chariot)
+}
+
+#[test]
+fn dress_down_suppresses_crew_on_chariot_animated_by_artifacts() {
+    let (mut state, chariot) = animated_bladewheel_chariot();
+    put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    assert!(activatable(&mut state, chariot, 1));
+    let dress = put(&mut state, P1, "Dress Down", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::U], 1);
+    act(&mut state, Action::Pass);
+    cast(&mut state, dress, &[]);
+    settled(&mut state);
+    assert!(engine::object_has_type(&state, chariot, CardType::Creature));
+    assert!(!activatable(&mut state, chariot, 1));
+}
+
+#[test]
+fn dress_down_still_suppresses_shadowspear_after_cleanup_on_an_animated_chariot() {
+    let (mut state, chariot) = animated_bladewheel_chariot();
+    let scream = enchant_with_scream(&mut state, chariot);
+    let spear = put(&mut state, P0, "Shadowspear", Zone::Battlefield);
+    let equip = u8::try_from(def("Shadowspear").activated_abilities.len() - 1).unwrap();
+    pool(&mut state, P0, &[], 2);
+    activate(&mut state, spear, equip, &[Target::Object(chariot)]);
+    settled(&mut state);
+    assert!(keyword(&state, chariot, Keywords::TRAMPLE));
+    assert!(keyword(&state, chariot, Keywords::LIFELINK));
+
+    pass_until(&mut state, |s| s.step == Step::End);
+    let dress = put(&mut state, P1, "Dress Down", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::U], 1);
+    act(&mut state, Action::Pass);
+    cast(&mut state, dress, &[]);
+    settled(&mut state);
+    assert!(!keyword(&state, chariot, Keywords::TRAMPLE));
+    assert!(!keyword(&state, chariot, Keywords::LIFELINK));
+
+    pass_to_player_main1(&mut state, P1);
+    assert_eq!(zone(&state, scream), Zone::Battlefield);
+    assert_eq!(zone(&state, dress), Zone::Battlefield);
+    assert!(state.objects.get(chariot).v4.crew_timestamp.is_none());
+    assert!(engine::object_has_type(&state, chariot, CardType::Creature));
+    assert!(!keyword(&state, chariot, Keywords::TRAMPLE));
+    assert!(!keyword(&state, chariot, Keywords::LIFELINK));
+}
+
+#[test]
+fn bladewheel_chariot_animation_yields_to_oko_in_sacrifice_history() {
+    use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
+
+    let (mut state, chariot) = animated_bladewheel_chariot();
+    enchant_with_scream(&mut state, chariot);
+    assert!(engine::has_effective_subtype(&state, chariot, Subtype::Toy));
+    oko_makes_elk(&mut state, chariot);
+    assert!(!engine::object_has_type(
+        &state,
+        chariot,
+        CardType::Artifact
+    ));
+    assert!(engine::object_has_type(&state, chariot, CardType::Creature));
+    assert_eq!(
+        engine::effective_subtype_ids(&state, chariot),
+        vec![Subtype::Elk.stable_id()]
+    );
+    event::propose_and_commit_sacrifice_batch(
+        &mut state,
+        chariot,
+        vec![ProposedEvent::zone_change(chariot, Zone::Graveyard)],
+    );
+    assert_eq!(zone(&state, chariot), Zone::Graveyard);
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::Sacrificed { object, effective_subtype_ids_before, .. }
+            if *object == chariot && effective_subtype_ids_before.as_slice() == [Subtype::Elk.stable_id()]
+    )));
+}
+
+#[test]
+fn face_down_oko_sacrifice_keeps_main_history_without_crew() {
+    use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
+
+    for scream in [false, true] {
+        let mut state = plains();
+        put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+        let host = oculus_manifest(&mut state);
+        if scream {
+            enchant_with_scream(&mut state, host);
+        }
+        oko_makes_elk(&mut state, host);
+        assert!(state.objects.get(host).v4.face_down_v1.is_some());
+        assert_eq!(
+            engine::object_has_type(&state, host, CardType::Artifact),
+            scream
+        );
+        event::propose_and_commit_sacrifice_batch(
+            &mut state,
+            host,
+            vec![ProposedEvent::zone_change(host, Zone::Graveyard)],
+        );
+        assert_eq!(zone(&state, host), Zone::Graveyard);
+        let record = state.engine.event_history.iter()
+            .find(|event| matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == host))
+            .expect("recorded the sacrifice");
+        let main_record = CommittedEvent::Sacrificed {
+            object: host,
+            controller_before: P0,
+            effective_subtype_ids_before: if scream {
+                vec![Subtype::Toy.stable_id()]
+            } else {
+                Vec::new()
+            },
+        };
+        assert_eq!(
+            serde_json::to_vec(record).unwrap(),
+            serde_json::to_vec(&main_record).unwrap()
+        );
+    }
+}
+
+fn crewed_copter_state() -> (GameState, ObjectId) {
+    let mut state = plains();
+    let copter = put(&mut state, P0, "Smuggler's Copter", Zone::Battlefield);
+    let elf = put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    crew_with(&mut state, copter, 0, &[elf]);
+    settled(&mut state);
+    (state, copter)
+}
+
+fn main_era_swift_crew_state() -> (GameState, ObjectId) {
+    let mut state = plains();
+    let host = put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    let pilot = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let swift = put(&mut state, P0, "Swift Reconfiguration", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::W], 0);
+    cast(&mut state, swift, &[Target::Object(host)]);
+    settled(&mut state);
+    crew_with(&mut state, host, 253, &[pilot]);
+    settled(&mut state);
+
+    // Main stored the timestamp in C9b while Swift was attached.
+    let object = state.objects.get_mut(host);
+    let timestamp = object.v4.crew_timestamp.take().unwrap();
+    object.v4.crew_animation_resolved = false;
+    let link = mtg_kernel::state::ObjectLinkV4 {
+        object: host,
+        zone_change_count: object.zone_change_count,
+    };
+    state
+        .eternal_v1
+        .get_or_insert_with(Default::default)
+        .c9b
+        .crewed_after_reconfig
+        .push((link, timestamp));
+    (state, host)
+}
+
+#[test]
+fn restore_uses_main_era_swift_timestamp_and_keeps_scream_order_through_phased_cleanup() {
+    let (state, host) = main_era_swift_crew_state();
+    let saved = serde_json::to_vec(&state).unwrap();
+    let mut restored = serde_json::from_slice::<GameState>(&saved).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), saved);
+    assert!(engine::object_has_type(&restored, host, CardType::Creature));
+    assert!(engine::object_has_type(&restored, host, CardType::Artifact));
+
+    let scream = enchant_with_scream(&mut restored, host);
+    oko_makes_elk(&mut restored, host);
+    let gates = put(&mut restored, P0, "Talon Gates of Madara", Zone::Hand);
+    pool(&mut restored, P0, &[], 4);
+    activate(&mut restored, gates, 0, &[]);
+    settle_choosing(&mut restored, host);
+    assert!(mtg_kernel::state::object_is_phased_out(&restored, host));
+    assert!(mtg_kernel::state::object_is_phased_out(&restored, scream));
+    pass_to_player_main1(&mut restored, P1);
+    assert!(mtg_kernel::state::object_is_phased_out(&restored, host));
+    pass_to_player_main1(&mut restored, P0);
+    assert!(restored
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c9b
+        .crewed_after_reconfig
+        .is_empty());
+    assert_eq!(zone(&restored, scream), Zone::Battlefield);
+    assert_eq!(zone(&restored, host), Zone::Battlefield);
+    assert!(!engine::object_has_type(
+        &restored,
+        host,
+        CardType::Artifact
+    ));
+    assert!(!engine::has_effective_subtype(
+        &restored,
+        host,
+        Subtype::Toy
+    ));
+}
+
+#[test]
+fn restore_accepts_current_and_legacy_crew_timestamps_while_phased_out() {
+    for (mut state, host) in [crewed_copter_state(), main_era_swift_crew_state()] {
+        let charm = put(&mut state, P0, "Vision Charm", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U], 0);
+        cast_mode(&mut state, charm, 2, &[Target::Object(host)]);
+        settled(&mut state);
+        assert!(mtg_kernel::state::object_is_phased_out(&state, host));
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let restored = serde_json::from_slice::<GameState>(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+        assert!(mtg_kernel::state::object_is_phased_out(&restored, host));
+
+        state
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .e5a
+            .phased_out
+            .retain(|record| record.object.object != host);
+        let error =
+            serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("requires a live crewed battlefield incarnation"));
+    }
+}
+
+#[test]
+fn restore_rejects_a_legacy_crew_timestamp_on_a_stale_incarnation() {
+    let (mut state, _) = main_era_swift_crew_state();
+    state.eternal_v1.as_mut().unwrap().c9b.crewed_after_reconfig[0]
+        .0
+        .zone_change_count += 1;
+    let error =
+        serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("requires a live crewed battlefield incarnation"));
+}
+
+#[test]
+fn restore_rejects_a_legacy_crew_timestamp_at_or_after_the_effect_clock() {
+    let (mut state, _) = main_era_swift_crew_state();
+    for timestamp in [state.engine.next_effect_timestamp, u64::MAX] {
+        state.eternal_v1.as_mut().unwrap().c9b.crewed_after_reconfig[0].1 = timestamp;
+        let error =
+            serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Crew timestamp must be below next_effect_timestamp"));
+    }
+}
+
+#[test]
+fn restore_rejects_crew_timestamp_on_an_uncrewed_incarnation() {
+    let (mut state, copter) = crewed_copter_state();
+    state.objects.get_mut(copter).zone_change_count += 1;
+    let error =
+        serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("requires a live crewed battlefield incarnation"));
+}
+
+#[test]
+fn restore_rejects_crew_timestamp_at_or_after_the_effect_clock() {
+    let (mut state, copter) = crewed_copter_state();
+    let next = state.engine.next_effect_timestamp;
+    for timestamp in [next, next + 1] {
+        state.objects.get_mut(copter).v4.crew_timestamp = Some(timestamp);
+        let error =
+            serde_json::from_slice::<GameState>(&serde_json::to_vec(&state).unwrap()).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Crew timestamp must be below next_effect_timestamp"));
+    }
+}
+
+#[test]
+fn restore_accepts_main_era_crew_without_a_timestamp() {
+    let (mut state, copter) = crewed_copter_state();
+    let current = serde_json::to_vec(&state).unwrap();
+    let restored = serde_json::from_slice::<GameState>(&current).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), current);
+    // Main recorded the incarnation but did not advance the clock for this Crew.
+    state.objects.get_mut(copter).v4.crew_animation_resolved = false;
+    state.engine.next_effect_timestamp = state
+        .objects
+        .get_mut(copter)
+        .v4
+        .crew_timestamp
+        .take()
+        .unwrap();
+    let main_era = serde_json::to_vec(&state).unwrap();
+    let restored = serde_json::from_slice::<GameState>(&main_era).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), main_era);
+    assert!(engine::object_has_type(
+        &restored,
+        copter,
+        CardType::Artifact
+    ));
+    assert!(engine::object_has_type(
+        &restored,
+        copter,
+        CardType::Creature
+    ));
+}
+
+#[test]
+fn crew_after_oko_adds_artifact_to_an_elk() {
+    let mut state = plains();
+    let host = put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    let oculus = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    oko_makes_elk(&mut state, host);
+
+    resolve_swift_crew_after_disenchant(&mut state, host, oculus);
+    assert!(engine::object_has_type(&state, host, CardType::Artifact));
+    assert!(engine::object_has_type(&state, host, CardType::Creature));
+    assert_eq!(
+        engine::effective_subtype_ids(&state, host),
+        vec![Subtype::Elk.stable_id()]
+    );
+
+    pass_to_player_main1(&mut state, P1);
+    assert!(!engine::object_has_type(&state, host, CardType::Artifact));
+    assert!(engine::has_effective_subtype(&state, host, Subtype::Elk));
+}
+
+#[test]
+fn crew_after_kaitos_creature_effect_adds_artifact() {
+    let mut state = plains();
+    let oculus = put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    let kaito = put(&mut state, P0, "Kaito, Bane of Nightmares", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U, ManaColor::B], 2);
+    cast(&mut state, kaito, &[]);
+    settled(&mut state);
+    assert!(engine::object_has_type(&state, kaito, CardType::Creature));
+    assert!(!engine::object_has_type(&state, kaito, CardType::Artifact));
+
+    resolve_swift_crew_after_disenchant(&mut state, kaito, oculus);
+    assert!(engine::object_has_type(&state, kaito, CardType::Artifact));
+    assert!(engine::object_has_type(&state, kaito, CardType::Creature));
+    assert!(!engine::object_has_type(
+        &state,
+        kaito,
+        CardType::Planeswalker
+    ));
+
+    pass_to_player_main1(&mut state, P1);
+    assert!(!engine::object_has_type(&state, kaito, CardType::Artifact));
+    assert!(engine::object_has_type(
+        &state,
+        kaito,
+        CardType::Planeswalker
+    ));
+}
+
+#[test]
+fn printed_vehicle_crew_keeps_artifact_through_cleanup() {
+    let mut state = plains();
+    let copter = put(&mut state, P0, "Smuggler's Copter", Zone::Battlefield);
+    let elf = put(&mut state, P0, "Elvish Mystic", Zone::Battlefield);
+    assert!(engine::object_has_type(&state, copter, CardType::Artifact));
+    assert!(!engine::object_has_type(&state, copter, CardType::Creature));
+
+    crew_with(&mut state, copter, 0, &[elf]);
+    settled(&mut state);
+    assert!(engine::object_has_type(&state, copter, CardType::Artifact));
+    assert!(engine::object_has_type(&state, copter, CardType::Creature));
+    assert!(engine::has_effective_subtype(
+        &state,
+        copter,
+        Subtype::Vehicle
+    ));
+
+    pass_to_player_main1(&mut state, P1);
+    assert!(engine::object_has_type(&state, copter, CardType::Artifact));
+    assert!(!engine::object_has_type(&state, copter, CardType::Creature));
+    assert!(engine::has_effective_subtype(
+        &state,
+        copter,
+        Subtype::Vehicle
+    ));
+}
+
 #[test]
 fn swift_reconfiguration_combat_removal_vehicle_timestamps_and_stony_silence() {
     // 1. Flashing Swift Reconfiguration onto an attacking creature removes it from combat!

@@ -1280,6 +1280,14 @@ fn run_artifact_until_eot(ctx: &ExecCtx, state: &mut GameState) {
         object: target,
         zone_change_count: state.objects.get(target).zone_change_count,
     };
+    if crate::standard_cards_v1::has_resolved_crew_animation(state, target) {
+        let timestamp = crate::engine::next_timestamp(state);
+        state
+            .objects
+            .get_mut(target)
+            .v4
+            .liquimetal_coating_timestamp = Some(timestamp);
+    }
     let now = turn_now(state);
     let s1b = s1b_state(state);
     s1b.artifact_until.retain(|(_, turn)| *turn == now);
@@ -1289,20 +1297,37 @@ fn run_artifact_until_eot(ctx: &ExecCtx, state: &mut GameState) {
 /// Liquimetal Coating: whether `object` is an artifact in addition to its
 /// other types this turn.
 pub(crate) fn artifact_added(state: &GameState, object: ObjectId) -> bool {
-    let Some(s1b) = read_state(state) else {
-        return false;
-    };
-    if s1b.artifact_until.is_empty() {
-        return false;
-    }
-    let now = turn_now(state);
     let Some(live) = state.objects.try_get(object) else {
         return false;
     };
     live.zone == Zone::Battlefield
-        && s1b.artifact_until.iter().any(|(host, turn)| {
-            host.object == object
-                && host.zone_change_count == live.zone_change_count
-                && *turn == now
+        && artifact_grant_recorded(
+            state,
+            ObjectLinkV4 {
+                object,
+                zone_change_count: live.zone_change_count,
+            },
+        )
+}
+
+pub(crate) fn artifact_grant_recorded(state: &GameState, link: ObjectLinkV4) -> bool {
+    read_state(state).is_some_and(|s1b| s1b.artifact_until.contains(&(link, turn_now(state))))
+}
+
+/// Coating before the first Crew animation is older than that animation.
+/// After an animation, compare newly recorded Coating effects with type setters.
+pub(crate) fn ordered_artifact_added(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .and_then(|live| live.v4.liquimetal_coating_timestamp)
+        .is_some_and(|timestamp| {
+            artifact_added(state, object)
+                && crate::continuous_characteristics_v1::type_setter_timestamp(
+                    state,
+                    object,
+                    CardType::Artifact,
+                )
+                .is_none_or(|setter| timestamp > setter)
         })
 }

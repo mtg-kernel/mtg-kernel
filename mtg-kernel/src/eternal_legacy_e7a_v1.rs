@@ -2926,27 +2926,35 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
     if live.zone != Zone::Battlefield {
         return None;
     }
-    let is_creature = match crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
-        state,
-        object,
-        CardType::Creature,
-    ) {
-        Some(answer) => answer,
-        None => {
-            CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
-                def.types_for_face(live.v4.face_index)
-                    .contains(&CardType::Creature)
-                    || (live.v4.animation_timestamp.is_some() && def.animation.is_some())
-            }) || crate::eternal_sideboard_s1m_v1::stationed(state, object)
-                || crate::eternal_sideboard_s1q_v1::animated(state, object)
-                || crate::eternal_cube_c9a_v1::is_earthbent(state, object)
-                || crate::eternal_cube_c9c_v1::nissa_animated_timestamp(state, object).is_some()
-        }
-    };
-    if !is_creature {
-        return None;
-    }
-    active_dress_down_timestamp(state, Some(object))
+    let dress_down = active_dress_down_timestamp(state, Some(object))?;
+    let is_creature =
+        crate::continuous_characteristics_v1::crew_adds_type(state, object, CardType::Creature)
+            || (crate::standard_cards_v1::has_resolved_crew_animation(state, object)
+                && crate::eternal_sideboard_s1e_v1::scream_type_timestamp(
+                    state,
+                    object,
+                    CardType::Creature,
+                )
+                .is_some())
+            || match crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
+                state,
+                object,
+                CardType::Creature,
+            ) {
+                Some(answer) => answer,
+                None => {
+                    CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
+                        def.types_for_face(live.v4.face_index)
+                            .contains(&CardType::Creature)
+                            || (live.v4.animation_timestamp.is_some() && def.animation.is_some())
+                    }) || crate::eternal_sideboard_s1m_v1::stationed(state, object)
+                        || crate::eternal_sideboard_s1q_v1::animated(state, object)
+                        || crate::eternal_cube_c9a_v1::is_earthbent(state, object)
+                        || crate::eternal_cube_c9c_v1::nissa_animated_timestamp(state, object)
+                            .is_some()
+                }
+            };
+    is_creature.then_some(dress_down)
 }
 
 /// Existing Dress Down effects also apply to a prospective creature entry

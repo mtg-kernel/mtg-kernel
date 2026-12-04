@@ -107,7 +107,7 @@ pub struct StandardStateV1 {
     /// valid when the copy starts or ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     copied_card_defs: Vec<(ObjectId, u32, u16)>,
-    /// Exact Vehicles currently affected by a resolved crew effect.
+    /// Exact battlefield incarnations currently affected by a resolved Crew effect.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     crewed_creatures: Vec<(ObjectId, u32)>,
     /// Physical creatures that paid crew this turn, even when they later untap.
@@ -2382,13 +2382,15 @@ pub(crate) fn execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameState) {
         StandardOpV1::TransformSource => transform_resolving_source(ctx, state),
         StandardOpV1::SourceBecomesArtifactCreatureUntilEndOfTurn => {
             if source_incarnation_live(ctx, state) {
-                let key = (ctx.source, state.objects.get(ctx.source).zone_change_count);
+                let timestamp = crate::engine::next_timestamp(state);
+                let source = state.objects.get_mut(ctx.source);
+                source.v4.crew_timestamp = Some(timestamp);
+                source.v4.crew_animation_resolved = true;
+                let key = (ctx.source, source.zone_change_count);
                 let standard = state.standard_v1.get_or_insert_with(Default::default);
                 if !standard.crewed_creatures.contains(&key) {
                     standard.crewed_creatures.push(key);
                 }
-                #[cfg(feature = "eternal-fixtures")]
-                crate::eternal_cube_c9b_v1::note_crewed(state, ctx.source);
             }
         }
         StandardOpV1::DamageEachTargetChosenX => {
@@ -6514,15 +6516,46 @@ pub(crate) fn record_crew(state: &mut GameState, vehicle: ObjectId, creatures: &
     }
 }
 pub(crate) fn is_crewed_creature(state: &GameState, object: ObjectId) -> bool {
-    state.objects.try_get(object).is_some_and(|live| {
-        live.zone == Zone::Battlefield
-            && state.standard_v1.as_ref().is_some_and(|standard| {
-                standard
-                    .crewed_creatures
-                    .contains(&(object, live.zone_change_count))
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        !standard.crewed_creatures.is_empty()
+            && state.objects.try_get(object).is_some_and(|live| {
+                live.zone == Zone::Battlefield
+                    && standard
+                        .crewed_creatures
+                        .contains(&(object, live.zone_change_count))
             })
     })
 }
+
+/// A Crew entry can remain on a phased-out incarnation until cleanup.
+pub(crate) fn has_crew_entry(state: &GameState, link: crate::state::ObjectLinkV4) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard
+            .crewed_creatures
+            .contains(&(link.object, link.zone_change_count))
+    })
+}
+
+pub(crate) fn has_resolved_crew_animation(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.v4.crew_animation_resolved)
+        || is_crewed_creature(state, object)
+}
+
+pub(crate) fn crew_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
+    if !is_crewed_creature(state, object) {
+        return None;
+    }
+    let timestamp = state.objects.get(object).v4.crew_timestamp;
+    #[cfg(feature = "eternal-fixtures")]
+    let timestamp =
+        timestamp.or_else(|| crate::eternal_cube_c9b_v1::legacy_crew_timestamp(state, object));
+    // Older saves without any recorded timestamp keep Crew below type setters.
+    Some(timestamp.unwrap_or_default())
+}
+
 pub(crate) fn source_type_crew_input(state: &GameState) -> Vec<(ObjectId, u32)> {
     state
         .standard_v1
@@ -6541,6 +6574,20 @@ pub fn crew_animation() -> EffectOp {
     EffectOp::StandardV1(StandardOpV1::SourceBecomesArtifactCreatureUntilEndOfTurn)
 }
 pub(crate) fn cleanup(state: &mut GameState) {
+    if let Some(standard) = state.standard_v1.as_ref() {
+        // Main-era saves can carry a live animation without the durable flag.
+        for &(id, generation) in &standard.crewed_creatures {
+            let link = crate::state::ObjectLinkV4 {
+                object: id,
+                zone_change_count: generation,
+            };
+            if crate::state::battlefield_incarnation_holds(state, link)
+                && !state.objects.get(id).v4.crew_animation_resolved
+            {
+                state.objects.get_mut(id).v4.crew_animation_resolved = true;
+            }
+        }
+    }
     if let Some(standard) = state.standard_v1.as_mut() {
         standard.crewed_creatures.clear();
         standard.graveyard_casts.clear();

@@ -331,6 +331,16 @@ pub struct ObjectStateV4 {
     /// (every animation lasts until end of turn) and by every zone change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation_timestamp: Option<u64>,
+    /// Latest Crew resolution for this incarnation, until cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crew_timestamp: Option<u64>,
+    /// This battlefield incarnation has resolved an animation through Crew's
+    /// effect path. The type-ordering scope survives expiry of the animation.
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub crew_animation_resolved: bool,
+    /// Liquimetal Coating's latest application to an animated incarnation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquimetal_coating_timestamp: Option<u64>,
     /// Latest layer-7b base setting until cleanup, kept on this incarnation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_base_pt_v1: Option<(i16, i16, u64)>,
@@ -431,6 +441,17 @@ impl Hash for ObjectStateV4 {
             "animation_timestamp/v1".hash(state);
             timestamp.hash(state);
         }
+        if let Some(timestamp) = self.crew_timestamp {
+            "crew_timestamp/v1".hash(state);
+            timestamp.hash(state);
+        }
+        if self.crew_animation_resolved {
+            "crew-animation-resolved/v1".hash(state);
+        }
+        if let Some(timestamp) = self.liquimetal_coating_timestamp {
+            "liquimetal-coating-timestamp/v1".hash(state);
+            timestamp.hash(state);
+        }
         if let Some(upgrade) = &self.creature_upgrade {
             "creature_upgrade/v1".hash(state);
             upgrade.hash(state);
@@ -517,6 +538,9 @@ impl ObjectStateV4 {
             time_counters_v1: 0,
             enduring_enchantment_v1: false,
             animation_timestamp: None,
+            crew_timestamp: None,
+            crew_animation_resolved: false,
+            liquimetal_coating_timestamp: None,
             temporary_base_pt_v1: None,
             creature_upgrade: None,
             skrelv_grants_v1: None,
@@ -2581,17 +2605,25 @@ impl PartialEq for ObservationJournalV1 {
 
 impl Eq for ObservationJournalV1 {}
 
-/// `Hash` is manual (see the `impl Hash for GameState` block below this
-/// struct): it must reproduce the exact pre-existing field-hash sequence for
-/// a legacy P0-first state, the same discipline `starting_player`'s serde
-/// attributes above already apply to JSON. A plain `#[derive(Hash)]` would
-/// unconditionally fold the new `starting_player` field into every hash,
-/// changing `state_hash()`'s output for every existing P0-first state, which
-/// `legacy_randomization_bytes_are_sealed` below (a sealed golden byte/hash
-/// artifact predating this field) catches immediately.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GameState {
+// Keep the serialization and validated deserialization layouts in one place.
+macro_rules! game_state_fields {
+    ($($fields:tt)*) => {
+        /// `Hash` is manual so a legacy P0-first state's field-hash sequence
+        /// remains identical to its representation before `starting_player`.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+        pub struct GameState {
+            $($fields)*
+        }
+
+        #[derive(Deserialize)]
+        #[serde(remote = "GameState", rename = "GameState", deny_unknown_fields)]
+        struct GameStateWire {
+            $($fields)*
+        }
+    };
+}
+
+game_state_fields! {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_turn_v1: Option<crate::extra_turn_v1::ExtraTurnStateV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2944,6 +2976,64 @@ impl GameState {
             return Err("negative source soul count".into());
         }
         Ok(count)
+    }
+}
+
+impl<'de> Deserialize<'de> for GameState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let state = GameStateWire::deserialize(deserializer)?;
+        let live_incarnation = |link: ObjectLinkV4| {
+            battlefield_incarnation_holds(&state, link) && {
+                let object = state.objects.get(link.object);
+                object.zone == Zone::Command
+                    || state
+                        .players
+                        .get(object.controller.index())
+                        .is_some_and(|player| player.battlefield.contains(&link.object))
+            }
+        };
+        let validate_crew_timestamp = |link: ObjectLinkV4,
+                                       timestamp: u64|
+         -> Result<(), D::Error> {
+            if !live_incarnation(link) || !crate::standard_cards_v1::has_crew_entry(&state, link) {
+                return Err(serde::de::Error::custom(
+                    "Crew timestamp requires a live crewed battlefield incarnation",
+                ));
+            }
+            if timestamp >= state.engine.next_effect_timestamp {
+                return Err(serde::de::Error::custom(
+                    "Crew timestamp must be below next_effect_timestamp",
+                ));
+            }
+            Ok(())
+        };
+        for (id, object) in state.objects.iter() {
+            let link = ObjectLinkV4 {
+                object: id,
+                zone_change_count: object.zone_change_count,
+            };
+            if let Some(timestamp) = object.v4.crew_timestamp {
+                validate_crew_timestamp(link, timestamp)?;
+            }
+            if let Some(timestamp) = object.v4.liquimetal_coating_timestamp {
+                if timestamp >= state.engine.next_effect_timestamp
+                    || !live_incarnation(link)
+                    || !(object.v4.crew_animation_resolved
+                        || crate::standard_cards_v1::has_crew_entry(&state, link))
+                    || !crate::eternal_sideboard_s1b_v1::artifact_grant_recorded(&state, link)
+                {
+                    return Err(serde::de::Error::custom(
+                        "invalid Liquimetal Coating timestamp",
+                    ));
+                }
+            }
+        }
+        if let Some(eternal) = &state.eternal_v1 {
+            for &(link, timestamp) in &eternal.c9b.crewed_after_reconfig {
+                validate_crew_timestamp(link, timestamp)?;
+            }
+        }
+        Ok(state)
     }
 }
 

@@ -418,9 +418,24 @@ pub(crate) fn adds_artifact_creature(state: &GameState, object: ObjectId) -> boo
     cfg!(feature = "eternal-fixtures") && scream_timestamp(state, object).is_some()
 }
 
+/// Scream's type contribution must survive later Layer 4 setters on a host
+/// that resolved a Crew animation, including after that animation expires.
+pub(crate) fn scream_type_timestamp(
+    state: &GameState,
+    host: ObjectId,
+    card_type: CardType,
+) -> Option<u64> {
+    scream_timestamp(state, host).filter(|&scream| {
+        !crate::standard_cards_v1::has_resolved_crew_animation(state, host)
+            || crate::continuous_characteristics_v1::type_setter_timestamp(state, host, card_type)
+                .is_none_or(|setter| scream > setter)
+    })
+}
+
 /// The Toy creature type Unable to Scream adds with those types.
 pub(crate) fn is_toy(state: &GameState, object: ObjectId) -> bool {
-    adds_artifact_creature(state, object)
+    cfg!(feature = "eternal-fixtures")
+        && scream_type_timestamp(state, object, CardType::Creature).is_some()
 }
 
 /// Unable to Scream: "As long as enchanted creature is face down, it can't

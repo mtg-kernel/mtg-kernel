@@ -1,6 +1,6 @@
 //! Exact attachments and timestamp ordering for creature-Aura overrides.
 
-use crate::card_def::{AttachmentDef, CreatureCharacteristicsOverrideDef, CARD_DEFS};
+use crate::card_def::{AttachmentDef, CardType, CreatureCharacteristicsOverrideDef, CARD_DEFS};
 use crate::ids::ObjectId;
 use crate::state::{GameState, ObjectLinkV4, Zone};
 
@@ -196,6 +196,46 @@ pub(crate) fn land_type_timestamp(state: &GameState, host: ObjectId) -> Option<u
     creature_override(state, host)
         .is_none_or(|(_, other)| timestamp > other)
         .then_some(timestamp)
+}
+
+/// Crew adds Artifact and Creature to the types left by earlier Layer 4
+/// effects. A later type setter still applies in the effective-type query.
+pub(crate) fn crew_adds_type(state: &GameState, host: ObjectId, card_type: CardType) -> bool {
+    if !matches!(card_type, CardType::Creature | CardType::Artifact) {
+        return false;
+    }
+    let Some(crew) = crate::standard_cards_v1::crew_timestamp(state, host) else {
+        return false;
+    };
+    type_setter_timestamp(state, host, card_type).is_none_or(|setter| crew > setter)
+}
+
+pub(crate) fn type_setter_timestamp(
+    state: &GameState,
+    host: ObjectId,
+    card_type: CardType,
+) -> Option<u64> {
+    let live = state.objects.try_get(host)?;
+    let intrinsic_setter = crate::standard_cards_v1::kaito_is_creature(state, host)
+        || (cfg!(feature = "standard-magezero-fixtures")
+            && (live.v4.enduring_enchantment_v1
+                || (card_type == CardType::Creature && live.v4.time_counters_v1 > 0)));
+    #[cfg(feature = "eternal-fixtures")]
+    let intrinsic_setter = intrinsic_setter
+        || crate::eternal_legacy_e8a_v1::statics::has_type_override(state, host, card_type)
+            == Some(false);
+
+    let setters = crate::eternal_sideboard_s1f_v1::type_settings(state, host)
+        .chain(intrinsic_setter.then_some(live.v4.layer_timestamp.unwrap_or_default()));
+    #[cfg(feature = "eternal-fixtures")]
+    let setters = setters
+        .chain(crate::eternal_cube_c9b_v1::swift_reconfiguration_timestamp(
+            state, host,
+        ))
+        .chain(crate::eternal_premodern_p3f_v1::skirge_timestamp(
+            state, host,
+        ));
+    setters.max()
 }
 
 pub(crate) fn land_colorless(state: &GameState, host: ObjectId) -> bool {
