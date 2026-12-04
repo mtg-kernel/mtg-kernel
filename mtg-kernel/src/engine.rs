@@ -52238,7 +52238,10 @@ mod t17_r14_cx11_tests;
 #[path = "engine/t17_r15_a1_tests.rs"]
 mod t17_r15_a1_tests;
 
-#[cfg(all(test, feature = "eternal-fixtures"))]
+#[cfg(all(
+    test,
+    any(feature = "eternal-fixtures", feature = "limited-fdn-fixtures")
+))]
 #[path = "engine/t17_r15_a2_tests.rs"]
 mod t17_r15_a2_tests;
 
@@ -52246,11 +52249,17 @@ mod t17_r15_a2_tests;
 #[path = "engine/t17_r15_c1_tests.rs"]
 mod t17_r15_c1_tests;
 
-#[cfg(all(test, feature = "eternal-fixtures"))]
+#[cfg(all(
+    test,
+    any(feature = "eternal-fixtures", feature = "limited-fdn-fixtures")
+))]
 #[path = "engine/t17_r15_b_tests.rs"]
 mod t17_r15_b_tests;
 
-#[cfg(all(test, feature = "eternal-fixtures"))]
+#[cfg(all(
+    test,
+    any(feature = "eternal-fixtures", feature = "limited-fdn-fixtures")
+))]
 #[path = "engine/t17_r15_c2_tests.rs"]
 mod t17_r15_c2_tests;
 
