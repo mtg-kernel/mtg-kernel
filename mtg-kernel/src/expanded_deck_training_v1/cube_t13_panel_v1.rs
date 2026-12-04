@@ -103,6 +103,15 @@ pub fn play_part_v1(
         ArmV1::InitialWeights => CollectionSamplerV1::Legacy,
         ArmV1::Uniform => CollectionSamplerV1::EncoderCheckedUniformV1,
     };
+    // B21's opt-in recorded states (`flat_policy_v6::recorder_v1`): with the
+    // directory set, every decision FlatV9 encodes is recorded, one record
+    // per episode, labeled by arm, key and episode id.
+    let record_dir = std::env::var_os(crate::flat_policy_v6::recorder_v1::RECORD_DIR_ENV_V1)
+        .map(std::path::PathBuf::from);
+    let arm = match part.arm {
+        ArmV1::InitialWeights => "initial-weights",
+        ArmV1::Uniform => "uniform",
+    };
     sampler.apply_to_learner_v1(&mut policy)?;
     let learner = ExpandedSeatBehaviorV1 {
         source: part.source,
@@ -117,6 +126,13 @@ pub fn play_part_v1(
                 &mut journal,
                 &json!({"event": "start", "key": key, "id": episode.id}),
             )?;
+            if let Some(dir) = &record_dir {
+                crate::flat_policy_v6::recorder_v1::begin_episode_v1(
+                    dir,
+                    &format!("{arm}-{key:05}-{}", episode.id),
+                    crate::flat_policy_v6::recorder_v1::SESSION_T13_V1,
+                )?;
+            }
             let played = collect_episode_hooked_with_options_v1(
                 &mut policy,
                 &learner,
@@ -145,7 +161,19 @@ pub fn play_part_v1(
                 "status": status, "outcome": outcome, "decisions": decisions,
             });
             record_uniform_counts(&mut row, policy.uniform_selection_counts_v1().transpose());
+            let recorded = record_dir.as_ref().map(|_| {
+                let status = row["status"].as_str().unwrap_or("unknown").to_owned();
+                crate::flat_policy_v6::recorder_v1::end_episode_v1(&status)
+            });
+            match &recorded {
+                Some(Ok(visits)) => row["b21_record"] = json!({"visits": visits}),
+                Some(Err(error)) => row["b21_record"] = json!({"error": error}),
+                None => {}
+            }
             write_row(&mut journal, &row)?;
+            if let Some(Err(error)) = recorded {
+                return Err(format!("T13 key {key}: B21 record: {error}"));
+            }
             if let Some(status @ ("encoder_refusal" | "technical_stop")) = row["status"].as_str() {
                 return Err(format!("T13 key {key}: {status}"));
             }

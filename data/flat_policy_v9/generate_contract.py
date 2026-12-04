@@ -53,6 +53,17 @@ def generate() -> None:
                               "controller, zone and live public position, never arena ids or counters",
                 "action": "existing Cube activate_ability identity with host/source, donor/card and ordinal",
             },
+            "action_coverage": {
+                "design": "FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md, sha256 "
+                          "42fc0b441ce9864e3568d6ff3dcd447bf5512918075320f139ed8a44806d7bd1",
+                "families": features.ACTION_COVERAGE_CONTRACT["families"],
+                "relaxed": features.ACTION_COVERAGE_CONTRACT["relaxed"],
+                "extension": features.ACTION_COVERAGE_CONTRACT["extension"],
+                "addition_order": features.ACTION_COVERAGE_ENCODING["addition_order"],
+                "public_tie_rules": features.ACTION_COVERAGE_CONTRACT["public_tie_rules"],
+                "issuer_evidence": features.ACTION_COVERAGE_CONTRACT["issuer_evidence"],
+                "widths": "unchanged; no parameter tensor added",
+            },
         },
         "design": "collab LANES/lead/reviews/cube-briefs-20261122/m2-design-hp/M2-DESIGN.md section 2d; "
                   "LANES/cube-m2-20261127/DECISIONS-1.md T6 with RULING-DECISIONS-1.md",

@@ -788,6 +788,10 @@ jobs:
           # the test build and the small targets.
           cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures -- -D warnings
+          # The FlatV9 exports the parity step below reads, written by tests
+          # these filters run (flat_policy_v6::).
+          export MTG_KERNEL_FLAT_V9_PARITY_OUT="$PWD/flat-v9-parity.json"
+          export MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT="$PWD/flat-v9-cube-coverage.json"
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures card_def:: issue567_ has_a_fixed_seat_human_prompt full_text_v1::tests:: graveyard_order_v1::tests:: premodern_ordered_public_v1:: eternal_actor_ eternal_cost_choice_v1:: two_forty_card_cube_decks cube_draft_build_v1:: flat_policy_v6:: flat_v9_history_v1:: native_flat_tensorizer_v9:: rl::cube_flat_observation_tests:: flat_v9_portable_arm_e_checkpoint_roundtrips fresh_flat_v9_portable_genesis_restores_with_zero_adam_state
 
       - name: Check FlatV9 Cube Rust to Python parity
@@ -799,7 +803,17 @@ jobs:
           export MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT="$PWD/flat-v9-cube-parity.json"
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures flat_v9_reads_cube_shroud_and_the_extra_turn_schedule
           test -s "$MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT"
-          PYTHONPATH=python:python/tests uv run --no-sync python -m unittest -v test_features_v12.RustParityTests.test_cube_rust_cases_match_bit_for_bit
+          export MTG_KERNEL_FLAT_V9_PARITY_OUT="$PWD/flat-v9-parity.json"
+          export MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT="$PWD/flat-v9-cube-coverage.json"
+          test -s "$MTG_KERNEL_FLAT_V9_PARITY_OUT"
+          test -s "$MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT"
+          # Every export is set, so a test that needs one fails instead of
+          # skipping (python/tests/flat_v9_exports.py).
+          export MTG_KERNEL_FLAT_V9_REQUIRE_EXPORTS=1
+          PYTHONPATH=python:python/tests uv run --no-sync python -m unittest -v \
+            test_features_v12.RustParityTests test_features_v12_action_coverage test_features_v12_validator_copy \
+            test_features_v13.SuccessorTests.test_staged_hidden_sources_above_a_stack_target_match_native_and_v12 \
+            test_features_v13.SuccessorTests.test_staged_granted_face_down_source_matches_native_and_v12
 
       # The library tests and all other targets are disjoint, so the two
       # halves of the workspace suite run as parallel jobs: this group runs
@@ -1386,6 +1400,23 @@ jobs:
       - name: Check Limited rules-vector trigger context and event classes
         if: matrix.group == 'limited'
         run: cargo test --release --locked -p mtg-kernel --features limited-fdn-fixtures --lib rules_vector_v1::tests
+
+      # The staged trigger order's raw production decisions (256 and 255
+      # remaining occurrences, hidden and known library sources, nonempty
+      # prefixes): the Limited producer writes them, and V13 must equal them
+      # bit for bit, with the export required.
+      - name: Check staged trigger order Rust to Python parity
+        if: matrix.group == 'limited' && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          export MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT="$PWD/staged-trigger-parity.json"
+          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures rl_session::trigger_order_next_v1::tests::the_native_scorer_accepts_a_group_of_256_occurrences
+          test -s "$MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT"
+          python -m pip install --disable-pip-version-check uv==0.11.29
+          uv sync --locked --extra test
+          export MTG_KERNEL_FLAT_V9_REQUIRE_EXPORTS=1
+          PYTHONPATH=python:python/tests uv run --no-sync python -m unittest -v \
+            test_features_v13.SuccessorTests.test_raw_production_flat_v9_staged_decisions_match_native_bit_for_bit
 
       # The V1-V4 and V6-V8 protocol checks share one job (limited-protocols):
       # as seven jobs they ran 2 to 5 minutes each, about half of it setup and

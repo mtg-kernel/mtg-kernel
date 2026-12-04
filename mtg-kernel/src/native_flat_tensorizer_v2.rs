@@ -144,16 +144,23 @@ pub(crate) struct ActionRowsV3 {
     /// reference and its local index as `number`. FlatV9 owns explicit
     /// columns for these.
     pub(crate) cube_v1: bool,
+    /// A CubeV1 decision encoded in the FlatV9 action-coverage scope
+    /// (`FlatScoringExtensionsV4::cube_flat_action_v9`, design v8 B2): the
+    /// legend keep-one row (B11) and the stack-item target row (B18). Every
+    /// other contract keeps refusing them.
+    pub(crate) cube_v9: bool,
 }
 
 impl ActionRowsV3 {
     pub(crate) const FROZEN_V1: Self = Self {
         chosen_creature_cost: false,
         cube_v1: false,
+        cube_v9: false,
     };
     pub(crate) const SUCCESSOR_V3: Self = Self {
         chosen_creature_cost: true,
         cube_v1: false,
+        cube_v9: false,
     };
 }
 const OPTIONAL_COST_CHOICES_V1: [&str; 3] = ["Decline", "Discard", "SacrificeLand"];
@@ -1841,6 +1848,7 @@ pub(crate) fn fill_native_flat_decision_tensors_v4(
         &mut scratch,
         ActionRowsV3 {
             cube_v1: view.extensions().cube_flat_action_v1,
+            cube_v9: view.extensions().cube_flat_action_v9,
             ..ActionRowsV3::SUCCESSOR_V3
         },
         None,
@@ -1891,7 +1899,7 @@ pub(crate) fn fill_native_flat_decision_tensors_v3_with_scratch(
         |projection, edges| append_extension_edges_v3(view, projection, edges),
         |output| streaming_v3::write_extensions_v3(view, output),
         None,
-        false,
+        ActionRowsV3::SUCCESSOR_V3,
     )
 }
 
@@ -1940,6 +1948,18 @@ pub(crate) fn object_node_to_raw_v9(
     view: crate::flat_policy_v4::FlatScoringDecisionViewV4<'_>,
 ) -> Result<Vec<usize>, NativeFlatTensorErrorV2> {
     Ok(build_object_projection_v4(view)?.node_to_raw)
+}
+
+/// FlatV9 (`native_flat_tensorizer_v9.rs`): one edge row in the existing
+/// 41-wide layout (`edge_row_v2`), for the FlatV9 action-coverage edges.
+pub(crate) fn edge_row_v9(
+    role: FlatRelationRoleV2,
+    primary: u32,
+    secondary: u32,
+    associated: u32,
+    extra: &[f32],
+) -> Result<[f32; NATIVE_FLAT_EDGE_FEATURE_DIM_V2], NativeFlatTensorErrorV2> {
+    edge_row_v2(role, primary, secondary, associated, extra)
 }
 
 /// FlatV8 (`native_flat_tensorizer_v8.rs`): the explicit include bit of each
@@ -2088,7 +2108,11 @@ fn fill_native_flat_decision_tensors_v4_or_v7(
             Some(london) => write_extensions_london_v7(view, london, output),
         },
         london,
-        view.extensions().cube_flat_action_v1,
+        ActionRowsV3 {
+            cube_v1: view.extensions().cube_flat_action_v1,
+            cube_v9: view.extensions().cube_flat_action_v9,
+            ..ActionRowsV3::SUCCESSOR_V3
+        },
     )
 }
 
@@ -2340,7 +2364,7 @@ fn fill_successor_reusing_v2(
     ) -> Result<(), NativeFlatTensorErrorV2>,
     extensions: impl FnOnce(&mut Vec<u8>) -> Result<(), NativeFlatTensorErrorV2>,
     london: Option<crate::flat_policy_v4::FlatLondonPregameV7>,
-    cube_v1: bool,
+    rows: ActionRowsV3,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     let span = crate::search_profile_v1::span(crate::search_profile_v1::Bucket::TensorGraph);
     let mut buffers = std::mem::take(&mut scratch.pending);
@@ -2391,10 +2415,7 @@ fn fill_successor_reusing_v2(
             decision,
             Some(&objects.projection),
             &mut scratch.slot.action_scratch,
-            ActionRowsV3 {
-                cube_v1,
-                ..ActionRowsV3::SUCCESSOR_V3
-            },
+            rows,
             Some(deferred),
             action_half,
         )?,
@@ -3472,7 +3493,11 @@ fn build_object_projection_v4(
                 .historical_public_sources
                 .iter()
                 .any(|s| s.model_object_index == raw);
-        if !(search || historical)
+        // FlatV9 stack-item targets (design v8 B20): a captured-identity row.
+        let stack_target = ext.cube_flat_action_v9
+            && row.group == FlatObjectGroupV2::HistoricalStackTarget
+            && ext.cube_v9_stack_target_rows.contains(&raw);
+        if !(search || historical || stack_target)
             || appended[..index].contains(&raw)
             || !(1..=NATIVE_FLAT_MAX_CARD_TOKEN_V2).contains(&row.card_token)
             || row.zone.is_none()
@@ -7946,6 +7971,106 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
                 projected_refs.push(projected_singular(target_ref, ROLE_TARGET_OBJECT_V1));
             }
         }
+        // FlatV9 legend keep-one (design v8 B11): a ChooseTarget whose only
+        // reference is TargetObject (every spell or ability target row starts
+        // with Source, and an attack target with Attacker). Its explicit
+        // columns carry the keep's public rank, the group size and the group
+        // index, and the rank keeps identical copies distinct. The public
+        // rank is the keep's position in its controller's battlefield list
+        // (B10), so it is not bounded by the group size.
+        FlatScorerActionKindV1::ChooseTarget
+            if rows.cube_v9
+                && resolved.len() == 1
+                && resolved[0].raw.projection_role_id == ROLE_TARGET_OBJECT_V1 =>
+        {
+            if action.remaining != 1
+                || action.target_kind != 2
+                || action.target_player != 0
+                || action.option_count < 2
+                || action.number < 0
+            {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            expected.remaining = action.remaining;
+            expected.target_kind = action.target_kind;
+            expected.option_index = action.option_index;
+            expected.option_count = action.option_count;
+            expected.number = action.number;
+            let keep = require_singular_ref(resolved, 0, ROLE_TARGET_OBJECT_V1)?;
+            semantic.insert(
+                "action_kind".to_owned(),
+                Value::String("choose_legend_permanent".to_owned()),
+            );
+            semantic.insert("keep".to_owned(), canonical_card_ref_v1(keep)?);
+            semantic.insert("keep_ordinal".to_owned(), Value::from(action.option_index));
+            semantic.insert("group_index".to_owned(), Value::from(action.number));
+            semantic.insert("group_size".to_owned(), Value::from(action.option_count));
+            projected_refs.push(projected_singular(keep, ROLE_TARGET_OBJECT_V1));
+        }
+        // FlatV9 stack-item target (design v8 B18): target kind 3, with the
+        // Source reference and the TargetObject reference of the targeted
+        // entry's public source. number is the targeted index and mode_index
+        // its kind of three. The value flag marks a captured card that
+        // differs from the public one, whose id plus one is option_index;
+        // the canonical form carries the captured reference.
+        FlatScorerActionKindV1::ChooseTarget if rows.cube_v9 && action.target_kind == 3 => {
+            let differs = action.flags & FLAT_ACTION_FLAG_VALUE_V1 != 0;
+            if action.remaining == 0
+                || action.target_player != 0
+                || action.mode_count != 3
+                || action.mode_index > 2
+                || action.number < 0
+                || differs != (action.option_index != 0)
+            {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            validate_only_flag(action.flags, FLAT_ACTION_FLAG_VALUE_V1)?;
+            expected.remaining = action.remaining;
+            expected.target_kind = action.target_kind;
+            expected.mode_index = action.mode_index;
+            expected.mode_count = action.mode_count;
+            expected.number = action.number;
+            expected.option_index = action.option_index;
+            expected.flags = action.flags;
+            let source = require_singular_ref(resolved, 0, ROLE_SOURCE_V1)?;
+            let entry = require_singular_ref(resolved, 1, ROLE_TARGET_OBJECT_V1)?;
+            require_ref_count(resolved, 2)?;
+            let mut captured = canonical_card_ref_v1(entry)?;
+            if differs {
+                let captured_card = u32::from(action.option_index) - 1;
+                if captured_card + 1 == entry.raw.card_token {
+                    return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+                }
+                if let Value::Object(fields) = &mut captured {
+                    fields.insert("card_db_id".to_owned(), Value::from(captured_card));
+                }
+            }
+            semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
+            semantic.insert("remaining".to_owned(), Value::from(action.remaining));
+            let mut target = Map::new();
+            target.insert(
+                "controller".to_owned(),
+                Value::String(relative_player_v1(entry.object.controller)?.to_owned()),
+            );
+            target.insert(
+                "kind".to_owned(),
+                Value::String(
+                    ["spell", "activated_ability", "triggered_ability"]
+                        [usize::from(action.mode_index)]
+                    .to_owned(),
+                ),
+            );
+            target.insert("public_source_differs".to_owned(), Value::Bool(differs));
+            target.insert("source".to_owned(), captured);
+            target.insert("stack_index".to_owned(), Value::from(action.number));
+            target.insert(
+                "target_kind".to_owned(),
+                Value::String("stack_item".to_owned()),
+            );
+            semantic.insert("target".to_owned(), Value::Object(target));
+            projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+            projected_refs.push(projected_singular(entry, ROLE_TARGET_OBJECT_V1));
+        }
         FlatScorerActionKindV1::ChooseTarget => {
             if action.remaining == 0 {
                 return Err(NativeFlatTensorErrorV1::InvalidActionRange);
@@ -8032,6 +8157,29 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             semantic.insert("mode_index".to_owned(), Value::from(action.mode_index));
             semantic.insert("mode_count".to_owned(), Value::from(action.mode_count));
             projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+        }
+        // FlatV9 copy entry's option step (C/R addendum v3 B39): the Source
+        // reference, then one Card reference to the copied donor, whose
+        // canonical form is `copy_of`, so the option's meaning (Painter's
+        // color or Mox Diamond's discard) reaches the model.
+        FlatScorerActionKindV1::ChooseEffectOption
+            if rows.cube_v9
+                && resolved.len() == 2
+                && resolved[1].raw.projection_role_id == ROLE_CARD_V1 =>
+        {
+            if action.option_count < 1 || action.option_index >= action.option_count {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            expected.option_index = action.option_index;
+            expected.option_count = action.option_count;
+            let source = require_singular_ref(resolved, 0, ROLE_SOURCE_V1)?;
+            let donor = require_singular_ref(resolved, 1, ROLE_CARD_V1)?;
+            semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
+            semantic.insert("option_index".to_owned(), Value::from(action.option_index));
+            semantic.insert("option_count".to_owned(), Value::from(action.option_count));
+            semantic.insert("copy_of".to_owned(), canonical_card_ref_v1(donor)?);
+            projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+            projected_refs.push(projected_singular(donor, ROLE_CARD_V1));
         }
         FlatScorerActionKindV1::ChooseEffectOption => {
             let minimum_options = if rows.cube_v1 { 1 } else { 2 };
@@ -8788,14 +8936,23 @@ fn explicit_action_features_contract_v3(
             out[44] = 1.0;
             out[47] = 1.0;
         }
+        // FlatV9 stack-item target (design v8 B18): the object columns.
+        3 if rows.cube_v9 => {
+            out[44] = 1.0;
+            out[47] = 1.0;
+        }
         _ => return Err(NativeFlatTensorErrorV1::InvalidActionRange),
     }
     out[48] = scaled_number_v1(i64::from(action.ability_index), 8.0);
     out[49] = scaled_number_v1(i64::from(action.remaining), 8.0);
     out[50] = scaled_number_v1(i64::from(action.mode_index), 8.0);
     out[51] = scaled_number_v1(i64::from(action.mode_count), 8.0);
-    out[52] = scaled_number_v1(i64::from(action.option_index), 16.0);
-    out[53] = scaled_number_v1(i64::from(action.option_count), 16.0);
+    // A stack-item target's option_index is a captured card id plus one,
+    // which no numeric column carries (design v8 B18).
+    if action.target_kind != 3 {
+        out[52] = scaled_number_v1(i64::from(action.option_index), 16.0);
+        out[53] = scaled_number_v1(i64::from(action.option_count), 16.0);
+    }
     out[54] = flag_feature(action.flags, FLAT_ACTION_FLAG_PAY_V1);
     out[55] = flag_feature(action.flags, FLAT_ACTION_FLAG_CHANGE_TARGET_V1);
     out[56] = flag_feature(action.flags, FLAT_ACTION_FLAG_USE_COST_V1);

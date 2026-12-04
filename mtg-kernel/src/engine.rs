@@ -22545,6 +22545,51 @@ pub(crate) fn pending_trigger_choose_mode_active_v1(state: &GameState) -> bool {
         )
 }
 
+/// The target decision the engine issues for the leading pending trigger, or
+/// None when it issues none now (FlatV9 stack-item targets, design v8 B14).
+/// Reads only. The precedence checks mirror
+/// [`pending_trigger_choose_mode_active_v1`], and the decision is built
+/// exactly as `advance_until_decision` builds it for
+/// `TriggerPlacementChoice::Targets`.
+pub(crate) fn current_trigger_target_decision_v1(state: &GameState) -> Option<Decision> {
+    // A suspended effect drains before any trigger is placed.
+    if check_game_over(state).is_some()
+        || state.engine.halted.is_some()
+        || state.engine.pending_effect.is_some()
+        || decision_precedes_trigger_placement(state)
+    {
+        return None;
+    }
+    let first = state.engine.pending_triggers.first()?;
+    if !first.placement_ordered
+        || validate_trigger_placement_group(state).is_err()
+        || validate_pending_trigger(state, first).is_err()
+        || !pending_trigger_targets_can_complete(first, state)
+    {
+        return None;
+    }
+    let Some(TriggerPlacementChoice::Targets {
+        remaining,
+        can_finish,
+    }) = pending_trigger_placement_choice(state)
+    else {
+        return None;
+    };
+    Some(Decision::ChooseTargets {
+        player: first.controller,
+        spell: first.source,
+        remaining,
+        legal_targets: completable_next_targets_for_controller_and_source(
+            first.target_spec,
+            &first.targets,
+            first.controller,
+            pending_trigger_targeting_source(first, state),
+            state,
+        ),
+        can_finish,
+    })
+}
+
 fn legal_pending_trigger_modes(
     state: &GameState,
     pending: &PendingTrigger,

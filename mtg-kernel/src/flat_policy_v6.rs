@@ -25,13 +25,35 @@
 
 use crate::card_def::{CardType, Keywords, ManaSpendRestrictionDef};
 use crate::flat_policy_v2::{FlatDecisionErrorV2, FlatObjectGroupV2, FlatObjectSourceKindV2};
+use crate::ids::PlayerId;
 use crate::policy_observation_v6::ObservationV6;
+use crate::policy_surface_v5::PolicySurfaceV5;
 use crate::rl::{CardPublicV2, CardStableRefV1, PlayPermissionExpiryV2, PlayerSeatV1};
-use crate::state::GameState;
+use crate::state::{GameState, Target};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 
+mod additions_v1;
+mod copy_entry_choice_v1;
 mod granted_abilities_v1;
+mod hideaway_v1;
+mod inherited_target_v1;
+mod interposed_v1;
+mod legend_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) mod recorder_v1;
+pub(crate) mod rule_h_v1;
+pub(crate) mod stack_targets_v1;
+
+pub(crate) use additions_v1::{FlatV9EdgeV1, FlatV9WardLifePaymentsV1};
+pub(crate) use copy_entry_choice_v1::{
+    copy_entry_admitted_v1, copy_entry_authority_v1, copy_entry_binds_v1, copy_entry_donor_v1,
+    CopyEntryChoiceV1,
+};
+pub(crate) use interposed_v1::{interposed_source_v1, InterposedEffectChoiceV1};
+pub(crate) use legend_v1::{
+    current_legend_group_v1, legend_groups_v1, legend_keep_position_v1, legend_public_order_v1,
+};
 
 /// Width of the FlatV9 columns appended to each object row.
 pub(crate) const FLAT_V9_OBJECT_EXTRA_DIM_V1: usize = 33;
@@ -60,6 +82,141 @@ pub(crate) const TURNS_BEGUN_BOUND_V1: u32 = 16;
 
 thread_local! {
     static RELAXED_V1: Cell<bool> = const { Cell::new(false) };
+    static V9_SCOPE_V1: Cell<bool> = const { Cell::new(false) };
+    static SEARCH_TIE_V1: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Holds the FlatV9 action-coverage scope for the current thread (design
+/// `FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md` B2). A V9 encode enters it before
+/// its raw observation, and both Python exporters run inside it. Only inside
+/// it do the Cube builders accept a life-payment Ward, the new Cube action
+/// arms and the interposed-authority rule apply, and the V4 encode sets
+/// `FlatScoringExtensionsV4::cube_flat_action_v9`. Every other encode, and
+/// every frozen or predecessor contract, keeps its refusals. Restores the
+/// previous value when dropped.
+pub(crate) struct V9ScopeV1 {
+    previous: bool,
+}
+
+impl Drop for V9ScopeV1 {
+    fn drop(&mut self) {
+        V9_SCOPE_V1.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// Enters the FlatV9 action-coverage scope for the current thread.
+pub(crate) fn v9_scope_v1() -> V9ScopeV1 {
+    V9ScopeV1 {
+        previous: V9_SCOPE_V1.with(|cell| cell.replace(true)),
+    }
+}
+
+/// Whether the current thread is inside [`v9_scope_v1`].
+pub(crate) fn in_v9_scope_v1() -> bool {
+    V9_SCOPE_V1.with(Cell::get)
+}
+
+/// Shares one ordering decision among the observation and extension builders
+/// during a V9 encode. A probe holds the same scope with ordering off.
+struct SearchTieScopeV1(Option<bool>);
+
+impl SearchTieScopeV1 {
+    fn new(active: bool) -> Self {
+        Self(SEARCH_TIE_V1.with(|cell| cell.replace(Some(active))))
+    }
+}
+
+impl Drop for SearchTieScopeV1 {
+    fn drop(&mut self) {
+        SEARCH_TIE_V1.with(|cell| cell.set(self.0));
+    }
+}
+
+/// B20 applies to a decision-local search with a FlatV9-only admission.
+/// W and S can coexist with a search via their stack state. R1 and IR can
+/// coexist via a departed link or a face-down reference that needs a grant.
+/// Legend, stack-item target, interposed option and spell-copy menus are
+/// separate prompts. Search rows use the historical resolving source and
+/// library or public graveyard cards, outside R2/R3's ordinary face-down
+/// action objects. C's copy-entry library has a single entrant.
+pub(crate) fn search_tie_rule_active_v1(state: &GameState, actor: PlayerId, cube: bool) -> bool {
+    if !in_v9_scope_v1() || rule_h_v1::search_tie_disabled_v1() {
+        return false;
+    }
+    if let Some(active) = SEARCH_TIE_V1.with(Cell::get) {
+        return active;
+    }
+    if !matches!(
+        state
+            .engine
+            .pending_effect
+            .as_ref()
+            .and_then(|pending| pending.choice.as_ref()),
+        Some(crate::effect::PendingEffectChoice::SelectTargets { player, .. }) if *player == actor
+    ) {
+        return false;
+    }
+    let stack_admission = additions_v1::life_ward_present_v1(state)
+        || state.stack.iter().any(|item| {
+            item.targets
+                .iter()
+                .any(|target| matches!(target, Target::StackItem(_)))
+        });
+    // Skip the observation probe when none of the coexistence routes can
+    // apply. For R1 and IR, validate with the same producers as sanitization.
+    if !stack_admission
+        && !hideaway_v1::may_drop_departed_link_v1(state)
+        && !state.objects.iter().any(|(_, card)| {
+            card.v4
+                .face_down_v1
+                .is_some_and(|face| face.lookers & (1 << actor.index()) != 0)
+        })
+    {
+        return false;
+    }
+    let _probe = SearchTieScopeV1::new(false);
+    let surface = PolicySurfaceV5::new_for_session();
+    let observation = if cube {
+        crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
+            state, &surface, actor, 0, 0, 0, 1,
+        )
+    } else {
+        crate::rl::observe_policy_v6_unhashed_for_flat_policy(state, &surface, actor, 0, 0, 0, 1)
+    };
+    // Ordering just permutes the search references. Surface context uses
+    // live references, so the fresh surface preserves R1 and IR's evidence.
+    observation.is_ok_and(|mut raw| {
+        raw.extensions.decision_local_library.is_some()
+            && (stack_admission
+                || !hideaway_v1::departed_hideaway_links_v1(state, &raw).is_empty()
+                || inherited_target_v1::extend_face_down_grants_v1(&mut raw))
+    })
+}
+
+/// Whether a CubeV1 decision's stored candidates may follow a different
+/// order under the FlatV9 normalizer than under the frozen one, although the
+/// frozen preparation succeeded (design v8 B5): only the public legend and
+/// search orders of decisions the V9 contract newly admits (B10, B20).
+pub(crate) fn v9_preparation_reorders_v1(
+    state: &GameState,
+    origin: &crate::policy_surface_v5::PolicyDecisionV5,
+) -> bool {
+    // A legend menu follows its public order (B10); a search on a decision
+    // only FlatV9 admits follows the search tie rule (B20), whose library
+    // order the candidate rows follow.
+    matches!(
+        origin,
+        crate::policy_surface_v5::PolicyDecisionV5::Surface(
+            crate::surface::SurfaceDecision::Decision(
+                crate::engine::Decision::ChooseLegendPermanent { .. }
+            )
+        )
+    ) || {
+        let _scope = v9_scope_v1();
+        origin
+            .actor(state)
+            .is_some_and(|actor| search_tie_rule_active_v1(state, actor, true))
+    }
 }
 
 /// Holds the FlatV9 relaxation for the current thread; see the module
@@ -84,6 +241,42 @@ pub(crate) fn relaxed_scope_v1() -> RelaxedScopeV1 {
 /// Whether the current thread is inside [`relaxed_scope_v1`].
 pub(crate) fn relaxed_v1() -> bool {
     RELAXED_V1.with(Cell::get)
+}
+
+/// The observation the V9 encode's relaxed V4 pass reads: `observation`
+/// (raw) with the C/R addendum v3's rewrites, then sanitized: the inherited
+/// copy target's live controller and the extended face-down grants (B43),
+/// and the departed hideaway links dropped (B40), each decided on the raw
+/// observation.
+pub(crate) fn sanitize_observation_for_encode_v1(
+    state: &GameState,
+    observation: &mut ObservationV6,
+) {
+    let links = hideaway_v1::departed_hideaway_links_v1(state, observation);
+    inherited_target_v1::rewrite_inherited_target_v1(observation);
+    sanitize_observation_v1(observation);
+    hideaway_v1::drop_departed_hideaway_links_v1(observation, &links);
+}
+
+/// The raw observation with the V7 history seen by the Python reference:
+/// the V6 stack and effect sources plus the actor's frozen pending sources.
+fn observation_json_with_v7_history_v1(
+    state: &GameState,
+    observation: &ObservationV6,
+) -> Result<serde_json::Value, FlatDecisionErrorV2> {
+    let actor = crate::kernel_native_search_opponent_v1::player_id_v1(observation.acting_player);
+    let historical = crate::policy_observation_v7::policy_observation_extensions_v7_from_v6(
+        state,
+        actor,
+        observation.extensions.clone(),
+    )
+    .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+    let mut value =
+        serde_json::to_value(observation).map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+    value["extensions"]["historical_public_sources"] =
+        serde_json::to_value(historical.historical_public_sources)
+            .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+    Ok(value)
 }
 
 /// Clears the public fields FlatV9 encodes in its own columns, so that the
@@ -127,6 +320,17 @@ pub(crate) fn sanitize_observation_v1(observation: &mut ObservationV6) {
     // FlatV9 reads loyalty from its extension; the shared encoder ignores
     // this list and the Python FlatV7 reference refuses it.
     projection.surface.engine_context.planeswalkers = None;
+    // FlatV9 legend keep-one (design v8 B12): the pending legend checkpoint
+    // is encoded by V9's own member edges, which validate it against the
+    // engine. Present only at decisions every earlier contract refused.
+    projection.surface.engine_context.pending_legend_rule = None;
+    // FlatV9 stack-item targets (design v8 B19): V9's own StackTarget edges
+    // encode them, so no V8 reader sees one. Present only at decisions every
+    // earlier contract refused.
+    for item in &mut projection.surface.stack {
+        item.targets
+            .retain(|target| !matches!(target, crate::rl::TargetRefV1::StackItem { .. }));
+    }
     projection.creatures_attacked_this_turn = None;
     projection.poison_counters = None;
     projection.ninja_emblems = None;
@@ -192,6 +396,26 @@ pub(crate) struct FlatV9ExtensionV1 {
     pub(crate) history: crate::flat_v9_history_v1::FlatV9HistoryFactsV1,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) granted_abilities_v1: Vec<granted_abilities_v1::FlatV9GrantedAbilityV1>,
+    /// Life-payment Ward records (design v8 B8). Present only inside the V9
+    /// scope with a life Ward trigger on the stack or resolving, where every
+    /// earlier contract refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ward_life_payments: Option<FlatV9WardLifePaymentsV1>,
+    /// The interposed-authority marker (design v8 B24) of a menu the FlatV9
+    /// rule admits; the Python reference binds the menu to it. Not a tensor
+    /// input. Present only in the V9 exporters' JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) interposed_effect_choice: Option<InterposedEffectChoiceV1>,
+    /// The copy-entry marker (C/R addendum v3 B39) of a checkpoint B38
+    /// admits; the Python reference binds the menu to it. Not a tensor
+    /// input. Present only in the V9 exporters' JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) copy_entry_choice: Option<CopyEntryChoiceV1>,
+    /// Departed hideaway links (C/R addendum v3 B40): exactly the
+    /// `ExiledBy` pairs the V9 encode drops. Present only inside the V9
+    /// scope, where every earlier contract refused them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) departed_hideaway_links: Vec<hideaway_v1::DepartedHideawayLinkV1>,
 }
 
 #[cfg(feature = "limited-fdn-fixtures")]
@@ -272,6 +496,14 @@ pub(crate) fn extension_v1(
         creatures_attacked_this_turn: state.creatures_attacked_this_turn_v1(),
         history: history.facts_v1(state),
         granted_abilities_v1: granted_abilities_v1::observe(observation)?,
+        ward_life_payments: if in_v9_scope_v1() {
+            additions_v1::ward_life_payments_v1(state)?
+        } else {
+            None
+        },
+        interposed_effect_choice: None,
+        copy_entry_choice: None,
+        departed_hideaway_links: hideaway_v1::departed_hideaway_links_v1(state, observation),
     })
 }
 
@@ -311,6 +543,9 @@ pub(crate) struct FlatV9ColumnsV1 {
     /// graveyard, exile, each in observation order.
     pub(crate) public_rows: [Vec<[f32; FLAT_V9_OBJECT_EXTRA_DIM_V1]>; 5],
     pub(crate) state: Vec<f32>,
+    /// FlatV9 action-coverage edges (`additions_v1`), appended after every
+    /// V8 edge. Empty at every decision an earlier contract encodes.
+    pub(crate) edges: Vec<FlatV9EdgeV1>,
 }
 
 impl FlatV9ColumnsV1 {
@@ -534,7 +769,11 @@ pub(crate) fn columns_v1(
         &extension.granted_abilities_v1,
         &mut state[53..],
     )?;
-    Ok(FlatV9ColumnsV1 { public_rows, state })
+    Ok(FlatV9ColumnsV1 {
+        public_rows,
+        state,
+        edges: Vec::new(),
+    })
 }
 
 /// A FlatV9 decision: the FlatV8 (V4-generation) decision of the relaxed
@@ -563,13 +802,80 @@ impl crate::rl_session::FastActorSessionV1 {
         encoder: &mut crate::flat_policy_v4::FlatDecisionEncoderV4,
         buffers: &mut crate::flat_policy_v2::FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV9, FlatDecisionErrorV2> {
+        let decision = self.encode_flat_scoring_decision_v9_unrecorded(expected, encoder, buffers);
+        self.record_v9_encode_v1(expected, &decision);
+        decision
+    }
+
+    /// Reports a scoring encode to B21's opt-in rehearsal recorder
+    /// (`recorder_v1`, with eternal fixtures), which is off unless an episode
+    /// is open on this thread.
+    #[cfg(feature = "eternal-fixtures")]
+    fn record_v9_encode_v1(
+        &self,
+        expected: crate::rl_session::FastActorDecisionV1,
+        decision: &Result<FlatDecisionV9, FlatDecisionErrorV2>,
+    ) {
+        if recorder_v1::recording_v1() {
+            recorder_v1::observe_v1(self, expected, decision.as_ref().err());
+        }
+    }
+
+    #[cfg(not(feature = "eternal-fixtures"))]
+    fn record_v9_encode_v1(
+        &self,
+        _expected: crate::rl_session::FastActorDecisionV1,
+        _decision: &Result<FlatDecisionV9, FlatDecisionErrorV2>,
+    ) {
+    }
+
+    fn encode_flat_scoring_decision_v9_unrecorded(
+        &self,
+        expected: crate::rl_session::FastActorDecisionV1,
+        encoder: &mut crate::flat_policy_v4::FlatDecisionEncoderV4,
+        buffers: &mut crate::flat_policy_v2::FlatScoringOwnedBuffersV2<'_>,
+    ) -> Result<FlatDecisionV9, FlatDecisionErrorV2> {
+        let _scope = v9_scope_v1();
+        let state = self.game_state();
+        let actor = crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player);
+        let _search_tie =
+            SearchTieScopeV1::new(search_tie_rule_active_v1(state, actor, self.is_cube_v1()));
         let observation = self.flat_policy_observation_raw_v4(expected)?;
-        let extension = extension_v1(self.game_state(), &observation)?;
-        let columns = columns_v1(&observation, &extension)?;
-        let v4 = {
+        let extension = extension_v1(state, &observation)?;
+        let mut columns = columns_v1(&observation, &extension)?;
+        let mut v4 = {
             let _relaxed = relaxed_scope_v1();
             self.encode_current_flat_scoring_decision_owned_v4(expected, encoder, buffers)?
         };
+        // Rule H and the canonical order (design v8 B20): only under the B2
+        // decision flag, on a decision A4 admits for S.
+        if v4.extensions.cube_flat_action_v9
+            && rule_h_v1::s_decision_v1(
+                &observation,
+                self.current_origin_and_candidates_v9()
+                    .map(|(_, candidates)| candidates),
+            )
+        {
+            rule_h_v1::rewrite_v1(&observation, &mut v4, buffers, &mut || {
+                let _relaxed = relaxed_scope_v1();
+                self.v4_action_slice_objects_v9(expected)
+            })?;
+        }
+        // V9 action-coverage edges, after every V8 edge: stack-item targets
+        // (S), life-payment Ward (W), then legend members (L).
+        columns.edges =
+            additions_v1::stack_target_edges_v1(&observation, &mut v4, buffers.objects)?;
+        columns.edges.extend(additions_v1::ward_life_edges_v1(
+            &observation,
+            extension.ward_life_payments.as_ref(),
+            &v4,
+            buffers.objects,
+        )?);
+        columns.edges.extend(additions_v1::legend_edges_v1(
+            self.game_state(),
+            &observation,
+            buffers.objects,
+        )?);
         Ok(FlatDecisionV9 { v4, columns })
     }
 
@@ -580,11 +886,16 @@ impl crate::rl_session::FastActorSessionV1 {
         &self,
         expected: crate::rl_session::FastActorDecisionV1,
     ) -> Result<serde_json::Value, FlatDecisionErrorV2> {
+        let _scope = v9_scope_v1();
         let mut observation = self.flat_policy_observation_raw_v4(expected)?;
-        let extension = extension_v1(self.game_state(), &observation)?;
+        let mut extension = extension_v1(self.game_state(), &observation)?;
+        extension.interposed_effect_choice = interposed_v1::interposed_marker_v1(self)?;
+        extension.copy_entry_choice = copy_entry_choice_v1::copy_entry_marker_v1(
+            self.game_state(),
+            crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player),
+        )?;
         observation.visible_projection_hash = 0;
-        let mut value = serde_json::to_value(&observation)
-            .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        let mut value = observation_json_with_v7_history_v1(self.game_state(), &observation)?;
         value["extensions"]["flat_v9"] = serde_json::to_value(&extension)
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
         // A London pregame decision's facts, as the FlatV7 reference reads
@@ -613,6 +924,7 @@ impl crate::rl_session::FastActorSessionV1 {
         expected: crate::rl_session::FastActorDecisionV1,
     ) -> Result<String, FlatDecisionErrorV2> {
         use crate::rl::ActionSemanticV1::ChooseTriggerOrderNext;
+        let _scope = v9_scope_v1();
         let mut observation = self.flat_v9_observation_json_v1(expected)?;
         let actor = crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player);
         let state = self.game_state();
@@ -627,15 +939,6 @@ impl crate::rl_session::FastActorSessionV1 {
             .pending_triggers
             .get(..*pending_count)
             .ok_or(FlatDecisionErrorV2::ObservationContract)?;
-        let historical = if self.is_cube_v1() {
-            crate::policy_observation_v7::policy_observation_extensions_v7_for_cube_v1(state, actor)
-        } else {
-            crate::policy_observation_v7::policy_observation_extensions_v7(state, actor)
-        }
-        .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
-        observation["extensions"]["historical_public_sources"] =
-            serde_json::to_value(historical.historical_public_sources)
-                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
         let mut known_sources = Vec::new();
         for (position, trigger) in pending.iter().enumerate() {
             if trigger.controller != actor {

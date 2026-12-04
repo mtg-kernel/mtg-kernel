@@ -187,51 +187,6 @@ def _known_trigger_sources(
     return known
 
 
-def _encode_pending_trigger_nodes(
-    encoded: EncodedDecision, base_obs: dict[str, Any], first_node: int,
-    hidden: dict[int, dict[str, Any]], records: list[dict[str, Any]],
-) -> EncodedDecision:
-    # Rust appends unlinked rows in historical record order, even when two
-    # positions name the same incarnation. The rows claim no live arena ID.
-    actor = base_obs["acting_player"]
-    ordinal_base = len(base_obs["projection"]["stack"]) + 1
-    rows, tokens = [], []
-    for position, source in hidden.items():
-        row, token = base._card_public_features(
-            base._blank_public_from_ref(source, "pending"), actor, ordinal_base + position, "pending",
-        )
-        rows.append(row + [0.0] * predecessor.OBJECT_EXTRA_DIM)
-        tokens.append(token)
-    nodes = torch.arange(first_node, first_node + len(rows), dtype=torch.long)
-
-    ext = base_obs["extensions"]
-    historical_edges = torch.tensor([
-        base._edge_row("pending_context", index, 35)
-        for index in range(len(records) - len(rows), len(records))
-    ], dtype=torch.float32)
-    # Historical context edges precede the Ward extension edges in FlatV9.
-    edge_at = (len(encoded.edge_features) - len(ext.get("queued_ward_payments", []))
-               - int(ext.get("pending_ward_payment") is not None))
-
-    full_obs = {**base_obs, "extensions": {**ext, "historical_public_sources": records}}
-    canonical = base.canonical_observation_v7(full_obs)
-    state = encoded.state.clone()
-    digest_end = len(state) - predecessor.STATE_EXTRA_DIM
-    state[digest_end - base.STATE_HASH_DIM:digest_end] = torch.tensor(
-        base._digest_features("observation-state", canonical, base.STATE_HASH_DIM), dtype=torch.float32,
-    )
-    return replace(
-        encoded, state=state,
-        object_features=torch.cat((encoded.object_features[:first_node], torch.tensor(rows, dtype=torch.float32))),
-        object_card_ids=torch.cat((encoded.object_card_ids[:first_node], torch.tensor(tokens, dtype=torch.long))),
-        object_groups=torch.cat((encoded.object_groups[:first_node], torch.full_like(nodes, base._group_id("pending_context")))),
-        object_node_ids=torch.cat((encoded.object_node_ids[:first_node], nodes)),
-        edge_features=torch.cat((encoded.edge_features[:edge_at], historical_edges, encoded.edge_features[edge_at:])),
-        edge_source_indices=torch.cat((encoded.edge_source_indices[:edge_at], nodes, encoded.edge_source_indices[edge_at:])),
-        edge_target_indices=torch.cat((encoded.edge_target_indices[:edge_at], nodes, encoded.edge_target_indices[edge_at:])),
-    )
-
-
 def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -> EncodedDecision:
     hidden = _pending_trigger_sources(observation)
     actor, count, prefix, sources = _staged_menu(observation, actions, hidden)
@@ -242,25 +197,18 @@ def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -
     # Substeps are operational fields. Use its unchanged state/object encoder
     # and the nonselectable pass prototype for the inherited action defaults.
     state_input = {**observation, "substep_index": 0, "substep_count": 1}
-    extensions = {key: value for key, value in observation["extensions"].items() if key != KNOWN_SOURCES}
-    records = extensions["historical_public_sources"]
-    if hidden:
-        # The frozen validator supports stack and resolving historical
-        # contexts. Only the successor admits detached pending triggers.
-        extensions["historical_public_sources"] = records[:-len(hidden)]
-    state_input["extensions"] = extensions
+    # V12 builds the historical rows and edges before the V9 additions.
+    state_input["extensions"] = {key: value for key, value in observation["extensions"].items()
+                                 if key != KNOWN_SOURCES}
     proto = {"schema_version": 5, "selected_index": 0, "stable_id": "legal-action-v5:prototype",
              "display_text": None,
              "semantic": {"action_kind": "pass", "actor": actor}}
-    encoded = predecessor.encode_decision(state_input, [proto])
-    normalized = predecessor.sanitize_observation(predecessor.split_extension(state_input)[0])
-    base_obs = predecessor.predecessor._base_observation(normalized)
-    if base_obs is None:
+    encoded, registry, nodes = predecessor._encode_unstaged_nodes(state_input, [proto])
+    if registry is None:
         raise FeatureSchemaError("staged trigger order must be an in-game decision")
-    registry = base._objects(base_obs)[0]
-    hidden_nodes = {position: len(registry.rows) + index for index, position in enumerate(hidden)}
-    if hidden:
-        encoded = _encode_pending_trigger_nodes(encoded, base_obs, len(registry.rows), hidden, records)
+    hidden_nodes = nodes.trigger
+    if set(hidden_nodes) != set(hidden):
+        raise FeatureSchemaError("staged trigger order lost a pending trigger source record")
     features = encoded.action_features.repeat(len(actions), 1)
     features[:, 0] = 0.0
     features[:, 26] = 1.0
@@ -272,7 +220,10 @@ def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -
     for row, action in enumerate(actions):
         semantic = action["semantic"]
         occurrence = semantic["trigger_index"]
-        source = sources[occurrence]
+        # A looker's face-down source carries the card it knows, as native's
+        # ordinary action object (B41) and the object rows (B42) do (round 7,
+        # finding 2); the menu itself names the public sentinel.
+        source = predecessor._with_granted_cards(sources[occurrence], nodes.grants)
         features[row, 52] = occurrence / 16.0
         canonical_source = {key: source[key] for key in ("card_db_id", "owner", "controller", "zone")}
         for seat in ("owner", "controller"):
@@ -286,7 +237,8 @@ def _encode_staged(observation: dict[str, Any], actions: list[dict[str, Any]]) -
         ref, token = base._action_ref_row("pending_sources", occurrence, source, actor, length)
         ref_rows.append(ref)
         ref_tokens.append(token)
-        ref_nodes.append(hidden_nodes[occurrence] if occurrence in hidden_nodes else registry.resolve(source))
+        ref_nodes.append(hidden_nodes[occurrence] if occurrence in hidden_nodes
+                         else nodes.final(registry.resolve(source)))
     return replace(encoded, action_features=features,
                    action_ref_features=torch.tensor(ref_rows, dtype=torch.float32),
                    action_ref_card_ids=torch.tensor(ref_tokens, dtype=torch.long),

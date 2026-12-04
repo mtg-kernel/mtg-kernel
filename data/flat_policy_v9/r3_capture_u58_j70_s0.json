@@ -1,0 +1,117 @@
+{
+ "attacker": {
+  "attachments": [],
+  "card_def": 60,
+  "controller": 0,
+  "counters": {
+   "lore": 0,
+   "minus0_minus1": 0,
+   "minus1_minus1": 0,
+   "plus1_plus1": 0,
+   "stun": 0
+  },
+  "damage": 0,
+  "name": "Island",
+  "owner": 0,
+  "plotted_turn": null,
+  "spell_copy_origin": null,
+  "summoning_sick": false,
+  "tapped": true,
+  "v4": {
+   "ability_uses_this_turn": [],
+   "attached_to": null,
+   "chosen_color": null,
+   "effective_color_mask": 0,
+   "effective_subtype_ids": [
+    23
+   ],
+   "entered_battlefield_turn": 16,
+   "exiled_by": null,
+   "face_down_v1": {
+    "disguised": true,
+    "hidden_by": null,
+    "lookers": 1
+   },
+   "face_index": 0,
+   "goaded_by": [],
+   "is_token": false,
+   "landwalk_mask": 0,
+   "layer_timestamp": 33,
+   "minimum_blockers_override": null,
+   "skip_next_untap": false,
+   "spell_cast_origin": null,
+   "ward_generic": 0
+  },
+  "zone": "Battlefield",
+  "zone_change_count": 1
+ },
+ "attacker_history": [
+  "ZoneChange { object: ObjectId(25), from: Library, to: Battlefield, controller_before: PlayerId(0) }",
+  "Tap { object: ObjectId(25) }"
+ ],
+ "capture": {
+  "actor": 1,
+  "candidates": [
+   {
+    "action_kind": "choose_blocker_inclusion",
+    "actor": "p1",
+    "attacker": {
+     "arena_id": 25,
+     "card_db_id": 417,
+     "controller": "p0",
+     "owner": "p0",
+     "zone": "Battlefield",
+     "zone_change_count": 1
+    },
+    "blocker": {
+     "arena_id": 50,
+     "card_db_id": 505,
+     "controller": "p1",
+     "owner": "p1",
+     "zone": "Battlefield",
+     "zone_change_count": 3
+    },
+    "include": false
+   },
+   {
+    "action_kind": "choose_blocker_inclusion",
+    "actor": "p1",
+    "attacker": {
+     "arena_id": 25,
+     "card_db_id": 417,
+     "controller": "p0",
+     "owner": "p0",
+     "zone": "Battlefield",
+     "zone_change_count": 1
+    },
+    "blocker": {
+     "arena_id": 50,
+     "card_db_id": 505,
+     "controller": "p1",
+     "owner": "p1",
+     "zone": "Battlefield",
+     "zone_change_count": 3
+    },
+    "include": true
+   }
+  ],
+  "decision_kind": "BlockerInclusion",
+  "detail": "InvalidReference",
+  "environment_revision": 843,
+  "origin_debug": "BlockerInclusion { player: PlayerId(1), attacker: ObjectId(25), blocker: ObjectId(50), candidate_index: 0, candidate_count: 1 }",
+  "physical_decision_id": 841,
+  "policy_step": 843,
+  "schema": "mtg-kernel-v3-action-validation-error/v1",
+  "stage": "flat_v9_refusal",
+  "step": "DeclareBlockers",
+  "turn": 17
+ },
+ "combat": "CombatState { attackers_declared: true, blockers_declared: false, attackers: [ObjectId(35), ObjectId(25)], blocked_by: [], foundations_v1: Some(FoundationsCombatV1 { phase: BeforeDamage, first_strikers: [], pending: None }), attack_targets_v1: None }",
+ "key": "u58/j70/s0",
+ "schema": "flat-v9-r3-capture-extract-1",
+ "source": {
+  "archive": "r3-attacker-history.tar",
+  "member": "diagnostic-replays/invalid-blocker.capture.json",
+  "sha256": "2b1e82e99e1eeab1c21d889288dabb760bb19d4077f3bbc445ac6f982243ea9a"
+ }
+}

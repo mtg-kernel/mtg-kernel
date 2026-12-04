@@ -14,6 +14,7 @@ from fixtures import legal_actions
 from mtg_kernel_rl import features_v10 as v10, features_v12 as v12, features_v13 as v13
 from test_features_v10 import TENSORS, in_game, pregame
 from test_features_v12 import with_extension
+from test_features_v12_action_coverage import RECORDED_SCHEMA
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -78,13 +79,17 @@ class SuccessorTests(unittest.TestCase):
                 self.assertEqual(getattr(before, name).numpy().tobytes(),
                                  getattr(after, name).numpy().tobytes(), name)
 
-    def test_staged_rows_were_refused_and_256_are_now_encodable(self):
+    def test_staged_rows_encode_in_v12_as_in_v13_and_256_are_encodable(self):
+        # Design v8 B33: V12 encodes staged rows with V13's rows, bit for bit;
+        # the frozen FlatV7 encoder still refuses them.
         obs, actions = staged(256, [])
-        with self.assertRaises(v13.FeatureSchemaError):
-            v12.encode_decision(obs, actions)
         with self.assertRaises(v13.FeatureSchemaError):
             v10.encode_decision(v12.split_extension(obs)[0], actions)
         encoded = v13.encode_decision(obs, actions)
+        in_v12 = v12.encode_decision(obs, actions)
+        for name in (*TENSORS, "pairing_node_indices"):
+            self.assertEqual(getattr(in_v12, name).numpy().tobytes(),
+                             getattr(encoded, name).numpy().tobytes(), name)
         self.assertEqual(encoded.action_features.shape[0], 256)
         self.assertTrue(torch.all(encoded.action_features[:, 26] == 1))
         self.assertEqual(encoded.action_features[255, 49].item(), 255 / 8)
@@ -93,14 +98,20 @@ class SuccessorTests(unittest.TestCase):
         self.assertEqual(encoded.action_ref_features[-1, -2:].tolist(), [255 / 32, 0])
 
     def test_raw_production_flat_v9_staged_decisions_match_native_bit_for_bit(self):
-        path = os.environ.get("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT")
-        if not path:
-            self.skipTest("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT is not set")
-        cases = json.loads(Path(path).read_text())
+        """The Limited producer's staged decisions
+        (``the_native_scorer_accepts_a_group_of_256_occurrences``): 256 and 255
+        remaining occurrences, hidden and known library sources, nonempty
+        prefixes. CI's Limited group writes the export and requires it (round 7
+        pre-review, finding 2)."""
+        from flat_v9_exports import export_path
+
+        cases = json.loads(Path(export_path("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT")).read_text())
         self.assertEqual([len(case["legal_actions"]) for case in cases], [256, 255, 8, 7, 8, 7])
         self.assertEqual([len(case["observation"]["extensions"][v13.KNOWN_SOURCES]) for case in cases],
                          [0, 0, 0, 0, 2, 2])
         for index, case in enumerate(cases):
+            self.assertEqual(sorted(case["tensor"]), sorted((*TENSORS, "pairing_node_indices")),
+                             f"case {index}: the exported tensors")
             encoded = v13.encode_decision(case["observation"], case["legal_actions"])
             for name, expected in case["tensor"].items():
                 actual = getattr(encoded, name)
@@ -116,6 +127,80 @@ class SuccessorTests(unittest.TestCase):
         action["semantic"]["source"] = borrowed
         with self.assertRaisesRegex(v13.FeatureSchemaError, "exact prefix or occurrence"):
             v13.encode_decision(observation, actions)
+
+    def assert_staged_cases_match_native_and_v12(self, name: str) -> None:
+        """Every exported case of the family P session ``name`` (both seats,
+        with its renumbered and substituted cases): V13 equals Rust and V12
+        on all 14 tensors and the pairing."""
+        from flat_v9_exports import export_path, exports_required
+
+        fixture = json.loads(Path(export_path("MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT")).read_text())
+        if fixture["schema"] == RECORDED_SCHEMA:
+            if exports_required():
+                self.fail("MTG_KERNEL_FLAT_V9_REQUIRE_EXPORTS=1 requires the fixture export, "
+                          "not a recorded-state export")
+            self.skipTest("the recorded-state export holds no fixture cases")
+        for seat in ("p0", "p1"):
+            run = f"{name}-{seat}"
+            cases = [case for case in fixture["encoded"] if case["label"].split("/", 1)[0] == run]
+            self.assertTrue(cases, run)
+            for case in cases:
+                observation, actions = case["observation"], case["legal_actions"]
+                encoded = v13.encode_decision(observation, actions)
+                in_v12 = v12.encode_decision(observation, actions)
+                for tensor in (*TENSORS, "pairing_node_indices"):
+                    with self.subTest(case=case["label"], tensor=tensor):
+                        actual = getattr(encoded, tensor)
+                        native = torch.tensor(case["tensor"][tensor], dtype=actual.dtype)
+                        prior = getattr(in_v12, tensor)
+                        self.assertEqual(actual.shape, prior.shape)
+                        self.assertEqual(actual.dtype, prior.dtype)
+                        self.assertEqual(actual.numpy().tobytes(), native.numpy().tobytes())
+                        self.assertEqual(actual.numpy().tobytes(), prior.numpy().tobytes())
+
+    def test_staged_hidden_sources_above_a_stack_target_match_native_and_v12(self):
+        self.assert_staged_cases_match_native_and_v12("p-staged-hidden-stack-target")
+
+    def test_staged_granted_face_down_source_matches_native_and_v12(self):
+        """Round 7, finding 2: Nadu's trigger from the actor's own face-down
+        manifest in a staged group. Its row carries the card the looker
+        knows, as native's ordinary action object does."""
+        self.assert_staged_cases_match_native_and_v12("p-staged-granted-manifest-source")
+
+    def test_required_exports_never_skip_a_staged_comparison(self):
+        """Round 7 pre-review, findings 2 and 3: with every export required
+        (CI's parity steps), a missing raw staged export and a recorded-state
+        export at the coverage path each fail the comparison instead of
+        skipping it."""
+        from unittest.mock import patch
+        import tempfile
+
+        def outcome(run) -> str:
+            try:
+                run()
+            except unittest.SkipTest:
+                return "skipped"
+            except AssertionError as error:
+                return f"failed: {error}"
+            return "passed"
+
+        recorded = {"schema": RECORDED_SCHEMA, "encoded": [], "refused": []}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "recorded.json")
+            path.write_text(json.dumps(recorded), encoding="utf-8")
+            environment = {"MTG_KERNEL_FLAT_V9_REQUIRE_EXPORTS": "1", "MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT": "",
+                           "MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT": str(path)}
+            with patch.dict(os.environ, environment):
+                raw = outcome(self.test_raw_production_flat_v9_staged_decisions_match_native_bit_for_bit)
+                staged = outcome(lambda: self.assert_staged_cases_match_native_and_v12(
+                    "p-staged-hidden-stack-target"))
+            with patch.dict(os.environ, {**environment, "MTG_KERNEL_FLAT_V9_REQUIRE_EXPORTS": "0"}):
+                standalone = outcome(lambda: self.assert_staged_cases_match_native_and_v12(
+                    "p-staged-hidden-stack-target"))
+        self.assertIn("MTG_KERNEL_STAGED_TRIGGER_PARITY_OUT is not set", raw)
+        self.assertTrue(raw.startswith("failed"), raw)
+        self.assertTrue(staged.startswith("failed") and "requires the fixture export" in staged, staged)
+        self.assertEqual(standalone, "skipped")
 
     def test_known_library_source_requires_exact_occurrence_and_live_known_row(self):
         obs, actions = staged(8, [])
