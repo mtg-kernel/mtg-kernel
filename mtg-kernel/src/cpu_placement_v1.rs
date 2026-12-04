@@ -71,9 +71,6 @@ const CPU_WORDS_V1: usize = 16;
 /// Linux's "no such process", which a thread that exited returns.
 const ESRCH_V1: i32 = 3;
 const MAX_KEPT_DEGRADATIONS_V1: usize = 256;
-/// The events a receipt keeps in full: every kind but those
-/// [`COUNTED_ONLY_V1`] names.
-const MAX_KEPT_EVENTS_V1: usize = 4096;
 /// Event kinds a receipt counts without keeping their details: one or more
 /// for every thread at a role site. A failure among them is a separate
 /// degradation event, which the receipt keeps.
@@ -84,7 +81,6 @@ const COUNTED_ONLY_V1: [&str; 4] = [
     "helper_released",
 ];
 const MAX_KEPT_LAUNCHES_V1: usize = 4096;
-const MAX_LISTED_UNREGISTERED_V1: usize = 64;
 #[cfg(test)]
 const MAX_HISTORY_V1: usize = 1 << 16;
 
@@ -559,16 +555,15 @@ struct RunStateV1 {
     counts: BTreeMap<&'static str, u64>,
     degradations: u64,
     kept_degradations: Vec<Value>,
-    /// Every event but those [`COUNTED_ONLY_V1`] names, in full, up to
-    /// [`MAX_KEPT_EVENTS_V1`].
+    /// Full details for transitions, audits, and their repairs. The
+    /// per-thread registration and reservation events are counted.
     events: Vec<Value>,
-    events_dropped: u64,
     launches: Vec<LaunchV1>,
     launches_reported: usize,
 }
 
-/// A run's receipt number, reserved under its writer lock: the receipt is
-/// written to `partial` and then renamed to `path`.
+/// An invocation reserved under the writer lock. The permanent marker is
+/// independent of the staged and final receipt names.
 #[derive(Clone, Debug)]
 struct InvocationV1 {
     index: usize,
@@ -639,6 +634,8 @@ pub(crate) enum HookPointV1 {
     BeforeParseClaim,
     /// A GAE worker has processed its first item and is still alive.
     WorkerProgress,
+    /// The caller is about to begin its own share of parallel backward work.
+    BeforeBackwardMainDrain,
     /// The run thread, once the run's body has returned (its writer lock
     /// released) and before the run detaches.
     BeforeDetach,
@@ -783,62 +780,78 @@ pub(crate) fn admitted_v1() -> Result<(), String> {
     Ok(())
 }
 
-/// The receipt name of invocation `index`.
-fn invocation_name_v1(index: usize) -> String {
+/// The receipt name of invocation index. The width is a minimum.
+pub(crate) fn invocation_name_v1(index: usize) -> String {
     format!("invocation-{index:06}.json")
 }
 
-/// The number in a receipt's name, published (`invocation-NNNNNN.json`) or
-/// reserved (`invocation-NNNNNN.json.partial`).
+/// A current reservation or a legacy reservation or final receipt.
 fn invocation_index_v1(name: &str) -> Option<usize> {
-    let rest = name.strip_prefix("invocation-")?;
-    let digits = rest
-        .strip_suffix(".json")
-        .or_else(|| rest.strip_suffix(".json.partial"))?;
-    if digits.len() == 6 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        digits.parse().ok()
-    } else {
-        None
+    let (digits, suffix) = name.strip_prefix("invocation-")?.split_once(".json")?;
+    if !matches!(suffix, "" | ".partial" | ".reserved")
+        || digits.len() < 6
+        || (digits.len() > 6 && digits.starts_with('0'))
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
     }
+    digits.parse().ok()
 }
 
-/// Reserves the next receipt number under `output`: one past every number
-/// already published or reserved there, held by a new, empty `.partial`
-/// file that the receipt is later written to and renamed from.
+fn next_invocation_v1(index: usize) -> io::Result<usize> {
+    index
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("receipt invocation number exhausted"))
+}
+
+/// Reserves the next number under the writer lock. Publication never moves
+/// or removes this marker, so a directory scan cannot lose the reservation
+/// when a previous writer publishes after releasing its writer lock.
 fn reserve_invocation_v1(output: &Path) -> io::Result<InvocationV1> {
     let directory = output.join(RECEIPT_DIRECTORY_V1);
     std::fs::create_dir_all(&directory)?;
     let mut next = 0;
     for entry in std::fs::read_dir(&directory)? {
         if let Some(index) = entry?.file_name().to_str().and_then(invocation_index_v1) {
-            next = next.max(index + 1);
+            next = next.max(next_invocation_v1(index)?);
         }
     }
     loop {
-        let path = directory.join(invocation_name_v1(next));
-        let partial = directory.join(format!("{}.partial", invocation_name_v1(next)));
+        let name = invocation_name_v1(next);
+        let path = directory.join(&name);
+        let partial = directory.join(format!("{name}.partial"));
+        // In a mixed-version store, a legacy publisher may still move its
+        // partial to final. Check those names in that order.
+        if partial.try_exists()? || path.try_exists()? {
+            next = next_invocation_v1(next)?;
+            continue;
+        }
+        let marker = directory.join(format!("{name}.reserved"));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&partial)
+            .open(marker)
         {
             Ok(file) => {
                 file.sync_all()?;
                 sync_directory_v1(&directory)?;
+                sync_directory_v1(output)?;
                 return Ok(InvocationV1 {
                     index: next,
                     partial,
                     path,
                 });
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => next += 1,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                next = next_invocation_v1(next)?;
+            }
             Err(error) => return Err(error),
         }
     }
 }
 
 /// Makes a directory's entries durable on Linux. Elsewhere the file's own
-/// flush and the rename are all the platform offers.
+/// flush is used.
 fn sync_directory_v1(directory: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::fs::File::open(directory)?.sync_all()?;
@@ -979,21 +992,29 @@ impl RegistrationV1 {
         matches!(self.state, RegistrationStateV1::Refused)
     }
 
-    /// Whether the thread's run is still the attached one and has not begun
-    /// to detach (always true for an unplaced thread).
-    pub(crate) fn current_v1(&self) -> bool {
+    /// Claims one item while this registration still belongs to the active
+    /// run. The placement lock spans the claim so detach cannot begin in
+    /// between the generation check and marking an item running.
+    pub(crate) fn claim_if_current_v1<T>(&self, claim: impl FnOnce() -> Option<T>) -> Option<T> {
         match self.state {
-            RegistrationStateV1::Inert => true,
-            RegistrationStateV1::Refused => false,
+            RegistrationStateV1::Inert => claim(),
+            RegistrationStateV1::Refused => None,
             RegistrationStateV1::Registered {
                 controller,
                 generation,
                 ..
-            } => controller
-                .lock_v1()
-                .run
-                .as_ref()
-                .is_some_and(|run| run.generation == generation && !run.detaching),
+            } => {
+                let state = controller.lock_v1();
+                if state
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.generation == generation && !run.detaching)
+                {
+                    claim()
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1106,11 +1127,16 @@ pub(crate) struct OverlapGuardV1 {
     token: OverlapTokenV1,
 }
 
-/// Opens the overlap of `batch`, from the run thread, just before the helper
-/// that collects it is spawned. None unless the caller is placed.
-pub(crate) fn open_overlap_v1(batch: usize) -> Option<OverlapGuardV1> {
-    let current = CURRENT_V1.get()?;
-    current.controller.open_v1(current.generation, batch)
+/// Opens the overlap just before the collection helper is spawned. An
+/// unplaced caller has no guard. A stale caller gets a refusal.
+pub(crate) fn open_overlap_v1(batch: usize) -> Result<Option<OverlapGuardV1>, String> {
+    match CURRENT_V1.get() {
+        None => Ok(None),
+        Some(current) => current
+            .controller
+            .open_v1(current.generation, batch)
+            .map(Some),
+    }
 }
 
 impl OverlapGuardV1 {
@@ -1269,10 +1295,10 @@ fn receipt_hook_for_test_v1(directory: &Path) {
     }
 }
 
-/// Writes a receipt to stderr and, for a run that took its output's writer
-/// lock, under the number it reserved then: into the reservation's
-/// `.partial` file, flushed, and then renamed to its final name, so a
-/// receipt appears under that name only complete.
+/// Writes the receipt to a new staging file, flushes it, then links it at
+/// the final name. A final receipt is complete and publication cannot
+/// replace an existing one. The invocation's reservation survives either
+/// outcome.
 fn publish_receipt_v1(receipt: &Value, invocation: Option<&InvocationV1>) -> Result<(), String> {
     stderr_line_v1(receipt);
     let Some(invocation) = invocation else {
@@ -1284,7 +1310,7 @@ fn publish_receipt_v1(receipt: &Value, invocation: Option<&InvocationV1>) -> Res
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .truncate(true)
+            .create_new(true)
             .open(&invocation.partial)
             .map_err(|error| failed(&invocation.partial, error))?;
         file.write_all(&bytes)
@@ -1297,8 +1323,10 @@ fn publish_receipt_v1(receipt: &Value, invocation: Option<&InvocationV1>) -> Res
         .ok_or("a receipt path has no directory")?;
     #[cfg(test)]
     receipt_hook_for_test_v1(directory);
-    std::fs::rename(&invocation.partial, &invocation.path)
+    std::fs::hard_link(&invocation.partial, &invocation.path)
         .map_err(|error| failed(&invocation.path, error))?;
+    std::fs::remove_file(&invocation.partial)
+        .map_err(|error| failed(&invocation.partial, error))?;
     sync_directory_v1(directory).map_err(|error| failed(directory, error))
 }
 
@@ -1399,11 +1427,7 @@ impl ControllerV1 {
                 // The audit's details (delta §3.2, "The audit") are kept in
                 // production, not only counted.
                 if !COUNTED_ONLY_V1.contains(&kind) {
-                    if run.events.len() < MAX_KEPT_EVENTS_V1 {
-                        run.events.push(event.json_v1());
-                    } else {
-                        run.events_dropped += 1;
-                    }
+                    run.events.push(event.json_v1());
                 }
             }
             None if degradation => state.unattached_degradations += 1,
@@ -1667,7 +1691,6 @@ impl ControllerV1 {
             }
         };
         let mut unregistered = Vec::new();
-        let mut unregistered_count = 0usize;
         let mut exited = 0usize;
         let mut checked = 0usize;
         for &tid in &tasks {
@@ -1676,10 +1699,7 @@ impl ControllerV1 {
                 if comm.is_empty() {
                     exited += 1;
                 } else {
-                    unregistered_count += 1;
-                    if unregistered.len() < MAX_LISTED_UNREGISTERED_V1 {
-                        unregistered.push(json!({"tid": tid, "comm": comm}));
-                    }
+                    unregistered.push(json!({"tid": tid, "comm": comm}));
                 }
                 continue;
             };
@@ -1726,7 +1746,7 @@ impl ControllerV1 {
             .filter(|tid| !live.contains(tid))
             .count();
         let detail = json!({"cause": cause, "checked": checked, "exited": exited,
-            "unregistered_count": unregistered_count, "unregistered": unregistered});
+            "unregistered_count": unregistered.len(), "unregistered": unregistered});
         self.record_v1(state, "audit", false, None, detail);
     }
 
@@ -1759,7 +1779,6 @@ impl ControllerV1 {
             degradations: 0,
             kept_degradations: Vec::new(),
             events: Vec::new(),
-            events_dropped: 0,
             launches: Vec::new(),
             launches_reported: 0,
         });
@@ -1883,7 +1902,7 @@ impl ControllerV1 {
             "degradation_events": run.map_or(0, |run| run.degradations),
             "degradations": run.map(|run| &run.kept_degradations),
             "events": run.map(|run| &run.events),
-            "events_dropped": run.map_or(0, |run| run.events_dropped),
+            "events_dropped": 0,
             "unattached_degradation_events": state.unattached_degradations,
             "external_collector": (!launches.is_empty())
                 .then(|| json!({"backend": EXTERNAL_BACKEND_V1, "launches": launches})),
@@ -1891,13 +1910,17 @@ impl ControllerV1 {
             "error": outcome.err()})
     }
 
-    fn open_v1(&'static self, generation: u64, batch: usize) -> Option<OverlapGuardV1> {
+    fn open_v1(&'static self, generation: u64, batch: usize) -> Result<OverlapGuardV1, String> {
         let mut state = self.lock_v1();
-        if state.run.as_ref().map(|run| run.generation) != Some(generation) {
+        if !state
+            .run
+            .as_ref()
+            .is_some_and(|run| run.generation == generation && !run.detaching)
+        {
             let detail = json!({"cause": "open_overlap", "batch": batch,
                 "thread_generation": generation});
             self.record_v1(&mut state, "stale_generation", true, None, detail);
-            return None;
+            return Err(REFUSED_WORKER_V1.to_owned());
         }
         if let PhaseV1::Overlap { .. } = state.phase {
             let detail = json!({"open": state.phase, "batch": batch});
@@ -1916,7 +1939,7 @@ impl ControllerV1 {
             json!({"batch": batch}),
         );
         self.audit_v1(&mut state, "open_overlap");
-        Some(OverlapGuardV1 {
+        Ok(OverlapGuardV1 {
             token: OverlapTokenV1 {
                 controller: self,
                 generation,
@@ -2153,7 +2176,11 @@ pub(crate) mod test_support_v1 {
                 .collect(),
             Err(_) => return Vec::new(),
         };
-        paths.sort();
+        paths.sort_by_key(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(invocation_index_v1)
+        });
         paths
             .iter()
             .map(|path| {

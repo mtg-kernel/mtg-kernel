@@ -1693,33 +1693,35 @@ fn forward_encoded_chunk_dims_v1<D: NetDimsV1>(
     chunk: &[NativeEncodedDecisionViewV1<'_>],
     math: TrainingMathV1,
 ) -> Vec<GaeForwardOutcomeV1> {
+    let outcomes = chunk.iter().map(|encoded| {
+        match catch_unwind(AssertUnwindSafe(|| {
+            forward_with_tape_input_major_dims_v1::<D>(
+                parameters,
+                Some(input_major),
+                config,
+                *encoded,
+                math,
+            )
+            .map(Box::new)
+        })) {
+            Ok(result) => GaeForwardOutcomeV1::Completed(result),
+            Err(payload) => GaeForwardOutcomeV1::Panicked(payload),
+        }
+    });
     #[cfg(test)]
-    let mut first = true;
-    chunk
-        .iter()
-        .map(|encoded| {
-            let outcome = match catch_unwind(AssertUnwindSafe(|| {
-                forward_with_tape_input_major_dims_v1::<D>(
-                    parameters,
-                    Some(input_major),
-                    config,
-                    *encoded,
-                    math,
-                )
-                .map(Box::new)
-            })) {
-                Ok(result) => GaeForwardOutcomeV1::Completed(result),
-                Err(payload) => GaeForwardOutcomeV1::Panicked(payload),
-            };
-            #[cfg(test)]
-            if std::mem::take(&mut first) {
+    let outcomes = {
+        let mut first = true;
+        outcomes.inspect(move |outcome| {
+            if matches!(outcome, GaeForwardOutcomeV1::Completed(Ok(_)))
+                && std::mem::take(&mut first)
+            {
                 crate::cpu_placement_v1::worker_hook_for_test_v1(
                     crate::cpu_placement_v1::HookPointV1::WorkerProgress,
                 );
             }
-            outcome
         })
-        .collect()
+    };
+    outcomes.collect()
 }
 
 #[cfg(test)]

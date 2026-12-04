@@ -495,13 +495,17 @@ fn helper_v1(shared: &'static ParseAheadV1, reservation: Option<HelperReservatio
     }) {
         panic!("planned parse-ahead helper panic");
     }
-    // Before each claim from the process-wide queue: is the helper's run
-    // still the attached one, not yet detaching? If not, it takes no more
-    // work. It claims only parses its own run offered.
-    while exit.registration.current_v1() {
+    // Claim only this run's work. Take the queue lock before the placement
+    // lock, which spans the generation check and the slot's transition to
+    // Running. Detach releases the placement lock before draining helpers.
+    loop {
         #[cfg(test)]
         cpu_placement_v1::worker_hook_for_test_v1(cpu_placement_v1::HookPointV1::BeforeParseClaim);
-        let claimed = lock_v1(shared).claim_v1(owner);
+        let claimed = {
+            let mut state = lock_v1(shared);
+            exit.registration
+                .claim_if_current_v1(|| state.claim_v1(owner))
+        };
         let Some((key, kind, bytes)) = claimed else {
             break;
         };

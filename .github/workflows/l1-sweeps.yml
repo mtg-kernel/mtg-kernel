@@ -13,11 +13,18 @@ name: L1 crash sweeps
       - .github/workflows/l1-sweeps.yml
       - mtg-kernel/src/cpu_placement_v1.rs
       - mtg-kernel/src/cpu_placement_v1/**
+      - mtg-kernel/src/bin/native_expanded_training_run_v1.rs
+      - mtg-kernel/tests/native_cpu_placement_cli_v1.rs
       - mtg-kernel/src/native_expanded_training_run_v1.rs
       - mtg-kernel/src/native_expanded_training_run_v1/**
+      - mtg-kernel/src/expanded_deck_training_v1.rs
       - mtg-kernel/src/expanded_deck_training_v1/trajectory_parse_ahead_v1.rs
       - mtg-kernel/src/expanded_deck_training_v1/phase1_parallel_collection.rs
       - mtg-kernel/src/expanded_deck_training_v1/ordered_update_preparation.rs
+      - mtg-kernel/src/native_policy_train_step_v1/gae_v1.rs
+      - mtg-kernel/src/native_policy_train_step_v1/gae_v1/**
+      - mtg-kernel/src/native_policy_train_step_v1/exact_parallel_backward_v1.rs
+      - mtg-kernel/src/native_policy_train_step_v1/exact_parallel_backward_v1/**
   workflow_dispatch:
 
 permissions:

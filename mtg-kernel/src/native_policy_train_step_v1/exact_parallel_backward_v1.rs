@@ -1128,6 +1128,10 @@ fn drain_in_parallel_v1<T: Send, S>(
                     .ok()
             })
             .collect::<Vec<_>>();
+        #[cfg(test)]
+        crate::cpu_placement_v1::worker_hook_for_test_v1(
+            crate::cpu_placement_v1::HookPointV1::BeforeBackwardMainDrain,
+        );
         drain();
         for helper in helpers {
             if let Err(payload) = helper.join() {

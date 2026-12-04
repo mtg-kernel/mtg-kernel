@@ -3295,9 +3295,8 @@ fn a_gradient_point_differentiates_there_and_steps_the_state() {
 /// update's GAE forward workers and the exact backward's helpers register as
 /// learner threads before any work. Each family is checked in its own
 /// overlap: its first thread registers on the learner set L; the overlap is
-/// then closed, from another thread as the helper closes it, while that
-/// thread is at work, and the close puts the thread, and its expectation, on
-/// the granted CPUs G.
+/// then closed from another thread once the worker completes its first
+/// item. The worker and its expectation move to the granted CPUs G.
 #[test]
 fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
     use crate::cpu_placement_v1::test_support_v1::{platform_controller_v1, with_installed_v1};
@@ -3305,7 +3304,8 @@ fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
         attach_run_v1, close_overlap_v1, open_overlap_v1, HookCallV1, HookPointV1, PlacementModeV1,
         RoleV1,
     };
-    use std::sync::{Arc, Mutex};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
     let controller = platform_controller_v1(PlacementModeV1::Partition, Some(1))
         .expect("a partition needs two granted CPUs");
     let (granted, _, learner) = controller.sets_v1();
@@ -3324,34 +3324,39 @@ fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
                     let run = attach_run_v1(false, std::path::Path::new("/never-written"))
                         .unwrap()
                         .unwrap();
+                    let generation = controller.attached_v1().unwrap();
                     for family in ["native-gae-forward-", "native-gae-backward-"] {
-                        let guard = open_overlap_v1(1).unwrap();
+                        let guard = open_overlap_v1(1).unwrap().unwrap();
                         let (_, token) = guard.helper_v1();
                         let forced = Arc::new(Mutex::new(None::<i32>));
-                        let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        // Give a backward helper its first item even if the
+                        // run thread would otherwise drain the queue alone.
+                        let (progress_tx, progress_rx) = mpsc::channel();
+                        let progress_rx = Mutex::new(Some(progress_rx));
                         controller.set_test_hook_v1(Some(Arc::new({
                             let forced = Arc::clone(&forced);
-                            let progressed = Arc::clone(&progressed);
                             move |call: &HookCallV1| {
-                                if !call
-                                    .name
-                                    .as_deref()
-                                    .is_some_and(|name| name.starts_with(family))
-                                    || call.role != RoleV1::Learner
-                                    || call.batch.is_some()
+                                if family == "native-gae-backward-"
+                                    && call.point == HookPointV1::BeforeBackwardMainDrain
+                                {
+                                    if let Some(progress) = progress_rx.lock().unwrap().take() {
+                                        progress
+                                            .recv_timeout(Duration::from_secs(30))
+                                            .expect("a backward helper must complete an item");
+                                    }
+                                    return;
+                                }
+                                if call.point != HookPointV1::WorkerProgress
+                                    || !call
+                                        .name
+                                        .as_deref()
+                                        .is_some_and(|name| name.starts_with(family))
                                 {
                                     return;
                                 }
-                                if call.point == HookPointV1::WorkerProgress {
-                                    progressed.store(true, std::sync::atomic::Ordering::SeqCst);
-                                }
-                                if call.point != HookPointV1::AfterRegister {
-                                    return;
-                                }
-                                assert!(
-                                    progressed.load(std::sync::atomic::Ordering::SeqCst),
-                                    "{family} closed before numerical work"
-                                );
+                                assert_eq!(call.role, RoleV1::Learner);
+                                assert_eq!(call.batch, None);
+                                assert_eq!(call.generation, generation);
                                 let mut forced = forced.lock().unwrap();
                                 if forced.is_some() {
                                     return;
@@ -3370,6 +3375,7 @@ fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
                                     Some((RoleV1::Learner, learner)),
                                     "{family}"
                                 );
+                                assert_eq!(os.mask_v1(tid).unwrap(), learner, "{family}");
                                 std::thread::spawn(move || close_overlap_v1(Some(token)))
                                     .join()
                                     .unwrap();
@@ -3380,6 +3386,7 @@ fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
                                     "{family}"
                                 );
                                 *forced = Some(tid);
+                                progress_tx.send(()).unwrap();
                             }
                         })));
                         let step = profiled_step(&mut start.clone(), &batch, 2);
@@ -3387,7 +3394,7 @@ fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
                         step.unwrap();
                         assert!(
                             forced.lock().unwrap().is_some(),
-                            "no {family}* thread registered"
+                            "no {family}* thread performed work in the overlap"
                         );
                         drop(guard);
                     }

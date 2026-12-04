@@ -4386,6 +4386,10 @@ pub(crate) fn execute_with_staging_v1(
             !lagged,
             "collection_policy_lag_v1 is not available with a staged persistent-worker update",
         )?;
+        ensure(
+            !matches!(&command, ExpandedTrainingCommandV1::Update { .. }),
+            "serial Update does not accept a staged persistent-worker update",
+        )?;
     }
     match command {
         ExpandedTrainingCommandV1::ESupportedUpdate {

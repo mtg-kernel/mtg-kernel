@@ -162,6 +162,11 @@ fn run() -> Result<(), String> {
         if persistent.is_some() {
             return Err("--cpu-partition-v1 is not available with --persistent-actors".into());
         }
+        // The exact inference service has a process-wide host worker with
+        // no collection role. Placement cannot qualify that execution.
+        if gpu_inference.is_some() {
+            return Err("--cpu-partition-v1 is not available with --gpu-exact-inference".into());
+        }
         mtg_kernel::cpu_placement_v1::install_v1(placement)?;
     }
     // Zero: eager batching (every queued request, no extra wait).

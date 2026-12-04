@@ -5,6 +5,9 @@
 
 use super::*;
 use crate::cpu_placement_v1::test_support_v1::{is_receipt_path_v1, receipts_v1};
+use crate::cpu_placement_v1::{
+    invocation_name_v1, ControllerV1, PlacementModeV1, RECEIPT_DIRECTORY_V1, RECEIPT_SCHEMA_V1,
+};
 use crate::durable_publication_v1::crash_points_for_test_v1::{
     with_crash_at_path_v1, with_crash_point_v1, CrashPointV1,
 };
@@ -734,66 +737,65 @@ fn a_lag_run_stopped_at_an_update_resumes_to_the_uninterrupted_result_v1() {
 #[test]
 #[ignore = "slow: one crashed run and its resume per crash point; run before shipping a lag change"]
 fn a_lag_run_crashed_at_any_publication_resumes_to_the_uninterrupted_result_v1() {
-    crash_sweep_v1("lag-crash-points", false);
+    crash_sweep_v1("lag-crash-points", None);
 }
 
-/// The placement receipts of the invocations so far under `directory`
-/// (review round 1, finding 3): none without placement; with it, one per
-/// invocation, numbered in order, each with no degradation event, one attach
-/// and one detach, and its invocation's outcome from `outcomes`: an error
-/// that contains the text given, or None for a complete run.
+/// One clean receipt for each observed invocation, bound to its placement,
+/// filename and exact result. Unplaced invocations write no receipt.
 pub(super) fn assert_receipts_v1(
     case: &str,
     directory: &Path,
-    placed: bool,
-    outcomes: &[Option<&str>],
+    placement: Option<&ControllerV1>,
+    outcomes: &[Result<usize, &str>],
 ) {
     let receipts = receipts_v1(directory);
-    if !placed {
+    let Some(controller) = placement else {
         assert!(
             receipts.is_empty(),
             "{case}: an unplaced run wrote a placement receipt"
         );
         return;
-    }
+    };
     assert_eq!(
         receipts.len(),
         outcomes.len(),
         "{case}: one placement receipt per invocation"
     );
+    let (granted, collection, learner) = controller.sets_v1();
+    let mode = controller.mode_v1();
+    let partition = mode == PlacementModeV1::Partition;
     for (index, (receipt, outcome)) in receipts.iter().zip(outcomes).enumerate() {
         let at = format!("{case}, invocation {index}");
-        assert_eq!(receipt["invocation"], index, "{at}");
+        let path = directory
+            .join(RECEIPT_DIRECTORY_V1)
+            .join(invocation_name_v1(index));
+        assert!(path.is_file(), "{at}: missing {}", path.display());
+        for (field, expected) in [
+            ("schema", json!(RECEIPT_SCHEMA_V1)),
+            ("entry", json!("ordinary")),
+            ("mode", json!(mode)),
+            ("granted_cpus", json!(granted)),
+            ("collection_cpus", json!(partition.then_some(collection))),
+            ("learner_cpus", json!(partition.then_some(learner))),
+            ("invocation", json!(index)),
+            ("unattached_degradation_events", json!(0)),
+            ("error", json!(outcome.as_ref().err())),
+            ("completed_iterations", json!(outcome.as_ref().ok())),
+        ] {
+            assert_eq!(receipt.get(field), Some(&expected), "{at}: {field}");
+        }
         assert_eq!(
             receipt["degradation_events"], 0,
             "{at}: {}",
             receipt["degradations"]
         );
-        assert_eq!(receipt["unattached_degradation_events"], 0, "{at}");
         assert_eq!(receipt["event_counts"]["attach"], 1, "{at}");
         assert_eq!(receipt["event_counts"]["detach"], 1, "{at}");
-        match outcome {
-            Some(text) => assert!(
-                receipt["error"]
-                    .as_str()
-                    .is_some_and(|error| error.contains(text)),
-                "{at}: {}",
-                receipt["error"]
-            ),
-            None => {
-                assert_eq!(receipt["error"], Value::Null, "{at}");
-                assert_eq!(receipt["completed_iterations"], 3, "{at}");
-            }
-        }
     }
 }
 
-/// The crash sweep above for a run labelled `label`, under whatever CPU
-/// placement the calling thread has installed (`cpu_placement_tests` runs it
-/// under each placement, with `placed`). Placement receipts are not
-/// publications: the file checks leave them out, and `assert_receipts_v1`
-/// checks every invocation's receipt before each cleanup.
-pub(super) fn crash_sweep_v1(label: &str, placed: bool) {
+/// Sweep every publication under the supplied placement, or unplaced.
+pub(super) fn crash_sweep_v1(label: &str, placement: Option<&ControllerV1>) {
     let config = lag_config_v1(label, 3);
     config.validate_v1().unwrap();
     let directory = config.output_directory.clone();
@@ -807,7 +809,8 @@ pub(super) fn crash_sweep_v1(label: &str, placed: bool) {
     assert!(!crashed);
     assert_eq!(reference["complete"], true);
     assert_eq!(reference["actual_identity"]["adam_step"], 3);
-    assert_receipts_v1("uninterrupted", &directory, placed, &[None]);
+    let completed = Ok(config.iterations.len());
+    assert_receipts_v1("uninterrupted", &directory, placement, &[completed]);
     fs::rename(&directory, &reference_directory).unwrap();
     let reference_files: std::collections::BTreeMap<PathBuf, Vec<u8>> =
         files_under_v1(&reference_directory)
@@ -846,7 +849,8 @@ pub(super) fn crash_sweep_v1(label: &str, placed: bool) {
             assert!(crashed, "{case}: never reached");
             let error = crashed_run.unwrap_err();
             assert!(error.contains("injected crash"), "{case}: {error}");
-            assert_receipts_v1(&case, &directory, placed, &[Some("injected crash")]);
+            let failed = Err(error.as_str());
+            assert_receipts_v1(&case, &directory, placement, &[failed]);
             for (path, bytes) in files_under_v1(&directory) {
                 let name = path.file_name().unwrap().to_str().unwrap();
                 if (name.starts_with('.') && name.contains(".stage")) || is_receipt_path_v1(&path) {
@@ -872,7 +876,7 @@ pub(super) fn crash_sweep_v1(label: &str, placed: bool) {
                     "{case}: {field}"
                 );
             }
-            assert_receipts_v1(&case, &directory, placed, &[Some("injected crash"), None]);
+            assert_receipts_v1(&case, &directory, placement, &[failed, completed]);
             fs::remove_dir_all(&directory).unwrap();
         }
     }
@@ -891,8 +895,9 @@ fn a_lagged_update_recovered_with_staged_preparation_is_refused_v1() {
     config.validate_v1().unwrap();
     assert!(config.preparation_workers > 1);
     let directory = config.output_directory.clone();
-    let attempt = directory.join("iterations/000001/attempt-000000");
-    let update = attempt.join("update/update.json");
+    let iteration = directory.join("iterations/000001");
+    let update = iteration.join("attempt-000000/update/update.json");
+    let completion = iteration.join("complete.json");
     // The process stops right after update 1 is published, before its
     // commit.
     let (crashed, _, reached) =
@@ -902,7 +907,7 @@ fn a_lagged_update_recovered_with_staged_preparation_is_refused_v1() {
     assert!(reached);
     let error = crashed.unwrap_err();
     assert!(error.contains("injected crash"), "{error}");
-    assert!(!attempt.join("complete.json").exists());
+    assert!(!completion.exists());
     let mut document: Value = serde_json::from_slice(&fs::read(&update).unwrap()).unwrap();
     assert_eq!(
         document["update_preparation"]["schema"],
@@ -929,14 +934,12 @@ fn a_lagged_update_recovered_with_staged_preparation_is_refused_v1() {
         published(&after) == published(&before),
         "the refused resume published"
     );
-    assert!(!attempt.join("complete.json").exists());
+    assert!(!completion.exists());
     fs::remove_dir_all(&directory).unwrap();
 }
 
-/// A staged batch is refused before a lagged update dispatches (review round
-/// 1, finding 2): a serial lagged `Update`, which takes no staging argument,
-/// refuses a supplied staged batch instead of dropping it, before any of its
-/// inputs is read.
+/// A serial Update cannot consume a staged batch. Refusal comes before any
+/// input read, for both lagged and unlagged commands.
 #[test]
 fn a_staged_batch_is_refused_before_a_lagged_update_dispatches_v1() {
     let mut config = lag_config_v1("lag-staged-dispatch", 2);

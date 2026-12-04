@@ -300,9 +300,9 @@ fn disabled_placement_is_inert_and_takes_no_lock_v1() {
         assert!(child_v1(RoleV1::Collection).is_none());
         let registration = register_v1(None);
         assert!(!registration.refused_v1());
-        assert!(registration.current_v1());
+        assert_eq!(registration.claim_if_current_v1(|| Some(())), Some(()));
         drop(registration);
-        assert!(open_overlap_v1(1).is_none());
+        assert!(open_overlap_v1(1).unwrap().is_none());
         close_overlap_v1(None);
         assert_eq!(spawn_child_v1(|| Ok(7)).unwrap(), 7);
         assert!(timing_member_v1(true).is_none());
@@ -409,7 +409,7 @@ fn transitions_place_each_role_and_batch_v1() {
         let learner =
             WorkerV1::spawn_v1(controller, Some(os), "learner", child_v1(RoleV1::Learner));
         assert_eq!((mask(me), mask(learner.tid)), (g, g));
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         assert_eq!(
             controller.phase_v1(),
             PhaseV1::Overlap {
@@ -501,7 +501,7 @@ fn priority_lowers_only_the_open_batch_collection_and_never_raises_v1() {
     on_thread_v1(controller, move || {
         let policy = move |tid| os.thread_v1(tid).unwrap().policy;
         let run = attach_v1(Path::new("/never-written"));
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         let (helper_child, token) = guard.helper_v1();
         let helper = WorkerV1::spawn_v1(controller, Some(os), "helper", Some(helper_child));
         assert_eq!(policy(helper.tid), PolicyV1::Idle);
@@ -578,7 +578,7 @@ fn drift_is_reported_against_the_old_expectation_first_v1() {
         let learner =
             WorkerV1::spawn_v1(controller, Some(os), "learner", child_v1(RoleV1::Learner));
         os.force_v1(learner.tid, Some(set_v1("0")), None);
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         let history = controller.history_v1();
         let drift = history
             .iter()
@@ -609,7 +609,7 @@ fn the_audit_reports_an_obsolete_change_as_seen_then_repairs_it_v1() {
         let run = attach_v1(Path::new("/never-written"));
         let learner =
             WorkerV1::spawn_v1(controller, Some(os), "learner", child_v1(RoleV1::Learner));
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         let (_, token) = guard.helper_v1();
         close_overlap_v1(Some(token));
         os.force_v1(learner.tid, Some(set_v1("6-7")), None);
@@ -643,7 +643,7 @@ fn registration_precedes_work_across_a_transition_v1() {
     let (controller, os) = stand_in_controller_v1(PlacementModeV1::Partition);
     on_thread_v1(controller, move || {
         let run = attach_v1(Path::new("/never-written"));
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         let (_, token) = guard.helper_v1();
         let child = child_v1(RoleV1::Learner);
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -738,7 +738,7 @@ fn failed_calls_and_mismatches_are_counted_degradations_v1() {
         // Opening: the learner's new mask is ignored (a readback mismatch),
         // so the audit finds it on G (an audit mismatch).
         os.planned_v1().ignored_set_mask.insert(learner.tid);
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         os.planned_v1().ignored_set_mask.remove(&learner.tid);
         // Closing: it is found on G, not L (drift), and setting G fails.
         os.planned_v1().failing_set_mask.insert(learner.tid);
@@ -837,7 +837,7 @@ fn parse_ahead_helpers_release_their_reservation_last_v1() {
     helper_test_plan_v1().controller = controller_address_v1(controller);
     on_thread_v1(controller, move || {
         let run = attach_v1(Path::new("/never-written"));
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         let (helper_child, _) = guard.helper_v1();
         let collector = WorkerV1::spawn_v1(controller, Some(os), "collector", Some(helper_child));
         for case in ["return", "unwind", "spawn failure"] {
@@ -990,7 +990,7 @@ fn an_external_launch_records_its_launching_placement_v1() {
                 .unwrap()
                 .detail
         };
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         assert_eq!(spawn_child_v1(|| Ok(42)).unwrap(), 42);
         let record = launch();
         assert_eq!(record["mask"], "6-7");
@@ -1092,7 +1092,7 @@ fn an_external_launch_compares_the_launcher_with_its_expectation_v1() {
     on_thread_v1(controller, move || {
         let run = attach_v1(Path::new("/never-written"));
         let me = os.enter_v1();
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         assert_eq!(os.thread_v1(me).unwrap().mask, set_v1("6-7"));
         // A clean launch first: no degradation.
         spawn_child_v1(|| Ok(())).unwrap();
@@ -1352,7 +1352,7 @@ fn the_receipt_keeps_every_audit_detail_v1() {
         admitted_v1().unwrap();
         let learner =
             WorkerV1::spawn_v1(controller, Some(os), "learner", child_v1(RoleV1::Learner));
-        let guard = open_overlap_v1(1).unwrap();
+        let guard = open_overlap_v1(1).unwrap().unwrap();
         let (_, token) = guard.helper_v1();
         close_overlap_v1(Some(token));
         // An obsolete change, which the audit reports and repairs.
@@ -1448,7 +1448,7 @@ mod kernel {
                 let bystander = WorkerV1::spawn_v1(controller, None, "bystander", None);
                 let unregistered = (bystander.tid, os.mask_v1(bystander.tid).unwrap());
                 check_v1(controller, unregistered, "solo");
-                let guard = open_overlap_v1(1).unwrap();
+                let guard = open_overlap_v1(1).unwrap().unwrap();
                 check_v1(controller, unregistered, "open");
                 if partition {
                     assert_eq!(os.mask_v1(me).unwrap(), l);
@@ -1524,7 +1524,7 @@ mod kernel {
                 )
             };
             for round in 0..20 {
-                let guard = open_overlap_v1(round).unwrap();
+                let guard = open_overlap_v1(round).unwrap().unwrap();
                 let (_, token) = guard.helper_v1();
                 let racer = thread::spawn(move || {
                     thread::sleep(Duration::from_micros(200 * round as u64));
@@ -1654,14 +1654,21 @@ fn placement_audits_retain_all_events_and_live_bystanders_v1() {
                 .iter()
                 .rfind(|entry| entry["kind"] == "audit")
                 .unwrap();
-            (
-                audit["detail"]["unregistered"].as_array().unwrap().len(),
+            let unregistered = audit["detail"]["unregistered"].as_array().unwrap();
+            let bystanders = unregistered
+                .iter()
+                .filter(|entry| entry["comm"] == "audit-bystander")
+                .count();
+            let summary = (
+                bystanders,
                 events
                     .iter()
                     .filter(|entry| entry["kind"] == "rejoin")
                     .count(),
                 receipt["events_dropped"].clone(),
-            )
+            );
+            state.run.as_mut().unwrap().events.clear();
+            summary
         };
         assert_eq!((names, count, dropped), (65, 4096, json!(0)));
         run.finish_v1(Ok(json!({}))).unwrap();
@@ -1706,7 +1713,15 @@ fn a_helper_does_not_claim_after_detach_begins_v1() {
             controller_address_v1(controller)
         );
         let offered = key.clone();
-        collector.run_v1(move || offer_and_start_for_test_v1(&offered, b"{}".to_vec()));
+        collector.run_v1(move || {
+            wait_until_v1(
+                || {
+                    offer_and_start_for_test_v1(&offered, b"{}".to_vec());
+                    controller.reserved_helpers_v1() == 1
+                },
+                "a helper reservation",
+            );
+        });
         collector.finish_v1();
         claim_rx
             .recv_timeout(Duration::from_secs(30))

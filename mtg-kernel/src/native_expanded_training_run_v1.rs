@@ -2181,7 +2181,7 @@ fn start_next_collection_v1(
     // before its helper is spawned, and a failed spawn drops the guard here,
     // which closes the overlap again. The helper registers as its first
     // statement and closes the overlap when its collection returns.
-    let placement = cpu_placement_v1::open_overlap_v1(index);
+    let placement = cpu_placement_v1::open_overlap_v1(index)?;
     let (helper, token) = placement
         .as_ref()
         .map(cpu_placement_v1::OverlapGuardV1::helper_v1)

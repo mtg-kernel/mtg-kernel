@@ -54,21 +54,18 @@ fn partition_v1() -> &'static ControllerV1 {
         .expect("a partition needs two granted CPUs")
 }
 
-/// A timing document's deterministic contents (L1 pipeline design v4, §5
-/// item 2): every member but timings (names ending `_seconds` or `_ns`, and
-/// the phase profiles, which hold only timings) and worker telemetry, and of
-/// each pin that names a timing document or `run.json` only its path (such
-/// pins resolve within their own store, [`assert_pins_resolve_v1`]).
-/// `update_preparation` is compared without its own timings and worker
-/// telemetry (review round 1, finding 3).
+/// Compare timing documents' deterministic contents (v4 ?5 item 2). The
+/// duration fields, worker telemetry and opponent cache accounting can vary
+/// with scheduling. A validated pin of a timing document or run.json can
+/// also differ in its hash across stores, but its path still has to match.
 fn deterministic_v1(value: &Value) -> Value {
     match value {
         Value::Object(members) => {
             let names_timed = members
                 .get("path")
                 .and_then(Value::as_str)
-                .and_then(|path| Path::new(path).file_name()?.to_str().map(str::to_owned))
-                .is_some_and(|name| name == "run.json" || TIMED.contains(&name.as_str()));
+                .and_then(|path| Path::new(path).file_name()?.to_str())
+                .is_some_and(|name| name == "run.json" || TIMED.contains(&name));
             Value::Object(
                 members
                     .iter()
@@ -77,12 +74,11 @@ fn deterministic_v1(value: &Value) -> Value {
                             || name.ends_with("_ns")
                             || matches!(
                                 name.as_str(),
-                                "gae_phase_profile"
-                                    | "collection_phase_profile"
-                                    | "collection_worker_timings"
+                                "collection_worker_timings"
                                     | "worker_timings"
+                                    | "opponent_cache_hits"
                             )
-                            || (names_timed && name.as_str() != "path"))
+                            || (names_timed && name.as_str() == "sha256"))
                     })
                     .map(|(name, member)| (name.clone(), deterministic_v1(member)))
                     .collect(),
@@ -104,77 +100,78 @@ fn json_record_v1(bytes: &[u8]) -> Option<Value> {
     })
 }
 
-/// Every SHA-256 pin (`{"path", "sha256"}`) in a JSON value.
-fn pins_in_v1(value: &Value, pins: &mut Vec<(PathBuf, String)>) {
+/// The fixture's documents use PinnedFileV1 for objects with either pin
+/// member. A missing or malformed member must fail before normalization.
+fn pins_in_v1(case: &str, value: &Value, pins: &mut Vec<PinnedFileV1>) {
     match value {
+        Value::Object(members)
+            if members.contains_key("path") || members.contains_key("sha256") =>
+        {
+            pins.push(
+                serde_json::from_value(value.clone())
+                    .unwrap_or_else(|error| panic!("{case}: malformed file pin {value}: {error}")),
+            );
+        }
         Value::Object(members) => {
-            if let (Some(Value::String(path)), Some(Value::String(sha256))) =
-                (members.get("path"), members.get("sha256"))
-            {
-                pins.push((PathBuf::from(path), sha256.clone()));
-            }
             for member in members.values() {
-                pins_in_v1(member, pins);
+                pins_in_v1(case, member, pins);
             }
         }
         Value::Array(items) => {
             for item in items {
-                pins_in_v1(item, pins);
+                pins_in_v1(case, item, pins);
             }
         }
         _ => {}
     }
 }
 
-/// v4 §5 item 4 within one store (review round 1, finding 3): every SHA-256
-/// pin in the store's documents resolves to a file of that store with
-/// exactly that hash, pins of timing documents and `run.json` included. A
-/// store is read from its snapshot, never through the paths its pins name:
-/// the root those paths share is the store's own, though the store may
-/// since have been renamed. A pin of a file outside that root (a shared
-/// input) resolves on disk.
-fn assert_pins_resolve_v1(case: &str, files: &BTreeMap<PathBuf, Vec<u8>>) {
-    let mut pins = Vec::new();
-    for bytes in files.values() {
-        if let Some(document) = json_record_v1(bytes) {
-            pins_in_v1(&document, &mut pins);
+/// Resolve produced pins from the snapshot taken at the known logical root,
+/// even if the reference has since been moved. The config supplies the only
+/// pins that can be read from outside the store.
+fn assert_pins_resolve_v1(
+    case: &str,
+    root: &Path,
+    inputs: &[PinnedFileV1],
+    files: &BTreeMap<PathBuf, Vec<u8>>,
+) {
+    for (document, bytes) in files {
+        if is_receipt_path_v1(document) {
+            continue;
         }
-    }
-    // The root the store's own pins name: the prefix most pins share before
-    // a path of the store.
-    let mut roots: BTreeMap<PathBuf, usize> = BTreeMap::new();
-    for (path, _) in &pins {
-        if let Some(relative) = files
-            .keys()
-            .filter(|relative| path.ends_with(relative))
-            .max_by_key(|relative| relative.components().count())
-        {
-            let mut root = path.clone();
-            for _ in relative.components() {
-                root.pop();
-            }
-            *roots.entry(root).or_default() += 1;
-        }
-    }
-    let root = roots
-        .into_iter()
-        .max_by_key(|(_, count)| *count)
-        .map(|(root, _)| root);
-    for (path, sha256) in &pins {
-        let bytes = match root.as_ref().and_then(|root| path.strip_prefix(root).ok()) {
-            Some(relative) => files.get(relative).cloned().unwrap_or_else(|| {
-                panic!("{case}: pin {} names no file of its store", path.display())
-            }),
-            None => fs::read(path).unwrap_or_else(|error| {
-                panic!("{case}: pin {} outside the store: {error}", path.display())
-            }),
+        let Some(value) = json_record_v1(bytes) else {
+            continue;
         };
-        assert_eq!(
-            &digest(&bytes),
-            sha256,
-            "{case}: pin {} does not resolve within its store",
-            path.display()
+        let mut pins = Vec::new();
+        pins_in_v1(
+            &format!("{case}, {}", document.display()),
+            &value,
+            &mut pins,
         );
+        for pin in pins {
+            let path = &pin.path;
+            let actual = if let Ok(relative) = path.strip_prefix(root) {
+                let bytes = files.get(relative).unwrap_or_else(|| {
+                    panic!("{case}: pin {} names no file of its store", path.display())
+                });
+                digest(bytes)
+            } else {
+                assert!(
+                    inputs.contains(&pin),
+                    "{case}: pin {} is outside its store and is not a declared input",
+                    path.display()
+                );
+                digest(&fs::read(path).unwrap_or_else(|error| {
+                    panic!("{case}: declared input {}: {error}", path.display())
+                }))
+            };
+            assert_eq!(
+                actual,
+                pin.sha256,
+                "{case}: pin {} does not resolve",
+                path.display()
+            );
+        }
     }
 }
 
@@ -184,11 +181,13 @@ fn assert_pins_resolve_v1(case: &str, files: &BTreeMap<PathBuf, Vec<u8>>) {
 /// byte, and the timing documents in their deterministic contents.
 fn assert_same_files_v1(
     case: &str,
+    root: &Path,
+    inputs: &[PinnedFileV1],
     files: &BTreeMap<PathBuf, Vec<u8>>,
     reference: &BTreeMap<PathBuf, Vec<u8>>,
 ) {
-    assert_pins_resolve_v1(&format!("{case}, candidate"), files);
-    assert_pins_resolve_v1(&format!("{case}, reference"), reference);
+    assert_pins_resolve_v1(&format!("{case}, candidate"), root, inputs, files);
+    assert_pins_resolve_v1(&format!("{case}, reference"), root, inputs, reference);
     let published: BTreeSet<&PathBuf> = files
         .keys()
         .filter(|path| !is_receipt_path_v1(path))
@@ -253,6 +252,8 @@ fn every_placement_trains_the_same_states_and_bytes_v1() {
     let reference_states = after_states_v1(&reference);
     fs::rename(&config.output_directory, &reference_directory).unwrap();
     let reference_files = files_under_v1(&reference_directory);
+    let mut inputs = Vec::new();
+    pins_in_v1("configured inputs", &value(&config).unwrap(), &mut inputs);
     for (name, controller) in placements_v1() {
         let result = with_installed_v1(controller, || {
             run_native_expanded_training_v1(&config, None)
@@ -266,6 +267,8 @@ fn every_placement_trains_the_same_states_and_bytes_v1() {
         assert_eq!(after_states_v1(&result), reference_states, "{name}");
         assert_same_files_v1(
             name,
+            &config.output_directory,
+            &inputs,
             &files_under_v1(&config.output_directory),
             &reference_files,
         );
@@ -660,10 +663,10 @@ fn the_identity_gate_resolves_timing_document_pins_within_each_store_v1() {
     };
     let resolving = digest(&update_bytes);
     let reference = store(&resolving);
-    assert_same_files_v1("resolving", &store(&resolving), &reference);
+    assert_same_files_v1("resolving", root, &[], &store(&resolving), &reference);
     let unresolved = store(&"0".repeat(64));
     let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_same_files_v1("unresolved", &unresolved, &reference)
+        assert_same_files_v1("unresolved", root, &[], &unresolved, &reference)
     }));
     assert!(
         refused.is_err(),
@@ -792,7 +795,7 @@ fn real_validation_workers_register_before_work_across_a_transition_v1() {
                     .unwrap()
                     .unwrap();
                 let generation = controller.attached_v1().unwrap();
-                let guard = cpu_placement_v1::open_overlap_v1(1).unwrap();
+                let guard = cpu_placement_v1::open_overlap_v1(1).unwrap().unwrap();
                 let (_, token) = guard.helper_v1();
                 let checker = scope.spawn({
                     let release = Arc::clone(&release);
@@ -807,7 +810,11 @@ fn real_validation_workers_register_before_work_across_a_transition_v1() {
                             }
                         }
                         let release = ReleaseV1(release);
-                        let tid = held_rx.recv().unwrap();
+                        let tid = held_rx
+                            .recv_timeout(Duration::from_secs(30))
+                            .unwrap_or_else(|error| {
+                                panic!("{site}: no registration reached the hook: {error}")
+                            });
                         let os = controller.os_v1();
                         let mask = os.mask_v1(tid).unwrap();
                         controller.audit_for_test_v1();
@@ -842,6 +849,9 @@ fn real_validation_workers_register_before_work_across_a_transition_v1() {
                     .map(|_| ()),
                     _ => reverify_validated_collection(&collection, &trajectories),
                 };
+                // If no worker registered, drop the hook's sender before
+                // joining the receiver so the missing registration fails.
+                controller.set_test_hook_v1(None);
                 outcome.unwrap_or_else(|error| panic!("{site}: {error}"));
                 let tid = checker.join().unwrap();
                 let register = controller
@@ -858,7 +868,6 @@ fn real_validation_workers_register_before_work_across_a_transition_v1() {
                 run.finish_v1(Ok(json!({}))).unwrap();
             })
         });
-        controller.set_test_hook_v1(None);
     }
     fs::remove_dir_all(&config.output_directory).unwrap();
 }
@@ -871,7 +880,7 @@ fn real_validation_workers_register_before_work_across_a_transition_v1() {
 fn a_crashed_placed_lag_run_resumes_to_the_uninterrupted_result_v1() {
     for (name, controller) in placements_v1() {
         with_installed_v1(controller, || {
-            crash_sweep_v1(&format!("lag-crash-placed-{name}"), true)
+            crash_sweep_v1(&format!("lag-crash-placed-{name}"), Some(controller))
         });
         assert!(controller.attached_v1().is_none(), "{name}");
     }
@@ -890,8 +899,14 @@ fn the_placed_crash_receipt_check_refuses_an_unexpected_degradation_v1() {
     let receipts = directory.join(crate::cpu_placement_v1::RECEIPT_DIRECTORY_V1);
     let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(&receipts).unwrap();
+    let controller = platform_controller_v1(PlacementModeV1::Shared, None).unwrap();
+    let (granted, _, _) = controller.sets_v1();
+    let placement = Some(controller);
     let receipt = |invocation: usize, degradations: u64, error: Option<&str>| {
-        json!({"invocation": invocation, "degradation_events": degradations,
+        json!({"schema": crate::cpu_placement_v1::RECEIPT_SCHEMA_V1,
+            "entry": "ordinary", "mode": controller.mode_v1(), "granted_cpus": granted,
+            "collection_cpus": null, "learner_cpus": null,
+            "invocation": invocation, "degradation_events": degradations,
             "degradations": [], "unattached_degradation_events": 0,
             "event_counts": {"attach": 1, "detach": 1}, "error": error,
             "completed_iterations": error.is_none().then_some(3)})
@@ -903,10 +918,10 @@ fn the_placed_crash_receipt_check_refuses_an_unexpected_degradation_v1() {
         )
         .unwrap()
     };
-    let outcomes = [Some("injected crash"), None];
+    let outcomes = [Err("injected crash at a publication"), Ok(3)];
     write(0, receipt(0, 0, Some("injected crash at a publication")));
     write(1, receipt(1, 0, None));
-    assert_receipts_v1("clean", &directory, true, &outcomes);
+    assert_receipts_v1("clean", &directory, placement, &outcomes);
     for (case, invocation, value) in [
         ("a degradation during the resume", 1, receipt(1, 1, None)),
         (
@@ -917,7 +932,7 @@ fn the_placed_crash_receipt_check_refuses_an_unexpected_degradation_v1() {
     ] {
         write(invocation, value);
         let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assert_receipts_v1(case, &directory, true, &outcomes)
+            assert_receipts_v1(case, &directory, placement, &outcomes)
         }));
         assert!(refused.is_err(), "{case} passed");
         write(0, receipt(0, 0, Some("injected crash at a publication")));
@@ -925,13 +940,12 @@ fn the_placed_crash_receipt_check_refuses_an_unexpected_degradation_v1() {
     }
     // A missing receipt, and an unplaced run's receipt, fail it too.
     fs::remove_file(receipts.join("invocation-000001.json")).unwrap();
-    assert!(std::panic::catch_unwind(|| assert_receipts_v1(
-        "missing", &directory, true, &outcomes
-    ))
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_receipts_v1("missing", &directory, placement, &outcomes)
+    }))
     .is_err());
     assert!(
-        std::panic::catch_unwind(|| assert_receipts_v1("unplaced", &directory, false, &[]))
-            .is_err()
+        std::panic::catch_unwind(|| assert_receipts_v1("unplaced", &directory, None, &[])).is_err()
     );
     fs::remove_dir_all(&directory).unwrap();
 }
@@ -940,7 +954,8 @@ fn the_placed_crash_receipt_check_refuses_an_unexpected_degradation_v1() {
 fn the_identity_gate_refuses_a_completion_pin_with_no_hash_v1() {
     let path = PathBuf::from("iterations/000000/complete.json");
     let bytes = br#"{"iteration":0}"#.to_vec();
-    let pin_path = Path::new("/placement-pin-gate").join(&path);
+    let root = Path::new("/placement-pin-gate");
+    let pin_path = root.join(&path);
     let store = |pin: Value| {
         BTreeMap::from([
             (path.clone(), bytes.clone()),
@@ -953,8 +968,14 @@ fn the_identity_gate_refuses_a_completion_pin_with_no_hash_v1() {
     let reference = store(json!({"path": pin_path, "sha256": digest(&bytes)}));
     let candidate = store(json!({"path": pin_path}));
     assert!(
-        std::panic::catch_unwind(|| assert_same_files_v1("missing hash", &candidate, &reference))
-            .is_err(),
+        std::panic::catch_unwind(|| assert_same_files_v1(
+            "missing hash",
+            root,
+            &[],
+            &candidate,
+            &reference
+        ))
+        .is_err(),
         "an iteration pin without a hash passed"
     );
 }
@@ -986,11 +1007,18 @@ fn the_identity_gate_rejects_pins_to_another_store_v1() {
     let external = store(&other.join(&path));
     assert_same_files_v1(
         "own store",
+        &root,
+        &[],
         &store(&root.join(&path)),
         &store(&root.join(&path)),
     );
+    let declared = PinnedFileV1 {
+        path: other.join(&path),
+        sha256: digest(&bytes),
+    };
+    assert_same_files_v1("declared input", &root, &[declared], &external, &external);
     let accepted = std::panic::catch_unwind(|| {
-        assert_same_files_v1("undeclared external pin", &external, &external)
+        assert_same_files_v1("undeclared external pin", &root, &[], &external, &external)
     })
     .is_ok();
     fs::remove_dir_all(other).unwrap();
@@ -1069,14 +1097,18 @@ fn the_placed_crash_receipt_check_refuses_misbound_receipts_v1() {
         "event_counts": {"attach": 1, "detach": 1}, "error": error,
         "completed_iterations": null,
     });
-    let outcomes = [Some(error)];
+    let outcomes = [Err(error)];
+    let placement = Some(controller);
     let path = receipts.join("invocation-000000.json");
     let write =
         |path: &Path, value: &Value| fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
     write(&path, &clean);
-    assert_receipts_v1("clean", &directory, true, &outcomes);
+    assert_receipts_v1("clean", &directory, placement, &outcomes);
     let accepted = |case: &str| {
-        std::panic::catch_unwind(|| assert_receipts_v1(case, &directory, true, &outcomes)).is_ok()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_receipts_v1(case, &directory, placement, &outcomes)
+        }))
+        .is_ok()
     };
     let mut ignored = Vec::new();
     for (field, replacement) in [
