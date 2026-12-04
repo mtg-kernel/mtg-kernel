@@ -474,6 +474,11 @@ fn suspended_effect_batch_checkpoint_bytes_have_only_the_merge_base_fields() {
         restored.diagnostic_state_hash(),
         live.diagnostic_state_hash()
     );
+    // The merge base's bytes and hash for the same fixture (main at
+    // fefffe260; the round-13 report's b2-golden/ holds the generator, run
+    // in a scratch worktree at that commit, never committed).
+    assert_eq!(bytes.len(), 9888);
+    assert_eq!(live.diagnostic_state_hash(), 0xe901_e1b0_9606_8e16);
 }
 
 /// Round 13, review finding B2, the driver path: Pest Infestation destroys
@@ -551,6 +556,10 @@ fn driven_pest_infestation_order_checkpoint_is_the_drivers_operation() {
         restored.diagnostic_state_hash(),
         state.diagnostic_state_hash()
     );
+    // The merge base's bytes and hash for the same driven sequence (main at
+    // fefffe260; generator in the round-13 report's b2-golden/).
+    assert_eq!(bytes.len(), 10842);
+    assert_eq!(state.diagnostic_state_hash(), 0xf799_73ce_4b93_7edb);
 }
 
 // ---- 906142cbf: a crossing in the attack tax stops the declaration ------------
