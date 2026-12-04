@@ -3110,6 +3110,8 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
         flash_metamorph_manifest_v1(actor, "Lightning Bolt"),
         swift_crew_looker_tidebinder_v1(actor, "Lightning Bolt"),
         dack_chain_lightning_v1(actor, "Myr Enforcer", true),
+        dack_chain_lightning_v1(actor, "Myr Enforcer", false),
+        dack_chain_lightning_v1(actor, "Gingerbrute Token", true),
         dack_chain_lightning_v1(actor, "Gingerbrute Token", false),
         dack_oculus_v1(actor, true),
         chain_lightning_plain_v1(actor),

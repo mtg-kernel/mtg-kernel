@@ -101,6 +101,7 @@ RUN_FAMILIES = {
     ),
     "C/R family I": (
         "cr-i-flash-image-manifest-lightning-bolt", "cr-ir-dack-chain-myr-enforcer-pay",
+        "cr-ir-dack-chain-myr-enforcer-decline", "cr-ir-dack-chain-gingerbrute-token-pay",
         "cr-ir-dack-chain-gingerbrute-token-decline", "cr-ir-dack-oculus-pay", "cr-ir-chain-plain",
         "cr-ir-outstanding-old-controller",
     ),
