@@ -421,6 +421,72 @@ fn paid_attack_target_response_source_death_installs_original_controller_and_pai
     }
 }
 #[test]
+fn restore_refuses_a_sphinx_grant_with_no_target_printing() {
+    use crate::state::StackTargetContractV4;
+
+    let p = PlayerId::P0;
+    let (mut state, _, card, _) = scenario(p, "Lightning Bolt");
+    let installed_at = install(&mut state, p, card);
+    pay_existing(
+        &mut state,
+        p,
+        card,
+        true,
+        &[Target::Player(p.opponent())],
+        (0, false, None),
+    );
+    assert!(engine::validate_restored_cast_receipts_v1(&mut restore(&state)).is_ok());
+
+    let missing = u16::try_from(card_def::CARD_DEFS.len()).unwrap();
+    let history = &mut state.engine.event_history;
+    let event::CommittedEvent::SphinxLoreV1 {
+        journal:
+            JournalV1::Installed {
+                target: StackTargetContractV4::Object { card_def, .. },
+                stack_item_id,
+                ..
+            },
+    } = &mut history[installed_at as usize]
+    else {
+        panic!("expected a Sphinx grant");
+    };
+    *card_def = missing;
+    let stack_item_id = *stack_item_id;
+    let published_at = history
+        .iter()
+        .position(|event| {
+            matches!(
+                event, event::CommittedEvent::SphinxLoreV1 {
+                    journal: JournalV1::Published { item, .. },
+                } if item.v4.stack_item_id == stack_item_id
+            )
+        })
+        .unwrap();
+    let event::CommittedEvent::SphinxLoreV1 {
+        journal: JournalV1::Published { item, .. },
+    } = &mut history[published_at]
+    else {
+        unreachable!();
+    };
+    let StackTargetContractV4::Object { card_def, .. } = &mut item.v4.target_contracts[0] else {
+        panic!("expected the Sphinx's card target");
+    };
+    *card_def = missing;
+
+    let mut restored = restore(&state);
+    assert_eq!(
+        installation(&restored, installed_at).unwrap_err(),
+        "Sphinx grant names no matching printing"
+    );
+    assert_eq!(
+        engine::validate_restored_cast_receipts_v1(&mut restored)
+            .unwrap_err()
+            .0,
+        card
+    );
+}
+
+#[test]
 fn actual_deep_analysis_printed_and_granted_costs_remain_distinct_with_restore_both_seats() {
     for p in [PlayerId::P0, PlayerId::P1] {
         for granted in [false, true] {

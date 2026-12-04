@@ -3129,9 +3129,7 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
                 stack_item_id,
                 origin,
             } => {
-                if usize::from(origin.parent_card_def) >= card_def::CARD_DEFS.len()
-                    && is_infoset_template_v1(state, *copy)
-                {
+                if usize::from(origin.parent_card_def) >= card_def::CARD_DEFS.len() {
                     return Err((
                         source_of(*copy),
                         "a spell copy record names no matching parent printing".into(),
@@ -3494,7 +3492,20 @@ fn validate_spell_copy_departure_order_v1(state: &GameState) -> Result<(), (Obje
             }
             CommittedEvent::PublishedCastIdentityV1 { receipt } => {
                 let printing = match receipt.public_identity {
-                    crate::cast_identity_v1::PublicIdentityV1::Known { card_def } => Some(card_def),
+                    crate::cast_identity_v1::PublicIdentityV1::Known { card_def } => {
+                        if usize::from(card_def) >= card_def::CARD_DEFS.len() {
+                            let source = if state.objects.try_get(receipt.spell).is_some() {
+                                receipt.spell
+                            } else {
+                                ObjectId(0)
+                            };
+                            return Err((
+                                source,
+                                "a cast identity receipt names no matching printing".into(),
+                            ));
+                        }
+                        Some(card_def)
+                    }
                     crate::cast_identity_v1::PublicIdentityV1::Concealed { .. } => None,
                 };
                 issued.insert(at, (receipt.stack_item_id, printing));
@@ -47711,6 +47722,65 @@ mod tests {
             )
         );
         assert_restore_halts(&mut restored, template);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn restore_refuses_a_spell_copy_creation_with_no_parent_printing() {
+        let mut state = ready_game_in_main1(0);
+        let (_, _, token) = fence_sage_and_token(&mut state);
+        // The older history has the parent's cast marker but no receipt.
+        // The resolved copy still has its own creation and entry records.
+        assert_eq!(strip_history_events(&mut state, &["PublishedCastIdentityV1"]), 2);
+        assert_restores(&state);
+        let (_, _, mut origin) = spell_copy_creation_v1(&state, token).unwrap().unwrap();
+        origin.parent_card_def = u16::try_from(card_def::CARD_DEFS.len()).unwrap();
+        let altered = with_copy_origin(&state, token, origin, true);
+        let mut restored = serde_round_trip(&altered);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+            (
+                token,
+                "a spell copy record names no matching parent printing".into()
+            )
+        );
+        assert_restore_halts(&mut restored, token);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn restore_refuses_a_departed_cast_with_no_public_printing() {
+        let (mut state, _, [lower, upper]) = weather_with_two_live_storm_copies();
+        let counter = put_in_hand(&mut state, PlayerId::P1, "Counterspell");
+        fence_pool(&mut state, PlayerId::P1, &[ManaColor::U; 2], 0);
+        step(&mut state, Action::Pass).unwrap();
+        step(&mut state, Action::CastSpell(counter)).unwrap();
+        step(&mut state, Action::ChooseTarget(Target::Object(lower))).unwrap();
+        advance_until_decision(&mut state);
+        pass_until_one_stack_item_resolves(&mut state);
+        assert_eq!(state.objects.get(counter).zone, Zone::Graveyard);
+        assert_eq!(state.stack.last().unwrap().source, upper);
+        assert_restores(&state);
+
+        let history = &mut state.engine.event_history;
+        let at = history
+            .iter()
+            .position(|event| matches!(
+                event, CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == counter
+            ))
+            .unwrap();
+        let CommittedEvent::PublishedCastIdentityV1 { receipt } = &mut history[at] else {
+            unreachable!();
+        };
+        receipt.public_identity = crate::cast_identity_v1::PublicIdentityV1::Known {
+            card_def: u16::try_from(card_def::CARD_DEFS.len()).unwrap(),
+        };
+        let mut restored = serde_round_trip(&state);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+            (counter, "a cast identity receipt names no matching printing".into())
+        );
+        assert_restore_halts(&mut restored, counter);
     }
 
     #[test]
