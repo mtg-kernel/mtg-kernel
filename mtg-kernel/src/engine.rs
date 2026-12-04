@@ -52009,6 +52009,10 @@ mod t17_r13_sweep_i2_tests;
 #[path = "engine/t17_r13_sweep_i3_tests.rs"]
 mod t17_r13_sweep_i3_tests;
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r13_x_cx1_tests.rs"]
+mod t17_r13_x_cx1_tests;
+
 #[cfg(all(
     test,
     feature = "limited-fdn-fixtures",
