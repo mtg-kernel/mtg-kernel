@@ -54,6 +54,11 @@ impl PreparedNonmanaActionV1 {
                     .expect("synchronous prepared hand reveal remains live");
             }
             Self::RevealHandCard(object) => {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "prepared creature reveal",
+                );
                 // spellbench-public-reveal: the chosen creature is revealed as a cost.
                 for observer in [PlayerId::P0, PlayerId::P1] {
                     state

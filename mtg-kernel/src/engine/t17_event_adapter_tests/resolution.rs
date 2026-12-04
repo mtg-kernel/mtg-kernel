@@ -290,14 +290,43 @@ fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
         ("Incubator Token", false, true),
     ] {
         let mut state = world();
-        let source = put(&mut state, P0, "Esika's Chariot", Zone::Battlefield);
+        // Anger lets the newly cast Chariot attack once it is crewed.
+        put(&mut state, P0, "Anger", Zone::Graveyard);
+        put(&mut state, P0, "Mountain", Zone::Battlefield);
+        let source = put(&mut state, P0, "Esika's Chariot", Zone::Hand);
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+        drive_to_item(&mut state, source, StackItemKind::Spell, None, &[]);
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
+        drive_to_item(
+            &mut state,
+            source,
+            StackItemKind::TriggeredAbility,
+            None,
+            &[],
+        );
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
+
+        let cat_def = card_def::card_id_by_name("Green Cat Token").unwrap();
+        let cats: Vec<_> = state.players[0]
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|id| state.objects.get(*id).card_def == cat_def)
+            .collect();
+        assert_eq!(cats.len(), 2);
         let def = card_def::card_id_by_name(token).unwrap();
-        event::propose_and_commit(&mut state, ProposedEvent::create_token(def, P0));
-        let original = *state.players[0].battlefield.last().unwrap();
-        if doubled {
-            put(&mut state, P0, "Elspeth, Storm Slayer", Zone::Battlefield);
-        }
-        if transformed {
+        let original = if transformed {
+            event::propose_and_commit(&mut state, ProposedEvent::create_token(def, P0));
+            let original = *state.players[0].battlefield.last().unwrap();
+            event::add_plus_one_counters(&mut state, original, P0, 1).unwrap();
             event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(original, 1));
             put(
                 &mut state,
@@ -305,8 +334,52 @@ fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
                 "Staff of the Storyteller",
                 Zone::Battlefield,
             );
+            original
+        } else {
+            cats[0]
+        };
+        if doubled {
+            let elspeth = put(&mut state, P0, "Elspeth, Storm Slayer", Zone::Battlefield);
+            crate::planeswalker_v1::add_loyalty_counters(&mut state, elspeth, 5);
         }
-        let context = ctx(&state, source, &[Target::Object(original)]);
+
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        for cat in cats {
+            let target = Target::Object(cat);
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&target)
+            ));
+            step(&mut state, Action::ChooseEffectTarget(target)).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectTargets {
+                can_finish: true,
+                ..
+            }
+        ));
+        step(&mut state, Action::FinishEffectSelection).unwrap();
+        drive_to_item(
+            &mut state,
+            source,
+            StackItemKind::ActivatedAbility,
+            None,
+            &[],
+        );
+        assert_eq!(
+            resolve_top_of_stack(&mut state),
+            ResolutionProgress::Complete
+        );
+        assert!(can_attack(&state, source));
+        let context = stack_context(
+            &mut state,
+            source,
+            StackItemKind::TriggeredAbility,
+            Some(Target::Object(original)),
+            &[source],
+        );
         let (fits, crossed) = boundary(
             &state,
             source,
@@ -332,8 +405,9 @@ fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
                 .filter(|&&id| id != original && s.objects.get(id).card_def == def)
                 .count()
         };
-        assert_eq!(copies(&fits), if doubled { 2 } else { 1 });
-        assert_eq!(copies(&crossed), 1);
+        let initial = copies(&state);
+        assert_eq!(copies(&fits) - initial, if doubled { 2 } else { 1 });
+        assert_eq!(copies(&crossed) - initial, 1);
         if transformed {
             assert!(
                 fits.eternal_v1

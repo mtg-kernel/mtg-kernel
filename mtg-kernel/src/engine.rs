@@ -10508,6 +10508,9 @@ fn commit_sacrifice_owned(state: &mut GameState, chosen: &[ObjectId], fiend_paym
             || (fiend_payment.is_none() && event::sacrifice_batch_replaced_v1(state, chosen)))
     {
         event::commit_sacrifice_death_group_v1(state, chosen);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return;
+        }
         crate::linked_aura_operation_v1::end_batch(state).defer_crossing_v1();
         return;
     }
@@ -37336,7 +37339,8 @@ fn materialize_begin_cast_with_quote_v1(
     let granted_method = (forced_cast_method.is_none()
         && origin_zone == Zone::Graveyard
         && graveyard_adventure.is_none()
-        && unambiguous_graveyard_cast_method(def).is_none())
+        && unambiguous_graveyard_cast_method(def).is_none()
+        && !meter.crossed())
     .then(|| granted_graveyard_cast_method_v1(player, spell_id, state, &meter))
     .flatten();
     let graveyard_bestow = cfg!(feature = "eternal-fixtures")

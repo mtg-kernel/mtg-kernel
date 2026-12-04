@@ -189,7 +189,7 @@ fn priority_menu_castability_previews_carry_and_stop_at_the_quoted_card() {
         );
     });
     let (cost, all) = crossings(&state, advance_until_decision_in_driver_v1);
-    let previews = previews(&all);
+    let mut previews = previews(&all);
     // Every charge of the menu's quotes is one of this call's.
     let named: Vec<_> = all
         .iter()
@@ -198,10 +198,9 @@ fn priority_menu_castability_previews_carry_and_stop_at_the_quoted_card() {
         .collect();
     walk_order(&named, fireblast, gush, menu);
     assert!(cost > menu, "the advance passes charge too");
-    for crossing in previews
-        .iter()
-        .filter(|crossing| [fireblast, gush].contains(&crossing.source))
-    {
+    previews.retain(|crossing| [fireblast, gush].contains(&crossing.source));
+    assert_eq!(previews.len() as u64, menu);
+    for crossing in previews {
         // The menu is not issued: the call returns the bound halt.
         assert_eq!(
             crossing.result,
@@ -707,7 +706,7 @@ fn announcement_route_roster_previews_carry_and_stop_at_the_card() {
 #[test]
 fn finish_cast_discard_projection_carries_and_stops_at_the_spell() {
     let mut state = world();
-    state.players[0].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
+    let swamp = put(&mut state, P0, "Swamp", Zone::Battlefield);
     let target = put(&mut state, P1, "Wild Mongrel", Zone::Battlefield);
     let discarded = put(&mut state, P0, "Brainstorm", Zone::Hand);
     put(&mut state, P0, "Island", Zone::Hand);
@@ -735,35 +734,46 @@ fn finish_cast_discard_projection_carries_and_stops_at_the_spell() {
     }
     assert!(offered, "the discard form's cost is a FinishCast discard");
     let staged = pending(&state);
-    let def = &card_def::CARD_DEFS[state.objects.get(shards).card_def as usize];
-    let method = finalized_cast_method(
-        &staged,
-        state
-            .stack
-            .last()
-            .and_then(|item| item.v4.cast_method)
-            .unwrap(),
-        def,
-    );
-    let projection = preview_steps(&state, |state, meter| {
-        assert!(spell_costs_v1::prepare_final_spell_payment_v1(
-            state,
-            &staged,
-            method,
-            &[discarded],
-            meter
-        )
-        .is_some());
+    // The projected actions are the chosen discard and one Swamp payment.
+    // Count their direct commits on a copy, independently of preparation.
+    let mut projected = state.clone();
+    projected.engine.pending_cast = None;
+    projected.engine.pending_discard = None;
+    start_at(&mut projected, 0);
+    commit_discarded_card(&mut projected, discarded);
+    assert_eq!(projected.objects.get(discarded).zone, Zone::Graveyard);
+    let discard_steps = steps_since_decision_v1(&projected);
+    let plan = mana::PaymentPlan {
+        taps: vec![(swamp, crate::mana::ManaColor::B)],
+        ..Default::default()
+    };
+    assert_eq!(pay_plan(&mut projected, P0, &plan), 1);
+    let projection = steps_since_decision_v1(&projected);
+    assert!(discard_steps > 0);
+    assert_eq!(projection - discard_steps, 2, "one Tap and one ManaAdded");
+
+    let (_, all) = crossings(&state, |s| {
+        let result = step(s, Action::Discard(vec![discarded]));
+        if s.engine.halted.is_none() {
+            assert!(s.engine.pending_cast.is_none());
+            assert!(s.engine.pending_discard.is_none());
+            assert_eq!(s.stack.last().map(|item| item.source), Some(shards));
+            assert!(s.objects.get(swamp).tapped);
+        }
+        result
     });
-    assert!(projection >= 1, "the projected discard commits its events");
-    let (_, all) = crossings(&state, |s| step(s, Action::Discard(vec![discarded])));
     let previews = previews(&all);
     assert_eq!(previews.len() as u64, projection);
     for crossing in &previews {
         assert_eq!(crossing.source, shards, "charge {}", crossing.charge);
         assert_eq!(crossing.result, Ok(()));
         // Nothing was paid: the card is still in hand and the cast staged.
+        assert_eq!(
+            crossing.world.engine.event_history,
+            state.engine.event_history
+        );
         assert_eq!(crossing.world.objects.get(discarded).zone, Zone::Hand);
+        assert!(!crossing.world.objects.get(swamp).tapped);
         assert_eq!(crossing.world.engine.pending_cast, Some(staged.clone()));
         assert!(crossing.world.engine.pending_discard.is_some());
     }
