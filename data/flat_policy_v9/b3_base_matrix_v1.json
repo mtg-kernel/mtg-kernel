@@ -6377,6 +6377,296 @@
         "v9_digest": "903c29b203ec8bf47ff687233e7e1fd1bd5406caa871877f0aec33c8e54d2bfc"
       }
     ],
+    "cr-damage-range-multi-blocker-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "15dd3a21db1798b3b4429d6982bc285086b80005762f41a7557d19af970385fd"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "24850b71cccc78dea57f866a04d14e1720bdc2ffa6b04e78d8409c0ff626bf9b"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "f52aac6ca99772a78458874aa7402930c37ef5d47af4f4d2b1f04421f55725ac"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "657543291d3e334a30f090e204c12c15ea7357e7cceb207c3b98364acc265484"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "1601f1a789f85aff9def29438d6d3c33ffaad7c8b12205dff2d462a4082c15bc"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "8de7ab08a2a86f71dc2fe69450c6340b6efd8dd794152e7a611faea8e55ab70a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "c57323f32bf6bfe0d85f9dff4f208c4afac51f2243544986a16c7b0ee52bc352"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "136c124bed54d00dd94cb8725c0984754254fee17dd596e127a0778a2817d2ba"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 10,
+        "v9_digest": "1f61fb3f330fd93d49224590d5fd68aa18e2d40f6aa95d64dd42e9a09df7ca4f"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 11,
+        "v9_digest": "6cc3fe966242e8334c268cad7957c869b743593b6d078376e5707915b84c9724"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 12,
+        "v9_digest": "5ad2a6f61d7d089bbde3fc64d9c5f6b3fbf3201b4d8fac81d92cd499e506e60a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 13,
+        "v9_digest": "0fcff0128e3a39cd3e9f2f58e76349cd85343fa12984606ea52039628cae763a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 14,
+        "v9_digest": "2b014672ebeecb67a36467e0fe714474cd9ea276f41c384a766f2a170bae491a"
+      }
+    ],
+    "cr-damage-range-multi-blocker-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "15dd3a21db1798b3b4429d6982bc285086b80005762f41a7557d19af970385fd"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 3,
+        "v9_digest": "24850b71cccc78dea57f866a04d14e1720bdc2ffa6b04e78d8409c0ff626bf9b"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "f52aac6ca99772a78458874aa7402930c37ef5d47af4f4d2b1f04421f55725ac"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "657543291d3e334a30f090e204c12c15ea7357e7cceb207c3b98364acc265484"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 6,
+        "v9_digest": "1601f1a789f85aff9def29438d6d3c33ffaad7c8b12205dff2d462a4082c15bc"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 7,
+        "v9_digest": "8de7ab08a2a86f71dc2fe69450c6340b6efd8dd794152e7a611faea8e55ab70a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 8,
+        "v9_digest": "c57323f32bf6bfe0d85f9dff4f208c4afac51f2243544986a16c7b0ee52bc352"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 9,
+        "v9_digest": "136c124bed54d00dd94cb8725c0984754254fee17dd596e127a0778a2817d2ba"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 10,
+        "v9_digest": "1f61fb3f330fd93d49224590d5fd68aa18e2d40f6aa95d64dd42e9a09df7ca4f"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 11,
+        "v9_digest": "6cc3fe966242e8334c268cad7957c869b743593b6d078376e5707915b84c9724"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 12,
+        "v9_digest": "5ad2a6f61d7d089bbde3fc64d9c5f6b3fbf3201b4d8fac81d92cd499e506e60a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 13,
+        "v9_digest": "0fcff0128e3a39cd3e9f2f58e76349cd85343fa12984606ea52039628cae763a"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 14,
+        "v9_digest": "2b014672ebeecb67a36467e0fe714474cd9ea276f41c384a766f2a170bae491a"
+      }
+    ],
     "cr-i-flash-image-manifest-lightning-bolt-p0": [
       {
         "outcomes": [
