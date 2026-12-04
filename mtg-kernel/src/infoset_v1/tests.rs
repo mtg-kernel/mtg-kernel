@@ -873,6 +873,222 @@ fn bounced_glint_hawk_optional_cost_restores_and_exports_for_owner() {
 }
 
 #[cfg(feature = "eternal-fixtures")]
+#[test]
+fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
+    use crate::mana::ManaColor;
+    use crate::rl::ActionSemanticV1;
+    use crate::state::{GameState, SpellCastRouteV4, Zone};
+
+    fn alter_offer(state: &mut GameState, offer_index: usize) {
+        let Some(CommittedEvent::SpellResolutionOptionalCostOfferedV1 { item, .. }) =
+            state.engine.event_history.get_mut(offer_index)
+        else {
+            panic!("missing Highway Robbery offer");
+        };
+        item.v4.paid_cost_refs[0].zone_change_count += 1;
+    }
+
+    const DIFFERENT_OFFER: &str = "resolving spell row differs from the row its offer kept";
+    let p0 = PlayerId::P0;
+    let p1 = PlayerId::P1;
+    let id = |name| card_id_by_name(name).unwrap();
+    let lists = [
+        [
+            "Wrenn and Six",
+            "Highway Robbery",
+            "Mountain",
+            "Plains",
+            "Forest",
+            "Swamp",
+        ]
+        .map(id)
+        .to_vec(),
+        [id("Relic of Progenitus"), id("Island"), id("Island")].to_vec(),
+    ];
+    let mut state = copy_game(&lists, &[p0, p1, p0, p0, p0]);
+    let wrenn = hand_card(&state, p0, id("Wrenn and Six"));
+    let robbery = hand_card(&state, p0, id("Highway Robbery"));
+    let land = hand_card(&state, p0, id("Mountain"));
+    let relic = hand_card(&state, p1, id("Relic of Progenitus"));
+    propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(robbery, Zone::Graveyard),
+    );
+    propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(relic, Zone::Battlefield),
+    );
+
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(wrenn)).unwrap();
+    pass_until_stack_empty(&mut state);
+    crate::planeswalker_v1::change_loyalty(&mut state, wrenn, 4);
+    step(&mut state, Action::ActivateAbility(wrenn, 2)).unwrap();
+    pass_until_stack_empty(&mut state);
+
+    state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
+    step(&mut state, Action::CastSpell(robbery)).unwrap();
+    let decision = advance_until_decision(&mut state);
+    assert!(
+        matches!(decision, Decision::ChooseCostTargets { ref candidates, .. }
+        if candidates.contains(&land)),
+        "{decision:?}"
+    );
+    step(&mut state, Action::ChooseCostTarget(land)).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass {
+            player: PlayerId::P0,
+            ..
+        }
+    ));
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.source, robbery);
+    assert_eq!(
+        item.v4
+            .source_contract
+            .unwrap()
+            .spell_cast_origin
+            .unwrap()
+            .route,
+        SpellCastRouteV4::RetraceV1,
+    );
+    let [paid] = item.v4.paid_cost_refs.as_slice() else {
+        panic!("retrace should have one land payment");
+    };
+    assert_eq!(paid.object, land);
+    assert_eq!(paid.zone, Zone::Graveyard);
+    assert_eq!(
+        paid.zone_change_count,
+        state.objects.get(land).zone_change_count
+    );
+
+    step(&mut state, Action::Pass).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass {
+            player: PlayerId::P1,
+            ..
+        }
+    ));
+    state.players[1].mana_pool[ManaColor::C.pool_index()] = 1;
+    step(&mut state, Action::ActivateAbility(relic, 1)).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert_eq!(state.stack.len(), 2);
+    let offer = loop {
+        match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                step(&mut state, Action::Pass).unwrap();
+            }
+            decision => break decision,
+        }
+    };
+    assert!(
+        matches!(
+            offer,
+            Decision::ChooseOptionalCost {
+                player: PlayerId::P0,
+                discard_payable: true,
+                ..
+            }
+        ),
+        "{offer:?}"
+    );
+    assert_eq!(state.objects.get(land).zone, Zone::Exile);
+    let item = state.stack.last().unwrap();
+    assert!(
+        item.v4.paid_cost_refs[0].zone_change_count < state.objects.get(land).zone_change_count
+    );
+    let offer_index = state.engine.event_history.iter().position(|event| {
+        matches!(event, CommittedEvent::SpellResolutionOptionalCostOfferedV1 { item: offered, .. } if offered.as_ref() == item)
+    }).expect("the genuine offer kept the resolving spell row");
+
+    let template = import_template();
+    let mut altered = state.clone();
+    alter_offer(&mut altered, offer_index);
+    for viewer in [p0, p1] {
+        for (mode, export) in EXPORT_MODES {
+            let at = format!("{viewer:?} {mode}");
+            let exported = export(&token_input(&state, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let payload = PayloadV1::new(&exported, &template, viewer, 0).expect("payload");
+            let mut imported = PayloadV1::from_bytes(&payload.to_bytes())
+                .and_then(|payload| payload.import())
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            let imported_state = imported.game_state();
+            let item = imported_state.stack.last().unwrap();
+            let source = item.source;
+            let paid = item.v4.paid_cost_refs[0];
+            let exiled = imported_state.objects.get(paid.object);
+            assert_eq!(exiled.card_def, id("Mountain"), "{at}");
+            assert_eq!(exiled.zone, Zone::Exile, "{at}");
+            assert_eq!(paid.zone, Zone::Graveyard, "{at}");
+            assert!(paid.zone_change_count < exiled.zone_change_count, "{at}");
+            let decline = imported
+                .diagnostic_current_action_semantics()
+                .unwrap()
+                .iter()
+                .position(|action| {
+                    matches!(
+                        action,
+                        ActionSemanticV1::ChooseOptionalCostUse {
+                            use_cost: false,
+                            ..
+                        }
+                    )
+                })
+                .expect("decline Highway Robbery's offer");
+            let after = resume_with(&mut imported, decline as u32)
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert!(
+                matches!(after, FastActorResponseV1::Decision(_)),
+                "{at}: {after:?}"
+            );
+            let resumed = imported.game_state();
+            assert!(
+                resumed.stack.is_empty() && resumed.engine.pending_optional_cost.is_none(),
+                "{at}"
+            );
+            assert_eq!(resumed.objects.get(source).zone, Zone::Graveyard, "{at}");
+            assert_eq!(resumed.objects.get(paid.object).zone, Zone::Exile, "{at}");
+
+            assert_export_refused(
+                export(&token_input(&altered, viewer, &lists)),
+                RefusalCodeV1::R2,
+                &format!(
+                    "the export's stack continuation does not authenticate: {DIFFERENT_OFFER}"
+                ),
+                &at,
+            );
+            if viewer == p0 && mode == "v1" {
+                let mut altered = exported.state;
+                alter_offer(&mut altered, offer_index);
+                let mut payload = payload;
+                payload.state = serde_json::to_value(&altered).unwrap();
+                payload.state_sha256 = super::export::canonical_digest_with_schema(
+                    &altered,
+                    &payload.handles,
+                    &payload.schema,
+                );
+                payload.sha256 = payload.envelope_digest();
+                assert_eq!(
+                    payload.import().err(),
+                    Some(format!("payload stack spell: {DIFFERENT_OFFER}"))
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
 const REANIMATED_HAWK_OFFER: crate::engine::Decision =
     crate::engine::Decision::ChooseOptionalCost {
         player: PlayerId::P1,
