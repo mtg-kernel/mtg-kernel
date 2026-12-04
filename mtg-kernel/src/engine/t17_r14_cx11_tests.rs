@@ -110,7 +110,8 @@ fn fireblast_multi_sacrifice_stops_before_linked_batch_end() {
     );
     assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
     assert!(fit.engine.pending_cast.is_none());
-    assert_eq!(fit.stack.last().map(|item| item.source), Some(fireblast));
+    // Soul-Scar Mage's prowess trigger goes on the stack above Fireblast.
+    assert!(fit.stack.iter().any(|item| item.source == fireblast));
     for mountain in [first, second] {
         assert_eq!(fit.objects.get(mountain).zone, Zone::Exile);
         assert_eq!(crossed.objects.get(mountain).zone, Zone::Battlefield);
