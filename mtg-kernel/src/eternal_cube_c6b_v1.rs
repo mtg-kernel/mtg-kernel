@@ -486,6 +486,12 @@ fn discard_selected(
         state,
         &cards.iter().map(|card| card.object).collect::<Vec<_>>(),
     );
+    // E3 settles a crossing with the resolving source on both discard paths.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "C6b discard follow-up");
     let count = u16::try_from(
         nonlands
             .iter()

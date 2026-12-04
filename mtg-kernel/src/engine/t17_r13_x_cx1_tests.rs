@@ -46,21 +46,29 @@ fn pass_for_creature_entry(state: &mut GameState, name: &str, color: ManaColor) 
     source
 }
 
-/// Keeps the whole advance's meter visible. The exact fit reaches priority;
-/// `around_receipt` puts the selected event at 65,537 and checks the prefix.
 fn at_bound(
     state: &GameState,
     source: ObjectId,
     receipt: impl Fn(&CommittedEvent) -> bool,
 ) -> (GameState, GameState) {
+    at_bound_with_decision(state, source, receipt, |decision| {
+        matches!(decision, Decision::CastSpellOrPass { .. })
+    })
+}
+
+/// Keeps the whole advance's meter visible. The exact fit reaches the
+/// expected decision, and `around_receipt` checks the event prefix at 65,537.
+fn at_bound_with_decision(
+    state: &GameState,
+    source: ObjectId,
+    receipt: impl Fn(&CommittedEvent) -> bool,
+    expected: impl FnOnce(&Decision) -> bool,
+) -> (GameState, GameState) {
     assert_ne!(source, ObjectId(0));
     let mut pilot = state.clone();
     start_at(&mut pilot, 0);
     let ready = advance_until_decision_in_driver_v1(&mut pilot);
-    assert!(
-        matches!(ready, Decision::CastSpellOrPass { .. }),
-        "{ready:?}"
-    );
+    assert!(expected(&ready), "unexpected exact-fit decision: {ready:?}");
     let cost = steps_since_decision_v1(&pilot);
     assert!((1..=128).contains(&cost), "fixture cost: {cost}");
 
@@ -119,6 +127,25 @@ fn tokens(state: &GameState, name: &str) -> Vec<ObjectId> {
         .collect()
 }
 
+fn first_discard(cards: [ObjectId; 2]) -> impl Fn(&CommittedEvent) -> bool {
+    move |event| {
+        matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Hand, to: Zone::Graveyard, .. }
+            if cards.contains(object))
+    }
+}
+
+fn pick_discards(state: &mut GameState, cards: [ObjectId; 2]) {
+    for card in cards {
+        let target = Target::Object(card);
+        assert!(matches!(
+            advance_until_decision(state),
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&target)
+        ));
+        step(state, Action::ChooseEffectTarget(target)).unwrap();
+    }
+}
+
 /// The next advance discards the whole hand or resumes after both picks.
 fn epiphany_ready(choose_discards: bool) -> (GameState, ObjectId, [ObjectId; 2]) {
     let mut state = world();
@@ -138,15 +165,7 @@ fn epiphany_ready(choose_discards: bool) -> (GameState, ObjectId, [ObjectId; 2])
     step(&mut state, Action::ChooseEffectOption(2)).unwrap();
     pass_for_resolution(&mut state, source, StackItemKind::Spell);
     if choose_discards {
-        for card in drawn {
-            let target = Target::Object(card);
-            assert!(matches!(
-                advance_until_decision(&mut state),
-                Decision::ChooseEffectTargets { legal_targets, .. }
-                    if legal_targets.contains(&target)
-            ));
-            step(&mut state, Action::ChooseEffectTarget(target)).unwrap();
-        }
+        pick_discards(&mut state, drawn);
     }
     (state, source, drawn)
 }
@@ -155,11 +174,7 @@ fn epiphany_ready(choose_discards: bool) -> (GameState, ObjectId, [ObjectId; 2])
 fn occult_epiphany_discard_crossing_stops_before_spirit_setup() {
     for choose_discards in [false, true] {
         let (state, source, drawn) = epiphany_ready(choose_discards);
-        let discard = |event: &CommittedEvent| {
-            matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Hand, to: Zone::Graveyard, .. }
-                if drawn.contains(object))
-        };
-        let (fit, crossed) = at_bound(&state, source, discard);
+        let (fit, crossed) = at_bound(&state, source, first_discard(drawn));
         assert_eq!(fit.objects.get(source).zone, Zone::Graveyard);
         assert_eq!(tokens(&fit, SPIRIT).len(), 2);
         assert!(tokens(&crossed, SPIRIT).is_empty());
@@ -249,4 +264,71 @@ fn seasoned_cryomancer_first_tap_crossing_stops_before_counters_and_next_target(
     }
     assert!(crossed.objects.get(first).tapped);
     assert!(!crossed.objects.get(second).tapped);
+}
+
+fn assert_c6b_discard_stopped(before: &GameState, crossed: &GameState, cards: [ObjectId; 2]) {
+    assert!(
+        crossed
+            .eternal_v1
+            .as_ref()
+            .is_none_or(|eternal| eternal.c6b.discarded_nonlands.is_empty()),
+        "the discard crossing leaves no nonland count"
+    );
+    assert!(
+        crossed.engine.pending_triggers.is_empty(),
+        "the discard crossing queues no trigger"
+    );
+    assert!(crossed.stack.is_empty());
+    assert_eq!(
+        crossed.players[P0.index()].library,
+        before.players[P0.index()].library,
+        "the discard crossing is followed by no draw"
+    );
+    assert_eq!(
+        cards
+            .iter()
+            .filter(|&&card| crossed.objects.get(card).zone == Zone::Graveyard)
+            .count(),
+        1,
+        "only the crossing discard moves a card"
+    );
+}
+
+#[test]
+fn seasoned_pyromancer_discard_crossing_stops_before_nonland_record_and_draw() {
+    let mut state = world();
+    let cards =
+        ["Lightning Bolt", "Llanowar Elves"].map(|name| put(&mut state, P0, name, Zone::Hand));
+    put(&mut state, P0, "Island", Zone::Library);
+    put(&mut state, P0, "Forest", Zone::Library);
+    let source = pass_for_creature_entry(&mut state, "Seasoned Pyromancer", ManaColor::R);
+    let (fit, crossed) = at_bound(&state, source, first_discard(cards));
+
+    assert!(fit.players[P0.index()].library.is_empty());
+    assert_eq!(fit.players[P0.index()].hand.len(), 2);
+    assert_eq!(tokens(&fit, ELEMENTAL).len(), 2);
+    assert_c6b_discard_stopped(&state, &crossed, cards);
+    assert!(tokens(&crossed, ELEMENTAL).is_empty());
+}
+
+#[test]
+fn seasoned_cryomancer_discard_crossing_stops_before_reflexive_trigger() {
+    let mut state = world();
+    let cards =
+        ["Lightning Bolt", "Llanowar Elves"].map(|name| put(&mut state, P0, name, Zone::Library));
+    let top_after_draw = put(&mut state, P0, "Plains", Zone::Library);
+    let keep = put(&mut state, P0, "Island", Zone::Hand);
+    let source = pass_for_creature_entry(&mut state, "Seasoned Cryomancer", ManaColor::U);
+    // The entry's draws precede the discard offer and the measured advance.
+    pick_discards(&mut state, cards);
+    assert_eq!(state.players[P0.index()].library, vec![top_after_draw]);
+    let (fit, crossed) = at_bound_with_decision(&state, source, first_discard(cards), |ready| {
+        matches!(ready, Decision::ChooseTargets { player: P0, spell, remaining: 2, can_finish: true, .. }
+            if *spell == source)
+    });
+
+    assert!(fit.engine.pending_effect.is_none());
+    assert_eq!(fit.engine.pending_triggers.len(), 1);
+    assert_eq!(fit.players[P0.index()].hand, vec![keep]);
+    assert_c6b_discard_stopped(&state, &crossed, cards);
 }
