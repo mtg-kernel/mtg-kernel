@@ -7927,6 +7927,186 @@
         "v9_digest": "b3f03c980ec0c60c4ff1290c9eb5e4b765ff60a9f2727b3cef081f8c673d6b43"
       }
     ],
+    "cr-ir-dack-oculus-fetch-tie-p0": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "b722b74a9289dd514a7615353162087d520347532c0f22a9f0adeaceeec3ae5d"
+      },
+      {
+        "outcomes": [
+          "Refuses(InvalidReference)",
+          "Refuses(InvalidReference)",
+          "Refuses(InvalidReference)",
+          "Refuses(InvalidReference)",
+          "Refuses(InvalidReference)"
+        ],
+        "step": 3,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "b1efca9629e3aa4257f81e158abe6380e6db23f28732fb78627f100faf31c3cc"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "ce96ef212ce293bf3cf4d6ae2ca74fa45d70da592bccb9be970d7dbb0a7fa359"
+      },
+      {
+        "outcomes": [
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)"
+        ],
+        "step": 9,
+        "v9_digest": null
+      }
+    ],
+    "cr-ir-dack-oculus-fetch-tie-p1": [
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 2,
+        "v9_digest": "b722b74a9289dd514a7615353162087d520347532c0f22a9f0adeaceeec3ae5d"
+      },
+      {
+        "outcomes": [
+          "Refuses(InvalidReference)",
+          "Refuses(InvalidReference)",
+          "Refuses(InvalidReference)",
+          "Refuses(InvalidReference)",
+          "Refuses(InvalidReference)"
+        ],
+        "step": 3,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 4,
+        "v9_digest": "b1efca9629e3aa4257f81e158abe6380e6db23f28732fb78627f100faf31c3cc"
+      },
+      {
+        "outcomes": [
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes",
+          "Encodes"
+        ],
+        "step": 5,
+        "v9_digest": "ce96ef212ce293bf3cf4d6ae2ca74fa45d70da592bccb9be970d7dbb0a7fa359"
+      },
+      {
+        "outcomes": [
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)"
+        ],
+        "step": 6,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)"
+        ],
+        "step": 7,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)"
+        ],
+        "step": 8,
+        "v9_digest": null
+      },
+      {
+        "outcomes": [
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)",
+          "Refuses(InconsistentReference)"
+        ],
+        "step": 9,
+        "v9_digest": null
+      }
+    ],
     "cr-ir-dack-oculus-pay-p0": [
       {
         "outcomes": [
