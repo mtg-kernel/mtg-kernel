@@ -153,32 +153,30 @@ class ValidatorCopyAgreementTests(unittest.TestCase):
             groups = data if isinstance(data, list) else data.get("cases", data.get("encoded", []))
             if isinstance(data, dict) and "refused" in data:
                 groups = data["encoded"] + data["refused"]
-            for case in groups:
+            for index, case in enumerate(groups):
                 if case.get("observation") is not None:
-                    out.append((case.get("label", variable), case["observation"]))
+                    out.append((case.get("label", f"{variable} case {index}"), case["observation"]))
         return out
 
     def test_the_copy_agrees_with_v7_on_every_case_and_mutation(self):
-        compared = disagreements = 0
-        failures = []
+        from test_features_v12_action_coverage import V7_COEXISTENCE_ERROR, V7_COEXISTENCE_REFUSALS
+
         for label, observation in self.cases():
-            try:
-                base = relaxed_base(observation)
-            except v12.FeatureSchemaError:
-                continue
-            if base is None:
-                continue
-            for name, mutated in mutations(base):
-                if not exception_free(mutated):
+            with self.subTest(case=label):
+                try:
+                    base = relaxed_base(observation)
+                except v12.FeatureSchemaError as error:
+                    # The action-coverage comparison pins this waiver at
+                    # each of its exact decision keys and error text.
+                    self.assertIn(label, V7_COEXISTENCE_REFUSALS, str(error))
+                    self.assertEqual(str(error), V7_COEXISTENCE_ERROR)
                     continue
-                compared += 1
-                frozen, copied = frozen_outcome(mutated), copy_outcome(mutated)
-                if frozen != copied:
-                    disagreements += 1
-                    failures.append(f"{label} / {name}: V7 {frozen!r} V12 {copied!r}")
-        print(f"compared {compared} observations")
-        self.assertGreater(compared, 10)
-        self.assertEqual(failures, [], "\n".join(failures[:20]))
+                if base is None:
+                    continue
+                for name, mutated in mutations(base):
+                    if exception_free(mutated):
+                        with self.subTest(mutation=name):
+                            self.assertEqual(copy_outcome(mutated), frozen_outcome(mutated))
 
 
 if __name__ == "__main__":

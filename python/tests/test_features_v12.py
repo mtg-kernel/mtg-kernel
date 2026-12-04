@@ -359,6 +359,19 @@ class RustParityTests(unittest.TestCase):
         path = export_path("MTG_KERNEL_FLAT_V9_PARITY_OUT")
         fixture = json.loads(Path(path).read_text())
         self.assertEqual(fixture["schema"], "flat-policy-v9-parity-cases-1")
+        seats = ("p0", "p1")
+        keys = []
+        for case in fixture["cases"]:
+            observation = case["observation"]
+            actor = observation["acting_player"]
+            self.assertIn(actor, seats)
+            opponent = observation["projection"]["battlefield"][1 - seats.index(actor)]
+            # The exported card names are elided. Lotus Petal is the only
+            # artifact on the opponent's battlefield in charge_fixture_v1.
+            artifacts = [card for card in opponent if card["characteristics"]["type_flags"]["artifact"]]
+            self.assertEqual(len(artifacts), 1, f"{actor}: expected one Lotus Petal")
+            keys.append((actor, artifacts[0]["counters"].get("charge", 0)))
+        self.assertCountEqual(keys, [(seat, charge) for seat in seats for charge in (0, 3)])
         self.assert_rust_matches(fixture)
 
     def test_cube_rust_cases_match_bit_for_bit(self):

@@ -48,6 +48,64 @@ FAMILY_P = ("p-attack-target", "p-damage-range", "p-force-of-will-pitch", "p-lon
 # B21's departed hidden-source target session (round 3), exported with its
 # transformations.
 B21_SESSIONS = ("s-departed-hidden-target",)
+# The runs in coverage_cases_v1 and cr_runs_v1, with the scenario named
+# before its seat suffix. Each must export original decisions for both seats.
+RUN_FAMILIES = {
+    "I": (
+        "flash-painter-pay", "flash-image-painter", "brainstorm-miracle-hidden",
+        "brainstorm-miracle-cast", "brainstorm-miracle-decline", "flash-image-both",
+        "flash-spider-man-both", "echo-miracle-cast", "echo-miracle-decline",
+        "tinker-mox-diamond-without-lands",
+    ),
+    "L": (
+        "image-legend-keep-copy", "two-images-legend", "show-and-tell-legends",
+        "seven-legends", "two-groups-one-controller", "legend-waiting-trigger", "interleaved-legend",
+    ),
+    "S": (
+        "tidebinder-key", "tidebinder-monolith", "tidebinder-departed", "production-tidebinder-departed",
+        "tidebinder-reverted-copy", "tidebinder-hidden-trigger", "tidebinder-hidden-trigger-control",
+        "tidebinder-fetchland", "tidebinder-hidden-source-menu",
+    ),
+    "W": (
+        "witch-bolt-pay", "witch-bolt-decline", "witch-image-covenant", "witch-kappa-covenant",
+        "witch-tutor", "witch-brainstorm",
+    ),
+    "rule H": (
+        "rule-h-m-x", "rule-h-m-y", "rule-h-c-x", "rule-h-c-pending-x", "rule-h-known-basic",
+        "rule-h-f-x", "rule-h-f-y", "rule-h-search-tie",
+        "rule-h-m-x-production", "rule-h-m-y-production", "rule-h-c-x-production", "rule-h-c-y-production",
+        "rule-h-c-pending-x-production", "rule-h-c-pending-y-production",
+        "rule-h-f-x-production", "rule-h-f-y-production",
+    ),
+    "P runs": (
+        "menace-include-first", "menace-exclude-first",
+        *(f"draw-miracle-{answer}-{drawer}" for answer in ("cast", "decline", "departed")
+          for drawer in ("self", "other")),
+    ),
+    "C": (
+        *(f"cr-c-{route}-{answer}"
+          for route in ("reanimate", "animate-dead", "exhume", "shallow-grave", "corpse-dance",
+                        "recurring-nightmare", "goblin-welder", "flash", "through-the-breach")
+          for answer in ("copy", "decline")),
+        "cr-c-show-and-tell-llanowar-elves-copy", "cr-c-show-and-tell-none-decline",
+        "cr-c-tinker-depth-0-copy", "cr-c-oath-copy", "cr-c-reanimate-painter-s-servant",
+        "cr-c-reanimate-mox-diamond", "cr-c-flash-metamorph-manifest-lightning-bolt",
+    ),
+    "R": (
+        "cr-r1-shelldock-departed", "cr-r1-shelldock-stays", "cr-r1-shelldock-departed-with-ability",
+        "cr-r1-shelldock-fetch-tie", "cr-r1-shelldock-waiting-trigger", "cr-r1-sculler-countered",
+        "cr-r2-firebolt-manifest", "cr-r3-manifest-attacker", "cr-r-face-down-record",
+        "cr-r-swift-crew-lightning-bolt", "cr-r-swift-crew-removed-lightning-bolt",
+        "cr-r-swift-crew-tidebinder-lightning-bolt", "cr-r-swift-crew-looker-tidebinder-lightning-bolt",
+        "cr-r-cauldron-grant-lightning-bolt", "cr-r-cauldron-grant-mother-of-runes",
+    ),
+    "C/R family I": (
+        "cr-i-flash-image-manifest-lightning-bolt", "cr-ir-dack-chain-myr-enforcer-pay",
+        "cr-ir-dack-chain-gingerbrute-token-decline", "cr-ir-dack-oculus-pay", "cr-ir-chain-plain",
+        "cr-ir-outstanding-old-controller",
+    ),
+    "C/R family P": ("cr-p-shelldock-taken", "cr-p-memory-jar", "cr-p-scarlett"),
+}
 # Ruling B-F: no Cube session enables foundations combat, so the damage
 # range is unreachable in M3. Its rows stay refused by the reference.
 UNREACHABLE = ("p-damage-range",)
@@ -136,6 +194,9 @@ BASE_DIFFERENCES = {
 # that reference check and encodes it (mtg-kernel/mtg-kernel#1121). Any other
 # encoded Rust refusal fails.
 ENCODED_RUST_REFUSALS = frozenset(f"cr-r-face-down-record-{seat}/opponent/step-2" for seat in ("p0", "p1"))
+# TODO(integration): fill in the actor's trigger-ordering steps from the
+# production Cube export. The placeholders cannot match an exported step.
+SHELLDOCK_WAITING_TRIGGER_STEPS = {"p0": -1, "p1": -1}
 
 
 def with_canonical_known_hands(case: dict) -> dict:
@@ -224,6 +285,15 @@ def outcome(case: dict, *, detail_differences: bool = False) -> str:
     return f"differs: {', '.join(differs)}" if differs else "matches"
 
 
+def numbered_options(actor: str, source: dict, count: int) -> list[dict]:
+    return [
+        {"schema_version": 5, "selected_index": index, "stable_id": f"legal-action-v5:test-option-{index}",
+         "display_text": None, "semantic": {"action_kind": "choose_effect_option", "actor": actor,
+                                           "source": source, "option_index": index, "option_count": count}}
+        for index in range(count)
+    ]
+
+
 class ActionCoverageParityTests(unittest.TestCase):
     fixture: dict
 
@@ -249,16 +319,32 @@ class ActionCoverageParityTests(unittest.TestCase):
         self.assertIn(self.fixture["schema"], (COVERAGE_SCHEMA, RECORDED_SCHEMA))
         self.assertEqual(self.fixture["feature_contract_digest"], v12.feature_contract_fingerprint())
 
+    def test_the_export_contains_every_scenario_for_both_seats(self):
+        self.fixture_only()
+        encoded = [case["label"] for case in self.fixture["encoded"]]
+        labels = encoded + [case["label"] for case in self.fixture["refused"]]
+        self.assertCountEqual(labels, set(labels), "each decision label must occur once")
+
+        # The one-decision sessions have bare labels. For runs, only an
+        # original visit (run/role/step) can establish that a run is present.
+        sessions = {label for label in encoded if "/" not in label}
+        visits = {label.split("/", 1)[0] for label in labels if label.count("/") == 2}
+        expected = set()
+        families = [("P sessions", FAMILY_P, sessions), ("B21 sessions", B21_SESSIONS, sessions)]
+        families.extend((family, names, visits) for family, names in RUN_FAMILIES.items())
+        for family, names, exported in families:
+            wanted = {f"{name}-{seat}" for name in names for seat in SEATS}
+            expected.update(wanted)
+            with self.subTest(family=family):
+                self.assertEqual({label for label in exported if label.rsplit("-", 1)[0] in names}, wanted)
+        self.assertEqual({label.split("/", 1)[0] for label in labels} - expected, set(),
+                         "unexpected scenarios in the fixture export")
+
     def test_the_reference_matches_every_encoded_case(self):
-        labels = [case["label"] for case in self.fixture["encoded"]]
-        self.assertTrue(labels)
-        if not self.recorded:
-            for name in FAMILY_P + B21_SESSIONS:
-                for seat in SEATS:
-                    self.assertIn(f"{name}-{seat}", labels)
+        self.assertTrue(self.fixture["encoded"])
         failures = []
-        kept_refusals = 0
-        base_differences = 0
+        kept_refusals = []
+        base_differences = []
         for case in self.fixture["encoded"]:
             label = case["label"]
             pinned = label in BASE_DIFFERENCES
@@ -271,24 +357,22 @@ class ActionCoverageParityTests(unittest.TestCase):
             if pinned:
                 self.assertEqual(case.get("admitted"), False, label)
                 self.assertTrue(explained_base_difference(case, result), (label, result))
-                base_differences += 1
+                base_differences.append(label)
                 continue
-            if case["label"] in V7_COEXISTENCE_REFUSALS:
+            if label in V7_COEXISTENCE_REFUSALS:
                 # B26 keeps V7's coexistence refusal for exactly these base
                 # successes (see V7_COEXISTENCE_REFUSALS); they must still
                 # refuse, never encode differently.
-                self.assertEqual(case.get("admitted"), False, case["label"])
-                if result == "refuses: " + V7_COEXISTENCE_ERROR:
-                    kept_refusals += 1
-                    continue
+                self.assertEqual(case.get("admitted"), False, label)
+                self.assertEqual(result, "refuses: " + V7_COEXISTENCE_ERROR, label)
+                kept_refusals.append(label)
+                continue
             if result != "matches":
-                failures.append((case["label"], result))
-        print(f"{kept_refusals} base successes keep V7's coexistence refusal")
-        print(f"{base_differences} base successes keep a pinned base difference")
+                failures.append((label, result))
         self.assertEqual(failures, [])
         if not self.recorded:
-            self.assertEqual(kept_refusals, len(V7_COEXISTENCE_REFUSALS))
-            self.assertEqual(base_differences, len(BASE_DIFFERENCES))
+            self.assertCountEqual(kept_refusals, V7_COEXISTENCE_REFUSALS)
+            self.assertCountEqual(base_differences, BASE_DIFFERENCES.keys())
 
     def marked_cases(self) -> list[dict]:
         return [case for case in self.fixture["encoded"]
@@ -399,27 +483,74 @@ class ActionCoverageParityTests(unittest.TestCase):
         self.assertTrue({"painter", "phantasmal_image_copy", "superior_spider_man_copy", "miracle"} <= issuers,
                         issuers)
 
+    def test_interposed_counts_agree_with_issuer_evidence(self):
+        """B25: extra rows can agree with the marker's count and still refuse
+        at the check that binds the count to the issuer's evidence."""
+        self.fixture_only()
+        errors = {
+            "miracle": "a Miracle reveal is two options of a card in the actor's own hand",
+            "painter": "Painter's color is five options of its own unchosen battlefield permanent",
+            "multiversal_passage_type": "Multiversal Passage's type is five options",
+            "entry_life_payment": "an entry life payment is its own land's fee, payable or not",
+            "mox_diamond": "Mox Diamond's options are its controller's hand lands",
+            "phantasmal_image_copy": "Phantasmal Image's options are the other creature permanents, P0's first",
+            "superior_spider_man_copy": "Superior Spider-Man's options are the nontoken creature cards in graveyards",
+            "vivi_ornitier": "Vivi Ornitier's options are consecutive splits of one amount",
+        }
+        self.assertEqual(set(errors), set(v12.INTERPOSED_ISSUERS))
+        examples = {}
+        for case in self.marked_cases():
+            observation = case["observation"]
+            marker = observation["extensions"]["flat_v9"]["interposed_effect_choice"]
+            examples.setdefault(marker["issuer"], observation)
+
+        # Use the suspended Flash from the Painter example for issuers
+        # without an exported interposed menu, with their own valid evidence.
+        synthetic = {
+            "multiversal_passage_type": (5, {}),
+            "entry_life_payment": (2, {"fee": 2}),
+            "mox_diamond": (1, {}),
+            "vivi_ornitier": (2, {"colors": ["U", "R"], "combinations": [
+                {"first_count": 1, "second_count": 0}, {"first_count": 0, "second_count": 1},
+            ]}),
+        }
+        for issuer, error in errors.items():
+            with self.subTest(issuer=issuer):
+                observation = copy.deepcopy(examples.get(issuer, examples["painter"]))
+                marker = observation["extensions"]["flat_v9"]["interposed_effect_choice"]
+                actor, source = observation["acting_player"], marker["source"]
+                if issuer not in examples:
+                    count, evidence = synthetic[issuer]
+                    marker.update(issuer=issuer, option_count=count, evidence=evidence)
+                    if issuer == "entry_life_payment":
+                        # Its source is a land, and its controller can pay the fee.
+                        projection = observation["projection"]
+                        seat = SEATS.index(actor)
+                        land = next(card for card in projection["battlefield"][seat] if card["stable"] == source)
+                        land["characteristics"]["type_flags"]["land"] = True
+                        projection["life_totals"][seat] = 20
+
+                count = marker["option_count"]
+                actions = numbered_options(actor, source, count)
+                v12._validate_marker_shape(marker)
+                v12._validate_legal_actions_v12(actions, actor)
+                v12._validate_interposed_menu(observation, actions, marker)
+
+                marker["option_count"] = count + 1
+                actions = numbered_options(actor, source, count + 1)
+                v12._validate_marker_shape(marker)
+                v12._validate_legal_actions_v12(actions, actor)
+                with self.assertRaises(v12.FeatureSchemaError) as caught:
+                    v12._validate_interposed_menu(observation, actions, marker)
+                self.assertEqual(str(caught.exception), error)
+
     def test_inconsistent_interposed_markers_refuse(self):
-        """B25: an inconsistent count for each issuer, a mismatched source and a
-        ChooseEffectTarget menu carrying a marker each refuse."""
+        """B25: a mismatched source and a ChooseEffectTarget menu carrying a
+        marker each refuse."""
         self.fixture_only()
         marked = self.marked_cases()
         self.assertTrue(marked)
         base = marked[0]
-
-        def issuer_of(case: dict) -> str:
-            return case["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"]["issuer"]
-
-        for issuer in v12.INTERPOSED_ISSUERS:
-            # The issuer's own fixture when the export has one, otherwise the
-            # first marked case relabeled to that issuer.
-            case = next((case for case in marked if issuer_of(case) == issuer), base)
-            altered = copy.deepcopy(case)
-            marker = altered["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"]
-            marker["issuer"] = issuer
-            marker["option_count"] += 1
-            with self.subTest(issuer=issuer, variant="count"):
-                self.assertTrue(outcome(altered).startswith("refuses"), outcome(altered))
         for case in marked:
             altered = copy.deepcopy(case)
             marker = altered["observation"]["extensions"]["flat_v9"]["interposed_effect_choice"]
@@ -449,23 +580,17 @@ class ActionCoverageParityTests(unittest.TestCase):
         observation = copy.deepcopy(case["observation"])
         marker = observation["extensions"]["flat_v9"]["interposed_effect_choice"]
         marker.update(issuer="mox_diamond", option_count=1, evidence={})
+        one = numbered_options(observation["acting_player"], marker["source"], 1)
+        two = numbered_options(observation["acting_player"], marker["source"], 2)
 
-        def rows(count: int) -> list[dict]:
-            built = []
-            for index in range(count):
-                row = copy.deepcopy(case["legal_actions"][0])
-                row["semantic"].update(option_index=index, option_count=count)
-                built.append(row)
-            return built
-
-        v12._validate_interposed_menu(observation, rows(1), marker)
-        v12._validate_interposed_menu(observation, rows(1), {**marker, "evidence": {"cards": []}})
+        v12._validate_interposed_menu(observation, one, marker)
+        v12._validate_interposed_menu(observation, one, {**marker, "evidence": {"cards": []}})
         with self.assertRaises(v12.FeatureSchemaError):
-            v12._validate_interposed_menu(observation, rows(2), {**marker, "option_count": 2})
+            v12._validate_interposed_menu(observation, two, {**marker, "option_count": 2})
         not_in_hand = next(card["stable"] for cards in observation["projection"]["battlefield"] for card in cards)
         with self.assertRaises(v12.FeatureSchemaError):
-            v12._validate_interposed_menu(observation, rows(2), {**marker, "option_count": 2,
-                                                                 "evidence": {"cards": [not_in_hand]}})
+            v12._validate_interposed_menu(observation, two, {**marker, "option_count": 2,
+                                                           "evidence": {"cards": [not_in_hand]}})
 
     def test_non_s_decisions_keep_the_frozen_rows(self):
         """Round 1's finding 3, directly: on ordinary non-S decisions, among
@@ -758,7 +883,7 @@ class ActionCoverageParityTests(unittest.TestCase):
 
     def test_the_reference_refuses_every_rust_refusal_it_can_read(self):
         unreadable = []
-        encoded = 0
+        encoded = []
         for case in self.fixture["refused"]:
             if case["observation"] is None:
                 unreadable.append(case["label"])
@@ -768,12 +893,12 @@ class ActionCoverageParityTests(unittest.TestCase):
                 if case["label"] in ENCODED_RUST_REFUSALS:
                     # Pinned (see ENCODED_RUST_REFUSALS).
                     self.assertEqual((case["rust"], result), ("Refuses(InvalidReference)", "encodes"))
-                    encoded += 1
+                    encoded.append(case["label"])
                     continue
                 self.assertTrue(result.startswith(("refuses", "raises")), result)
         print(f"{len(unreadable)} refusals without an observation")
         if not self.recorded:
-            self.assertEqual(encoded, len(ENCODED_RUST_REFUSALS))
+            self.assertCountEqual(encoded, ENCODED_RUST_REFUSALS)
 
     def test_a_looker_targeting_its_known_face_down_source_refuses_as_rust_does(self):
         """Round 7, finding 1 (the looker's side): the looker answers its own
@@ -785,8 +910,9 @@ class ActionCoverageParityTests(unittest.TestCase):
         self.fixture_only()
         cases = [case for case in self.fixture["refused"]
                  if case["label"].startswith("cr-r-swift-crew-looker-tidebinder-")]
-        self.assertEqual(sorted(case["label"].split("/", 1)[0] for case in cases),
-                         [f"cr-r-swift-crew-looker-tidebinder-lightning-bolt-{seat}" for seat in SEATS])
+        self.assertCountEqual([case["label"] for case in cases],
+                              [f"cr-r-swift-crew-looker-tidebinder-lightning-bolt-{seat}/opponent/step-12"
+                               for seat in SEATS])
         for case in cases:
             with self.subTest(case=case["label"]):
                 self.assertEqual(case["rust"], "Refuses(InvalidReference)")
@@ -794,6 +920,22 @@ class ActionCoverageParityTests(unittest.TestCase):
                 self.assertTrue(any(v12._is_stack_target_row(action) for action in case["legal_actions"]))
                 self.assertEqual(outcome(case), "refuses: " + v12.STACK_TARGET_CARD_ERROR)
 
+    def test_a_waiting_hideaway_trigger_keeps_the_departed_link_refused(self):
+        """A waiting trigger still names the departed exiler, so its link
+        cannot be dropped at the actor's trigger-ordering decision."""
+        self.fixture_only()
+        run = "cr-r1-shelldock-waiting-trigger"
+        cases = [case for case in self.fixture["refused"]
+                 if case["label"].startswith(f"{run}-")
+                 and case["menu"].partition(" ")[0] in ("order_triggers", v12.STAGED_NEXT)]
+        self.assertCountEqual([case["label"] for case in cases],
+                              [f"{run}-{seat}/actor/step-{SHELLDOCK_WAITING_TRIGGER_STEPS[seat]}"
+                               for seat in SEATS])
+        for case in cases:
+            with self.subTest(case=case["label"]):
+                self.assertTrue(case["rust"].startswith(("Refuses(", "TensorRefuses(")), case["rust"])
+                expected = "refuses: a departed hideaway link's exiler must be named by nothing else"
+                self.assertEqual(outcome(case), expected)
 
     def test_a_case_without_its_tensors_never_matches(self):
         """Round 7 pre-review, finding 3: a comparison checks the expected
