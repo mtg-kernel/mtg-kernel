@@ -31,6 +31,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, Zone};
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const KARMIC_JUSTICE: &str = "Karmic Justice";
@@ -510,7 +511,7 @@ pub(crate) fn execute(op: &P3dOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         P3dOpV1::KarmicDestroyV1 => {
             if let Some(permanent) = legal_object_target(ctx, state, 0, KARMIC_TARGET) {
-                destroy(ctx, state, permanent);
+                destroy(ctx, state, permanent).defer_crossing_v1();
             }
         }
         P3dOpV1::NoEffectV1 => {}

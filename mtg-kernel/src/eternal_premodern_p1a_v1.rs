@@ -48,6 +48,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{ChargeV1, DeferCrossingV1 as _};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -531,17 +532,17 @@ pub(crate) fn destroy_batch(state: &mut GameState, objects: Vec<ObjectId>) {
 
 /// Destroys `object` through the engine's destroy leaf (indestructible and
 /// regeneration apply).
-pub(crate) fn destroy(ctx: &ExecCtx, state: &mut GameState, object: ObjectId) {
+pub(crate) fn destroy(ctx: &ExecCtx, state: &mut GameState, object: ObjectId) -> ChargeV1 {
     let mut ctx = ctx.clone();
     ctx.targets = vec![Target::Object(object)];
     ctx.target_contracts = Vec::new();
-    crate::effect::execute(
+    crate::effect::try_execute_v1(
         &EffectOp::DestroyObject {
             object: ObjectRef::Target(0),
         },
         &ctx,
         state,
-    );
+    )
 }
 
 /// Records that `creature`'s current incarnation can't be regenerated this
@@ -1043,7 +1044,7 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if let Some(object) =
                 legal_object_target(ctx, state, 0, TargetSpec::ArtifactOrEnchantmentPermanent)
             {
-                destroy(ctx, state, object);
+                destroy(ctx, state, object).defer_crossing_v1();
             }
         }
         P1aOpV1::FireV1 => fire_damage(ctx, state),
@@ -1159,7 +1160,9 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 }
                 added
             };
-            destroy(ctx, state, creature);
+            if destroy(ctx, state, creature).is_err() {
+                return;
+            }
             if added {
                 p1a_state(state)
                     .no_regeneration
@@ -1335,8 +1338,10 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             ) {
                 return;
             }
-            if let Some(artifact) = legal_object_target(ctx, state, 0, vandal_target_spec()) {
-                destroy(ctx, state, artifact);
+            if legal_object_target(ctx, state, 0, vandal_target_spec())
+                .is_some_and(|artifact| destroy(ctx, state, artifact).is_err())
+            {
+                return;
             }
             let vandal = live_ability_source(ctx, state).or_else(|| {
                 (state.objects.get(ctx.source).zone == Zone::Battlefield).then_some(ctx.source)

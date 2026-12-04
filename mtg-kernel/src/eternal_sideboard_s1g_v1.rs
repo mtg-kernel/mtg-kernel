@@ -36,6 +36,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -394,18 +395,19 @@ fn any_creature(state: &GameState) -> bool {
 
 /// Destroys `creature`, which can't be regenerated (wave P1a's record, for
 /// this destruction only).
-fn destroy_unregenerable(ctx: &ExecCtx, state: &mut GameState, creature: ObjectId) {
+fn destroy_unregenerable(ctx: &ExecCtx, state: &mut GameState, creature: ObjectId) -> ChargeV1 {
     let record = (link(state, creature), TurnV1::now(state));
     let added = !crate::eternal_premodern_p1a_v1::statics::cant_be_regenerated(state, creature);
     if added {
         crate::eternal_premodern_p1a_v1::forbid_regeneration(state, creature);
     }
-    crate::eternal_premodern_p1a_v1::destroy(ctx, state, creature);
+    crate::eternal_premodern_p1a_v1::destroy(ctx, state, creature)?;
     if added {
         crate::eternal_premodern_p1a_v1::p1a_state(state)
             .no_regeneration
             .retain(|entry| *entry != record);
     }
+    Ok(())
 }
 
 /// Drop of Honey's upkeep trigger on resolution: the creatures with the
@@ -791,7 +793,8 @@ pub(crate) fn drive(
                 [] => Ok(false),
                 [creature] => {
                     let ctx = continuation.ctx.clone();
-                    destroy_unregenerable(&ctx, state, *creature);
+                    destroy_unregenerable(&ctx, state, *creature)
+                        .map_err(BoundCrossedV1::into_native_v1)?;
                     Ok(false)
                 }
                 _ => {
@@ -845,7 +848,8 @@ pub(crate) fn finish_selection(
             if let Some(creature) = bindings.first() {
                 if binding_live(state, creature) {
                     let ctx = continuation.ctx.clone();
-                    destroy_unregenerable(&ctx, state, creature.object);
+                    destroy_unregenerable(&ctx, state, creature.object)
+                        .map_err(BoundCrossedV1::into_native_v1)?;
                 }
             }
             Ok(false)

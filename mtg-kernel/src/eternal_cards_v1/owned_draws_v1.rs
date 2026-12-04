@@ -23,6 +23,7 @@ use crate::state::{
 };
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::{BoundCrossedV1, ChargeV1};
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod bonder;
@@ -918,8 +919,8 @@ pub(crate) fn begin(
     };
     crate::step_bound_v1::crossed_native_v1(state)?;
     if total == 0 {
-        finish_instruction(state, pending, instruction);
-        return Ok(());
+        return finish_instruction(state, pending, instruction)
+            .map_err(BoundCrossedV1::into_native_v1);
     }
     // Freeze Curie's base power before a draw or dredge can change it.
     if let Some(combat_at) = instruction.curie_combat(state, source) {
@@ -1126,7 +1127,8 @@ pub(crate) fn complete(
                 } => {
                     rooms::finish(state, pending, progress.started_at)?;
                 }
-                _ => finish_instruction(state, pending, started.instruction),
+                _ => finish_instruction(state, pending, started.instruction)
+                    .map_err(BoundCrossedV1::into_native_v1)?,
             }
         }
     } else {
@@ -1144,7 +1146,7 @@ fn finish_instruction(
     state: &mut GameState,
     pending: &EffectContinuation,
     instruction: InstructionV1,
-) {
+) -> ChargeV1 {
     match instruction {
         InstructionV1::Tamiyo => remove_maximum_hand_size(state, pending.ctx.controller),
         InstructionV1::DiviningTop => {
@@ -1161,9 +1163,12 @@ fn finish_instruction(
             creature,
             spec,
             ..
-        } => eternal_lurrus_v1::finish_flame_of_anor(state, &pending.ctx, artifact, creature, spec),
+        } => {
+            eternal_lurrus_v1::finish_flame_of_anor(state, &pending.ctx, artifact, creature, spec)?
+        }
         _ => {}
     }
+    Ok(())
 }
 
 pub(crate) fn initial_library_len(
