@@ -1435,6 +1435,7 @@ pub(crate) fn try_finish_selection(
                 return Ok(false);
             };
             crate::engine::commit_discarded_card(state, card.object);
+            crossed_v1(state)?;
             if let Some(source) = continuation
                 .ctx
                 .ability_source_contract
@@ -1453,6 +1454,7 @@ pub(crate) fn try_finish_selection(
             };
             let gen_before = state.objects.get(card.object).zone_change_count;
             crate::engine::commit_discarded_card(state, card.object);
+            crossed_v1(state)?;
             if state.engine.halted.is_some() {
                 return Ok(false);
             }
@@ -1483,6 +1485,8 @@ pub(crate) fn try_finish_selection(
                 expected_zone: Zone::Graveyard,
                 expected_zone_change_count: expected_gy_gen,
             };
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Malcolm cast probe");
             prune_cast_markers(state);
             c7a_state(state).malcolm_free_casts.push(gy_link);
             if crate::engine::resolution_cast_v1::can_cast_from_graveyard_v1(

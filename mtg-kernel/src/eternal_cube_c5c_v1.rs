@@ -203,12 +203,14 @@ fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: Playe
 }
 
 /// Sacrifices `object` if it is still on the battlefield.
-fn sacrifice(state: &mut GameState, object: ObjectId) {
+fn sacrifice(state: &mut GameState, object: ObjectId) -> ChargeV1 {
     if state.objects.get(object).zone != Zone::Battlefield {
-        return;
+        return Ok(());
     }
-    event::log_sacrifice(state, object);
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard));
+    event::log_sacrifice_owned(state, object, None)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "C5c sacrifice move");
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard))
 }
 
 /// "Sacrifice this permanent" for a delayed trigger's own source (wave E3's
@@ -719,9 +721,9 @@ fn necromancy_resolve_enters(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     Ok(())
 }
 
-fn necromancy_resolve_leaves(ctx: &ExecCtx, state: &mut GameState) {
+fn necromancy_resolve_leaves(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(contract) = ctx.ability_source_contract else {
-        return;
+        return Ok(());
     };
     let aura = ObjectLinkV4 {
         object: contract.source,
@@ -730,12 +732,13 @@ fn necromancy_resolve_leaves(ctx: &ExecCtx, state: &mut GameState) {
     let Some(position) = read_state(state)
         .and_then(|c5c| c5c.necromancies.iter().position(|(link, _)| *link == aura))
     else {
-        return;
+        return Ok(());
     };
     let (_, creature) = c5c_state(state).necromancies.remove(position);
     if let Some(creature) = creature.filter(|&link| link_live_in(state, link, Zone::Battlefield)) {
-        sacrifice(state, creature.object);
+        sacrifice(state, creature.object)?;
     }
+    Ok(())
 }
 
 fn woodland_resolve_copy(ctx: &ExecCtx, state: &mut GameState) {
@@ -793,7 +796,7 @@ pub(crate) fn try_execute(op: &C5cOpV1, ctx: &ExecCtx, state: &mut GameState) ->
             }
         }
         C5cOpV1::NecromancyEntersV1 => necromancy_resolve_enters(ctx, state)?,
-        C5cOpV1::NecromancyLeavesV1 => necromancy_resolve_leaves(ctx, state),
+        C5cOpV1::NecromancyLeavesV1 => necromancy_resolve_leaves(ctx, state)?,
         C5cOpV1::WoodlandCopyV1 => woodland_resolve_copy(ctx, state),
         // The scry runs in `drive`.
         C5cOpV1::IcebergSacrificeScryV1 => halt(state, ctx.source),
@@ -818,11 +821,14 @@ pub(crate) fn drive(
             if state.objects.get(iceberg).controller != continuation.ctx.controller {
                 return Ok(false);
             }
-            sacrifice(state, iceberg);
+            sacrifice(state, iceberg)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             if state.engine.halted.is_none()
                 && !crate::graveyard_order_v1::paused(state)
                 && state.objects.get(iceberg).zone != Zone::Battlefield
             {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Iceberg scry frame");
                 continuation.frames.push(EffectFrame::Program {
                     op: EffectOp::Scry {
                         player: PlayerRef::Controller,

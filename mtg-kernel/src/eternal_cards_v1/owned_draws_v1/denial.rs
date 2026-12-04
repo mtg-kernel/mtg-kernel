@@ -164,6 +164,9 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
     if !cfg!(feature = "eternal-fixtures") {
         return Ok(());
     }
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Denial cast dispatch");
     let row = state
         .stack
         .iter()
@@ -191,7 +194,7 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
             stack_sha256,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 fn binding(state: &GameState, row: &StackItem) -> Option<(usize, usize)> {
     let source = cast_source(row)?;
@@ -522,6 +525,9 @@ fn root(queued_at: usize, caster: PlayerId, drawer: PlayerId, optional: bool) ->
     }
 }
 pub(crate) fn queue_due(state: &mut GameState) -> Result<(), ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     let now = TurnV1::now(state);
     let due: Vec<_> = rows(state).filter_map(|(at, row)| match row {
         JournalV1::Scheduled { turn, source, .. } if turn != now && !rows(state).any(|(_, row)| matches!(row, JournalV1::Queued { scheduled_at, .. } if scheduled_at == at)) => Some((at, source.source)), _ => None,
@@ -542,6 +548,12 @@ pub(crate) fn queue_due(state: &mut GameState) -> Result<(), ObjectId> {
                     optional,
                 },
             );
+            if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+                crossed.settle_at(state, object);
+                return Err(object);
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Arcane Denial queue");
             let transport = AbilitySourceContractV4 {
                 source: source.source,
                 card_def: source.card_def,
@@ -652,6 +664,9 @@ pub(crate) fn validate_trigger(
     Ok(())
 }
 pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Denial publication dispatch");
     let item = state
         .stack
         .iter()
@@ -670,7 +685,7 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
             stack_sha256,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 fn owns(state: &GameState, item: &StackItem, at: usize) -> bool {
     let mut matches = rows(state).filter_map(|(_, row)| match row {
@@ -859,6 +874,7 @@ pub(crate) fn begin_draw(
             count,
         },
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if count > 0 {
         let extra = crate::event::draw_instruction_extra(state, drawer, u32::from(count));
         start_instruction(

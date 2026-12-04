@@ -89,6 +89,9 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
     if !cfg!(feature = "eternal-fixtures") {
         return Ok(());
     }
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Knowledge cast dispatch");
     let live = state
         .stack
         .iter()
@@ -357,6 +360,7 @@ pub(super) fn finish_first(
             count,
         },
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if count > 0 {
         let extra = event::draw_instruction_extra(state, pending.ctx.controller, count);
         start_instruction(

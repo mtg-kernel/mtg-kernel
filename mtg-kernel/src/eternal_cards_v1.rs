@@ -2599,6 +2599,9 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
+    if crossed_v1(state).is_err() {
+        return Vec::new();
+    }
     let mut triggers = legacy_delayed_triggers(state, events);
     triggers.extend(crate::eternal_vintage_v1::delayed_triggers(state, events));
     triggers.extend(crate::eternal_lurrus_v1::delayed_triggers(state, events));
@@ -2624,7 +2627,13 @@ pub(crate) fn delayed_triggers(
     triggers.extend(crate::eternal_legacy_e8a_v1::delayed_triggers(
         state, events,
     ));
-    triggers.extend(crate::eternal_e9b_v1::delayed_triggers(state, events));
+    let e9b = crate::eternal_e9b_v1::delayed_triggers(state, events);
+    if crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Arcane Denial dispatch tail");
+    triggers.extend(e9b);
     triggers.extend(crate::eternal_sideboard_s1b_v1::delayed_triggers(
         state, events,
     ));
@@ -2633,9 +2642,13 @@ pub(crate) fn delayed_triggers(
     ));
     // Queues into wave P1a's queue, which is drained below.
     crate::eternal_premodern_p2c_v1::delayed_triggers(state, events);
-    triggers.extend(crate::eternal_premodern_p1b_v1::delayed_triggers(
-        state, events,
-    ));
+    let p1b = crate::eternal_premodern_p1b_v1::delayed_triggers(state, events);
+    if crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill dispatch tail");
+    triggers.extend(p1b);
     triggers.extend(crate::eternal_premodern_p2a_v1::delayed_triggers(
         state, events,
     ));
@@ -2662,9 +2675,13 @@ pub(crate) fn delayed_triggers(
     triggers.extend(crate::eternal_sideboard_s1g_v1::delayed_triggers(
         state, events,
     ));
-    triggers.extend(crate::eternal_premodern_p1a_v1::delayed_triggers(
-        state, events,
-    ));
+    let p1a = crate::eternal_premodern_p1a_v1::delayed_triggers(state, events);
+    if crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portent dispatch tail");
+    triggers.extend(p1a);
     triggers.extend(crate::eternal_premodern_p2b_v1::delayed_triggers(
         state, events,
     ));

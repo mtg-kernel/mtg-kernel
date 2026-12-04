@@ -1401,7 +1401,13 @@ pub(crate) fn try_finish_selection(
                 *opponent,
             ) {
                 crate::engine::commit_discarded_card(state, card.object);
+                crossed_v1(state)?;
             }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Revealing Eye draw frame",
+            );
             continuation.frames.push(EffectFrame::Program {
                 op: EffectOp::DrawCards {
                     player: PlayerRef::Target(0),

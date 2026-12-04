@@ -466,6 +466,8 @@ pub(crate) fn execute(op: &C1cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             // an ordinary discard event (Ox of Agonas' shape).
             let first = state.active_player;
             for player in [first, first.opponent()] {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Wheel discard loop");
                 if crate::eternal_cube_c9c_v1::opponent_effect_cant_cause_discard_or_sacrifice(
                     state,
                     ctx.controller,
@@ -474,6 +476,9 @@ pub(crate) fn execute(op: &C1cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     continue;
                 }
                 crate::eternal_legacy_e7a_v1::discard_controller_hand(state, player);
+                if crossed_v1(state).is_err() {
+                    return;
+                }
             }
         }
         C1cOpV1::DamageTargetXV1 => {
