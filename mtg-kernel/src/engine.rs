@@ -26833,7 +26833,9 @@ fn finish_resolved_stack_item(state: &mut GameState, item: &StackItem) -> Result
         #[cfg(feature = "eternal-fixtures")]
         if crate::eternal_premodern_p1a_v1::statics::split_card(def.name) {
             let departure = plan_spell_departure(state, item, Zone::Graveyard)?;
-            return apply_spell_departure(state, departure);
+            apply_spell_departure(state, departure)?;
+            stop_crossed_at_v1(state, item.source);
+            return Ok(());
         }
         if supported_adventure(def).is_some() {
             let departure = plan_spell_departure(state, item, Zone::Exile)?;
@@ -32277,7 +32279,7 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
     for (source, source_zone_change_count, player, amount) in combat_player_damage {
         let marker_history_index = state.engine.event_history.len() as u64;
         event::log_combat_damage_to_player(state, source, source_zone_change_count, player, amount);
-        if stop_at_crossing_v1(state) {
+        if stop_crossed_at_v1(state, source) {
             return;
         }
         #[cfg(feature = "eternal-fixtures")]

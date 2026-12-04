@@ -2462,6 +2462,7 @@ pub(crate) fn finish_selection(
             // next instruction at this leaf's path, where the draw
             // replacements are offered as for any draw of the program.
             crate::engine::commit_discarded_card(state, card.object);
+            step_bound_v1::crossed_v1(state)?;
             continuation.frames.push(EffectFrame::Program {
                 op: EffectOp::DrawCards {
                     player: PlayerRef::Controller,

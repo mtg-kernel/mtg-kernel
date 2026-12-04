@@ -1929,13 +1929,13 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let player = state.objects.get(target).controller;
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::DestroyObject {
                     object: ObjectRef::Target(0),
                 },
                 &ctx,
                 state,
-            );
+            )?;
             // Its controller may search; declining does not shuffle.
             let searcher = if player == controller {
                 PlayerRef::Controller
