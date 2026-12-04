@@ -23495,8 +23495,13 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
         // Placing triggers can collect more without returning to the advance
         // loop, so each placement pass counts against the driver call's step
         // budget (`step_bound_v1`).
-        let terminal = if let Some(trigger) = state.engine.pending_triggers.first() {
-            step_bound_v1::with_processing_source_v1(state, trigger.source, step_bound_v1::pass)
+        let source = state
+            .engine
+            .pending_triggers
+            .first()
+            .map(|trigger| trigger.source);
+        let terminal = if let Some(source) = source {
+            step_bound_v1::with_processing_source_v1(state, source, step_bound_v1::pass)
         } else {
             step_bound_v1::pass(state)
         };
