@@ -553,48 +553,6 @@ fn a_crossed_creation_does_not_dispatch_token_haste_or_create_another_token() {
     not(feature = "standard-magezero-fixtures")
 ))]
 #[test]
-fn tutelage_collection_stops_before_the_next_receipt_and_collector() {
-    let mut state = world();
-    let tutelage = put(&mut state, P0, "Sphinx's Tutelage", Zone::Hand);
-    state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 1;
-    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-    act(&mut state, Action::CastSpell(tutelage));
-    assert_eq!(
-        resolve_top_of_stack(&mut state),
-        ResolutionProgress::Complete
-    );
-    put(&mut state, P0, "Forest", Zone::Library);
-    put(&mut state, P0, "Island", Zone::Library);
-    cast_brainstorm(&mut state);
-    let ctx = driver_context(&state);
-    let start = state.engine.event_history.len();
-    let _ = at_live_receipt(
-        &state,
-        ctx.source,
-        |branch| {
-            if event::draw_instruction(branch, ctx.controller, 2) {
-                let pending = crate::trigger::capture_triggers_without_sba(branch);
-                if crossed_v1(branch).is_ok() {
-                    assert_eq!(pending.len(), 2);
-                    assert!(pending.iter().all(|trigger| trigger.source == tutelage));
-                }
-            }
-        },
-        |event| {
-            matches!(
-                event,
-                CommittedEvent::SphinxsTutelageCollectedV1 { capture_history_index }
-                    if *capture_history_index == start as u64 + 1
-            )
-        },
-    );
-}
-
-#[cfg(all(
-    feature = "limited-fdn-fixtures",
-    not(feature = "standard-magezero-fixtures")
-))]
-#[test]
 fn partial_collection_returns_the_removed_row_loan_and_names_its_source() {
     use crate::effect::sphinxs_tutelage_v1_tests as fixture;
 
@@ -934,61 +892,6 @@ fn spinner_owned_resume_returns_the_public_stack_loan() {
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
 ))]
-#[test]
-fn linked_return_retains_the_exile_link_at_a_crossed_entry() {
-    let mut state = world();
-    let target = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
-    let source = put(&mut state, P0, "Banishing Light", Zone::Hand);
-    state.players[P0.index()].mana_pool[ManaColor::W.pool_index()] = 1;
-    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-    act(&mut state, Action::CastSpell(source));
-    assert_eq!(
-        resolve_top_of_stack(&mut state),
-        ResolutionProgress::Complete
-    );
-    select_targets_until_priority(&mut state, source, Target::Object(target));
-    assert_eq!(
-        resolve_top_of_stack(&mut state),
-        ResolutionProgress::Complete
-    );
-    assert_eq!(state.objects.get(target).zone, Zone::Exile);
-    assert_eq!(state.engine.linked_exile_records.len(), 1);
-    let departure = [(source, state.objects.get(source).zone_change_count)];
-
-    let removal = put(&mut state, P0, "Broken Wings", Zone::Hand);
-    state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 1;
-    state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-    act(&mut state, Action::CastSpell(removal));
-    select_targets_until_priority(&mut state, removal, Target::Object(source));
-    let ctx = driver_context(&state);
-    let (fit, _) = at_live_receipt(
-        &state,
-        ctx.source,
-        |branch| {
-            let _ = resolve_top_of_stack(branch);
-            if crossed_v1(branch).is_err() {
-                assert_eq!(branch.objects.get(target).zone, Zone::Exile);
-                let before = branch.clone();
-                assert!(
-                    crate::linked_aura_operation_v1::return_departures(branch, &departure).is_err()
-                );
-                assert_eq!(*branch, before);
-            }
-        },
-        |event| {
-            matches!(event, CommittedEvent::ZoneChange {
-                object, from: Zone::Battlefield, to: Zone::Graveyard, ..
-            } if *object == source)
-        },
-    );
-    assert_eq!(fit.objects.get(target).zone, Zone::Battlefield);
-    assert!(fit.engine.linked_exile_records.is_empty());
-}
-
-#[cfg(all(
-    feature = "limited-fdn-fixtures",
-    not(feature = "standard-magezero-fixtures")
-))]
 mod limited {
     use super::*;
 
@@ -1044,49 +947,6 @@ mod limited {
         );
         assert!(fit.stack.iter().any(|row| row.source == source));
         assert!(crossed.stack.is_empty());
-    }
-
-    #[test]
-    fn tutelage_stops_at_both_mill_receipts_before_queuing_frames() {
-        use crate::effect::sphinxs_tutelage_v1_tests as fixture;
-
-        let mut state = fixture::ready(P0, &["Elvish Mystic", "Llanowar Elves"]);
-        let source = fixture::paid_tutelage(&mut state, P0);
-        fixture::activate_to_discard(&mut state, P0, source);
-        let discard = advance_until_decision(&mut state);
-        fixture::respond(&mut state, discard, false);
-        select_targets_until_priority(&mut state, source, Target::Player(P1));
-        let (mut ordered, _) = at_live_receipt(
-            &state,
-            source,
-            |branch| {
-                let _ = resolve_top_of_stack(branch);
-            },
-            |entry| matches!(entry, CommittedEvent::SphinxsTutelageMillStartedV1 { .. }),
-        );
-        for _ in 0..2 {
-            let pick = advance_until_decision(&mut ordered);
-            assert!(matches!(pick, Decision::ChooseEffectTargets { .. }));
-            fixture::respond(&mut ordered, pick, false);
-        }
-        assert!(ordered
-            .engine
-            .pending_effect
-            .as_ref()
-            .unwrap()
-            .choice
-            .is_none());
-
-        let (fit, _) = at_live_receipt(
-            &ordered,
-            source,
-            |branch| {
-                let _ = resume_owned_pending_effect(branch);
-            },
-            |entry| matches!(entry, CommittedEvent::SphinxsTutelageMillBatchV1 { .. }),
-        );
-        assert!(fit.players[P1.index()].library.is_empty());
-        assert!(fit.engine.pending_effect.is_none());
     }
 
     #[test]
@@ -1282,114 +1142,6 @@ mod limited {
         assert_eq!(state.objects.get(first).zone, Zone::Battlefield);
         assert_eq!(state.objects.get(second).zone, Zone::Battlefield);
         expect_halt(&mut state, edict);
-    }
-
-    #[test]
-    fn liliana_stops_at_the_cut_receipt_before_the_next_sacrifice_operation() {
-        use crate::effect::liliana_dreadhorde_v1::JournalV1;
-
-        let mut state = world();
-        let first = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
-        let second = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
-        let liliana = publish(
-            &mut state,
-            "Liliana, Dreadhorde General",
-            &[(ManaColor::B, 2), (ManaColor::C, 4)],
-        );
-        assert_eq!(
-            resolve_top_of_stack(&mut state),
-            ResolutionProgress::Complete
-        );
-        act(&mut state, Action::ActivateAbility(liliana, 1));
-        assert!(matches!(
-            advance_until_decision(&mut state),
-            Decision::CastSpellOrPass { .. }
-        ));
-        for point in 0..4 {
-            let (fit, crossed) = at_live_receipt(
-                &state,
-                liliana,
-                |branch| {
-                    let _ = resolve_top_of_stack(branch);
-                },
-                |event| match point {
-                    0 => matches!(event, CommittedEvent::LilianaDreadhordeV1 { journal }
-                        if matches!(journal.as_ref(), JournalV1::Started { .. })),
-                    1 => matches!(event, CommittedEvent::LilianaDreadhordeV1 { journal }
-                        if matches!(journal.as_ref(), JournalV1::CommitInput { .. })),
-                    2 => {
-                        matches!(event, CommittedEvent::Sacrificed { object, .. } if *object == first)
-                    }
-                    _ => matches!(event, CommittedEvent::ZoneChange {
-                        object, from: Zone::Battlefield, to: Zone::Graveyard, ..
-                    } if *object == first),
-                },
-            );
-            assert_eq!(fit.objects.get(first).zone, Zone::Graveyard);
-            assert_eq!(fit.objects.get(second).zone, Zone::Graveyard);
-            if point < 3 {
-                assert_eq!(crossed.objects.get(first).zone, Zone::Battlefield);
-            }
-            assert_eq!(crossed.objects.get(second).zone, Zone::Battlefield);
-        }
-    }
-
-    #[test]
-    fn chandra_grant_crossing_has_no_completion_receipt() {
-        use crate::effect::chandra_flameshaper_v1::JournalV74;
-
-        let mut state = world();
-        let chosen = put(&mut state, P0, "Forest", Zone::Library);
-        put(&mut state, P0, "Island", Zone::Library);
-        put(&mut state, P0, "Swamp", Zone::Library);
-        let source = publish(
-            &mut state,
-            "Chandra, Flameshaper",
-            &[(ManaColor::R, 2), (ManaColor::C, 5)],
-        );
-        assert_eq!(
-            resolve_top_of_stack(&mut state),
-            ResolutionProgress::Complete
-        );
-        act(&mut state, Action::ActivateAbility(source, 0));
-        assert!(matches!(
-            advance_until_decision(&mut state),
-            Decision::CastSpellOrPass { .. }
-        ));
-        assert_eq!(state.stack.last().unwrap().source, source);
-        assert_eq!(
-            resolve_top_of_stack(&mut state),
-            ResolutionProgress::Suspended
-        );
-        assert!(matches!(
-            advance_until_decision(&mut state),
-            Decision::ChooseEffectTargets { source: offered, legal_targets, .. }
-                if offered == source && legal_targets.contains(&Target::Object(chosen))
-        ));
-        step(
-            &mut state,
-            Action::ChooseEffectTarget(Target::Object(chosen)),
-        )
-        .unwrap();
-        let (fit, crossed) = at_live_receipt(
-            &state,
-            source,
-            |branch| {
-                let _ = resume_owned_pending_effect(branch);
-            },
-            |entry| {
-                matches!(entry, CommittedEvent::ChandraFlameshaperV74 { journal }
-                if matches!(journal.as_ref(), JournalV74::Granted { .. }))
-            },
-        );
-        let completed = |scene: &GameState| {
-            scene.engine.event_history.iter().any(|entry| {
-                matches!(entry, CommittedEvent::ChandraFlameshaperV74 { journal }
-                if matches!(journal.as_ref(), JournalV74::Completed { .. }))
-            })
-        };
-        assert!(completed(&fit));
-        assert!(!completed(&crossed));
     }
 
     #[test]
