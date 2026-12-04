@@ -47464,7 +47464,7 @@ mod tests {
         ));
         assert_eq!(state.players[0].life, 16);
         assert!(state.engine.event_history.iter().any(|event| matches!(
-            event, CommittedEvent::CastLifeXPaidV1 { spell, amount: 1, loss: 4, bloodletters, .. }
+            event, CommittedEvent::CastLifeXPaidV1 { spell, amount: 1, loss: Some((_, 4)), bloodletters, .. }
                 if *spell == covenant && bloodletters.len() == 2
         )));
         for_each_renumbered_restore_v1(&state, |restored, objects| {
