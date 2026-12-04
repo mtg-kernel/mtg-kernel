@@ -9263,12 +9263,15 @@ pub fn log_sacrifice(state: &mut GameState, object: ObjectId) {
 }
 
 /// [`log_sacrifice`] with the crossing signal of its marker: a crossing
-/// there records no further sacrifice observation.
+/// there records no further sacrifice observation. An interval that already
+/// crossed logs no marker, so a later marker of a sacrifice loop neither
+/// reads the permanent nor appends.
 pub(crate) fn log_sacrifice_owned(
     state: &mut GameState,
     object: ObjectId,
     fiend_input: Option<u32>,
 ) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let live = state.objects.get(object);
     let committed = CommittedEvent::Sacrificed {
         object,

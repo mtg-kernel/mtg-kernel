@@ -35,7 +35,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Step, Target, Zone,
 };
-use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1, DeferCrossingV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -193,12 +193,13 @@ fn legal_target(
     .then_some(object)
 }
 
-/// Puts `card` onto the battlefield under `controller`'s control.
-fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: PlayerId) {
-    event::propose_and_commit(
+/// Puts `card` onto the battlefield under `controller`'s control. Returns
+/// the move's crossing signal.
+fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: PlayerId) -> ChargeV1 {
+    event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change_to_battlefield_under_controller(card, controller),
-    );
+    )
 }
 
 /// Sacrifices `object` if it is still on the battlefield.
@@ -666,7 +667,9 @@ fn corpse_dance_resolve(ctx: &ExecCtx, state: &mut GameState) {
         }
         return;
     };
-    put_onto_battlefield(state, card, controller);
+    // A crossing move stays latched: the check below stops here, and the
+    // tail latch of `try_execute` settles it.
+    put_onto_battlefield(state, card, controller).defer_crossing_v1();
     if crate::step_bound_v1::work_exceeded_v1(state)
         || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
         || state.engine.halted.is_some()
@@ -685,18 +688,19 @@ fn corpse_dance_resolve(ctx: &ExecCtx, state: &mut GameState) {
     c5c_state(state).dance_exiles.push((creature, controller));
 }
 
-fn necromancy_resolve_enters(ctx: &ExecCtx, state: &mut GameState) {
+fn necromancy_resolve_enters(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     // "If it's on the battlefield": the whole ability does nothing otherwise.
     let Some(necromancy) = live_ability_source(ctx, state) else {
-        return;
+        return Ok(());
     };
     let spec = TargetSpec::StandardV1(StandardTargetV1::CreatureCardInAGraveyardV1);
     // A target that is gone leaves Necromancy as it was, an Enchantment.
     let Some(card) = legal_target(ctx, state, spec, 0, Zone::Graveyard) else {
-        return;
+        return Ok(());
     };
     let aura = live_link(state, necromancy);
-    put_onto_battlefield(state, card, ctx.controller);
+    // A crossing move ends the ability: no attachment and no record.
+    put_onto_battlefield(state, card, ctx.controller)?;
     let creature =
         (state.objects.get(card).zone == Zone::Battlefield).then(|| live_link(state, card));
     if let Some(creature) = creature {
@@ -710,6 +714,7 @@ fn necromancy_resolve_enters(ctx: &ExecCtx, state: &mut GameState) {
         );
     }
     c5c_state(state).necromancies.push((aura, creature));
+    Ok(())
 }
 
 fn necromancy_resolve_leaves(ctx: &ExecCtx, state: &mut GameState) {
@@ -785,7 +790,7 @@ pub(crate) fn try_execute(op: &C5cOpV1, ctx: &ExecCtx, state: &mut GameState) ->
                 );
             }
         }
-        C5cOpV1::NecromancyEntersV1 => necromancy_resolve_enters(ctx, state),
+        C5cOpV1::NecromancyEntersV1 => necromancy_resolve_enters(ctx, state)?,
         C5cOpV1::NecromancyLeavesV1 => necromancy_resolve_leaves(ctx, state),
         C5cOpV1::WoodlandCopyV1 => woodland_resolve_copy(ctx, state),
         // The scry runs in `drive`.

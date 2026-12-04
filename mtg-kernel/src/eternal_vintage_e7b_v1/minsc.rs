@@ -159,7 +159,9 @@ fn announced(item: &StackItem) -> Option<PublicationV1> {
     })
 }
 
-pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), String> {
+/// Records the reflexive trigger's target publication. A crossing record
+/// returns its crossing: the caller logs no targeting marker after it.
+pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), StopV1> {
     let Some(publication) = announced(item) else {
         return Ok(());
     };
@@ -168,7 +170,7 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
     {
         return Err("Minsc & Boo reflexive trigger lost its original sacrifice".into());
     }
-    record(state, JournalV1::MinscTarget(publication));
+    try_record(state, JournalV1::MinscTarget(publication))?;
     Ok(())
 }
 

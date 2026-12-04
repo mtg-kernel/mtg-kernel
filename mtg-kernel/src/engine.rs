@@ -23714,7 +23714,13 @@ fn log_final_targeting_events(
         return Err("final targeting vectors no longer have parallel contracts".to_string());
     }
     let zul_graveyard_targeting = crate::zul_ashur_v1::final_graveyard_targeting(state, item)?;
-    crate::eternal_vintage_e7b_v1::minsc::publish(state, item)?;
+    // A crossing Minsc & Boo target record ends the markers like a targeting
+    // marker: the caller stops at its latch.
+    match crate::eternal_vintage_e7b_v1::minsc::publish(state, item) {
+        Ok(()) => {}
+        Err(StopV1::Crossed(_)) => return Ok(()),
+        Err(StopV1::Refused(refusal)) => return Err(refusal),
+    }
 
     let mut seen = Vec::new();
     for contract in &item.v4.target_contracts {
@@ -51969,6 +51975,10 @@ mod t17_r13_mill_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r13_sweep_i1_tests.rs"]
 mod t17_r13_sweep_i1_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r13_sweep_i2_tests.rs"]
+mod t17_r13_sweep_i2_tests;
 
 #[cfg(all(
     test,
