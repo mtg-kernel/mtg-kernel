@@ -1452,7 +1452,7 @@ mod eternal {
         use crate::eternal_cards_v1::owned_draws_v1::{denial, JournalV1};
         let mut state = world();
         let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
-        let denial = put(&mut state, P0, "Arcane Denial", Zone::Hand);
+        let denial = put(&mut state, P1, "Arcane Denial", Zone::Hand);
         state.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
         cast(&mut state, bolt);
         assert!(
@@ -1460,7 +1460,12 @@ mod eternal {
             if legal_targets.contains(&Target::Player(P1)))
         );
         step(&mut state, Action::ChooseTarget(Target::Player(P1))).unwrap();
-        state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        step(&mut state, Action::Pass).unwrap();
+        state.players[P1.index()].mana_pool[ManaColor::U.pool_index()] = 2;
         cast(&mut state, denial);
         before_resolution(
             &mut state,
@@ -1468,8 +1473,9 @@ mod eternal {
             StackItemKind::Spell,
             &[Target::Object(bolt)],
         );
-        step(&mut state, Action::Pass).unwrap();
+        answer_and_advance(&mut state, Action::Pass);
         assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+        assert_eq!(state.objects.get(denial).zone, Zone::Graveyard);
         pass_to_step_end(&mut state, P0, Step::End);
         let queued = |event: &CommittedEvent| {
             matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
@@ -1498,13 +1504,13 @@ mod eternal {
     #[test]
     fn teferi_ultimate_crossing_stops_before_shuffling_the_library() {
         let mut state = world();
-        let teferi = put(
-            &mut state,
-            P0,
-            "Teferi, Temporal Pilgrim",
-            Zone::Battlefield,
-        );
+        let teferi = put(&mut state, P0, "Teferi, Temporal Pilgrim", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 5;
+        cast(&mut state, teferi);
+        before_resolution(&mut state, teferi, StackItemKind::Spell, &[]);
+        answer_and_advance(&mut state, Action::Pass);
         crate::planeswalker_v1::change_loyalty_effect(&mut state, teferi, 8);
+        assert_eq!(crate::planeswalker_v1::loyalty(&state, teferi), Some(12));
         let moved = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
         let bounce = put(&mut state, P1, "Tolarian Terror", Zone::Battlefield);
         activate(&mut state, teferi, 2);
@@ -1524,7 +1530,9 @@ mod eternal {
             |state| answer_and_advance(state, Action::ChooseEffectTarget(Target::Object(bounce))),
             zone_receipt(moved, Zone::Battlefield, Zone::Library),
         );
+        assert_eq!(fit.objects.get(bounce).zone, Zone::Hand);
         assert_eq!(fit.objects.get(moved).zone, Zone::Library);
+        assert_eq!(crossed.objects.get(moved).zone, Zone::Library);
         assert_eq!(
             crossed.players[P1.index()]
                 .library
@@ -1552,7 +1560,7 @@ mod eternal {
                 StackItemKind::ActivatedAbility,
                 &[Target::Object(card)],
             );
-            step(&mut state, Action::Pass).unwrap();
+            answer_and_advance(&mut state, Action::Pass);
             assert_eq!(state.objects.get(card).zone, Zone::Exile);
             state.objects.get_mut(vacuum).tapped = false;
         }
@@ -1567,6 +1575,7 @@ mod eternal {
         assert!(exiles
             .iter()
             .all(|&card| fit.objects.get(card).zone == Zone::Battlefield));
+        assert_eq!(fit.eternal_v1.as_ref().unwrap().s1g.spirits.len(), 2);
         assert_eq!(crossed.eternal_v1.as_ref().unwrap().s1g.spirits.len(), 2);
     }
 
@@ -2168,15 +2177,33 @@ mod eternal {
         let blocker = put(&mut state, P1, "Ledger Shredder", Zone::Battlefield);
         state.players[P1.index()].mana_pool[ManaColor::W.pool_index()] = 4;
         cast(&mut state, jailer);
-        before_resolution(
+        before_resolution(&mut state, jailer, StackItemKind::Spell, &[]);
+        let Decision::OrderTriggers { pending, .. } = answer_and_advance(&mut state, Action::Pass)
+        else {
+            panic!("Palace Jailer offers its two enters triggers");
+        };
+        assert_eq!(pending.len(), 2);
+        let monarch = pending
+            .iter()
+            .position(|trigger| trigger.effect == EffectOp::BecomeMonarch)
+            .unwrap();
+        step(
             &mut state,
-            jailer,
-            StackItemKind::TriggeredAbility,
-            &[Target::Object(captive)],
-        );
-        step(&mut state, Action::Pass).unwrap();
-        assert_eq!(state.objects.get(captive).zone, Zone::Exile);
+            Action::OrderTriggers(vec![1 - monarch, monarch]),
+        )
+        .unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(captive))
+        ));
+        step(&mut state, Action::ChooseTarget(Target::Object(captive))).unwrap();
+        before_resolution(&mut state, jailer, StackItemKind::TriggeredAbility, &[]);
+        answer_and_advance(&mut state, Action::Pass);
         assert_eq!(state.monarch, Some(P1));
+        before_resolution(&mut state, jailer, StackItemKind::TriggeredAbility, &[]);
+        answer_and_advance(&mut state, Action::Pass);
+        assert_eq!(state.objects.get(captive).zone, Zone::Exile);
 
         pass_to_step_end(&mut state, P0, Step::BeginCombat);
         step(&mut state, Action::Pass).unwrap();
@@ -2201,6 +2228,19 @@ mod eternal {
             zone_receipt(captive, Zone::Exile, Zone::Battlefield),
         );
         assert_eq!(fit.monarch, Some(P0));
+        for source in [frog, imp, curie] {
+            assert!(
+                fit.stack
+                    .iter()
+                    .any(|item| item.source == source
+                        && item.kind == StackItemKind::TriggeredAbility)
+                    || fit
+                        .engine
+                        .pending_triggers
+                        .iter()
+                        .any(|trigger| trigger.source == source)
+            );
+        }
         let combat = crossed
             .engine
             .event_history
@@ -2268,7 +2308,7 @@ mod eternal {
         state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
         cast(&mut state, glimpse);
         before_resolution(&mut state, glimpse, StackItemKind::Spell, &[]);
-        step(&mut state, Action::Pass).unwrap();
+        answer_and_advance(&mut state, Action::Pass);
         assert!(top
             .iter()
             .all(|&card| state.objects.get(card).zone == Zone::Exile));
@@ -2349,7 +2389,7 @@ mod eternal {
         });
         assert_eq!(fit.engine.linked_exile_records.len(), 2);
         assert!(crossed.engine.linked_exile_records.is_empty());
-        step(&mut state, Action::Pass).unwrap();
+        answer_and_advance(&mut state, Action::Pass);
         assert_eq!(state.objects.get(own).zone, Zone::Exile);
         assert_eq!(state.objects.get(other).zone, Zone::Exile);
 
@@ -2367,6 +2407,8 @@ mod eternal {
             swords,
             zone_receipt(own, Zone::Exile, Zone::Battlefield),
         );
+        assert_eq!(fit.objects.get(own).zone, Zone::Battlefield);
+        assert_eq!(fit.objects.get(other).zone, Zone::Battlefield);
         assert!(fit.stack.iter().any(|item| item.source == lagrella));
         assert!(crossed.legend_pending_v1.as_ref().is_none_or(Vec::is_empty));
         assert!(!crossed.stack.iter().any(|item| item.source == lagrella));
@@ -2386,7 +2428,7 @@ mod eternal {
         );
         step(&mut state, Action::ChooseCostTarget(trail)).unwrap();
         before_resolution(&mut state, braided, StackItemKind::ActivatedAbility, &[]);
-        step(&mut state, Action::Pass).unwrap();
+        answer_and_advance(&mut state, Action::Pass);
         assert_eq!(state.objects.get(braided).v4.face_index, 1);
 
         state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 4;
@@ -2770,22 +2812,24 @@ mod eternal {
     fn eowyn_crossing_stops_before_granting_protection() {
         let mut state = world();
         let eowyn = put(&mut state, P0, "Eowyn, Fearless Knight", Zone::Hand);
-        let terror = put(&mut state, P1, "Tolarian Terror", Zone::Battlefield);
+        let angler = put(&mut state, P1, "Gurmag Angler", Zone::Battlefield);
         let mana = &mut state.players[P0.index()].mana_pool;
         mana[ManaColor::W.pool_index()] = 1;
         mana[ManaColor::R.pool_index()] = 1;
         mana[ManaColor::C.pool_index()] = 2;
         cast(&mut state, eowyn);
-        before_resolution(
-            &mut state,
-            eowyn,
-            StackItemKind::TriggeredAbility,
-            &[Target::Object(terror)],
-        );
+        before_resolution(&mut state, eowyn, StackItemKind::Spell, &[]);
+        assert!(matches!(
+            answer_and_advance(&mut state, Action::Pass),
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(angler))
+        ));
+        step(&mut state, Action::ChooseTarget(Target::Object(angler))).unwrap();
+        before_resolution(&mut state, eowyn, StackItemKind::TriggeredAbility, &[]);
         let (fit, crossed) = resolve_at_bound(
             &state,
             eowyn,
-            zone_receipt(terror, Zone::Battlefield, Zone::Exile),
+            zone_receipt(angler, Zone::Battlefield, Zone::Exile),
         );
         let mask =
             |state: &GameState| crate::eternal_legacy_e9a_v1::protection_record_mask(state, eowyn);
