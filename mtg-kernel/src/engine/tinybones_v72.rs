@@ -534,17 +534,18 @@ fn active_source_is(state: &GameState, c: AbilitySourceContractV4) -> bool {
 pub(super) fn after_discard(
     state: &mut GameState,
     input: Option<(AbilitySourceContractV4, Vec<AbilitySourceContractV4>, usize)>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let Some((card, observers, start)) = input else {
-        return;
+        return Ok(());
     };
     if state.engine.halted.is_some() {
-        return;
+        return Ok(());
     }
     let moves=state.engine.event_history.iter().enumerate().skip(start).filter_map(|(at,e)|matches!(e,CommittedEvent::ZoneChange{object,from:Zone::Hand,..} if *object==card.source).then_some(at)).collect::<Vec<_>>();
     let [at] = moves.as_slice() else {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, card.source));
-        return;
+        return Ok(());
     };
     let outcome = binding(state, card.source);
     let record = DiscardV72 {
@@ -555,6 +556,7 @@ pub(super) fn after_discard(
         outcome,
     };
     let index = push(state, JournalV72::Discarded(record));
+    crate::step_bound_v1::crossed_v1(state)?;
     for (observer, source) in observers.into_iter().enumerate() {
         let pending = PendingTrigger {
             controller: source.controller,
@@ -583,6 +585,7 @@ pub(super) fn after_discard(
         #[cfg(not(feature = "eternal-fixtures"))]
         state.engine.pending_triggers.push(pending);
     }
+    Ok(())
 }
 fn discard(state: &GameState, index: u64) -> Result<&DiscardV72, String> {
     let JournalV72::Discarded(d) = journal(state, index)? else {
@@ -758,10 +761,14 @@ pub(crate) fn resolve_stash(
             .contains(&d.card.source)
     {
         let start = state.engine.event_history.len();
-        event::propose_and_commit(
+        if event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change(d.card.source, Zone::Exile),
-        );
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
         if state.engine.halted.is_some() {
             return Err("Tinybones exile halted".into());
         }
@@ -791,6 +798,9 @@ pub(crate) fn resolve_stash(
                     after,
                 },
             );
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(());
+            }
         }
     }
     push(

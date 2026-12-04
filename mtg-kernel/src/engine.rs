@@ -10524,7 +10524,15 @@ fn commit_sacrifice_owned(state: &mut GameState, chosen: &[ObjectId], fiend_paym
             return;
         }
         if let Some(input) = fiend_payment {
+            // The marker's optional face receipt and the sacrifice receipt
+            // both defer crossings.
+            if step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
             crate::fiend_artisan_receipts_v1::record_sacrifice(state, input, id);
+            if step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
         }
         event::propose_and_commit(state, ProposedEvent::zone_change(id, Zone::Graveyard));
     }
@@ -18393,6 +18401,9 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                 && crate::eternal_legacy_e5b_v1::uncollected_miracle_draw(state).is_some()
             {
                 let captured = trigger::capture_triggers_without_sba(state);
+                if step_bound_v1::work_exceeded_v1(state) {
+                    continue;
+                }
                 crate::eternal_vintage_e7b_v1::dredge::defer_captures(state, captured);
             }
             // `step` accepts only the reveal's answer, so authenticate the
@@ -18822,6 +18833,9 @@ fn collect_and_queue_triggers(state: &mut GameState) {
         // window. Decline or complete payment resumes resolution; the ordinary
         // terminal checkpoint then checks SBAs and places captured triggers.
         let captures = trigger::capture_triggers_without_sba(state);
+        if step_bound_v1::work_exceeded_v1(state) {
+            return;
+        }
         #[cfg(feature = "eternal-fixtures")]
         if crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state) {
             crate::eternal_vintage_e7b_v1::dredge::defer_captures(state, captures);
@@ -18838,6 +18852,9 @@ fn collect_and_queue_triggers(state: &mut GameState) {
         // Draw-step replacement choices can suspend the same turn-based draw sequence.
         // Match events now and wait until the final draw to run SBAs and order triggers.
         let captures = trigger::capture_triggers_without_sba(state);
+        if step_bound_v1::work_exceeded_v1(state) {
+            return;
+        }
         if !captures.is_empty()
             || !state.engine.pending_triggers.is_empty()
             || crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state)
@@ -19255,7 +19272,7 @@ fn commit_discarded_cards_inner(
     chosen: &[ObjectId],
     #[allow(unused_variables)] record_effect_discard: bool,
 ) {
-    if chosen.is_empty() {
+    if step_bound_v1::crossed_v1(state).is_err() || chosen.is_empty() {
         return;
     }
     #[cfg(feature = "eternal-fixtures")]
@@ -19348,7 +19365,9 @@ fn commit_discarded_cards_inner(
                 paid_cost_refs: Vec::new(),
             });
         }
-        tinybones_v72::after_discard(state, tinybones_discard);
+        if tinybones_v72::after_discard(state, tinybones_discard).is_err() {
+            return;
+        }
         #[cfg(feature = "eternal-fixtures")]
         if crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state) {
             crate::eternal_vintage_e7b_v1::dredge::defer_captures(state, Vec::new());
@@ -19464,7 +19483,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
                 // Match Kaito's draw while the chosen card is still in hand.
                 // The outstanding discard keeps this inside the resolution.
                 collect_and_queue_triggers(state);
-                if state.engine.halted.is_some() {
+                if state.engine.halted.is_some() || step_bound_v1::work_exceeded_v1(state) {
                     return;
                 }
                 Some(input)
@@ -19492,6 +19511,9 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
         if effect::kaito_cunning_v75::record_discard_finished(state, input).is_err() {
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+            return;
+        }
+        if step_bound_v1::crossed_v1(state).is_err() {
             return;
         }
     }
@@ -19613,7 +19635,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             // ability, e.g. the Blood Token's) can put a token into the
             // graveyard before the stack item is installed.
             trigger::sba_fixed_point(state);
-            if state.engine.halted.is_some() {
+            if stop_crossed_at_v1(state, p.source) || state.engine.halted.is_some() {
                 return;
             }
             let p = state
@@ -27818,14 +27840,20 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = niv_owner {
-        if niv_mizzet_resolution_v1::resolve(state, owner).is_err() {
-            state
-                .engine
-                .halted
-                .get_or_insert((UnsupportedMechanic::InvalidEffectContinuation, item.source));
-            return ResolutionProgress::Suspended;
-        }
-        return ResolutionProgress::Complete;
+        return match niv_mizzet_resolution_v1::resolve(state, owner) {
+            Ok(()) => ResolutionProgress::Complete,
+            Err(StopV1::Crossed(crossed)) => {
+                crossed.settle_at(state, item.source);
+                ResolutionProgress::Suspended
+            }
+            Err(StopV1::Refused(_)) => {
+                state
+                    .engine
+                    .halted
+                    .get_or_insert((UnsupportedMechanic::InvalidEffectContinuation, item.source));
+                ResolutionProgress::Suspended
+            }
+        };
     }
     if let Some(owner) = tutelage_owner {
         let progress = effect::begin_owned_tutelage_v1(state, owner, &ctx);
@@ -28841,6 +28869,9 @@ fn advance_step(state: &mut GameState) {
 /// untap a permanent even when it would not untap during its untap step.
 /// Returns true only when the permanent actually became untapped.
 pub(crate) fn attempt_untap(state: &mut GameState, object: ObjectId) -> bool {
+    if step_bound_v1::work_exceeded_v1(state) {
+        return false;
+    }
     let live = state.objects.get_mut(object);
     if live.zone != Zone::Battlefield || !live.tapped {
         return false;
@@ -28852,6 +28883,9 @@ pub(crate) fn attempt_untap(state: &mut GameState, object: ObjectId) -> bool {
     live.tapped = false;
     let original = AbilitySourceContractV4::capture(state, object);
     crate::fishing_pole_v39::lifecycle::record_untap(state, original);
+    if step_bound_v1::work_exceeded_v1(state) {
+        return true;
+    }
     crate::standard_cards_v1::release_untapped_locks(state);
     true
 }
@@ -28926,6 +28960,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 // Undiscovered Paradise returns instead (Premodern wave P2c).
                 #[cfg(feature = "eternal-fixtures")]
                 if crate::eternal_premodern_p2c_v1::statics::return_at_untap(state, id) {
+                    if stop_crossed_at_v1(state, id) {
+                        return;
+                    }
                     continue;
                 }
                 let prevented_by_attachment = attachment_prevents_untap(state, id);
@@ -28940,6 +28977,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                         held_lands.push(id);
                     } else {
                         attempt_untap(state, id);
+                        if stop_crossed_at_v1(state, id) {
+                            return;
+                        }
                     }
                 }
                 state.objects.get_mut(id).summoning_sick = false;
@@ -32016,11 +32056,11 @@ fn combat_has_first_or_double_strike(state: &GameState) -> bool {
 /// needs to flip a keyword bit, not restructure this function.
 fn deal_combat_damage(state: &mut GameState) {
     if combat_has_first_or_double_strike(state) {
-        if combat_damage_wave(state, true) {
+        if combat_damage_wave(state, true) || step_bound_v1::work_exceeded_v1(state) {
             return;
         }
         trigger::sba_fixed_point(state);
-        if state.engine.halted.is_some() {
+        if state.engine.halted.is_some() || step_bound_v1::work_exceeded_v1(state) {
             return;
         }
         combat_damage_wave(state, false);
@@ -32107,7 +32147,7 @@ fn combat_damage_wave(state: &mut GameState, first_strike_wave: bool) -> bool {
 
 pub(crate) fn resume_legacy_combat_normal_v38(state: &mut GameState) {
     trigger::sba_fixed_point(state);
-    if state.engine.halted.is_none() {
+    if state.engine.halted.is_none() && !step_bound_v1::work_exceeded_v1(state) {
         combat_damage_wave(state, false);
     }
 }
@@ -32225,13 +32265,29 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
             return;
         }
         #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_legacy_e7a_v1::curie::record_combat(state, marker_history_index as usize);
-        if !lathril_captures.is_empty()
-            && event::bind_lathril_combat_marker_v1(state, &lathril_captures, marker_history_index)
-                .is_err()
         {
-            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
-            return;
+            crate::eternal_legacy_e7a_v1::curie::record_combat(
+                state,
+                marker_history_index as usize,
+            );
+            if stop_crossed_at_v1(state, source) {
+                return;
+            }
+        }
+        if !lathril_captures.is_empty() {
+            let bound = event::bind_lathril_combat_marker_v1(
+                state,
+                &lathril_captures,
+                marker_history_index,
+            );
+            if stop_crossed_at_v1(state, source) {
+                return;
+            }
+            if bound.is_err() {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+                return;
+            }
         }
         // 702.164c: combat damage a creature with toxic N deals to a player
         // also gives that player N poison counters.
@@ -32278,14 +32334,16 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 return;
             };
-            if event::log_initiative_trigger(
+            let logged = event::log_initiative_trigger(
                 state,
                 player,
                 source,
                 InitiativeTriggerKindV1::CombatTransfer,
-            )
-            .is_err()
-            {
+            );
+            if stop_crossed_at_v1(state, source.source) {
+                return;
+            }
+            if logged.is_err() {
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     source.source,
@@ -32331,7 +32389,13 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
             state.engine.monarch_source = Some(AbilitySourceContractV4::capture(state, source));
             #[cfg(feature = "eternal-fixtures")]
             if previous != Some(player) {
-                crate::eternal_cube_c7b_v1::note_became_monarch(state, player);
+                let crossed = step_bound_v1::with_processing_source_v1(state, source, |state| {
+                    crate::eternal_cube_c7b_v1::note_became_monarch(state, player);
+                    stop_crossed_at_v1(state, source)
+                });
+                if crossed {
+                    return;
+                }
             }
         }
     }

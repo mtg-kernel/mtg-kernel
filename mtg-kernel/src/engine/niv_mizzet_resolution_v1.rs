@@ -7,6 +7,7 @@ use crate::{
     event_history_v1::EventKindV1,
     ids::{PlayerId, StackItemId},
     state::{GameState, StackItem, StackItemKind},
+    step_bound_v1::{crossed_v1, StopV1},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -104,12 +105,13 @@ fn draw_counts(history: &[E], player: PlayerId) -> Result<(i32, u32), String> {
     Ok((attempted, drawn))
 }
 
-pub(super) fn resolve(state: &mut GameState, owner: RemovedDrawV1) -> Result<(), String> {
+pub(super) fn resolve(state: &mut GameState, owner: RemovedDrawV1) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     require_removed(state, &owner)?;
     let first = state.engine.event_history.len();
     let first_history_index = u64::try_from(first).map_err(|_| "Niv draw index overflow")?;
     for _ in 0..owner.commanded {
-        event::propose_and_commit(state, event::ProposedEvent::draw(owner.player));
+        event::try_propose_and_commit(state, event::ProposedEvent::draw(owner.player))?;
         if state.engine.halted.is_some() {
             return Err("Niv draw was interrupted before completion".into());
         }
@@ -127,8 +129,7 @@ pub(super) fn resolve(state: &mut GameState, owner: RemovedDrawV1) -> Result<(),
                 first_history_index,
                 cards_drawn,
             },
-        })
-        .defer_crossing_v1();
+        })?;
     Ok(())
 }
 
