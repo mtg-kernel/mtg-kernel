@@ -553,3 +553,132 @@ fn spell_mode_answer_previews_carry_and_stop_at_the_spell() {
         assert_eq!(crossing.world.engine.pending_cast, Some(staged.clone()));
     }
 }
+
+// ---------------------------------------------------------------------------
+// The route roster at the announcement: Fireblast with retrace and
+// Snapcaster Mage's flashback grant has two graveyard routes, and the
+// announcement quotes each before it records the offer.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn announcement_route_roster_previews_carry_and_stop_at_the_card() {
+    let mut state = world();
+    put(&mut state, P0, "Mountain", Zone::Battlefield);
+    put(&mut state, P0, "Mountain", Zone::Battlefield);
+    put(&mut state, P0, "Forest", Zone::Hand);
+    let fireblast = put(&mut state, P0, "Fireblast", Zone::Graveyard);
+    // Snapcaster Mage's grant, as its entry trigger records it (the fixture
+    // writes the record; t17_cast_receipts_tests does the same).
+    let grant = crate::eternal_lurrus_v1::TurnGrantV1 {
+        card: crate::state::ObjectLinkV4 {
+            object: fireblast,
+            zone_change_count: state.objects.get(fireblast).zone_change_count,
+        },
+        turn: state.turn_key_v1(),
+        active: P0,
+    };
+    crate::eternal_lurrus_v1::lurrus_state(&mut state)
+        .flashback_grants
+        .push(grant);
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let menu = preview_steps(&state, |state, meter| {
+        assert_eq!(
+            castable_spells_metered(P0, state, meter),
+            Ok(vec![fireblast])
+        );
+    });
+    let roster = preview_steps(&state, |state, meter| {
+        assert_eq!(
+            sphinx_lore_cast_v1::routes(state, fireblast, P0, meter),
+            vec![sphinx_lore_cast_v1::RouteV1::Retrace]
+        );
+    });
+    assert!(
+        roster >= 1,
+        "the retrace route's quote previews its payment"
+    );
+    let (_, all) = crossings(&state, |s| step(s, Action::CastSpell(fireblast)));
+    // Before the announcement records its offer, the answer's menu and the
+    // roster are the only charges.
+    let previews = previews(&all);
+    assert_eq!(previews.len() as u64, menu + roster);
+    for crossing in &previews {
+        assert_eq!(crossing.source, fireblast, "charge {}", crossing.charge);
+        assert_eq!(crossing.result, Ok(()));
+        assert_eq!(crossing.world.engine.pending_cast, None);
+        assert_eq!(crossing.world.objects.get(fireblast).zone, Zone::Graveyard);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D2: the FinishCast discard's payment preparation projects the discard on a
+// discarded copy. Bone Shards cast from hand, paying its discard form.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn finish_cast_discard_projection_carries_and_stops_at_the_spell() {
+    let mut state = world();
+    state.players[0].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
+    let target = put(&mut state, P1, "Wild Mongrel", Zone::Battlefield);
+    let discarded = put(&mut state, P0, "Brainstorm", Zone::Hand);
+    put(&mut state, P0, "Island", Zone::Hand);
+    let shards = put(&mut state, P0, "Bone Shards", Zone::Hand);
+    issue_and_step_for_test(&mut state, Action::CastSpell(shards)).unwrap();
+    let mut offered = false;
+    for _ in 0..8 {
+        let action = match advance_until_decision(&mut state) {
+            Decision::ChooseSpellMode { legal_modes, .. } => {
+                assert!(legal_modes.contains(&0), "the discard form");
+                Action::ChooseSpellMode(0)
+            }
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(target)),
+            Decision::Discard {
+                player, choices, ..
+            } => {
+                assert_eq!(player, P0);
+                assert!(choices.contains(&discarded));
+                offered = true;
+                break;
+            }
+            other => panic!("unexpected decision casting Bone Shards: {other:?}"),
+        };
+        step(&mut state, action).unwrap();
+    }
+    assert!(offered, "the discard form's cost is a FinishCast discard");
+    let staged = pending(&state);
+    let def = &card_def::CARD_DEFS[state.objects.get(shards).card_def as usize];
+    let method = finalized_cast_method(
+        &staged,
+        state
+            .stack
+            .last()
+            .and_then(|item| item.v4.cast_method)
+            .unwrap(),
+        def,
+    );
+    let projection = preview_steps(&state, |state, meter| {
+        assert!(spell_costs_v1::prepare_final_spell_payment_v1(
+            state,
+            &staged,
+            method,
+            &[discarded],
+            meter
+        )
+        .is_some());
+    });
+    assert!(projection >= 1, "the projected discard commits its events");
+    let (_, all) = crossings(&state, |s| step(s, Action::Discard(vec![discarded])));
+    let previews = previews(&all);
+    assert_eq!(previews.len() as u64, projection);
+    for crossing in &previews {
+        assert_eq!(crossing.source, shards, "charge {}", crossing.charge);
+        assert_eq!(crossing.result, Ok(()));
+        // Nothing was paid: the card is still in hand and the cast staged.
+        assert_eq!(crossing.world.objects.get(discarded).zone, Zone::Hand);
+        assert_eq!(crossing.world.engine.pending_cast, Some(staged.clone()));
+        assert!(crossing.world.engine.pending_discard.is_some());
+    }
+}
