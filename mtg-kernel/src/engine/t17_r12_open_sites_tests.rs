@@ -51,7 +51,7 @@ fn pass_both(state: &mut GameState) {
 /// last event, nothing is charged or written after it, and the next driver
 /// call returns the bound halt naming `source` without appending. Returns
 /// the fit and the crossed runs.
-fn at_bound<T: std::fmt::Debug>(
+pub(super) fn at_bound<T: std::fmt::Debug>(
     state: &GameState,
     source: ObjectId,
     run: impl Fn(&mut GameState) -> T,

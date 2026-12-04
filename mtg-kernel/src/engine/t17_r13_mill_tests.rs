@@ -4,9 +4,9 @@
 //! mill hook) after the crossing; it now returns the crossing to the
 //! boundary that settles it (the Opus sweep's H-A1c).
 
+use super::t17_r12_open_sites_tests::at_bound;
 use super::*;
 use crate::policy_observation_v6::tests::put;
-use crate::step_bound_v1::{late_charges_v1, late_writes_v1, receipt_tests_v1::around_receipt};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -36,28 +36,41 @@ fn thought_scour_mill_crossing_stops_before_the_mill_completion() {
         }
     }
     assert_eq!(state.stack.last().map(|item| item.source), Some(scour));
-    let library = state.players[0].library.clone();
+    // The caster passes; the opponent's pass resolves Thought Scour in the
+    // measured interval (the answer and the driver's advance after it).
+    step(&mut state, Action::Pass).unwrap();
+    assert!(
+        matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: P1, .. }
+        ),
+        "the opponent holds priority over Thought Scour"
+    );
+    let library = state.players[0].library.len();
+    let hand = state.players[0].hand.len();
     let milled_first = |event: &CommittedEvent| {
         matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Library, to: Zone::Graveyard, .. }
             if milled.contains(object))
     };
-    let ((below, _), (crossed, (_, writes, charges))) = around_receipt(
+    // `at_bound` checks the exact fit, that the first milled card's receipt
+    // is the crossing and the last event, that nothing is charged or noted
+    // after it (the "public mill completion" marker included), and the
+    // bound halt naming Thought Scour.
+    let ((fit, _), (crossed, _)) = at_bound(
         &state,
-        |state| {
-            late_writes_v1::take();
-            late_charges_v1::take();
-            let progress = resolve_top_of_stack(state);
-            (progress, late_writes_v1::take(), late_charges_v1::take())
+        scour,
+        |s: &mut GameState| {
+            let passed = step(s, Action::Pass);
+            (passed, advance_until_decision_in_driver_v1(s))
         },
         milled_first,
     );
-    // Below the bound the mill completes and the card is drawn.
-    assert_eq!(below.players[0].library.len(), library.len() - 3);
-    // At the crossing nothing of the mill's tail runs: no completion work,
-    // no second card, no draw.
-    assert!(!writes.contains(&"public mill completion"), "{writes:?}");
-    assert!(charges.is_empty(), "{charges:?}");
-    assert_eq!(crossed.players[0].hand.len(), state.players[0].hand.len());
+    // At the exact fit the mill completes and the card is drawn.
+    assert_eq!(fit.players[0].library.len(), library - 3);
+    assert_eq!(fit.players[0].hand.len(), hand + 1);
+    // At the crossing nothing of the mill's tail runs: no second card and no
+    // draw.
+    assert_eq!(crossed.players[0].hand.len(), hand);
     assert_eq!(
         crossed.players[0]
             .library
@@ -66,13 +79,5 @@ fn thought_scour_mill_crossing_stops_before_the_mill_completion() {
             .count(),
         2,
         "only the first card left the library"
-    );
-    let mut next = crossed.clone();
-    assert_eq!(
-        advance_until_decision(&mut next),
-        Decision::Halted {
-            mechanic: UnsupportedMechanic::StepBoundExceeded,
-            source: scour,
-        }
     );
 }
