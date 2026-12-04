@@ -11,6 +11,23 @@ use crate::step_bound_v1::{
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 
+fn answer(state: &mut GameState, decision: &Decision, action: Action) {
+    assert!(
+        decision_offers_v1(state, decision, &action),
+        "{action:?} is outside the issued decision {decision:?}"
+    );
+    step(state, action).unwrap();
+}
+
+fn answer_priority(state: &mut GameState, action: Action) {
+    let decision = advance_until_decision(state);
+    assert!(matches!(
+        decision,
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    answer(state, &decision, action);
+}
+
 fn resolve_top(state: &mut GameState, source: ObjectId) {
     assert!(matches!(
         advance_until_decision(state),
@@ -34,29 +51,25 @@ fn tinker_at_sacrifice() -> (GameState, ObjectId, ObjectId, ObjectId) {
     let shards = put(&mut state, P0, "Bone Shards", Zone::Hand);
     let twister = put(&mut state, P0, "Timetwister", Zone::Hand);
     let tinker = put(&mut state, P0, "Tinker", Zone::Hand);
+    let blue = ManaColor::U.pool_index();
     state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 1;
-    state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 3;
+    state.players[P0.index()].mana_pool[blue] = 6;
 
-    issue_and_step_for_test(&mut state, Action::ActivateAbility(teferi, 0)).unwrap();
+    answer_priority(&mut state, Action::ActivateAbility(teferi, 0));
     resolve_top(&mut state, teferi);
-    issue_and_step_for_test(&mut state, Action::CastSpell(shards)).unwrap();
-    let mut paid = false;
-    for _ in 0..4 {
-        let action = match advance_until_decision(&mut state) {
-            Decision::ChooseSpellMode { legal_modes, .. } if legal_modes.contains(&0) => {
-                Action::ChooseSpellMode(0)
-            }
-            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(target)),
-            Decision::Discard { choices, .. } if choices.contains(&tinker) => {
-                step(&mut state, Action::Discard(vec![tinker])).unwrap();
-                paid = true;
-                break;
-            }
-            other => panic!("unexpected decision casting Bone Shards: {other:?}"),
-        };
-        step(&mut state, action).unwrap();
+    answer_priority(&mut state, Action::CastSpell(shards));
+    let mut decision = advance_until_decision(&mut state);
+    if matches!(decision, Decision::ChooseSpellMode { .. }) {
+        answer(&mut state, &decision, Action::ChooseSpellMode(0));
+        decision = advance_until_decision(&mut state);
     }
-    assert!(paid);
+    answer(
+        &mut state,
+        &decision,
+        Action::ChooseTarget(Target::Object(target)),
+    );
+    let decision = advance_until_decision(&mut state);
+    answer(&mut state, &decision, Action::Discard(vec![tinker]));
     let item = state.stack.last().unwrap();
     assert_eq!(item.source, shards);
     assert!(item
@@ -68,19 +81,33 @@ fn tinker_at_sacrifice() -> (GameState, ObjectId, ObjectId, ObjectId) {
 
     // Teferi's +1 lets Timetwister resolve over Bone Shards. With six
     // other cards in P0's library, the draw necessarily returns Tinker.
-    issue_and_step_for_test(&mut state, Action::CastSpell(twister)).unwrap();
+    answer_priority(&mut state, Action::CastSpell(twister));
     resolve_top(&mut state, twister);
     assert_eq!(state.objects.get(tinker).zone, Zone::Hand);
     assert_eq!(state.stack.last().map(|item| item.source), Some(shards));
     assert_eq!(state.objects.get(lotus).zone, Zone::Battlefield);
-    assert!(state.players[P0.index()].mana_pool.iter().all(|&n| n == 0));
+    assert_eq!(state.players[P0.index()].mana_pool[blue], 3);
+    assert!(crate::eternal_legacy_e8a_v1::statics::sorceries_have_flash(
+        &state, P0
+    ));
 
-    issue_and_step_for_test(&mut state, Action::CastSpell(tinker)).unwrap();
+    answer_priority(&mut state, Action::CastSpell(tinker));
+    assert_eq!(state.stack.last().map(|item| item.source), Some(tinker));
+    // Stage a mana shortfall after the legal announcement. Black Lotus
+    // requires an explicit mana action and stays available to sacrifice.
+    // Issue the cost choice on this world with its actual payment resources.
+    state.players[P0.index()].mana_pool[blue] = 0;
     let decision = advance_until_decision(&mut state);
     assert!(
-        matches!(decision, Decision::ChooseCostTargets { source, candidates, .. }
-        if source == tinker && candidates.contains(&lotus) && candidates.contains(&bauble))
+        matches!(&decision, Decision::ChooseCostTargets { player: P0, source, candidates, .. }
+            if *source == tinker && candidates.contains(&lotus) && candidates.contains(&bauble)),
+        "expected Tinker's artifact choice, got {decision:?}"
     );
+    assert!(decision_offers_v1(
+        &state,
+        &decision,
+        &Action::ChooseCostTarget(lotus),
+    ));
     (state, tinker, lotus, shards)
 }
 
