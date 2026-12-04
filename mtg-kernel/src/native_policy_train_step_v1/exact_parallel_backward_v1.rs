@@ -1085,8 +1085,16 @@ fn drain_in_parallel_v1<T: Send, S>(
     let next = || queue.lock().unwrap_or_else(PoisonError::into_inner).next();
     let drain = || {
         let mut state = state();
+        #[cfg(test)]
+        let mut first = true;
         while let Some(item) = next() {
             work(&mut state, item);
+            #[cfg(test)]
+            if std::mem::take(&mut first) {
+                crate::cpu_placement_v1::worker_hook_for_test_v1(
+                    crate::cpu_placement_v1::HookPointV1::WorkerProgress,
+                );
+            }
         }
     };
     // Learner threads under CPU placement (L1 partition delta §3.2): each

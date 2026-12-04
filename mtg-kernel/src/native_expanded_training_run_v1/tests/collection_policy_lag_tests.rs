@@ -948,10 +948,6 @@ fn a_staged_batch_is_refused_before_a_lagged_update_dispatches_v1() {
         source: serde_json::from_value(result["source"].clone()).unwrap(),
         identity: serde_json::from_value(result["actual_identity"].clone()).unwrap(),
     };
-    let staged =
-        crate::expanded_deck_training_v1::persistent_actors_v1::StagedUpdateV1::empty_for_test_v1(
-            learner,
-        );
     // Every input of the update is missing: the refusal comes before any is
     // read.
     let missing = PinnedFileV1 {
@@ -964,20 +960,30 @@ fn a_staged_batch_is_refused_before_a_lagged_update_dispatches_v1() {
         ..config.initial_source.clone()
     };
     let output = config.output_directory.join("staged-dispatch-update");
-    let serial = lag_update_command_v1(
-        &config,
-        &source,
-        Some(&source),
-        vec![missing],
-        output.clone(),
-    );
-    assert!(matches!(serial, ExpandedTrainingCommandV1::Update { .. }));
-    let error = execute_with_staging_v1(serial, None, Some(staged)).unwrap_err();
-    assert_eq!(
-        error,
-        "collection_policy_lag_v1 is not available with a staged persistent-worker update"
-    );
-    assert!(!output.exists());
+    for (behaviour, expected) in [
+        (
+            Some(&source),
+            "collection_policy_lag_v1 is not available with a staged persistent-worker update",
+        ),
+        (
+            None,
+            "serial Update does not accept a staged persistent-worker update",
+        ),
+    ] {
+        let serial = lag_update_command_v1(
+            &config,
+            &source,
+            behaviour,
+            vec![missing.clone()],
+            output.clone(),
+        );
+        let staged = crate::expanded_deck_training_v1::persistent_actors_v1::StagedUpdateV1::empty_for_test_v1(
+            learner.clone(),
+        );
+        let error = execute_with_staging_v1(serial, None, Some(staged)).unwrap_err();
+        assert_eq!(error, expected);
+        assert!(!output.exists());
+    }
     fs::remove_dir_all(&config.output_directory).unwrap();
 }
 

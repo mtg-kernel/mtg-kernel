@@ -635,6 +635,10 @@ pub(crate) enum HookPointV1 {
     BeforeRegister,
     /// The same thread, once its registration or refusal has returned.
     AfterRegister,
+    /// The helper is about to claim a parse from the shared queue.
+    BeforeParseClaim,
+    /// A GAE worker has processed its first item and is still alive.
+    WorkerProgress,
     /// The run thread, once the run's body has returned (its writer lock
     /// released) and before the run detaches.
     BeforeDetach,
@@ -933,6 +937,16 @@ enum RegistrationStateV1 {
 pub(crate) struct RegistrationV1 {
     state: RegistrationStateV1,
     _thread: PhantomData<*const ()>,
+}
+
+/// Calls a test hook with the placement of the working thread.
+#[cfg(test)]
+pub(crate) fn worker_hook_for_test_v1(point: HookPointV1) {
+    if let Some(current) = CURRENT_V1.get() {
+        current
+            .controller
+            .hook_v1(point, current.role, current.batch, current.generation);
+    }
 }
 
 impl RegistrationV1 {

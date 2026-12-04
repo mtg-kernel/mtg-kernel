@@ -499,6 +499,8 @@ fn helper_v1(shared: &'static ParseAheadV1, reservation: Option<HelperReservatio
     // still the attached one, not yet detaching? If not, it takes no more
     // work. It claims only parses its own run offered.
     while exit.registration.current_v1() {
+        #[cfg(test)]
+        cpu_placement_v1::worker_hook_for_test_v1(cpu_placement_v1::HookPointV1::BeforeParseClaim);
         let claimed = lock_v1(shared).claim_v1(owner);
         let Some((key, kind, bytes)) = claimed else {
             break;

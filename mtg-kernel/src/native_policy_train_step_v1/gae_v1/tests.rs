@@ -3328,17 +3328,30 @@ fn placed_gae_workers_register_and_take_g_when_an_overlap_closes_v1() {
                         let guard = open_overlap_v1(1).unwrap();
                         let (_, token) = guard.helper_v1();
                         let forced = Arc::new(Mutex::new(None::<i32>));
+                        let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         controller.set_test_hook_v1(Some(Arc::new({
                             let forced = Arc::clone(&forced);
+                            let progressed = Arc::clone(&progressed);
                             move |call: &HookCallV1| {
-                                if call.point != HookPointV1::AfterRegister
-                                    || !call
-                                        .name
-                                        .as_deref()
-                                        .is_some_and(|name| name.starts_with(family))
+                                if !call
+                                    .name
+                                    .as_deref()
+                                    .is_some_and(|name| name.starts_with(family))
+                                    || call.role != RoleV1::Learner
+                                    || call.batch.is_some()
                                 {
                                     return;
                                 }
+                                if call.point == HookPointV1::WorkerProgress {
+                                    progressed.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                if call.point != HookPointV1::AfterRegister {
+                                    return;
+                                }
+                                assert!(
+                                    progressed.load(std::sync::atomic::Ordering::SeqCst),
+                                    "{family} closed before numerical work"
+                                );
                                 let mut forced = forced.lock().unwrap();
                                 if forced.is_some() {
                                     return;

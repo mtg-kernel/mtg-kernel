@@ -1564,3 +1564,172 @@ mod kernel {
         });
     }
 }
+
+#[test]
+fn receipt_invocations_continue_past_six_digits_v1() {
+    let output = scratch_v1("invocation-width");
+    let directory = output.join(RECEIPT_DIRECTORY_V1);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("invocation-999999.json"), b"earlier").unwrap();
+    let first = reserve_invocation_v1(&output).unwrap();
+    assert_eq!(first.index, 1_000_000);
+    publish_receipt_v1(&json!({"invocation": first.index}), Some(&first)).unwrap();
+    let next = reserve_invocation_v1(&output).unwrap();
+    assert_eq!(
+        next.index, 1_000_001,
+        "a published seven-digit number was reused"
+    );
+    std::fs::write(directory.join(invocation_name_v1(usize::MAX)), b"last").unwrap();
+    assert!(
+        reserve_invocation_v1(&output).is_err(),
+        "the sequence overflowed"
+    );
+}
+
+#[test]
+fn receipt_publication_keeps_a_stable_reservation_v1() {
+    let output = scratch_v1("invocation-stable");
+    let receipt = reserve_invocation_v1(&output).unwrap();
+    let directory = output.join(RECEIPT_DIRECTORY_V1);
+    let reserved = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    publish_receipt_v1(&json!({"invocation": receipt.index}), Some(&receipt)).unwrap();
+    assert!(
+        reserved.iter().any(|path| path.exists()),
+        "no reservation survives publication"
+    );
+}
+
+#[test]
+fn receipt_publication_never_replaces_an_existing_final_v1() {
+    let output = scratch_v1("invocation-no-clobber");
+    let receipt = reserve_invocation_v1(&output).unwrap();
+    let earlier = br#"{"invocation":0,"completed_iterations":5}"#;
+    std::fs::write(&receipt.path, earlier).unwrap();
+    let result = publish_receipt_v1(&json!({"invocation": 0}), Some(&receipt));
+    assert_eq!(
+        std::fs::read(&receipt.path).unwrap(),
+        earlier,
+        "prior receipt was overwritten"
+    );
+    assert!(
+        result.is_err(),
+        "publication succeeded over a prior receipt"
+    );
+}
+
+#[test]
+fn placement_audits_retain_all_events_and_live_bystanders_v1() {
+    let (controller, os) = stand_in_controller_v1(PlacementModeV1::Shared);
+    on_thread_v1(controller, move || {
+        let run = attach_v1(Path::new("/never-written"));
+        let ready = Arc::new(std::sync::Barrier::new(66));
+        let release = Arc::new(std::sync::Barrier::new(66));
+        let bystanders: Vec<_> = (0..65)
+            .map(|_| {
+                let ready = Arc::clone(&ready);
+                let release = Arc::clone(&release);
+                os.spawn_v1("audit-bystander", move || {
+                    ready.wait();
+                    release.wait();
+                })
+            })
+            .collect();
+        ready.wait();
+        controller.audit_for_test_v1();
+        release.wait();
+        for bystander in bystanders {
+            bystander.join().unwrap();
+        }
+        let (names, count, dropped) = {
+            let mut state = controller.lock_v1();
+            for _ in 0..4096 {
+                controller.record_v1(&mut state, "rejoin", false, None, Value::Null);
+            }
+            let receipt = controller.receipt_v1(&state, Ok(&Value::Null));
+            let events = receipt["events"].as_array().unwrap();
+            let audit = events
+                .iter()
+                .rfind(|entry| entry["kind"] == "audit")
+                .unwrap();
+            (
+                audit["detail"]["unregistered"].as_array().unwrap().len(),
+                events
+                    .iter()
+                    .filter(|entry| entry["kind"] == "rejoin")
+                    .count(),
+                receipt["events_dropped"].clone(),
+            )
+        };
+        assert_eq!((names, count, dropped), (65, 4096, json!(0)));
+        run.finish_v1(Ok(json!({}))).unwrap();
+    });
+}
+
+#[test]
+fn a_helper_does_not_claim_after_detach_begins_v1() {
+    let _serial = HELPER_PLAN_TESTS_V1
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (controller, os) = stand_in_controller_v1(PlacementModeV1::Shared);
+    on_thread_v1(controller, move || {
+        let run = attach_v1(Path::new("/never-written"));
+        let generation = controller.attached_v1().unwrap();
+        let (claim_tx, claim_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let first = AtomicBool::new(true);
+        controller.set_test_hook_v1(Some(Arc::new(move |call: &HookCallV1| {
+            if call.point == HookPointV1::BeforeParseClaim
+                && call.role == RoleV1::Collection
+                && call.generation == generation
+                && first.swap(false, Ordering::SeqCst)
+            {
+                claim_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }
+        })));
+        let collector = WorkerV1::spawn_v1(
+            controller,
+            Some(os),
+            "collector",
+            child_v1(RoleV1::Collection),
+        );
+        let key = format!(
+            "{RECORDED_CLAIM_PREFIX_V1}{}-detach-claim",
+            controller_address_v1(controller)
+        );
+        let offered = key.clone();
+        collector.run_v1(move || offer_and_start_for_test_v1(&offered, b"{}".to_vec()));
+        collector.finish_v1();
+        claim_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the helper reached its first claim");
+        let release = thread::spawn(move || {
+            wait_until_v1(
+                || {
+                    controller
+                        .lock_v1()
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.detaching)
+                },
+                "the run to begin detaching",
+            );
+            release_tx.send(()).unwrap();
+        });
+        run.finish_v1(Ok(json!({}))).unwrap();
+        release.join().unwrap();
+        controller.set_test_hook_v1(None);
+        assert!(
+            claims_for_test_v1(&key).is_empty(),
+            "a parse was claimed after detach began"
+        );
+    });
+}

@@ -935,3 +935,192 @@ fn the_placed_crash_receipt_check_refuses_an_unexpected_degradation_v1() {
     );
     fs::remove_dir_all(&directory).unwrap();
 }
+
+#[test]
+fn the_identity_gate_refuses_a_completion_pin_with_no_hash_v1() {
+    let path = PathBuf::from("iterations/000000/complete.json");
+    let bytes = br#"{"iteration":0}"#.to_vec();
+    let pin_path = Path::new("/placement-pin-gate").join(&path);
+    let store = |pin: Value| {
+        BTreeMap::from([
+            (path.clone(), bytes.clone()),
+            (
+                PathBuf::from("completion.json"),
+                serde_json::to_vec(&json!({"iterations": [pin]})).unwrap(),
+            ),
+        ])
+    };
+    let reference = store(json!({"path": pin_path, "sha256": digest(&bytes)}));
+    let candidate = store(json!({"path": pin_path}));
+    assert!(
+        std::panic::catch_unwind(|| assert_same_files_v1("missing hash", &candidate, &reference))
+            .is_err(),
+        "an iteration pin without a hash passed"
+    );
+}
+
+#[test]
+fn the_identity_gate_rejects_pins_to_another_store_v1() {
+    let config = lag_config_v1("placement-cross-store-pin", 1);
+    let root = config.output_directory;
+    let other = root.with_file_name("other-store");
+    fs::create_dir_all(&other).unwrap();
+    let path = PathBuf::from("update.json");
+    let bytes = br#"{"state":"same bytes on disk"}"#.to_vec();
+    fs::write(other.join(&path), &bytes).unwrap();
+    let local = json!({"path": root.join("run.json"), "sha256": digest(b"{}")});
+    let store = |target: &Path| {
+        BTreeMap::from([
+            (PathBuf::from("run.json"), b"{}".to_vec()),
+            (path.clone(), bytes.clone()),
+            (
+                PathBuf::from("completion.json"),
+                serde_json::to_vec(&json!({
+                    "run": local, "again": local,
+                    "update": {"path": target, "sha256": digest(&bytes)},
+                }))
+                .unwrap(),
+            ),
+        ])
+    };
+    let external = store(&other.join(&path));
+    assert_same_files_v1(
+        "own store",
+        &store(&root.join(&path)),
+        &store(&root.join(&path)),
+    );
+    let accepted = std::panic::catch_unwind(|| {
+        assert_same_files_v1("undeclared external pin", &external, &external)
+    })
+    .is_ok();
+    fs::remove_dir_all(other).unwrap();
+    assert!(
+        !accepted,
+        "a produced pin resolved through another store on disk"
+    );
+}
+
+#[test]
+fn the_identity_gate_compares_deterministic_profile_members_v1() {
+    let profile = json!({
+        "collection_phase_profile": {
+            "schema": "profile-v1", "elapsed_seconds": 1.0,
+            "episodes": [{"slot": 0, "decisions": 4, "trajectory_bytes": 128, "engine_seconds": 0.5}],
+        },
+        "gae_phase_profile": {"update_elapsed_ns": 5, "records": [{"phase": "forward", "elapsed_ns": 4}]},
+    });
+    let mut timed = profile.clone();
+    timed["collection_phase_profile"]["episodes"][0]["engine_seconds"] = json!(0.7);
+    timed["gae_phase_profile"]["records"][0]["elapsed_ns"] = json!(8);
+    let expected = deterministic_v1(&profile);
+    assert_eq!(deterministic_v1(&timed), expected);
+    let ignored: Vec<&str> = [
+        ("/collection_phase_profile/schema", json!("profile-v2")),
+        ("/collection_phase_profile/episodes/0/slot", json!(1)),
+        ("/collection_phase_profile/episodes/0/decisions", json!(5)),
+        (
+            "/collection_phase_profile/episodes/0/trajectory_bytes",
+            json!(129),
+        ),
+        ("/gae_phase_profile/records/0/phase", json!("backward")),
+    ]
+    .into_iter()
+    .filter_map(|(pointer, replacement)| {
+        let mut changed = profile.clone();
+        *changed.pointer_mut(pointer).unwrap() = replacement;
+        (deterministic_v1(&changed) == expected).then_some(pointer)
+    })
+    .collect();
+    assert!(
+        ignored.is_empty(),
+        "deterministic members ignored: {ignored:?}"
+    );
+}
+
+#[test]
+fn the_identity_gate_excludes_opponent_cache_accounting_v1() {
+    let document = |hits| {
+        json!({"update_preparation": {
+            "distinct_opponent_sources": 2,
+            "opponent_load_calls": 2,
+            "opponent_cache_hits": hits,
+        }})
+    };
+    assert_eq!(
+        deterministic_v1(&document(0)),
+        deterministic_v1(&document(2))
+    );
+}
+
+#[test]
+fn the_placed_crash_receipt_check_refuses_misbound_receipts_v1() {
+    let config = lag_config_v1("placement-misbound-receipts", 1);
+    let directory = config.output_directory;
+    let receipts = directory.join(crate::cpu_placement_v1::RECEIPT_DIRECTORY_V1);
+    fs::create_dir_all(&receipts).unwrap();
+    let controller = partition_v1();
+    let (granted, collection, learner) = controller.sets_v1();
+    let error = "injected crash at the requested publication";
+    let clean = json!({
+        "schema": crate::cpu_placement_v1::RECEIPT_SCHEMA_V1,
+        "entry": "ordinary", "mode": controller.mode_v1(),
+        "granted_cpus": granted, "collection_cpus": collection, "learner_cpus": learner,
+        "invocation": 0, "degradation_events": 0, "unattached_degradation_events": 0,
+        "event_counts": {"attach": 1, "detach": 1}, "error": error,
+        "completed_iterations": null,
+    });
+    let outcomes = [Some(error)];
+    let path = receipts.join("invocation-000000.json");
+    let write =
+        |path: &Path, value: &Value| fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    write(&path, &clean);
+    assert_receipts_v1("clean", &directory, true, &outcomes);
+    let accepted = |case: &str| {
+        std::panic::catch_unwind(|| assert_receipts_v1(case, &directory, true, &outcomes)).is_ok()
+    };
+    let mut ignored = Vec::new();
+    for (field, replacement) in [
+        ("schema", json!("another-schema")),
+        ("entry", json!("persistent")),
+        ("mode", json!("priority")),
+        ("granted_cpus", json!(collection)),
+        ("collection_cpus", json!(learner)),
+        ("learner_cpus", json!(collection)),
+        ("error", json!(format!("{error} with extra text"))),
+        ("completed_iterations", json!(3)),
+    ] {
+        let mut changed = clean.clone();
+        changed[field] = replacement;
+        write(&path, &changed);
+        if accepted(field) {
+            ignored.push(field);
+        }
+    }
+    fs::remove_file(&path).unwrap();
+    write(&receipts.join("unrelated.json"), &clean);
+    if accepted("wrong filename") {
+        ignored.push("filename");
+    }
+    fs::remove_dir_all(directory).unwrap();
+    assert!(
+        ignored.is_empty(),
+        "misbound receipts accepted: {ignored:?}"
+    );
+}
+
+#[test]
+fn a_stale_opener_cannot_start_a_lagged_collection_v1() {
+    let config = lag_config_v1("placement-stale-opener", 2);
+    let controller = platform_controller_v1(PlacementModeV1::Shared, None).unwrap();
+    let root = &config.output_directory;
+    let iterations = root.join("iterations");
+    let outcome = on_stale_thread_v1(controller, RoleV1::Learner, || {
+        start_next_collection_v1(&config, root, &iterations, 1, &config.initial_source, &[])
+            .map(|_| ())
+    });
+    let error = outcome.expect_err("the stale opener started a collection");
+    assert!(error.contains(REFUSED_WORKER_V1), "{error}");
+    assert!(!iterations
+        .join("000001/attempt-000000/collect/collection.json")
+        .exists());
+}
