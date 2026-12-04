@@ -1696,10 +1696,15 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
 /// mana ability (605.1b): it resolves at once. Called after `land` was
 /// tapped for mana.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     // Each observer may itself be the crossing: no later observer runs, and
     // the caller stops at the same latch (`step_bound_v1`).
     let crossed = |state: &GameState| crate::step_bound_v1::crossed_v1(state).is_err();
     // Hickory Woodlot and Sandstone Needle remove a depletion counter.
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana observer dispatch");
     crate::eternal_pauper_e8b_v1::after_tapped_for_mana(state, land);
     if crossed(state) {
         return;

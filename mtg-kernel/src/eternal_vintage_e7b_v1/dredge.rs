@@ -803,6 +803,7 @@ fn dredge(
     link: crate::state::ObjectLinkV4,
     resolving: Option<&crate::state::StackItem>,
 ) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     let Some(count) = definition(state, card).and_then(|def| dredge_count(def.name)) else {
         return Ok(false);
     };
@@ -822,6 +823,7 @@ fn dredge(
             }
             None => crate::trigger::capture_triggers_without_sba(state),
         };
+        crate::step_bound_v1::crossed_v1(state)?;
         if state.engine.halted.is_some() {
             return Ok(false);
         }

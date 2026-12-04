@@ -245,7 +245,7 @@ fn removed(
     owner: &OwnerV49,
     item: &StackItem,
     countered: bool,
-) -> Result<u64, String> {
+) -> Result<Option<u64>, String> {
     if owner.original != *item
         || state
             .stack
@@ -267,14 +267,21 @@ fn removed(
             world: owner.world.clone(),
         },
     );
-    Ok(append(
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(None);
+    }
+    let index = append(
         state,
         JournalV49::Removed {
             publication: owner.publication,
             input,
             countered,
         },
-    ))
+    );
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(None);
+    }
+    Ok(Some(index))
 }
 pub(crate) fn counter_removed(
     state: &mut GameState,
@@ -287,7 +294,9 @@ pub(crate) fn counter_removed(
         }
         return Ok(());
     };
-    let removal = removed(state, owner, item, true)?;
+    let Some(removal) = removed(state, owner, item, true)? else {
+        return Ok(());
+    };
     append(
         state,
         JournalV49::Closed {
@@ -309,7 +318,9 @@ pub(crate) fn resolve_owned(
     }
     let capture = item_capture(item).ok_or("Conqueror bound root absent")?;
     let (source, amount) = root_at(state, capture)?;
-    let removal = removed(state, owner, item, false)?;
+    let Some(removal) = removed(state, owner, item, false)? else {
+        return Ok(());
+    };
     let world = WorldV49::capture(state)?;
     let input = append(
         state,
@@ -319,6 +330,11 @@ pub(crate) fn resolve_owned(
             world,
         },
     );
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Conqueror gain replay borrow");
     if let Some(borrow) =
         crate::linked_aura_operation_v1::capture_conqueror_drake_replay_borrow_v49(state)
     {
@@ -345,11 +361,17 @@ pub(crate) fn resolve_owned(
                 .defer_crossing_v1();
         }
     }
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
     let start = state.engine.event_history.len();
-    crate::event::propose_and_commit(
+    if let Err(crossed) = crate::event::try_propose_and_commit(
         state,
         crate::event::ProposedEvent::life_gain(source.controller, amount),
-    );
+    ) {
+        crossed.settle_at(state, item.source);
+        return Ok(());
+    }
     let gains = state.engine.event_history.range_v2(start..).iter().enumerate().filter_map(|(offset, event)|
         matches!(event, CommittedEvent::LifeGain { player, amount: actual } if *player == source.controller && *actual == amount).then_some((start + offset) as u64)).collect::<Vec<_>>();
     let [gain_history_index] = gains.as_slice() else {
@@ -362,6 +384,9 @@ pub(crate) fn resolve_owned(
             gain_history_index: *gain_history_index,
         },
     );
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
     append(
         state,
         JournalV49::Closed {

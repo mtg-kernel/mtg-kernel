@@ -553,6 +553,7 @@ pub(crate) fn stage(
     // Capture the parent's preceding events before a child cast can change
     // their trigger conditions. Placement still waits for the whole parent.
     let captures = trigger::capture_triggers_without_sba(state);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("resolution play could not capture preceding triggers".into());
     }

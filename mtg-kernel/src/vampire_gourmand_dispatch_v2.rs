@@ -135,6 +135,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     let mut used = Vec::new();
     for at in captures(state) {
@@ -186,7 +189,7 @@ pub(crate) fn collect(
                 })
         {
             crossed.settle_at(state, source);
-            break;
+            return Ok(Vec::new());
         }
     }
     Ok(pending)

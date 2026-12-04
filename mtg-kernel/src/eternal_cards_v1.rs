@@ -2603,7 +2603,13 @@ pub(crate) fn delayed_triggers(
         return Vec::new();
     }
     let mut triggers = legacy_delayed_triggers(state, events);
-    triggers.extend(crate::eternal_vintage_v1::delayed_triggers(state, events));
+    let vintage = crate::eternal_vintage_v1::delayed_triggers(state, events);
+    if step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    step_bound_v1::late_writes_v1::note_if_crossed(state, "Eternal Vintage observer tail");
+    triggers.extend(vintage);
     triggers.extend(crate::eternal_lurrus_v1::delayed_triggers(state, events));
     triggers.extend(crate::eternal_legacy_e5b_v1::delayed_triggers(
         state, events,
@@ -2618,9 +2624,11 @@ pub(crate) fn delayed_triggers(
     triggers.extend(crate::eternal_legacy_e7a_v1::delayed_triggers(
         state, events,
     ));
-    triggers.extend(crate::eternal_vintage_e7b_v1::delayed_triggers(
-        state, events,
-    ));
+    let e7b = crate::eternal_vintage_e7b_v1::delayed_triggers(state, events);
+    if step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    triggers.extend(e7b);
     triggers.extend(crate::eternal_pauper_e8b_v1::delayed_triggers(
         state, events,
     ));

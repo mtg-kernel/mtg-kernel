@@ -373,6 +373,9 @@ pub(crate) fn special_activation(
 /// Eumidian Hatchery: "Put a hatchling counter on this land." Called after
 /// `land` was tapped for mana.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     // Undiscovered Paradise's return (Premodern wave P2c).
     crate::eternal_premodern_p2c_v1::statics::after_tapped_for_mana(state, land);
     // Gemstone Mine's mining counters (wave P1a).

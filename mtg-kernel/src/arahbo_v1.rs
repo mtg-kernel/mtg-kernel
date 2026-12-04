@@ -301,6 +301,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     let mut used = std::collections::BTreeSet::new();
     for event in events {
@@ -345,13 +348,16 @@ pub(crate) fn collect(
         }
     }
     for capture_history_index in used {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::ArahboTokenCollectedV1 {
                 capture_history_index,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }
@@ -558,14 +564,14 @@ fn record_removal(
     state: &mut GameState,
     owner: &RemovalOwnerV1,
     kind: RemovalKindV1,
-) -> Result<usize, String> {
+) -> Result<Option<usize>, String> {
     if state.stack.iter().any(|item|item.v4.stack_item_id==owner.item.v4.stack_item_id)
         || state.engine.event_history.of_kinds_v2(&[EventKindV1::ArahboTokenRemovedV1]).any(|(_, event)|matches!(event,
             CommittedEvent::ArahboTokenRemovedV1 {capture_history_index,..} if *capture_history_index==owner.index)) {
         return Err("Arahbo private removed owner still exists or was consumed".into())
     }
     let at = state.engine.event_history.len();
-    state
+    if let Err(crossed) = state
         .engine
         .event_history
         .push(CommittedEvent::ArahboTokenRemovedV1 {
@@ -573,8 +579,11 @@ fn record_removal(
             item: Box::new(owner.item.clone()),
             kind,
         })
-        .defer_crossing_v1();
-    Ok(at)
+    {
+        crossed.settle_at(state, owner.item.source);
+        return Ok(None);
+    }
+    Ok(Some(at))
 }
 pub(crate) fn record_counter_input(
     state: &mut GameState,
@@ -598,7 +607,9 @@ pub(crate) fn record_counter_input(
     Ok(())
 }
 pub(crate) fn counter_removed(state: &mut GameState, owner: RemovalOwnerV1) -> Result<(), String> {
-    let removal = record_removal(state, &owner, RemovalKindV1::Countered)?;
+    let Some(removal) = record_removal(state, &owner, RemovalKindV1::Countered)? else {
+        return Ok(());
+    };
     state
         .engine
         .event_history
@@ -625,12 +636,17 @@ pub(crate) fn resolve_removed(
         return Err("Arahbo resolution changed the genuine removed row".into());
     }
     let token_def = cat_token_definition()?;
-    let removal = record_removal(state, &owner, RemovalKindV1::Resolving)?;
+    let Some(removal) = record_removal(state, &owner, RemovalKindV1::Resolving)? else {
+        return Ok(());
+    };
     let start = state.engine.event_history.len();
-    crate::event::propose_and_commit(
+    if let Err(crossed) = crate::event::try_propose_and_commit(
         state,
         ProposedEvent::create_token(token_def, ctx.controller),
-    );
+    ) {
+        crossed.settle_at(state, ctx.source);
+        return Ok(());
+    }
     let expected = crate::doubling_season_v48::expected_tokens(
         state,
         start,

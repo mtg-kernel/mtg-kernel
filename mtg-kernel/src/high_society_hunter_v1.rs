@@ -8,8 +8,6 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 
 pub(crate) fn attack_program() -> EffectOp {
@@ -114,6 +112,9 @@ pub(crate) fn collect_attacks(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     if !enabled() {
         return Ok(Vec::new());
     }
@@ -175,13 +176,16 @@ pub(crate) fn collect_attacks(
         }
     }
     for index in consumed {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::HighSocietyHunterAttackCollectedV1 {
                 capture_history_index: index,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }

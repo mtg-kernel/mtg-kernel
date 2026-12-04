@@ -569,6 +569,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, crate::ids::ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     for event in events {
         let CommittedEvent::ConquerorCapturedV49 { .. } = event else {
@@ -603,13 +606,16 @@ pub(crate) fn collect(
             optional_additional_cost_paid: None,
             paid_cost_refs: Vec::new(),
         });
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::ConquerorCollectedV49 {
                 capture_history_index: *capture,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }

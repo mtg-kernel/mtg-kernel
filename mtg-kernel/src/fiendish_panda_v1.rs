@@ -6,8 +6,6 @@ use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::{Cost, ManaColor, Pip};
 use crate::state::{AbilitySourceContractV4, GameState, Target, Zone};
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 
 pub(crate) mod custody;
@@ -155,7 +153,7 @@ pub(crate) fn bind_departure(event: &mut CommittedEvent, index: usize) {
     }
 }
 pub(crate) fn record_gain(state: &mut GameState, index: usize) {
-    if !enabled() {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || !enabled() {
         return;
     }
     let Some((player, amount)) = state
@@ -186,12 +184,10 @@ pub(crate) fn record_gain(state: &mut GameState, index: usize) {
                 amount,
             }
         };
-        state
-            .engine
-            .event_history
-            .push(capture.clone())
-            .defer_crossing_v1();
-        state.engine.event_log.push(capture);
+        state.engine.event_log.push(capture.clone());
+        if state.engine.event_history.push(capture).is_err() {
+            return;
+        }
     }
 }
 fn root_at(
@@ -330,6 +326,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     if !enabled() {
         return Ok(Vec::new());
     }
@@ -385,13 +384,16 @@ pub(crate) fn collect(
         }
     }
     for capture_history_index in consumed {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::FiendishPandaCaptureCollectedV1 {
                 capture_history_index,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(waiting)
 }

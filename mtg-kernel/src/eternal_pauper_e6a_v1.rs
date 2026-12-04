@@ -383,7 +383,13 @@ fn counter_target_spell() -> EffectOp {
 fn flicker(state: &mut GameState, objects: &[ObjectId], controller: Option<PlayerId>) {
     let mut exiled = Vec::new();
     for &object in objects {
-        event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+        if event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))
+            .is_err()
+        {
+            return;
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "flicker return binding");
         let live = state.objects.get(object);
         if live.zone == Zone::Exile && !live.v4.is_token {
             exiled.push(live_link(state, object));
@@ -394,13 +400,17 @@ fn flicker(state: &mut GameState, objects: &[ObjectId], controller: Option<Playe
             continue;
         }
         let owner = state.objects.get(card.object).owner;
-        event::propose_and_commit(
+        if event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change_to_battlefield_under_controller(
                 card.object,
                 controller.unwrap_or(owner),
             ),
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -855,6 +865,9 @@ pub(crate) fn execute(op: &E6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::ControlledCreature)
             {
                 flicker(state, &[object], None);
+                if crate::step_bound_v1::crossed_v1(state).is_err() {
+                    return;
+                }
             }
             mark_rebound(ctx, state);
         }

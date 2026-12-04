@@ -2066,7 +2066,7 @@ pub(crate) fn note_departing_animate_uses(state: &mut GameState, id: ObjectId, f
 
 #[cfg(feature = "eternal-fixtures")]
 pub(crate) fn note_resolution_effect_discards(state: &mut GameState, history_before: usize) {
-    if state.step == crate::state::Step::Untap {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || state.step == crate::state::Step::Untap {
         return;
     }
     let new_entries: Vec<(PlayerId, usize, ObjectId)> = state

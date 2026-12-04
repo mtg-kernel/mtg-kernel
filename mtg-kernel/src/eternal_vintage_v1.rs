@@ -1978,8 +1978,17 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
     let mut triggers = opening_hand_triggers(state, events);
-    triggers.extend(first_spell_triggers(state, events));
+    let first_spells = first_spell_triggers(state, events);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Vintage cast observer tail");
+    triggers.extend(first_spells);
     triggers.extend(emblem_triggers(state, events));
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return triggers;

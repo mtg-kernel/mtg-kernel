@@ -1223,6 +1223,9 @@ pub(crate) fn delayed_triggers(
 /// Frog's "Whenever this creature deals combat damage to a player or
 /// planeswalker, draw a card." and Forth Eorlingas!'s monarch trigger.
 pub(crate) fn note_combat_damage(state: &mut GameState, events: &[CommittedEvent]) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
     let mut frogs: Vec<ObjectId> = Vec::new();
     let mut damaged_players_by: Vec<PlayerId> = Vec::new();
     for event in events {

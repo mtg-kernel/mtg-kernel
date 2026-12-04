@@ -4,8 +4,6 @@ use crate::effect::{EffectCond, EffectOp};
 use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn root() -> EffectOp {
     EffectOp::Conditional {
@@ -35,7 +33,7 @@ pub(crate) fn owns_definition(id: u16) -> bool {
     feature = "standard-magezero-fixtures"
 ))]
 pub(crate) fn record_begin(state: &mut GameState, beginning: usize) {
-    if !crate::life_loss_turn_v1::enabled() {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || !crate::life_loss_turn_v1::enabled() {
         return;
     }
     let Some(CommittedEvent::BeginningEndStep { active_player, .. }) =
@@ -64,7 +62,7 @@ pub(crate) fn record_begin(state: &mut GameState, beginning: usize) {
         .collect();
     if !observers.is_empty() {
         let observers_index = state.engine.event_history.len();
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::StromkirkEndStepObserversV1 {
@@ -72,7 +70,10 @@ pub(crate) fn record_begin(state: &mut GameState, beginning: usize) {
                 turn: state.turn_key_v1(),
                 observers,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return;
+        }
         crate::stromkirk_dispatch_v1::emit_captures(state, observers_index);
     }
 }

@@ -2380,12 +2380,17 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
             };
             if charge == 0 {
                 for name in ["Treasure Token", "Pilot Token"] {
+                    #[cfg(test)]
+                    step_bound_v1::late_writes_v1::note_if_crossed(
+                        state,
+                        "Bankbuster token iteration",
+                    );
                     let op = EffectOp::CreateToken {
                         token_def: crate::card_def::card_id_by_name(name)
                             .expect("Bankbuster token"),
                         controller: PlayerRef::Controller,
                     };
-                    crate::effect::execute(&op, ctx, state);
+                    crate::effect::try_execute_v1(&op, ctx, state)?;
                 }
             }
         }
@@ -2403,6 +2408,11 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
         }
         StandardOpV1::DamageEachTargetChosenX => {
             for index in 0..ctx.targets.len() {
+                #[cfg(test)]
+                step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "variable damage target iteration",
+                );
                 if ctx.target_incarnation_matches(index, state)
                     && crate::engine::effect_target_is_legal(
                         state,
@@ -2415,14 +2425,14 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                         index,
                     )
                 {
-                    event::propose_and_commit(
+                    event::try_propose_and_commit(
                         state,
                         crate::event::damage_from_exec_ctx_v1(
                             ctx,
                             ctx.targets[index],
                             i32::from(ctx.x_value),
                         ),
-                    );
+                    )?;
                 }
             }
         }
@@ -2641,12 +2651,12 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
         }
         StandardOpV1::DrawPerArtifactThenSourceThirdFromTop => {
             for _ in 0..controlled_artifact_count(state, ctx.controller) {
-                event::propose_and_commit(state, ProposedEvent::draw(ctx.controller));
+                event::try_propose_and_commit(state, ProposedEvent::draw(ctx.controller))?;
             }
             put_source_third_from_top(ctx, state);
         }
         StandardOpV1::ExileTopFiveMayCastOneInstantOrSorcery => {
-            exile_top_five_may_cast_one(state, ctx.controller);
+            exile_top_five_may_cast_one(state, ctx.controller)?;
         }
         StandardOpV1::DamageTargetsByPositionV1 {
             first_amount,
@@ -2714,14 +2724,14 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                         index,
                     )
                 {
-                    event::propose_and_commit(
+                    event::try_propose_and_commit(
                         state,
                         crate::event::damage_from_exec_ctx_v1(
                             ctx,
                             ctx.targets[index],
                             i32::from(*amount),
                         ),
-                    );
+                    )?;
                 }
             }
         }
@@ -2753,14 +2763,19 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                 .collect::<Vec<_>>();
             owners.sort_unstable();
             owners.dedup();
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 moving
                     .into_iter()
                     .map(|object| ProposedEvent::zone_change(object, Zone::Library))
                     .collect(),
-            );
+            )?;
             for owner in owners {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Teferi library shuffle",
+                );
                 if state.shuffle_library(owner).is_err() {
                     state.engine.halted = Some((
                         crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -5430,7 +5445,9 @@ pub(crate) fn sacrifice_pile(
         return;
     }
     for &object in &present {
-        event::log_sacrifice(state, object);
+        if event::log_sacrifice_owned(state, object, None).is_err() {
+            return;
+        }
     }
     event::propose_and_commit_batch(
         state,
@@ -5620,13 +5637,13 @@ pub(crate) fn two_mana_combinations(player: PlayerRef) -> Vec<EffectOp> {
     options
 }
 
-fn exile_top_five_may_cast_one(state: &mut GameState, player: PlayerId) {
+fn exile_top_five_may_cast_one(state: &mut GameState, player: PlayerId) -> ChargeV1 {
     let mut group = Vec::new();
     for _ in 0..5 {
         let Some(&top) = state.players[player.index()].library.first() else {
             break;
         };
-        event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile))?;
         let live = state.objects.get(top);
         let def = &CARD_DEFS[live.card_def as usize];
         if live.zone != Zone::Exile
@@ -5659,6 +5676,7 @@ fn exile_top_five_may_cast_one(state: &mut GameState, player: PlayerId) {
             .exile_cast_groups
             .push((group, false));
     }
+    Ok(())
 }
 
 /// Whether `object` was exiled with others of which one was already cast.

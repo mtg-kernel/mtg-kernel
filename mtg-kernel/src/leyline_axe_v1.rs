@@ -515,6 +515,11 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             &mut scene,
             ProposedEvent::zone_change(source, Zone::Battlefield),
         );
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(&scene) {
+            crossed.settle_at(&mut scene, source);
+            *state = scene;
+            return Ok(());
+        }
         if scene.engine.halted.is_some() {
             return Err("native opening entry halted".into());
         }
@@ -539,6 +544,11 @@ pub(crate) fn answer(state: &mut GameState, action: Action) -> Result<(), String
             },
         })
         .defer_crossing_v1();
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(&scene) {
+        crossed.settle_at(&mut scene, source);
+        *state = scene;
+        return Ok(());
+    }
     scene.leyline_opening_v1 = Some(OpeningV1 {
         next: pending
             .next

@@ -27,6 +27,9 @@ fn curie(state: &GameState, object: ObjectId) -> bool {
 }
 
 pub(crate) fn record_combat(state: &mut GameState, combat_at: usize) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let Some(CommittedEvent::CombatDamageToPlayer {
         source,
         source_zone_change_count,

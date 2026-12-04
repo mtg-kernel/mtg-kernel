@@ -249,6 +249,9 @@ pub(crate) fn answer(state: &mut GameState, keep: ObjectId) -> Result<(), String
 }
 
 pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>, String> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(None);
+    }
     let Some(pending) = state.pending_legend_rule_v1.as_ref() else {
         return Ok(None);
     };
@@ -258,10 +261,6 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
             player: group.controller,
             candidates: group.objects.iter().map(|binding| binding.object).collect(),
         }));
-    }
-    // A crossed interval commits nothing more of this pass.
-    if crate::step_bound_v1::work_exceeded_v1(state) {
-        return Ok(None);
     }
     let mut graveyard = pending.pass.graveyard.clone();
     for (group, kept) in pending.pass.groups.iter().zip(&pending.kept) {
@@ -283,6 +282,9 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
             .collect::<Vec<_>>(),
         &[],
     );
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(None);
+    }
     // The batch's departure observers need the held triggers before any
     // permanent moves. Graveyard-order replay retains this same pass.
     event::propose_and_commit_batch(
@@ -315,7 +317,10 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
         if crate::step_bound_v1::work_exceeded_v1(state) {
             return Ok(None);
         }
-        event::cease_to_exist(state, binding.object);
+        if let Err(crossed) = event::try_cease_to_exist(state, binding.object) {
+            crossed.settle_at(state, binding.object);
+            return Ok(None);
+        }
         #[cfg(feature = "eternal-fixtures")]
         if crate::full_text_v1::donor_refusal_at(
             state,

@@ -940,7 +940,7 @@ pub(crate) fn execute(op: &S1gOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .collect::<Vec<_>>();
             s1g_state(state).spirits.extend(entering.iter().copied());
-            event::propose_and_commit_batch(
+            if event::try_propose_and_commit_batch(
                 state,
                 cards
                     .iter()
@@ -951,8 +951,17 @@ pub(crate) fn execute(op: &S1gOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         )
                     })
                     .collect(),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             // A card that went elsewhere instead keeps no record.
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Ghost Vacuum arrival roster",
+            );
             let missed = entering
                 .into_iter()
                 .filter(|&(entry, _)| !link_live_in(state, entry, Zone::Battlefield))

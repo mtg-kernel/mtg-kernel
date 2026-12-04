@@ -255,6 +255,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     if !enabled() {
         return Ok(Vec::new());
     }
@@ -319,13 +322,16 @@ pub(crate) fn collect(
         });
     }
     for capture_history_index in used {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::AuthorityEntryCollectedV1 {
                 capture_history_index,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }
@@ -549,7 +555,9 @@ pub(crate) fn resolve(state: &mut GameState, ctx: &ExecCtx, capture_history_inde
     }
     let source = capture.source;
     let start = state.engine.event_history.len();
-    event::propose_and_commit(state, ProposedEvent::life_gain(ctx.controller, 1));
+    if event::try_propose_and_commit(state, ProposedEvent::life_gain(ctx.controller, 1)).is_err() {
+        return;
+    }
     let gain_index = state
         .engine
         .event_history

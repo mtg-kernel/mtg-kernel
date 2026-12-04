@@ -295,6 +295,9 @@ pub(crate) fn advance_day_night(state: &mut GameState, previous_active: PlayerId
 /// battlefield and it's neither; then daybound permanents show their front
 /// face by day and their back face by night.
 pub(crate) fn sync_day_night(state: &mut GameState) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let daybound: Vec<ObjectId> = state
         .objects
         .iter()
@@ -307,13 +310,20 @@ pub(crate) fn sync_day_night(state: &mut GameState) {
     let designation = *state.day_night_v1.get_or_insert(DayNightV1::Day);
     let face = u8::from(designation == DayNightV1::Night);
     for id in daybound {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "daybound transform iteration",
+        );
         if state.objects.get(id).v4.face_index != face
             && !crate::copy_entry_v1::cannot_transform_in_place(state, id)
-        {
-            crate::event::propose_and_commit(
+            && crate::event::try_propose_and_commit(
                 state,
                 crate::event::ProposedEvent::transform_in_place(id, face),
-            );
+            )
+            .is_err()
+        {
+            return;
         }
     }
 }

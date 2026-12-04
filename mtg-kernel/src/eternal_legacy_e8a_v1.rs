@@ -1346,7 +1346,7 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
                 state,
             );
         }
-        E8aOpV1::CanoptekV1 => canoptek(ctx, state),
+        E8aOpV1::CanoptekV1 => canoptek(ctx, state)?,
         E8aOpV1::ChandraReturnV1 { card } => {
             let milled = ObjectLinkV4 {
                 object: card.object,
@@ -1657,16 +1657,16 @@ fn unattach(state: &mut GameState, source: ObjectId) {
 }
 
 /// Canoptek Scarab Swarm's entry trigger.
-fn canoptek(ctx: &ExecCtx, state: &mut GameState) {
+fn canoptek(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(Target::Player(player)) = ctx.targets.first().copied() else {
-        return;
+        return Ok(());
     };
     if !ctx.target_incarnation_matches(0, state) {
-        return;
+        return Ok(());
     }
     let cards = state.players[player.index()].graveyard.clone();
     if cards.is_empty() {
-        return;
+        return Ok(());
     }
     let counted = cards
         .iter()
@@ -1676,28 +1676,33 @@ fn canoptek(ctx: &ExecCtx, state: &mut GameState) {
                 .is_some_and(|def| def.has_type(CardType::Artifact) || def.has_type(CardType::Land))
         })
         .collect::<Vec<_>>();
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         cards
             .iter()
             .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
             .collect(),
-    );
+    )?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Canoptek exile roster");
     let exiled = counted
         .into_iter()
         .filter(|&card| state.objects.get(card).zone == Zone::Exile)
         .count();
     let token = token_id(INSECT_ARTIFACT_TOKEN);
     for _ in 0..exiled {
-        crate::effect::execute(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Canoptek token iteration");
+        crate::effect::try_execute_v1(
             &EffectOp::CreateToken {
                 token_def: token,
                 controller: PlayerRef::Controller,
             },
             ctx,
             state,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Skyclave Apparition's leave trigger: the owner of the card this
@@ -2250,13 +2255,14 @@ pub(crate) fn finish_selection(
             if objects.is_empty() {
                 return Ok(false);
             }
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 objects
                     .iter()
                     .map(|&object| ProposedEvent::zone_change(object, Zone::Exile))
                     .collect(),
-            );
+            )
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             let cards = objects
                 .into_iter()
                 .filter(|&object| {

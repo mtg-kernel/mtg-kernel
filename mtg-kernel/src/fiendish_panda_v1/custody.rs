@@ -524,6 +524,9 @@ pub(crate) fn resolve_owned(
     // The input row may be the crossing: the operation does not run.
     crate::step_bound_v1::crossed_native_v1(state)?;
     super::execute_core(state, context, effect)?;
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
     if state.engine.halted.is_some() {
         return Err("Panda actual operation halted".into());
     }

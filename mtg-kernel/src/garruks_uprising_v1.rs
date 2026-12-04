@@ -508,6 +508,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     let mut used = std::collections::BTreeSet::new();
     for event in events {
@@ -552,13 +555,16 @@ pub(crate) fn collect(
         }
     }
     for capture_history_index in used {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::GarrukDrawCollectedV1 {
                 capture_history_index,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }

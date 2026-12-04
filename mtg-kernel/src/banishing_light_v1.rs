@@ -168,6 +168,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let entries: Vec<_> = state
         .engine
         .event_history
@@ -207,11 +210,19 @@ pub(crate) fn collect(
             continue;
         }
         validate_source(state, source).map_err(|_| source.source)?;
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::BanishingCollectedV1 { source })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Banishing Light pending trigger",
+        );
         result.push(PendingTrigger {
             source: source.source,
             controller: source.controller,
@@ -412,15 +423,21 @@ pub(crate) fn record_expiry(
 }
 
 pub(crate) fn record_recipient_ceased(state: &mut GameState, records: &[LinkedExileRecordV4]) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     for record in records
         .iter()
         .filter(|record| owns_definition(record.source.card_def))
     {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::BanishingRecipientCeasedV1 { record: *record })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return;
+        }
     }
 }
 

@@ -606,13 +606,17 @@ fn petradon_exile(ctx: &ExecCtx, state: &mut GameState) {
     if lands.is_empty() {
         return;
     }
-    event::propose_and_commit_batch(
+    if event::try_propose_and_commit_batch(
         state,
         lands
             .iter()
             .map(|&land| ProposedEvent::zone_change(land, Zone::Exile))
             .collect(),
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     // If Petradon already left, nothing will return the lands.
     let Some(petradon) = live_ability_source(ctx, state) else {
         return;

@@ -419,6 +419,9 @@ pub(crate) fn apply_entry_counters(
 /// Records a card its owner discarded (or cycled, which discards it), in
 /// games with a Hollow One. Called before the card leaves the hand.
 pub(crate) fn note_discard(state: &mut GameState, card: ObjectId) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let Some(live) = state.objects.try_get(card) else {
         return;
     };

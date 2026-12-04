@@ -466,6 +466,11 @@ pub(crate) fn note_cleanup(state: &mut GameState) -> Result<(), String> {
     Ok(())
 }
 pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Zul Ashur expiry scan");
     let active: Vec<_> = installations(state)
         .filter(|i| expiry_count(state, i.index) == 0)
         .map(|i| i.index)
@@ -492,15 +497,18 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
         installations: active.clone(),
     };
     let at = cleanup.index;
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::ZulAshurCleanupV1 {
             cleanup: Box::new(cleanup),
         })
-        .defer_crossing_v1();
+        .is_err()
+    {
+        return Ok(());
+    }
     for installation in active {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::ZulAshurExpiredV1 {
@@ -509,7 +517,10 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
                     cleanup: at,
                 },
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(());
+        }
     }
     Ok(())
 }

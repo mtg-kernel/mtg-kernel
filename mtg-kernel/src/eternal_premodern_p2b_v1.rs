@@ -291,14 +291,20 @@ fn sacrifice(state: &mut GameState, object: ObjectId, player: PlayerId) -> bool 
 fn create_tokens(ctx: &ExecCtx, state: &mut GameState, name: &str, count: u16) {
     let token = token_id(name);
     for _ in 0..count {
-        crate::effect::execute(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "P2b token iteration");
+        if crate::effect::try_execute_v1(
             &EffectOp::CreateToken {
                 token_def: token,
                 controller: PlayerRef::Controller,
             },
             ctx,
             state,
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
     }
 }
 

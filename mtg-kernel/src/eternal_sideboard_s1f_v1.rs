@@ -536,18 +536,27 @@ pub(crate) fn execute(op: &S1fOpV1, ctx: &ExecCtx, state: &mut GameState) {
         S1fOpV1::OverencumberedTokensV1 { player } => {
             let creator = player_ref(ctx, *player);
             for name in OVERENCUMBERED_TOKENS {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Overencumbered token iteration",
+                );
                 let Some(token_def) = card_id_by_name(name) else {
                     halt(state, ctx.source);
                     return;
                 };
-                crate::effect::execute(
+                if crate::effect::try_execute_v1(
                     &EffectOp::CreateToken {
                         token_def,
                         controller: creator,
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
         }
         // Staged by `drive`; the program always runs in the resumable

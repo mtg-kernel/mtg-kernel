@@ -518,14 +518,23 @@ fn sacrifice(state: &mut GameState, object: ObjectId, player: PlayerId) -> bool 
 fn create_tokens(ctx: &ExecCtx, state: &mut GameState, name: &str, count: u16) {
     let token = token_id(name);
     for _ in 0..count {
-        crate::effect::execute(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Decree of Justice token iteration",
+        );
+        if crate::effect::try_execute_v1(
             &EffectOp::CreateToken {
                 token_def: token,
                 controller: PlayerRef::Controller,
             },
             ctx,
             state,
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -908,6 +917,9 @@ pub(crate) fn execute(op: &P1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             crate::engine::pay_plan(state, ctx.controller, &plan);
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
             create_tokens(ctx, state, SOLDIER_TOKEN, *x);
         }
         P1bOpV1::DecreeCounterV1 { spell } => {
@@ -1162,7 +1174,7 @@ fn replenish_return(
         .copied()
         .filter(|&(aura, host)| binding_live(state, aura) && binding_live(state, host))
         .collect::<Vec<_>>();
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         rest.iter()
             .copied()
@@ -1170,8 +1182,11 @@ fn replenish_return(
             .chain(chosen.iter().map(|(aura, _)| *aura))
             .map(|card| ProposedEvent::zone_change(card.object, Zone::Battlefield))
             .collect(),
-    );
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     for (aura, host) in chosen {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Replenish Aura attachment");
         let live = state.objects.get(aura.object);
         if live.zone != Zone::Battlefield || !binding_live(state, host) {
             continue;
@@ -1603,10 +1618,15 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
-    if !cfg!(feature = "eternal-fixtures") {
+    if !cfg!(feature = "eternal-fixtures") || crate::step_bound_v1::crossed_v1(state).is_err() {
         return Vec::new();
     }
     note_spell_casts(state, events);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill observer cleanup");
     note_entries(state, events);
     note_departures(state, events);
     prune(state);
@@ -1666,9 +1686,18 @@ fn note_spell_casts(state: &mut GameState, events: &[CommittedEvent]) {
         for standstill in standstills {
             let source = AbilitySourceContractV4::capture(state, standstill);
             let owner = state.objects.get(standstill).controller;
-            let effect = match crate::eternal_cards_v1::owned_draws_v1::standstill::capture(
+            let captured = crate::eternal_cards_v1::owned_draws_v1::standstill::capture(
                 state, source, spell, controller,
-            ) {
+            );
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Standstill observer continuation",
+            );
+            let effect = match captured {
                 Ok(Some(bound)) => bound,
                 // Copied/token sources retain their existing ordinary recipe;
                 // this physical successor does not claim their draw ownership.

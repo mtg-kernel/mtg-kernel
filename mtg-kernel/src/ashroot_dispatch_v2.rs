@@ -226,6 +226,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut result = Vec::new();
     let mut used = Vec::new();
     for capture in indices(state) {
@@ -276,7 +279,7 @@ pub(crate) fn collect(
         // Each row may be the crossing: no later row follows, and the
         // crossing names the attacker.
         if crate::engine::stop_crossed_at_v1(state, source) {
-            break;
+            return Ok(Vec::new());
         }
     }
     Ok(result)
@@ -512,6 +515,9 @@ pub(crate) fn counter(state: &mut GameState, owner: Option<&RemovedOwnerV2>) -> 
     Ok(())
 }
 pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     validate_state(state)?;
     let active: Vec<_> = state.engine.event_history.scan_for_v1(&[EventKindV1::AshrootDispatchV2]).iter().enumerate().filter_map(|(at,e)| match e {
         CommittedEvent::AshrootDispatchV2 {journal:JournalV2::Installed {..}} if !state.engine.event_history.scan_for_v1(&[EventKindV1::AshrootDispatchV2]).iter().any(|e| matches!(e,CommittedEvent::AshrootDispatchV2 {journal:JournalV2::Expired {installation,..}} if *installation == at as u64)) => Some(at as u64), _=>None
@@ -530,6 +536,9 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
             ending_player: state.active_player,
         },
     );
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     for installation in active {
         append(
             state,
@@ -538,6 +547,9 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
                 cleanup,
             },
         );
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(());
+        }
     }
     Ok(())
 }

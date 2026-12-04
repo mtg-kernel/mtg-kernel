@@ -264,7 +264,7 @@ fn answer_serum_powder(
     state: &mut GameState,
     player: PlayerId,
     action: Action,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     match action {
         Action::ChooseEffectOption(0) => {
             crate::eternal_vintage_e7b_v1::statics::decline_serum_powder(state, player);
@@ -272,14 +272,14 @@ fn answer_serum_powder(
         }
         Action::ChooseEffectOption(1) => {
             let hand = state.players[player.index()].hand.clone();
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 hand.iter()
                     .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
                     .collect(),
-            );
+            )?;
             for _ in 0..hand.len() {
-                event::propose_and_commit(state, ProposedEvent::draw(player));
+                event::try_propose_and_commit(state, ProposedEvent::draw(player))?;
             }
             let bindings = hand_bindings(state, player);
             state.london_mulligans_v1.as_mut().unwrap().hands[player.index()] = bindings;
@@ -308,13 +308,18 @@ fn try_answer(state: &mut GameState, action: Action) -> Result<(), StopV1> {
     if let StageV1::Announce { next } = pregame.stage {
         if next < 2 {
             let player = pregame.player(next);
-            if !pregame.kept[player.index()]
-                && pregame.counts[player.index()] < HAND_SIZE
-                && crate::eternal_vintage_e7b_v1::statics::serum_powder_offer(state, player)
-                    .is_some()
-            {
-                return answer_serum_powder(state, player, action)
-                    .map_err(|reason| crate::step_bound_v1::classify_refusal_v1(state, reason));
+            if !pregame.kept[player.index()] && pregame.counts[player.index()] < HAND_SIZE {
+                if let Some(source) =
+                    crate::eternal_vintage_e7b_v1::statics::serum_powder_offer(state, player)
+                {
+                    return match answer_serum_powder(state, player, action) {
+                        Err(StopV1::Crossed(crossed)) => {
+                            crossed.settle_at(state, source);
+                            Ok(())
+                        }
+                        result => result,
+                    };
+                }
             }
         }
     }

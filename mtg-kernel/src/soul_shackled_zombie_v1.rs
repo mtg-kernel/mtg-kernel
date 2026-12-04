@@ -201,17 +201,25 @@ pub(crate) fn execute(state: &mut GameState, ctx: &ExecCtx) {
         .collect::<Vec<_>>();
     let mut exiled_creature = false;
     for (card, generation, was_creature) in targets {
-        event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Zombie exile iteration");
+        if event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))
+            .is_err()
+        {
+            return;
+        }
         let object = state.objects.get(card);
         exiled_creature |= was_creature
             && object.zone == Zone::Exile
             && generation.checked_add(1) == Some(object.zone_change_count);
     }
-    if exiled_creature {
-        event::propose_and_commit(
+    if exiled_creature
+        && event::try_propose_and_commit(
             state,
             ProposedEvent::life_loss(ctx.controller.opponent(), 2),
-        );
+        )
+        .is_ok()
+    {
         event::propose_and_commit(state, ProposedEvent::life_gain(ctx.controller, 2));
     }
 }

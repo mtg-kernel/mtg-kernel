@@ -168,6 +168,9 @@ pub(crate) fn validate_source(
 /// untaps, SBA or collection. Host ability suppression cannot erase the Pole's
 /// own printed trigger; suppression of the Pole itself can.
 pub(crate) fn record_untap(state: &mut GameState, host: AbilitySourceContractV4) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let poles = state
         .objects
         .iter()
@@ -194,22 +197,26 @@ pub(crate) fn record_untap(state: &mut GameState, host: AbilitySourceContractV4)
             poles: poles.clone(),
         },
     );
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     for pole in poles {
         let event = CommittedEvent::FishingPoleJournalV39 {
             journal: Box::new(JournalV39::Captured { untap, pole }),
         };
-        state
-            .engine
-            .event_history
-            .push(event.clone())
-            .defer_crossing_v1();
-        state.engine.event_log.push(event);
+        state.engine.event_log.push(event.clone());
+        if state.engine.event_history.push(event).is_err() {
+            return;
+        }
     }
 }
 pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     for event in events {
         let CommittedEvent::FishingPoleJournalV39 { journal } = event else {
@@ -251,6 +258,9 @@ pub(crate) fn collect(
             paid_cost_refs: Vec::new(),
         });
         append(state, JournalV39::Collected { capture: *index });
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }

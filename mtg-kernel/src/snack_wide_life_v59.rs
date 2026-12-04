@@ -1,8 +1,6 @@
 //! Exact wide life operations and distinct Conqueror capture successor.
 //! Frozen V49 records, journals, DTOs and ordinary events remain unchanged.
 use crate::bloodthirsty_conqueror_v49::{observers, owns_definition};
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::TargetSpec,
     effect::EffectOp,
@@ -92,6 +90,9 @@ impl RecorderV59 {
         Some(Self::original(state).expect("Conqueror original typed state serializes"))
     }
     pub(crate) fn finish(self, state: &mut GameState) {
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return;
+        }
         let end = state.engine.event_history.len();
         let actual = losses(state, self.start, end).expect("actual committed interval exists");
         if actual.is_empty() {
@@ -106,7 +107,7 @@ impl RecorderV59 {
         let observer_world = serde_json::to_vec(&observer_state)
             .expect("Conqueror post-event typed state serializes");
         let input_history_index = state.engine.event_history.len() as u64;
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::ConquerorObserverInputV59 {
@@ -118,7 +119,10 @@ impl RecorderV59 {
                     observer_world,
                 }),
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return;
+        }
         let batch_index = state.engine.event_history.len() as u64;
         let captures = observers
             .iter()
@@ -130,7 +134,7 @@ impl RecorderV59 {
                     .then_some(observer as u64)
             })
             .collect::<Vec<_>>();
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::ConquerorLossBatchV59 {
@@ -142,18 +146,19 @@ impl RecorderV59 {
                     input_history_index,
                 }),
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return;
+        }
         for observer in captures {
             let capture = CommittedEvent::ConquerorCapturedV59 {
                 batch_history_index: batch_index,
                 observer_index: observer,
             };
-            state
-                .engine
-                .event_history
-                .push(capture.clone())
-                .defer_crossing_v1();
-            state.engine.event_log.push(capture);
+            state.engine.event_log.push(capture.clone());
+            if state.engine.event_history.push(capture).is_err() {
+                return;
+            }
         }
     }
 }
@@ -421,6 +426,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, crate::ids::ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     for event in events {
         let CommittedEvent::ConquerorCapturedV59 { .. } = event else {
@@ -455,13 +463,16 @@ pub(crate) fn collect(
             optional_additional_cost_paid: None,
             paid_cost_refs: Vec::new(),
         });
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::ConquerorCollectedV59 {
                 capture_history_index: *capture,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }

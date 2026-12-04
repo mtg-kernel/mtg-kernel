@@ -520,6 +520,9 @@ pub(crate) fn complete(
             _ => return Err("Ajani unknown removed root".into()),
         }
     }
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
     if state.engine.halted.is_some() {
         return Err("Ajani atomic operation halted".into());
     }

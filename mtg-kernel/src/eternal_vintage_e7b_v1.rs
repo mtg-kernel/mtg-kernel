@@ -1824,12 +1824,16 @@ fn golos(state: &mut GameState, player: PlayerId) {
     if top.is_empty() {
         return;
     }
-    event::propose_and_commit_batch(
+    if event::try_propose_and_commit_batch(
         state,
         top.iter()
             .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
             .collect(),
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     for card in top {
         let live = state.objects.get(card);
         if live.zone != Zone::Exile {
@@ -2478,7 +2482,7 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
-    if !cfg!(feature = "eternal-fixtures") {
+    if !cfg!(feature = "eternal-fixtures") || crate::step_bound_v1::crossed_v1(state).is_err() {
         return Vec::new();
     }
     note_spell_casts(state, events);
@@ -2486,7 +2490,9 @@ pub(crate) fn delayed_triggers(
     end_step_triggers(state, events);
     graveyard_watch_triggers(state, events);
     prune(state);
-    maintain_prepared(state);
+    if maintain_prepared(state).is_err() {
+        return Vec::new();
+    }
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return Vec::new();
     };
@@ -2832,12 +2838,12 @@ pub(crate) fn forget_prepare_copy(state: &mut GameState, copy: ObjectId) {
 /// Keeps each prepare copy's cast permission with its creature's current
 /// controller, and makes copies cease to exist once their creature left or
 /// they left exile and the stack.
-fn maintain_prepared(state: &mut GameState) {
+fn maintain_prepared(state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
     let Some(e7b) = read_state(state) else {
-        return;
+        return Ok(());
     };
     if e7b.prepare_copies.is_empty() {
-        return;
+        return Ok(());
     }
     let prepared = e7b.prepared.clone();
     for copy in e7b.prepare_copies.clone() {
@@ -2889,11 +2895,12 @@ fn maintain_prepared(state: &mut GameState) {
                 }
             }
             None => {
-                event::cease_to_exist(state, copy);
+                event::try_cease_to_exist(state, copy)?;
                 forget_prepare_copy(state, copy);
             }
         }
     }
+    Ok(())
 }
 
 /// Prized Amalgam: "Whenever a creature enters, if it entered from your
@@ -3126,6 +3133,9 @@ pub(crate) fn dashed(state: &GameState, object: ObjectId) -> bool {
 /// Stinkweed Imp: "Whenever this creature deals combat damage to a
 /// creature, destroy that creature." Read from a combat damage batch.
 pub(crate) fn note_combat_damage(state: &mut GameState, events: &[CommittedEvent]) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let mut hits: Vec<(ObjectId, ObjectLinkV4)> = Vec::new();
     for event in events {
         let CommittedEvent::Damage {

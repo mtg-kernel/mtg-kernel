@@ -370,7 +370,7 @@ fn capture_before_exile(state: &mut GameState, continuation: &EffectContinuation
             state,
             &continuation.resolving_item,
         );
-        if state.engine.halted.is_some() {
+        if crate::step_bound_v1::crossed_v1(state).is_err() || state.engine.halted.is_some() {
             return false;
         }
         if !captures.is_empty() || crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state)

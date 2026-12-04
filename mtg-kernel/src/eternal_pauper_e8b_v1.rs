@@ -1020,13 +1020,17 @@ pub(crate) fn execute(op: &E8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if remaining.is_empty() {
                 return;
             }
-            event::propose_and_commit_batch(
+            if event::try_propose_and_commit_batch(
                 state,
                 remaining
                     .iter()
                     .map(|card| ProposedEvent::zone_change(card.object, Zone::Graveyard))
                     .collect(),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             let moved = remaining
                 .iter()
                 .filter(|card| {
@@ -1037,14 +1041,23 @@ pub(crate) fn execute(op: &E8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .count();
             for _ in 0..moved {
-                crate::effect::execute(
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Glimpse Spawn iteration",
+                );
+                if crate::effect::try_execute_v1(
                     &EffectOp::CreateToken {
                         token_def: token_id(ELDRAZI_SPAWN_TOKEN),
                         controller: PlayerRef::Controller,
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
         }
         E8bOpV1::TeamworkTreasureV1 => {
@@ -1779,7 +1792,9 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
         remaining = entry.1;
     }
     if remaining == 0 {
-        event::log_sacrifice(state, land);
+        if event::log_sacrifice_owned(state, land, None).is_err() {
+            return;
+        }
         event::propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard));
     }
 }

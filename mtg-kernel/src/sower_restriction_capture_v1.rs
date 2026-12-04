@@ -186,6 +186,9 @@ pub(crate) fn install(state: &mut GameState, ctx: &ExecCtx, object: ObjectId, ti
 }
 
 pub(crate) fn expire(state: &mut GameState) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let captures: Vec<_> = state
         .engine
         .event_history
@@ -205,11 +208,14 @@ pub(crate) fn expire(state: &mut GameState) {
         .cloned()
         .collect();
     for capture in captures {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::SowerRestrictionExpiredV1 { capture })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return;
+        }
     }
 }
 

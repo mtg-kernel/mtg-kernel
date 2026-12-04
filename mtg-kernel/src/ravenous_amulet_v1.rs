@@ -447,7 +447,7 @@ fn remove_owned(
     state: &mut GameState,
     owner: &OwnerV1,
     kind: RemovalKindV1,
-) -> Result<u64, String> {
+) -> Result<Option<u64>, String> {
     validate_item(state, &owner.item)?;
     if state.engine.event_history.len() as u64 != owner.history_index
         || operation_world(state)? != after_removal(&owner.world, &owner.item, kind)?
@@ -471,7 +471,7 @@ fn remove_owned(
         live.zone == source.zone && live.zone_change_count == source.zone_change_count
     });
     let index = state.engine.event_history.len() as u64;
-    state
+    if let Err(crossed) = state
         .engine
         .event_history
         .push(CommittedEvent::RavenousRemovedV1 {
@@ -486,8 +486,11 @@ fn remove_owned(
                     .then(|| owner.replay_borrow.clone()),
             }),
         })
-        .defer_crossing_v1();
-    Ok(index)
+    {
+        crossed.settle_at(state, owner.item.source);
+        return Ok(None);
+    }
+    Ok(Some(index))
 }
 fn complete(state: &mut GameState, removed: u64, operation: OperationV1) -> Result<(), String> {
     let index = state.engine.event_history.len() as u64;
@@ -510,7 +513,9 @@ pub(crate) fn countered(state: &mut GameState, owner: Option<OwnerV1>) -> Result
     let Some(owner) = owner else {
         return Ok(());
     };
-    let removed = remove_owned(state, &owner, RemovalKindV1::Countered)?;
+    let Some(removed) = remove_owned(state, &owner, RemovalKindV1::Countered)? else {
+        return Ok(());
+    };
     complete(state, removed, OperationV1::Countered)
 }
 pub(crate) fn resolve(
@@ -525,7 +530,9 @@ pub(crate) fn resolve(
     if ctx != &expected {
         return Err("Amulet resolving context changed its whole paid input".into());
     }
-    let removed = remove_owned(state, &owner, RemovalKindV1::Resolving)?;
+    let Some(removed) = remove_owned(state, &owner, RemovalKindV1::Resolving)? else {
+        return Ok(());
+    };
     let start = state.engine.event_history.len();
     crate::effect::execute(
         owner

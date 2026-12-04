@@ -1412,14 +1412,23 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         P1aOpV1::SiegeGangTokensV1 => {
             let token = token_id(GOBLIN_TOKEN);
             for _ in 0..3 {
-                crate::effect::execute(
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Goblin token iteration",
+                );
+                if crate::effect::try_execute_v1(
                     &EffectOp::CreateToken {
                         token_def: token,
                         controller: PlayerRef::Controller,
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
         }
         P1aOpV1::VortexDamageV1 { player } => {
@@ -1585,12 +1594,16 @@ fn drawn_this_turn(state: &GameState, player: PlayerId) -> Vec<ObjectId> {
 /// owner's private choice (rule 401.4), so their positions stay private.
 pub(crate) fn put_on_bottom(state: &mut GameState, cards: &[ObjectId]) {
     for &card in cards {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Scrounger bottom iteration");
         let insert = if cards.len() == 1 {
             ProposedEvent::public_library_insert(card, LibraryPlacement::Bottom)
         } else {
             ProposedEvent::private_bottom_library_insert(card)
         };
-        event::propose_and_commit(state, insert);
+        if event::try_propose_and_commit(state, insert).is_err() {
+            return;
+        }
     }
 }
 
@@ -2038,7 +2051,8 @@ pub(crate) fn finish_selection(
             let affordable = usize::try_from((life / 4).max(0)).unwrap_or(0);
             let keep = bindings.len().min(affordable);
             if keep == 0 {
-                sylvan_finish(state, player, &bindings, &[]);
+                sylvan_finish(state, player, &bindings, &[])
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                 return Ok(false);
             }
             let keep = u16::try_from(keep).unwrap_or(u16::MAX);
@@ -2062,7 +2076,8 @@ pub(crate) fn finish_selection(
                 .iter()
                 .map(|binding| binding.object)
                 .collect::<Vec<_>>();
-            sylvan_finish(state, player, chosen, &kept);
+            sylvan_finish(state, player, chosen, &kept)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             Ok(false)
         }
     }
@@ -2075,22 +2090,28 @@ fn sylvan_finish(
     player: PlayerId,
     chosen: &[EffectObjectBinding],
     kept: &[ObjectId],
-) {
+) -> ChargeV1 {
     for card in chosen {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Sylvan Library card iteration",
+        );
         if state.objects.get(card.object).zone != Zone::Hand
             || state.objects.get(card.object).zone_change_count != card.expected_zone_change_count
         {
             continue;
         }
         if kept.contains(&card.object) {
-            event::propose_and_commit(state, ProposedEvent::life_loss(player, 4));
+            event::try_propose_and_commit(state, ProposedEvent::life_loss(player, 4))?;
         } else {
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::private_top_library_insert(card.object),
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 // ---- Hooks: triggers ----------------------------------------------------------------
@@ -2101,6 +2122,9 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
     if !cfg!(feature = "eternal-fixtures") {
         return Vec::new();
     }
@@ -2109,6 +2133,11 @@ pub(crate) fn delayed_triggers(
     note_deaths(state, events);
     note_end_step(state, events);
     note_upkeep(state, events);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portent observer cleanup");
     prune(state);
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return Vec::new();
@@ -2355,9 +2384,16 @@ fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
         let CommittedEvent::UpkeepBegan { player } = *event else {
             continue;
         };
-        if let Err(source) =
-            crate::eternal_cards_v1::owned_draws_v1::portent::queue_due(state, player)
-        {
+        let queued = crate::eternal_cards_v1::owned_draws_v1::portent::queue_due(state, player);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return;
+        }
+        if let Err(source) = queued {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Portent observer refusal",
+            );
             halt(state, source);
             return;
         }

@@ -696,13 +696,17 @@ fn lagrella_exile(ctx: &ExecCtx, state: &mut GameState) {
             state.objects.get(id).owner,
         ));
     }
-    crate::event::propose_and_commit_batch(
+    if crate::event::try_propose_and_commit_batch(
         state,
         selected
             .iter()
             .map(|(id, _, _)| crate::event::ProposedEvent::zone_change(*id, Zone::Exile))
             .collect(),
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     for (id, card_def, owner) in selected {
         let live = state.objects.get(id);
         if live.zone != Zone::Exile {
@@ -728,6 +732,9 @@ fn lagrella_exile(ctx: &ExecCtx, state: &mut GameState) {
 /// The duration ends immediately, even if Lagrella's own abilities were lost.
 /// Both exiled cards return simultaneously, then counter triggers are queued.
 pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId, generation: u32) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let mut records = Vec::new();
     state.engine.linked_exile_records.retain(|record| {
         if record.source.source == source_id
@@ -748,7 +755,7 @@ pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId,
     if records.is_empty() {
         return;
     }
-    crate::event::propose_and_commit_batch(
+    if crate::event::try_propose_and_commit_batch(
         state,
         records
             .iter()
@@ -756,7 +763,11 @@ pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId,
                 crate::event::ProposedEvent::zone_change(record.exiled, Zone::Battlefield)
             })
             .collect(),
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     for record in records {
         let live = state.objects.get(record.exiled);
         if live.zone == Zone::Battlefield

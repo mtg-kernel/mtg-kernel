@@ -662,14 +662,20 @@ fn destroy(ctx: &ExecCtx, state: &mut GameState, object: ObjectId) {
 fn create_tokens(ctx: &ExecCtx, state: &mut GameState, name: &str, count: u16) {
     let token = token_id(name);
     for _ in 0..count {
-        crate::effect::execute(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Hatchery token iteration");
+        if crate::effect::try_execute_v1(
             &EffectOp::CreateToken {
                 token_def: token,
                 controller: PlayerRef::Controller,
             },
             ctx,
             state,
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -1638,11 +1644,17 @@ pub(crate) fn drive(
             if top.is_empty() {
                 return Ok(false);
             }
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 top.iter()
                     .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
                     .collect(),
+            )
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Research Desk exile roster",
             );
             let exiled = top
                 .into_iter()

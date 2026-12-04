@@ -1392,12 +1392,21 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if cards.is_empty() {
                 return;
             }
-            event::propose_and_commit_batch(
+            if event::try_propose_and_commit_batch(
                 state,
                 cards
                     .iter()
                     .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
                     .collect(),
+            )
+            .is_err()
+            {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Crypt Incursion exile count",
             );
             let exiled = cards
                 .iter()

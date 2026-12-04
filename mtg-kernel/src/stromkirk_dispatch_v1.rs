@@ -83,6 +83,9 @@ pub(crate) fn source_at(
     feature = "standard-magezero-fixtures"
 ))]
 pub(crate) fn emit_captures(state: &mut GameState, observers_at: usize) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let Some(CommittedEvent::StromkirkEndStepObserversV1 { observers, .. }) =
         state.engine.event_history.get(observers_at)
     else {
@@ -94,12 +97,10 @@ pub(crate) fn emit_captures(state: &mut GameState, observers_at: usize) {
             observers_history_index: observers_at as u64,
             observer_index: observer as u32,
         };
-        state
-            .engine
-            .event_history
-            .push(event.clone())
-            .defer_crossing_v1();
-        state.engine.event_log.push(event);
+        state.engine.event_log.push(event.clone());
+        if state.engine.event_history.push(event).is_err() {
+            return;
+        }
     }
 }
 fn capture_indices(state: &GameState) -> Vec<u64> {
@@ -157,6 +158,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     validate_journals(state).map_err(|_| ObjectId(0))?;
     let captures = capture_indices(state);
     let mut used = Vec::new();
@@ -204,13 +208,16 @@ pub(crate) fn collect(
         }
     }
     for capture in used {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::StromkirkCollectedV2 {
                 capture_history_index: capture,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }

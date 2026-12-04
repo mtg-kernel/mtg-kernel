@@ -1965,7 +1965,8 @@ pub(crate) fn finish_selection(
                 .iter()
                 .map(|binding| binding.object)
                 .collect::<Vec<_>>();
-            put_on_bottom(state, &order);
+            put_on_bottom(state, &order)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             stage_terminus(state, continuation, later, choice.path.clone())
         }
         E5bChoiceV1::AjaniKeepV1 { stage, kept } => {
@@ -2003,15 +2004,16 @@ fn counter_spell_item(state: &mut GameState, item: StackItemId, source: ObjectId
 
 /// Puts `objects` on the bottom of their owners' libraries, the first
 /// highest. Their order is public: they were on the battlefield.
-fn put_on_bottom(state: &mut GameState, objects: &[ObjectId]) {
+fn put_on_bottom(state: &mut GameState, objects: &[ObjectId]) -> ChargeV1 {
     for &object in objects {
         if state.objects.get(object).zone == Zone::Battlefield {
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::public_library_insert(object, event::LibraryPlacement::Bottom),
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Terminus: each owner, in turn order, orders their creatures on the
@@ -2023,6 +2025,8 @@ fn stage_terminus(
     path: Vec<u16>,
 ) -> Result<bool, String> {
     for (index, &player) in players.iter().enumerate() {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Terminus owner iteration");
         let creatures = [PlayerId::P0, PlayerId::P1]
             .into_iter()
             .flat_map(|seat| state.players[seat.index()].battlefield.iter().copied())
@@ -2032,7 +2036,8 @@ fn stage_terminus(
             })
             .collect::<Vec<_>>();
         if creatures.len() <= 1 {
-            put_on_bottom(state, &creatures);
+            put_on_bottom(state, &creatures)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             continue;
         }
         let bindings = creatures
@@ -2506,7 +2511,18 @@ fn raptor_exile(state: &mut GameState, ctx: &ExecCtx) -> Option<EffectObjectBind
     }
     let player = ctx.controller;
     while let Some(&top) = state.players[player.index()].library.first() {
-        event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Amped Raptor exile iteration",
+        );
+        if event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile))
+            .is_err()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Amped Raptor exile result");
         let live = state.objects.get(top);
         if live.zone != Zone::Exile {
             return None;

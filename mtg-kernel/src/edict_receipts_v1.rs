@@ -346,7 +346,9 @@ pub(crate) fn record_sacrifice(
         ),
     };
     let event_at = state.engine.event_history.len();
-    crate::event::log_sacrifice(state, binding.object);
+    if crate::event::log_sacrifice_owned(state, binding.object, None).is_err() {
+        return Ok(());
+    }
     push(
         state,
         JournalV1::Sacrifice {
