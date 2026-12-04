@@ -48236,11 +48236,18 @@ mod tests {
         (state, token)
     }
 
+    /// Review of round 12, finding 3 (no current card reaches the refused
+    /// layout; the reload rule for a phased-out token is defensive). A Sage
+    /// of the Skies token that Assimilation Aegis made a copy of Llanowar
+    /// Elves phases out (Talon Gates of Madara). The Aegis copy does not
+    /// apply while the token is phased out: it shows its own printing again,
+    /// and the save reloads.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
-    fn resolved_sage_token_restores_with_an_aegis_copy_while_phased_out() {
+    fn resolved_sage_token_restores_while_phased_out_after_an_aegis_copy() {
         let (mut state, token) = sage_token_equipped_with_aegis();
-        let copied = state.objects.get(token).card_def;
+        let origin = state.objects.get(token).spell_copy_origin.unwrap();
+        assert_ne!(state.objects.get(token).card_def, origin.parent_card_def);
         let gates = put_in_hand(&mut state, PlayerId::P0, "Talon Gates of Madara");
         step(&mut state, Action::PlayLand(gates)).unwrap();
         assert!(matches!(
@@ -48253,7 +48260,7 @@ mod tests {
             Decision::CastSpellOrPass { .. }
         ));
         assert_eq!(state.objects.get(token).zone, Zone::Command);
-        assert_eq!(state.objects.get(token).card_def, copied);
+        assert_eq!(state.objects.get(token).card_def, origin.parent_card_def);
         assert_restores(&state);
     }
 
