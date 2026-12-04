@@ -670,6 +670,12 @@ pub(crate) fn drive(
             if !hand.is_empty() {
                 crate::engine::commit_discarded_cards(state, &hand);
             }
+            // A crossing discard ends the spell: no copy offer (its target
+            // scan and frame clone) follows it. `e3::drive` settles the
+            // crossing with this spell.
+            if crossed_v1(state).is_err() {
+                return Ok(false);
+            }
             Ok(offer_chain_copy(state, continuation, player, path))
         }
         C1bOpV1::BrutalityRevealV1 { slot, mask } => {
@@ -741,6 +747,10 @@ pub(crate) fn finish_selection(
                 .filter(|&card| state.objects.get(card).zone == Zone::Hand)
                 .collect::<Vec<_>>();
             crate::engine::commit_discarded_cards(state, &cards);
+            // As in `drive`; `e3::finish_selection` settles the crossing.
+            if crossed_v1(state).is_err() {
+                return Ok(false);
+            }
             Ok(offer_chain_copy(
                 state,
                 continuation,

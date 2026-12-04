@@ -36039,6 +36039,11 @@ fn finish_pending_spell_copy_resolution(
     state: &mut GameState,
     pending: &PendingSpellCopy,
 ) -> Result<(), String> {
+    // A crossed answer finishes nothing: the copy keeps its stage, and the
+    // crossing settles with the resolving spell.
+    if stop_crossed_at_v1(state, pending.resolving_source) {
+        return Ok(());
+    }
     let (_, item) = pending_spell_copy_parent(state, pending)?;
     if !item.is_copy {
         let def = &card_def::CARD_DEFS[state.objects.get(item.source).card_def as usize];
@@ -36051,6 +36056,11 @@ fn finish_pending_spell_copy_resolution(
     let departure = plan_spell_departure(state, &item, Zone::Graveyard)?;
     state.engine.pending_spell_copy = None;
     apply_spell_departure(state, departure)?;
+    // A crossing departure settles with the resolving spell, which the stack
+    // no longer shows: no stack scan, trigger collection or priority follows.
+    if stop_crossed_at_v1(state, pending.resolving_source) {
+        return Ok(());
+    }
     if state
         .stack
         .iter()
@@ -36198,6 +36208,14 @@ fn apply_choose_spell_copy_retarget(
         None,
     )?;
     log_final_targeting_events(state, copy_stack_item)?;
+    // A crossing targeting marker ends the answer: the copy keeps its stage,
+    // and the crossing settles with the resolving spell, as the payment
+    // receipt's does. No publication, parent lookup or departure follows it.
+    if stop_crossed_at_v1(state, pending.resolving_source) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "spell copy publication");
     crate::fake_your_own_death_v50::spell_custody::publish_spell(state, copy_stack_item)?;
     finish_pending_spell_copy_resolution(state, &pending)
 }
@@ -36245,6 +36263,12 @@ fn apply_choose_spell_copy_target(state: &mut GameState, target: Target) -> Resu
     copy.targets = vec![target];
     copy.v4.target_contracts = vec![target_contract];
     log_final_targeting_events(state, copy_stack_item)?;
+    // As for a kept target: a crossing marker ends the answer at its stage.
+    if stop_crossed_at_v1(state, pending.resolving_source) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "spell copy publication");
     crate::fake_your_own_death_v50::spell_custody::publish_spell(state, copy_stack_item)?;
     finish_pending_spell_copy_resolution(state, &pending)
 }
@@ -51941,6 +51965,10 @@ mod t17_r13_quote_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r13_mill_tests.rs"]
 mod t17_r13_mill_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r13_sweep_i1_tests.rs"]
+mod t17_r13_sweep_i1_tests;
 
 #[cfg(all(
     test,
