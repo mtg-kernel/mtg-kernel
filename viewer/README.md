@@ -103,3 +103,7 @@ Place complete exported games and their `assets/` directory under one external d
 The Viewer workflow verifies the frontend, exporter and browser checks, downloads the pinned archive, checks every recording hash, and publishes the static build on GitHub Pages. Whole recordings and art remain release artifacts rather than source commits. Links use `#game=ID&decision=FRAME_ID`.
 
 Before release, inspect the full recorded game, stack/combat/search moments, 1440/1920/320 layouts, reduced motion and keyboard behavior. Record real seek/frame timings and any misses. Future live streams and branch exploration must feed the same validated recording/playback boundary rather than introducing rules in the renderer.
+
+## demotape
+
+Decision Studio also has a tape on [demotape](https://demotape.ai). `demotape.json` holds its listing and `tape_id`, so a new version goes to the same tape as a new take ([agent guide](https://demotape.ai/agent.md)). A take must stay under 25 MB unpacked, so the current one is the published build with only the two Spy recordings (`spy-search-discovery` and `spy-search-combo`), their card art and a manifest listing just those two.
