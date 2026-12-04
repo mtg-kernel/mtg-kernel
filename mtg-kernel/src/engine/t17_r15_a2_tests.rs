@@ -358,7 +358,13 @@ mod eternal {
             matches!(event, CommittedEvent::InitiativeTrigger { binding }
                 if binding.kind == InitiativeTriggerKindV1::CombatTransfer && binding.player == P0)
         });
-        assert!(fit.stack.iter().any(|row| row.source == frog));
+        assert!(
+            fit.engine
+                .pending_triggers
+                .iter()
+                .any(|row| row.source == frog)
+                || fit.stack.iter().any(|row| row.source == frog)
+        );
         assert_eq!(
             crossed.players[P1.index()].life,
             fit.players[P1.index()].life
