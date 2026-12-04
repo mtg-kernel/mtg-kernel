@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTG Kernel Weekly #3</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sora:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Article and interactive chart share one reading column. */
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --ink: #12151b;
+  --ink-2: #4a505c;
+  --ink-3: #7a808c;
+  --rule: #dde1e8;
+  --grid: #e9ecf1;
+  --accent: #2a78d6;
+  --pos: #5f8dc9;
+  --neg: #8a909b;
+  --bar: #d9532f;
+  --f-display: "Sora", "Segoe UI", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #111318; --card: #181b21; --ink: #eef0f4; --ink-2: #b9bfca; --ink-3: #8a919d;
+  --rule: #2b3039; --grid: #232830; --accent: #4b93ea;
+  --pos: #7ea8dc; --neg: #6d7482; --bar: #f07a4a; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #111318; --card: #181b21; --ink: #eef0f4; --ink-2: #b9bfca; --ink-3: #8a919d;
+  --rule: #2b3039; --grid: #232830; --accent: #4b93ea;
+  --pos: #7ea8dc; --neg: #6d7482; --bar: #f07a4a; color-scheme: dark }
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--f-body); font-size: 16px; line-height: 1.6; }
+.wrap { max-width: 760px; margin: 0 auto; padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 28px; }
+.nav { display: flex; gap: 18px; flex-wrap: wrap; font-size: 14px; }
+.nav a, .prose a { color: var(--accent); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); display: flex; gap: 12px; flex-wrap: wrap; }
+h1 { font-family: var(--f-display); font-weight: 700; font-size: clamp(30px, 6vw, 46px); line-height: 1.08; margin: 6px 0 0; text-wrap: balance; letter-spacing: -.01em; }
+h1 em { font-style: normal; color: var(--accent); }
+.dek { font-size: 18px; color: var(--ink-2); margin: 12px 0 0; max-width: 60ch; }
+.card { background: var(--card); border: 1px solid var(--rule); border-radius: 10px; padding: 20px; min-width: 0; }
+.chart-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.chart-title { font-family: var(--f-display); font-weight: 500; font-size: 15px; margin: 0; }
+.chart-sub { font-size: 13px; color: var(--ink-3); margin: 2px 0 0; }
+.big { text-align: right; }
+.big .n { font-family: var(--f-display); font-weight: 700; font-size: 40px; line-height: 1; color: var(--accent); font-variant-numeric: tabular-nums; }
+.big .l { font-size: 12px; color: var(--ink-3); }
+.svgbox { position: relative; margin-top: 12px; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { font-family: var(--f-mono); font-size: 11px; fill: var(--ink-3); }
+svg .lab { fill: var(--ink-2); font-size: 11.5px; }
+svg .lab-hi { fill: var(--ink); font-size: 12px; font-weight: 500; }
+svg .val-hi { fill: var(--accent); font-size: 12px; font-weight: 500; }
+svg .bar-lab { fill: var(--bar); font-size: 11px; font-weight: 500; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); margin-top: 10px; }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+.sw.pos { background: var(--pos); }
+.sw.neg { background: var(--neg); }
+.sw.ci { width: 18px; height: 0; border-top: 2px solid var(--ink-3); border-radius: 0; background: transparent; }
+.sw.bar { width: 18px; height: 0; border-top: 2px dashed var(--bar); border-radius: 0; background: transparent; }
+.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg); font-family: var(--f-mono); font-size: 12px; line-height: 1.45; padding: 8px 10px; border-radius: 6px; width: max-content; max-width: 100%; transform: translateY(calc(-100% - 10px)); }
+.controls { display: flex; justify-content: flex-end; margin-top: 8px; }
+button { font: 500 13px var(--f-body); color: var(--accent); background: transparent; border: 1px solid var(--rule); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.intro { background: var(--card); border: 1px solid var(--rule); border-left: 3px solid var(--accent); border-radius: 10px; padding: 14px 18px; font-size: 15px; color: var(--ink-2); max-width: 64ch; }
+.intro p { margin: 0; }
+.intro b { color: var(--ink); }
+.prose { display: grid; gap: 14px; max-width: 64ch; }
+.prose p { margin: 0; }
+.prose h2 { font-family: var(--f-display); font-size: 20px; margin: 8px 0 0; }
+.foot { font-size: 13px; color: var(--ink-3); border-top: 1px solid var(--rule); padding-top: 16px; display: grid; gap: 8px; }
+.foot p { margin: 0; }
+.foot h3 { font-family: var(--f-display); font-size: 14px; font-weight: 500; color: var(--ink-2); margin: 14px 0 4px; }
+details summary { cursor: pointer; color: var(--ink-2); font-size: 14px; }
+.foot, .foot details { min-width: 0; }
+.tbl { overflow-x: auto; margin-top: 8px; }
+table { border-collapse: collapse; font-family: var(--f-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; width: 100%; }
+th, td { text-align: right; padding: 5px 10px; border-bottom: 1px solid var(--rule); }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--ink-3); font-weight: 500; }
+@media (max-width: 560px) { svg text, svg .lab, svg .lab-hi, svg .val-hi, svg .bar-lab { font-size: 12.5px; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+<meta name="description" content="One-update training delay passed a 16-seed Pauper test with zero measured loss, a resident GPU learner hit up to 8.8x faster byte-identical updates, and Vintage Cube cleared rules and encoder work toward real play training.">
+<link rel="canonical" href="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-04-one-step-delay/">
+<link rel="alternate" type="application/atom+xml" title="MTG Kernel Weekly" href="../feed.xml">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="MTG Kernel">
+<meta property="og:title" content="One-step delay passes, an exact GPU learner, and Cube readiness">
+<meta property="og:description" content="One-update training delay passed a 16-seed Pauper test with zero measured loss, a resident GPU learner hit up to 8.8x faster byte-identical updates, and Vintage Cube cleared rules and encoder work toward real play training.">
+<meta property="og:url" content="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-04-one-step-delay/">
+<meta property="og:image" content="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-04-one-step-delay/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
+
+<div class="wrap">
+  <nav class="nav" aria-label="Site"><a href="../">All weekly posts</a><a href="../../studio/">Watch the bot play (replay viewer)</a><a href="https://github.com/mtg-kernel/mtg-kernel">Code on GitHub</a></nav>
+  <header>
+    <div class="eyebrow"><span>MTG Kernel weekly</span><span>#3</span><span>Dec 4, 2026</span></div>
+    <h1>One-step delay passes, <em>an exact GPU learner</em>, and Cube readiness</h1>
+    <p class="dek">Training Pauper bots on weights one update old passed a 16-seed test with zero measured loss. Meanwhile, a resident GPU learner ran up to 8.8x faster with byte-identical math, and Vintage Cube cleared most of its rules work toward real play training.</p>
+  </header>
+
+  <aside class="intro"><p><b>New here?</b> MTG Kernel is an open-source project teaching a computer to play Magic: The Gathering from scratch. It has never watched a human play. The bot learns by playing itself and earlier bots. Its only reward comes from winning. Each week we share one chart about what it learned.</p></aside>
+
+  <section class="card" aria-labelledby="c1t">
+    <div class="chart-head">
+      <div>
+        <p class="chart-title" id="c1t">One-step delay test across 16 seeds (Stage 1 final, Dec 4, 2026)</p>
+        <p class="chart-sub">Win-rate difference for 1-update-delayed training minus synchronous training across 259,200 seat-swapped test games (16,200 per seed). Passing required the 95% lower bound to stay at or above -1.00 percentage point.</p>
+      </div>
+      <div class="big"><div class="n" id="bigN">+0.02 pp</div><div class="l" id="bigL">16-seed mean (95% lower bound -0.19 pp)</div></div>
+    </div>
+    <div class="svgbox" id="box1">
+      <svg id="c1" viewBox="0 0 720 460" role="img" aria-label="Forest plot of 16 matched Pauper training seeds testing a one-update policy delay. The pooled mean difference is +0.02 percentage points with a 95 percent one-sided lower bound of -0.19 percentage points, well above the -1.00 percentage point pass bar. Individual seeds range from -0.84 to +0.98 percentage points."></svg>
+      <div class="tip" id="tip" hidden></div>
+    </div>
+    <div class="legend">
+      <span><i class="sw"></i>16-seed mean and 95% lower bound</span>
+      <span><i class="sw pos"></i>Seed above zero</span>
+      <span><i class="sw neg"></i>Seed below zero</span>
+      <span><i class="sw ci"></i>95% read range (per seed)</span>
+      <span><i class="sw bar"></i>Pass bar (-1.00 pp)</span>
+    </div>
+    <div class="controls"><button id="replay" type="button">Replay the 16 seeds</button></div>
+  </section>
+
+  <article class="prose">
+    <h2>One-step delay passes with zero measured loss</h2>
+    <p>This week we made single-lineage training speed our top priority. Normally, game-playing workers wait for the learner to finish each update before starting the next batch. A fixed one-update delay lets workers keep playing with weights from one step ago while the learner updates, as long as that small lag does not weaken the bot.</p>
+    <p>We tested that across 16 matched pairs of Pauper runs from the same starting checkpoint (898,560 committed training games per bot, 28.75 million total), then played each delayed bot against its synchronous twin across 16,200 seat-swapped test games with mulligans and action windows (259,200 test games total; 6 halted legs were conservatively scored as losses for the delayed bot). To pass, the 95% one-sided lower bound across the 16 seeds had to stay at or above -1.00 percentage point (about 7 Elo). The final signed result on December 4 passed cleanly: the delayed bot averaged +0.02 percentage points (across-seed SD 0.40 points), with a lower bound of -0.19 points, more than five times clear of the bar. Production adoption is a separate decision, and Stage 2 tests of larger batches and longer delays are pending.</p>
+    <p>Elsewhere in Pauper, Spellbench had no new snapshot this week, so Basilisk 3 still leads the November 26 board at 1,619.5 Elo. In a descriptive 12,800-game paired read on November 29, a newer live checkpoint (update 471,040) beat Basilisk 3 (update 165,248) 53.83% of the time (95% range 53.18% to 54.47%, about +27 Elo). Last week's lookahead-search follow-ups also closed with search parked: the full-game test finished, a 793-decision sampler test showed zero difference between samplers, and an 800-decision value-head run did not trigger a new search test.</p>
+
+    <h2>An exact resident GPU learner and CPU speedups</h2>
+    <p>Keeping training math bit-for-bit reproducible stayed cheap: on a desktop GPU, deterministic reductions ran within 4.8% of nondeterministic atomics across widths 64 to 256 while producing one exact end state per width instead of six.</p>
+    <p>Keeping the model and optimizer state resident on the GPU across updates (draft PR #1126, 43 of 43 CI checks passing) eliminated the transfer bottleneck of our earlier prototype while staying byte-identical to the 12-core CPU learner across all 142 archived updates, 90 recovery checks, and 36 process-death cases. On 1,920-game updates (2 CPU cores plus one desktop GPU against 12 CPU cores), it ran 4.2x faster at width 64 (0.64 s versus 2.63 to 2.65 s; 3.7x with commits) and 8.8x faster at width 128 (1.04 s versus 9.12 to 9.15 s; 7.2x with commits). Integration into main and production use are pending.</p>
+    <p>Three byte-identical CPU and storage upgrades also merged: faster long-game tensor recording (+6.8% guarded games/h, PR #1081), a reproducible profile-guided build (+4.7% guarded games/h across 8 pairs, PR #1102), and opt-in archive-light storage with a per-update digest chain plus sampled game logs (PR #1105; production adoption pending a regeneration audit).</p>
+
+    <h2>Vintage Cube clears rules work toward real training</h2>
+    <p>Across 83 pull requests merged between November 27 and December 4 (74 on main since post #2), most work cleared rules and encoder requirements for Vintage Cube. A deterministic per-decision loop guard (PR #1058) caps engine work at 65,536 steps (about 1,000 times the observed peak of 66 across 2,385 Cube census games) at no measurable speed cost. The FlatV9 Cube network encoder, stand-in draft and match plumbing (PRs #1026, #1028, #1035), and fixes for complex interactions (copy entry, Miracle draws, Underworld Breach, large trigger groups, and Animate Dead) also merged. Real Cube play training remains pending three final pull requests in review (PRs #1065, #1070, and #1109).</p>
+
+    <h2>Next week</h2>
+    <p>Next we expect Stage 2 of the delay ladder to qualify and run, the final three Cube pull requests to clear review toward Gate 1, and integration planning for the resident GPU learner and one-step delay pipeline.</p>
+    <p>Follow along with the <a href="../feed.xml">RSS feed</a>, read the <a href="https://github.com/mtg-kernel/mtg-kernel">code on GitHub</a>, or <a href="../../studio/">watch the bot's choices in the replay viewer</a>.</p>
+  </article>
+
+  <footer class="foot">
+    <details>
+      <summary>Show the numbers</summary>
+      <h3>Delay ladder Stage 1 (signed final PASS, Dec 4, 2026)</h3>
+      <p>16 matched Pauper seed pairs: 1-update delay (B120-L1) versus synchronous training (B120-L0), 120 games/update for 7,488 updates (898,560 committed training games per arm per seed; 28,753,920 total). Each seed played 16,200 seat-swapped test games (8,100 deal pairs across 81 deck matchups; 259,200 total). Adverse-filled mean: +0.0216 pp (favorable-filled: +0.0239 pp); across-seed SD: 0.4007 pp; 95% one-sided Student-t lower bound: -0.1919 pp against the -1.00 pp pass bar.</p>
+      <div class="tbl"><table id="tbl-seeds"><thead><tr><th scope="col">Seed</th><th scope="col">Adverse diff</th><th scope="col">Favorable diff</th><th scope="col">95% read range (adverse)</th><th scope="col">Halted legs</th></tr></thead><tbody></tbody></table></div>
+
+      <h3>Resident GPU learner (E4 M1, draft PR #1126) and byte-identical speedups</h3>
+      <p>Resident GPU learner verified byte-identical to CPU arithmetic-v2 across 142 archived updates (10 trials), 90/90 recovery matrix rows, and 36/36 process-death cases; 43/43 CI checks passing. Timing compares 2 CPU cores plus one desktop GPU against 12 CPU cores on archived 1,920-game updates (median seconds per update; integration and production use pending).</p>
+      <div class="tbl"><table><thead><tr><th scope="col">Benchmark</th><th scope="col">Baseline</th><th scope="col">Candidate</th><th scope="col">Speedup / gain</th><th scope="col">Notes</th></tr></thead><tbody>
+        <tr><td>Resident GPU learner (width 64)</td><td>2.63 to 2.65 s</td><td>0.64 s</td><td>4.2x (3.7x w/ commit)</td><td>Draft PR #1126, byte-identical</td></tr>
+        <tr><td>Resident GPU learner (width 128)</td><td>9.12 to 9.15 s</td><td>1.04 s</td><td>8.8x (7.2x w/ commit)</td><td>Draft PR #1126, byte-identical</td></tr>
+        <tr><td>Long-game tensor recording (PR #1081)</td><td>206,958 games/h</td><td>220,983 games/h</td><td>+6.78% (-6.69% CPU/game)</td><td>Merged, byte-identical</td></tr>
+        <tr><td>Pinned PGO build (PR #1102)</td><td>254,825 games/h</td><td>266,785 games/h</td><td>+4.69% (+5.73% med, -7.94% CPU)</td><td>Merged, 8 pairs, byte-identical</td></tr>
+        <tr><td>Determinism tax (fixed vs atomic GPU)</td><td>width 64 / 128 / 256</td><td>+2.72% / -4.77% / -3.54%</td><td>kept bit-identity</td><td>Atomics gave 6 states vs 1</td></tr>
+      </tbody></table></div>
+
+      <h3>Pauper descriptive read, search closure, and Vintage Cube</h3>
+      <p>Descriptive paired read (Nov 29, 2026): live Pauper head (update 471,040) beat frozen Basilisk 3 (update 165,248) 53.83% across 12,800 seat-swapped games (95% range 53.18% to 54.47%, 0 draws, 0 halts; descriptive only). No new Spellbench Pauper snapshot was published after Nov 26 (Basilisk 3 remains #1 of 10 at 1,619.5 Elo). Sampler trial (793 decisions): paired difference 0.0000 across all 4,026 covered actions. Value-head run (800 decisions): no search trigger. Vintage Cube loop guard (PR #1058): 65,536-step cap versus max 66 observed across 2,385 census games.</p>
+    </details>
+    <p>Stage 1 is a signed final pass for 1-update delay eligibility; production adoption, Stage 2, resident GPU integration, archive-light adoption, and real Vintage Cube training remain pending separate decisions or reviews.</p>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var pooled = { mean: 0.0216, lower: -0.1919, sd: 0.4007, bar: -1.00 };
+  var seeds = [
+    { id: 0,  adv:  0.0741, fav:  0.0802, low: -0.4938, high:  0.6360, halts: 1 },
+    { id: 1,  adv:  0.4012, fav:  0.4074, low: -0.1235, high:  0.9321, halts: 1 },
+    { id: 2,  adv: -0.0864, fav: -0.0741, low: -0.6296, high:  0.4508, halts: 2 },
+    { id: 3,  adv: -0.2222, fav: -0.2222, low: -0.7778, high:  0.3519, halts: 0 },
+    { id: 4,  adv:  0.2407, fav:  0.2407, low: -0.3210, high:  0.7593, halts: 0 },
+    { id: 5,  adv:  0.9753, fav:  0.9815, low:  0.4259, high:  1.4878, halts: 1 },
+    { id: 6,  adv: -0.1852, fav: -0.1852, low: -0.7284, high:  0.3519, halts: 0 },
+    { id: 7,  adv:  0.2654, fav:  0.2654, low: -0.2840, high:  0.8150, halts: 0 },
+    { id: 8,  adv: -0.0617, fav: -0.0617, low: -0.5741, high:  0.5000, halts: 0 },
+    { id: 9,  adv: -0.3642, fav: -0.3642, low: -0.9198, high:  0.2039, halts: 0 },
+    { id: 10, adv: -0.8395, fav: -0.8333, low: -1.3829, high: -0.3025, halts: 1 },
+    { id: 11, adv: -0.1049, fav: -0.1049, low: -0.6543, high:  0.4321, halts: 0 },
+    { id: 12, adv:  0.0679, fav:  0.0679, low: -0.4630, high:  0.6173, halts: 0 },
+    { id: 13, adv: -0.0741, fav: -0.0741, low: -0.6605, high:  0.4938, halts: 0 },
+    { id: 14, adv:  0.4321, fav:  0.4321, low: -0.0927, high:  0.9569, halts: 0 },
+    { id: 15, adv: -0.1728, fav: -0.1728, low: -0.7164, high:  0.3644, halts: 0 }
+  ];
+
+  var NS = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, parent) {
+    var e = document.createElementNS(NS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function fmtSigned(v) { return (v >= 0 ? "+" : "") + v.toFixed(2); }
+
+  var svg = document.getElementById("c1");
+  var narrow = svg.parentNode.clientWidth < 520;
+  var W = narrow ? 420 : 720, H = narrow ? 470 : 455;
+  var L = narrow ? 78 : 122, R = narrow ? 46 : 64, T = 26, B = 42;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+
+  var xMin = -1.55, xMax = 1.65;
+  function X(v) { return L + (v - xMin) / (xMax - xMin) * (W - L - R); }
+
+  var poolY = T + 14;
+  var dividerY = poolY + 18;
+  var seedsTop = dividerY + 12;
+  var rowStep = (H - B - seedsTop) / seeds.length;
+  function seedY(i) { return seedsTop + (i + 0.5) * rowStep; }
+
+  // Grid lines and x-axis ticks
+  [-1.5, -1.0, -0.5, 0, 0.5, 1.0, 1.5].forEach(function (v) {
+    var isZero = v === 0;
+    var isBar = v === -1.0;
+    el("line", {
+      x1: X(v), x2: X(v), y1: T - 4, y2: H - B,
+      stroke: isBar ? "var(--bar)" : (isZero ? "var(--ink-3)" : "var(--grid)"),
+      "stroke-width": isBar ? 1.75 : (isZero ? 1.25 : 1),
+      "stroke-dasharray": isBar ? "5 4" : "",
+      "stroke-opacity": isZero ? 0.55 : (isBar ? 0.9 : 1)
+    }, svg);
+    el("text", { x: X(v), y: H - B + 18, "text-anchor": "middle" }, svg).textContent = (v > 0 ? "+" : "") + v.toFixed(1) + "%";
+  });
+
+  // Top labels for pass bar and zero line
+  el("text", { x: X(-1.0) + 5, y: T - 9, "text-anchor": "start", class: "bar-lab" }, svg).textContent = narrow ? "pass bar (-1.0)" : "pass bar (-1.00 pp)";
+  el("text", { x: X(0) + 5, y: T - 9, "text-anchor": "start" }, svg).textContent = "no loss (0.0)";
+  el("text", { x: (L + W - R) / 2, y: H - 4, "text-anchor": "middle", class: "lab" }, svg).textContent = narrow ? "delayed minus sync win rate (pp)" : "delayed minus synchronous win rate (percentage points, adverse fill)";
+
+  // Divider below pooled row
+  el("line", { x1: L, x2: W - R, y1: dividerY, y2: dividerY, stroke: "var(--rule)", "stroke-width": 1 }, svg);
+
+  // Pooled summary row
+  var poolG = el("g", {}, svg);
+  el("text", { x: L - 10, y: poolY + 4, "text-anchor": "end", class: "lab-hi" }, poolG).textContent = narrow ? "Pooled (16)" : "Pooled (16 seeds)";
+  el("line", { x1: X(pooled.lower), x2: X(pooled.mean), y1: poolY, y2: poolY, stroke: "var(--accent)", "stroke-width": 3.5, "stroke-linecap": "round" }, poolG);
+  el("line", { x1: X(pooled.lower), x2: X(pooled.lower), y1: poolY - 6, y2: poolY + 6, stroke: "var(--accent)", "stroke-width": 2.5, "stroke-linecap": "round" }, poolG);
+  el("circle", { cx: X(pooled.mean), cy: poolY, r: 6, fill: "var(--accent)", stroke: "var(--card)", "stroke-width": 2 }, poolG);
+  el("text", { x: X(pooled.mean) + 10, y: poolY + 4, "text-anchor": "start", class: "val-hi" }, poolG).textContent = narrow ? "+0.02 (lb -0.19)" : "+0.02 pp (lower -0.19)";
+
+  // Seed rows
+  var rows = seeds.map(function (s, i) {
+    var y = seedY(i);
+    var g = el("g", {}, svg);
+    el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: "var(--grid)", "stroke-width": 1, "stroke-opacity": 0.45 }, g);
+    var col = s.adv >= 0 ? "var(--pos)" : "var(--neg)";
+
+    el("text", { x: L - 10, y: y + 4, "text-anchor": "end", class: "lab" }, g).textContent = "Seed " + s.id;
+    el("line", { x1: X(s.low), x2: X(s.high), y1: y, y2: y, stroke: col, "stroke-width": 1.8, "stroke-linecap": "round", "stroke-opacity": 0.7 }, g);
+    el("circle", { cx: X(s.adv), cy: y, r: 4, fill: col, stroke: "var(--card)", "stroke-width": 1.5 }, g);
+    el("text", { x: X(s.high) + 6, y: y + 3.5, "text-anchor": "start" }, g).textContent = fmtSigned(s.adv);
+
+    return { g: g, s: s, y: y };
+  });
+
+  // Hover tooltip
+  var tip = document.getElementById("tip"), box = document.getElementById("box1");
+  function show(evt) {
+    var r = svg.getBoundingClientRect(), sy = (evt.clientY - r.top) * H / r.height;
+    if (Math.abs(poolY - sy) <= 16) {
+      tip.innerHTML = "<b>Pooled (16 seeds, 259,200 test games)</b><br>Mean: <b>+0.02 pp</b> (50.02% win rate)<br>95% one-sided lower bound: <b>-0.19 pp</b><br>Pass bar: -1.00 pp (PASS)";
+      tip.hidden = false;
+      var pxp = X(pooled.mean) * r.width / W;
+      tip.style.left = Math.max(0, Math.min(pxp - tip.offsetWidth / 2, box.clientWidth - tip.offsetWidth)) + "px";
+      tip.style.top = (poolY * r.height / H) + "px";
+      return;
+    }
+    var best = null, bd = 1e9;
+    rows.forEach(function (row) {
+      var d = Math.abs(row.y - sy);
+      if (d < bd) { bd = d; best = row; }
+    });
+    if (!best || bd > rowStep * 0.65) { tip.hidden = true; return; }
+    var s = best.s;
+    var html = "Seed " + s.id + " (16,200 test games)<br><b>" + fmtSigned(s.adv) + " pp</b> (adverse fill)<br>95% read range: " + fmtSigned(s.low) + " to " + fmtSigned(s.high) + " pp";
+    if (s.halts > 0) html += "<br>Halted legs (adverse-filled): " + s.halts;
+    tip.innerHTML = html;
+    tip.hidden = false;
+    var px = X(s.adv) * r.width / W;
+    var centered = px - tip.offsetWidth / 2;
+    tip.style.left = Math.max(0, Math.min(centered, box.clientWidth - tip.offsetWidth)) + "px";
+    tip.style.top = (best.y * r.height / H) + "px";
+  }
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerleave", function () { tip.hidden = true; });
+
+  // Replay animation: reveals seeds 0 to 15, then the pooled pass verdict
+  var bigN = document.getElementById("bigN"), bigL = document.getElementById("bigL");
+  var timer = null;
+  document.getElementById("replay").addEventListener("click", function () {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (timer) { clearTimeout(timer); timer = null; }
+    poolG.style.opacity = 0;
+    rows.forEach(function (row) { row.g.style.opacity = 0; });
+    var step = 0, runningSum = 0;
+    function tick() {
+      if (step >= rows.length) {
+        poolG.style.opacity = 1;
+        bigN.textContent = "+0.02 pp";
+        bigL.textContent = "16-seed mean (95% lower bound -0.19 pp)";
+        timer = null;
+        return;
+      }
+      var cur = rows[step];
+      cur.g.style.opacity = 1;
+      runningSum += cur.s.adv;
+      var avg = runningSum / (step + 1);
+      bigN.textContent = fmtSigned(avg) + " pp";
+      bigL.textContent = "running mean after " + (step + 1) + " of 16 seeds";
+      step += 1;
+      timer = setTimeout(tick, 140);
+    }
+    tick();
+  });
+
+  // Seed table
+  var tb = document.querySelector("#tbl-seeds tbody");
+  seeds.forEach(function (s) {
+    var tr = tb.insertRow();
+    ["Seed " + s.id, fmtSigned(s.adv) + " pp", fmtSigned(s.fav) + " pp", fmtSigned(s.low) + " to " + fmtSigned(s.high) + " pp", String(s.halts)].forEach(function (val) {
+      tr.insertCell().textContent = val;
+    });
+  });
+})();
+</script>
+</body>
+</html>

@@ -39,9 +39,31 @@ def generate() -> None:
                                "names": list(features.OBJECT_COLUMNS)},
             "state_columns": {"first": features.PREDECESSOR_STATE_FEATURE_DIM,
                               "names": list(features.STATE_COLUMNS)},
-            "relaxed_observation": "the FlatV8 tensors of the observation with the FlatV9 fields cleared",
+            "relaxed_observation": "the FlatV8 tensors with fields cleared after reading Ninja emblem "
+                                   "counts and pending or stacked granted abilities from public state",
+            "transport_metadata": {
+                "projection.surface_context.engine_priority_version": "optional integer 1, excluded from tensors",
+            },
             "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; "
-                         "attack count; history facts",
+                         "attack count; history facts; granted_abilities_v1 records",
+            "granted_abilities_v1": {
+                "order": "pending (stack_index null), then stack order",
+                "fields": ["stack_index", "host", "donor", "printed_ability_ordinal"],
+                "references": "captured public incarnations; hash uses card, actor-relative owner and "
+                              "controller, zone and live public position, never arena ids or counters",
+                "action": "existing Cube activate_ability identity with host/source, donor/card and ordinal",
+            },
+            "action_coverage": {
+                "design": "FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md, sha256 "
+                          "42fc0b441ce9864e3568d6ff3dcd447bf5512918075320f139ed8a44806d7bd1",
+                "families": features.ACTION_COVERAGE_CONTRACT["families"],
+                "relaxed": features.ACTION_COVERAGE_CONTRACT["relaxed"],
+                "extension": features.ACTION_COVERAGE_CONTRACT["extension"],
+                "addition_order": features.ACTION_COVERAGE_ENCODING["addition_order"],
+                "public_tie_rules": features.ACTION_COVERAGE_CONTRACT["public_tie_rules"],
+                "issuer_evidence": features.ACTION_COVERAGE_CONTRACT["issuer_evidence"],
+                "widths": "unchanged; no parameter tensor added",
+            },
         },
         "design": "collab LANES/lead/reviews/cube-briefs-20261122/m2-design-hp/M2-DESIGN.md section 2d; "
                   "LANES/cube-m2-20261127/DECISIONS-1.md T6 with RULING-DECISIONS-1.md",

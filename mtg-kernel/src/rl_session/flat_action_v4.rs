@@ -747,9 +747,24 @@ fn flat_visible_action_object_components_v4(
             )
         }
     };
+    // FlatV9 face-down action objects (C/R addendum v3, B41): inside the V9
+    // scope an ordinary action object carries the card its actor may see.
+    // A face-down object the actor has not looked at shows its projected
+    // card, which the reference already carries (checked above), as the
+    // scorer's row does; everywhere else the real card stays.
+    let card_db_id = if crate::flat_policy_v6::in_v9_scope_v1()
+        && object
+            .v4
+            .face_down_v1
+            .is_some_and(|face| face.lookers & (1 << actor.index()) == 0)
+    {
+        reference.card_db_id
+    } else {
+        object.card_def
+    };
     Ok((
         FlatVisibleActionObjectComponentsV1 {
-            card_db_id: object.card_def,
+            card_db_id,
             group,
             actor_visible_ordinal: ordinal,
             owner_relative: flat_relative_seat_v1(owner, actor.into())?,
@@ -1022,8 +1037,22 @@ impl FastActorSessionV1 {
         ))
     }
 
+    /// The live menu in the frozen-source form of
+    /// [`Self::actor_visible_decision_v4`], without validating a V4 slice:
+    /// the FlatV9 Python reference reads this form, on decisions only FlatV9
+    /// encodes too.
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    pub(crate) fn actor_visible_semantics_v9(&self) -> Option<Vec<ActionSemanticV1>> {
+        Some(
+            self.diagnostic_current_action_semantics()?
+                .into_iter()
+                .map(|x| frozen_pending_trigger_semantic_v4(&self.state, x))
+                .collect(),
+        )
+    }
+
     /// Fixed-seat live human input validated by the cache-free V4 encoder.
-    /// The returned binding is private and must be rederived before submission.
+    /// The private binding follows live indexes and is rederived before submission.
     pub(crate) fn human_current_decision_input_v4(
         &self,
         expected: FastActorDecisionV1,
@@ -1052,13 +1081,14 @@ impl FastActorSessionV1 {
         let mut actions = vec![FlatActionCoreV1::default(); count];
         let mut refs = vec![FlatActionRefV2::default(); max_refs];
         let mut objects = vec![FlatActionObjectV2::default(); max_refs];
-        let slice = self.encode_current_flat_action_slice_v4(
+        let slice = self.encode_flat_action_slice_v4(
             expected,
             &mut FlatActionDecisionSliceBuffersV2 {
                 actions: &mut actions,
                 refs: &mut refs,
                 objects: &mut objects,
             },
+            true,
         )?;
         Ok((
             self.flat_policy_observation_raw_v4(expected)?,
@@ -1072,8 +1102,8 @@ impl FastActorSessionV1 {
     }
 
     /// V4 sibling of `encode_current_flat_action_slice_v3`. Cache-free: it
-    /// re-derives `(actions, refs, objects)` fresh from `current.candidates`
-    /// every call, using [`flat_visible_action_object_v4`] in place of
+    /// re-derives `(actions, refs, objects)` every call, using
+    /// [`flat_visible_action_object_v4`] in place of
     /// `flat_visible_action_object_v2`, instead of consulting or installing
     /// `current.flat_action_cache_v2` (a V3-mode-gated field this function
     /// never touches). `flat_validate_expected_decision_v1` is reused
@@ -1098,15 +1128,38 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
         buffers: &mut FlatActionDecisionSliceBuffersV2<'_>,
     ) -> Result<FlatActionDecisionSliceV3, FlatActionDecisionSliceErrorV1> {
+        self.encode_flat_action_slice_v4(expected, buffers, false)
+    }
+
+    fn encode_flat_action_slice_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        buffers: &mut FlatActionDecisionSliceBuffersV2<'_>,
+        use_live_order: bool,
+    ) -> Result<FlatActionDecisionSliceV3, FlatActionDecisionSliceErrorV1> {
         if self.pauper_london_pending_v1() {
             // The FlatV7 admission of a London pregame decision.
             return self.encode_london_flat_action_slice_v7(expected, buffers);
         }
-        let current = self
+        let live = self
             .current
             .as_ref()
             .ok_or(FlatActionDecisionSliceErrorV1::NoCurrentDecision)?;
-        flat_validate_expected_decision_v1(self, current, expected)?;
+        flat_validate_expected_decision_v1(self, live, expected)?;
+        // Outside the V9 scope a CubeV1 decision whose live candidates are
+        // exactly what B5 stores is read with the candidates base stored
+        // (design v8 B3): B5 may store the V9-compatible order, which the
+        // frozen comparison below would otherwise refuse earlier and
+        // differently than base did. Any other live list is read as it is,
+        // so the comparison checks the live rows execution selects. Staged
+        // trigger-order rows have no engine-surfaced raw list and keep their
+        // own.
+        let frozen = (self.is_cube_v1()
+            && !crate::flat_policy_v6::in_v9_scope_v1()
+            && !self.validate_trigger_order_next_origin_v1(live)?)
+        .then(|| super::flat_action_v3::frozen_prepared_current_v1(self, live))
+        .flatten();
+        let current = frozen.as_ref().unwrap_or(live);
         let extension = observation_extensions_v4(self, current.actor)
             .inspect_err(|_error| {
                 #[cfg(test)]
@@ -1116,6 +1169,10 @@ impl FastActorSessionV1 {
         if !self.validate_trigger_order_next_origin_v1(current)? {
             validate_origin_decision_against_reordered_candidates_v4(self, current, &extension)?;
         }
+        // The frozen preparation is only selected after proving B5 stored
+        // these live candidates. Human submission calls step with a live
+        // index, so bind the live rows after the same origin validation.
+        let current = if use_live_order { live } else { current };
         let actor: PlayerSeatV1 = current.actor.into();
         let mut actions_out: Vec<FlatActionCoreV1> = Vec::with_capacity(current.candidates.len());
         let mut unindexed_refs: Vec<FlatUnindexedActionRefV2> = Vec::new();
@@ -1141,15 +1198,50 @@ impl FastActorSessionV1 {
                                 associated_order: u16,
                                 reference: &CardStableRefV1|
              -> Result<(), FlatActionDecisionSliceErrorV1> {
-                let position = u32::from(order_index);
-                let (object, position_sensitive) = flat_visible_action_object_extension_aware_v4(
-                    &self.state,
-                    current.actor,
-                    position,
-                    role,
-                    reference,
-                    &extension,
-                )?;
+                let mut position = u32::from(order_index);
+                let stack_target =
+                    crate::flat_policy_v6::stack_targets_v1::stack_target_record_index_v1(
+                        role, &semantic,
+                    );
+                let (object, position_sensitive) = if let Some(stack_index) = stack_target {
+                    // FlatV9 stack-item target (design v8 B17): a nonspell
+                    // entry resolves through its own Stack-context record,
+                    // and the de-duplication is keyed by the targeted index,
+                    // so two entries from one source do not collide.
+                    let (ordinal, record) = extension
+                        .historical_public_sources
+                        .iter()
+                        .enumerate()
+                        .find(|(_, row)| {
+                            row.context
+                                == crate::policy_observation_v6::HistoricalSourceContextV6::Stack {
+                                    stack_index,
+                                }
+                        })
+                        .ok_or(FlatActionDecisionSliceErrorV1::InvalidActionReference)?;
+                    if record.source != *reference {
+                        return Err(FlatActionDecisionSliceErrorV1::InvalidActionReference);
+                    }
+                    position = stack_index;
+                    (
+                        extension_object_v4(
+                            reference,
+                            current.actor,
+                            FlatActionObjectGroupV1::HistoricalPublicSource,
+                            ordinal,
+                        )?,
+                        true,
+                    )
+                } else {
+                    flat_visible_action_object_extension_aware_v4(
+                        &self.state,
+                        current.actor,
+                        position,
+                        role,
+                        reference,
+                        &extension,
+                    )?
+                };
                 if let Some(previous) = resolved_objects.iter().find(|candidate| {
                     candidate.arena_id == reference.arena_id
                         && candidate.reference == *reference
@@ -1302,7 +1394,10 @@ impl FastActorSessionV1 {
         // FlatV9 (`flat_policy_v6.rs`): only inside its relaxed scope, which
         // clears the attack count itself.
         if crate::flat_policy_v6::relaxed_v1() {
-            crate::flat_policy_v6::sanitize_observation_v1(&mut observation);
+            crate::flat_policy_v6::sanitize_observation_for_encode_v1(
+                &self.state,
+                &mut observation,
+            );
         } else {
             attack_count_v1::omit_unread_attack_count_v1(&mut observation)?;
         }
@@ -1342,7 +1437,23 @@ impl FastActorSessionV1 {
                 current.substep_count,
             )
         };
-        observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)
+        let observation =
+            observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
+        // FlatV9's copy entry (C/R addendum v3 B38): an admitted checkpoint's
+        // menu must be exactly the decision recomputed from its choice, for
+        // its chooser; anything else refuses as base refused the checkpoint.
+        if self.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1() {
+            if let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(&self.state) {
+                if !crate::flat_policy_v6::copy_entry_binds_v1(
+                    &authority,
+                    &current.origin_decision,
+                    current.actor,
+                ) {
+                    return Err(FlatActionDecisionSliceErrorV1::CorruptCurrentBinding);
+                }
+            }
+        }
+        Ok(observation)
     }
 
     /// Recording-only diagnosis (mtg-kernel#380): the first check of the V4
@@ -3119,6 +3230,101 @@ mod tests {
 
         #[cfg(feature = "eternal-fixtures")]
         #[test]
+        fn cube_combat_damage_ranges_tensorize_and_bind_each_half_for_both_seats() {
+            use crate::state::Step;
+
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let mut state = ready_state_for(actor);
+                state.step = Step::DeclareBlockers;
+                crate::combat_damage_v1::enable_foundations_combat_v1(&mut state).unwrap();
+                let source = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+                let blockers = [
+                    put(
+                        &mut state,
+                        actor.opponent(),
+                        "Myr Enforcer",
+                        Zone::Battlefield,
+                    ),
+                    put(
+                        &mut state,
+                        actor.opponent(),
+                        "Myr Enforcer",
+                        Zone::Battlefield,
+                    ),
+                ];
+                let combat = &mut state.engine.combat;
+                combat.attackers_declared = true;
+                combat.blockers_declared = true;
+                combat.attackers.push(source);
+                combat.blocked_by.push((source, blockers.to_vec()));
+                for _ in 0..2 {
+                    assert!(matches!(
+                        crate::engine::advance_until_decision(&mut state),
+                        Decision::CastSpellOrPass { .. }
+                    ));
+                    crate::engine::step(&mut state, Action::Pass).unwrap();
+                }
+                assert!(matches!(
+                    crate::engine::advance_until_decision(&mut state),
+                    Decision::ChooseCombatDamageRange {
+                        minimum: 0,
+                        maximum: 4,
+                        split_at: 2,
+                        recipient: Target::Object(blocker),
+                        ..
+                    } if blocker == blockers[0]
+                ));
+                let frozen = FastActorSessionV1::from_v3_fixture_state(state.clone());
+                assert!(matches!(
+                    v3_slice(&frozen),
+                    Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                ));
+                assert!(matches!(
+                    try_encoded_v4(&frozen),
+                    Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
+                ));
+
+                for (index, upper_half) in [false, true].into_iter().enumerate() {
+                    let mut cube = FastActorSessionV1::from_cube_v1_fixture_state(state.clone());
+                    let (slice, actions, _, _) = v3_slice(&cube).unwrap();
+                    assert_eq!(actions.len(), 2);
+                    for (row, flags) in actions.iter().zip([0, FLAT_ACTION_FLAG_VALUE_V1]) {
+                        assert_eq!(row.kind, FlatActionKindV1::ChooseEffectBoolean);
+                        assert_eq!((row.minimum, row.maximum, row.number), (0, 4, 2));
+                        assert_eq!((row.target_kind, row.ref_len, row.flags), (2, 2, flags));
+                    }
+                    let tensors = v7_tensors(&cube).unwrap();
+                    assert_eq!(tensors.action_ref_action_indices, [0, 0, 1, 1]);
+                    assert_ne!(
+                        tensors.action_features[..195],
+                        tensors.action_features[195..]
+                    );
+                    assert!(matches!(
+                        v7_tensors_edited(&cube, |actions| actions[0].number = 4),
+                        Err(crate::native_flat_tensorizer_v2::NativeFlatTensorErrorV2::InvalidActionRange)
+                    ));
+                    let mut wrong = cube.current.clone().unwrap();
+                    wrong.candidates.swap(0, 1);
+                    assert_eq!(
+                        flat_validate_origin_decision_for_contract_v1(&cube, &wrong),
+                        Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)
+                    );
+                    cube.consume_current_flat_action_slice_v3(slice.binding, index as u32)
+                        .unwrap();
+                    let narrowed = cube.current.as_ref().unwrap();
+                    let expected_range = if upper_half { (3, 4) } else { (0, 2) };
+                    assert!(matches!(
+                        narrowed.origin_decision,
+                        PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                            Decision::ChooseCombatDamageRange { minimum, maximum, .. },
+                        )) if (minimum, maximum) == expected_range
+                    ));
+                }
+            }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
         fn cube_attack_target_rows_encode_and_apply_through_binding_for_both_seats() {
             for actor in [PlayerId::P0, PlayerId::P1] {
                 let (state, attackers, walker) = attack_target_state(actor);
@@ -3132,6 +3338,29 @@ mod tests {
                 let (first_slice, walker_index) =
                     assert_attack_target_rows(&cube, actor, first, walker, Target::Object(walker));
                 assert_full_v4_scoring(&cube);
+                let tensors = v7_tensors(&cube).unwrap();
+                assert_eq!(tensors.action_ref_action_indices, [0, 1, 1]);
+                let attacker_token =
+                    i64::from(flat_card_token_v2(cube.state.objects.get(first).card_def));
+                let walker_token =
+                    i64::from(flat_card_token_v2(cube.state.objects.get(walker).card_def));
+                assert_eq!(
+                    tensors.action_ref_card_ids,
+                    [attacker_token, attacker_token, walker_token]
+                );
+                for (row, role) in tensors.action_ref_features.chunks_exact(25).zip([3, 3, 5]) {
+                    assert_eq!(row[..10].iter().position(|&value| value == 1.0), Some(role));
+                }
+                for edit in [
+                    (|row: &mut FlatScorerActionCoreV2| row.remaining = 2)
+                        as fn(&mut FlatScorerActionCoreV2),
+                    |row| row.target_player = 1,
+                ] {
+                    assert!(matches!(
+                        v7_tensors_edited(&cube, |actions| edit(&mut actions[0])),
+                        Err(crate::native_flat_tensorizer_v2::NativeFlatTensorErrorV2::InvalidActionRange)
+                    ));
+                }
                 cube.consume_current_flat_action_slice_v3(first_slice.binding, walker_index)
                     .unwrap();
 

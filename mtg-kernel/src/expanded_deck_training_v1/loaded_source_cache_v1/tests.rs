@@ -271,7 +271,9 @@ fn handed_out_duplicates_do_not_share_state_with_the_cache() {
     let (resumed, _) = write_checkpoint(&root, &source);
     let reference = initialize(&resumed).unwrap();
     let (mut policy, _) = initialize(&resumed).unwrap();
-    CollectionSamplerV1::UnclampedSoftmaxF64IcdfU53V1.apply_to_learner_v1(&mut policy);
+    CollectionSamplerV1::UnclampedSoftmaxF64IcdfU53V1
+        .apply_to_learner_v1(&mut policy)
+        .unwrap();
     assert!(
         policy.duplicate_loaded_v1().is_err(),
         "a policy with a collection sampler is no longer in its loaded state"
@@ -997,6 +999,30 @@ fn fresh_flat_v9_portable_genesis_restores_with_zero_adam_state() {
     assert_eq!(hex(&state.state_sha256_v1().unwrap()), saved.state_sha256);
     let snapshot = state.snapshot_v1().unwrap();
     assert_eq!(snapshot.parameters.len(), 37);
+    let state_weight = snapshot
+        .parameters
+        .iter()
+        .find(|tensor| tensor.name == "state_encoder.0.weight")
+        .unwrap();
+    let state_width = crate::native_flat_tensorizer_v9::V9_STATE_FEATURE_DIM_V1;
+    let v8_width = crate::native_flat_tensorizer_v2::NATIVE_FLAT_STATE_FEATURE_DIM_V2;
+    for row in state_weight.values.chunks_exact(state_weight.shape[1]) {
+        assert!(row[v8_width..state_width]
+            .iter()
+            .all(|value| value.to_bits() == 0));
+    }
+    let object_weight = snapshot
+        .parameters
+        .iter()
+        .find(|tensor| tensor.name == "object_encoder.0.weight")
+        .unwrap();
+    let object_width = crate::native_flat_tensorizer_v9::V9_OBJECT_FEATURE_DIM_V1;
+    let v8_object_width = crate::native_flat_tensorizer_v2::NATIVE_FLAT_OBJECT_FEATURE_DIM_V2;
+    for row in object_weight.values.chunks_exact(object_weight.shape[1]) {
+        assert!(row[v8_object_width..object_width]
+            .iter()
+            .all(|value| value.to_bits() == 0));
+    }
     assert_eq!(snapshot.adam_step, 0);
     for tensor in snapshot
         .first_moments

@@ -555,6 +555,18 @@ pub struct NativeExpandedTrainingRunV1 {
         deserialize_with = "crate::expanded_deck_training_v1::card_semantics_e1::deserialize_present_v1"
     )]
     pub card_semantics: Option<crate::expanded_deck_training_v1::CardSemanticsConfigV1>,
+    // Trailing on purpose, after card_semantics: a positional config from
+    // before this option still decodes.
+    /// Archive-light (`trajectory_archive_v1`): which committed trajectory
+    /// files the run keeps. Absent means `full`, which is never serialized,
+    /// so every existing config keeps its wire bytes, its run identity and
+    /// its receipts. It changes no training byte, only which trajectory files
+    /// stay on disk after their iteration commits.
+    #[serde(
+        default,
+        skip_serializing_if = "trajectory_archive_v1::TrajectoryArchiveV1::is_default_full"
+    )]
+    pub trajectory_archive: trajectory_archive_v1::TrajectoryArchiveV1,
 }
 
 fn is_zero_non_natural_fraction(value: &f32) -> bool {
@@ -638,6 +650,12 @@ impl NativeExpandedTrainingRunV1 {
 
     fn validate_with_projection_v1(&self) -> Result<Option<CardSemanticsV1>, String> {
         let mut projection = None;
+        // Uniform chairs are measurement-only (Cube M2 T9 `bytes-v1`, T13):
+        // they collect through collect_parallel and never train.
+        check(
+            !self.collection_sampler.is_encoder_checked_uniform_v1(),
+            "the encoder-checked uniform selector is measurement-only; a training run refuses it",
+        )?;
         crate::expanded_deck_training_v1::validate_card_semantics_run_v1(
             self.card_semantics.as_ref(),
             &self.initial_source,
@@ -751,6 +769,7 @@ impl NativeExpandedTrainingRunV1 {
                 "portable training math requires the CPU update without the recovery loss, line (b) or E",
             )?;
         }
+        self.trajectory_archive.validate_v1(self)?;
         crate::expanded_deck_training_v1::validate_collection_workers_v1(self.collection_workers)?;
         crate::expanded_deck_training_v1::validate_preparation_workers_v1(
             self.preparation_workers,
@@ -1961,6 +1980,43 @@ fn collection_command(
     }
 }
 
+/// The run plan (run.json) the writer publishes for `config` under the
+/// running build: the config, the build and driver pins, the feature identity
+/// and the plan's execution records, and for a non-default archive its
+/// options and the running executable's SHA-256. `converted` is a converted
+/// (no-state-digest) start's loaded identity and contract record, whose
+/// feature identity and contract the plan records. Writer recovery requires a
+/// saved plan to equal it whole on resume, and so do the archive audits
+/// (`trajectory_archive_v1`), from the start they load.
+fn run_plan_v1(
+    config: &NativeExpandedTrainingRunV1,
+    converted: Option<(&ExpandedInferenceIdentityV1, &Value)>,
+) -> Result<Value, String> {
+    let mut manifest = json!({"schema":SCHEMA, "config":config,
+        "git_commit":env!("MTG_KERNEL_BUILD_GIT_HEAD"),
+        "tracked_tree_sha256":env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256"),
+        "feature_contract_digest":FEATURE_CONTRACT_DIGEST_V3,
+        "feature_encoding_digest":FEATURE_ENCODING_DIGEST_V3,
+        "device":"cpu", "gpu_ordinal":null,
+        "implementation_sha256":digest(include_bytes!("native_expanded_training_run_v1.rs"))});
+    if let Some((identity, record)) = converted {
+        manifest["feature_contract_digest"] = json!(identity.model.feature_contract_digest);
+        manifest["feature_encoding_digest"] = json!(identity.model.feature_encoding_digest);
+        manifest["input_contract"] = record.clone();
+    }
+    // A FlatV7 or FlatV8 run records its declared identity, which its source
+    // loader enforces; every other unconverted run keeps its plan bytes.
+    if let Some((contract, encoding)) = flat_identity_declared_v1(&config.initial_source) {
+        manifest["feature_contract_digest"] = json!(contract);
+        manifest["feature_encoding_digest"] = json!(encoding);
+    }
+    config.update_backend.record_run_execution_v1(&mut manifest);
+    record_loss_selection_execution(config, &mut manifest);
+    record_collection_execution(config, &mut manifest);
+    record_trajectory_archive_v1(config, &mut manifest)?;
+    Ok(manifest)
+}
+
 /// Writes `loss_selection` into `document` next to `update_backend`,
 /// exactly when it is not the default v3 identity, so a manifest or result
 /// for a legacy config gains no new key, and a gae_advantage_value/v1 run's
@@ -1970,6 +2026,24 @@ fn record_loss_selection_execution(config: &NativeExpandedTrainingRunV1, documen
     if !config.loss_selection.is_terminal_reinforce_value_v3() {
         document["loss_selection"] = json!(config.loss_selection);
     }
+}
+
+/// Writes the trajectory archive options and the running executable's
+/// SHA-256 into the run plan `manifest` exactly when the archive is not the
+/// default full archive, so a legacy config's plan gains no new key. The
+/// executable pin makes one executable run every iteration of such a run (a
+/// resume under another is refused), and regeneration requires it
+/// (`trajectory_archive_v1`).
+fn record_trajectory_archive_v1(
+    config: &NativeExpandedTrainingRunV1,
+    manifest: &mut Value,
+) -> Result<(), String> {
+    if !config.trajectory_archive.is_default_full() {
+        manifest["trajectory_archive"] = json!(config.trajectory_archive);
+        manifest["executable_sha256"] =
+            json!(trajectory_archive_v1::running_executable_sha256_v1()?);
+    }
+    Ok(())
 }
 
 fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &mut Value) {
@@ -1991,6 +2065,59 @@ fn record_collection_execution(config: &NativeExpandedTrainingRunV1, document: &
     }
     if config.max_trajectory_batch_mebibytes != DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES {
         document["max_trajectory_batch_mebibytes"] = json!(config.max_trajectory_batch_mebibytes);
+    }
+}
+
+/// The run result for the committed iteration receipts `receipts`, which
+/// the writer publishes as completion.json once every planned iteration has
+/// committed: the receipt pins in order, the final source and identity, the
+/// plan's execution records, the claims (no playing-strength claim) and the
+/// engine that wrote it, and for a non-default archive its options, chain
+/// genesis, chain head `chain_head` and retained iterations. Writer recovery
+/// rebuilds it from the committed receipts and compares all of it with the
+/// saved completion, the engine aside (`adopt_saved_completion_engine_v1`),
+/// and so do the archive audits (`trajectory_archive_v1`).
+fn run_completion_v1(
+    config: &NativeExpandedTrainingRunV1,
+    receipts: &[PinnedFileV1],
+    source: &ExpandedModelSourceV1,
+    actual_identity: Value,
+    engine: Value,
+    chain_head: Option<&str>,
+    retained_iterations: &[usize],
+) -> Value {
+    let archive = &config.trajectory_archive;
+    let mut result = json!({"schema":SCHEMA,
+        "complete":receipts.len() == config.iterations.len(),
+        "completed_iterations":receipts.len(),"planned_iterations":config.iterations.len(),
+        "iterations":receipts,"source":source,"actual_identity":actual_identity,
+        "device":"cpu","gpu_ordinal":null,
+        "loss_identity":config.loss_selection.loss_identity_v1(),"strength_claim":false,
+        "engine":engine});
+    config.update_backend.record_run_execution_v1(&mut result);
+    record_loss_selection_execution(config, &mut result);
+    record_collection_execution(config, &mut result);
+    if let Some(head) = chain_head {
+        result["trajectory_archive"] = json!({"options":archive,
+            "chain_genesis":trajectory_archive_v1::chain_genesis_v1(archive.previous_iteration_v1()),
+            "chain":head,"retained_iterations":retained_iterations});
+    }
+    result
+}
+
+/// Makes a rebuilt run result name the engine its saved completion names (or
+/// none, as the saved one), before the two are compared. The completion
+/// names the engine that wrote it, outside every digest. run.json binds the
+/// commit and tracked tree, not the clean status, so a rerun by another build
+/// of the same plan keeps the saved engine rather than refusing on it.
+fn adopt_saved_completion_engine_v1(saved: &Value, result: &mut Value) {
+    match saved.get("engine") {
+        Some(recorded) => result["engine"] = recorded.clone(),
+        None => {
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("engine");
+            }
+        }
     }
 }
 
@@ -2065,6 +2192,42 @@ struct ConvertedInitialV1 {
     record: Value,
     contract_digest: String,
     carried: Option<CarriedLearnerV1>,
+}
+
+/// A run's start: its loaded identity, a converted source's contract digest
+/// and the carried learner.
+type RunStartV1 = (
+    ExpandedInferenceIdentityV1,
+    Option<String>,
+    Option<CarriedLearnerV1>,
+);
+
+/// Loads the run's start from its converted initial source when it has one
+/// (loaded before the plan), and from its ordinary initial source otherwise.
+fn load_run_start_v1(
+    config: &NativeExpandedTrainingRunV1,
+    converted_initial: Option<ConvertedInitialV1>,
+    want_initial_carried: bool,
+    projection: &mut Option<CardSemanticsV1>,
+) -> Result<RunStartV1, String> {
+    Ok(match converted_initial {
+        Some(initial) => (
+            initial.identity,
+            Some(initial.contract_digest),
+            initial.carried,
+        ),
+        None => {
+            let loaded = scoped_v1(LoadRoleV1::RunInitial, || {
+                load_initial_for_run_v1(
+                    &config.initial_source,
+                    config.training_math,
+                    want_initial_carried,
+                    projection,
+                )
+            })?;
+            (loaded.identity, None, loaded.carried)
+        }
+    })
 }
 
 /// Never inlined: the loaded policy stays out of the driver's frame. Run
@@ -2195,6 +2358,22 @@ pub fn run_native_expanded_training_v1(
     run_native_expanded_training_noting_v1(config, max_new_iterations, &mut std::io::stderr())
 }
 
+/// [`run_native_expanded_training_v1`] observed by an opt-in
+/// [`interval_clock_v1::IntervalClockV1`]. The run, its stdout and every
+/// artifact are those of the unobserved run; the clock only reads time.
+pub fn run_native_expanded_training_timed_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    clock: &mut interval_clock_v1::IntervalClockV1,
+) -> Result<Value, String> {
+    run_native_expanded_training_observed_v1(
+        config,
+        max_new_iterations,
+        &mut std::io::stderr(),
+        Some(clock),
+    )
+}
+
 /// [`run_native_expanded_training_v1`] with its operator notes written to
 /// `notes`, one whole line per write, so tests can read exactly what the run
 /// prints. A note that cannot be written never stops the run.
@@ -2202,6 +2381,15 @@ fn run_native_expanded_training_noting_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
     notes: &mut dyn Write,
+) -> Result<Value, String> {
+    run_native_expanded_training_observed_v1(config, max_new_iterations, notes, None)
+}
+
+fn run_native_expanded_training_observed_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    notes: &mut dyn Write,
+    mut clock: Option<&mut interval_clock_v1::IntervalClockV1>,
 ) -> Result<Value, String> {
     let mut projection = config.validate_with_projection_v1()?;
     config.update_backend.require_compiled_v1()?;
@@ -2235,8 +2423,12 @@ fn run_native_expanded_training_noting_v1(
         .truncate(false)
         .open(root.join("run.lock"))
         .map_err(err)?;
-    lock.try_lock()
-        .map_err(|e| format!("run already has an active writer or cannot lock: {e}"))?;
+    lock.try_lock().map_err(|e| {
+        format!("run already has an active writer or archive reader, or cannot lock: {e}")
+    })?;
+    // A light archive prunes only where its receipts' directory entries can
+    // be made durable first (`trajectory_archive_v1`).
+    config.trajectory_archive.admit_v1(root)?;
     // Every completion record names the engine that wrote it, outside every
     // digest (`engine_identity_v1`). A start checkpoint written by another
     // engine, or by one that recorded none, is reported on stderr (stdout
@@ -2256,60 +2448,76 @@ fn run_native_expanded_training_noting_v1(
     let input_contract = converted_initial
         .as_ref()
         .map(|initial| initial.record.clone());
-    let mut manifest = json!({"schema":SCHEMA, "config":config,
-        "git_commit":env!("MTG_KERNEL_BUILD_GIT_HEAD"),
-        "tracked_tree_sha256":env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256"),
-        "feature_contract_digest":FEATURE_CONTRACT_DIGEST_V3,
-        "feature_encoding_digest":FEATURE_ENCODING_DIGEST_V3,
-        "device":"cpu", "gpu_ordinal":null,
-        "implementation_sha256":digest(include_bytes!("native_expanded_training_run_v1.rs"))});
-    if let Some(initial) = &converted_initial {
-        manifest["feature_contract_digest"] = json!(initial.identity.model.feature_contract_digest);
-        manifest["feature_encoding_digest"] = json!(initial.identity.model.feature_encoding_digest);
-        manifest["input_contract"] = initial.record.clone();
-    }
-    // A FlatV7 or FlatV8 run records its declared identity, which its source
-    // loader enforces; every other unconverted run keeps its plan bytes.
-    if let Some((contract, encoding)) = flat_identity_declared_v1(&config.initial_source) {
-        manifest["feature_contract_digest"] = json!(contract);
-        manifest["feature_encoding_digest"] = json!(encoding);
-    }
-    config.update_backend.record_run_execution_v1(&mut manifest);
-    record_loss_selection_execution(config, &mut manifest);
-    record_collection_execution(config, &mut manifest);
+    let manifest = run_plan_v1(
+        config,
+        converted_initial
+            .as_ref()
+            .map(|initial| (&initial.identity, &initial.record)),
+    )?;
     let manifest_path = root.join("run.json");
-    if manifest_path.exists() {
+    let fresh_output = !manifest_path.exists();
+    if !fresh_output {
+        let saved = read_json(&manifest_path, SMALL_CAP)?;
+        // The archive mode never switches in place (`trajectory_archive_v1`).
         check(
-            read_json(&manifest_path, SMALL_CAP)? == manifest,
-            "resume plan or implementation differs",
+            saved["config"].get("trajectory_archive")
+                == manifest["config"].get("trajectory_archive"),
+            "trajectory archive options differ from the run's pinned options; the archive \
+             mode never switches in place: continue from a checkpoint in a new output directory",
         )?;
-    } else {
+        check(
+            saved.get("executable_sha256") == manifest.get("executable_sha256"),
+            "a non-default trajectory archive runs one pinned executable; resume with the \
+             executable whose SHA-256 run.json records",
+        )?;
+        check(saved == manifest, "resume plan or implementation differs")?;
+    }
+    // A non-default archive chains its updates' trajectory digests from the
+    // start, after a continued receipt is checked against the start identity.
+    // A new non-default run loads its start and checks the receipt it
+    // continues (or that a trained start names one) before its plan is
+    // published, so a refused start leaves no immutable run.json behind and a
+    // corrected retry at the same destination can start
+    // (`trajectory_archive_v1`). A default full run keeps its order.
+    let archive = &config.trajectory_archive;
+    let mut converted_initial = converted_initial;
+    let mut started = None;
+    if fresh_output && !archive.is_default_full() {
+        let start = load_run_start_v1(
+            config,
+            converted_initial.take(),
+            want_initial_carried,
+            &mut projection,
+        )?;
+        let chain = archive.start_chain_v1(root, &start.0)?;
+        started = Some((start, chain));
+    }
+    if fresh_output {
         check(
             !root.join("iterations").exists() && !root.join("completion.json").exists(),
             "run artifacts exist without their original plan",
         )?;
         publish(root, "run.json", &manifest)?;
     }
+    if let Some(clock) = clock.as_deref_mut() {
+        clock.plan_v1(fresh_output, config.iterations.len());
+    }
     let iterations_root = root.join("iterations");
     fs::create_dir_all(&iterations_root).map_err(err)?;
-    let (mut current_identity, initial_contract, mut carried) = match converted_initial {
-        Some(initial) => (
-            initial.identity,
-            Some(initial.contract_digest),
-            initial.carried,
-        ),
+    let ((mut current_identity, initial_contract, mut carried), mut chain) = match started {
+        Some(started) => started,
         None => {
-            let loaded = scoped_v1(LoadRoleV1::RunInitial, || {
-                load_initial_for_run_v1(
-                    &config.initial_source,
-                    config.training_math,
-                    want_initial_carried,
-                    &mut projection,
-                )
-            })?;
-            (loaded.identity, None, loaded.carried)
+            let start = load_run_start_v1(
+                config,
+                converted_initial,
+                want_initial_carried,
+                &mut projection,
+            )?;
+            let chain = archive.start_chain_v1(root, &start.0)?;
+            (start, chain)
         }
     };
+    let mut retained_iterations = Vec::new();
     // Validate the complete fixed roster before spending episode compute.
     for opponent in &config.opponents {
         check(
@@ -2384,18 +2592,36 @@ fn run_native_expanded_training_noting_v1(
                     && receipt["episodes_sha256"] == episode_digest,
                 "completed iteration schedule differs",
             )?;
+            archive.check_receipt_options_v1(&receipt)?;
             let collection = parse_pin(&receipt, "collection")?;
-            let trajectories = validate_collection(
-                &collection,
-                &current,
-                &episodes,
-                &current_identity,
-                config.collection_sampler,
-                config.training_math,
-                input_contract.as_ref(),
-                void_validation,
-                config.trajectory_batch_bytes_v1(),
-            )?;
+            // The update's lineage position decides its sample, and the
+            // protection list its kept files (`trajectory_archive_v1`).
+            let lineage_update = current_identity.adam_step;
+            let kept = archive.kept_slots_v1(config, index, lineage_update);
+            let trajectories = if archive.pruned_v1(&collection, &kept)? {
+                trajectory_archive_v1::validate_pruned_collection_v1(
+                    &collection,
+                    &current,
+                    &episodes,
+                    &current_identity,
+                    config.collection_sampler,
+                    config.training_math,
+                    input_contract.as_ref(),
+                    &kept,
+                )?
+            } else {
+                validate_collection(
+                    &collection,
+                    &current,
+                    &episodes,
+                    &current_identity,
+                    config.collection_sampler,
+                    config.training_math,
+                    input_contract.as_ref(),
+                    void_validation,
+                    config.trajectory_batch_bytes_v1(),
+                )?
+            };
             let update = parse_pin(&receipt, "update")?;
             let (next, after, next_projection) = validate_update(
                 &update,
@@ -2424,6 +2650,30 @@ fn run_native_expanded_training_noting_v1(
                 receipt["output_identity"] == value(&after)?,
                 "iteration checkpoint identity differs",
             )?;
+            if let Some(previous) = &chain {
+                let link = archive.check_iteration_record_v1(
+                    &receipt,
+                    previous,
+                    index,
+                    lineage_update,
+                    &current_identity.state_sha256,
+                    &trajectories,
+                )?;
+                // Finishes a prune a crash interrupted, after the receipt's
+                // directory entries are made durable; nothing otherwise.
+                archive.prune_committed_v1(
+                    root,
+                    index,
+                    &collection,
+                    &update,
+                    &trajectories,
+                    &kept,
+                )?;
+                if archive.retains_update_v1(lineage_update) {
+                    retained_iterations.push(index);
+                }
+                chain = Some(link);
+            }
             // A recovered boundary at or past the source's stop value stops
             // the run before any new work (a relaunch never passes R_i).
             if let (Some(stop), Some(usec)) = (
@@ -2450,6 +2700,9 @@ fn run_native_expanded_training_noting_v1(
             }
             receipts.push(pin(&complete_path)?);
             cache_diagnostics_v1::append_iteration_v1(index, false)?;
+            if let Some(clock) = clock.as_deref_mut() {
+                clock.completed_before_v1(index);
+            }
             continue;
         }
         if stopped_at_ledger || max_new_iterations.is_some_and(|limit| newly_completed >= limit) {
@@ -2483,6 +2736,9 @@ fn run_native_expanded_training_noting_v1(
             }
         }
         attempts.sort_by_key(|entry| entry.0);
+        if let Some(clock) = clock.as_deref_mut().filter(|_| !attempts.is_empty()) {
+            clock.prior_attempts_v1(index);
+        }
         let mut collection_pin = None;
         let mut update_pin = None;
         // Only a collection fully validated in this invocation may reuse its
@@ -2612,6 +2868,9 @@ fn run_native_expanded_training_noting_v1(
             publish(&attempt, "collect-command.json", &collect_command)?;
             if collection_pin.is_none() {
                 let started = Instant::now();
+                if let Some(clock) = clock.as_deref_mut() {
+                    clock.collect_dispatch_v1(index, started);
+                }
                 execute_collect_with_carried_v1(collect_command, carried.as_ref())?;
                 collection_execution_seconds += started.elapsed().as_secs_f64();
                 collection_pin = Some(pin(&attempt.join("collect/collection.json"))?);
@@ -2727,9 +2986,26 @@ fn run_native_expanded_training_noting_v1(
             projection.as_ref(),
         )?;
         update_validation_seconds += started.elapsed().as_secs_f64();
+        // Every committed trajectory is still on disk and verified here.
+        let lineage_update = current_identity.adam_step;
+        let archive_record = chain
+            .as_deref()
+            .map(|previous| {
+                archive.iteration_record_v1(
+                    previous,
+                    index,
+                    lineage_update,
+                    &current_identity.state_sha256,
+                    &trajectories,
+                )
+            })
+            .transpose()?;
         let mut receipt = json!({"schema":"mtg-kernel-native-expanded-iteration/v1", "iteration":index,
             "source":current,"episodes_sha256":episode_digest,"collection":collection,"update":update,
             "output_identity":after,"engine":engine});
+        if let Some(record) = &archive_record {
+            receipt["trajectory_archive"] = record.clone();
+        }
         if config.record_process_cpu {
             receipt["driver_process_cpu_seconds"] =
                 json!(crate::regret_census_v1::stage4a::process_cpu::seconds()?);
@@ -2766,7 +3042,27 @@ fn run_native_expanded_training_noting_v1(
         if take_fail_before_complete_for_test_v1(index) {
             return Err("failpoint: before complete.json".into());
         }
-        receipts.push(publish(&directory, "complete.json", &receipt)?);
+        let published = publish(&directory, "complete.json", &receipt)?;
+        if let Some(clock) = clock.as_deref_mut() {
+            clock.published_v1(index);
+        }
+        // Committed: a light archive drops an unretained update's trajectory
+        // files, except protected ones, once the receipt's directory entries
+        // are durable. A crash before or during the prune leaves files that
+        // the resume verifies and deletes.
+        if let Some(record) = archive_record {
+            #[cfg(test)]
+            if trajectory_archive_v1::take_fail_before_prune_for_test_v1(index) {
+                return Err("failpoint: before prune".into());
+            }
+            let kept = archive.kept_slots_v1(config, index, lineage_update);
+            archive.prune_committed_v1(root, index, &collection, &update, &trajectories, &kept)?;
+            if record["retained"] == true {
+                retained_iterations.push(index);
+            }
+            chain = record["chain"].as_str().map(str::to_owned);
+        }
+        receipts.push(published);
         carried = pending_carried.and_then(|pending| pending.commit_v1(&next, &after));
         projection = next_projection;
         current = next;
@@ -2799,30 +3095,20 @@ fn run_native_expanded_training_noting_v1(
         );
     }
     let complete = receipts.len() == config.iterations.len();
-    let mut result = json!({"schema":SCHEMA,"complete":complete,"completed_iterations":receipts.len(),
-        "planned_iterations":config.iterations.len(),"iterations":receipts,"source":current,
-        "actual_identity":current_identity,"device":"cpu","gpu_ordinal":null,
-        "loss_identity":config.loss_selection.loss_identity_v1(),"strength_claim":false,
-        "engine":engine});
-    config.update_backend.record_run_execution_v1(&mut result);
-    record_loss_selection_execution(config, &mut result);
-    record_collection_execution(config, &mut result);
+    let mut result = run_completion_v1(
+        config,
+        &receipts,
+        &current,
+        value(&current_identity)?,
+        engine,
+        chain.as_deref(),
+        &retained_iterations,
+    );
     let final_path = root.join("completion.json");
     if complete {
         if final_path.exists() {
             let saved = read_json(&final_path, SMALL_CAP)?;
-            // The completion names the engine that wrote it. run.json binds
-            // the commit and tracked tree, not the clean status, so a rerun by
-            // another build of the same plan keeps the saved engine rather
-            // than refusing on it.
-            match saved.get("engine") {
-                Some(recorded) => result["engine"] = recorded.clone(),
-                None => {
-                    if let Some(fields) = result.as_object_mut() {
-                        fields.remove("engine");
-                    }
-                }
-            }
+            adopt_saved_completion_engine_v1(&saved, &mut result);
             check(saved == result, "saved run completion differs")?;
         } else {
             publish(root, "completion.json", &result)?;
@@ -2875,6 +3161,10 @@ fn run_after_iteration_commit_for_test_v1(iteration: usize, has_carried: bool) {
     });
 }
 
+pub mod interval_clock_v1;
+
+pub mod trajectory_archive_v1;
+
 #[cfg(test)]
 mod fixture_bench_v1;
 
@@ -2884,6 +3174,9 @@ mod verified_pin_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod trajectory_archive_tests;
+
     /// The final state of `portable_math_run_trains_one_state_on_every_system_and_worker_count`,
     /// the same on every system. Native236 and CI39598628050 observe this CPU
     /// regression state after the CR 117.3c/117.5 caster-priority correction.
@@ -2983,6 +3276,7 @@ mod tests {
         let registered = [list("Affinity"), list("Elves")];
         NativeExpandedTrainingRunV1 {
             card_semantics: None,
+            trajectory_archive: Default::default(),
             schema: SCHEMA.into(),
             initial_source: source.clone(),
             opponents: vec![NamedExpandedOpponentV1 {
@@ -3047,6 +3341,16 @@ mod tests {
             trajectory_format: Default::default(),
             output_directory: std::env::temp_dir().join("native-expanded-validation-only"),
         }
+    }
+
+    /// Cube M2: the encoder-checked uniform selector collects only; a
+    /// training run refuses it before any work.
+    #[test]
+    fn training_runs_refuse_the_encoder_checked_uniform_selector() {
+        let mut run = schedule();
+        run.collection_sampler = CollectionSamplerV1::EncoderCheckedUniformV1;
+        let error = run.validate_v1().unwrap_err();
+        assert!(error.contains("measurement-only"), "{error}");
     }
 
     /// `schedule()` with both seats' registered and selected lists replaced
@@ -4782,6 +5086,7 @@ mod tests {
             root,
             NativeExpandedTrainingRunV1 {
                 card_semantics: None,
+                trajectory_archive: Default::default(),
                 schema: SCHEMA.into(),
                 initial_source,
                 opponents: vec![],
@@ -7036,7 +7341,12 @@ mod tests {
         let reference_directory = directory.with_file_name("uninterrupted");
         let _ = fs::remove_dir_all(&directory);
         let _ = fs::remove_dir_all(&reference_directory);
-        let (reference, publications, crashed) = with_crash_point_v1(&directory, None, || {
+        // Publications name their canonical parent (`\\?\C:\...` on Windows), so the
+        // crash plan's root is the canonical output directory; the run accepts it
+        // existing and empty, and recreates it after each case.
+        fs::create_dir_all(&directory).unwrap();
+        let crash_root = fs::canonicalize(&directory).unwrap();
+        let (reference, publications, crashed) = with_crash_point_v1(&crash_root, None, || {
             run_native_expanded_training_v1(&config, None)
         });
         let reference = reference.unwrap();
@@ -7048,6 +7358,7 @@ mod tests {
         // Each iteration publishes its two commands, two trajectories, the
         // collection, the update input, the checkpoint, the update and its
         // receipt; the run adds its plan and completion.
+        eprintln!("{publications} publications");
         assert!(publications >= 20, "{publications} publications");
         // Documents that carry timing telemetry, or the digest of one.
         let timed = [
@@ -7061,7 +7372,7 @@ mod tests {
             for point in [CrashPointV1::BeforeFinal, CrashPointV1::AfterFinal] {
                 let case = format!("publication {index} {point:?}");
                 let (crashed_run, _, crashed) =
-                    with_crash_point_v1(&directory, Some((index, point)), || {
+                    with_crash_point_v1(&crash_root, Some((index, point)), || {
                         run_native_expanded_training_v1(&config, None)
                     });
                 assert!(crashed, "{case}: never reached");
@@ -7597,5 +7908,117 @@ mod tests {
             .contains("requires"));
         assert!(!config.output_directory.join("iterations/000000").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The opt-in interval clock on the real driver: a fresh run is timed from
+    /// its first collect dispatch to the last declared publication and trains
+    /// the same states as an unobserved run; a resumed run and a run stopped
+    /// short of the endpoint report no interval.
+    #[test]
+    fn interval_clock_times_one_fresh_invocation_and_refuses_resumes_and_missing_updates() {
+        use super::interval_clock_v1::IntervalClockV1;
+        let gae = ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+            gamma: 1.0,
+            lambda: 0.9,
+            entropy_coefficient: 0.0,
+            pregame_advantage: crate::expanded_deck_training_v1::PregameAdvantageV1::default(),
+        };
+        let states = |result: &Value| {
+            (0..2)
+                .map(|i| {
+                    let update: PinnedFileV1 =
+                        serde_json::from_value(iteration_receipt_v1(result, i)["update"].clone())
+                            .unwrap();
+                    read_pin(&update).unwrap()["after_state_sha256"].clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        let reasons = |record: &Value| -> Vec<String> {
+            serde_json::from_value(record["interval"]["incomplete_reasons"].clone()).unwrap()
+        };
+        let (_plain_root, plain) =
+            real_two_iteration_config_v1("interval-clock-plain", gae, ExpandedUpdateBackendV1::Cpu);
+        let reference = run_native_expanded_training_v1(&plain, None).unwrap();
+
+        // Fresh: valid, integer, the exact last publication offset.
+        let (_timed_root, timed) =
+            real_two_iteration_config_v1("interval-clock-timed", gae, ExpandedUpdateBackendV1::Cpu);
+        let before_run = Instant::now();
+        let mut clock = IntervalClockV1::new_v1(2, before_run);
+        let result = run_native_expanded_training_timed_v1(&timed, None, &mut clock).unwrap();
+        let record = clock.finish_v1(Ok(result["complete"] == true));
+        assert_eq!(record["valid"], true, "{record}");
+        let elapsed = record["interval"]["elapsed_ns"].as_u64().unwrap();
+        assert!(elapsed > 0);
+        assert_eq!(record["interval"]["published_ns"][1], elapsed);
+        assert_eq!(record["interval"]["collect_dispatch_ns"][0], 0);
+        assert!(
+            record["interval"]["collect_dispatch_ns"][1]
+                .as_u64()
+                .unwrap()
+                > record["interval"]["published_ns"][0].as_u64().unwrap()
+        );
+        // Setup (plan, genesis load) precedes the interval and is reported apart.
+        assert!(record["outside_interval"]["setup_ns"].as_u64().unwrap() > 0);
+        assert!(record["outside_interval"]["final_ns"].is_u64());
+        assert_eq!(states(&reference), states(&result));
+        // The observer writes nothing into the run.
+        let names = |dir: &Path| {
+            let mut out: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(
+            names(&timed.output_directory),
+            names(&plain.output_directory)
+        );
+
+        // Missing update: an iteration limit stops before the endpoint.
+        let (_short_root, short) =
+            real_two_iteration_config_v1("interval-clock-short", gae, ExpandedUpdateBackendV1::Cpu);
+        let mut clock = IntervalClockV1::new_v1(2, Instant::now());
+        let result = run_native_expanded_training_timed_v1(&short, Some(1), &mut clock).unwrap();
+        assert_eq!(result["complete"], false);
+        let record = clock.finish_v1(Ok(false));
+        assert_eq!(record["valid"], false);
+        assert!(record["interval"]["elapsed_ns"].is_null());
+        assert_eq!(reasons(&record), vec!["published 1 of 2 updates"]);
+
+        // Resume after a crash before iteration 1's complete.json: the second
+        // invocation finishes the run but its interval is refused.
+        let (_resumed_root, resumed) = real_two_iteration_config_v1(
+            "interval-clock-resumed",
+            gae,
+            ExpandedUpdateBackendV1::Cpu,
+        );
+        arm_fail_before_complete_for_test_v1(1);
+        let mut clock = IntervalClockV1::new_v1(2, Instant::now());
+        let error = run_native_expanded_training_timed_v1(&resumed, None, &mut clock).unwrap_err();
+        assert_eq!(error, "failpoint: before complete.json");
+        let record = clock.finish_v1(Err(&error));
+        assert_eq!(record["valid"], false);
+        assert_eq!(
+            reasons(&record),
+            vec!["published 1 of 2 updates; update 1 was dispatched"]
+        );
+        let mut clock = IntervalClockV1::new_v1(2, Instant::now());
+        let result = run_native_expanded_training_timed_v1(&resumed, None, &mut clock).unwrap();
+        assert_eq!(result["complete"], true);
+        assert_eq!(states(&reference), states(&result));
+        let record = clock.finish_v1(Ok(true));
+        assert_eq!(record["valid"], false);
+        assert!(record["interval"]["elapsed_ns"].is_null());
+        let got = reasons(&record);
+        for want in [
+            "the output directory held a run plan before this invocation",
+            "iteration 0 was complete before this invocation",
+            "iteration 1 had an attempt from an earlier invocation",
+            "the first event is Published(1), not a collect dispatch",
+        ] {
+            assert!(got.iter().any(|reason| reason == want), "{want}: {got:?}");
+        }
     }
 }

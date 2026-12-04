@@ -252,6 +252,7 @@ fn sanitize_clears_exactly_the_flat_v9_fields() {
     let projection = &mut value["projection"];
     projection["creatures_attacked_this_turn"] = serde_json::json!(2);
     projection["poison_counters"] = serde_json::json!([1, 0]);
+    projection["ninja_emblems"] = serde_json::json!([1, 2]);
     projection["restricted_mana"] = serde_json::json!([[], []]);
     projection["public_shroud"] = serde_json::json!({"permanents": [], "players": [true, false]});
     let card = &mut projection["battlefield"][1][0];
@@ -590,6 +591,41 @@ fn flat_v9_policy_scores_and_replays_relaxed_states() {
     }
 }
 
+/// One Cube parity case: the live decision's unsanitized observation with
+/// its FlatV9 extension, its legal actions, and its FlatV9 tensors and
+/// pairing.
+#[cfg(feature = "eternal-fixtures")]
+fn cube_parity_case_v1(
+    session: &FastActorSessionV1,
+    label: &str,
+) -> (NativeFlatDecisionTensorV2, serde_json::Value) {
+    let d = decision_v1(session);
+    let (_, t, pairs) = v9_tensors_v1(session).unwrap();
+    let observation = session.flat_v9_observation_json_v1(d).unwrap();
+    let (_, semantics) = session.diagnostic_current_decision_input_v4(d).unwrap();
+    let actions: Vec<_> = semantics
+        .iter()
+        .enumerate()
+        .map(|(index, semantic)| {
+            crate::rl::make_legal_action_v5(index as u32, semantic.clone(), None).unwrap()
+        })
+        .collect();
+    let value = serde_json::json!({
+        "label": label, "observation": observation, "legal_actions": actions,
+        "tensor": {"state": t.state, "object_features": t.object_features,
+            "object_card_ids": t.object_card_ids, "object_groups": t.object_groups,
+            "object_node_ids": t.object_node_ids, "edge_features": t.edge_features,
+            "edge_source_indices": t.edge_source_indices,
+            "edge_target_indices": t.edge_target_indices,
+            "action_features": t.action_features,
+            "action_ref_features": t.action_ref_features,
+            "action_ref_card_ids": t.action_ref_card_ids,
+            "action_ref_action_indices": t.action_ref_action_indices,
+            "action_ref_node_indices": t.action_ref_node_indices,
+            "pairing_node_indices": pairs}});
+    (t, value)
+}
+
 /// FlatV9 on the Cube flat observation (M2 T3b: public shroud and the
 /// extra-turn schedule), on real states. Writes the Rust cases for the
 /// Python parity check to `MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT` when set.
@@ -598,35 +634,7 @@ fn flat_v9_policy_scores_and_replays_relaxed_states() {
 fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     use crate::engine::{self, Action, Decision};
     use crate::policy_observation_v6::tests::{advance_to_next_main_for, ready_state_for};
-    let case = |session: &FastActorSessionV1, label: &str| {
-        let d = decision_v1(session);
-        let (_, t, pairs) = v9_tensors_v1(session).unwrap();
-        let observation = session.flat_v9_observation_json_v1(d).unwrap();
-        let (_, semantics) = session.diagnostic_current_decision_input_v4(d).unwrap();
-        let actions: Vec<_> = semantics
-            .iter()
-            .enumerate()
-            .map(|(index, semantic)| {
-                serde_json::json!({"schema_version": 5, "selected_index": index,
-                    "stable_id": format!("legal-action-v5:v9-cube-{index}"),
-                    "display_text": null, "semantic": semantic})
-            })
-            .collect();
-        let value = serde_json::json!({
-            "label": label, "observation": observation, "legal_actions": actions,
-            "tensor": {"state": t.state, "object_features": t.object_features,
-                "object_card_ids": t.object_card_ids, "object_groups": t.object_groups,
-                "object_node_ids": t.object_node_ids, "edge_features": t.edge_features,
-                "edge_source_indices": t.edge_source_indices,
-                "edge_target_indices": t.edge_target_indices,
-                "action_features": t.action_features,
-                "action_ref_features": t.action_ref_features,
-                "action_ref_card_ids": t.action_ref_card_ids,
-                "action_ref_action_indices": t.action_ref_action_indices,
-                "action_ref_node_indices": t.action_ref_node_indices,
-                "pairing_node_indices": pairs}});
-        (t, value)
-    };
+    let case = cube_parity_case_v1;
     let mut cases = Vec::new();
     let s = crate::native_flat_tensorizer_v2::NATIVE_FLAT_STATE_FEATURE_DIM_V2;
 
@@ -737,6 +745,9 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     assert_eq!(t.state[s + 31], 0.0);
     cases.push(value);
 
+    live_guards::kaito_emblem_cases(|session, label| cases.push(case(session, label).1));
+    live_guards::cauldron_cases(|session, label| cases.push(case(session, label).1));
+
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT") {
         std::fs::write(
             path,
@@ -750,3 +761,11 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
         .unwrap();
     }
 }
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "flat_v9_live_guard_tests.rs"]
+mod live_guards;
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "flat_v9_action_coverage_tests.rs"]
+mod action_coverage;

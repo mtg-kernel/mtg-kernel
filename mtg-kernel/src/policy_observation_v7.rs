@@ -113,6 +113,17 @@ pub(crate) fn policy_observation_extensions_v7(
     policy_observation_extensions_v7_from_v6(state, acting_player, v6)
 }
 
+/// [`policy_observation_extensions_v7`] with a life-payment Ward accepted:
+/// the frozen rows the FlatV9 scorer compares against inside the V9 scope
+/// (design v8 B7). Outside it the frozen builder keeps refusing.
+pub(crate) fn policy_observation_extensions_v7_accepting_life_ward(
+    state: &GameState,
+    acting_player: PlayerId,
+) -> Result<PolicyObservationExtensionsV7> {
+    let v6 = crate::rl::policy_observation_extensions_v6_accepting_life_ward(state, acting_player)?;
+    policy_observation_extensions_v7_from_v6(state, acting_player, v6)
+}
+
 pub(crate) fn policy_observation_extensions_v7_for_cube_v1(
     state: &GameState,
     acting_player: PlayerId,

@@ -1,6 +1,85 @@
 {
   "additions": {
-    "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; attack count; history facts",
+    "action_coverage": {
+      "addition_order": "after every FlatV8 edge: StackTarget (S), life Ward 38 then 39 (W), legend 41 (L)",
+      "design": "FLAT-V9-ACTION-COVERAGE-DESIGN-v8.md, sha256 42fc0b441ce9864e3568d6ff3dcd447bf5512918075320f139ed8a44806d7bd1",
+      "extension": {
+        "copy_entry_choice": [
+          "step",
+          "producer_stack_index",
+          "entrant",
+          "actor",
+          "candidates",
+          "option_count",
+          "donor",
+          "meaning",
+          "colors",
+          "cards"
+        ],
+        "departed_hideaway_links": [
+          "object",
+          "exiled_by"
+        ],
+        "interposed_effect_choice": [
+          "issuer",
+          "source",
+          "option_count",
+          "evidence"
+        ],
+        "ward_life_payments": [
+          "pending",
+          "queued"
+        ]
+      },
+      "families": {
+        "C": "a physical Phyrexian Metamorph's noncast copy and option menus, bound to the checkpoint's choice; option rows carry the copied donor",
+        "I": "interposed menus keep their generic rows, proven by the marker and its issuer evidence",
+        "IR": "the inherited copy target's live controller when the raw targets agree and the chooser controls it",
+        "L": "choose_legend_permanent rows and member edges, members in public battlefield order",
+        "P": "attack target, damage range, exile-from-hand cost, single option, Doomsday selection, forced menace inclusions, staged trigger order, pending-trigger history records and face-down grants",
+        "R1": "a departed hideaway link dropped on the exact exported pair",
+        "R2/R3": "an ordinary action object carries the card its actor may see",
+        "S": "choose_target with target kind 3, StackTarget edges, captured-identity rows, rule H",
+        "W": "life Ward subroles 38 and 39 with the typed successor's layout and order"
+      },
+      "issuer_evidence": {
+        "entry_life_payment": "fee 2 or 3; n = 2 when life covers the fee, else 1; own battlefield land",
+        "miracle": "n = 2; source in own hand",
+        "mox_diamond": "n = 1 + the ordered hand lands, each in own hand",
+        "multiversal_passage_type": "n = 5",
+        "painter": "n = 5; own battlefield source without a chosen color",
+        "phantasmal_image_copy": "n = 1 + the creature permanents, P0's battlefield first, the Image excluded",
+        "superior_spider_man_copy": "n = 1 + the nontoken creature cards, P0's graveyard first",
+        "vivi_ornitier": "n = the consecutive splits of one amount between two colors"
+      },
+      "public_tie_rules": {
+        "appended_rows": "search rows, then historical record nodes in record order, then captured-identity rows at their first (targeting index, slot)",
+        "legend": "(group, the member's rank in its controller's battlefield list)",
+        "life_ward": "pending, then queued in strictly increasing stack index",
+        "search": "inside a tied class, cards the chooser knows first, by known position",
+        "stack_targets": "action rows by targeted stack index; edges by (targeting index, slot)"
+      },
+      "relaxed": [
+        "engine_context.pending_legend_rule, after validation",
+        "stack[].targets stack_item entries, after validation",
+        "object_relations exiled_by entries equal to an exported departed hideaway link",
+        "pending_spell_copy.inherited_target controller, under the live-controller conditions",
+        "known_face_down_cards, as the native per-seat grant, extended across each incarnation"
+      ],
+      "widths": "unchanged; no parameter tensor added"
+    },
+    "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; attack count; history facts; granted_abilities_v1 records",
+    "granted_abilities_v1": {
+      "action": "existing Cube activate_ability identity with host/source, donor/card and ordinal",
+      "fields": [
+        "stack_index",
+        "host",
+        "donor",
+        "printed_ability_ordinal"
+      ],
+      "order": "pending (stack_index null), then stack order",
+      "references": "captured public incarnations; hash uses card, actor-relative owner and controller, zone and live public position, never arena ids or counters"
+    },
     "object_columns": {
       "first": 98,
       "names": [
@@ -39,7 +118,7 @@
         "plotted_turns_ago/8"
       ]
     },
-    "relaxed_observation": "the FlatV8 tensors of the observation with the FlatV9 fields cleared",
+    "relaxed_observation": "the FlatV8 tensors with fields cleared after reading Ninja emblem counts and pending or stacked granted abilities from public state",
     "state_columns": {
       "first": 219,
       "names": [
@@ -93,8 +172,31 @@
         "opponent_tutor_drawn_or_removed",
         "opponent_tutor_invalidated",
         "opponent_tutor_depth/8",
-        "opponent_tutor_draws_since/8"
+        "opponent_tutor_draws_since/8",
+        "self_ninja_emblems/10",
+        "opponent_ninja_emblems/10",
+        "pending_granted_ability",
+        "stack_granted_abilities/128",
+        "granted_ability_context_hash_0",
+        "granted_ability_context_hash_1",
+        "granted_ability_context_hash_2",
+        "granted_ability_context_hash_3",
+        "granted_ability_context_hash_4",
+        "granted_ability_context_hash_5",
+        "granted_ability_context_hash_6",
+        "granted_ability_context_hash_7",
+        "granted_ability_context_hash_8",
+        "granted_ability_context_hash_9",
+        "granted_ability_context_hash_10",
+        "granted_ability_context_hash_11",
+        "granted_ability_context_hash_12",
+        "granted_ability_context_hash_13",
+        "granted_ability_context_hash_14",
+        "granted_ability_context_hash_15"
       ]
+    },
+    "transport_metadata": {
+      "projection.surface_context.engine_priority_version": "optional integer 1, excluded from tensors"
     }
   },
   "design": "collab LANES/lead/reviews/cube-briefs-20261122/m2-design-hp/M2-DESIGN.md section 2d; LANES/cube-m2-20261127/DECISIONS-1.md T6 with RULING-DECISIONS-1.md",
@@ -104,14 +206,14 @@
     "edge": 41,
     "object": 131,
     "object_groups": 20,
-    "state": 270
+    "state": 290
   },
-  "feature_contract_digest": "bb2fe40e67e069d3f355879b7a8fa0df47b6b5178861a47766d704cfd4d7fe95",
-  "feature_encoding_digest": "8092ef1468ce7717d8f63ab902eb01aa4c1f7d23da9c370da543fadcfd600c0b",
-  "feature_registry_version": "rust-observation-v12-action-v8-registry-1",
-  "feature_schema_version": "actor-relative-v12-python-1",
+  "feature_contract_digest": "e61e96ec69340ca5f39108a3e5050c78c4b8dad6b1679d7d6161047d40e52113",
+  "feature_encoding_digest": "5f4ed88cd5feea939ba5477340879d662c204a75cc02bfe239da4f7f9e2259c9",
+  "feature_registry_version": "rust-observation-v12-action-v8-registry-2",
+  "feature_schema_version": "actor-relative-v12-python-3",
   "features_source_path": "python/mtg_kernel_rl/features_v12.py",
-  "features_source_sha256": "cbe302598a08e5eebde034a8ba9595fcc44d157dd123a4de0df834a504d22d96",
+  "features_source_sha256": "c6bf5b1609da70fb714ee45843feccf89014d2d97c533777ab45525e7fe965d8",
   "legal_action_schema": 5,
   "model_contract_version": "kernel-policy-value-net-9",
   "predecessor_features_source_path": "python/mtg_kernel_rl/features_v11.py",

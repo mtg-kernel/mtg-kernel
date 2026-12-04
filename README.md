@@ -4,7 +4,13 @@
 
 This repository is an independent extraction of kernel work formerly developed inside the Mage/XMage tree. Building and running the standalone kernel does not require Java, Maven, or a parent Mage checkout; see the [extraction provenance](docs/archive/EXTRACTION_PROVENANCE.md) for the exact cutover mapping. Running the optional XMage comparison bridge requires its separate Java runtime.
 
-Agents trained here are rated on [Spellbench](https://jackmaiorino.github.io/spellbench/) ([source](https://github.com/jackmaiorino/spellbench)), a cross-engine Magic: The Gathering bot benchmark, and their recorded decisions can be explored in the [Decision Studio](https://mtg-kernel.github.io/mtg-kernel/).
+Agents trained here are rated on [Spellbench](https://jackmaiorino.github.io/spellbench/) ([source](https://github.com/jackmaiorino/spellbench)), a cross-engine Magic: The Gathering bot benchmark.
+
+## Live games
+
+On the [live homepage](https://mtg-kernel.github.io/mtg-kernel/), two copies of Basilisk 3 play a new Pauper game in the browser. The page shows the board and the bot's action probabilities as the game unfolds. The page source is in [site/](site/) and the WebAssembly engine is in [web/engine/](web/engine/).
+
+The [Decision Studio](https://mtg-kernel.github.io/mtg-kernel/studio/) retains the recorded replays and search views.
 
 ## Getting started
 

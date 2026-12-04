@@ -172,6 +172,7 @@ class AcceptTests(CubeCase):
         ]
         docs["base"]["collection_workers"] = 2
         docs["base"]["preparation_workers"] = 2
+        docs["base"]["max_prepared_tensor_mebibytes"] = 4096
         docs["base"]["card_semantics"] = {"table_path": "t.json", "table_sha256": "2" * 64}
         docs["base"]["iterations"] = [{"episodes": [{"episode": {
             "opening": "london-v1", "mulligan_modes": ["learned", "learned"],
@@ -385,6 +386,8 @@ class AcceptTests(CubeCase):
                 runtime_rules="resolution-boundary-v1")),
             ("recipe.prepared_update", lambda docs: docs["base"].update(update_backward_execution="fixed_partition_4")),
             ("recipe.prepared_update", lambda docs: docs["base"].update(preparation_workers=1)),
+            ("recipe.prepared_update", lambda docs: docs["base"].pop("max_prepared_tensor_mebibytes")),
+            ("recipe.prepared_update", lambda docs: docs["base"].update(max_prepared_tensor_mebibytes=256)),
         )
         for check, mutate in cases:
             docs = self.production_inputs()

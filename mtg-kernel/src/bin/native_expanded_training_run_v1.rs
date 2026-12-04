@@ -4,8 +4,13 @@ use mtg_kernel::expanded_deck_training_v1::{
     configure_opponent_caches_v1, portable_chain_v1, ExpandedModelSourceV1,
     OpponentCacheRunOptionsV1,
 };
+use mtg_kernel::native_expanded_training_run_v1::interval_clock_v1::{
+    publish_interval_record_v1, IntervalClockV1, T9_THROUGH_UPDATES_V1,
+};
+use mtg_kernel::native_expanded_training_run_v1::trajectory_archive_v1;
 use mtg_kernel::native_expanded_training_run_v1::{
-    run_native_expanded_training_v1, NativeExpandedTrainingRunV1,
+    run_native_expanded_training_timed_v1, run_native_expanded_training_v1,
+    NativeExpandedTrainingRunV1,
 };
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -44,6 +49,8 @@ fn main() {
 const DRIVER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn run() -> Result<(), String> {
+    // Bounds only the opt-in interval clock's setup and invocation scopes.
+    let invocation_started = std::time::Instant::now();
     match std::env::args_os()
         .nth(1)
         .as_deref()
@@ -55,6 +62,8 @@ fn run() -> Result<(), String> {
         }
         Some("--write-portable-chain") => return write_portable_chain(),
         Some("--inspect-portable-chain") => return inspect_portable_chain(),
+        Some("--verify-trajectory-archive") => return verify_trajectory_archive(),
+        Some("--regenerate-trajectories") => return regenerate_trajectories(),
         Some("--validate-config") => {
             // Only the read-only parser uses this stack.
             return std::thread::Builder::new()
@@ -73,7 +82,7 @@ fn run() -> Result<(), String> {
         "[--collection-opponent-cache-entries N] [--collection-opponent-cache-mib N] ",
         "[--gpu-exact-inference ORDINAL [--gpu-exact-latency-us N]] [--gpu-exact-learner ORDINAL] ",
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] ",
-        "[--portable-output ABS_PACKAGE_DIRECTORY]"
+        "[--portable-output ABS_PACKAGE_DIRECTORY] [--interval-clock-v1 ABS_RECORD.json]"
     );
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or(usage)?);
@@ -85,6 +94,7 @@ fn run() -> Result<(), String> {
     let mut gpu_kernels: Option<String> = None;
     let mut gpu_wait: Option<String> = None;
     let mut portable_output = None;
+    let mut interval_record: Option<PathBuf> = None;
     let number = |value: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
         value
             .ok_or(format!("missing {what}"))?
@@ -146,6 +156,23 @@ fn run() -> Result<(), String> {
                 }
                 portable_output = Some(output);
             }
+            // Opt-in T9 timing (signed M3.2): one record, published after the
+            // run, of the interval from the first collect dispatch through the
+            // durable publication of update 16. It changes nothing in the run.
+            Some("--interval-clock-v1") if interval_record.is_none() => {
+                let record = PathBuf::from(args.next().ok_or("missing interval clock record")?);
+                let parent_exists = record.parent().is_some_and(|parent| parent.is_dir());
+                if !record.is_absolute()
+                    || !parent_exists
+                    || record.try_exists().map_err(|e| e.to_string())?
+                {
+                    return Err(
+                        "interval clock record must be an unused absolute path in an existing directory"
+                            .into(),
+                    );
+                }
+                interval_record = Some(record);
+            }
             _ => return Err(format!("unknown option; {usage}")),
         }
     }
@@ -205,33 +232,66 @@ fn run() -> Result<(), String> {
             "--gpu-exact-learner {ordinal} needs a build with gpu-exact-v1"
         ));
     }
-    let result = run_native_expanded_training_v1(&config, limit);
-    #[cfg(feature = "gpu-exact-v1")]
-    if gpu_inference.is_some() || gpu_learner.is_some() {
-        // Written for failed invocations too: which backend ran is provenance.
-        match mtg_kernel::gpu_exact_v1::invocation_receipt_v1(
-            &config.output_directory,
-            result.as_ref().map_err(String::as_str),
-        ) {
-            Ok(receipt) => eprintln!("{receipt}"),
-            // A run error stays the reported failure; an otherwise complete
-            // run without its provenance receipt fails.
-            Err(error) if result.is_err() => eprintln!("gpu-exact receipt not written: {error}"),
-            Err(error) => return Err(format!("gpu-exact receipt not written: {error}")),
+    let mut interval_clock = interval_record
+        .as_ref()
+        .map(|_| IntervalClockV1::new_v1(T9_THROUGH_UPDATES_V1, invocation_started));
+    let result = match interval_clock.as_mut() {
+        Some(clock) => run_native_expanded_training_timed_v1(&config, limit, clock),
+        None => run_native_expanded_training_v1(&config, limit),
+    };
+    let run_complete = result
+        .as_ref()
+        .is_ok_and(|result| result["complete"] == true);
+    let outcome = (|| -> Result<(), String> {
+        #[cfg(feature = "gpu-exact-v1")]
+        if gpu_inference.is_some() || gpu_learner.is_some() {
+            // Written for failed invocations too: which backend ran is provenance.
+            match mtg_kernel::gpu_exact_v1::invocation_receipt_v1(
+                &config.output_directory,
+                result.as_ref().map_err(String::as_str),
+            ) {
+                Ok(receipt) => eprintln!("{receipt}"),
+                // A run error stays the reported failure; an otherwise complete
+                // run without its provenance receipt fails.
+                Err(error) if result.is_err() => {
+                    eprintln!("gpu-exact receipt not written: {error}")
+                }
+                Err(error) => return Err(format!("gpu-exact receipt not written: {error}")),
+            }
         }
+        let mut result = result?;
+        if let Some(output) = portable_output.filter(|_| result["complete"] == true) {
+            let source: ExpandedModelSourceV1 =
+                serde_json::from_value(result["source"].clone()).map_err(|e| e.to_string())?;
+            let manifest = portable_chain_v1::write_v1(&source, &output)?;
+            result["portable_chain"] = serde_json::to_value(manifest).map_err(|e| e.to_string())?;
+        }
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|e| e.to_string())?
+        );
+        Ok(())
+    })();
+    let (Some(clock), Some(path)) = (interval_clock, interval_record) else {
+        return outcome;
+    };
+    // The record is written for failed invocations too, after everything the
+    // invocation does; a run error stays the reported failure.
+    let status = outcome
+        .as_ref()
+        .map(|()| run_complete)
+        .map_err(String::as_str);
+    let mut record = clock.finish_v1(status);
+    record["config_sha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
+    record["output_directory"] =
+        serde_json::to_value(&config.output_directory).unwrap_or(serde_json::Value::Null);
+    record["engine_commit"] = env!("MTG_KERNEL_BUILD_GIT_HEAD").into();
+    record["tracked_tree_sha256"] = env!("MTG_KERNEL_BUILD_TRACKED_TREE_SHA256").into();
+    match (publish_interval_record_v1(&path, &record), outcome) {
+        (_, Err(error)) => Err(error),
+        (Err(error), Ok(())) => Err(format!("interval clock record not written: {error}")),
+        (Ok(()), Ok(())) => Ok(()),
     }
-    let mut result = result?;
-    if let Some(output) = portable_output.filter(|_| result["complete"] == true) {
-        let source: ExpandedModelSourceV1 =
-            serde_json::from_value(result["source"].clone()).map_err(|e| e.to_string())?;
-        let manifest = portable_chain_v1::write_v1(&source, &output)?;
-        result["portable_chain"] = serde_json::to_value(manifest).map_err(|e| e.to_string())?;
-    }
-    println!(
-        "{}",
-        serde_json::to_string(&result).map_err(|e| e.to_string())?
-    );
-    Ok(())
 }
 
 fn write_portable_chain() -> Result<(), String> {
@@ -283,6 +343,71 @@ fn inspect_portable_chain() -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string(&identity).map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+/// Archive-light audit (`trajectory_archive_v1`): verifies a run's stored
+/// archive under its shared run lock, with the run's pinned build (and a
+/// non-default archive's pinned executable): the contiguous receipt prefix
+/// and its completion, the trajectory chain, every pinned input, every
+/// output checkpoint, every kept trajectory file, every retry ledger, a
+/// continuation's parent receipt, and writer recovery's checks of every
+/// committed iteration (every source the run reads loads; every update's
+/// checkpoint binds its trajectories, the plan's optimizer settings and any
+/// teacher packet). It prints its record and reads only.
+fn verify_trajectory_archive() -> Result<(), String> {
+    let usage =
+        "usage: native_expanded_training_run_v1 --verify-trajectory-archive ABS_RUN_DIRECTORY";
+    let mut args = std::env::args_os().skip(2);
+    let root = PathBuf::from(args.next().ok_or(usage)?);
+    if !root.is_absolute() || args.next().is_some() {
+        return Err(usage.into());
+    }
+    let record = trajectory_archive_v1::verify_trajectory_archive_v1(&root)?;
+    println!(
+        "{}",
+        serde_json::to_string(&record).map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+/// Archive-light resolution (`trajectory_archive_v1`): regenerates committed
+/// updates FIRST..=LAST from their retained collecting checkpoints into a
+/// fresh scratch directory that resolves outside the run, with this build,
+/// which must be the run's pinned build and exact executable, and prints the
+/// record. It also requires the receipt walk and writer recovery's checks
+/// that verification runs. Any digest mismatch fails. The regenerated trajectory files stay only with
+/// `--keep-trajectories`; otherwise only regenerated files at their own
+/// scratch slots are deleted.
+fn regenerate_trajectories() -> Result<(), String> {
+    let usage = concat!(
+        "usage: native_expanded_training_run_v1 --regenerate-trajectories ",
+        "ABS_RUN_DIRECTORY FIRST LAST ABS_SCRATCH_DIRECTORY [--keep-trajectories]"
+    );
+    let mut args = std::env::args_os().skip(2);
+    let root = PathBuf::from(args.next().ok_or(usage)?);
+    let mut iteration = || {
+        args.next()
+            .and_then(|value| value.to_str().and_then(|text| text.parse::<usize>().ok()))
+            .ok_or(usage)
+    };
+    let first = iteration()?;
+    let last = iteration()?;
+    let scratch = PathBuf::from(args.next().ok_or(usage)?);
+    let keep = match args.next() {
+        None => false,
+        Some(flag) if flag == "--keep-trajectories" => true,
+        Some(_) => return Err(usage.into()),
+    };
+    if !root.is_absolute() || !scratch.is_absolute() || args.next().is_some() {
+        return Err(usage.into());
+    }
+    let record =
+        trajectory_archive_v1::regenerate_trajectories_v1(&root, first, last, &scratch, keep)?;
+    println!(
+        "{}",
+        serde_json::to_string(&record).map_err(|error| error.to_string())?
     );
     Ok(())
 }

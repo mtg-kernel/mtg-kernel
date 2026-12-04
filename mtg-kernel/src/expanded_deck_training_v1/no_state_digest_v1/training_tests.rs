@@ -1558,6 +1558,7 @@ fn run_config(
     };
     NativeExpandedTrainingRunV1 {
         card_semantics: None,
+        trajectory_archive: Default::default(),
         schema: "mtg-kernel-native-expanded-training-run/v1".into(),
         initial_source: initial_source.clone(),
         opponents: vec![],

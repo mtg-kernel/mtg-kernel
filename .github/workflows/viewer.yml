@@ -1,10 +1,10 @@
 name: Viewer
 on:
   pull_request:
-    paths: ['viewer/**', 'python/tools/viewer_*', 'python/tests/test_viewer_*', '.github/workflows/viewer.yml']
+    paths: ['viewer/**', 'site/**', 'web/**', 'python/tools/viewer_*', 'python/tests/test_viewer_*', '.github/workflows/viewer.yml']
   push:
     branches: [main]
-    paths: ['viewer/**', 'python/tools/viewer_*', '.github/workflows/viewer.yml']
+    paths: ['viewer/**', 'site/**', 'web/**', 'python/tools/viewer_*', '.github/workflows/viewer.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,13 +23,17 @@ jobs:
       - run: npm install --global npm@11.18.0
       - run: npm ci
         working-directory: viewer
-      - run: npm test && npm run build
+      - run: npm test
         working-directory: viewer
       - run: python3 -m unittest discover -s python/tests -p 'test_viewer_*.py'
       - run: npx playwright install --with-deps chromium
         working-directory: viewer
       - run: npm run test:browser
         working-directory: viewer
+      - name: Assemble and verify Pages site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 web/engine/assemble_pages.py --out "$RUNNER_TEMP/live-pages"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -56,18 +60,13 @@ jobs:
       - run: npm install --global npm@11.18.0
       - run: npm ci
         working-directory: viewer
-      - name: Materialize verified public demo pack
+      - name: Assemble and verify Pages site
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          tag=$(python3 -c "import json; print(json.load(open('viewer/demo-release.json'))['tag'])")
-          gh release download "$tag" --pattern 'viewer-demo.zip' --dir /tmp/viewer-demo
-          python3 python/tools/viewer_demo_pack_v1.py unpack /tmp/viewer-demo/viewer-demo.zip viewer/public/demo --release viewer/demo-release.json
-      - run: npm run build
-        working-directory: viewer
+        run: python3 web/engine/assemble_pages.py --out "$RUNNER_TEMP/live-pages"
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
-          path: viewer/dist
+          path: ${{ runner.temp }}/live-pages
       - id: deploy
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

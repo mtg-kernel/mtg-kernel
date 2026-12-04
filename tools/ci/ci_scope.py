@@ -130,7 +130,7 @@ TRAINER_FILTERS = [
     # (KL gradient), the training baseline, the CUDA training bridge, the exact GPU learner, the trajectory records
     # the update consumes and the learner's model snapshot.
     "native_policy_anchor_v1::", "native_policy_baseline_state_v4::", "native_full_episode_trajectory_v",
-    "private_physical_trajectory_", "common_model_snapshot_v1::",
+    "private_physical_trajectory_", "common_model_snapshot_v1::", "encoder_checked_uniform_v1::",
     # Compiled only with the CUDA features (third shard, built with them, as the full set's host-safe CUDA step):
     # the CUDA training bridge, the exact GPU learner and the trainer's CUDA-gated tests.
     "experimental_burn_net8_packed_v1::", "gpu_exact_v1::", "expanded_deck_training_v1::public_features::",
@@ -152,7 +152,8 @@ TRAINER_SHARDS = [
 ]
 # Filters added after the timing run go to the first shard (its measured share was the larger only by 26 s).
 TRAINER_SHARDS[0] += ["native_policy_anchor_v1::", "native_policy_baseline_state_v4::",
-                      "native_full_episode_trajectory_v", "private_physical_trajectory_", "common_model_snapshot_v1::"]
+                      "native_full_episode_trajectory_v", "private_physical_trajectory_", "common_model_snapshot_v1::",
+                      "encoder_checked_uniform_v1::"]
 TRAINER_SHARDS.append(["experimental_burn_net8_packed_v1::", "gpu_exact_v1::",
                        "expanded_deck_training_v1::public_features::", "expanded_deck_training_v1::stack_features::",
                        "expanded_deck_training_v1::tests::ordinary_trainer_v4_update_rejects_fixed_partition_backward_on_cuda"])

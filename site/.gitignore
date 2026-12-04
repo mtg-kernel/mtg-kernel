@@ -1,0 +1,3 @@
+# Local WebAssembly engine build outputs (supplied separately at deploy time)
+engine/
+scripts/__pycache__/

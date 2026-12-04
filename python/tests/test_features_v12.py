@@ -98,9 +98,95 @@ class FeaturesV12Tests(unittest.TestCase):
         nonzero = [i for i, x in enumerate(new.state[S:].tolist()) if x != 0.0]
         self.assertEqual(nonzero, [37, 44])
         self.assertEqual(new.schema.object_feature_dim, 131)
-        self.assertEqual(new.schema.state_dim, 270)
+        self.assertEqual(new.schema.state_dim, 290)
         self.assertEqual(new.schema.contract_digest, v12.feature_contract_fingerprint())
         self.assertEqual(new.schema.encoding_digest, v12.encoding_contract_fingerprint())
+
+    def test_engine_priority_version_is_transport_metadata(self):
+        obs = with_extension(self.obs)
+        baseline = encode(obs)
+        surface = obs["projection"]["surface_context"]
+        surface["engine_priority_version"] = 1
+        current = encode(obs)
+        for name in (*TENSORS, "pairing_node_indices"):
+            self.assertTrue(torch.equal(getattr(current, name), getattr(baseline, name)), name)
+        self.assertEqual(surface["engine_priority_version"], 1)
+        for invalid in (None, True, 0, 2, 1.0):
+            with self.subTest(version=invalid):
+                surface["engine_priority_version"] = invalid
+                with self.assertRaisesRegex(v12.FeatureSchemaError, "engine_priority_version"):
+                    encode(obs)
+
+    def test_granted_actions_keep_the_source_and_pairing_and_add_the_donor(self):
+        obs = with_extension(self.obs)
+        host = obs["projection"]["battlefield"][0][0]["stable"]
+        donor = obs["projection"]["exile"][0]["stable"]
+        actions = legal_actions()[:1]
+        for index in range(1, 3):
+            actions.append({"schema_version": 5, "selected_index": index, "stable_id": f"legal-action-v5:{index}",
+                            "display_text": None, "semantic": {"action_kind": "activate_ability", "actor": "p0", "source": host,
+                                         "ability_index": index, "granted_ability": [donor, index - 1]}})
+        original = copy.deepcopy(actions)
+        plain = copy.deepcopy(actions)
+        for action in plain[1:]:
+            del action["semantic"]["granted_ability"]
+        raw, _ = v12.split_extension(obs)
+        old = v11.encode_decision(v12.sanitize_observation(raw), plain)
+        new = v12.encode_decision(obs, actions)
+        self.assertEqual(actions, original)
+        self.assertTrue(torch.equal(new.pairing_node_indices, old.pairing_node_indices))
+        self.assertEqual(new.action_ref_action_indices.tolist(), [1, 1, 2, 2])
+        self.assertEqual(new.action_ref_node_indices.tolist(),
+                         [node_of(obs, host["arena_id"]), node_of(obs, donor["arena_id"])] * 2)
+        self.assertEqual(new.action_features[1:, 66].tolist(), [0.0, 1.0 / 16])
+        self.assertFalse(torch.equal(new.action_features[1], old.action_features[1]))
+        for invalid in (False, 65536, -1):
+            actions[1]["semantic"]["granted_ability"] = [donor, invalid]
+            with self.assertRaisesRegex(v12.FeatureSchemaError, "u16 ordinal"):
+                v12.encode_decision(obs, actions)
+
+    def test_granted_context_records_are_verified_before_relaxation(self):
+        obs = with_extension(self.obs)
+        p = obs["projection"]
+        host = p["battlefield"][0][0]["stable"]
+        donor = p["exile"][0]["stable"]
+        p["engine_context"]["pending_activation"] = {"source": host, "granted_ability": [donor, 0]}
+        expected = {"stack_index": None, "host": host, "donor": donor, "printed_ability_ordinal": 0}
+        ext = obs["extensions"]["flat_v9"]
+        with self.assertRaisesRegex(v12.FeatureSchemaError, "differ from the public context"):
+            v12.split_extension(obs)
+        ext["granted_abilities_v1"] = [expected]
+        raw, ext = v12.split_extension(obs)
+        _, state = v12.columns(raw, ext)
+        self.assertEqual(state[53:55], [1.0, 0.0])
+        self.assertTrue(any(state[55:]))
+        relaxed = v12.sanitize_observation(raw)
+        self.assertNotIn("granted_ability", relaxed["projection"]["engine_context"]["pending_activation"])
+        self.assertEqual(raw["projection"]["engine_context"]["pending_activation"]["granted_ability"], [donor, 0])
+        expected["printed_ability_ordinal"] = False
+        with self.assertRaisesRegex(v12.FeatureSchemaError, "differ from the public context"):
+            v12.split_extension(obs)
+
+    def test_ninja_emblem_counts_are_actor_relative_and_unclamped(self):
+        for actor, expected in (("p0", [0.1, 2.3]), ("p1", [2.3, 0.1])):
+            obs = with_extension(self.obs)
+            obs["acting_player"] = actor
+            for emblems in (None, [0, 0], [1, 23]):
+                with self.subTest(actor=actor, emblems=emblems):
+                    obs["projection"]["ninja_emblems"] = emblems
+                    raw, extension = v12.split_extension(obs)
+                    _, state = v12.columns(raw, extension)
+                    want = expected if emblems == [1, 23] else [0.0, 0.0]
+                    torch.testing.assert_close(torch.tensor(state[51:53]), torch.tensor(want),
+                                               atol=0, rtol=0)
+                    self.assertNotIn("ninja_emblems", v12.sanitize_observation(raw)["projection"])
+                    self.assertEqual(raw["projection"]["ninja_emblems"], emblems)
+        for malformed in ([0], [0, 0, 0], [0, True], [-1, 0], [0, 65536], [0, 1.0], {"p0": 0, "p1": 0}):
+            with self.subTest(emblems=malformed):
+                obs = with_extension(self.obs)
+                obs["projection"]["ninja_emblems"] = malformed
+                with self.assertRaisesRegex(v12.FeatureSchemaError, "two u16 counts"):
+                    encode(obs)
 
     def test_the_extension_is_required_and_exact(self):
         with self.assertRaises(v12.FeatureSchemaError):
@@ -268,29 +354,50 @@ class RustParityTests(unittest.TestCase):
     the checked-in golden fixture follows the contract freeze."""
 
     def test_rust_cases_match_bit_for_bit(self):
-        import os
-        path = os.environ.get("MTG_KERNEL_FLAT_V9_PARITY_OUT")
-        if not path:
-            self.skipTest("MTG_KERNEL_FLAT_V9_PARITY_OUT is not set")
+        from flat_v9_exports import export_path
+
+        path = export_path("MTG_KERNEL_FLAT_V9_PARITY_OUT")
         fixture = json.loads(Path(path).read_text())
         self.assertEqual(fixture["schema"], "flat-policy-v9-parity-cases-1")
+        seats = ("p0", "p1")
+        keys = []
+        for case in fixture["cases"]:
+            observation = case["observation"]
+            actor = observation["acting_player"]
+            self.assertIn(actor, seats)
+            opponent = observation["projection"]["battlefield"][1 - seats.index(actor)]
+            # The exported card names are elided. Lotus Petal is the only
+            # artifact on the opponent's battlefield in charge_fixture_v1.
+            artifacts = [card for card in opponent if card["characteristics"]["type_flags"]["artifact"]]
+            self.assertEqual(len(artifacts), 1, f"{actor}: expected one Lotus Petal")
+            keys.append((actor, artifacts[0]["counters"].get("charge", 0)))
+        self.assertCountEqual(keys, [(seat, charge) for seat in seats for charge in (0, 3)])
         self.assert_rust_matches(fixture)
 
     def test_cube_rust_cases_match_bit_for_bit(self):
-        import os
-        path = os.environ.get("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT")
-        if not path:
-            self.skipTest("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT is not set")
+        from flat_v9_exports import export_path
+
+        path = export_path("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT")
         fixture = json.loads(Path(path).read_text())
         self.assertEqual(fixture["schema"], "flat-policy-v9-cube-parity-cases-1")
         self.assertEqual([case["label"] for case in fixture["cases"]],
-                         ["shroud-p0", "shroud-p1", "queued-copy", "extra-consecutive", "extra-other-seat"])
+                         ["shroud-p0", "shroud-p1", "queued-copy", "extra-consecutive", "extra-other-seat",
+                          "ninja-0-0-0", "ninja-0-0-1", "ninja-0-1-1", "ninja-0-0-2", "ninja-0-1-2",
+                          "ninja-1-1-0", "ninja-1-1-1", "ninja-1-0-1", "ninja-1-1-2", "ninja-1-0-2",
+                          "cauldron-menu-0", "cauldron-pending-0", "cauldron-stack-0",
+                          "cauldron-menu-1", "cauldron-pending-1", "cauldron-stack-1"])
         self.assert_rust_matches(fixture)
 
     def assert_rust_matches(self, fixture):
+        from test_features_v10 import TENSORS
+
         self.assertEqual(fixture["feature_contract_digest"], v12.feature_contract_fingerprint())
         self.assertTrue(fixture["cases"])
         for index, case in enumerate(fixture["cases"]):
+            # Every tensor and the pairing, never only the names a case
+            # supplies (round 7 pre-review, finding 3).
+            self.assertEqual(sorted(case["tensor"]), sorted((*TENSORS, "pairing_node_indices")),
+                             f"case {index}: the exported tensors")
             encoded = v12.encode_decision(case["observation"], case["legal_actions"])
             for name, expected in case["tensor"].items():
                 actual = getattr(encoded, name)

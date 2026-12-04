@@ -44,7 +44,8 @@ Stage 1 declaration (draft 3, signed text SHA-256 below): the dealer, cube list,
 fenced and 525 active nonbasic cards (M3.3, M3.4), the A1.3 deal constants with an even `pairs_per_update` in
 [4, 60] (M3.3), the M3.5 recipe on the base (`portable-math-v1`, GAE with gamma 1.0, lambda 0.9, entropy 0.0 and
 `Gae` pregame credit, learning rate 0.0001, value coefficient 0.5, `binary_v1` trajectories in `zstd1` envelopes, the
-default sampler, no teacher, search or KL recovery), the 4,096 MiB batch bound (M3.3) and the M3.6 non-natural
+default sampler, no teacher, search or KL recovery), the 4,096 MiB batch bound (M3.3), an explicit 4,096 MiB
+prepared-tensor bound (M3 Amendment 2), and the M3.6 non-natural
 fraction `max(1, floor(0.0625 N)) / N` as an f32 with N = 2 `pairs_per_update`. No requirement may fail.
 
 Identities that only Gate 1 can fix (M3.10; T6, T8 and T9 are not merged) come from the pins' `gate1` block, one
@@ -225,6 +226,7 @@ M3_POOL_COUNTS = {"fenced": 15, "active_nonbasic": 525, "basics": 5}  # M3.4 ite
 M3_CONSTANTS = {"deck_size": 40, "colours_per_seat": 2, "nonland_spells": 23, "nonbasic_lands": 3,
                 "basic_split": "even_first_colour_extra"}  # A1.3, unchanged by M3.3 item 1.2
 M3_PAIRS_PER_UPDATE = (4, 60)  # M3.3 item 2: an even pairs_per_update in [4, 60]
+M3_PREPARED_TENSOR_MEBIBYTES = 4096  # M3 Amendment 2
 M3_RECIPE = {"training_math": "portable-math-v1", "trajectory_format": "binary_v1", "record_envelope": "zstd1",
              "max_trajectory_batch_mebibytes": 4096}  # M3.5 item 1 and M3.3 item 2
 M3_RECIPE_F32 = {"learning_rate": 0.0001, "value_coefficient": 0.5}  # M3.5 item 1, compared as binary32
@@ -504,14 +506,15 @@ def cube_main(args, parser) -> int:
                         and not any(key in model for key in ("s_learner", "w_learner"))),
             requirement("recipe.episode_profile", "M3.4, M3.6 and DECISIONS-2", [M3_EPISODE_PROFILE], profiles,
                         rp.same_json(profiles, [M3_EPISODE_PROFILE])),
-            requirement("recipe.prepared_update", "M3.3 and M3.5", "parallel sequential-backward CPU update",
+            requirement("recipe.prepared_update", "M3.3, M3.5 and Amendment 2",
+                        f"parallel sequential-backward CPU update with an explicit {M3_PREPARED_TENSOR_MEBIBYTES} MiB prepared-tensor bound",
                         {key: base.get(key) for key in ("collection_workers", "preparation_workers",
                                                         "update_backward_execution", "max_prepared_tensor_mebibytes",
                                                         "opponents", "record_format")},
                         all(type(base.get(key)) is int and base[key] > 1
                             for key in ("collection_workers", "preparation_workers"))
                         and base.get("update_backward_execution", "sequential") == "sequential"
-                        and rp.same_json(base.get("max_prepared_tensor_mebibytes", 256), 256)
+                        and rp.same_json(base.get("max_prepared_tensor_mebibytes"), M3_PREPARED_TENSOR_MEBIBYTES)
                         and base.get("opponents") == []
                         and (base.get("card_semantics") is None or base.get("record_format", "auto") in ("auto", "v2"))),
         ])

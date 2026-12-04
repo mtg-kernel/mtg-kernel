@@ -9,7 +9,7 @@
 //!   public card's FlatV9 columns or zeros (`FlatV9ColumnsV1::object_row_v1`),
 //!   so the object width is 131;
 //! - the state row has `FLAT_V9_STATE_EXTRA_DIM_V1` more columns, so the
-//!   state width is 270.
+//!   state width is 290.
 //!
 //! The V9 identity is never compared against the V8, V7 or V4 one or
 //! relabeled as either.
@@ -18,7 +18,7 @@ use crate::flat_policy_v6::{
     FlatScoringDecisionViewV9, FLAT_V9_OBJECT_EXTRA_DIM_V1, FLAT_V9_STATE_EXTRA_DIM_V1,
 };
 use crate::native_flat_tensorizer_v2::{
-    object_node_to_raw_v9, NativeFlatDecisionTensorV2, NativeFlatTensorErrorV2,
+    edge_row_v9, object_node_to_raw_v9, NativeFlatDecisionTensorV2, NativeFlatTensorErrorV2,
     NATIVE_FLAT_OBJECT_FEATURE_DIM_V2, NATIVE_FLAT_STATE_FEATURE_DIM_V2,
 };
 use crate::native_flat_tensorizer_v8::NativeFlatTensorizerV8;
@@ -62,7 +62,7 @@ impl NativeFlatTensorizerV9 {
         self.v8.set_action_digest_v1(on);
     }
 
-    /// Fills `common` (131-wide object rows, 270-wide state, 196-wide action
+    /// Fills `common` (131-wide object rows, 290-wide state, 196-wide action
     /// rows) and `pairing` transactionally: on an error both keep their
     /// previous decision.
     pub(crate) fn fill(
@@ -129,9 +129,46 @@ impl NativeFlatTensorizerV9 {
             .map_err(|_| NativeFlatTensorErrorV2::AllocationFailed)?;
         state.extend_from_slice(&self.v8_tensor.state);
         state.extend_from_slice(&decision.columns.state);
+        // FlatV9 action-coverage edges (design v8 A2, B8, B12, B19), after
+        // every V8 edge, between the nodes of their raw rows. Built before
+        // any output changes, so a failure keeps the previous decision.
+        let mut edge_features = Vec::new();
+        let mut edge_sources = Vec::new();
+        let mut edge_targets = Vec::new();
+        if !decision.columns.edges.is_empty() {
+            let mut raw_to_node = vec![usize::MAX; objects.len()];
+            for (node, &raw) in node_to_raw.iter().enumerate() {
+                *raw_to_node
+                    .get_mut(raw)
+                    .ok_or(NativeFlatTensorErrorV2::OutputInvariant)? = node;
+            }
+            let node = |raw: u32| -> Result<i64, NativeFlatTensorErrorV2> {
+                let node = *raw_to_node
+                    .get(usize::try_from(raw).map_err(|_| NativeFlatTensorErrorV2::RelationShape)?)
+                    .ok_or(NativeFlatTensorErrorV2::RelationShape)?;
+                if node == usize::MAX {
+                    return Err(NativeFlatTensorErrorV2::RelationShape);
+                }
+                i64::try_from(node).map_err(|_| NativeFlatTensorErrorV2::CheckedIntegerRange)
+            };
+            for edge in &decision.columns.edges {
+                edge_features.extend_from_slice(&edge_row_v9(
+                    edge.role,
+                    edge.primary,
+                    edge.secondary,
+                    edge.associated,
+                    &edge.extra,
+                )?);
+                edge_sources.push(node(edge.source_object)?);
+                edge_targets.push(node(edge.target_object)?);
+            }
+        }
         common.clone_from(&self.v8_tensor);
         common.object_features = object_features;
         common.state = state;
+        common.edge_features.extend_from_slice(&edge_features);
+        common.edge_source_indices.extend_from_slice(&edge_sources);
+        common.edge_target_indices.extend_from_slice(&edge_targets);
         pairing.clone_from(&self.pairs);
         Ok(())
     }

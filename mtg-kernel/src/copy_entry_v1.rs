@@ -380,12 +380,6 @@ pub(crate) fn ability_publication_evidence_matches(
             let Some(live) = state.objects.try_get(publication.source.source) else {
                 return false;
             };
-            let later = history[publication.evidence_at + 1..]
-                .iter()
-                .filter(|event| {
-                    matches!(event, CommittedEvent::ZoneChange { object, .. } if *object == publication.source.source)
-                })
-                .count();
             publication.targets.is_empty()
                 && live.owner == publication.source.owner
                 && matches!(
@@ -397,13 +391,133 @@ pub(crate) fn ability_publication_evidence_matches(
                         ..
                     }) if *object == publication.source.source && *from != Zone::Battlefield
                 )
-                && live
-                    .zone_change_count
-                    .checked_sub(publication.source.zone_change_count)
-                    .is_some_and(|delta| delta as usize == later)
+                && entered_incarnation_matches(state, publication)
         }
         _ => false,
     }
+}
+
+/// Whether an Animate Dead receipt names the battlefield incarnation its
+/// evidenced entry created. Only three events name the card here: a
+/// `ZoneChange` of it, a `Draw` of it and a `SpellCast` of it.
+///
+/// - The card's first such event after the entry, if any, is a zone change
+///   from the battlefield to another zone. With none, the live card still
+///   has the receipt's incarnation (phasing keeps it).
+/// - An entry whose card's last such event before it is a `SpellCast`
+///   resolved that cast: no production path takes a finalized spell off the
+///   stack without a zone change. It comes from the stack, and the cast's
+///   published identity passes the engine's own validator
+///   (`cast_identity_v1::checked_printing`) with the receipt's owner and
+///   names the stack incarnation directly before the receipt's.
+/// - For every entry, the live incarnation minus the receipt's equals the
+///   card's zone changes, draws and finalized casts after the entry, plus one
+///   while a validated pending cast of it is announced and not finalized.
+///
+/// Aborted casts are not counted, as at the merge base (#1107).
+fn entered_incarnation_matches(state: &GameState, publication: &AbilityPublicationV1) -> bool {
+    let source = publication.source.source;
+    let generation = publication.source.zone_change_count;
+    let Some(live) = state.objects.try_get(source) else {
+        return false;
+    };
+    let history = &state.engine.event_history;
+    let Some(CommittedEvent::ZoneChange {
+        from: entered_from, ..
+    }) = history.get(publication.evidence_at)
+    else {
+        return false;
+    };
+    let names_source = |event: &CommittedEvent| match event {
+        CommittedEvent::ZoneChange { object, .. } => *object == source,
+        CommittedEvent::Draw {
+            object: Some(drawn),
+            ..
+        } => *drawn == source,
+        CommittedEvent::SpellCast { spell, .. } => *spell == source,
+        _ => false,
+    };
+    let later = history.range_v2(publication.evidence_at + 1..);
+    let departed_or_unmoved = match later.iter().find(|event| names_source(event)) {
+        None => live.zone_change_count == generation,
+        Some(first) => matches!(
+            first,
+            CommittedEvent::ZoneChange {
+                from: Zone::Battlefield,
+                to,
+                ..
+            } if *to != Zone::Battlefield
+        ),
+    };
+    let previous = history
+        .range_v2(..publication.evidence_at)
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, event)| names_source(event));
+    let cast_entry_matches = match previous {
+        Some((cast_at, CommittedEvent::SpellCast { .. })) => {
+            *entered_from == Zone::Stack
+                && finalized_cast(state, cast_at, publication.source.owner).is_some_and(|cast| {
+                    cast.stack_zone_change_count.checked_add(1) == Some(generation)
+                })
+        }
+        _ => true,
+    };
+    let counted = u32::try_from(later.iter().filter(|event| names_source(event)).count())
+        .ok()
+        .and_then(|moves| moves.checked_add(u32::from(pending_cast_of(state, source))));
+    departed_or_unmoved
+        && cast_entry_matches
+        && counted.is_some()
+        && live.zone_change_count.checked_sub(generation) == counted
+}
+
+/// Whether the engine's pending cast is a validated announced cast of
+/// `source`: it names the card, which is on the stack; the card's cast origin
+/// is unfinalized and its origin incarnation directly precedes the live one;
+/// and the pending cast's stack source contract names the card, its owner,
+/// the stack and the live incarnation, with that same cast origin.
+fn pending_cast_of(state: &GameState, source: ObjectId) -> bool {
+    let (Some(pending), Some(live)) = (
+        state.engine.pending_cast.as_ref(),
+        state.objects.try_get(source),
+    ) else {
+        return false;
+    };
+    let Some(origin) = live.v4.spell_cast_origin.as_ref() else {
+        return false;
+    };
+    let contract = &pending.source_contract;
+    pending.spell == source
+        && live.zone == Zone::Stack
+        && origin.finalized_method.is_none()
+        && origin.origin_zone_change_count.checked_add(1) == Some(live.zone_change_count)
+        && contract.source == source
+        && contract.owner == live.owner
+        && contract.zone == Zone::Stack
+        && contract.zone_change_count == live.zone_change_count
+        && contract.spell_cast_origin.as_ref() == Some(origin)
+}
+
+/// The published cast identity of the finalized cast whose `SpellCast` is at
+/// history index `cast_at`, if the engine's own validator accepts it: it
+/// directly precedes that `SpellCast` and names it, its owner is `owner`, its
+/// stack item id is nonzero and unique, its origin is not the stack and its
+/// stack incarnation directly follows its origin.
+fn finalized_cast(
+    state: &GameState,
+    cast_at: usize,
+    owner: PlayerId,
+) -> Option<&crate::cast_identity_v1::ReceiptV1> {
+    let at = cast_at.checked_sub(1)?;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) =
+        state.engine.event_history.get(at)
+    else {
+        return None;
+    };
+    crate::cast_identity_v1::checked_printing(state, at, receipt, owner).ok()?;
+    Some(receipt)
 }
 
 pub(crate) fn published_ability_index(
@@ -1315,12 +1429,20 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
 }
 
 pub(crate) fn flat_requires_successor(state: &GameState) -> bool {
-    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::{self as mage, JournalV1};
+    flat_pending_requires_successor(state) || flat_history_requires_successor(state)
+}
+
+/// The pending part of [`flat_requires_successor`]: an entry checkpoint other
+/// than Show and Tell's private hand stage.
+pub(crate) fn flat_pending_requires_successor(state: &GameState) -> bool {
     use crate::linked_aura_operation_v1::GeneralChoiceV36;
-    if state.engine.linked_aura_operation_v1.pending_meddling_mage_v1.as_ref().is_some_and(
-        |p| !matches!(&p.choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. } if choice.physical.is_none())) {
-        return true;
-    }
+    state.engine.linked_aura_operation_v1.pending_meddling_mage_v1.as_ref().is_some_and(
+        |p| !matches!(&p.choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. } if choice.physical.is_none()))
+}
+
+/// The history part of [`flat_requires_successor`].
+pub(crate) fn flat_history_requires_successor(state: &GameState) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::{self as mage, JournalV1};
     state.engine.event_history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::MeddlingMageEntryV1])
         .any(|(_, event)| matches!(event, crate::event::CommittedEvent::MeddlingMageEntryV1 { journal }
             if match journal.as_ref() {
