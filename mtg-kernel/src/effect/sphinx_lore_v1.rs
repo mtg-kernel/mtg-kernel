@@ -131,6 +131,7 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[event::CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut out = vec![];
     let mut seen = vec![];
     for e in events {
@@ -175,6 +176,7 @@ pub(crate) fn collect(
     }
     for attack in seen {
         append(state, JournalV1::Collected { attack });
+        crate::step_bound_v1::crossed_native_v1(state)?;
     }
     Ok(out)
 }

@@ -2,8 +2,6 @@
 use super::*;
 use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
-#[allow(unused_imports)] // Some deferring sites are feature-gated.
-use crate::step_bound_v1::DeferCrossingV1 as _;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PermissionInstallationV1 {
     pub index: u32,
@@ -255,7 +253,7 @@ pub(crate) fn untap(state: &mut GameState) -> Result<(), String> {
         .map(|g| g.index)
         .collect::<Vec<_>>();
     for installation in grants {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::StrongboxPermissionTurnStartedV1 {
@@ -263,7 +261,10 @@ pub(crate) fn untap(state: &mut GameState) -> Result<(), String> {
                 turn,
                 holder,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -293,7 +294,7 @@ pub(crate) fn cleanup(state: &mut GameState) -> Result<(), String> {
             holder,
             installations: ids.clone(),
         })
-        .defer_crossing_v1();
+        .map_err(BoundCrossedV1::into_native_v1)?;
     for installation in ids {
         state
             .engine
@@ -302,7 +303,7 @@ pub(crate) fn cleanup(state: &mut GameState) -> Result<(), String> {
                 installation,
                 cleanup,
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }

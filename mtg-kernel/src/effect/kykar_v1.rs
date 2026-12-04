@@ -565,6 +565,7 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[event::CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if !events
         .iter()
         .any(|e| matches!(e, event::CommittedEvent::BeginningEndStep { .. }))
@@ -634,7 +635,7 @@ pub(crate) fn collect(
                 schedule_history_index: index,
                 end_step_history_index: end,
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
         result.push(crate::trigger::PendingTrigger {
             controller: source.controller,
             source: source.source,

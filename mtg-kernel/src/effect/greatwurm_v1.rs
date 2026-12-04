@@ -242,6 +242,7 @@ impl WaveV1 {
         state: &mut GameState,
         history_start: usize,
     ) -> Result<(), crate::step_bound_v1::StopV1> {
+        crossed_v1(state)?;
         let damage_window_end =
             u64::try_from(state.engine.event_history.len()).map_err(|_| "damage window width")?;
         for (creature, observers, packets) in self.sources {
@@ -418,6 +419,7 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[event::CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut pending = vec![];
     let mut consumed = vec![];
     for e in events {
@@ -467,7 +469,7 @@ pub(crate) fn collect(
                 capture_history_index,
                 observer,
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(pending)
 }

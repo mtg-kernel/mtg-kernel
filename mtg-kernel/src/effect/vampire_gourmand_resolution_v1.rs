@@ -577,7 +577,7 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
             step: state.step,
             operation_history_indices: operation_history_indices.clone(),
         })
-        .defer_crossing_v1();
+        .map_err(BoundCrossedV1::into_native_v1)?;
     for operation_history_index in operation_history_indices {
         state
             .engine
@@ -586,7 +586,7 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
                 operation_history_index,
                 cleanup_history_index,
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }

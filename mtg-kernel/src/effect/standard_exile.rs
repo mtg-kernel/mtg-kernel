@@ -114,9 +114,9 @@ pub(super) fn hideaway(
     });
     Ok(true)
 }
-/// A refused exile transaction keeps its original world. A crossing also
-/// transfers the staged interval and any earlier terminal to that world.
-fn stage_exile_v1<T>(
+/// An unsuccessful exile transaction carries its staged work into the
+/// original world, including any crossing or earlier terminal.
+pub(super) fn stage_exile_v1<T>(
     state: &mut GameState,
     source: ObjectId,
     run: impl FnOnce(&mut GameState) -> Result<T, StopV1>,
@@ -124,7 +124,7 @@ fn stage_exile_v1<T>(
     crossed_v1(state)?;
     let mut staged = state.clone();
     let result = with_resolving_source_v1(&mut staged, source, run);
-    if let Err(StopV1::Crossed(_)) = &result {
+    if result.is_err() {
         crate::step_bound_v1::carry_staged_work_v1(state, &mut staged);
     }
     let value = result?;

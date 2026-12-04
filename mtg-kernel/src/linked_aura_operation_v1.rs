@@ -932,6 +932,7 @@ pub(crate) fn defer_departure(
     true
 }
 pub(crate) fn end_batch(state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let Some(runtime) = state.engine.linked_aura_operation_v1.runtime.as_mut() else {
         return Ok(());
     };
@@ -957,6 +958,7 @@ fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decis
                 events.clone(),
                 *legacy_normal_after,
             );
+            hook_crossed(state)?;
             if state.engine.halted.is_some() {
                 return Err("Drake combat operation halted".into());
             }
@@ -2347,6 +2349,7 @@ pub(crate) fn return_departures(
 ) -> crate::step_bound_v1::ChargeV1 {
     use crate::banishing_light_v1::NoReturnV1;
     use crate::state::Zone;
+    crate::step_bound_v1::crossed_v1(state)?;
     let mut records = Vec::new();
     state.engine.linked_exile_records.retain(|record| {
         let selected = crate::banishing_light_v1::owns_definition(record.source.card_def)
@@ -4111,14 +4114,18 @@ pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEv
         {
             continue;
         }
-        match prepare_registered_entry(
+        let prepared = prepare_registered_entry(
             state,
             change.object,
             CopyProducer::Resolution {
                 ctx: &scope.ctx,
                 item: &scope.item,
             },
-        ) {
+        );
+        if crate::step_bound_v1::work_exceeded_v1(state) {
+            return false;
+        }
+        match prepared {
             Ok(false) => return false,
             Err(_) => {
                 state.engine.halted = Some((
@@ -4715,6 +4722,7 @@ pub(crate) fn commit_mage_entry(
     object: crate::ids::ObjectId,
     entry: usize,
 ) -> Result<(), String> {
+    hook_crossed(state)?;
     let live = state.objects.get(object);
     if !mage_entry::owns_definition(live.card_def)
         || live.v4.face_down_v1.is_some()
@@ -5016,6 +5024,7 @@ pub(crate) fn commit_kinship_entry(
     entry: usize,
 ) -> Result<(), String> {
     use crate::banner_of_kinship_v1::entry::{EnteredV1, JournalV1};
+    hook_crossed(state)?;
     if !crate::banner_of_kinship_v1::entry::owns_entry_definition(
         state.objects.get(object).card_def,
     ) {
@@ -5072,6 +5081,7 @@ pub(crate) fn commit_entry_color(
     object: crate::ids::ObjectId,
     entry: usize,
 ) -> Result<(), String> {
+    hook_crossed(state)?;
     if !crate::heraldic_banner_v1::owns_definition(state.objects.get(object).card_def) {
         return Ok(());
     }

@@ -94,10 +94,17 @@ pub(super) fn finish(
             choice.player,
             ids.iter().copied(),
         );
+        crate::step_bound_v1::crossed_native_v1(state)?;
         crate::engine::commit_discarded_cards(state, &ids);
+        crate::step_bound_v1::crossed_native_v1(state)?;
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "discard draw frame");
     } else {
         for card in selected {
             crate::engine::commit_discarded_card(state, card.object);
+            crate::step_bound_v1::crossed_native_v1(state)?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "discard loop");
         }
     }
     if !selected.is_empty() {

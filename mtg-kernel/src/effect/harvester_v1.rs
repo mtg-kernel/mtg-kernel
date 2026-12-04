@@ -595,14 +595,17 @@ pub(crate) fn record_rollback(
         expected_zone_change_count: live.zone_change_count,
     };
     let reversal = state.engine.event_history.len() as u64;
-    state
+    if state
         .engine
         .event_history
         .push(event::CommittedEvent::HarvesterCastReversedV1 {
             announcement,
             restored,
         })
-        .defer_crossing_v1();
+        .is_err()
+    {
+        return;
+    }
     if restored.expected_zone != Zone::Graveyard {
         return;
     }
@@ -863,6 +866,7 @@ pub(super) fn execute(
         crate::harvester_receipts_v1::OutcomeV1::NoLegalTarget
     };
     crate::harvester_receipts_v1::record_dispatch(state, item, outcome);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let receipt_owner = state
         .harvester_commit_receipts_v1
         .then_some(item.v4.stack_item_id);
@@ -884,17 +888,19 @@ pub(super) fn execute(
             std::slice::from_ref(&proposal),
         )?;
         crate::doubling_season_v48::preflight_entry_roster(state, std::slice::from_ref(&proposal))?;
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             crate::harvester_receipts_v1::move_proposal(target, receipt_owner),
-        );
+        )
+        .map_err(BoundCrossedV1::into_native_v1)?;
         if state.engine.halted.is_some() {
             return Err("Harvester exile halted".into());
         }
         // Copy regardless of the exile's actual destination. Only this
         // completed, original ability owns the new creation batch.
         let start = state.engine.event_history.len();
-        event::propose_and_commit_batch(state, vec![proposal]);
+        event::try_propose_and_commit_batch(state, vec![proposal])
+            .map_err(BoundCrossedV1::into_native_v1)?;
         if state.engine.halted.is_some() {
             return Err("Harvester token entry halted".into());
         }
@@ -942,7 +948,7 @@ pub(super) fn execute(
             for &binding in &exiled_others {
                 validate_effect_object_binding(state, binding)?;
             }
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 exiled_others
                     .iter()
@@ -950,7 +956,8 @@ pub(super) fn execute(
                         crate::harvester_receipts_v1::move_proposal(binding.object, receipt_owner)
                     })
                     .collect(),
-            );
+            )
+            .map_err(BoundCrossedV1::into_native_v1)?;
         } else {
             super::commit_zone_change_batch(state, &exiled_others, Zone::Exile, false)?;
         }
@@ -968,7 +975,7 @@ pub(super) fn execute(
                 exiled_others,
             },
         })
-        .defer_crossing_v1();
+        .map_err(BoundCrossedV1::into_native_v1)?;
     crate::harvester_receipts_v1::record_finished(state, item, outcome);
     Ok(())
 }

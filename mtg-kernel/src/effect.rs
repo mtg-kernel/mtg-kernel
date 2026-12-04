@@ -220,6 +220,7 @@ mod nonland_sacrifice_payment_v1 {
             // This is a sacrifice, not destruction and not a target. The
             // native batch owns replacements, departure LKI and death triggers.
             crate::event::commit_sacrifice_death_group_v1(state, &[object.object]);
+            crate::step_bound_v1::crossed_native_v1(state)?;
             if state.engine.halted.is_some()
                 || state.objects.try_get(object.object).is_some_and(|live| {
                     live.zone == Zone::Battlefield
@@ -4262,7 +4263,7 @@ pub(crate) fn install_temporary_boost(
     toughness: i32,
     keywords: Keywords,
 ) {
-    if state.engine.halted.is_some() {
+    if crate::step_bound_v1::work_exceeded_v1(state) || state.engine.halted.is_some() {
         return;
     }
     let Some(object) = state.objects.try_get(binding.object) else {
@@ -9687,10 +9688,11 @@ fn apply_undercity_throne_result(
     if let Some(chosen) = chosen {
         let old_generation = chosen.expected_zone_change_count;
         let history_before = state.engine.event_history.len();
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             event::ProposedEvent::zone_change(chosen.object, Zone::Battlefield),
-        );
+        )
+        .map_err(BoundCrossedV1::into_native_v1)?;
         if state.engine.halted.is_some() {
             return Ok(());
         }
@@ -15173,10 +15175,10 @@ fn drive_resumable_in_departure_scope_v1(
                         &answered_frame,
                     )?;
                     continuation.answered_choice_guard = None;
-                    event::propose_and_commit(
+                    event::try_propose_and_commit(
                         state,
                         event::ProposedEvent::zone_change(chosen.object, Zone::Exile),
-                    );
+                    )?;
                     continuation
                         .frames
                         .push(EffectFrame::Program { op: *then, path });
@@ -15923,7 +15925,16 @@ fn drive_resumable_in_departure_scope_v1(
                                 } else {
                                     event::ProposedEvent::zone_change(binding.object, Zone::Hand)
                                 };
-                                event::propose_and_commit(&mut staged, event);
+                                let committed = event::try_propose_and_commit(&mut staged, event);
+                                if let Err(crossed) = committed {
+                                    crate::step_bound_v1::carry_staged_work_v1(state, &mut staged);
+                                    return Err(crossed.into());
+                                }
+                                #[cfg(test)]
+                                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                                    &staged,
+                                    "Bloom-Kin search follow-up",
+                                );
                                 if staged.objects.get(binding.object).zone == Zone::Hand {
                                     // spellbench-public-reveal: hand card revealed by the card rules.
                                     for observer in [PlayerId::P0, PlayerId::P1] {
@@ -16929,10 +16940,10 @@ fn drive_resumable_in_departure_scope_v1(
                     .attachment
                     .is_none()
                 {
-                    event::propose_and_commit(
+                    event::try_propose_and_commit(
                         state,
                         event::ProposedEvent::zone_change(object, Zone::Battlefield),
-                    );
+                    )?;
                     if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                         || state.engine.halted.is_some()
                     {
@@ -17552,7 +17563,9 @@ fn drive_resumable_in_departure_scope_v1(
                 let start_history_index = state.engine.event_history.len() as u64;
                 state.engine.event_history.push(event::CommittedEvent::SphinxsTutelageMillStartedV1 {
                     item: Box::new(continuation.resolving_item.clone()), library,
-                }).defer_crossing_v1();
+                })?;
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Tutelage first mill frame");
                 continuation.frames.push(EffectFrame::SphinxsTutelageMillV1 {
                     start_history_index, previous_batch: None, ordered: None,
                 });
@@ -20625,6 +20638,7 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
     source: ObjectId,
     left_zone_change_count: u32,
 ) -> crate::step_bound_v1::ChargeV1 {
+    crossed_v1(state)?;
     if crate::linked_aura_operation_v1::defer_departure(state, source, left_zone_change_count) {
         return Ok(());
     }
@@ -23391,10 +23405,12 @@ fn execute_in_departure_scope_v1(
             }
             let opponent = ctx.controller.opponent();
             let start = state.engine.event_history.len();
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 event::ProposedEvent::life_loss(opponent, i32::from(ctx.x_value)),
-            );
+            )?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Exsanguinate loss scan");
             let lost = state
                 .engine
                 .event_history
@@ -23451,8 +23467,10 @@ fn execute_in_departure_scope_v1(
             // Historical atomic behavior for catalogs without Eternal draw
             // replacements. The Eternal interpreter owns ordered continuations.
             for player in [PlayerId::P0, PlayerId::P1] {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "next Bonder player");
                 if controls_definition(state, player, *card_def) {
-                    event::propose_and_commit(state, event::ProposedEvent::draw(player));
+                    event::try_propose_and_commit(state, event::ProposedEvent::draw(player))?;
                 }
             }
         }
@@ -23551,10 +23569,10 @@ fn execute_in_departure_scope_v1(
                 ));
                 return Ok(());
             }
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 event::ProposedEvent::zone_change(ctx.source, Zone::Battlefield),
-            );
+            )?;
             let link = ObjectLinkV4 {
                 object: target,
                 zone_change_count: state.objects.get(target).zone_change_count,
@@ -23611,7 +23629,9 @@ fn execute_in_departure_scope_v1(
                 return Ok(());
             }
             let attached = link.object;
-            event::propose_and_commit(state, event::ProposedEvent::tap(attached));
+            event::try_propose_and_commit(state, event::ProposedEvent::tap(attached))?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Bind the Monster power");
             let amount = crate::engine::effective_power(state, attached).max(0);
             if amount > 0 {
                 event::propose_and_commit(
@@ -23771,19 +23791,19 @@ fn execute_in_departure_scope_v1(
                 let is_creature = crate::card_def::CARD_DEFS
                     [state.objects.get(card).card_def as usize]
                     .has_type(CardType::Creature);
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     event::ProposedEvent::zone_change(card, Zone::Exile),
-                );
+                )?;
                 if is_creature && state.objects.get(card).zone == Zone::Exile {
                     creatures += 1;
                 }
             }
             if creatures > 0 {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     event::ProposedEvent::life_loss(ctx.controller.opponent(), creatures),
-                );
+                )?;
                 event::propose_and_commit(
                     state,
                     event::ProposedEvent::life_gain(ctx.controller, creatures),
@@ -24066,10 +24086,10 @@ fn execute_in_departure_scope_v1(
                 (std::cmp::Reverse(mana_value), position)
             });
             for &(_, card, _) in candidates.iter().take(usize::from(*max_taken)) {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     event::ProposedEvent::zone_change(card, Zone::Hand),
-                );
+                )?;
                 if state.objects.get(card).zone == Zone::Hand {
                     // spellbench-public-reveal: hand card revealed by the card rules.
                     for observer in [PlayerId::P0, PlayerId::P1] {
@@ -24190,9 +24210,14 @@ fn execute_in_departure_scope_v1(
                 {
                     Some(cards) => {
                         for card in cards {
-                            event::propose_and_commit(
+                            event::try_propose_and_commit(
                                 state,
                                 event::ProposedEvent::zone_change(card, Zone::Exile),
+                            )?;
+                            #[cfg(test)]
+                            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                                state,
+                                "collect evidence loop",
                             );
                         }
                     }
@@ -24372,7 +24397,9 @@ fn execute_in_departure_scope_v1(
             ));
         }
         EffectOp::AddSoulCounterToAbilitySourceV1 => {
-            if event::add_soul_counter_to_ability_source_v1(state, ctx).is_err() {
+            let placed = event::add_soul_counter_to_ability_source_v1(state, ctx);
+            crossed_v1(state)?;
+            if placed.is_err() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
@@ -24430,10 +24457,10 @@ fn execute_in_departure_scope_v1(
             {
                 return Ok(());
             }
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 event::ProposedEvent::zone_change(object, Zone::Battlefield),
-            );
+            )?;
             let returned = state.objects.get(object);
             #[cfg(feature = "standard-magezero-fixtures")]
             if returned.zone != Zone::Battlefield {
@@ -24505,10 +24532,10 @@ fn execute_in_departure_scope_v1(
                 event::propose_and_commit(state, entry);
                 return Ok(());
             }
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 event::ProposedEvent::zone_change_to_battlefield_tapped(contract.source),
-            );
+            )?;
             #[cfg(feature = "standard-magezero-fixtures")]
             let placed_stun = i16::try_from(crate::standard_cards_v1::scale_counters(
                 state,
@@ -25192,9 +25219,14 @@ fn execute_in_departure_scope_v1(
                 event::propose_and_commit_batch(state, vec![proposal]);
                 return Ok(());
             }
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 event::ProposedEvent::create_token(*token_def, ctx.controller),
+            )?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Role attachment dispatch",
             );
             let Some(crate::event::CommittedEvent::CreateToken { object, .. }) =
                 state.engine.event_log.last().cloned()
@@ -25720,9 +25752,14 @@ fn execute_in_departure_scope_v1(
                 return Ok(());
             }
             for _ in 0..*count {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     event::ProposedEvent::create_token(*token_def, ctx.controller),
+                )?;
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "token haste dispatch",
                 );
                 if let Some(event::CommittedEvent::CreateToken { object, .. }) =
                     state.engine.event_log.last().cloned()
@@ -26128,8 +26165,13 @@ fn execute_in_departure_scope_v1(
                 })
                 .collect();
             for _ in &objects {
-                event::propose_and_commit(state, event::ProposedEvent::draw(ctx.controller));
+                event::try_propose_and_commit(state, event::ProposedEvent::draw(ctx.controller))?;
             }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "countered-creature keyword grant",
+            );
             for object in objects {
                 install_temporary_boost(state, object, 0, 0, *keyword);
             }
@@ -26165,13 +26207,13 @@ fn execute_in_departure_scope_v1(
             };
             let controller = state.objects.get(object).controller;
             let toughness = crate::engine::effective_toughness(state, object);
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 event::ProposedEvent::public_library_insert(
                     object,
                     event::LibraryPlacement::Bottom,
                 ),
-            );
+            )?;
             // The library move resets control and battlefield characteristics.
             // Continue from the frozen pre-move facts, including replacements.
             if toughness > 0 {
@@ -26609,13 +26651,17 @@ fn execute_in_departure_scope_v1(
             let mut staged = state.clone();
             // CR 701.24c still shuffles the library if the named object has left.
             if same_incarnation {
-                event::propose_and_commit(
+                let moved = event::try_propose_and_commit(
                     &mut staged,
                     event::ProposedEvent::public_library_insert(
                         source.source,
                         event::LibraryPlacement::Top,
                     ),
                 );
+                if let Err(crossed) = moved {
+                    crate::step_bound_v1::carry_staged_work_v1(state, &mut staged);
+                    return Err(crossed);
+                }
             }
             if staged
                 .commit_library_shuffle(source.owner, shuffle_token)
@@ -26950,6 +26996,7 @@ fn execute_in_departure_scope_v1(
                 ctx.controller,
                 i32::from(amount),
             );
+            crossed_v1(state)?;
             let link = ObjectLinkV4 {
                 object: target,
                 zone_change_count: state.objects.get(target).zone_change_count,
@@ -30128,7 +30175,9 @@ fn run_tutelage_batch_v1(
                 repeat,
             })),
         })
-        .defer_crossing_v1();
+        .map_err(BoundCrossedV1::into_native_v1)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Tutelage next mill frame");
     if repeat {
         pending.frames.push(EffectFrame::SphinxsTutelageMillV1 {
             start_history_index: start,
@@ -30227,8 +30276,8 @@ pub(crate) fn resume_owned_tutelage_v1(
         .insert(owner.position, owner.pending.resolving_item.clone());
     let loaned = state.stack.clone();
     let result = validate_pending_effect_choice(state).and_then(|()| drive_resumable(state));
-    crate::step_bound_v1::crossed_native_v1(state)?;
     let returned = std::mem::replace(&mut state.stack, owner.remaining_stack);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if returned != loaned {
         return Err("Tutelage loan changed the original stack".into());
     }
@@ -30897,19 +30946,28 @@ pub(crate) fn begin_owned_lathril_v1(
     // One complete original simultaneous entry batch. Commit only a successful
     // staged world, preserving the public row on any checked replacement error.
     let mut staged = state.clone();
-    crate::lathril_receipts_v1::record_token_begin(&mut staged, owner.capture);
-    event::propose_and_commit_batch(&mut staged, events);
-    if staged.engine.halted.is_some() || staged.engine.pending_effect.is_some() {
-        return Err("Lathril token batch did not complete".into());
+    let result =
+        with_resolving_source_v1(&mut staged, ctx.source, |staged| -> Result<(), StopV1> {
+            crate::lathril_receipts_v1::record_token_begin(staged, owner.capture);
+            crossed_v1(staged)?;
+            event::try_propose_and_commit_batch(staged, events)?;
+            if staged.engine.halted.is_some() || staged.engine.pending_effect.is_some() {
+                return Err("Lathril token batch did not complete".into());
+            }
+            crate::lathril_receipts_v1::record_tokens(staged, owner.capture)?;
+            crossed_v1(staged)?;
+            staged
+                .engine
+                .event_history
+                .push(event::CommittedEvent::LathrilCombatResolvedV1 {
+                    capture_history_index: owner.capture,
+                })
+                .map_err(StopV1::from)
+        });
+    if result.is_err() {
+        crate::step_bound_v1::carry_staged_work_v1(state, &mut staged);
     }
-    crate::lathril_receipts_v1::record_tokens(&mut staged, owner.capture)?;
-    staged
-        .engine
-        .event_history
-        .push(event::CommittedEvent::LathrilCombatResolvedV1 {
-            capture_history_index: owner.capture,
-        })
-        .defer_crossing_v1();
+    result.map_err(StopV1::into_native_v1)?;
     *state = staged;
     Ok(())
 }
@@ -31310,39 +31368,56 @@ pub(crate) mod blasphemous_edict_v1 {
             .is_some_and(|source| crate::edict_receipts_v1::is_printing(source.card_def))
             .then_some(pending.resolving_item.v4.stack_item_id);
         let mut committed = state.clone();
-        if edict_owner.is_some() {
-            crate::edict_receipts_v1::record_batch_begin(
-                &mut committed,
-                &pending.resolving_item,
-                choice.active,
-            );
-        }
-        for b in &sacrificed {
-            if let Some(owner) = edict_owner {
-                crate::edict_receipts_v1::record_sacrifice(&mut committed, owner, *b)?;
-            } else {
-                event::log_sacrifice(&mut committed, b.object);
-            }
-        }
-        event::propose_and_commit_batch(
+        let result = with_resolving_source_v1(
             &mut committed,
-            destinations
-                .into_iter()
-                .map(|b| {
-                    let mut proposal = event::ProposedEvent::zone_change(b.object, Zone::Graveyard);
-                    if let event::ProposedEvent::ZoneChange(change) = &mut proposal {
-                        change.edict_move_owner = edict_owner;
+            pending.ctx.source,
+            |committed| -> Result<(), StopV1> {
+                if edict_owner.is_some() {
+                    crate::edict_receipts_v1::record_batch_begin(
+                        committed,
+                        &pending.resolving_item,
+                        choice.active,
+                    );
+                    crossed_v1(committed)?;
+                }
+                for b in &sacrificed {
+                    if let Some(owner) = edict_owner {
+                        crate::edict_receipts_v1::record_sacrifice(committed, owner, *b)?;
+                        crossed_v1(committed)?;
+                    } else {
+                        event::log_sacrifice_owned(committed, b.object, None)?;
                     }
-                    proposal
-                })
-                .collect(),
+                }
+                event::try_propose_and_commit_batch(
+                    committed,
+                    destinations
+                        .into_iter()
+                        .map(|b| {
+                            let mut proposal =
+                                event::ProposedEvent::zone_change(b.object, Zone::Graveyard);
+                            if let event::ProposedEvent::ZoneChange(change) = &mut proposal {
+                                change.edict_move_owner = edict_owner;
+                            }
+                            proposal
+                        })
+                        .collect(),
+                )?;
+                if committed.engine.halted.is_some() {
+                    return Err("Edict native sacrifice batch halted".into());
+                }
+                if edict_owner.is_some() {
+                    crate::edict_receipts_v1::record_batch_ended(
+                        committed,
+                        &pending.resolving_item,
+                    )?;
+                }
+                Ok(())
+            },
         );
-        if committed.engine.halted.is_some() {
-            return Err("Edict native sacrifice batch halted".into());
+        if result.is_err() {
+            crate::step_bound_v1::carry_staged_work_v1(state, &mut committed);
         }
-        if edict_owner.is_some() {
-            crate::edict_receipts_v1::record_batch_ended(&mut committed, &pending.resolving_item)?;
-        }
+        result.map_err(StopV1::into_native_v1)?;
         *state = committed;
         Ok(false)
     }

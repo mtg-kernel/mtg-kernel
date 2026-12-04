@@ -3034,6 +3034,7 @@ pub(crate) fn add_soul_counter_to_ability_source_v1(
     state: &mut GameState,
     ctx: &crate::effect::ExecCtx,
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let source = ctx
         .ability_source_contract
         .ok_or("soul placement lacks original source")?;
@@ -3078,11 +3079,14 @@ pub(crate) fn add_soul_counter_to_ability_source_v1(
         .push(CommittedEvent::SoulCounterInputV1 {
             input: Box::new(input),
         })
-        .defer_crossing_v1();
+        .map_err(BoundCrossedV1::into_native_v1)?;
     state.objects.get_mut(source.source).counters.soul = after;
     state.engine.event_log.push(event.clone());
-    state.engine.event_history.push(event).defer_crossing_v1();
-    Ok(())
+    state
+        .engine
+        .event_history
+        .push(event)
+        .map_err(BoundCrossedV1::into_native_v1)
 }
 
 /// Runs the replace/prevent pass to a fixed point: repeatedly finds an
@@ -3556,6 +3560,9 @@ pub(crate) fn install_exile_if_dies(
     source: crate::state::AbilitySourceContractV4,
     target: crate::state::StackTargetContractV4,
 ) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
     let Some(id) = state.engine.next_replacement_id.checked_add(1) else {
         state.engine.halted = Some((
             crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -3578,7 +3585,9 @@ pub(crate) fn install_exile_if_dies(
     };
     state.engine.next_replacement_id = id;
     state.engine.event_log.push(marker.clone());
-    state.engine.event_history.push(marker).defer_crossing_v1();
+    if state.engine.event_history.push(marker).is_err() {
+        return;
+    }
     state.engine.active_replacements.push(replacement);
 }
 
@@ -4100,12 +4109,20 @@ pub(crate) fn draw_instruction_continues(state: &GameState, player: PlayerId) ->
 }
 
 pub(crate) fn propose_draw_attempt(state: &mut GameState, player: PlayerId) {
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "draw proposal dispatch");
     propose_event(state, ProposedEvent::draw(player), true);
 }
 
 /// An uninterrupted draw instruction. Owners that can suspend freeze the
 /// adjusted total instead and call `propose_draw_attempt` for each attempt.
 pub(crate) fn draw_instruction(state: &mut GameState, player: PlayerId, count: u32) -> bool {
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return false;
+    }
     let count = count + draw_instruction_extra(state, player, count);
     for _ in 0..count {
         propose_draw_attempt(state, player);
@@ -4160,6 +4177,7 @@ pub(crate) fn propose_and_commit_twinflame_fiery_equipment_owned(
         state,
         ProposedEvent::zone_change(*equipment, crate::state::Zone::Exile),
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("Fiery actual equipment exile halted".into());
     }
@@ -4230,10 +4248,12 @@ pub(crate) fn commit_twinflame_ordered_scalar(
     let at = u32::try_from(state.engine.event_history.len())
         .map_err(|_| "ordered damage index overflow")?;
     commit_crystal_owned_damage(state, proposed);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let gain_at = if let Some((player, amount)) = gain {
         let index = u32::try_from(state.engine.event_history.len())
             .map_err(|_| "ordered gain index overflow")?;
         commit(state, ProposedEvent::life_gain(player, amount));
+        crate::step_bound_v1::crossed_native_v1(state)?;
         Some(index)
     } else {
         None
@@ -4296,7 +4316,7 @@ fn prepare_commit_crystal_damage(
             .push(CommittedEvent::TwinflameDamagePreparationV38 {
                 preparation: Box::new(preparation),
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     // Full prevention commutes to the exact zero result, even when an
     // unchosen multiplier-first intermediate exceeds the damage representation.
@@ -4306,6 +4326,7 @@ fn prepare_commit_crystal_damage(
     } else {
         apply_replacements_inner(state, ProposedEvent::Damage(damage))
     };
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("Crystal damage preparation halted".into());
     }
@@ -4325,6 +4346,7 @@ fn prepare_commit_crystal_damage(
         let at = u32::try_from(state.engine.event_history.len())
             .map_err(|_| "Crystal damage history exceeds u32")?;
         commit_crystal_owned_damage(state, final_event);
+        crate::step_bound_v1::crossed_native_v1(state)?;
         if !matches!(
             state.engine.event_history.get(at as usize),
             Some(CommittedEvent::Damage { .. })
@@ -4334,6 +4356,7 @@ fn prepare_commit_crystal_damage(
         damage_history = Some(at);
         if let Some((player, amount)) = gain {
             commit(state, ProposedEvent::life_gain(player, amount));
+            crate::step_bound_v1::crossed_native_v1(state)?;
         }
     }
     let at = u32::try_from(state.engine.event_history.len())
@@ -4354,7 +4377,7 @@ fn prepare_commit_crystal_damage(
                 damage_history,
             }),
         })
-        .defer_crossing_v1();
+        .map_err(BoundCrossedV1::into_native_v1)?;
     Ok(at)
 }
 pub(crate) fn propose_and_commit_crystal_discard_draw_owned(
@@ -4656,6 +4679,11 @@ fn preflight_historical_damage_v1(state: &mut GameState, event: &ProposedEvent) 
 /// resulting `CommittedEvent` to the event log for this resolution.
 #[cfg_attr(test, track_caller)]
 pub fn commit(state: &mut GameState, event: ProposedEvent) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "native commit dispatch");
     #[cfg(test)]
     let _caller = crate::step_bound_v1::late_charges_v1::enter(std::panic::Location::caller());
     if refuse_unowned_donated_damage(state, &event) {
@@ -4858,6 +4886,9 @@ fn commit_with_entry_batch_and_source_color(
     mut progenitus_completions: Option<&mut Vec<crate::progenitus_v1::CompletionV1>>,
     mut blightsteel_shuffles: Option<&mut Vec<(PlayerId, ObjectId)>>,
 ) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
     if !preflight_wide_life_v59(state, &event) {
         return;
     }
@@ -4977,8 +5008,12 @@ fn commit_with_entry_batch_and_source_color(
         }
     }
 
-    match crate::linked_aura_operation_v1::prepare_entry_colors(state, std::slice::from_ref(&event))
-    {
+    let colors =
+        crate::linked_aura_operation_v1::prepare_entry_colors(state, std::slice::from_ref(&event));
+    if crossed_v1(state).is_err() {
+        return;
+    }
+    match colors {
         Ok(true) => {}
         Ok(false) => return,
         Err(_) => {
@@ -5633,6 +5668,9 @@ fn commit_with_entry_batch_and_source_color(
             return;
         }
     }
+    if crossed_v1(state).is_err() {
+        return;
+    }
     record_copied_token_entry_v1(state, entry_history_index);
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return;
@@ -5747,7 +5785,9 @@ fn commit_with_entry_batch_and_source_color(
                 damage_history_index,
             };
             state.engine.event_log.push(receipt.clone());
-            state.engine.event_history.push(receipt).defer_crossing_v1();
+            if state.engine.event_history.push(receipt).is_err() {
+                return;
+            }
         }
     }
     if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -5989,6 +6029,9 @@ fn commit_with_entry_batch_and_source_color(
             object,
             state.objects.get(object).zone_change_count - 1,
         );
+        if crossed_v1(state).is_err() {
+            return;
+        }
         if !state.engine.linked_exile_records.is_empty() {
             let left_zone_change_count = state.objects.get(object).zone_change_count - 1;
             // A crossing in the linked return ends this commit's tail: no
@@ -9189,6 +9232,9 @@ pub(crate) fn log_spell_cast_with_targets(
     controller: PlayerId,
     storm_targets: Option<crate::effect::thousand_year_storm_v1::targets::CastTargetsV1>,
 ) {
+    if crossed_v1(state).is_err() {
+        return;
+    }
     let committed = CommittedEvent::SpellCast { spell, controller };
     let mask = state
         .objects
@@ -9218,7 +9264,11 @@ pub(crate) fn log_spell_cast_with_targets(
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return;
     }
-    if crate::effect::kaito_cunning_v75::record_cast(state, kaito_cast).is_err() {
+    let kaito = crate::effect::kaito_cunning_v75::record_cast(state, kaito_cast);
+    if crossed_v1(state).is_err() {
+        return;
+    }
+    if kaito.is_err() {
         crate::step_bound_v1::establish_halt_v1(
             state,
             (
@@ -12876,6 +12926,7 @@ pub(crate) fn collect_tutelage_v1(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut result = Vec::new();
     let mut consumed = Vec::new();
     for event in events {
@@ -12921,7 +12972,7 @@ pub(crate) fn collect_tutelage_v1(
             .push(CommittedEvent::SphinxsTutelageCollectedV1 {
                 capture_history_index,
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(result)
 }
@@ -13118,6 +13169,7 @@ pub(crate) fn collect_lathril_v1(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut captures = Vec::new();
     let mut result = Vec::new();
     for event in events {
@@ -13164,7 +13216,7 @@ pub(crate) fn collect_lathril_v1(
             .push(CommittedEvent::LathrilCombatCollectedV1 {
                 capture_history_index,
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(result)
 }
@@ -13320,6 +13372,7 @@ pub(crate) fn bind_lathril_combat_marker_v1(
     captures: &[CommittedEvent],
     marker_history_index: u64,
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let index =
         usize::try_from(marker_history_index).map_err(|_| "Lathril marker index overflow")?;
     let Some(CommittedEvent::CombatDamageToPlayer {
@@ -13373,7 +13426,9 @@ pub(crate) fn bind_lathril_combat_marker_v1(
                 capture_history_index,
                 marker_history_index,
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Lathril combat validation");
         lathril_damage_v1(state, capture_history_index)?;
     }
     Ok(())
@@ -13382,6 +13437,8 @@ pub(crate) fn bind_lathril_combat_marker_v1(
 // Persistent copiable token abilities. These receipts are native-only; no old
 // observer is allowed to discard their ability multiplicity or history.
 fn record_copied_token_entry_v1(state: &mut GameState, creation: usize) {
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "copied-token entry dispatch");
     let Some(CommittedEvent::CreateToken { object, .. }) = state.engine.event_history.get(creation)
     else {
         return;
@@ -13495,6 +13552,7 @@ pub(crate) fn record_copied_token_end_step_v1(
     state: &mut GameState,
     end_step: usize,
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if !matches!(
         state.engine.event_history.get(end_step),
         Some(CommittedEvent::BeginningEndStep { .. })
@@ -13530,7 +13588,11 @@ pub(crate) fn record_copied_token_end_step_v1(
             sources,
         };
         state.engine.event_log.push(receipt.clone());
-        state.engine.event_history.push(receipt).defer_crossing_v1();
+        state
+            .engine
+            .event_history
+            .push(receipt)
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }
@@ -13564,6 +13626,7 @@ pub(crate) fn collect_copied_token_end_step_v1(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut consumed = Vec::new();
     let mut pending = Vec::new();
     for event in events {
@@ -13619,7 +13682,7 @@ pub(crate) fn collect_copied_token_end_step_v1(
             .push(CommittedEvent::CopiedTokenEndStepCollectedV1 {
                 capture_history_index,
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(pending)
 }

@@ -2497,6 +2497,7 @@ fn drive_owned(state: &mut GameState, owner: &OwnerV1) -> Result<ResumableProgre
                 crate::event::propose_and_commit_crystal_life_gain_owned(
                     state, *player, *amount, owner,
                 );
+                crate::step_bound_v1::crossed_native_v1(state)?;
                 if state.engine.halted.is_some() {
                     state.engine.pending_effect = Some(pending);
                     return Err("Crystal owned following life gain halted".into());
@@ -3569,6 +3570,7 @@ pub(crate) fn answer_discard(state: &mut GameState, target: Option<Target>) -> R
     if let Some(selected) = selected {
         let start = state.engine.event_history.len();
         crate::engine::commit_discarded_card(state, selected.object);
+        crate::step_bound_v1::crossed_native_v1(state)?;
         if state.engine.halted.is_some() {
             return Err("Crystal accepted discard halted".into());
         }
@@ -3587,6 +3589,7 @@ pub(crate) fn answer_discard(state: &mut GameState, target: Option<Target>) -> R
         crate::event::propose_and_commit_crystal_discard_draw_owned(
             state, &capture, selected, &owner,
         );
+        crate::step_bound_v1::crossed_native_v1(state)?;
         if state.engine.halted.is_some() {
             return Err("Crystal following draw halted".into());
         }
@@ -4384,6 +4387,7 @@ fn capture_batch(
                     crate::event::ProposedEvent::Damage(proposal.proposed_with_context(ctx)),
                 )
             };
+            crate::step_bound_v1::crossed_native_v1(state)?;
             if state.engine.halted.is_some() {
                 return Err("Crystal batch replacement preparation halted".into());
             }
@@ -4410,7 +4414,7 @@ fn capture_batch(
         .push(CommittedEvent::CrystalBatchPreparedV3 {
             capture: Box::new(capture.clone()),
         })
-        .defer_crossing_v1();
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(capture)
 }
 fn validate_batch_preparations(state: &GameState) -> Result<(), String> {

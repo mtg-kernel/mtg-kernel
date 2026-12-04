@@ -1032,6 +1032,7 @@ fn combat(state: &GameState, index: u64) -> Result<&CombatV75, String> {
     Ok(capture)
 }
 pub(crate) fn record_cast(state: &mut GameState, cast: usize) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let Some(E::SpellCast { spell, controller }) = state.engine.event_history.get(cast).cloned()
     else {
         return Err("Kaito cast occurrence absent".into());
@@ -1069,7 +1070,7 @@ pub(crate) fn record_cast(state: &mut GameState, cast: usize) -> Result<(), Stri
             .engine
             .event_history
             .push(e.clone())
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
         state.engine.event_log.push(e);
     }
     Ok(())
@@ -1132,6 +1133,7 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[E],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut pending = vec![];
     let mut collected = vec![];
     for e in events {
@@ -1159,6 +1161,7 @@ pub(crate) fn collect(
     }
     for origin in collected {
         append(state, JournalV75::Collected { origin });
+        crate::step_bound_v1::crossed_native_v1(state)?;
     }
     Ok(pending)
 }

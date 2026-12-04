@@ -878,7 +878,7 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
     }
     let index = u32::try_from(state.engine.event_history.len())
         .map_err(|_| "Frenzied history exceeds u32")?;
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::FrenziedGoblinCleanupV1 {
@@ -888,16 +888,22 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
             step: state.step,
             captures: captures.clone(),
         })
-        .defer_crossing_v1();
+        .is_err()
+    {
+        return Ok(());
+    }
     for capture in captures {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::FrenziedGoblinExpiredV1 {
                 capture: Box::new(capture),
                 cleanup_history_index: index,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return Ok(());
+        }
     }
     Ok(())
 }

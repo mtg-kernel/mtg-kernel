@@ -279,6 +279,7 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[event::CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut found = Vec::new();
     let mut consumed = Vec::new();
     for event in events {
@@ -320,7 +321,7 @@ pub(crate) fn collect(
             .push(event::CommittedEvent::CuratorCollectedV1 {
                 entry_history_index,
             })
-            .defer_crossing_v1();
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(found)
 }
@@ -838,7 +839,7 @@ pub(crate) fn apply(
                         controller: c.player,
                         planned,
                     };
-                    event::propose_and_commit_batch(
+                    let result = event::try_propose_and_commit_batch(
                         &mut final_state,
                         roster
                             .iter()
@@ -847,6 +848,10 @@ pub(crate) fn apply(
                             })
                             .collect(),
                     );
+                    if result.is_err() {
+                        crate::step_bound_v1::carry_staged_work_v1(state, &mut final_state);
+                    }
+                    result.map_err(BoundCrossedV1::into_native_v1)?;
                     if final_state.engine.halted.is_some() {
                         return Err("Curator native pile move halted".into());
                     }
@@ -873,6 +878,10 @@ pub(crate) fn apply(
                 return Err("Curator native pile move halted".into());
             }
             finish(&mut final_state, &p.resolving_item)?;
+            if let Err(crossed) = crossed_v1(&final_state) {
+                crate::step_bound_v1::carry_staged_work_v1(state, &mut final_state);
+                return Err(crossed.into_native_v1());
+            }
             *state = final_state;
             Ok(false)
         }

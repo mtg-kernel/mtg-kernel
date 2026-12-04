@@ -3980,6 +3980,11 @@ impl GameState {
         target: ObjectId,
         target_zone_change_count: u32,
     ) -> Result<(), ObjectId> {
+        // Attachment callers check the latched crossing separately from
+        // invalid attachment relations.
+        if crate::step_bound_v1::work_exceeded_v1(self) {
+            return Ok(());
+        }
         self.validate_attachment_relations()?;
         if source == target {
             return Err(source);

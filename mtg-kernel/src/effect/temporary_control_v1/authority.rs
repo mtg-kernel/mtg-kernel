@@ -245,7 +245,7 @@ pub(super) fn expire(state: &mut GameState) {
     }
     assert_eq!(state.step, Step::Cleanup);
     let cleanup_history_index = state.engine.event_history.len();
-    state
+    if state
         .engine
         .event_history
         .push(CommittedEvent::TemporaryControlCleanupV1 {
@@ -253,16 +253,22 @@ pub(super) fn expire(state: &mut GameState) {
             active_player: state.active_player,
             installations: installations.clone(),
         })
-        .defer_crossing_v1();
+        .is_err()
+    {
+        return;
+    }
     for installation_history_index in installations {
-        state
+        if state
             .engine
             .event_history
             .push(CommittedEvent::TemporaryControlExpiredV1 {
                 installation_history_index,
                 cleanup_history_index,
             })
-            .defer_crossing_v1();
+            .is_err()
+        {
+            return;
+        }
     }
 }
 
