@@ -18875,6 +18875,7 @@ fn remaining_cast_payment_is_payable(
     state: &GameState,
     pending: &PendingCast,
     staged_method: CastMethodV4,
+    meter: &step_bound_v1::PreviewMeterV1,
 ) -> bool {
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     let method = finalized_cast_method(pending, staged_method, def);
@@ -18898,13 +18899,7 @@ fn remaining_cast_payment_is_payable(
     if let Some(costs) = compound_cast_cost_v1::Costs::pending(state, pending, def) {
         return pending.graveyard_cost_first_v1.is_some_and(|first| {
             pending.sacrifice_chosen.len() == costs.count()
-                && costs.can_finish(
-                    state,
-                    pending,
-                    first,
-                    &pending.sacrifice_chosen,
-                    &crate::step_bound_v1::PreviewMeterV1::detached(),
-                )
+                && costs.can_finish(state, pending, first, &pending.sacrifice_chosen, meter)
         });
     }
     let Some(choices) = selected.component_choices_v1(
@@ -18982,20 +18977,80 @@ pub(crate) fn finalized_cast_method(
 /// [`validate_pending_discard_binding`] on a world this path is changing, in
 /// a metered frame (`step_bound_v1`): the saved-state reconstructions it
 /// runs (a Time Stop cleanup's journal, the effect choice's custody) are
-/// charged to the interval, and a crossing refuses with the crossing latched
-/// in the meter for the boundary to settle.
+/// charged before the FinishCast previews start from that same interval.
 fn validate_pending_discard_binding_metered_v1(
     state: &mut GameState,
     pending_discard: &PendingDiscard,
 ) -> Result<(), (ObjectId, String)> {
     let mut refused_source = None;
     crate::step_bound_v1::validate_metered_v1(state, |state| {
-        validate_pending_discard_binding(state, pending_discard).map_err(|(source, message)| {
-            refused_source = Some(source);
-            message
-        })
+        validate_pending_discard_preflight_v1(state, pending_discard).map_err(
+            |(source, message)| {
+                refused_source = Some(source);
+                message
+            },
+        )
     })
-    .map_err(|stop| (refused_source.unwrap_or(ObjectId(0)), stop.into_native_v1()))
+    .map_err(|stop| (refused_source.unwrap_or(ObjectId(0)), stop.into_native_v1()))?;
+    let DiscardResume::FinishCast {
+        source_contract, ..
+    } = pending_discard.resume
+    else {
+        return Ok(());
+    };
+    let source = source_contract.source;
+    let meter = step_bound_v1::PreviewMeterV1::carried(state);
+    let result = validate_pending_cast_discard_binding_v1(state, pending_discard, &meter);
+    if meter.carry_to(state) {
+        stop_crossed_at_v1(state, source);
+        return Err((source, step_bound_v1::RECONSTRUCTION_CROSSED_V1.into()));
+    }
+    result
+}
+
+fn validate_pending_cast_discard_binding_v1(
+    state: &GameState,
+    pending_discard: &PendingDiscard,
+    meter: &step_bound_v1::PreviewMeterV1,
+) -> Result<(), (ObjectId, String)> {
+    let DiscardResume::FinishCast {
+        source_contract,
+        controller,
+    } = pending_discard.resume
+    else {
+        return Ok(());
+    };
+    let source = source_contract.source;
+    let fail = |message: &str| Err((source, message.to_string()));
+    let Some(pending) = state.engine.pending_cast.as_ref() else {
+        return fail("cast discard has no pending cast");
+    };
+    if pending.source_contract != source_contract || pending.controller != controller {
+        return fail("cast discard binding changed");
+    }
+    validate_pending_cast_metered(state, pending, meter).map_err(|message| (source, message))?;
+    let method = state
+        .stack
+        .last()
+        .and_then(|item| item.v4.cast_method)
+        .ok_or_else(|| {
+            (
+                source,
+                "cast discard lost its placeholder method".to_string(),
+            )
+        })?;
+    if !remaining_cast_payment_is_payable(state, pending, method, meter) {
+        return fail("cast discard's remaining payment is no longer payable");
+    }
+    let available = state.players[pending.controller.index()]
+        .hand
+        .iter()
+        .filter(|&&object| object != pending.spell)
+        .count();
+    if available < pending_discard.count as usize {
+        return fail("cast discard has fewer eligible cards than its exact cost");
+    }
+    Ok(())
 }
 
 /// Cross-slot validation for an interactive activation discard. The resume
@@ -19003,6 +19058,18 @@ fn validate_pending_discard_binding_metered_v1(
 /// snapshot cannot redirect a discard to another player/ability or mutate
 /// any card before the activation's complete payment shape is revalidated.
 pub(crate) fn validate_pending_discard_binding(
+    state: &GameState,
+    pending_discard: &PendingDiscard,
+) -> Result<(), (ObjectId, String)> {
+    validate_pending_discard_preflight_v1(state, pending_discard)?;
+    validate_pending_cast_discard_binding_v1(
+        state,
+        pending_discard,
+        &step_bound_v1::PreviewMeterV1::detached(),
+    )
+}
+
+fn validate_pending_discard_preflight_v1(
     state: &GameState,
     pending_discard: &PendingDiscard,
 ) -> Result<(), (ObjectId, String)> {
@@ -19031,42 +19098,7 @@ pub(crate) fn validate_pending_discard_binding(
                 )
             })
         }
-        DiscardResume::FinishCast {
-            source_contract,
-            controller,
-        } => {
-            let source = source_contract.source;
-            let fail = |message: &str| Err((source, message.to_string()));
-            let Some(pending) = state.engine.pending_cast.as_ref() else {
-                return fail("cast discard has no pending cast");
-            };
-            if pending.source_contract != *source_contract || pending.controller != *controller {
-                return fail("cast discard binding changed");
-            }
-            validate_pending_cast(state, pending).map_err(|message| (source, message))?;
-            let method = state
-                .stack
-                .last()
-                .and_then(|item| item.v4.cast_method)
-                .ok_or_else(|| {
-                    (
-                        source,
-                        "cast discard lost its placeholder method".to_string(),
-                    )
-                })?;
-            if !remaining_cast_payment_is_payable(state, pending, method) {
-                return fail("cast discard's remaining payment is no longer payable");
-            }
-            let available = state.players[pending.controller.index()]
-                .hand
-                .iter()
-                .filter(|&&object| object != pending.spell)
-                .count();
-            if available < pending_discard.count as usize {
-                return fail("cast discard has fewer eligible cards than its exact cost");
-            }
-            Ok(())
-        }
+        DiscardResume::FinishCast { .. } => Ok(()),
         DiscardResume::FinishActivation {
             source,
             source_zone_change_count,
@@ -19172,6 +19204,11 @@ pub(crate) fn pending_discard_decision_v1(
 fn drain_pending_discard_or_decide(state: &mut GameState) -> Option<Decision> {
     let pd = state.engine.pending_discard.clone()?;
     if let Err((source, _message)) = validate_pending_discard_binding_metered_v1(state, &pd) {
+        if stop_crossed_at_v1(state, source) {
+            return step_bound_v1::crossed_terminal_v1(state);
+        }
+        #[cfg(test)]
+        step_bound_v1::late_writes_v1::note_if_crossed(state, "discard validation refusal");
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return Some(Decision::Halted {
             mechanic: UnsupportedMechanic::InvalidEffectContinuation,
@@ -19323,6 +19360,9 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
     if let Err((source, _message)) =
         validate_pending_discard_binding_metered_v1(state, &pending_discard)
     {
+        if stop_crossed_at_v1(state, source) {
+            return;
+        }
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return;
     }
@@ -32550,10 +32590,7 @@ pub(crate) fn pending_martyr_reveal_v1(state: &GameState) -> bool {
         })
 }
 
-/// Purely derives the one action family, if any, exposed by a staged cast.
-/// `step` consults this before matching the requested action, so priority,
-/// combat, and unrelated choice actions cannot overwrite a pending cast or
-/// mutate around its 601.2 ordering.
+/// Detached stage check for observations and the convoke handlers.
 fn pending_cast_action_stage(
     state: &GameState,
     pending: &PendingCast,
@@ -32565,7 +32602,21 @@ fn pending_cast_action_stage(
     )
 }
 
-/// [`pending_cast_action_stage`] whose validation preview charges `meter`.
+fn pending_cast_action_stage_live_v1(
+    state: &mut GameState,
+    pending: &PendingCast,
+) -> Result<PendingCastActionStage, String> {
+    let meter = step_bound_v1::PreviewMeterV1::carried(state);
+    let stage = pending_cast_action_stage_metered(state, pending, &meter);
+    if meter.carry_to(state) {
+        stop_crossed_at_v1(state, pending.spell);
+        return Err(step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+    }
+    stage
+}
+
+/// Derives the one action family exposed by a staged cast, charging any
+/// compound validation preview to `meter`.
 fn pending_cast_action_stage_metered(
     state: &GameState,
     pending: &PendingCast,
@@ -34089,8 +34140,7 @@ fn apply_choose_collect_evidence_target(
         .pending_cast
         .clone()
         .ok_or("no cast is selecting Collect Evidence cards")?;
-    validate_pending_cast_live_v1(state, &pending)?;
-    if pending_cast_action_stage(state, &pending)?
+    if pending_cast_action_stage_live_v1(state, &pending)?
         != PendingCastActionStage::ChooseCollectEvidenceCard
     {
         return Err("Collect Evidence is not the active cast stage".to_string());
@@ -34123,8 +34173,7 @@ fn finish_optional_cast_or_collect_evidence(state: &mut GameState) -> Result<(),
         .pending_cast
         .clone()
         .ok_or("no cast has a finishable selection")?;
-    validate_pending_cast_live_v1(state, &pending)?;
-    if pending_cast_action_stage(state, &pending)?
+    if pending_cast_action_stage_live_v1(state, &pending)?
         == PendingCastActionStage::ChooseCollectEvidenceCard
     {
         let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
@@ -34539,7 +34588,7 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
             )
             && pending.optional_additional_cost_chosen.is_empty()
         {
-            if pending_cast_action_stage(state, &pending)?
+            if pending_cast_action_stage_live_v1(state, &pending)?
                 != PendingCastActionStage::ChooseBargainPermanent
             {
                 return Err("Bargain is not the active cast stage".to_string());
@@ -36957,7 +37006,7 @@ fn apply_pending_cast_effect_option(
         .pending_cast
         .clone()
         .ok_or("no cast effect choice is pending")?;
-    let stage = pending_cast_action_stage(state, &pending)?;
+    let stage = pending_cast_action_stage_live_v1(state, &pending)?;
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     match stage {
         PendingCastActionStage::ChooseOmniscienceRoute => {
