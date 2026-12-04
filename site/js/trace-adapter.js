@@ -1019,6 +1019,63 @@ export function groupLandStacks(lands) {
   return stacks;
 }
 
+const ENGINE_LIMIT_TOKENS = new Set([
+  "max_decisions",
+  "decision_limit",
+  "decision_cap",
+  "max_steps",
+  "step_limit",
+  "step_cap",
+  "max_turns",
+  "turn_limit",
+  "turn_cap",
+  "max_actions",
+  "action_limit",
+  "truncated",
+  "limit_reached",
+  "step_limit_reached",
+  "decision_limit_reached",
+  "turn_limit_reached",
+]);
+
+const DRAW_REASON_TOKENS = new Set([
+  "draw",
+  "game_over",
+  "rules_draw",
+  "simultaneous_loss",
+  "draw_by_rules",
+]);
+
+/**
+ * Classify a non-winner terminal reason strictly by structured prefix / exact
+ * reason token so diagnostic text (e.g. "fail_closed:...Escape...") is never
+ * misclassified by substring matches.
+ */
+export function classifyNonWinnerReason(rawReason) {
+  const r = String(rawReason || "").trim().toLowerCase();
+  if (!r) return "other";
+
+  // 1. Structured safety-halt prefix first (before checking any other token).
+  if (r.startsWith("fail_closed:") || r === "fail_closed" || r === "halted" || r === "halt") {
+    return "halt";
+  }
+
+  // 2. Exact structured reason token before any ':' diagnostic payload.
+  const colonIdx = r.indexOf(":");
+  const token = (colonIdx === -1 ? r : r.slice(0, colonIdx)).trim();
+
+  if (DRAW_REASON_TOKENS.has(r) || DRAW_REASON_TOKENS.has(token)) {
+    return "draw";
+  }
+  if (ENGINE_LIMIT_TOKENS.has(r) || ENGINE_LIMIT_TOKENS.has(token)) {
+    return "limit";
+  }
+  if (token === "error" || token === "abort" || token === "aborted") {
+    return "halt";
+  }
+  return "other";
+}
+
 /**
  * Format the Game-Over banner headline honestly from winner + result.reason,
  * distinguishing true draws from games stopped at an engine limit or halt.
@@ -1029,24 +1086,10 @@ export function formatGameResultHeadline(trace, deckNames) {
     const deckName = Array.isArray(deckNames) ? deckNames[winner] : trace.decks?.[winner] || "";
     return `${SEAT_LABELS[winner]} (${deckName}) wins`;
   }
-  const r = String(trace?.result?.reason || "").trim().toLowerCase();
-  if (r === "draw" || r.includes("draw") || r === "game_over") {
-    return "Game ended in a draw";
-  }
-  if (
-    r.includes("decision") ||
-    r.includes("step") ||
-    r.includes("turn") ||
-    r.includes("limit") ||
-    r.includes("cap") ||
-    r.includes("max_") ||
-    r.includes("truncat")
-  ) {
-    return "Game stopped at engine limit";
-  }
-  if (r.startsWith("fail_closed") || r.includes("halt") || r.includes("error") || r.includes("abort")) {
-    return "Game stopped by engine safety halt";
-  }
+  const kind = classifyNonWinnerReason(trace?.result?.reason);
+  if (kind === "draw") return "Game ended in a draw";
+  if (kind === "limit") return "Game stopped at engine limit";
+  if (kind === "halt") return "Game stopped by engine safety halt";
   return "Game ended without a winner";
 }
 
@@ -1069,25 +1112,18 @@ export function describeFinalBlow(trace, deckNames) {
   const r = rawReason.toLowerCase();
   const lifePart = `Final life: ${life[0]} to ${life[1]} on Turn ${turn}.`;
 
-  // Non-decisive terminal outcomes (winner === null): distinguish draw vs limit/halt
+  // Non-decisive terminal outcomes (winner === null): classify structurally
   if (winner !== 0 && winner !== 1) {
-    if (r === "draw" || r.includes("draw") || r === "game_over") {
+    const kind = classifyNonWinnerReason(rawReason);
+    if (kind === "draw") {
       return `The game ended in a draw on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`;
     }
-    if (
-      r.includes("decision") ||
-      r.includes("step") ||
-      r.includes("turn") ||
-      r.includes("limit") ||
-      r.includes("cap") ||
-      r.includes("max_") ||
-      r.includes("truncat")
-    ) {
+    if (kind === "limit") {
       const decisions = trace.result?.decisions ?? frames.length;
       const reasonTag = rawReason ? `${rawReason}, ` : "";
       return `Stopped at the engine's cap (${reasonTag}${decisions} decisions) on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`;
     }
-    if (r.startsWith("fail_closed") || r.includes("halt") || r.includes("error") || r.includes("abort")) {
+    if (kind === "halt") {
       return `The engine halted this game (${rawReason}) on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`;
     }
     return rawReason

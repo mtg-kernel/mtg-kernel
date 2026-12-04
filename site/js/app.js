@@ -677,9 +677,10 @@ class LiveArenaApp {
     });
   }
 
-  play() {
+  play({ restartIfAtEnd = true } = {}) {
     if (!this.currentTrace || !this.currentTrace.frames.length) return;
     if (this.frameIndex >= this.currentTrace.frames.length - 1) {
+      if (!restartIfAtEnd) return;
       this.renderer.resetTracking();
       this._goToFrame(0, { animate: false });
     }
@@ -942,9 +943,33 @@ class LiveArenaApp {
         const val = Number(btn.dataset.speed) || 1;
         this.speed = val;
         this.els.speedBtns.forEach((b) => b.classList.toggle("active", b === btn));
-        if (this.isPlaying) {
-          this.pause();
-          this.play();
+        if (!this.isPlaying || !this.currentTrace) return;
+
+        // Reschedule active timers at the new speed without ever restarting a finished game
+        if (this._previewingIndex !== null) {
+          const pendingIdx = this._previewingIndex;
+          if (this._thinkTimerId !== null) {
+            clearTimeout(this._thinkTimerId);
+            this._thinkTimerId = null;
+          }
+          const thinkMs = Math.max(110, Math.round(BASE_THINK_BEAT_MS / this.speed));
+          this._thinkTimerId = setTimeout(() => {
+            this._thinkTimerId = null;
+            if (!this.isPlaying || !this.currentTrace) return;
+            this._previewingIndex = null;
+            this._commitPlaybackFrame(pendingIdx, true);
+          }, thinkMs);
+          return;
+        }
+
+        if (this._timerId !== null) {
+          clearTimeout(this._timerId);
+          this._timerId = null;
+        }
+        if (this.frameIndex < this.currentTrace.frames.length - 1) {
+          this._scheduleNextFrame();
+        } else {
+          this.pause({ settlePreview: false });
         }
       });
     });

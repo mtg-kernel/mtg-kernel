@@ -11,6 +11,10 @@
 
 import { adaptReadyInfo, adaptTraceResponse } from "./trace-adapter.js";
 
+// Must match the `tag` field in web/engine/release.json so updated engine and
+// bot binaries bypass browser caches on both default and demotape builds.
+export const ENGINE_ASSET_VERSION = "web-engine-basilisk3-v1";
+
 const DEFAULT_WORKER_PATH = "./engine/worker.js";
 const DEFAULT_WASM_PATH = "./engine/engine.wasm.gz";
 const DEFAULT_BOT_PATH = "./engine/basilisk-3.bin";
@@ -19,13 +23,20 @@ function resolveRelativeUrl(relPath) {
   return new URL(relPath, window.location.href).href;
 }
 
+function withAssetVersion(rawUrl) {
+  const url = new URL(rawUrl);
+  url.searchParams.set("v", ENGINE_ASSET_VERSION);
+  return url.href;
+}
+
 /**
  * Resolve absolute URLs for the same-origin worker and for the wasm/bot assets.
  *
  * In the default build, all assets resolve relative to the page under ./engine/.
  * In the demotape build, `<meta name="mtgk-engine-base" content="https://...">`
  * points `wasmUrl` and `botUrl` at the remote CORS-enabled engine base while
- * keeping `worker.js` and `engine.js` same-origin.
+ * keeping `worker.js` and `engine.js` same-origin. Both builds append `?v=...`
+ * using `ENGINE_ASSET_VERSION`.
  */
 function resolveEngineAssetUrls() {
   const workerUrl = resolveRelativeUrl(DEFAULT_WORKER_PATH);
@@ -35,15 +46,15 @@ function resolveEngineAssetUrls() {
     const normalizedBase = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
     return {
       workerUrl,
-      wasmUrl: new URL("engine.wasm.gz", normalizedBase).href,
-      botUrl: new URL("basilisk-3.bin", normalizedBase).href,
+      wasmUrl: withAssetVersion(new URL("engine.wasm.gz", normalizedBase).href),
+      botUrl: withAssetVersion(new URL("basilisk-3.bin", normalizedBase).href),
       remoteBase: normalizedBase,
     };
   }
   return {
     workerUrl,
-    wasmUrl: resolveRelativeUrl(DEFAULT_WASM_PATH),
-    botUrl: resolveRelativeUrl(DEFAULT_BOT_PATH),
+    wasmUrl: withAssetVersion(resolveRelativeUrl(DEFAULT_WASM_PATH)),
+    botUrl: withAssetVersion(resolveRelativeUrl(DEFAULT_BOT_PATH)),
     remoteBase: null,
   };
 }

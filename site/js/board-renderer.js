@@ -30,7 +30,10 @@ export class BoardRenderer {
     this.bannerDismissed = false;
     this._lifeRollRafs = [null, null];
     this._bannerDelayTimer = null;
+    this._effectTimers = new Set();
+    this._millAnimations = new Set();
     this._modalOpener = null;
+    this._modalOpenerInfo = null;
     this._announcedFinalKey = null;
 
     this.els = {
@@ -114,11 +117,51 @@ export class BoardRenderer {
     this.bannerDismissed = false;
     this._announcedFinalKey = null;
     this._cancelPendingBanner();
+    this._clearTransientEffects();
     for (const s of [0, 1]) {
       if (this._lifeRollRafs[s]) {
         cancelAnimationFrame(this._lifeRollRafs[s]);
         this._lifeRollRafs[s] = null;
       }
+    }
+  }
+
+  _scheduleEffectTimer(fn, ms) {
+    const id = setTimeout(() => {
+      this._effectTimers.delete(id);
+      fn();
+    }, ms);
+    this._effectTimers.add(id);
+    return id;
+  }
+
+  _clearTransientEffects() {
+    for (const id of this._effectTimers) {
+      clearTimeout(id);
+    }
+    this._effectTimers.clear();
+
+    for (const anim of this._millAnimations) {
+      try {
+        anim.cancel();
+      } catch {
+        // Ignore cancel errors on finished animations.
+      }
+    }
+    this._millAnimations.clear();
+
+    for (const el of this.els.tabletop.querySelectorAll(".mill-card-particle, .mill-count-float")) {
+      el.remove();
+    }
+    this.els.tabletop.classList.remove("impact-flash");
+
+    for (const s of [0, 1]) {
+      const sEls = this.seatEls[s];
+      sEls.gyBtn.classList.remove("pulse-mill");
+      sEls.life.classList.remove("life-loss", "life-gain");
+      sEls.lifeBox.classList.remove("pulse-loss", "pulse-gain");
+      sEls.lifeDelta.classList.remove("show-loss", "show-gain", "is-massive");
+      sEls.lifeDelta.textContent = "";
     }
   }
 
@@ -204,7 +247,7 @@ export class BoardRenderer {
       this.els.tabletop.classList.remove("impact-flash");
       void this.els.tabletop.offsetWidth;
       this.els.tabletop.classList.add("impact-flash");
-      setTimeout(() => this.els.tabletop.classList.remove("impact-flash"), 900);
+      this._scheduleEffectTimer(() => this.els.tabletop.classList.remove("impact-flash"), 900);
     }
 
     this.els.turnPill.textContent = `Turn ${headerMeta.turn}`;
@@ -533,7 +576,7 @@ export class BoardRenderer {
       sEls.life.textContent = String(toLife);
     }
 
-    setTimeout(() => {
+    this._scheduleEffectTimer(() => {
       sEls.life.classList.remove("life-loss", "life-gain");
       sEls.lifeBox.classList.remove("pulse-loss", "pulse-gain");
     }, isMassive ? 920 : 480);
@@ -583,11 +626,17 @@ export class BoardRenderer {
           fill: "forwards",
         }
       );
-      anim.onfinish = () => p.remove();
+      this._millAnimations.add(anim);
+      const cleanupParticle = () => {
+        this._millAnimations.delete(anim);
+        p.remove();
+      };
+      anim.onfinish = cleanupParticle;
+      anim.oncancel = cleanupParticle;
     }
 
     sEls.gyBtn.classList.add("pulse-mill");
-    setTimeout(() => sEls.gyBtn.classList.remove("pulse-mill"), 950);
+    this._scheduleEffectTimer(() => sEls.gyBtn.classList.remove("pulse-mill"), 950);
 
     const badge = document.createElement("span");
     badge.className = "mill-count-float";
@@ -596,7 +645,7 @@ export class BoardRenderer {
     badge.style.left = `${Math.max(8, x2 - 22)}px`;
     badge.style.top = `${Math.max(8, y2 - 14)}px`;
     this.els.tabletop.appendChild(badge);
-    setTimeout(() => badge.remove(), 1350);
+    this._scheduleEffectTimer(() => badge.remove(), 1350);
   }
 
   _renderHandFan(container, items, cardsTable) {
@@ -772,7 +821,7 @@ export class BoardRenderer {
     btn.appendChild(meta);
 
     btn.addEventListener("click", () => {
-      this.openCardModal(item, cardDef);
+      this.openCardModal(item, cardDef, btn);
     });
 
     return btn;
@@ -846,7 +895,7 @@ export class BoardRenderer {
       chip.textContent = `${SEAT_LABELS[item.controller]}: ${prettifyEngineText(item.label)}`;
       if (item.card) {
         chip.addEventListener("click", () => {
-          this.openCardModal({ id: item.id, card: item.card }, this.lastTrace?.cards?.[item.card]);
+          this.openCardModal({ id: item.id, card: item.card }, this.lastTrace?.cards?.[item.card], chip);
         });
       }
       this.els.stackItems.appendChild(chip);
@@ -1199,11 +1248,19 @@ export class BoardRenderer {
     for (const seat of [0, 1]) {
       this.seatEls[seat].gyBtn.addEventListener("click", () => {
         if (!this.lastFrame) return;
-        this.openPileModal(`${SEAT_LABELS[seat]} Graveyard`, this.lastFrame.state.players[seat].graveyard);
+        this.openPileModal(
+          `${SEAT_LABELS[seat]} Graveyard`,
+          this.lastFrame.state.players[seat].graveyard,
+          this.seatEls[seat].gyBtn
+        );
       });
       this.seatEls[seat].exileBtn.addEventListener("click", () => {
         if (!this.lastFrame) return;
-        this.openPileModal(`${SEAT_LABELS[seat]} Exile`, this.lastFrame.state.players[seat].exile);
+        this.openPileModal(
+          `${SEAT_LABELS[seat]} Exile`,
+          this.lastFrame.state.players[seat].exile,
+          this.seatEls[seat].exileBtn
+        );
       });
     }
   }
@@ -1216,14 +1273,82 @@ export class BoardRenderer {
     );
   }
 
-  _captureModalOpener() {
-    if (!this.isModalOpen() && document.activeElement instanceof HTMLElement) {
-      this._modalOpener = document.activeElement;
-    }
+  _captureModalOpener(openerEl = null) {
+    if (this.isModalOpen()) return;
+    const candidate =
+      openerEl instanceof HTMLElement
+        ? openerEl
+        : document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+    if (!candidate) return;
+    const seatZone = candidate.closest("[data-seat]");
+    const rail = candidate.closest(".card-rail, #stack-items");
+    this._modalOpener = candidate;
+    this._modalOpenerInfo = {
+      id: candidate.id || null,
+      cardUid: candidate.dataset?.cardUid || null,
+      permId: candidate.dataset?.permId || null,
+      cardName: candidate.dataset?.cardName || null,
+      seat: seatZone ? Number(seatZone.dataset.seat) : null,
+      zoneId: rail?.id || null,
+    };
   }
 
-  openCardModal(item, cardDef) {
-    this._captureModalOpener();
+  _resolveModalFocusTarget(opener, info) {
+    const isVisibleFocusable = (el) =>
+      el instanceof HTMLElement &&
+      el.isConnected &&
+      !el.disabled &&
+      el.getClientRects().length > 0;
+
+    if (isVisibleFocusable(opener)) return opener;
+
+    if (info?.id) {
+      const byId = document.getElementById(info.id);
+      if (isVisibleFocusable(byId)) return byId;
+    }
+
+    if (info?.cardUid) {
+      const uid = String(info.cardUid);
+      const exact = this.els.tabletop.querySelector(
+        `[data-card-uid="${CSS.escape(uid)}"]`
+      );
+      if (isVisibleFocusable(exact)) return exact;
+
+      // Also check grouped land stacks whose data-stack-uids includes this card
+      for (const stackEl of this.els.tabletop.querySelectorAll("[data-stack-uids]")) {
+        const uids = (stackEl.dataset.stackUids || "").split(",");
+        if (uids.includes(uid) && isVisibleFocusable(stackEl)) return stackEl;
+      }
+    }
+
+    if (info?.permId) {
+      const byPerm = this.els.tabletop.querySelector(
+        `[data-perm-id="${CSS.escape(String(info.permId))}"]`
+      );
+      if (isVisibleFocusable(byPerm)) return byPerm;
+    }
+
+    if (info?.zoneId) {
+      const zoneEl = document.getElementById(info.zoneId);
+      const firstInZone = zoneEl?.querySelector("button:not([disabled])");
+      if (isVisibleFocusable(firstInZone)) return firstInZone;
+    }
+
+    if (info?.seat === 0 || info?.seat === 1) {
+      const gyBtn = this.seatEls[info.seat]?.gyBtn;
+      if (isVisibleFocusable(gyBtn)) return gyBtn;
+    }
+
+    const playBtn = document.getElementById("play-pause-btn");
+    if (isVisibleFocusable(playBtn)) return playBtn;
+
+    return null;
+  }
+
+  openCardModal(item, cardDef, openerEl = null) {
+    this._captureModalOpener(openerEl);
     this.els.modalTitle.textContent = item.card;
     this.els.modalBody.innerHTML = "";
 
@@ -1297,8 +1422,8 @@ export class BoardRenderer {
     this.els.modalCloseBtn.focus();
   }
 
-  openPileModal(title, items) {
-    this._captureModalOpener();
+  openPileModal(title, items, openerEl = null) {
+    this._captureModalOpener(openerEl);
     this.els.modalTitle.textContent = `${title} (${items.length})`;
     this.els.modalBody.innerHTML = "";
 
@@ -1329,9 +1454,12 @@ export class BoardRenderer {
     if (this.els.modal.hidden) return;
     this.els.modal.hidden = true;
     const opener = this._modalOpener;
+    const info = this._modalOpenerInfo;
     this._modalOpener = null;
-    if (opener && opener.isConnected) {
-      opener.focus();
+    this._modalOpenerInfo = null;
+    const target = this._resolveModalFocusTarget(opener, info);
+    if (target) {
+      target.focus();
     }
   }
 

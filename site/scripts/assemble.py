@@ -19,7 +19,6 @@ remote engine base URL in `<meta name="mtgk-engine-base">`.
 from __future__ import annotations
 
 import argparse
-import gzip
 import html
 import os
 import re
@@ -28,6 +27,7 @@ import sys
 import tempfile
 import urllib.parse
 import zipfile
+import zlib
 from pathlib import Path
 
 MAX_TOTAL_BYTES = 25_000_000
@@ -38,21 +38,22 @@ EXCLUDED_SITE_FILES = {".gitignore", ".DS_Store", "Thumbs.db"}
 REQUIRED_ENGINE_FILES = (
     "engine.wasm.gz",
     "basilisk-3.bin",
+    "basilisk-3.manifest.json",
     "engine.js",
     "worker.js",
 )
-
-DEMOTAPE_OMITTED_ENGINE_FILES = {
-    "engine.wasm.gz",
-    "basilisk-3.bin",
-}
 
 DEMOTAPE_REQUIRED_ENGINE_FILES = (
+    "basilisk-3.manifest.json",
     "engine.js",
     "worker.js",
 )
 
-DEMOTAPE_ALLOWED_EXTENSIONS = {".html", ".css", ".js", ".json"}
+OPTIONAL_ENGINE_FILES = (
+    "receipt.json",
+)
+
+DEMOTAPE_ALLOWED_EXTENSIONS = {".html", ".css", ".js", ".json", ".png"}
 
 TEXT_EXTENSIONS = {
     ".html",
@@ -71,23 +72,33 @@ TEXT_EXTENSIONS = {
 EM_DASH = "\u2014"
 
 # Hard-failure user/home path patterns: never allowlisted anywhere (text, JSON,
-# raw binaries, or decompressed gzip payloads).
+# raw binaries, gzip header fields, or decompressed gzip payloads).
+# Allowing a preceding '/' catches file:///Users/... and file:///home/... while
+# rejecting web URLs like https://example.com/Users/... (preceded by a domain char).
 HARD_USER_PATH_PATTERNS: list[tuple[str, re.Pattern[bytes]]] = [
     (
         "Windows user directory path",
         re.compile(rb"(?<![A-Za-z0-9_])[A-Za-z]:(?:/|\\+)users(?:/|\\+|\b)", re.IGNORECASE),
     ),
     (
+        "file:// user/home URI",
+        re.compile(rb"file://+(?:localhost)?/(?:users|home)(?:/|\b)", re.IGNORECASE),
+    ),
+    (
+        "file:// Windows drive URI",
+        re.compile(rb"file://+[A-Za-z]:(?:/|\\+)", re.IGNORECASE),
+    ),
+    (
         "macOS /Users/ path",
-        re.compile(rb"(?<![A-Za-z0-9_.:/-])/Users/"),
+        re.compile(rb"(?<![A-Za-z0-9_.:-])/Users/"),
     ),
     (
         "lowercase /users/<name> path",
-        re.compile(rb"(?<![A-Za-z0-9_.:/-])/users/[A-Za-z0-9_.-]+"),
+        re.compile(rb"(?<![A-Za-z0-9_.:-])/users/[A-Za-z0-9_.-]+"),
     ),
     (
         "Linux /home/ path",
-        re.compile(rb"(?<![A-Za-z0-9_.:/-])/home/"),
+        re.compile(rb"(?<![A-Za-z0-9_.:-])/home/"),
     ),
 ]
 
@@ -228,7 +239,7 @@ def collect_site_files(site_dir: Path) -> list[tuple[Path, str]]:
 def collect_engine_files(
     engine_dist_dir: Path, *, demotape_mode: bool
 ) -> list[tuple[Path, str]]:
-    """Validate and collect built engine files to place under `engine/`."""
+    """Validate and collect an explicit allowlist of built engine files under `engine/`."""
     if not engine_dist_dir.is_dir():
         raise FileNotFoundError(
             f"Engine dist directory not found: {engine_dist_dir}"
@@ -243,14 +254,118 @@ def collect_engine_files(
             f"Missing required engine files in {engine_dist_dir}: {', '.join(missing)}"
         )
 
+    # Copy ONLY the explicit release/runtime engine files plus optional receipt.json,
+    # never arbitrary extra or debug files left in web/engine/dist/.
     collected: list[tuple[Path, str]] = []
-    for child in sorted(engine_dist_dir.iterdir(), key=lambda p: p.name):
-        if not child.is_file() or child.name.startswith("."):
-            continue
-        if demotape_mode and child.name in DEMOTAPE_OMITTED_ENGINE_FILES:
-            continue
-        collected.append((child, f"engine/{child.name}"))
+    for name in required:
+        collected.append((engine_dist_dir / name, f"engine/{name}"))
+    for name in OPTIONAL_ENGINE_FILES:
+        opt_path = engine_dist_dir / name
+        if opt_path.is_file():
+            collected.append((opt_path, f"engine/{name}"))
+    collected.sort(key=lambda item: item[1])
     return collected
+
+
+def read_gzip_members(raw_bytes: bytes) -> tuple[list[tuple[str, bytes]], bytes]:
+    """
+    Parse every RFC 1952 gzip member in `raw_bytes`, returning
+    (header_fields, decompressed_payload) so FEXTRA, FNAME, FCOMMENT, and
+    the full decompressed payload are all inspected.
+    """
+    fields: list[tuple[str, bytes]] = []
+    chunks: list[bytes] = []
+    remaining = raw_bytes
+    member_idx = 0
+
+    while remaining:
+        if (
+            len(remaining) < 10
+            or remaining[0] != 0x1F
+            or remaining[1] != 0x8B
+            or remaining[2] != 0x08
+        ):
+            raise OSError(f"Invalid gzip header at member {member_idx}")
+
+        flg = remaining[3]
+        pos = 10
+        prefix = "" if member_idx == 0 else f"member {member_idx} "
+
+        # FEXTRA (bit 2)
+        if flg & 0x04:
+            if pos + 2 > len(remaining):
+                raise OSError("Truncated gzip FEXTRA length")
+            xlen = remaining[pos] | (remaining[pos + 1] << 8)
+            pos += 2
+            if pos + xlen > len(remaining):
+                raise OSError("Truncated gzip FEXTRA data")
+            fields.append((f"{prefix}FEXTRA", remaining[pos : pos + xlen]))
+            pos += xlen
+
+        # FNAME (bit 3): NUL-terminated original filename
+        if flg & 0x08:
+            nul = remaining.find(b"\x00", pos)
+            if nul == -1:
+                raise OSError("Unterminated gzip FNAME field")
+            fields.append((f"{prefix}FNAME", remaining[pos:nul]))
+            pos = nul + 1
+
+        # FCOMMENT (bit 4): NUL-terminated comment string
+        if flg & 0x10:
+            nul = remaining.find(b"\x00", pos)
+            if nul == -1:
+                raise OSError("Unterminated gzip FCOMMENT field")
+            fields.append((f"{prefix}FCOMMENT", remaining[pos:nul]))
+            pos = nul + 1
+
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            chunks.append(decomp.decompress(remaining))
+            chunks.append(decomp.flush())
+        except zlib.error as exc:
+            raise OSError(str(exc)) from exc
+        if not decomp.eof:
+            raise OSError("Truncated gzip stream")
+
+        remaining = decomp.unused_data
+        member_idx += 1
+
+    return fields, b"".join(chunks)
+
+
+def _scan_buffer(
+    scan_bytes: bytes, scan_label: str, *, allow_public_allowlist: bool
+) -> tuple[list[str], list[str]]:
+    """Scan a byte buffer for forbidden user/home paths and drive-rooted paths."""
+    errors: list[str] = []
+    allowlisted: list[str] = []
+
+    # 1. Hard-fail user and home paths everywhere (no allowlist).
+    for pat_name, rx in HARD_USER_PATH_PATTERNS:
+        m = rx.search(scan_bytes)
+        if m:
+            ctx = _format_context(scan_bytes, m.start(), m.end())
+            errors.append(
+                f"{scan_label}: matched forbidden {pat_name} near {ctx!r}"
+            )
+
+    # 2. Check all other drive-rooted paths with ~40 bytes of context, allowing
+    #    only exact known public strings from ALLOWED_PUBLIC_DRIVE_STRINGS.
+    for m in DRIVE_ROOTED_PATTERN.finditer(scan_bytes):
+        if allow_public_allowlist and _is_inside_allowlisted_public_string(
+            scan_bytes, m.start(), m.end()
+        ):
+            ctx = _format_context(scan_bytes, m.start(), m.end())
+            allowlisted.append(
+                f"{scan_label} @{m.start()}: allowlisted public string near {ctx!r}"
+            )
+            continue
+        ctx = _format_context(scan_bytes, m.start(), m.end())
+        errors.append(
+            f"{scan_label} @{m.start()}: matched drive-rooted path near {ctx!r}"
+        )
+
+    return errors, allowlisted
 
 
 def _is_inside_allowlisted_public_string(buf: bytes, start: int, end: int) -> bool:
@@ -295,38 +410,36 @@ def scan_file(path: Path, rel_posix: str) -> tuple[list[str], list[str]]:
 
     if path.suffix.lower() == ".gz":
         try:
-            scan_bytes = gzip.decompress(raw_bytes)
-            scan_label = f"{rel_posix} (decompressed)"
+            header_fields, decompressed = read_gzip_members(raw_bytes)
         except OSError as exc:
-            errors.append(f"{rel_posix}: failed to decompress gzip ({exc})")
+            errors.append(f"{rel_posix}: failed to read gzip ({exc})")
             return errors, allowlisted
-    else:
-        scan_bytes = raw_bytes
-        scan_label = rel_posix
 
-    # 1. Hard-fail user and home paths everywhere (no allowlist).
-    for pat_name, rx in HARD_USER_PATH_PATTERNS:
-        m = rx.search(scan_bytes)
-        if m:
-            ctx = _format_context(scan_bytes, m.start(), m.end())
-            errors.append(
-                f"{scan_label}: matched forbidden {pat_name} near {ctx!r}"
+        for field_name, field_bytes in header_fields:
+            f_err, f_allow = _scan_buffer(
+                field_bytes,
+                f"{rel_posix} (gzip header {field_name})",
+                allow_public_allowlist=False,
             )
+            errors.extend(f_err)
+            allowlisted.extend(f_allow)
 
-    # 2. Check all other drive-rooted paths with ~40 bytes of context, allowing
-    #    only exact known public strings from ALLOWED_PUBLIC_DRIVE_STRINGS.
-    for m in DRIVE_ROOTED_PATTERN.finditer(scan_bytes):
-        if _is_inside_allowlisted_public_string(scan_bytes, m.start(), m.end()):
-            ctx = _format_context(scan_bytes, m.start(), m.end())
-            allowlisted.append(
-                f"{scan_label} @{m.start()}: allowlisted public string near {ctx!r}"
-            )
-            continue
-        ctx = _format_context(scan_bytes, m.start(), m.end())
-        errors.append(
-            f"{scan_label} @{m.start()}: matched drive-rooted path near {ctx!r}"
+        p_err, p_allow = _scan_buffer(
+            decompressed,
+            f"{rel_posix} (decompressed)",
+            allow_public_allowlist=True,
         )
+        errors.extend(p_err)
+        allowlisted.extend(p_allow)
+        return errors, allowlisted
 
+    b_err, b_allow = _scan_buffer(
+        raw_bytes,
+        rel_posix,
+        allow_public_allowlist=True,
+    )
+    errors.extend(b_err)
+    allowlisted.extend(b_allow)
     return errors, allowlisted
 
 
