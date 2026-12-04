@@ -22237,7 +22237,11 @@ fn commit_zone_change_batch(
     preserve_known_identity: bool,
 ) -> Result<(), String> {
     match try_commit_zone_change_batch_v1(state, objects, to_zone, preserve_known_identity) {
-        Ok(()) | Err(StopV1::Crossed(_)) => Ok(()),
+        Ok(()) => Ok(()),
+        // A crossing ends the caller's work too: the marker returns through
+        // its `?` to the boundary that settles the latched crossing (round
+        // 13; the FlatV9 mill hook and every other caller's tail stop here).
+        Err(StopV1::Crossed(_)) => Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into()),
         Err(StopV1::Refused(reason)) => Err(reason),
     }
 }
@@ -22283,6 +22287,9 @@ fn commit_public_mill_v1(
         ))
     });
     commit_zone_change_batch(state, objects, Zone::Graveyard, preserve_known_identity)?;
+    // Tests: the mill's completion work never follows a crossing.
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "public mill completion");
     if let Some((owner, marker, journal_start)) = tracked {
         crate::flat_v9_history_v1::on_public_mill_completed_v1(
             state,

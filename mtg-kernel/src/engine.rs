@@ -51938,6 +51938,10 @@ mod t17_r13_preview_tests;
 #[path = "engine/t17_r13_quote_tests.rs"]
 mod t17_r13_quote_tests;
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r13_mill_tests.rs"]
+mod t17_r13_mill_tests;
+
 #[cfg(all(
     test,
     feature = "limited-fdn-fixtures",
