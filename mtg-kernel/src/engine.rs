@@ -6761,8 +6761,8 @@ fn validate_optional_cost_owner_v1(
 }
 
 /// Check a staged ability cost against the source's current or copied form.
-/// An ability keeps the controller it had on the stack, so the payer may be
-/// the source's controller, owner, or controller when it left the battlefield.
+/// The ability keeps the controller it had on the stack, even if control of
+/// its source changes. That player is named by the pending cost.
 fn ability_owns_optional_cost_v1(
     state: &GameState,
     source: ObjectId,
@@ -6772,28 +6772,15 @@ fn ability_owns_optional_cost_v1(
         return false;
     };
     let history = &state.engine.event_history;
-    let departed_controller = history
-        .of_kinds_v2(&[EventKindV1::ZoneChange])
-        .filter_map(|(_, event)| match event {
-            CommittedEvent::ZoneChange {
-                object: moved,
-                from: Zone::Battlefield,
-                controller_before,
-                ..
-            } if *moved == source => Some(*controller_before),
-            _ => None,
-        })
-        .last();
-    let payers = [
-        Some(object.controller),
-        Some(object.owner),
-        departed_controller,
-    ];
+    let payer = match resume {
+        OptionalCostSpellResumeV1::Optional(pending) => pending.player,
+        OptionalCostSpellResumeV1::Sacrifice(pending) => pending.player,
+        OptionalCostSpellResumeV1::Discard(pending) => pending.player,
+    };
     let cost_matches = |program: EffectOp| {
         let instruction = final_printed_instruction_v1(&program);
-        payers.iter().flatten().any(|&payer| {
-            optional_cost_resume_matches_v1(state, source, payer, resume, instruction)
-        })
+        payer.index() < state.players.len()
+            && optional_cost_resume_matches_v1(state, source, payer, resume, instruction)
     };
     let triggered = |printing| {
         trigger::triggers_for(printing)
