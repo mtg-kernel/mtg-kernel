@@ -36,8 +36,10 @@ fn thought_scour_mill_crossing_stops_before_the_mill_completion() {
         }
     }
     assert_eq!(state.stack.last().map(|item| item.source), Some(scour));
-    // The caster passes; the opponent's pass resolves Thought Scour in the
-    // measured interval (the answer and the driver's advance after it).
+    // The caster passes; the opponent's pass resolves Thought Scour, which
+    // asks the caster to select the two milled cards. The measured interval
+    // is the answer after which the cards move (the answer and the driver's
+    // advance after it).
     step(&mut state, Action::Pass).unwrap();
     assert!(
         matches!(
@@ -46,6 +48,43 @@ fn thought_scour_mill_crossing_stops_before_the_mill_completion() {
         ),
         "the opponent holds priority over Thought Scour"
     );
+    let mut action = Action::Pass;
+    let mut chosen = Vec::new();
+    let mut last = None;
+    for _ in 0..6 {
+        let before = state.clone();
+        step(&mut state, action.clone()).unwrap();
+        let decision = advance_until_decision(&mut state);
+        if milled
+            .iter()
+            .any(|&card| state.objects.get(card).zone == Zone::Graveyard)
+        {
+            last = Some((before, action));
+            break;
+        }
+        action = match decision {
+            Decision::ChooseEffectTargets {
+                source,
+                legal_targets,
+                can_finish,
+                ..
+            } if source == scour => {
+                match legal_targets
+                    .iter()
+                    .find(|target| !chosen.contains(*target))
+                    .copied()
+                {
+                    Some(target) if !can_finish => {
+                        chosen.push(target);
+                        Action::ChooseEffectTarget(target)
+                    }
+                    _ => Action::FinishEffectSelection,
+                }
+            }
+            other => panic!("unexpected decision resolving Thought Scour: {other:?}"),
+        };
+    }
+    let (state, action) = last.expect("Thought Scour's mill ran");
     let library = state.players[0].library.len();
     let hand = state.players[0].hand.len();
     let milled_first = |event: &CommittedEvent| {
@@ -60,8 +99,8 @@ fn thought_scour_mill_crossing_stops_before_the_mill_completion() {
         &state,
         scour,
         |s: &mut GameState| {
-            let passed = step(s, Action::Pass);
-            (passed, advance_until_decision_in_driver_v1(s))
+            let answered = step(s, action.clone());
+            (answered, advance_until_decision_in_driver_v1(s))
         },
         milled_first,
     );
