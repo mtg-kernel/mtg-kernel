@@ -85,6 +85,12 @@ mod limited {
     use crate::fake_your_own_death_v50::spell_custody::JournalV50;
     use crate::fishing_pole_v39::lifecycle::JournalV39;
 
+    /// A crossing in the checkpoint after a resolution names the item that
+    /// resolved (lead ruling, round 16).
+    fn resolving_source(state: &GameState) -> ObjectId {
+        state.stack.last().expect("an item resolves").source
+    }
+
     #[test]
     fn conqueror_borrow_crossing_stops_before_the_actual_gain() {
         let mut state = world();
@@ -200,7 +206,7 @@ mod limited {
         before_resolution(&mut state, light, StackItemKind::Spell, &[]);
         let ((_, decision), (crossed, _)) = at_bound(
             &state,
-            ObjectId(0),
+            light,
             |state| answer_and_advance(state, Action::Pass),
             |event| matches!(event, CommittedEvent::BanishingCollectedV1 { source } if source.source == light),
         );
@@ -384,7 +390,7 @@ mod limited {
                 CommittedEvent::FiendishPandaCaptureCollectedV1 { .. }
             )
         };
-        let (fit, crossed) = resolve_at_bound(&state, ObjectId(0), collected);
+        let (fit, crossed) = resolve_at_bound(&state, resolving_source(&state), collected);
         assert_eq!(
             fit.engine
                 .event_history
@@ -509,9 +515,9 @@ mod limited {
             matches!(event, CommittedEvent::FakeJournalV50 { journal }
                 if matches!(journal.as_ref(), JournalV50::DeathCollected { .. }))
         };
-        let (fit, _) = resolve_at_bound(&state, ObjectId(0), is_input);
-        resolve_at_bound(&state, ObjectId(0), is_collected);
-        resolve_at_bound(&state, ObjectId(0), |event| {
+        let (fit, _) = resolve_at_bound(&state, resolving_source(&state), is_input);
+        resolve_at_bound(&state, resolving_source(&state), is_collected);
+        resolve_at_bound(&state, resolving_source(&state), |event| {
             matches!(event, CommittedEvent::FakeJournalV50 { journal }
                 if matches!(journal.as_ref(), JournalV50::CollectionCompleted { .. }))
         });
@@ -629,7 +635,7 @@ mod limited {
         let collected = |event: &CommittedEvent| {
             matches!(event, CommittedEvent::AuthorityEntryCollectedV1 { .. })
         };
-        let (fit, crossed) = resolve_at_bound(&state, ObjectId(0), collected);
+        let (fit, crossed) = resolve_at_bound(&state, resolving_source(&state), collected);
         assert_eq!(
             fit.engine
                 .event_history
@@ -672,7 +678,7 @@ mod limited {
         state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
         cast(&mut state, raise);
         before_resolution(&mut state, raise, StackItemKind::Spell, &[]);
-        let (fit, _) = resolve_at_bound(&state, ObjectId(0), |event| {
+        let (fit, _) = resolve_at_bound(&state, resolving_source(&state), |event| {
             matches!(event, CommittedEvent::ArahboTokenCollectedV1 { .. })
         });
         assert_eq!(
@@ -707,7 +713,7 @@ mod limited {
         state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 6;
         cast(&mut state, terror);
         before_resolution(&mut state, terror, StackItemKind::Spell, &[]);
-        let (fit, _) = resolve_at_bound(&state, ObjectId(0), |event| {
+        let (fit, _) = resolve_at_bound(&state, resolving_source(&state), |event| {
             matches!(event, CommittedEvent::GarrukDrawCollectedV1 { .. })
         });
         assert_eq!(
@@ -964,7 +970,7 @@ mod limited {
         };
         let ((fit, _), (crossed, _)) = at_bound(
             &state,
-            ObjectId(0),
+            attackers[0],
             |state| answer_and_advance(state, Action::DeclareAttackers(attackers.to_vec())),
             is_collection,
         );
@@ -1005,7 +1011,7 @@ mod limited {
         );
         let collected =
             |event: &CommittedEvent| matches!(event, CommittedEvent::ConquerorCollectedV49 { .. });
-        let (fit, _) = resolve_at_bound(&state, ObjectId(0), collected);
+        let (fit, _) = resolve_at_bound(&state, resolving_source(&state), collected);
         assert_eq!(
             fit.engine
                 .event_history
