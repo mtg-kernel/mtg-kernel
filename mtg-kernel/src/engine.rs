@@ -35796,11 +35796,11 @@ fn apply_choose_spell_copy_payment(state: &mut GameState, pay: bool) -> Result<(
             player: pending.player,
         });
     // A crossing payment receipt ends the answer: the copy stays at its
-    // payment stage, and the crossing settles with the resolving spell.
+    // payment stage, and the crossing settles with the resolving spell. The
+    // pending copy names that spell, so nothing (no stack scan, zone check
+    // or clone of the parent) runs between the crossing and its settlement.
     if let Err(crossed) = receipt {
-        if let Ok((_, parent)) = pending_spell_copy_parent(state, &pending) {
-            crossed.settle_at(state, parent.source);
-        }
+        crossed.settle_at(state, pending.resolving_source);
         return Ok(());
     }
     state
