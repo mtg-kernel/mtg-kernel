@@ -19,6 +19,35 @@ function resolveRelativeUrl(relPath) {
   return new URL(relPath, window.location.href).href;
 }
 
+/**
+ * Resolve absolute URLs for the same-origin worker and for the wasm/bot assets.
+ *
+ * In the default build, all assets resolve relative to the page under ./engine/.
+ * In the demotape build, `<meta name="mtgk-engine-base" content="https://...">`
+ * points `wasmUrl` and `botUrl` at the remote CORS-enabled engine base while
+ * keeping `worker.js` and `engine.js` same-origin.
+ */
+function resolveEngineAssetUrls() {
+  const workerUrl = resolveRelativeUrl(DEFAULT_WORKER_PATH);
+  const meta = document.querySelector('meta[name="mtgk-engine-base"]');
+  const rawBase = (meta?.getAttribute("content") || "").trim();
+  if (rawBase) {
+    const normalizedBase = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+    return {
+      workerUrl,
+      wasmUrl: new URL("engine.wasm.gz", normalizedBase).href,
+      botUrl: new URL("basilisk-3.bin", normalizedBase).href,
+      remoteBase: normalizedBase,
+    };
+  }
+  return {
+    workerUrl,
+    wasmUrl: resolveRelativeUrl(DEFAULT_WASM_PATH),
+    botUrl: resolveRelativeUrl(DEFAULT_BOT_PATH),
+    remoteBase: null,
+  };
+}
+
 export class EngineClient {
   constructor() {
     this.worker = null;
@@ -53,9 +82,7 @@ export class EngineClient {
       return this.readyInfo;
     }
 
-    const workerUrl = resolveRelativeUrl(DEFAULT_WORKER_PATH);
-    const wasmUrl = resolveRelativeUrl(DEFAULT_WASM_PATH);
-    const botUrl = resolveRelativeUrl(DEFAULT_BOT_PATH);
+    const { workerUrl, wasmUrl, botUrl } = resolveEngineAssetUrls();
 
     onStatus?.("Checking WebAssembly engine bundle...");
     const probe = await this._probeWorker(workerUrl);

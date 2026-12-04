@@ -275,6 +275,12 @@ a:hover {
   animation: pulseDot 2.2s ease-in-out infinite;
 }
 
+.status-dot.idle {
+  background: #87a2ab;
+  box-shadow: none;
+  animation: none;
+}
+
 .status-dot.busy {
   background: var(--warn);
   box-shadow: 0 0 9px rgba(247, 195, 102, 0.75);
@@ -2136,6 +2142,17 @@ a:hover {
 .candidate-row.is-chosen.seat-1 .prob-fill {
   background: linear-gradient(90deg, #4ca6f7, #9ed5ff);
   box-shadow: 0 0 10px rgba(128, 199, 255, 0.5);
+}
+
+.candidate-row.is-outside-top5 {
+  border-style: dashed;
+}
+
+.candidate-outside-note {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
 }
 
 .forced-note {

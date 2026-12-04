@@ -627,15 +627,23 @@ export function formatCounterLabel(key, count) {
 
 /**
  * Format a clean, plain-English one-line caption for a frame.
+ * Only replaces the final frame of a collapsed run with the grouped mill
+ * headline when `collapsedView` is true (autoplay); manual stepping and
+ * scrubbing always display the individual decision.
  */
-export function formatActionCaption(frame, deckNames, trace = null) {
+export function formatActionCaption(
+  frame,
+  deckNames,
+  trace = null,
+  { collapsedView = false } = {}
+) {
   if (!frame) return "";
 
-  // If this frame completes a collapsed run (e.g. Balustrade Spy milling 40 cards),
-  // show the collapsed moment headline when viewed via playback or run-end.
-  const collapsed = trace?.runByEndIndex?.get(frame.frameIndex);
-  if (collapsed && collapsed.isMill) {
-    return collapsed.summaryCaption;
+  if (collapsedView) {
+    const collapsed = trace?.runByEndIndex?.get(frame.frameIndex);
+    if (collapsed && collapsed.isMill) {
+      return collapsed.summaryCaption;
+    }
   }
 
   const seat = SEAT_LABELS[frame.actor] || "Basilisk";
@@ -1012,9 +1020,40 @@ export function groupLandStacks(lands) {
 }
 
 /**
- * Describe how a game ended (the final blow) without em-dashes.
- * Handles real kernel traces where the final frame is often "Pass" resolving
- * lethal combat damage or a lethal spell/trigger from the stack.
+ * Format the Game-Over banner headline honestly from winner + result.reason,
+ * distinguishing true draws from games stopped at an engine limit or halt.
+ */
+export function formatGameResultHeadline(trace, deckNames) {
+  const winner = trace?.result?.winner;
+  if (winner === 0 || winner === 1) {
+    const deckName = Array.isArray(deckNames) ? deckNames[winner] : trace.decks?.[winner] || "";
+    return `${SEAT_LABELS[winner]} (${deckName}) wins`;
+  }
+  const r = String(trace?.result?.reason || "").trim().toLowerCase();
+  if (r === "draw" || r.includes("draw") || r === "game_over") {
+    return "Game ended in a draw";
+  }
+  if (
+    r.includes("decision") ||
+    r.includes("step") ||
+    r.includes("turn") ||
+    r.includes("limit") ||
+    r.includes("cap") ||
+    r.includes("max_") ||
+    r.includes("truncat")
+  ) {
+    return "Game stopped at engine limit";
+  }
+  if (r.startsWith("fail_closed") || r.includes("halt") || r.includes("error") || r.includes("abort")) {
+    return "Game stopped by engine safety halt";
+  }
+  return "Game ended without a winner";
+}
+
+/**
+ * Describe how a game ended using strictly observed state changes (life change,
+ * stack resolution, poison, empty library, or terminal reason), without
+ * inferring damage attribution across attackers or blockers.
  */
 export function describeFinalBlow(trace, deckNames) {
   const frames = trace?.frames || [];
@@ -1026,73 +1065,80 @@ export function describeFinalBlow(trace, deckNames) {
   const loser = winner === 0 ? 1 : winner === 1 ? 0 : null;
   const life = trace.result?.life || [last.state.players[0].life, last.state.players[1].life];
   const turn = trace.result?.turn || last.turn;
+  const rawReason = String(trace.result?.reason || "").trim();
+  const r = rawReason.toLowerCase();
   const lifePart = `Final life: ${life[0]} to ${life[1]} on Turn ${turn}.`;
 
-  // Detect lethal life drop amount on the final frame
-  const loserDrop =
-    loser !== null && prev
-      ? Math.max(0, prev.state.players[loser].life - last.state.players[loser].life)
-      : 0;
-
-  // 1. Check if a stack spell/trigger resolved for lethal (e.g. Lotleth Giant trigger!)
-  if (prev && prev.state.stack.length > 0 && last.state.stack.length === 0 && loser !== null && life[loser] <= 0) {
-    const topItem = prev.state.stack[prev.state.stack.length - 1];
-    const sourceOwner = SEAT_LABELS[topItem.controller] || "Basilisk";
-    const dmgPhrase = loserDrop > 0 ? `${loserDrop} lethal damage` : "lethal damage";
-    return `Final blow: ${sourceOwner}'s ${prettifyEngineText(topItem.label)} dealt ${dmgPhrase}. ${lifePart}`;
+  // Non-decisive terminal outcomes (winner === null): distinguish draw vs limit/halt
+  if (winner !== 0 && winner !== 1) {
+    if (r === "draw" || r.includes("draw") || r === "game_over") {
+      return `The game ended in a draw on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`;
+    }
+    if (
+      r.includes("decision") ||
+      r.includes("step") ||
+      r.includes("turn") ||
+      r.includes("limit") ||
+      r.includes("cap") ||
+      r.includes("max_") ||
+      r.includes("truncat")
+    ) {
+      const decisions = trace.result?.decisions ?? frames.length;
+      const reasonTag = rawReason ? `${rawReason}, ` : "";
+      return `Stopped at the engine's cap (${reasonTag}${decisions} decisions) on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`;
+    }
+    if (r.startsWith("fail_closed") || r.includes("halt") || r.includes("error") || r.includes("abort")) {
+      return `The engine halted this game (${rawReason}) on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`;
+    }
+    return rawReason
+      ? `Game ended without a winner (${rawReason}) on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`
+      : `Game ended without a winner on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`;
   }
 
-  // 2. Check if combat attackers dealt lethal damage on the final combat frame
+  // Observed life change on the final frame (never inferring damage attribution)
+  const prevLoserLife = prev ? prev.state.players[loser].life : null;
+  const finalLoserLife = last.state.players[loser].life;
+  const lifeChanged = prevLoserLife !== null && prevLoserLife !== finalLoserLife;
+
+  // 1. Stack spell/trigger resolved as the losing seat dropped to 0 or less
   if (
     prev &&
-    last.phase.toLowerCase() === "combat" &&
-    winner !== null &&
-    loser !== null &&
-    life[loser] <= 0
+    prev.state.stack.length > 0 &&
+    last.state.stack.length === 0 &&
+    lifeChanged &&
+    finalLoserLife <= 0
   ) {
-    const attackers = prev.state.players[winner].battlefield.filter((p) => p.attacking);
-    const dmgPhrase = loserDrop > 0 ? `${loserDrop} lethal combat damage` : "lethal combat damage";
-    if (attackers.length === 1) {
-      return `Final blow: ${SEAT_LABELS[winner]}'s ${attackers[0].card} dealt ${dmgPhrase}. ${lifePart}`;
-    }
-    if (attackers.length > 1) {
-      const uniqueNames = [...new Set(attackers.map((a) => a.card))].slice(0, 2).join(" and ");
-      return `Final blow: ${SEAT_LABELS[winner]}'s attackers (${uniqueNames}) dealt ${dmgPhrase}. ${lifePart}`;
-    }
-    return `Final blow: ${SEAT_LABELS[winner]} dealt ${dmgPhrase}. ${lifePart}`;
+    const topItem = prev.state.stack[prev.state.stack.length - 1];
+    const sourceOwner = SEAT_LABELS[topItem.controller] || "Basilisk";
+    return `${SEAT_LABELS[loser]} went from ${prevLoserLife} to ${finalLoserLife} life as ${sourceOwner}'s ${prettifyEngineText(topItem.label)} resolved. ${lifePart}`;
   }
 
-  // 3. Otherwise walk back past passes and mana taps to find the decisive action
-  let decisive = last;
-  for (let i = frames.length - 1; i >= Math.max(0, frames.length - 8); i--) {
-    const f = frames[i];
-    const k = (f.choice?.kind || "").toLowerCase();
-    if (!isPassChoice(f.choice) && k !== "activate_mana_ability") {
-      decisive = f;
-      break;
-    }
+  // 2. Combat step ended as the losing seat dropped to 0 or less
+  if (last.phase.toLowerCase() === "combat" && lifeChanged && finalLoserLife <= 0) {
+    return `${SEAT_LABELS[loser]} went from ${prevLoserLife} to ${finalLoserLife} life in Turn ${turn} combat. Final life: ${life[0]} to ${life[1]}.`;
   }
 
-  const caption = formatActionCaption(decisive, deckNames, trace);
-  const r = String(trace.result?.reason || "").toLowerCase();
-  let reasonPhrase = "";
-  if (loser !== null && life[loser] <= 0) {
-    reasonPhrase = `life dropped to ${life[loser]}`;
-  } else if (loser !== null && last.state.players[loser].poison >= 10) {
-    reasonPhrase = "10 poison counters";
-  } else if (loser !== null && last.state.players[loser].library === 0 && r !== "concede") {
-    reasonPhrase = "empty library";
-  } else if (r.includes("concede")) {
-    reasonPhrase = "concession";
-  } else if (r.includes("draw")) {
-    reasonPhrase = "draw";
-  } else if (r.includes("limit") || r.includes("truncat")) {
-    reasonPhrase = "step limit reached";
+  // 3. Any other observed final-frame life drop to 0 or less
+  if (lifeChanged && finalLoserLife <= 0) {
+    return `${SEAT_LABELS[loser]} went from ${prevLoserLife} to ${finalLoserLife} life on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`;
   }
 
-  return reasonPhrase
-    ? `Final blow: ${caption} (${reasonPhrase}). ${lifePart}`
-    : `Final blow: ${caption}. ${lifePart}`;
+  // 4. Other observed terminal conditions
+  if (life[loser] <= 0) {
+    return `${SEAT_LABELS[loser]} finished at ${life[loser]} life on Turn ${turn}. Final life: ${life[0]} to ${life[1]}.`;
+  }
+  if (last.state.players[loser].poison >= 10) {
+    return `${SEAT_LABELS[loser]} reached ${last.state.players[loser].poison} poison counters on Turn ${turn}. ${lifePart}`;
+  }
+  if (last.state.players[loser].library === 0 && !r.includes("concede")) {
+    return `${SEAT_LABELS[loser]} lost with an empty library on Turn ${turn}. ${lifePart}`;
+  }
+  if (r.includes("concede")) {
+    return `${SEAT_LABELS[loser]} conceded on Turn ${turn}. ${lifePart}`;
+  }
+
+  void deckNames;
+  return `${SEAT_LABELS[winner]} won on Turn ${turn}. ${lifePart}`;
 }
 
 /**

@@ -34,10 +34,12 @@ class LiveArenaApp {
 
     this.currentTrace = null;
     this.batchTraces = [];
+    this.batchBestIndex = 0;
     this.batchSelectedIndex = 0;
     this.batchTotalMs = 0;
 
     this.frameIndex = 0;
+    this._previewingIndex = null;
     this.isPlaying = false;
     this.speed = 1;
     this._timerId = null;
@@ -220,16 +222,20 @@ class LiveArenaApp {
     if (shareSpec) {
       this.els.gateSharedNote.hidden = false;
       this.els.gateSharedNote.textContent = `Shared game ready to replay: ${shareSpec.decks[0]} vs ${shareSpec.decks[1]} (seed ${shareSpec.seed}).`;
+      this.els.liveBannerText.textContent = "Tap below to download the engine (~9 MB) and replay this shared game.";
     } else {
       this.els.gateSharedNote.hidden = true;
+      this.els.liveBannerText.textContent = "Tap below to download the engine (~9 MB) and deal.";
     }
+    this.els.engineDot.className = "status-dot idle";
+    this.els.runtimeModePill.hidden = true;
     this.els.dataGateOverlay.hidden = false;
     this.els.loadingOverlay.hidden = true;
     this.els.errorOverlay.hidden = true;
   }
 
   _showError(title, message) {
-    this.pause();
+    this.pause({ settlePreview: false });
     this.els.loadingOverlay.hidden = true;
     this.els.dataGateOverlay.hidden = true;
     this.els.errorTitle.textContent = title;
@@ -257,6 +263,7 @@ class LiveArenaApp {
     );
     this._setControlsDisabled(true);
     this.els.engineDot.className = "status-dot busy";
+    this.els.liveBannerText.textContent = "Loading live WebAssembly engine...";
 
     try {
       const readyInfo = await this.engine.load({
@@ -353,13 +360,16 @@ class LiveArenaApp {
    */
   async dealFresh() {
     const gen = ++this._dealGeneration;
-    this.pause();
+    this.pause({ settlePreview: false });
     this._hideError();
     this._setControlsDisabled(true);
     this.els.engineDot.className = "status-dot busy";
 
     const useBestOf5 = this.els.bestOf5Toggle.checked;
     const count = useBestOf5 ? 5 : 1;
+    this.els.liveBannerText.textContent = useBestOf5
+      ? "Playing 5 fresh games in your browser..."
+      : "Dealing a fresh game in your browser...";
 
     this._showLoading(
       useBestOf5 ? "Dealing 5 brand-new games..." : "Shuffling and dealing a fresh game...",
@@ -407,6 +417,7 @@ class LiveArenaApp {
       }
 
       this.batchTraces = traces;
+      this.batchBestIndex = bestIdx;
       this.batchSelectedIndex = bestIdx;
       this.batchTotalMs = totalMs;
 
@@ -425,8 +436,7 @@ class LiveArenaApp {
       });
 
       if (useBestOf5) {
-        this.els.liveBannerText.textContent =
-          "Your browser just played 5 new games. Showing the closest one.";
+        this._updateBatchStatusText();
         this._renderBatchTray();
       } else {
         this.els.liveBannerText.textContent =
@@ -451,10 +461,13 @@ class LiveArenaApp {
    */
   async dealSpecificGame({ seed, decks, startingSeat }, { isSharedLink = false } = {}) {
     const gen = ++this._dealGeneration;
-    this.pause();
+    this.pause({ settlePreview: false });
     this._hideError();
     this._setControlsDisabled(true);
     this.els.engineDot.className = "status-dot busy";
+    this.els.liveBannerText.textContent = isSharedLink
+      ? "Computing shared seed live in your browser..."
+      : "Dealing a fresh game in your browser...";
     this.els.batchSummary.hidden = true;
 
     this._showLoading(
@@ -468,6 +481,7 @@ class LiveArenaApp {
       if (gen !== this._dealGeneration) return;
 
       this.batchTraces = [trace];
+      this.batchBestIndex = 0;
       this.batchSelectedIndex = 0;
       this.batchTotalMs = trace.meta.compute_ms || 0;
       this.metrics.perGameComputeMs.push(trace.meta.compute_ms || 0);
@@ -503,7 +517,7 @@ class LiveArenaApp {
   }
 
   _loadTrace(trace, { computeSummary }) {
-    this.pause();
+    this.pause({ settlePreview: false });
     this.currentTrace = trace;
     this.frameIndex = 0;
     this.renderer.resetTracking();
@@ -557,6 +571,16 @@ class LiveArenaApp {
     return url.href;
   }
 
+  _updateBatchStatusText() {
+    if (this.batchTraces.length <= 1) return;
+    const count = this.batchTraces.length;
+    if (this.batchSelectedIndex === this.batchBestIndex) {
+      this.els.liveBannerText.textContent = `Your browser just played ${count} new games. Showing the closest one.`;
+    } else {
+      this.els.liveBannerText.textContent = `Your browser just played ${count} new games. Showing Game #${this.batchSelectedIndex + 1} (closest was Game #${this.batchBestIndex + 1}).`;
+    }
+  }
+
   _renderBatchTray() {
     if (this.batchTraces.length <= 1) {
       this.els.batchSummary.hidden = true;
@@ -571,7 +595,9 @@ class LiveArenaApp {
     }
     parts.push(`final gap ${ex.finalGap} life`);
     parts.push(`${ex.turns} turns`);
-    this.els.batchSummaryReason.textContent = `Showing Game ${this.batchSelectedIndex + 1} (${parts.join(", ")})`;
+    const closestNote =
+      this.batchSelectedIndex === this.batchBestIndex ? ", closest" : "";
+    this.els.batchSummaryReason.textContent = `Showing Game ${this.batchSelectedIndex + 1} (${parts.join(", ")}${closestNote})`;
 
     this.els.batchGamePills.innerHTML = "";
     this.batchTraces.forEach((tr, idx) => {
@@ -590,6 +616,7 @@ class LiveArenaApp {
       btn.addEventListener("click", () => {
         if (idx === this.batchSelectedIndex) return;
         this.batchSelectedIndex = idx;
+        this._updateBatchStatusText();
         this._renderBatchTray();
         this._loadTrace(this.batchTraces[idx], {
           computeSummary: `5 games in ${formatDurationMs(this.batchTotalMs)} (Game #${idx + 1}: ${formatDurationMs(tr.meta.compute_ms)})`,
@@ -613,18 +640,27 @@ class LiveArenaApp {
       btn.title = m.label;
       btn.setAttribute("aria-label", `Jump to ${m.label}`);
       btn.addEventListener("click", () => {
-        this.pause();
-        this._goToFrame(m.frameIndex, { animate: true });
+        this.pause({ settlePreview: false });
+        this._goToFrame(m.frameIndex, { animate: true, collapsedView: false });
       });
       this.els.timelineMarkers.appendChild(btn);
     }
   }
 
-  _goToFrame(idx, { animate = true, fromThinkingBeat = false, cinematicFinal = false } = {}) {
+  _goToFrame(
+    idx,
+    {
+      animate = true,
+      fromThinkingBeat = false,
+      cinematicFinal = false,
+      collapsedView = false,
+    } = {}
+  ) {
     if (!this.currentTrace || !this.currentTrace.frames.length) return;
     const maxIdx = this.currentTrace.frames.length - 1;
     const clamped = Math.max(0, Math.min(idx, maxIdx));
     this.frameIndex = clamped;
+    this._previewingIndex = null;
 
     this.els.timelineSlider.value = String(clamped);
     const frame = this.currentTrace.frames[clamped];
@@ -637,6 +673,7 @@ class LiveArenaApp {
       animate,
       fromThinkingBeat,
       cinematicFinal,
+      collapsedView,
     });
   }
 
@@ -651,7 +688,7 @@ class LiveArenaApp {
     this._scheduleNextFrame();
   }
 
-  pause() {
+  pause({ settlePreview = true } = {}) {
     this.isPlaying = false;
     if (this._timerId !== null) {
       clearTimeout(this._timerId);
@@ -660,6 +697,12 @@ class LiveArenaApp {
     if (this._thinkTimerId !== null) {
       clearTimeout(this._thinkTimerId);
       this._thinkTimerId = null;
+    }
+    const pendingPreview = this._previewingIndex;
+    this._previewingIndex = null;
+    if (settlePreview && pendingPreview !== null && this.currentTrace) {
+      // Keep board, panel, slider, and step counter synchronized on pause
+      this._goToFrame(pendingPreview, { animate: false, collapsedView: false });
     }
     this._syncPlayButton();
   }
@@ -674,8 +717,14 @@ class LiveArenaApp {
 
   stepBy(delta) {
     if (!this.currentTrace) return;
-    this.pause();
-    this._goToFrame(this.frameIndex + delta, { animate: true });
+    const baseIdx =
+      this._previewingIndex !== null
+        ? delta > 0
+          ? this._previewingIndex - 1
+          : this._previewingIndex
+        : this.frameIndex;
+    this.pause({ settlePreview: false });
+    this._goToFrame(baseIdx + delta, { animate: true, collapsedView: false });
   }
 
   _findNextPlayableIndex(fromIndex) {
@@ -730,11 +779,21 @@ class LiveArenaApp {
       if (!this.isPlaying || !this.currentTrace) return;
 
       if (useThinkingBeat) {
-        // Short "thinking" beat: bars grow first, then chosen move lights up
-        this.renderer.renderThinkingPreview(this.currentTrace, nextIdx);
+        // Short "thinking" beat: render exact pre-decision board state
+        // (frames[nextIdx - 1].state) alongside decision nextIdx's odds
+        const preIdx = Math.max(0, nextIdx - 1);
+        this.frameIndex = preIdx;
+        this._previewingIndex = nextIdx;
+        this.els.timelineSlider.value = String(preIdx);
+        this.els.frameCounter.textContent = `Step ${nextIdx + 1} / ${frames.length} (choosing)`;
+        this.els.stepBackBtn.disabled = preIdx <= 0;
+        this.els.stepFwdBtn.disabled = false;
+
+        this.renderer.renderThinkingPreview(this.currentTrace, nextIdx, { animate: true });
         this._thinkTimerId = setTimeout(() => {
           this._thinkTimerId = null;
           if (!this.isPlaying || !this.currentTrace) return;
+          this._previewingIndex = null;
           this._commitPlaybackFrame(nextIdx, true);
         }, thinkMs);
       } else {
@@ -745,13 +804,15 @@ class LiveArenaApp {
 
   _commitPlaybackFrame(nextIdx, fromThinkingBeat) {
     const isFinal = nextIdx >= this.currentTrace.frames.length - 1;
+    const collapsedView = Boolean(this.currentTrace.runByEndIndex?.has(nextIdx));
     this._goToFrame(nextIdx, {
       animate: true,
       fromThinkingBeat,
       cinematicFinal: isFinal,
+      collapsedView,
     });
     if (isFinal) {
-      this.pause();
+      this.pause({ settlePreview: false });
     } else {
       this._scheduleNextFrame();
     }
@@ -889,9 +950,9 @@ class LiveArenaApp {
     });
 
     this.els.timelineSlider.addEventListener("input", () => {
-      this.pause();
+      this.pause({ settlePreview: false });
       const idx = Number(this.els.timelineSlider.value) || 0;
-      this._goToFrame(idx, { animate: false });
+      this._goToFrame(idx, { animate: false, collapsedView: false });
     });
 
     this.els.copyLinkBtn.addEventListener("click", () =>
@@ -909,8 +970,12 @@ class LiveArenaApp {
     });
 
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && this.renderer?.isModalOpen()) {
-        this.renderer.closeModal();
+      // Disable all playback shortcuts while an inspector dialog is open
+      if (this.renderer?.isModalOpen()) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          this.renderer.closeModal();
+        }
         return;
       }
 

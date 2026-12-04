@@ -6,18 +6,27 @@ Uses the Python standard library only (run with `python -I`).
 
 Copies runtime files from `site/` (excluding `dev/`, `scripts/`, `engine/`,
 and dotfiles) plus the built WebAssembly assets from `web/engine/dist/` into
-`engine/`, validates all hygiene and size gates, and optionally writes a zip
-archive with `index.html` at the archive root.
+`engine/`, validates all hygiene and size gates inside a staging directory
+before replacing the destination, and optionally writes a zip archive with
+`index.html` at the archive root.
+
+Supports `--engine-base <absolute-url>` for a demotape-compatible text-only
+bundle that omits `engine.wasm.gz` and `basilisk-3.bin`, keeps `engine.js`,
+`worker.js`, and `basilisk-3.manifest.json` same-origin, and records the
+remote engine base URL in `<meta name="mtgk-engine-base">`.
 """
 
 from __future__ import annotations
 
 import argparse
 import gzip
+import html
 import os
 import re
 import shutil
 import sys
+import tempfile
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -32,6 +41,18 @@ REQUIRED_ENGINE_FILES = (
     "engine.js",
     "worker.js",
 )
+
+DEMOTAPE_OMITTED_ENGINE_FILES = {
+    "engine.wasm.gz",
+    "basilisk-3.bin",
+}
+
+DEMOTAPE_REQUIRED_ENGINE_FILES = (
+    "engine.js",
+    "worker.js",
+)
+
+DEMOTAPE_ALLOWED_EXTENSIONS = {".html", ".css", ".js", ".json"}
 
 TEXT_EXTENSIONS = {
     ".html",
@@ -49,18 +70,130 @@ TEXT_EXTENSIONS = {
 
 EM_DASH = "\u2014"
 
-LOCAL_PATH_PATTERNS: list[tuple[str, re.Pattern[bytes]]] = [
-    ("C:/Users", re.compile(rb"c:/users", re.IGNORECASE)),
-    ("C:\\Users", re.compile(rb"c:\\users", re.IGNORECASE)),
-    ("N:/", re.compile(rb"n:/", re.IGNORECASE)),
-    ("E:/", re.compile(rb"e:/", re.IGNORECASE)),
-    ("D:/", re.compile(rb"d:/", re.IGNORECASE)),
-    ("/home/", re.compile(rb"/home/", re.IGNORECASE)),
+# Hard-failure user/home path patterns: never allowlisted anywhere (text, JSON,
+# raw binaries, or decompressed gzip payloads).
+HARD_USER_PATH_PATTERNS: list[tuple[str, re.Pattern[bytes]]] = [
     (
-        "Windows drive backslash path",
-        re.compile(rb"(?<![A-Za-z0-9_])[ned]:\\[A-Za-z0-9_.-]{3,}", re.IGNORECASE),
+        "Windows user directory path",
+        re.compile(rb"(?<![A-Za-z0-9_])[A-Za-z]:(?:/|\\+)users(?:/|\\+|\b)", re.IGNORECASE),
+    ),
+    (
+        "macOS /Users/ path",
+        re.compile(rb"(?<![A-Za-z0-9_.:/-])/Users/"),
+    ),
+    (
+        "lowercase /users/<name> path",
+        re.compile(rb"(?<![A-Za-z0-9_.:/-])/users/[A-Za-z0-9_.-]+"),
+    ),
+    (
+        "Linux /home/ path",
+        re.compile(rb"(?<![A-Za-z0-9_.:/-])/home/"),
     ),
 ]
+
+# General drive-rooted path check (e.g. C:/work/build/output, D:\foo,
+# JSON-escaped C:\\work\\out, or bare drive roots in comments).
+# Non-user drive-rooted hits are checked against ALLOWED_PUBLIC_DRIVE_STRINGS.
+DRIVE_ROOTED_PATTERN = re.compile(
+    rb"(?<![A-Za-z0-9_])[A-Za-z]:(?:/|\\+)(?:[A-Za-z0-9_.$~-]| )"
+)
+
+# Explicit allowlist of exact known public strings embedded intentionally by
+# the upstream mtg-kernel crate (never user/home paths).
+ALLOWED_PUBLIC_DRIVE_STRINGS: tuple[bytes, ...] = (
+    # Public CI test-skip comment embedded intentionally in mtg-kernel source
+    # inside engine.wasm.gz:
+    # "...artifacts under absolute\n// D:\ / C:\ paths) so they skip cleanly on hosted CI runners..."
+    b"// D:\\ / C:\\ paths) so they skip cleanly on hosted CI runners",
+)
+
+
+def _norm_path(path: Path) -> Path:
+    return Path(os.path.normcase(str(path.resolve())))
+
+
+def paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if a and b are equal or either is an ancestor of the other."""
+    na = _norm_path(a)
+    nb = _norm_path(b)
+    return na == nb or na in nb.parents or nb in na.parents
+
+
+def validate_output_paths(
+    *,
+    out_dir: Path,
+    site_dir: Path,
+    engine_dist: Path,
+    script_path: Path,
+    zip_path: Path | None,
+) -> list[str]:
+    """Reject dangerous output destinations before deleting or writing anything."""
+    errors: list[str] = []
+    nout = _norm_path(out_dir)
+
+    if nout.parent == nout:
+        errors.append(f"--out cannot be a filesystem root: {out_dir}")
+
+    protected = [
+        ("site directory", site_dir),
+        ("engine dist directory", engine_dist),
+        ("assemble script directory", script_path.parent),
+    ]
+    for label, prot in protected:
+        if paths_overlap(out_dir, prot):
+            errors.append(
+                f"--out ({out_dir}) overlaps with {label} ({prot}); refusing to touch inputs"
+            )
+
+    if zip_path is not None:
+        nzip = _norm_path(zip_path)
+        for label, prot in protected:
+            nprot = _norm_path(prot)
+            if nzip == nprot or nprot in nzip.parents:
+                errors.append(
+                    f"--zip-out ({zip_path}) lies inside {label} ({prot}); refusing to write into inputs"
+                )
+        if nzip == nout or nout in nzip.parents:
+            errors.append(
+                f"--zip-out ({zip_path}) overlaps with --out ({out_dir})"
+            )
+
+    return errors
+
+
+def normalize_engine_base(raw_url: str) -> str:
+    """Validate and normalize an absolute http(s) base URL with a trailing slash."""
+    cleaned = raw_url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            f"--engine-base must be an absolute http:// or https:// URL, got: {raw_url!r}"
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            f"--engine-base must not contain a query string or fragment, got: {raw_url!r}"
+        )
+    return cleaned if cleaned.endswith("/") else cleaned + "/"
+
+
+def inject_engine_base_meta(index_html_path: Path, engine_base: str) -> None:
+    """Record the remote engine base URL in a <meta name="mtgk-engine-base"> tag."""
+    text = index_html_path.read_text(encoding="utf-8")
+    meta_tag = f'  <meta name="mtgk-engine-base" content="{html.escape(engine_base, quote=True)}">\n'
+    if re.search(r'<meta\s+name=["\']mtgk-engine-base["\']', text, re.IGNORECASE):
+        updated = re.sub(
+            r'<meta\s+name=["\']mtgk-engine-base["\'][^>]*>\s*',
+            meta_tag,
+            text,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    else:
+        head_close = re.search(r"</head>", text, re.IGNORECASE)
+        if not head_close:
+            raise RuntimeError("index.html is missing a </head> tag")
+        updated = text[: head_close.start()] + meta_tag + text[head_close.start() :]
+    index_html_path.write_text(updated, encoding="utf-8")
 
 
 def collect_site_files(site_dir: Path) -> list[tuple[Path, str]]:
@@ -70,7 +203,6 @@ def collect_site_files(site_dir: Path) -> list[tuple[Path, str]]:
         root_path = Path(root)
         rel_root = root_path.relative_to(site_dir)
 
-        # Prune excluded or hidden directories in-place.
         pruned_dirs = []
         for d in sorted(dirs):
             if d.startswith("."):
@@ -93,15 +225,18 @@ def collect_site_files(site_dir: Path) -> list[tuple[Path, str]]:
     return collected
 
 
-def collect_engine_files(engine_dist_dir: Path) -> list[tuple[Path, str]]:
+def collect_engine_files(
+    engine_dist_dir: Path, *, demotape_mode: bool
+) -> list[tuple[Path, str]]:
     """Validate and collect built engine files to place under `engine/`."""
     if not engine_dist_dir.is_dir():
         raise FileNotFoundError(
             f"Engine dist directory not found: {engine_dist_dir}"
         )
 
+    required = DEMOTAPE_REQUIRED_ENGINE_FILES if demotape_mode else REQUIRED_ENGINE_FILES
     missing = [
-        name for name in REQUIRED_ENGINE_FILES if not (engine_dist_dir / name).is_file()
+        name for name in required if not (engine_dist_dir / name).is_file()
     ]
     if missing:
         raise FileNotFoundError(
@@ -112,13 +247,38 @@ def collect_engine_files(engine_dist_dir: Path) -> list[tuple[Path, str]]:
     for child in sorted(engine_dist_dir.iterdir(), key=lambda p: p.name):
         if not child.is_file() or child.name.startswith("."):
             continue
+        if demotape_mode and child.name in DEMOTAPE_OMITTED_ENGINE_FILES:
+            continue
         collected.append((child, f"engine/{child.name}"))
     return collected
 
 
-def scan_file(path: Path, rel_posix: str) -> list[str]:
-    """Check one assembled file for em-dashes (text) and local path leaks (all)."""
+def _is_inside_allowlisted_public_string(buf: bytes, start: int, end: int) -> bool:
+    """True only when buf[start:end] lies strictly within an allowlisted exact string."""
+    for allowed in ALLOWED_PUBLIC_DRIVE_STRINGS:
+        span_len = len(allowed)
+        search_from = max(0, end - span_len)
+        search_to = min(len(buf), start + span_len)
+        idx = buf.find(allowed, search_from, search_to)
+        while idx != -1:
+            if idx <= start and end <= idx + span_len:
+                return True
+            idx = buf.find(allowed, idx + 1, search_to)
+    return False
+
+
+def _format_context(buf: bytes, start: int, end: int, radius: int = 40) -> str:
+    snippet = buf[max(0, start - radius) : min(len(buf), end + radius)]
+    return snippet.decode("latin1", errors="replace").replace("\r", "\\r").replace("\n", "\\n")
+
+
+def scan_file(path: Path, rel_posix: str) -> tuple[list[str], list[str]]:
+    """
+    Validate one assembled file.
+    Returns (errors, allowlisted_notes).
+    """
     errors: list[str] = []
+    allowlisted: list[str] = []
     raw_bytes = path.read_bytes()
 
     if path.suffix.lower() in TEXT_EXTENSIONS:
@@ -139,30 +299,69 @@ def scan_file(path: Path, rel_posix: str) -> list[str]:
             scan_label = f"{rel_posix} (decompressed)"
         except OSError as exc:
             errors.append(f"{rel_posix}: failed to decompress gzip ({exc})")
-            return errors
+            return errors, allowlisted
     else:
         scan_bytes = raw_bytes
         scan_label = rel_posix
 
-    for pat_name, rx in LOCAL_PATH_PATTERNS:
+    # 1. Hard-fail user and home paths everywhere (no allowlist).
+    for pat_name, rx in HARD_USER_PATH_PATTERNS:
         m = rx.search(scan_bytes)
         if m:
-            snippet_bytes = scan_bytes[max(0, m.start() - 12) : m.end() + 28]
-            snippet = snippet_bytes.decode("latin1", errors="replace").replace("\n", " ")
+            ctx = _format_context(scan_bytes, m.start(), m.end())
             errors.append(
-                f"{scan_label}: matched forbidden local path pattern {pat_name!r} near {snippet!r}"
+                f"{scan_label}: matched forbidden {pat_name} near {ctx!r}"
             )
 
-    return errors
+    # 2. Check all other drive-rooted paths with ~40 bytes of context, allowing
+    #    only exact known public strings from ALLOWED_PUBLIC_DRIVE_STRINGS.
+    for m in DRIVE_ROOTED_PATTERN.finditer(scan_bytes):
+        if _is_inside_allowlisted_public_string(scan_bytes, m.start(), m.end()):
+            ctx = _format_context(scan_bytes, m.start(), m.end())
+            allowlisted.append(
+                f"{scan_label} @{m.start()}: allowlisted public string near {ctx!r}"
+            )
+            continue
+        ctx = _format_context(scan_bytes, m.start(), m.end())
+        errors.append(
+            f"{scan_label} @{m.start()}: matched drive-rooted path near {ctx!r}"
+        )
+
+    return errors, allowlisted
 
 
-def write_zip(out_dir: Path, files: list[tuple[Path, str]], zip_path: Path) -> int:
+def replace_directory_atomically(staging_dir: Path, out_dir: Path) -> None:
+    """Replace out_dir with staging_dir safely, restoring backup on failure."""
+    backup_dir: Path | None = None
+    try:
+        if out_dir.exists():
+            backup_dir = out_dir.parent / f".{out_dir.name}.backup-{os.getpid()}"
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            out_dir.rename(backup_dir)
+        staging_dir.rename(out_dir)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not out_dir.exists():
+            backup_dir.rename(out_dir)
+        raise
+    else:
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir)
+
+
+def write_zip(
+    out_dir: Path,
+    rel_paths: list[str],
+    zip_path: Path,
+    *,
+    allowed_extensions: set[str] | None = None,
+) -> int:
     """Write a zip archive with `index.html` at the archive root."""
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = zip_path.with_suffix(zip_path.suffix + ".tmp")
     try:
         with zipfile.ZipFile(tmp_zip, "w") as zf:
-            for _, rel_posix in files:
+            for rel_posix in rel_paths:
                 src = out_dir / rel_posix
                 compress_type = (
                     zipfile.ZIP_STORED
@@ -176,9 +375,17 @@ def write_zip(out_dir: Path, files: list[tuple[Path, str]], zip_path: Path) -> i
             tmp_zip.unlink()
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        names = set(zf.namelist())
+        names = zf.namelist()
         if "index.html" not in names:
             raise RuntimeError(f"Zip archive missing root index.html: {zip_path}")
+        if allowed_extensions is not None:
+            bad = [
+                n for n in names if Path(n).suffix.lower() not in allowed_extensions
+            ]
+            if bad:
+                raise RuntimeError(
+                    f"Demotape zip contains disallowed file types: {', '.join(bad)}"
+                )
     return zip_path.stat().st_size
 
 
@@ -187,8 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     default_site_dir = script_path.parents[1]
     default_wt_root = script_path.parents[2]
     default_engine_dist = default_wt_root / "web" / "engine" / "dist"
-    default_out_dir = default_wt_root.parent / "out" / "site-dist"
-    default_zip_path = default_wt_root.parent / "out" / "live-basilisk.zip"
+    default_out_root = default_wt_root.parent / "out"
 
     parser = argparse.ArgumentParser(
         description="Assemble deployable static site bundle with hygiene and size checks."
@@ -206,10 +412,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to web/engine/dist/.",
     )
     parser.add_argument(
+        "--engine-base",
+        type=str,
+        default=None,
+        help=(
+            "Absolute http(s) base URL for remote engine.wasm.gz and basilisk-3.bin "
+            "(demotape mode: omits binary/archive engine files and injects meta tag)."
+        ),
+    )
+    parser.add_argument(
         "--out",
         type=Path,
-        default=default_out_dir,
-        help="Output deployable directory (default: ../out/site-dist).",
+        default=None,
+        help=(
+            "Output deployable directory (default: ../out/site-dist, or "
+            "../out/site-dist-demotape when --engine-base is set)."
+        ),
     )
     parser.add_argument(
         "--zip",
@@ -219,22 +437,65 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--zip-out",
         type=Path,
-        default=default_zip_path,
-        help="Path for the zip archive when --zip is passed.",
+        default=None,
+        help=(
+            "Path for the zip archive when --zip is passed (default: "
+            "../out/live-basilisk.zip or ../out/live-basilisk-demotape.zip)."
+        ),
     )
     args = parser.parse_args(argv)
 
+    engine_base: str | None = None
+    if args.engine_base is not None:
+        try:
+            engine_base = normalize_engine_base(args.engine_base)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    demotape_mode = engine_base is not None
+    out_dir = (
+        args.out
+        if args.out is not None
+        else default_out_root / ("site-dist-demotape" if demotape_mode else "site-dist")
+    ).resolve()
+    zip_path = (
+        (
+            args.zip_out
+            if args.zip_out is not None
+            else default_out_root
+            / ("live-basilisk-demotape.zip" if demotape_mode else "live-basilisk.zip")
+        ).resolve()
+        if args.zip
+        else None
+    )
+
     site_dir = args.site_dir.resolve()
     engine_dist = args.engine_dist.resolve()
-    out_dir = args.out.resolve()
-    zip_path = args.zip_out.resolve()
 
-    site_files = collect_site_files(site_dir)
-    engine_files = collect_engine_files(engine_dist)
+    path_errors = validate_output_paths(
+        out_dir=out_dir,
+        site_dir=site_dir,
+        engine_dist=engine_dist,
+        script_path=script_path,
+        zip_path=zip_path,
+    )
+    if path_errors:
+        print("ERROR: unsafe output path:", file=sys.stderr)
+        for err in path_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    try:
+        site_files = collect_site_files(site_dir)
+        engine_files = collect_engine_files(engine_dist, demotape_mode=demotape_mode)
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     all_entries = site_files + engine_files
     all_entries.sort(key=lambda item: item[1])
 
-    # Guard against path collisions.
     seen_rels: set[str] = set()
     for _, rel_posix in all_entries:
         if rel_posix in seen_rels:
@@ -246,47 +507,84 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: index.html missing from assembled site root", file=sys.stderr)
         return 1
 
-    # Rebuild output directory cleanly.
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # Stage everything into a sibling temp directory; never remove out_dir
+    # until the entire staging tree passes every validation check.
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(
+        tempfile.mkdtemp(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent)
+    )
 
-    violations: list[str] = []
-    total_bytes = 0
-    file_rows: list[tuple[str, int]] = []
+    try:
+        for src, rel_posix in all_entries:
+            dst = staging_dir / rel_posix
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
 
-    for src, rel_posix in all_entries:
-        dst = out_dir / rel_posix
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        size = dst.stat().st_size
-        total_bytes += size
-        file_rows.append((rel_posix, size))
-        violations.extend(scan_file(dst, rel_posix))
+        if engine_base is not None:
+            inject_engine_base_meta(staging_dir / "index.html", engine_base)
 
-    # Print every file with its size and the total.
-    name_width = max(len(r[0]) for r in file_rows)
-    for rel_posix, size in file_rows:
-        print(f"{rel_posix:<{name_width}}  {size:>12,} bytes")
-    print("-" * (name_width + 20))
-    print(f"{'TOTAL':<{name_width}}  {total_bytes:>12,} bytes ({total_bytes / 1_000_000:.2f} MB)")
+        violations: list[str] = []
+        allowlisted_notes: list[str] = []
+        total_bytes = 0
+        file_rows: list[tuple[str, int]] = []
 
-    if total_bytes > MAX_TOTAL_BYTES:
-        violations.append(
-            f"Bundle total {total_bytes:,} bytes exceeds limit of {MAX_TOTAL_BYTES:,} bytes"
+        for _, rel_posix in all_entries:
+            dst = staging_dir / rel_posix
+            size = dst.stat().st_size
+            total_bytes += size
+            file_rows.append((rel_posix, size))
+
+            if demotape_mode and dst.suffix.lower() not in DEMOTAPE_ALLOWED_EXTENSIONS:
+                violations.append(
+                    f"{rel_posix}: disallowed extension {dst.suffix!r} in demotape bundle "
+                    f"(allowed: {sorted(DEMOTAPE_ALLOWED_EXTENSIONS)})"
+                )
+
+            file_errors, file_allowed = scan_file(dst, rel_posix)
+            violations.extend(file_errors)
+            allowlisted_notes.extend(file_allowed)
+
+        name_width = max(len(r[0]) for r in file_rows)
+        for rel_posix, size in file_rows:
+            print(f"{rel_posix:<{name_width}}  {size:>12,} bytes")
+        print("-" * (name_width + 20))
+        print(
+            f"{'TOTAL':<{name_width}}  {total_bytes:>12,} bytes ({total_bytes / 1_000_000:.2f} MB)"
         )
 
-    if violations:
-        print("\nASSEMBLY FAILED:", file=sys.stderr)
-        for v in violations:
-            print(f"  - {v}", file=sys.stderr)
-        return 1
+        if allowlisted_notes:
+            print(f"Allowlisted public drive-string matches ({len(allowlisted_notes)}):")
+            for note in allowlisted_notes:
+                print(f"  * {note}")
 
-    if args.zip:
-        zip_size = write_zip(out_dir, all_entries, zip_path)
+        if total_bytes > MAX_TOTAL_BYTES:
+            violations.append(
+                f"Bundle total {total_bytes:,} bytes exceeds limit of {MAX_TOTAL_BYTES:,} bytes"
+            )
+
+        if violations:
+            print("\nASSEMBLY FAILED (destination untouched):", file=sys.stderr)
+            for v in violations:
+                print(f"  - {v}", file=sys.stderr)
+            return 1
+
+        replace_directory_atomically(staging_dir, out_dir)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    if zip_path is not None:
+        zip_size = write_zip(
+            out_dir,
+            [rel for _, rel in all_entries],
+            zip_path,
+            allowed_extensions=DEMOTAPE_ALLOWED_EXTENSIONS if demotape_mode else None,
+        )
         print(f"ZIP: {zip_path} ({zip_size:,} bytes, root: index.html)")
 
-    print(f"OK: assembled {len(file_rows)} files into {out_dir}")
+    if engine_base is not None:
+        print(f"ENGINE_BASE: {engine_base}")
+    print(f"OK: assembled {len(all_entries)} files into {out_dir}")
     return 0
 
 

@@ -9,6 +9,7 @@ import {
   describeFinalBlow,
   formatActionCaption,
   formatCounterLabel,
+  formatGameResultHeadline,
   formatPhaseLabel,
   groupBattlefield,
   groupLandStacks,
@@ -29,6 +30,8 @@ export class BoardRenderer {
     this.bannerDismissed = false;
     this._lifeRollRafs = [null, null];
     this._bannerDelayTimer = null;
+    this._modalOpener = null;
+    this._announcedFinalKey = null;
 
     this.els = {
       tabletop: document.getElementById("tabletop"),
@@ -109,6 +112,7 @@ export class BoardRenderer {
     this.prevGyCount = [null, null];
     this.prevPermDamage.clear();
     this.bannerDismissed = false;
+    this._announcedFinalKey = null;
     this._cancelPendingBanner();
     for (const s of [0, 1]) {
       if (this._lifeRollRafs[s]) {
@@ -169,23 +173,90 @@ export class BoardRenderer {
   }
 
   /**
-   * Phase 1 of a real decision during playback:
-   * Keep the board on the pre-decision state while the Thinking panel grows
-   * Basilisk 3's candidate bars from 0% to their true odds before lighting up
-   * the chosen move.
+   * Shared helper to paint a specific state snapshot onto the felt tabletop,
+   * using `headerMeta` ({ turn, phase, step, active_seat }) for turn/phase/seat
+   * indicators so both pre-decision previews and committed frames render
+   * accurate board state.
    */
-  renderThinkingPreview(trace, frameIndex) {
+  _renderBoardState(trace, stateObj, headerMeta, deckNames, { shouldAnimate, isFinal }) {
+    const prevRects = shouldAnimate ? this._captureCardRects() : null;
+    const nextDamageMap = new Map();
+    let massiveHit = false;
+
+    for (const seat of [0, 1]) {
+      const hitSize = this._renderSeat(
+        seat,
+        trace,
+        stateObj.players[seat],
+        headerMeta.active_seat === seat,
+        deckNames[seat],
+        shouldAnimate,
+        nextDamageMap,
+        isFinal
+      );
+      if (hitSize >= 8 || (isFinal && hitSize > 0)) {
+        massiveHit = true;
+      }
+    }
+    this.prevPermDamage = nextDamageMap;
+
+    if (shouldAnimate && massiveHit) {
+      this.els.tabletop.classList.remove("impact-flash");
+      void this.els.tabletop.offsetWidth;
+      this.els.tabletop.classList.add("impact-flash");
+      setTimeout(() => this.els.tabletop.classList.remove("impact-flash"), 900);
+    }
+
+    this.els.turnPill.textContent = `Turn ${headerMeta.turn}`;
+    this.els.phasePill.textContent = formatPhaseLabel(headerMeta);
+    this._renderStack(stateObj.stack);
+
+    if (shouldAnimate && prevRects) {
+      this._playFlipAnimations(prevRects);
+    }
+    this.drawCombatArrows();
+    requestAnimationFrame(() => this.drawCombatArrows());
+
+    return { massiveHit };
+  }
+
+  /**
+   * Phase 1 of a real decision during playback:
+   * Render the exact pre-decision board state (`frames[frameIndex - 1].state`)
+   * onto the tabletop while the Thinking panel grows Basilisk 3's candidate
+   * bars from 0% to their true odds for decision `frameIndex`.
+   */
+  renderThinkingPreview(trace, frameIndex, { animate = true } = {}) {
     if (!trace || !trace.frames[frameIndex]) return;
     const frame = trace.frames[frameIndex];
     const candidates = frame.candidates || [];
     if (frame.forced || !candidates.length) return;
 
+    this._cancelPendingBanner();
+    this._announcedFinalKey = null;
+    this.bannerDismissed = false;
+    this.els.gameOverBanner.hidden = true;
+    this.els.showResultChip.hidden = true;
+
     const deckNames = [
       this.getDeckDisplayName(trace.decks[0]),
       this.getDeckDisplayName(trace.decks[1]),
     ];
+    const shouldAnimate = animate && !REDUCED_MOTION_MQ.matches;
+
+    // Render the exact pre-decision board state (frames[frameIndex - 1].state).
+    const preIdx = frameIndex > 0 ? frameIndex - 1 : 0;
+    const preFrame = trace.frames[preIdx];
+    this.lastTrace = trace;
+    this.lastFrame = preFrame;
+    this._renderBoardState(trace, preFrame.state, frame, deckNames, {
+      shouldAnimate,
+      isFinal: false,
+    });
+
     const actor = frame.actor;
     const actorName = SEAT_LABELS[actor];
+    this.els.actionCaption.textContent = `${actorName} is choosing...`;
 
     this.els.thinkingPanel.classList.add("is-evaluating");
     this.els.thinkingChosenCallout.classList.add("is-evaluating");
@@ -260,7 +331,12 @@ export class BoardRenderer {
   renderFrame(
     trace,
     frameIndex,
-    { animate = true, fromThinkingBeat = false, cinematicFinal = false } = {}
+    {
+      animate = true,
+      fromThinkingBeat = false,
+      cinematicFinal = false,
+      collapsedView = false,
+    } = {}
   ) {
     if (!trace || !trace.frames.length) return;
     const clampedIdx = Math.max(0, Math.min(frameIndex, trace.frames.length - 1));
@@ -268,7 +344,6 @@ export class BoardRenderer {
     const shouldAnimate = animate && !REDUCED_MOTION_MQ.matches;
 
     this._cancelPendingBanner();
-    const prevRects = shouldAnimate ? this._captureCardRects() : null;
 
     this.lastTrace = trace;
     this.lastFrame = frame;
@@ -278,49 +353,25 @@ export class BoardRenderer {
       this.getDeckDisplayName(trace.decks[1]),
     ];
 
-    const nextDamageMap = new Map();
     const isFinal = clampedIdx === trace.frames.length - 1;
-    let massiveHit = false;
+    const { massiveHit } = this._renderBoardState(trace, frame.state, frame, deckNames, {
+      shouldAnimate,
+      isFinal,
+    });
 
-    for (const seat of [0, 1]) {
-      const hitSize = this._renderSeat(
-        seat,
-        trace,
-        frame,
-        deckNames[seat],
-        shouldAnimate,
-        nextDamageMap,
-        isFinal
-      );
-      if (hitSize >= 8 || (isFinal && hitSize > 0)) {
-        massiveHit = true;
-      }
-    }
-    this.prevPermDamage = nextDamageMap;
-
-    // Trigger subtle crimson impact flash on huge/lethal blows
-    if (shouldAnimate && massiveHit) {
-      this.els.tabletop.classList.remove("impact-flash");
-      void this.els.tabletop.offsetWidth;
-      this.els.tabletop.classList.add("impact-flash");
-      setTimeout(() => this.els.tabletop.classList.remove("impact-flash"), 900);
-    }
-
-    // Center combat divider + caption + stack
-    this.els.turnPill.textContent = `Turn ${frame.turn}`;
-    this.els.phasePill.textContent = formatPhaseLabel(frame);
-    this.els.actionCaption.textContent = formatActionCaption(frame, deckNames, trace);
-    this._renderStack(frame.state.stack);
-
-    // Dramatic Game-Over Winner Banner on final frame
+    // Dramatic Game-Over Winner Banner + once-per-finish live-region announcement
     if (isFinal) {
-      const w = trace.result.winner;
+      const headline = formatGameResultHeadline(trace, deckNames);
+      const detail = describeFinalBlow(trace, deckNames);
       this.els.gameOverEyebrow.textContent = `Game over | Turn ${frame.turn}`;
-      this.els.gameOverHeadline.textContent =
-        w === 0 || w === 1
-          ? `${SEAT_LABELS[w]} (${deckNames[w]}) wins`
-          : "Game ended in a draw";
-      this.els.gameOverDetail.textContent = describeFinalBlow(trace, deckNames);
+      this.els.gameOverHeadline.textContent = headline;
+      this.els.gameOverDetail.textContent = detail;
+
+      const finalKey = `${trace.seed}:${trace.decks.join(",")}:${trace.starting_seat}:${clampedIdx}`;
+      if (this._announcedFinalKey !== finalKey) {
+        this._announcedFinalKey = finalKey;
+        this.els.actionCaption.textContent = `${headline}. ${detail}`;
+      }
 
       if (cinematicFinal && shouldAnimate && massiveHit && !this.bannerDismissed) {
         // Let the visitor watch the lethal damage count-down before revealing the banner
@@ -337,28 +388,24 @@ export class BoardRenderer {
         this.els.showResultChip.hidden = !this.bannerDismissed;
       }
     } else {
+      this._announcedFinalKey = null;
       this.bannerDismissed = false;
       this.els.gameOverBanner.hidden = true;
       this.els.showResultChip.hidden = true;
+      this.els.actionCaption.textContent = formatActionCaption(frame, deckNames, trace, {
+        collapsedView,
+      });
     }
 
     // Thinking panel (committed choice lights up!)
     this._renderThinkingPanel(trace, frame, deckNames, {
       highlightGlow: shouldAnimate && fromThinkingBeat,
+      collapsedView,
     });
-
-    // FLIP transitions + combat clash arrows (draw synchronously + RAF backup)
-    if (shouldAnimate && prevRects) {
-      this._playFlipAnimations(prevRects);
-    }
-    this.drawCombatArrows();
-    requestAnimationFrame(() => this.drawCombatArrows());
   }
 
-  _renderSeat(seat, trace, frame, deckName, shouldAnimate, nextDamageMap, isFinal) {
+  _renderSeat(seat, trace, player, isActive, deckName, shouldAnimate, nextDamageMap, isFinal) {
     const sEls = this.seatEls[seat];
-    const player = frame.state.players[seat];
-    const isActive = frame.active_seat === seat;
 
     sEls.zone.classList.toggle("is-active", isActive);
     sEls.deck.textContent = deckName;
@@ -806,11 +853,16 @@ export class BoardRenderer {
     }
   }
 
-  _renderThinkingPanel(trace, frame, deckNames, { highlightGlow = false } = {}) {
+  _renderThinkingPanel(
+    trace,
+    frame,
+    deckNames,
+    { highlightGlow = false, collapsedView = false } = {}
+  ) {
     const actor = frame.actor;
     const actorName = SEAT_LABELS[actor];
     const deckName = deckNames[actor];
-    const collapsed = trace.runByEndIndex?.get(frame.frameIndex);
+    const collapsed = collapsedView ? trace.runByEndIndex?.get(frame.frameIndex) : null;
 
     this.els.thinkingPanel.classList.remove("is-evaluating");
     this.els.thinkingChosenCallout.classList.remove("is-evaluating");
@@ -874,9 +926,17 @@ export class BoardRenderer {
     const frag = document.createDocumentFragment();
     let chosenMatched = false;
 
-    const appendCandidateRow = ({ rankText, labelText, prob, isChosen, pctPrefix = "" }) => {
+    const appendCandidateRow = ({
+      rankText,
+      labelText,
+      prob,
+      isChosen,
+      pctText = null,
+      showBar = true,
+      outsideNote = "",
+    }) => {
       const row = document.createElement("div");
-      row.className = `candidate-row${isChosen ? " is-chosen" : ""}${isChosen && highlightGlow ? " just-chosen" : ""}${actor === 1 ? " seat-1" : ""}`;
+      row.className = `candidate-row${isChosen ? " is-chosen" : ""}${isChosen && highlightGlow ? " just-chosen" : ""}${!showBar ? " is-outside-top5" : ""}${actor === 1 ? " seat-1" : ""}`;
 
       const top = document.createElement("div");
       top.className = "candidate-top";
@@ -901,19 +961,26 @@ export class BoardRenderer {
       }
       const pct = document.createElement("span");
       pct.className = "candidate-pct";
-      pct.textContent = `${pctPrefix}${(prob * 100).toFixed(1)}%`;
+      pct.textContent = pctText !== null ? pctText : `${(prob * 100).toFixed(1)}%`;
       right.appendChild(pct);
 
       top.append(left, right);
+      row.appendChild(top);
 
-      const track = document.createElement("div");
-      track.className = "prob-track";
-      const fill = document.createElement("div");
-      fill.className = "prob-fill";
-      fill.style.width = `${Math.max(1.5, Math.min(100, prob * 100))}%`;
-      track.appendChild(fill);
-
-      row.append(top, track);
+      if (showBar) {
+        const track = document.createElement("div");
+        track.className = "prob-track";
+        const fill = document.createElement("div");
+        fill.className = "prob-fill";
+        fill.style.width = `${Math.max(1.5, Math.min(100, prob * 100))}%`;
+        track.appendChild(fill);
+        row.appendChild(track);
+      } else if (outsideNote) {
+        const note = document.createElement("p");
+        note.className = "candidate-outside-note";
+        note.textContent = outsideNote;
+        row.appendChild(note);
+      }
 
       row.addEventListener("mouseenter", () => this._highlightCardsMentionedIn(labelText));
       row.addEventListener("mouseleave", () => this._clearCardHighlights());
@@ -933,15 +1000,23 @@ export class BoardRenderer {
     });
 
     // Per web/TRACE.md: chosen index can fall outside the top-5 list.
+    // A move ranked 6+ cannot exceed the 5th-ranked move's probability (nor
+    // the remaining omitted probability mass). Show the tight upper bound with
+    // no bar so we never misrepresent combined omitted mass as one move's odds.
     if (!chosenMatched) {
       const topSum = candidates.reduce((acc, c) => acc + c.p, 0);
-      const tailProb = Math.max(0.001, Math.min(1, 1 - topSum));
+      const remainingMass = Math.max(0, 1 - topSum);
+      const rankFloor = candidates.length >= 5 ? candidates[candidates.length - 1].p : remainingMass;
+      const upperBound = Math.max(0, Math.min(rankFloor, remainingMass));
+      const boundPct = `${(upperBound * 100).toFixed(1)}%`;
       appendCandidateRow({
         rankText: "6+",
-        labelText: `${prettifyEngineText(frame.choice.label, actor, frame.choice.targets)} (sampled outside top 5)`,
-        prob: tailProb,
+        labelText: prettifyEngineText(frame.choice.label, actor, frame.choice.targets),
+        prob: upperBound,
         isChosen: true,
-        pctPrefix: "<=",
+        pctText: `<= ${boundPct}`,
+        showBar: false,
+        outsideNote: `Outside the top 5 (at most rank ${candidates.length}'s ${boundPct} odds)`,
       });
     }
 
@@ -1099,6 +1174,28 @@ export class BoardRenderer {
       if (ev.target === this.els.modal) this.closeModal();
     });
 
+    // Keep Tab focus trapped inside the open inspector dialog
+    this.els.modal.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Tab" || !this.isModalOpen()) return;
+      const focusables = this._getModalFocusableElements();
+      if (!focusables.length) {
+        ev.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (ev.shiftKey) {
+        if (active === first || !this.els.modal.contains(active)) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !this.els.modal.contains(active)) {
+        ev.preventDefault();
+        first.focus();
+      }
+    });
+
     for (const seat of [0, 1]) {
       this.seatEls[seat].gyBtn.addEventListener("click", () => {
         if (!this.lastFrame) return;
@@ -1111,7 +1208,22 @@ export class BoardRenderer {
     }
   }
 
+  _getModalFocusableElements() {
+    const selector =
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(this.els.modal.querySelectorAll(selector)).filter(
+      (el) => el instanceof HTMLElement && el.getClientRects().length > 0
+    );
+  }
+
+  _captureModalOpener() {
+    if (!this.isModalOpen() && document.activeElement instanceof HTMLElement) {
+      this._modalOpener = document.activeElement;
+    }
+  }
+
   openCardModal(item, cardDef) {
+    this._captureModalOpener();
     this.els.modalTitle.textContent = item.card;
     this.els.modalBody.innerHTML = "";
 
@@ -1186,6 +1298,7 @@ export class BoardRenderer {
   }
 
   openPileModal(title, items) {
+    this._captureModalOpener();
     this.els.modalTitle.textContent = `${title} (${items.length})`;
     this.els.modalBody.innerHTML = "";
 
@@ -1213,7 +1326,13 @@ export class BoardRenderer {
   }
 
   closeModal() {
+    if (this.els.modal.hidden) return;
     this.els.modal.hidden = true;
+    const opener = this._modalOpener;
+    this._modalOpener = null;
+    if (opener && opener.isConnected) {
+      opener.focus();
+    }
   }
 
   isModalOpen() {
