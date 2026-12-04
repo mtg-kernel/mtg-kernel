@@ -27740,7 +27740,13 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         return ResolutionProgress::Complete;
     }
     if let Some(owner) = tutelage_owner {
-        return match effect::begin_owned_tutelage_v1(state, owner, &ctx) {
+        let progress = effect::begin_owned_tutelage_v1(state, owner, &ctx);
+        // A crossing in the first Tutelage batch is settled at its source:
+        // stop before the held item goes back or a refusal is written (CX9).
+        if stop_crossed_resolution_v1(state, &item) {
+            return ResolutionProgress::Suspended;
+        }
+        return match progress {
             Ok(effect::ResumableProgress::Complete(completed)) if *completed == item => {
                 ResolutionProgress::Complete
             }
@@ -52053,6 +52059,10 @@ mod t17_r13_m_cx4_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r13_gap_cx6_tests.rs"]
 mod t17_r13_gap_cx6_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r14_cx9_tests.rs"]
+mod t17_r14_cx9_tests;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r14_cx10_tests.rs"]
