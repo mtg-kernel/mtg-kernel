@@ -1,4 +1,4 @@
-//! The typed bound (E3 M1b design revision 16 §4.12): a received record's typed parse is
+//! The typed bound (E3 M1b design revision 17 §4.12): a received record's typed parse is
 //! sized before it allocates.
 //!
 //! One pass over a JSON trajectory record, with fixed-size state and no allocation, derives every
@@ -15,7 +15,7 @@
 //! - **serde_json's scratch** holds one escaped string, long number or ignored value's frames, and
 //!   the error buffer can grow while that scratch is still live. Their charge includes growth.
 
-use super::{err, DecisionRecordV1, ExpandedTrajectoryV1};
+use super::{DecisionRecordV1, ExpandedTrajectoryV1};
 use std::mem::size_of;
 
 /// serde's buffered value (`Content`), which untagged and internally tagged enums build first.
@@ -33,9 +33,11 @@ pub(super) const GENERIC_STRING_FACTOR_V1: u64 = 3;
 /// `header_types_fit_the_charges`) and small allocations during opening and parsing.
 pub(super) const FIXED_BYTES_V1: u64 = 256 << 10;
 /// serde_json's scratch per byte of the longest token or nesting: its growth room for an
-/// escaped string, a long number or an ignored value's frames, plus the growth room for an
-/// error quoting one token (up to six bytes per raw byte, as in DEL becoming `\u{7f}`). Each buffer
-/// charges up to three times its length for the old and new allocations.
+/// escaped string, a long number or an ignored value's frames, plus the growth room for the first
+/// error built inside `from_slice` quoting one token (up to six bytes per raw byte, as in DEL
+/// becoming `\u{7f}`). Each buffer charges up to three times its length for the old and new
+/// allocations. After `from_slice` returns, `decode_within_bound_v1` drops the `serde_json::Error`
+/// and formats only category, line and column, so no second copy of quoted input bytes is built.
 pub(super) const SCRATCH_FACTOR_V1: u64 = 3 + 3 * 6;
 /// serde_json's recursion limit. A container this deep is refused by every typed path, so one can
 /// only sit inside an ignored value, which allocates nothing but scratch.
@@ -433,7 +435,23 @@ pub(super) fn decode_within_bound_v1(
         "the decoded length differs from the record's",
     )?;
     check_typed_size_v1(typed_size_v1(&record, sealed), decoded_length, factor)?;
-    serde_json::from_slice(&record).map_err(err)
+    serde_json::from_slice(&record).map_err(format_parse_error_v1)
+}
+
+/// Summarizes a `serde_json::Error` using only its category, line and column so no input bytes
+/// are copied into project-owned strings or journaled `record_refused` reasons after `from_slice`
+/// returns.
+fn format_parse_error_v1(error: serde_json::Error) -> String {
+    let category = match error.classify() {
+        serde_json::error::Category::Io => "io",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "eof",
+    };
+    let line = error.line();
+    let column = error.column();
+    drop(error);
+    format!("invalid trajectory json ({category}) at line {line} column {column}")
 }
 
 fn check_typed_size_v1(typed: u64, decoded_length: u64, factor: u64) -> Result<(), String> {
@@ -730,29 +748,29 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct QuotedErrorV1 {
+        text: String,
+        moving_peak: usize,
+    }
+
+    impl std::fmt::Write for QuotedErrorV1 {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            let old = self.text.capacity();
+            self.text.push_str(text);
+            let new = self.text.capacity();
+            if new > old {
+                self.moving_peak = self.moving_peak.max(old + new);
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn the_typed_bound_refuses_a_late_error_that_quotes_raw_del_bytes() {
         use super::super::pooled_receiver_v1::TYPED_BOUND_FACTOR_V1;
         use super::super::record_envelope_v1::RecordEnvelopeV1;
-        use std::fmt::{self, Write};
-
-        #[derive(Default)]
-        struct QuotedError {
-            text: String,
-            moving_peak: usize,
-        }
-
-        impl Write for QuotedError {
-            fn write_str(&mut self, text: &str) -> fmt::Result {
-                let old = self.text.capacity();
-                self.text.push_str(text);
-                let new = self.text.capacity();
-                if new > old {
-                    self.moving_peak = self.moving_peak.max(old + new);
-                }
-                Ok(())
-            }
-        }
+        use std::fmt::Write;
 
         const DECODED_BYTES: usize = 750 << 10;
         // Crossing the 14 * 2^17 capacity boundary triggers an old+new move of 3 * 14 * 2^17 bytes.
@@ -776,30 +794,42 @@ mod tests {
         json.resize(DECODED_BYTES, b' ');
 
         let raw = format!("\"{}", "\x7f".repeat(DEL_BYTES));
-        let mut quoted = QuotedError::default();
+        let mut quoted = QuotedErrorV1::default();
         write!(
             &mut quoted,
             "invalid type: {}",
             serde::de::Unexpected::Str(&raw)
         )
         .unwrap();
-        let late_error = serde_json::from_slice::<ExpandedTrajectoryV1>(&json)
-            .unwrap_err()
-            .to_string();
+        let raw_err = serde_json::from_slice::<ExpandedTrajectoryV1>(&json).unwrap_err();
+        let mut displayed = QuotedErrorV1::default();
+        write!(&mut displayed, "{raw_err}").unwrap();
         assert!(
-            late_error.starts_with(&quoted.text),
+            displayed.text.starts_with(&quoted.text),
             "the valid prefix reaches the terminal type error"
         );
         assert_eq!(quoted.text.matches(r"\u{7f}").count(), DEL_BYTES);
         let decoded = json.len() as u64;
-        let moving_peak = decoded + (raw.len() + quoted.moving_peak) as u64;
+        let boxed_len = displayed.text.rsplit_once(" at line ").unwrap().0.len() as u64;
+        // Count retained parser scratch at its power-of-two capacity and include post-return
+        // error conversion while the opened record is still live.
+        let scratch_cap = raw.len().next_power_of_two() as u64;
+        let inside_parse_peak = decoded + scratch_cap + quoted.moving_peak as u64;
         let allowance = TYPED_BOUND_FACTOR_V1 * decoded;
+        let scan = scan_json_v1(&json);
+        let typed = typed_size_v1(&json, true);
+        let sealed = RecordEnvelopeV1::Zstd1.seal_owned_v1(json).unwrap();
+        let converted = decode_within_bound_v1(&sealed, decoded, decoded, 32).unwrap_err();
+        let post_return_peak = if converted.len() >= boxed_len as usize {
+            decoded + boxed_len + displayed.moving_peak as u64
+        } else {
+            decoded + boxed_len + converted.capacity() as u64
+        };
+        let moving_peak = inside_parse_peak.max(post_return_peak);
         assert!(
             moving_peak > allowance,
             "possible peak {moving_peak} fits {allowance}"
         );
-        let scan = scan_json_v1(&json);
-        let typed = typed_size_v1(&json, true);
         let scratch_span = scan.longest_token.max(scan.depth) + 64;
         let factor_12_typed = typed - SCRATCH_FACTOR_V1 * scratch_span + 12 * scratch_span;
         assert!(
@@ -811,13 +841,112 @@ mod tests {
             "typed estimate {typed} is below moving peak {moving_peak}"
         );
 
-        let sealed = RecordEnvelopeV1::Zstd1.seal_owned_v1(json).unwrap();
         let error =
             decode_within_bound_v1(&sealed, decoded, decoded, TYPED_BOUND_FACTOR_V1).unwrap_err();
         assert!(
             error.contains("above its typed bound"),
             "the bound admitted the late type error with {} quoted DEL bytes; moving peak {moving_peak}, allowance {allowance}",
             error.matches(r"\u{7f}").count()
+        );
+    }
+
+    #[test]
+    fn a_scalar_position_raw_del_parse_error_is_summarized_within_the_bound() {
+        use super::super::pooled_receiver_v1::TYPED_BOUND_FACTOR_V1;
+        use super::super::record_envelope_v1::RecordEnvelopeV1;
+        use std::fmt::Write;
+
+        const DECODED_BYTES: usize = 750 << 10;
+        const DEL_BYTES: usize = 236_000;
+        let mut trajectory = fixture_v1();
+        trajectory.decisions.truncate(1);
+        trajectory.decisions[0].tensor = TensorBitsV1::empty_v1();
+        trajectory.decisions[0].logits.clear();
+        let mut json = serde_json::to_vec(&trajectory).unwrap();
+        let decisions_marker = b"\"decisions\":[";
+        let decisions_pos = json
+            .windows(decisions_marker.len())
+            .position(|bytes| bytes == decisions_marker)
+            .unwrap();
+        let field = b"\"step\":";
+        let step_pos = decisions_pos
+            + json[decisions_pos..]
+                .windows(field.len())
+                .position(|bytes| bytes == field)
+                .unwrap();
+        let value_start = step_pos + field.len();
+        let value_end = json[value_start..]
+            .iter()
+            .position(|&byte| byte == b',')
+            .map(|offset| value_start + offset)
+            .unwrap();
+        let tail = json.split_off(value_end);
+        json.truncate(value_start);
+        // A string in a Scalar (number) position carries no generic string charge in the scan.
+        // The leading escaped quote forces serde_json to keep a live scratch buffer.
+        json.extend_from_slice(b"\"\\\"");
+        json.extend(std::iter::repeat_n(0x7f, DEL_BYTES));
+        json.push(b'"');
+        json.extend_from_slice(&tail);
+        assert!(json.len() <= DECODED_BYTES);
+        json.resize(DECODED_BYTES, b' ');
+
+        let decoded = json.len() as u64;
+        let allowance = TYPED_BOUND_FACTOR_V1 * decoded;
+        let typed = typed_size_v1(&json, true);
+        assert!(
+            typed <= allowance,
+            "scalar-position fixture ({typed}) must be admitted by allowance {allowance}"
+        );
+
+        let raw = format!("\"{}", "\x7f".repeat(DEL_BYTES));
+        let mut quoted = QuotedErrorV1::default();
+        write!(
+            &mut quoted,
+            "invalid type: {}",
+            serde::de::Unexpected::Str(&raw)
+        )
+        .unwrap();
+        let raw_err = serde_json::from_slice::<ExpandedTrajectoryV1>(&json).unwrap_err();
+        let mut displayed = QuotedErrorV1::default();
+        write!(&mut displayed, "{raw_err}").unwrap();
+        assert!(
+            displayed.text.starts_with(&quoted.text),
+            "the valid prefix reaches the scalar step type error"
+        );
+        assert_eq!(quoted.text.matches(r"\u{7f}").count(), DEL_BYTES);
+        let boxed_len = displayed.text.rsplit_once(" at line ").unwrap().0.len() as u64;
+        // Displaying serde_json::Error after return keeps its boxed message live while growing the
+        // new String from M to 2M on " at line " (4M total), breaching 8 * D.
+        let unguarded_display_peak = decoded + boxed_len + displayed.moving_peak as u64;
+        assert!(
+            unguarded_display_peak > allowance,
+            "unguarded Display peak {unguarded_display_peak} fits allowance {allowance}"
+        );
+
+        let scratch_cap = raw.len().next_power_of_two() as u64;
+        let inside_parse_peak = decoded + scratch_cap + quoted.moving_peak as u64;
+        assert!(
+            inside_parse_peak <= typed,
+            "inside-parse peak {inside_parse_peak} exceeds typed estimate {typed}"
+        );
+
+        let sealed = RecordEnvelopeV1::Zstd1.seal_owned_v1(json).unwrap();
+        let error =
+            decode_within_bound_v1(&sealed, decoded, decoded, TYPED_BOUND_FACTOR_V1).unwrap_err();
+        assert!(
+            !error.contains(r"\u{7f}") && error.len() <= 128,
+            "decode_within_bound_v1 echoed input bytes into its error string ({} bytes)",
+            error.len()
+        );
+        assert!(
+            error.contains("invalid trajectory json (data) at line 1 column "),
+            "unexpected parse refusal summary: {error}"
+        );
+        let bounded_return_peak = decoded + boxed_len + error.capacity() as u64;
+        assert!(
+            bounded_return_peak <= typed,
+            "post-return peak {bounded_return_peak} exceeds typed estimate {typed}"
         );
     }
 
