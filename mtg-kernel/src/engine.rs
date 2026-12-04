@@ -47386,8 +47386,8 @@ mod tests {
         exchanged
     }
 
-    /// A consistent change of object labels preserves the two copies' records.
-    /// Changing just the order of their departures can contradict the stack.
+    /// Genuine sibling copies restore. An altered record can contradict the
+    /// stack order or place a copy's damage after it ceased.
     #[test]
     fn cast_receipt_restore_checks_sibling_copy_departures() {
         let mut cases = vec![(bolt_with_two_ceased_sibling_copies(), false)];
@@ -47399,7 +47399,7 @@ mod tests {
         )) {
             cases.push((weather_with_two_ceased_storm_copies(), true));
         }
-        for ((state, [first, second]), has_unrecorded_trigger) in cases {
+        for ((state, [first, second]), uses_storm) in cases {
             assert_eq!(
                 state.objects.get(first).spell_copy_origin,
                 state.objects.get(second).spell_copy_origin
@@ -47410,7 +47410,22 @@ mod tests {
             assert_restores(&recordless);
             let mut exchanged = state.clone();
             assert_eq!(exchange_copy_records(&mut exchanged, first, second), 4);
-            assert_restores(&exchanged);
+            if uses_storm {
+                assert_restores(&exchanged);
+            } else {
+                // Only the creation and departure records were exchanged.
+                // Damage from the second resolution still names the copy that
+                // the altered history says already ceased.
+                let mut restored = serde_round_trip(&exchanged);
+                assert_eq!(
+                    validate_restored_cast_receipts_v1(&mut restored).unwrap_err(),
+                    (
+                        first,
+                        "spell copy damage lies outside its time on the stack".to_string()
+                    )
+                );
+                assert_restore_halts(&mut restored, first);
+            }
 
             // The lower copy leaves first while its sibling is still above
             // it. Neither can target a spell. Storm used an identity with
@@ -47421,7 +47436,7 @@ mod tests {
             ));
             let mut swapped = state.clone();
             swap_copy_departures(&mut swapped);
-            if has_unrecorded_trigger {
+            if uses_storm {
                 assert_restores(&swapped);
             } else {
                 let mut swapped = serde_round_trip(&swapped);
@@ -47902,6 +47917,13 @@ mod tests {
         };
         let receipt = *receipt;
         let mut swapped = state.clone();
+        // This altered history isolates departure order. Leaving the Bolt
+        // damage in place would separately prove a copy dealt damage after
+        // it ceased, regardless of any possible countering ability.
+        swapped.engine.event_history.retain(|event| {
+            !matches!(event, CommittedEvent::Damage { source, .. }
+                if *source == first || *source == second)
+        });
         swap_copy_departures(&mut swapped);
         assert_eq!(
             validate_spell_copy_departure_order_v1(&swapped)
@@ -48133,8 +48155,14 @@ mod tests {
     fn linked_cost_choice_leaves_a_counterspell_unresolved() {
         let (mut original, parent, _, first) = two_bolts_with_a_copy();
         let (second, _) = copy_spell_for(&mut original, parent, PlayerId::P0).unwrap();
-        let counterspell = put_in_hand(&mut original, PlayerId::P0, "Counterspell");
-        original.players[0].mana_pool[ManaColor::U.pool_index()] = 2;
+        let caster = PlayerId::P1;
+        let counterspell = put_in_hand(&mut original, caster, "Counterspell");
+        original.players[caster.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+        assert!(matches!(
+            advance_until_decision(&mut original),
+            Decision::CastSpellOrPass { player, castable_spells, .. }
+                if player == caster && castable_spells.contains(&counterspell)
+        ));
         step(&mut original, Action::CastSpell(counterspell)).unwrap();
         step(&mut original, Action::ChooseTarget(Target::Object(first))).unwrap();
         assert!(matches!(
@@ -48151,7 +48179,7 @@ mod tests {
 
         // In the altered history the lower copy left first while the
         // counterspell was still on the stack during payment of a cost.
-        let payment = put_on_battlefield(&mut original, PlayerId::P0, "Great Furnace");
+        let payment = put_on_battlefield(&mut original, caster, "Great Furnace");
         let mut altered = original.clone();
         altered
             .stack

@@ -982,67 +982,61 @@ fn reckless_impulse_optional_cost_offer_exports_and_resumes() {
             CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
         )
     });
-    for viewer in [PlayerId::P0, PlayerId::P1] {
-        let legacy = export_v1_default(&token_input(&before_offer_records, viewer, &lists))
-            .expect("the earlier offer layout exports");
-        import_and_resume(
-            &template,
-            &before_offer_records,
-            &legacy,
-            viewer,
-            "optional cost before offer records",
-        );
-        for (mode, export) in EXPORT_MODES {
-            let at = format!("{viewer:?} {mode}");
-            let exported = export(&token_input(&state, viewer, &lists))
-                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
-            let payload = PayloadV1::new(&exported, &template, viewer, 0).expect("payload");
-            let mut imported = PayloadV1::from_bytes(&payload.to_bytes())
-                .and_then(|payload| payload.import())
-                .unwrap_or_else(|error| panic!("{at}: {error}"));
-            let source = imported.game_state().stack.last().unwrap().source;
-            let decline = imported
-                .diagnostic_current_action_semantics()
-                .unwrap()
-                .iter()
-                .position(|action| {
-                    matches!(
-                        action,
-                        ActionSemanticV1::ChooseOptionalCostUse {
-                            use_cost: false,
-                            ..
-                        }
-                    )
-                })
-                .expect("decline the offer");
-            let after = resume_with(&mut imported, decline as u32)
-                .unwrap_or_else(|error| panic!("{at}: {error}"));
-            assert!(
-                matches!(after, FastActorResponseV1::Decision(_)),
-                "{at}: {after:?}"
-            );
-            let resumed = imported.game_state();
-            assert!(
-                resumed.stack.is_empty() && resumed.engine.pending_optional_cost.is_none(),
-                "{at}"
-            );
-            assert_eq!(resumed.objects.get(source).zone, Zone::Graveyard, "{at}");
+    // Package both layouts before a live surface opens the payer's reshape.
+    for (offer_recorded, saved) in [(true, &state), (false, &before_offer_records)] {
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{viewer:?} {mode}, offer recorded: {offer_recorded}");
+                let exported = export(&token_input(saved, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                let payload = PayloadV1::new(&exported, &template, viewer, 0).expect("payload");
+                let mut imported = PayloadV1::from_bytes(&payload.to_bytes())
+                    .and_then(|payload| payload.import())
+                    .unwrap_or_else(|error| panic!("{at}: {error}"));
+                let source = imported.game_state().stack.last().unwrap().source;
+                let decline = imported
+                    .diagnostic_current_action_semantics()
+                    .unwrap()
+                    .iter()
+                    .position(|action| {
+                        matches!(
+                            action,
+                            ActionSemanticV1::ChooseOptionalCostUse {
+                                use_cost: false,
+                                ..
+                            }
+                        )
+                    })
+                    .expect("decline the offer");
+                let after = resume_with(&mut imported, decline as u32)
+                    .unwrap_or_else(|error| panic!("{at}: {error}"));
+                assert!(
+                    matches!(after, FastActorResponseV1::Decision(_)),
+                    "{at}: {after:?}"
+                );
+                let resumed = imported.game_state();
+                assert!(
+                    resumed.stack.is_empty() && resumed.engine.pending_optional_cost.is_none(),
+                    "{at}"
+                );
+                assert_eq!(resumed.objects.get(source).zone, Zone::Graveyard, "{at}");
 
-            if mode == "v1" && viewer == PlayerId::P0 {
-                let mut altered = exported.state;
-                alter_offer(&mut altered);
-                let mut payload = payload;
-                payload.state = serde_json::to_value(&altered).unwrap();
-                payload.state_sha256 = super::export::canonical_digest_with_schema(
-                    &altered,
-                    &payload.handles,
-                    &payload.schema,
-                );
-                payload.sha256 = payload.envelope_digest();
-                assert_eq!(
-                    payload.import().err(),
-                    Some(format!("payload stack spell: {DIFFERENT_OFFER}"))
-                );
+                if offer_recorded && mode == "v1" && viewer == PlayerId::P0 {
+                    let mut altered = exported.state;
+                    alter_offer(&mut altered);
+                    let mut payload = payload;
+                    payload.state = serde_json::to_value(&altered).unwrap();
+                    payload.state_sha256 = super::export::canonical_digest_with_schema(
+                        &altered,
+                        &payload.handles,
+                        &payload.schema,
+                    );
+                    payload.sha256 = payload.envelope_digest();
+                    assert_eq!(
+                        payload.import().err(),
+                        Some(format!("payload stack spell: {DIFFERENT_OFFER}"))
+                    );
+                }
             }
         }
     }
