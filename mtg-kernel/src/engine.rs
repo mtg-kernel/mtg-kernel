@@ -6819,9 +6819,9 @@ fn validate_optional_cost_owner_v1(
     Ok(())
 }
 
-/// Whether a printed triggered or activated ability of `source` ends in the
-/// cost `resume` continues, paid by one of the players that could control
-/// that ability: the source's controller, its owner, or its controller when
+/// Whether a printed ability of `source` ends in the cost `resume` continues,
+/// paid by one of the players that could control that ability. This includes
+/// the source's controller, its owner, or its controller when
 /// it last left the battlefield (a trigger keeps the controller its source
 /// had when it triggered, and a source that has left reverts to its owner).
 fn ability_owns_optional_cost_v1(
@@ -6832,17 +6832,8 @@ fn ability_owns_optional_cost_v1(
     let Some(object) = state.objects.try_get(source) else {
         return false;
     };
-    let triggered = crate::trigger::triggers_for(object.card_def)
-        .iter()
-        .map(|ability| (ability.effect)());
-    let activated = card_def::CARD_DEFS
-        .get(usize::from(object.card_def))
-        .into_iter()
-        .flat_map(|def| def.activated_abilities.iter())
-        .map(|ability| (ability.effect)());
-    let departed_controller = state
-        .engine
-        .event_history
+    let history = &state.engine.event_history;
+    let departed_controller = history
         .of_kinds_v2(&[EventKindV1::ZoneChange])
         .filter_map(|(_, event)| match event {
             CommittedEvent::ZoneChange {
@@ -6859,12 +6850,47 @@ fn ability_owns_optional_cost_v1(
         Some(object.owner),
         departed_controller,
     ];
-    triggered.chain(activated).any(|program| {
+    let cost_matches = |program: EffectOp| {
         let instruction = final_printed_instruction_v1(&program);
         payers.iter().flatten().any(|&payer| {
             optional_cost_resume_matches_v1(state, source, payer, resume, instruction)
         })
-    })
+    };
+    let trigger_matches = |printing| {
+        trigger::triggers_for(printing)
+            .iter()
+            .any(|ability| cost_matches((ability.effect)()))
+    };
+    if trigger_matches(object.card_def)
+        || card_def::CARD_DEFS
+            .get(usize::from(object.card_def))
+            .is_some_and(|def| {
+                def.activated_abilities
+                    .iter()
+                    .any(|ability| cost_matches((ability.effect)()))
+            })
+    {
+        return true;
+    }
+
+    // Main accepts this copy layout. The trigger keeps its effect when the
+    // source changes form. A precise rule tying the offer to the original
+    // trigger is a follow-up issue.
+    let copied_trigger_matches = |generation| {
+        crate::standard_cards_v1::had_card_def_matching(state, source, generation, trigger_matches)
+    };
+    copied_trigger_matches(object.zone_change_count)
+        || history
+            .of_kinds_v2(&[EventKindV1::LeftBattlefieldCopyV1])
+            .any(|(_, event)| {
+                matches!(
+                    event,
+                    CommittedEvent::LeftBattlefieldCopyV1 { source: prior, .. }
+                        if prior.source == source
+                            && prior.zone_change_count < object.zone_change_count
+                            && copied_trigger_matches(prior.zone_change_count)
+                )
+            })
 }
 
 fn final_printed_instruction_v1(mut op: &EffectOp) -> Option<&EffectOp> {
@@ -48676,6 +48702,176 @@ mod tests {
         pending.source = unplayed;
         let mut restored = serde_round_trip(&altered);
         assert_eq!(advance_until_decision(&mut restored), offer);
+    }
+
+    #[cfg(feature = "standard-magezero-fixtures")]
+    fn check_restored_glint_hawk_offer(
+        state: &GameState,
+        source: ObjectId,
+        artifact: ObjectId,
+        offer: Decision,
+    ) {
+        assert_eq!(
+            offer,
+            Decision::ChooseOptionalCost {
+                player: PlayerId::P0,
+                discard_payable: false,
+                sacrifice_payable: false,
+                return_permanent_payable: true,
+            }
+        );
+        let pending = state.engine.pending_optional_cost.as_ref().unwrap();
+        assert_eq!(pending.source, source);
+        assert_eq!(pending.spell_resume, None);
+        let mut restored = serde_round_trip(state);
+        assert_eq!(advance_until_decision(&mut restored), offer);
+        step(
+            &mut restored,
+            Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
+        )
+        .unwrap();
+        assert!(restored.engine.pending_optional_cost.is_none());
+        assert_eq!(restored.objects.get(artifact).zone, Zone::Hand);
+        assert_eq!(
+            restored.objects.get(source).zone,
+            state.objects.get(source).zone
+        );
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn glint_hawk_optional_cost_restores_after_phantasmal_image_reverts() {
+        let mut state = ready_game_in_main1(0);
+        let hawk = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
+        let artifact = put_in_hand(&mut state, PlayerId::P0, "Lotus Petal");
+        let image = put_in_hand(&mut state, PlayerId::P0, "Phantasmal Image");
+        let removal = put_in_hand(&mut state, PlayerId::P1, "Cast Down");
+
+        step(&mut state, Action::CastSpell(artifact)).unwrap();
+        pass_until_stack_resolves(&mut state);
+        fence_pool(&mut state, PlayerId::P0, &[ManaColor::W], 0);
+        step(&mut state, Action::CastSpell(hawk)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseOptionalCost {
+                return_permanent_payable: true,
+                ..
+            }
+        ));
+        step(
+            &mut state,
+            Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
+        )
+        .unwrap();
+        step(&mut state, Action::CastSpell(artifact)).unwrap();
+        pass_until_stack_resolves(&mut state);
+        assert_eq!(state.objects.get(hawk).zone, Zone::Battlefield);
+
+        fence_pool(&mut state, PlayerId::P0, &[ManaColor::U], 1);
+        step(&mut state, Action::CastSpell(image)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseEffectOption { source, option_count: 2, .. } if source == image
+        ));
+        step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        assert_eq!(
+            state.objects.get(image).card_def,
+            state.objects.get(hawk).card_def
+        );
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].kind, StackItemKind::TriggeredAbility);
+        assert_eq!(state.stack[0].source, image);
+
+        step(&mut state, Action::Pass).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P1,
+                ..
+            }
+        ));
+        fence_pool(&mut state, PlayerId::P1, &[ManaColor::B], 1);
+        step(&mut state, Action::CastSpell(removal)).unwrap();
+        // Targeting the Image makes it sacrifice itself above Hawk's trigger.
+        step(&mut state, Action::ChooseTarget(Target::Object(image))).unwrap();
+        let offer = pass_until_stack_resolves(&mut state);
+        assert_eq!(state.objects.get(image).zone, Zone::Graveyard);
+        assert_eq!(
+            state.objects.get(image).card_def,
+            card_id_by_name("Phantasmal Image").unwrap()
+        );
+        check_restored_glint_hawk_offer(&state, image, artifact, offer);
+    }
+
+    #[cfg(feature = "standard-magezero-fixtures")]
+    #[test]
+    fn glint_hawk_optional_cost_restores_in_aegis_overwrite_layout() {
+        let mut state = ready_game_in_main1(0);
+        let model = put_in_hand(&mut state, PlayerId::P0, "Llanowar Elves");
+        let aegis = put_in_hand(&mut state, PlayerId::P0, "Assimilation Aegis");
+        let hawk = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
+        fence_pool(&mut state, PlayerId::P0, &[ManaColor::G], 0);
+        step(&mut state, Action::CastSpell(model)).unwrap();
+        pass_until_stack_resolves(&mut state);
+        fence_pool(&mut state, PlayerId::P0, &[ManaColor::W, ManaColor::U], 1);
+        step(&mut state, Action::CastSpell(aegis)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseTargets { .. }
+        ));
+        step(&mut state, Action::ChooseTarget(Target::Object(model))).unwrap();
+        pass_until_stack_resolves(&mut state);
+        assert_eq!(state.objects.get(model).zone, Zone::Exile);
+
+        fence_pool(&mut state, PlayerId::P0, &[ManaColor::W], 0);
+        step(&mut state, Action::CastSpell(hawk)).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            step(&mut state, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].kind, StackItemKind::TriggeredAbility);
+        assert_eq!(state.stack[0].source, hawk);
+
+        // No current card overwrites Hawk while this trigger waits. Aegis's
+        // equip and Saheeli's copy ability both require an empty stack.
+        // Use the engine's attachment operation to create the layout.
+        let aegis_generation = state.objects.get(aegis).zone_change_count;
+        let hawk_generation = state.objects.get(hawk).zone_change_count;
+        state
+            .attach_object_exact(aegis, aegis_generation, hawk, hawk_generation)
+            .unwrap();
+        collect_and_queue_triggers(&mut state);
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.stack.len(), 2);
+        assert_eq!(state.stack[1].source, aegis);
+        let offer = pass_until_stack_resolves(&mut state);
+        assert_eq!(
+            state.objects.get(hawk).card_def,
+            state.objects.get(model).card_def
+        );
+        check_restored_glint_hawk_offer(&state, hawk, aegis, offer);
     }
 
     /// Review round 10, second read. A copy of a copy is made before its
