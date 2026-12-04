@@ -2686,98 +2686,102 @@ fn parent_stack_departure_v1(state: &GameState, parent: ObjectId, cast_at: usize
 /// it changes zones and gains a different definition.
 fn spell_copy_origin_chain(
     state: &GameState,
-    child: ObjectId,
-    child_card_def: u16,
-    origin: SpellCopyOriginV4,
-    departed_parent: DepartedParentPrintingV1,
+    mut child: ObjectId,
+    mut child_card_def: u16,
+    mut origin: SpellCopyOriginV4,
+    mut departed_parent: DepartedParentPrintingV1,
 ) -> Result<(), String> {
-    if !crate::source_type_hexproof_v1::enabled() && !origin.source_types_v1.is_empty() {
-        return Err("copy source-type projection requires its selected catalog".into());
-    }
-    if origin.parent == child || origin.parent.0 >= child.0 {
-        return Err("spell copy origin does not name an earlier distinct arena object".to_string());
-    }
-    let parent = state
-        .objects
-        .try_get(origin.parent)
-        .ok_or("spell copy parent object no longer exists")?;
-    if !origin.parent_was_copy {
-        spell_copy_parent_cast_v1(state, origin)?;
-    }
-    let storm_parent = effect::thousand_year_storm_v1::historical_parent_cast(state, origin)?;
-    let parent_departed =
-        !origin.parent_was_copy && parent.zone_change_count > origin.parent_stack_zone_change_count;
-    let parent_printing_matches = match departed_parent {
-        DepartedParentPrintingV1::AsCopied if parent_departed => {
-            departed_parent_printing_matches_v1(state, origin)?
+    // Older histories may have no creation records. Follow their ancestry
+    // without relying on arena numbers or recursing on an altered record.
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        if !crate::source_type_hexproof_v1::enabled() && !origin.source_types_v1.is_empty() {
+            return Err("copy source-type projection requires its selected catalog".into());
         }
-        // A live copy's departed parent keeps the merge base's rule (its
-        // live printing), and its cast receipt must show that printing too.
-        DepartedParentPrintingV1::Live if parent_departed => {
-            (parent.card_def == origin.parent_card_def || storm_parent.is_some())
-                && departed_parent_printing_matches_v1(state, origin)?
+        if origin.parent == child || !visited.insert(child) {
+            return Err("spell copy ancestry contains a cycle".into());
         }
-        _ => {
-            parent.card_def == origin.parent_card_def
-                || storm_parent.is_some()
-                || (departed_parent == DepartedParentPrintingV1::CastProven && parent_departed)
+        let parent = state
+            .objects
+            .try_get(origin.parent)
+            .ok_or("spell copy parent object no longer exists")?;
+        if !origin.parent_was_copy {
+            spell_copy_parent_cast_v1(state, origin)?;
         }
-    };
-    if child_card_def != origin.parent_card_def
-        || !parent_printing_matches
-        || parent.owner != origin.parent_owner
-        || origin.parent_was_copy != parent.spell_copy_origin.is_some()
-        || if origin.parent_was_copy {
-            parent.zone_change_count != origin.parent_stack_zone_change_count
-                || parent.zone != Zone::Stack
-        } else {
-            parent.zone_change_count < origin.parent_stack_zone_change_count
-                || (parent.zone_change_count == origin.parent_stack_zone_change_count
-                    && parent.zone != Zone::Stack)
-        }
-        || !spell_copy_parent_matches_v1(state, child, origin, parent)?
-    {
-        return Err("spell copy origin no longer identifies its exact parent ancestry".to_string());
-    }
-    if let Some(parent_origin) = parent.spell_copy_origin {
-        if crate::source_type_hexproof_v1::enabled()
-            && origin.source_types_v1 != parent_origin.source_types_v1
-        {
-            return Err("spell copy changed its parent's effective source types".into());
-        }
-        // A copy that left the stack reads its whole chain as it was made.
-        let grandparent = match departed_parent {
-            DepartedParentPrintingV1::AsCopied => DepartedParentPrintingV1::AsCopied,
-            DepartedParentPrintingV1::Live | DepartedParentPrintingV1::CastProven => {
-                DepartedParentPrintingV1::Live
+        let storm_parent = effect::thousand_year_storm_v1::historical_parent_cast(state, origin)?;
+        let parent_departed = !origin.parent_was_copy
+            && parent.zone_change_count > origin.parent_stack_zone_change_count;
+        let parent_printing_matches = match departed_parent {
+            DepartedParentPrintingV1::AsCopied if parent_departed => {
+                departed_parent_printing_matches_v1(state, origin)?
+            }
+            // A live copy's departed parent keeps the merge base's rule (its
+            // live printing), and its cast receipt must show that printing too.
+            DepartedParentPrintingV1::Live if parent_departed => {
+                (parent.card_def == origin.parent_card_def || storm_parent.is_some())
+                    && departed_parent_printing_matches_v1(state, origin)?
+            }
+            _ => {
+                parent.card_def == origin.parent_card_def
+                    || storm_parent.is_some()
+                    || (departed_parent == DepartedParentPrintingV1::CastProven && parent_departed)
             }
         };
-        spell_copy_origin_chain(
-            state,
-            origin.parent,
-            parent.card_def,
-            parent_origin,
-            grandparent,
-        )?;
-    } else if let Some(method) = storm_parent {
-        if origin.source_types_v1
-            != crate::source_type_hexproof_v1::copy_projection(origin.parent_card_def, method)
+        if child_card_def != origin.parent_card_def
+            || !parent_printing_matches
+            || parent.owner != origin.parent_owner
+            || origin.parent_was_copy != parent.spell_copy_origin.is_some()
+            || if origin.parent_was_copy {
+                parent.zone_change_count != origin.parent_stack_zone_change_count
+                    || parent.zone != Zone::Stack
+            } else {
+                parent.zone_change_count < origin.parent_stack_zone_change_count
+                    || (parent.zone_change_count == origin.parent_stack_zone_change_count
+                        && parent.zone != Zone::Stack)
+            }
+            || !spell_copy_parent_matches_v1(state, child, origin, parent)?
         {
-            return Err("Storm copy changed original parent source types".into());
+            return Err(
+                "spell copy origin no longer identifies its exact parent ancestry".to_string(),
+            );
         }
-    } else if crate::source_type_hexproof_v1::enabled() {
-        let types = crate::source_type_hexproof_v1::source_types(
-            state,
-            origin.parent,
-            origin.parent_card_def,
-            Zone::Stack,
-            origin.parent_stack_zone_change_count,
-        )?;
-        if origin.source_types_v1.0 != Some(types) {
-            return Err("spell copy lost its original selected source types".into());
+        if let Some(parent_origin) = parent.spell_copy_origin {
+            if crate::source_type_hexproof_v1::enabled()
+                && origin.source_types_v1 != parent_origin.source_types_v1
+            {
+                return Err("spell copy changed its parent's effective source types".into());
+            }
+            // A copy that left the stack reads its whole chain as it was made.
+            departed_parent = match departed_parent {
+                DepartedParentPrintingV1::AsCopied => DepartedParentPrintingV1::AsCopied,
+                DepartedParentPrintingV1::Live | DepartedParentPrintingV1::CastProven => {
+                    DepartedParentPrintingV1::Live
+                }
+            };
+            child = origin.parent;
+            child_card_def = parent.card_def;
+            origin = parent_origin;
+            continue;
+        } else if let Some(method) = storm_parent {
+            if origin.source_types_v1
+                != crate::source_type_hexproof_v1::copy_projection(origin.parent_card_def, method)
+            {
+                return Err("Storm copy changed original parent source types".into());
+            }
+        } else if crate::source_type_hexproof_v1::enabled() {
+            let types = crate::source_type_hexproof_v1::source_types(
+                state,
+                origin.parent,
+                origin.parent_card_def,
+                Zone::Stack,
+                origin.parent_stack_zone_change_count,
+            )?;
+            if origin.source_types_v1.0 != Some(types) {
+                return Err("spell copy lost its original selected source types".into());
+            }
         }
+        return Ok(());
     }
-    Ok(())
 }
 
 /// The creation record of the virtual spell copy `copy`: its index, its
@@ -3721,11 +3725,12 @@ fn validate_cast_life_x(
     #[cfg(not(feature = "eternal-fixtures"))]
     let citadel_mv = 0;
 
+    let mut seen_bloodletters = std::collections::HashSet::new();
     if bloodletters
-        .windows(2)
-        .any(|pair| pair[0].object.0 >= pair[1].object.0)
+        .iter()
+        .any(|link| !seen_bloodletters.insert(link.object))
     {
-        return Err("Bloodletter payment links must be strictly sorted and unique".into());
+        return Err("Bloodletter payment links must name distinct objects".into());
     }
 
     #[cfg(feature = "standard-magezero-fixtures")]
@@ -5704,7 +5709,7 @@ pub(crate) fn validate_historical_permanent_copy_source(
         || !snapshot.v4.is_token
         || !live.v4.is_token
         || snapshot.v4.spell_cast_origin.is_some()
-        || origin.parent.0 >= contract.source.0
+        || origin.parent == contract.source
         || state.objects.try_get(origin.parent).is_none_or(|parent| parent.owner != origin.parent_owner)
         || state.stack.iter().any(|item| item.kind == StackItemKind::Spell && item.source == contract.source)
         || state.engine.event_history.range_v2(..original).iter().any(|event|
@@ -46824,7 +46829,7 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             assert!(step(&mut restored, Action::Pass)
                 .unwrap_err()
-                .contains("earlier distinct arena object"));
+                .contains("spell copy ancestry contains a cycle"));
             assert!(matches!(
                 advance_until_decision(&mut restored),
                 Decision::Halted { mechanic: UnsupportedMechanic::InvalidEffectContinuation, source }
@@ -47369,6 +47374,99 @@ mod tests {
             assert_eq!(state.objects.get(copy).zone, Zone::Stack);
         }
         (state, copies)
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn for_each_renumbered_restore_v1(
+        state: &GameState,
+        mut continue_game: impl FnMut(&mut GameState, &[u32]),
+    ) {
+        use crate::flat_policy_v6::tests::action_coverage::{relabeled_state_v1, renumbering_v1};
+
+        assert_restores(state);
+        let reverse: Vec<_> = (0..u32::try_from(state.objects.len()).unwrap()).rev().collect();
+        for (seed, reverse_arena) in [(1, true), (1, false), (2, false), (3, false)] {
+            let (objects, stack_items) = renumbering_v1(state, seed);
+            let objects = if reverse_arena { &reverse } else { &objects };
+            let mut restored = relabeled_state_v1(state, objects, &stack_items);
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_or_else(|error| {
+                panic!("seed {seed}, reversed arena {reverse_arena}: {error:?}")
+            });
+            continue_game(&mut restored, objects);
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn renumbered_restore_continues_storm_copies() {
+        let (state, weather, _) = weather_with_two_live_storm_copies();
+        for_each_renumbered_restore_v1(&state, |restored, objects| {
+            resolve_the_stack(restored);
+            assert_eq!(restored.objects.get(ObjectId(objects[weather.0 as usize])).zone, Zone::Graveyard);
+            assert_eq!(restored.players[0].life, 29);
+            assert_eq!(restored.players[1].life, 14);
+        });
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn renumbered_restore_continues_life_x_with_two_bloodletters() {
+        let mut state = ready_game_in_main1(0);
+        let p = PlayerId::P0;
+        state.active_player = p.opponent();
+        for _ in 0..2 {
+            put_on_battlefield(&mut state, p.opponent(), "Bloodletter of Aclazotz");
+        }
+        let wall = put_on_battlefield(&mut state, p.opponent(), "Wall of Roots");
+        let covenant = put_in_hand(&mut state, p, "Fire Covenant");
+        fence_pool(&mut state, p, &[ManaColor::B, ManaColor::R], 1);
+        step(&mut state, Action::CastSpell(covenant)).unwrap();
+        advance_until_decision(&mut state);
+        step(&mut state, Action::ChooseTarget(Target::Object(wall))).unwrap();
+        advance_until_decision(&mut state);
+        step(&mut state, Action::FinishEffectSelection).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(state.players[0].life, 16);
+        assert!(state.engine.event_history.iter().any(|event| matches!(
+            event, CommittedEvent::CastLifeXPaidV1 { spell, amount: 1, loss: 4, bloodletters, .. }
+                if *spell == covenant && bloodletters.len() == 2
+        )));
+        for_each_renumbered_restore_v1(&state, |restored, objects| {
+            resolve_the_stack(restored);
+            let wall = ObjectId(objects[wall.0 as usize]);
+            let covenant = ObjectId(objects[covenant.0 as usize]);
+            assert_eq!(restored.objects.get(covenant).zone, Zone::Graveyard);
+            assert_eq!(restored.objects.get(wall).damage, 1);
+            assert_eq!(restored.players[0].life, 16);
+        });
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn renumbered_restore_continues_resolved_permanent_copy() {
+        let mut state = ready_game_in_main1(0);
+        let (_, _, token) = fence_sage_and_token(&mut state);
+        for_each_renumbered_restore_v1(&state, |restored, objects| {
+            let token = ObjectId(objects[token.0 as usize]);
+            assert!(matches!(
+                advance_until_decision(restored),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(restored.objects.get(token).zone, Zone::Battlefield);
+            validate_historical_ability_source_contract(
+                restored,
+                AbilitySourceContractV4::capture(restored, token),
+            )
+            .unwrap();
+            step(restored, Action::Pass).unwrap();
+            assert!(matches!(
+                advance_until_decision(restored),
+                Decision::CastSpellOrPass { .. }
+            ));
+        });
     }
 
     /// Exchanges the arena objects `a` and `b` in every copy creation and

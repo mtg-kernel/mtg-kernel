@@ -3489,7 +3489,7 @@ fn stack_order_changes_v1(ids: &[u64], permutation: &std::collections::BTreeMap<
 /// Design v8 B21's renumbering of seed `seed`: a shuffle of the arena ids
 /// and an order-changing shuffle of the stack-item ids in use. Seed 0 is
 /// the identity.
-fn renumbering_v1(
+pub(crate) fn renumbering_v1(
     state: &GameState,
     seed: u64,
 ) -> (Vec<u32>, std::collections::BTreeMap<u64, u64>) {
@@ -3557,7 +3557,7 @@ fn renumbering_from_ids_v1(
 /// (`infoset_v1/recovery.rs`). Lists the engine builds in arena-id order are
 /// rebuilt as it would have built them, and binding fingerprints that hash
 /// ids are recomputed. The result is encoded, never played on.
-fn relabeled_state_v1(
+pub(crate) fn relabeled_state_v1(
     state: &GameState,
     objects: &[u32],
     stack_items: &std::collections::BTreeMap<u64, u64>,
