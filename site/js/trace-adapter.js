@@ -1036,6 +1036,9 @@ const ENGINE_LIMIT_TOKENS = new Set([
   "step_limit_reached",
   "decision_limit_reached",
   "turn_limit_reached",
+  // The kernel's own cap reasons (rl_session.rs), sent as "<token>:<limit>".
+  "physical_decision_cap_reached",
+  "policy_step_cap_reached",
 ]);
 
 const DRAW_REASON_TOKENS = new Set([
