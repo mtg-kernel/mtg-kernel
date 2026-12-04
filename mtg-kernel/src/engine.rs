@@ -13769,6 +13769,13 @@ fn payable_pending_spell_modes(
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Vec<u8> {
     let modes = viable_pending_spell_forms(def, pending, state, meter);
+    // A crossing in a form's quote ends the menu before the stack is read.
+    if meter.crossed() {
+        return modes;
+    }
+    // Tests: the stack scan below never follows the crossing.
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    crate::step_bound_v1::late_writes_v1::note_if_meter_crossed(meter, "torch stack scan");
     #[cfg(feature = "eternal-fixtures")]
     if crate::eternal_pauper_pf1c_v1::torch_on_stack(state) {
         return modes
@@ -35590,6 +35597,9 @@ fn pending_spell_copy_parent(
     state: &GameState,
     pending: &PendingSpellCopy,
 ) -> Result<(usize, StackItem), String> {
+    // Tests: the lookup's scans never follow a crossing (round-12 review B1).
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "spell copy parent lookup");
     let mut matches = state.stack.iter().enumerate().filter(|(_, item)| {
         item.v4.stack_item_id == pending.resolving_stack_item
             && item.source == pending.resolving_source

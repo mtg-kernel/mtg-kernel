@@ -369,6 +369,14 @@ pub(crate) mod late_writes_v1 {
         }
     }
 
+    /// Notes `site` when a preview's meter already crossed: a read that
+    /// must not follow the crossing of the preview it belongs to.
+    pub(crate) fn note_if_meter_crossed(meter: &super::PreviewMeterV1, site: &'static str) {
+        if meter.crossed() {
+            SITES.with(|sites| sites.borrow_mut().push(site));
+        }
+    }
+
     /// The sites since the last take, and clears them.
     #[allow(dead_code)] // Its users are feature-gated sweeps.
     pub(crate) fn take() -> Vec<&'static str> {

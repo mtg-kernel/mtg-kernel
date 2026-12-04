@@ -361,6 +361,11 @@ impl Costs {
             })
             .collect();
         for route_first in [false, true] {
+            // A crossing in an earlier attempt ends the quote: the next order
+            // reads no candidates.
+            if meter.crossed() {
+                return None;
+            }
             if order.is_some_and(|wanted| wanted != route_first)
                 || (route_first && self.printed.count() == 0)
             {
@@ -455,6 +460,9 @@ impl Costs {
             };
             if let Some(plan) = complete(&projected) {
                 return Some((mana, plan));
+            }
+            if meter.crossed() {
+                return None;
             }
             if !lost.is_empty() {
                 // Only protect permanents actually lost to the first mana
@@ -636,6 +644,12 @@ struct Context<'a> {
 
 impl Context<'_> {
     fn candidates(&self, state: &GameState, group: Group) -> Option<Vec<ObjectId>> {
+        // Tests: no candidate read follows the preview's crossing.
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_meter_crossed(
+            self.meter,
+            "compound quote candidate read",
+        );
         let player = self.player;
         if let Group::OptionalSacrifice(kind) = group {
             return Some(
