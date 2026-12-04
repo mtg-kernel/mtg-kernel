@@ -728,8 +728,8 @@ fn installed_v1() -> Option<&'static ControllerV1> {
 }
 
 /// The ordinary entry's first act. Without placement, nothing (no
-/// admission). With it: refused for a run with persistent workers (their
-/// placement is designed with M1.1b, v4 M2), else the run attaches.
+/// admission). Placement refuses persistent actors and the process-wide
+/// exact GPU inference service, whose threads lack placement registration.
 pub(crate) fn attach_run_v1(
     persistent_workers: bool,
     output: &Path,
@@ -740,6 +740,11 @@ pub(crate) fn attach_run_v1(
     check(
         !persistent_workers,
         "cpu placement is not available with persistent actors",
+    )?;
+    #[cfg(feature = "gpu-exact-v1")]
+    check(
+        !crate::gpu_exact_v1::service::global_installed_v1(),
+        "cpu placement is not available with exact GPU inference",
     )?;
     controller.attach_v1(output).map(Some)
 }

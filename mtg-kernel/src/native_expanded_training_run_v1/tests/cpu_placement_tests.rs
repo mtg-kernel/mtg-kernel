@@ -102,6 +102,7 @@ fn json_record_v1(bytes: &[u8]) -> Option<Value> {
 
 /// The fixture's documents use PinnedFileV1 for objects with either pin
 /// member. A missing or malformed member must fail before normalization.
+/// PinnedFileV1 denies unknown fields, including nested pin objects.
 fn pins_in_v1(case: &str, value: &Value, pins: &mut Vec<PinnedFileV1>) {
     match value {
         Value::Object(members)

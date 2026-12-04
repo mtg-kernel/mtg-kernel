@@ -38,6 +38,13 @@ fn placement_admission_refuses_installed_exact_inference_v1() {
             "cpu placement is not available with exact GPU inference"
         );
         assert!(controller.attached_v1().is_none());
+
+        super::service::INSTALLED_FOR_TEST_V1.set(false);
+        attach_run_v1(false, output)
+            .unwrap()
+            .expect("placement alone can attach")
+            .finish_v1(Ok(serde_json::json!({})))
+            .unwrap();
     });
 }
 

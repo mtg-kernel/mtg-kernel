@@ -488,6 +488,15 @@ std::thread_local! {
     static COLLECTOR: std::cell::RefCell<Option<InferenceClientV1>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether the process installed an inference service, without querying it.
+pub(crate) fn global_installed_v1() -> bool {
+    #[cfg(test)]
+    if INSTALLED_FOR_TEST_V1.get() {
+        return true;
+    }
+    GLOBAL.get().is_some()
+}
+
 /// Installs the process's service. Fails if one is already installed.
 pub(crate) fn install_global_v1(service: InferenceServiceV1) -> Result<(), String> {
     GLOBAL
