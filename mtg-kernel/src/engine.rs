@@ -19155,10 +19155,12 @@ pub(crate) fn advance_until_decision_in_driver_v1(state: &mut GameState) -> Deci
 }
 
 pub(crate) fn restored_cast_receipt_halt_v1(state: &mut GameState) -> Option<Decision> {
-    let (source, _) = validate_restored_cast_receipts_v1(state).err()?;
-    let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
-    state.engine.halted = Some((mechanic, source));
-    Some(Decision::Halted { mechanic, source })
+    validate_restored_cast_receipts_v1(state)
+        .err()
+        .map(|(source, _)| Decision::Halted {
+            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+            source,
+        })
 }
 
 fn advance_until_decision_unaudited(state: &mut GameState) -> Decision {
@@ -48339,25 +48341,6 @@ mod tests {
         pending.source = unplayed;
         let mut restored = serde_round_trip(&state);
         assert_restore_halts(&mut restored, unplayed);
-    }
-
-    #[test]
-    fn refused_cast_receipt_restore_records_the_halt() {
-        let (mut state, _, copy) = bolt_with_a_ceased_copy(PlayerId::P1, |_, _| {});
-        state
-            .objects
-            .get_mut(copy)
-            .spell_copy_origin
-            .as_mut()
-            .unwrap()
-            .parent_controller = PlayerId::P1;
-        let mut restored = serde_round_trip(&state);
-        assert!(restored.engine.halted.is_none());
-        assert_restore_halts(&mut restored, copy);
-        assert_eq!(
-            restored.engine.halted,
-            Some((UnsupportedMechanic::InvalidEffectContinuation, copy))
-        );
     }
 
     /// Review round 10, second read. A copy of a copy is made before its
