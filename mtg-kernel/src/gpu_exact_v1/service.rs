@@ -478,6 +478,12 @@ fn run_group_v1(
 /// [`enter_collector_v1`].
 static GLOBAL: std::sync::OnceLock<InferenceServiceV1> = std::sync::OnceLock::new();
 
+// Test the admission check without starting a GPU worker or changing GLOBAL.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static INSTALLED_FOR_TEST_V1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 std::thread_local! {
     static COLLECTOR: std::cell::RefCell<Option<InferenceClientV1>> = const { std::cell::RefCell::new(None) };
 }

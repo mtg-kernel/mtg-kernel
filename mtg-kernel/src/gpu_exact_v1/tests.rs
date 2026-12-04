@@ -18,6 +18,29 @@ use crate::state::SplitMix64;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[test]
+fn placement_admission_refuses_installed_exact_inference_v1() {
+    use crate::cpu_placement_v1::test_support_v1::{platform_controller_v1, with_installed_v1};
+    use crate::cpu_placement_v1::{attach_run_v1, PlacementModeV1};
+    use std::path::Path;
+
+    let output = Path::new("/never-written");
+    let controller = platform_controller_v1(PlacementModeV1::Shared, None).unwrap();
+
+    super::service::INSTALLED_FOR_TEST_V1.set(true);
+    assert!(attach_run_v1(false, output).unwrap().is_none());
+    with_installed_v1(controller, || {
+        let error = attach_run_v1(false, output)
+            .err()
+            .expect("an installed exact inference worker must refuse CPU placement");
+        assert_eq!(
+            error,
+            "cpu placement is not available with exact GPU inference"
+        );
+        assert!(controller.attached_v1().is_none());
+    });
+}
+
 fn ordinal() -> usize {
     std::env::var("MTG_KERNEL_GPU_EXACT_TEST_ORDINAL")
         .expect("set MTG_KERNEL_GPU_EXACT_TEST_ORDINAL to the test GPU")

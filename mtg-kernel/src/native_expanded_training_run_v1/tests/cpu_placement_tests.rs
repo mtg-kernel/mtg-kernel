@@ -981,6 +981,34 @@ fn the_identity_gate_refuses_a_completion_pin_with_no_hash_v1() {
 }
 
 #[test]
+fn the_identity_gate_refuses_a_pin_with_a_nested_pin_v1() {
+    let root = Path::new("/placement-nested-pin-gate");
+    let update = PathBuf::from("update.json");
+    let bytes = b"{}".to_vec();
+    let document = json!({"update": {
+        "path": root.join(&update),
+        "sha256": digest(&bytes),
+        "nested": {"path": root.join("missing.json"), "sha256": "0".repeat(64)},
+    }});
+    let snapshot = BTreeMap::from([
+        (update, bytes),
+        (
+            PathBuf::from("completion.json"),
+            serde_json::to_vec(&document).unwrap(),
+        ),
+    ]);
+    let error = std::panic::catch_unwind(|| {
+        assert_same_files_v1("nested pin", root, &[], &snapshot, &snapshot)
+    })
+    .expect_err("the identity gate accepted a pin with an unknown nested field");
+    let error = error.downcast_ref::<String>().expect("file pin error");
+    assert!(
+        error.contains("unknown field") && error.contains("nested"),
+        "{error}"
+    );
+}
+
+#[test]
 fn the_identity_gate_rejects_pins_to_another_store_v1() {
     let config = lag_config_v1("placement-cross-store-pin", 1);
     let root = config.output_directory;
