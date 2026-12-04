@@ -7,6 +7,7 @@ use crate::policy_observation_v6::{
 };
 #[cfg(test)]
 use crate::state::GameState;
+use std::borrow::Cow;
 
 const COMMITMENT_DOMAIN_V3: &[u8] = b"mtg-kernel-flat-action-candidate-v3\0";
 
@@ -185,6 +186,13 @@ pub struct FlatActionDecisionSliceV3 {
     pub active_action_count: u32,
     pub active_ref_count: u32,
     pub active_object_count: u16,
+}
+
+#[derive(Debug)]
+struct ValidatedV3Cache<'a> {
+    cache: &'a FlatActionDecisionCacheV2,
+    candidates: Cow<'a, [CorePolicyActionCandidateV1]>,
+    live_candidates: &'a [CorePolicyActionCandidateV1],
 }
 
 fn extensions(
@@ -1019,7 +1027,7 @@ impl FastActorSessionV1 {
     fn validated_v3_cache(
         &self,
         expected: FastActorDecisionV1,
-    ) -> Result<&FlatActionDecisionCacheV2, FlatActionDecisionSliceErrorV1> {
+    ) -> Result<ValidatedV3Cache<'_>, FlatActionDecisionSliceErrorV1> {
         let live = self
             .current
             .as_ref()
@@ -1054,7 +1062,16 @@ impl FastActorSessionV1 {
         validate_cache(self, current, cache).inspect_err(|error| {
             capture_action_error_v3(self, current, "cache_validation", error, None);
         })?;
-        Ok(cache)
+        let live_candidates = live.candidates.as_slice();
+        let candidates = match frozen {
+            Some(frozen) => Cow::Owned(frozen.candidates),
+            None => Cow::Borrowed(live_candidates),
+        };
+        Ok(ValidatedV3Cache {
+            cache,
+            candidates,
+            live_candidates,
+        })
     }
 
     pub fn encode_current_flat_action_slice_v3(
@@ -1062,7 +1079,7 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
         buffers: &mut FlatActionDecisionSliceBuffersV2<'_>,
     ) -> Result<FlatActionDecisionSliceV3, FlatActionDecisionSliceErrorV1> {
-        let cache = self.validated_v3_cache(expected)?;
+        let cache = self.validated_v3_cache(expected)?.cache;
         let (a, r, o) = (cache.actions.len(), cache.refs.len(), cache.objects.len());
         if buffers.actions.len() < a {
             return Err(FlatActionDecisionSliceErrorV1::InsufficientActionCapacity {
@@ -1155,7 +1172,7 @@ impl FastActorSessionV1 {
         ),
         FlatActionDecisionSliceErrorV1,
     > {
-        let cache = self.validated_v3_cache(expected)?;
+        let validated = self.validated_v3_cache(expected)?;
         let current = self
             .current
             .as_ref()
@@ -1164,7 +1181,7 @@ impl FastActorSessionV1 {
             return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation);
         }
         let observation = self.flat_policy_observation_raw_v3(expected)?;
-        let actions = current
+        let actions = validated
             .candidates
             .iter()
             .map(|candidate| candidate.semantic.clone())
@@ -1172,7 +1189,7 @@ impl FastActorSessionV1 {
         Ok((
             observation,
             actions,
-            FlatActionDecisionBindingV3(cache.binding),
+            FlatActionDecisionBindingV3(validated.cache.binding),
         ))
     }
 
@@ -1181,10 +1198,19 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
         binding: FlatActionDecisionBindingV3,
     ) -> Result<(), FlatActionDecisionSliceErrorV1> {
-        if self.validated_v3_cache(expected)?.binding != binding.0 {
+        self.validated_v3_binding(expected, binding).map(|_| ())
+    }
+
+    fn validated_v3_binding(
+        &self,
+        expected: FastActorDecisionV1,
+        binding: FlatActionDecisionBindingV3,
+    ) -> Result<ValidatedV3Cache<'_>, FlatActionDecisionSliceErrorV1> {
+        let validated = self.validated_v3_cache(expected)?;
+        if validated.cache.binding != binding.0 {
             return Err(FlatActionDecisionSliceErrorV1::CorruptCurrentBinding);
         }
-        Ok(())
+        Ok(validated)
     }
 
     pub fn consume_current_flat_action_slice_v3(
@@ -1198,17 +1224,41 @@ impl FastActorSessionV1 {
                 "V3 result has no active decision",
             ));
         };
-        self.flat_policy_validate_cached_binding_v3(expected, binding)
-            .map_err(|_| {
-                session_error(
-                    RlSessionErrorCode::StaleEnvironmentBinding,
-                    "V3 result does not match the validated current decision",
-                )
-            })?;
+        let validated = self.validated_v3_binding(expected, binding).map_err(|_| {
+            session_error(
+                RlSessionErrorCode::StaleEnvironmentBinding,
+                "V3 result does not match the validated current decision",
+            )
+        })?;
+        let row = selected_index as usize;
+        let candidate = validated.candidates.get(row).ok_or_else(|| {
+            session_error(
+                RlSessionErrorCode::SelectedIndexOutOfRange,
+                "selected_index is outside the current legal action list",
+            )
+        })?;
+        // The cache can bind the frozen Cube order while step indexes the
+        // live one. Match the full candidate, including its policy action.
+        let live_index = if validated.live_candidates.get(row) == Some(candidate) {
+            selected_index
+        } else {
+            validated
+                .live_candidates
+                .iter()
+                .position(|live| live == candidate)
+                .map(|index| index as u32)
+                .ok_or_else(|| {
+                    session_error(
+                        RlSessionErrorCode::StaleEnvironmentBinding,
+                        "V3 result has no matching live candidate",
+                    )
+                })?
+        };
+        drop(validated);
         self.step(
             binding.0.episode_id,
             binding.0.bound_policy_step_count,
-            selected_index,
+            live_index,
         )
     }
 }

@@ -4677,13 +4677,9 @@ fn hidden_card_state_v1(
 /// what the chooser sees. Use the engine's pending-choice validator to
 /// select a compatible definition before asking either scorer to encode it.
 /// `state` with hidden card `id` given another definition the engine
-/// accepts, or None when the engine's choice in progress fixes its
-/// definition: when the pending effect or entry operation validates none of
-/// the standard replacements, its replay depends on this card's definition
-/// (Show and Tell's entry operation replays its confirmed answers against
-/// the hands they were given from: "entry replay did not consume every
-/// confirmed answer"), so the card is counted as definition-bound, as a
-/// capture binds one (`definition_bound_cards_v1`), and in
+/// accepts, or None when every replacement prevents the entry replay from
+/// consuming all confirmed answers. In that case the engine's choice fixes
+/// the definition, so the card counts in `definition_bound` and
 /// `bound_by_choice`.
 fn substitute_hidden_card_v1(
     state: &GameState,
@@ -4704,7 +4700,7 @@ fn substitute_hidden_card_v1(
         .map(|name| crate::card_def::card_id_by_name(name).unwrap())
     });
     let object = state.objects.get(id);
-    let mut reason = String::new();
+    let mut other_refusal = None;
     let remaining = crate::card_def::CARD_DEFS
         .iter()
         .enumerate()
@@ -4715,37 +4711,32 @@ fn substitute_hidden_card_v1(
         })
         .map(|(index, _)| u16::try_from(index).unwrap())
         .filter(|def| !replacements.contains(def));
-    let standard = replacements
-        .iter()
-        .filter(|&&def| def != object.card_def)
-        .count();
-    let mut refusals = 0;
-    for (tried, card_def) in replacements
+    for card_def in replacements
         .iter()
         .copied()
         .chain(remaining)
         .filter(|&def| def != object.card_def)
-        .enumerate()
     {
         let changed = hidden_card_state_v1(state, id, card_def, identity);
         if changed.engine.pending_effect.is_some()
             || crate::linked_aura_operation_v1::has_pending(&changed)
         {
             if let Err(error) = crate::effect::validate_pending_effect_choice(&changed) {
-                refusals += 1;
-                if tried + 1 == standard && refusals == standard {
-                    return Ok(None);
+                if error != "entry replay did not consume every confirmed answer" {
+                    other_refusal.get_or_insert(error);
                 }
-                reason = error;
                 continue;
             }
         }
         return Ok(Some((card_def, changed)));
     }
-    Err(format!(
-        "no compatible definition for hidden card {}: {reason}",
-        id.0
-    ))
+    match other_refusal {
+        Some(reason) => Err(format!(
+            "no compatible definition for hidden card {}: {reason}",
+            id.0
+        )),
+        None => Ok(None),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -7646,6 +7637,154 @@ fn flat_v9_predecessor_refuses_swapped_live_rows() {
             "the predecessor compares the live rows"
         );
         assert_ne!(encode_v1(&swapped).err(), None, "FlatV9 refuses too");
+    }
+}
+
+fn assert_reordered_search_bindings_v1(run: &RunV1, base_error: FlatDecisionErrorV2) {
+    use crate::rl_session::{
+        FlatActionCoreV1, FlatActionDecisionSliceBuffersV2, FlatActionKindV1,
+        FlatActionObjectGroupV1, FlatActionObjectV2, FlatActionRefRoleV1, FlatActionRefV2,
+        FLAT_ACTION_MAX_TRIGGER_ORDER_REFS_V1,
+    };
+
+    assert!(!crate::flat_policy_v6::in_v9_scope_v1());
+    let session = &run.session;
+    let decision = decision_v1(session);
+    let mut owned = OwnedV1::default();
+    let scoring = session.encode_current_flat_scoring_decision_owned_v3(
+        decision,
+        &mut crate::flat_policy_v3::FlatDecisionEncoderV3::default(),
+        &mut owned.buffers(),
+    );
+    assert_eq!(scoring.err(), Some(base_error), "{}", run.label);
+
+    let target = |row: &ActionSemanticV1| match row {
+        ActionSemanticV1::ChooseEffectTarget {
+            target: TargetRefV1::Object { object },
+            ..
+        } => Some(ObjectId(object.arena_id)),
+        ActionSemanticV1::FinishEffectSelection { .. } => None,
+        _ => panic!("unexpected search row: {row:?}"),
+    };
+    let menu = run.menu();
+    let live_targets: Vec<_> = menu.iter().map(target).collect();
+    let (observation, human_v1, binding_v1) = session
+        .human_current_decision_input_v1(decision, decision.acting_player)
+        .unwrap();
+    let (_, human_v4, binding_v4) = session
+        .human_current_decision_input_v4(decision, decision.acting_player)
+        .unwrap();
+    let search = observation.extensions.decision_local_library.unwrap();
+    assert_eq!(search.cards.len(), 2, "{}", run.label);
+    let cards = [0, 1].map(|index| ObjectId(search.cards[index].stable.arena_id));
+    assert_eq!(live_targets[..2], [Some(cards[1]), Some(cards[0])]);
+    let mut frozen_targets = live_targets.clone();
+    frozen_targets.swap(0, 1);
+    assert_eq!(human_v1.len(), menu.len());
+    assert_eq!(human_v4, menu);
+
+    let assert_chosen = |branch: &FastActorSessionV1, chosen, input, row| {
+        for card in cards {
+            let zone = if chosen == Some(card) {
+                Zone::Battlefield
+            } else {
+                Zone::Library
+            };
+            assert_eq!(
+                branch.game_state().objects.get(card).zone,
+                zone,
+                "{} {input} row {row} card {card:?}",
+                run.label
+            );
+        }
+    };
+
+    let mut actions = vec![FlatActionCoreV1::default(); menu.len()];
+    let max_refs = menu.len() * FLAT_ACTION_MAX_TRIGGER_ORDER_REFS_V1;
+    let mut refs = vec![FlatActionRefV2::default(); max_refs];
+    let mut objects = vec![FlatActionObjectV2::default(); max_refs];
+    for (index, frozen_target) in frozen_targets.into_iter().enumerate() {
+        let row = index as u32;
+        let mut branch = session.clone();
+        let slice = branch
+            .encode_current_flat_action_slice_v3(
+                decision,
+                &mut FlatActionDecisionSliceBuffersV2 {
+                    actions: &mut actions,
+                    refs: &mut refs,
+                    objects: &mut objects,
+                },
+            )
+            .unwrap();
+        assert_eq!(slice.active_action_count, decision.legal_action_count);
+        let action = actions[index];
+        let chosen = match action.kind {
+            FlatActionKindV1::ChooseEffectTarget => {
+                let start = action.ref_start as usize;
+                let end = start + usize::from(action.ref_len);
+                let reference = refs[start..end]
+                    .iter()
+                    .find(|reference| reference.role == FlatActionRefRoleV1::TargetObject)
+                    .unwrap();
+                assert_eq!(reference.action_index, row);
+                let object = objects[usize::from(reference.object_index)];
+                assert_eq!(object.group, FlatActionObjectGroupV1::DecisionLocalLibrary);
+                Some(cards[usize::from(object.actor_visible_ordinal)])
+            }
+            FlatActionKindV1::FinishEffectSelection => None,
+            kind => panic!("unexpected search row kind: {kind:?}"),
+        };
+        assert_eq!(chosen, frozen_target, "{} row {row}", run.label);
+        branch
+            .consume_current_flat_action_slice_v3(slice.binding, row)
+            .unwrap();
+        assert_chosen(&branch, chosen, "V3 slice", row);
+
+        assert_eq!(binding_v1, slice.binding);
+        let human_target = target(&human_v1[index]);
+        assert_eq!(human_target, chosen);
+        let mut branch = session.clone();
+        branch
+            .consume_current_flat_action_slice_v3(binding_v1, row)
+            .unwrap();
+        assert_chosen(&branch, human_target, "V1 human input", row);
+
+        let mut branch = session.clone();
+        branch
+            .step(
+                binding_v4.0.episode_id,
+                binding_v4.0.bound_policy_step_count,
+                row,
+            )
+            .unwrap();
+        assert_chosen(&branch, target(&human_v4[index]), "V4 human input", row);
+    }
+
+    let frozen_v4 = session
+        .encode_current_flat_action_slice_v4(
+            decision,
+            &mut FlatActionDecisionSliceBuffersV2 {
+                actions: &mut actions,
+                refs: &mut refs,
+                objects: &mut objects,
+            },
+        )
+        .unwrap();
+    assert_ne!(
+        binding_v4.0.candidate_order_commitment, frozen_v4.binding.0.candidate_order_commitment,
+        "V4 human input binds the live search order"
+    );
+}
+
+#[test]
+fn flat_v3_reordered_cube_search_bindings_follow_their_rows() {
+    for actor in SEATS {
+        assert_reordered_search_bindings_v1(
+            &rule_h_search_tie_state_v1(actor),
+            FlatDecisionErrorV2::ObservationContract,
+        );
+        let (run, _) = cr::shelldock_fetch_tie_v1(actor);
+        assert_reordered_search_bindings_v1(&run, FlatDecisionErrorV2::InvalidReference);
     }
 }
 

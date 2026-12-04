@@ -1052,7 +1052,7 @@ impl FastActorSessionV1 {
     }
 
     /// Fixed-seat live human input validated by the cache-free V4 encoder.
-    /// The returned binding is private and must be rederived before submission.
+    /// The private binding follows live indexes and is rederived before submission.
     pub(crate) fn human_current_decision_input_v4(
         &self,
         expected: FastActorDecisionV1,
@@ -1081,13 +1081,14 @@ impl FastActorSessionV1 {
         let mut actions = vec![FlatActionCoreV1::default(); count];
         let mut refs = vec![FlatActionRefV2::default(); max_refs];
         let mut objects = vec![FlatActionObjectV2::default(); max_refs];
-        let slice = self.encode_current_flat_action_slice_v4(
+        let slice = self.encode_flat_action_slice_v4(
             expected,
             &mut FlatActionDecisionSliceBuffersV2 {
                 actions: &mut actions,
                 refs: &mut refs,
                 objects: &mut objects,
             },
+            true,
         )?;
         Ok((
             self.flat_policy_observation_raw_v4(expected)?,
@@ -1101,8 +1102,8 @@ impl FastActorSessionV1 {
     }
 
     /// V4 sibling of `encode_current_flat_action_slice_v3`. Cache-free: it
-    /// re-derives `(actions, refs, objects)` fresh from `current.candidates`
-    /// every call, using [`flat_visible_action_object_v4`] in place of
+    /// re-derives `(actions, refs, objects)` every call, using
+    /// [`flat_visible_action_object_v4`] in place of
     /// `flat_visible_action_object_v2`, instead of consulting or installing
     /// `current.flat_action_cache_v2` (a V3-mode-gated field this function
     /// never touches). `flat_validate_expected_decision_v1` is reused
@@ -1127,15 +1128,24 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
         buffers: &mut FlatActionDecisionSliceBuffersV2<'_>,
     ) -> Result<FlatActionDecisionSliceV3, FlatActionDecisionSliceErrorV1> {
+        self.encode_flat_action_slice_v4(expected, buffers, false)
+    }
+
+    fn encode_flat_action_slice_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        buffers: &mut FlatActionDecisionSliceBuffersV2<'_>,
+        use_live_order: bool,
+    ) -> Result<FlatActionDecisionSliceV3, FlatActionDecisionSliceErrorV1> {
         if self.pauper_london_pending_v1() {
             // The FlatV7 admission of a London pregame decision.
             return self.encode_london_flat_action_slice_v7(expected, buffers);
         }
-        let current = self
+        let live = self
             .current
             .as_ref()
             .ok_or(FlatActionDecisionSliceErrorV1::NoCurrentDecision)?;
-        flat_validate_expected_decision_v1(self, current, expected)?;
+        flat_validate_expected_decision_v1(self, live, expected)?;
         // Outside the V9 scope a CubeV1 decision whose live candidates are
         // exactly what B5 stores is read with the candidates base stored
         // (design v8 B3): B5 may store the V9-compatible order, which the
@@ -1144,19 +1154,12 @@ impl FastActorSessionV1 {
         // so the comparison checks the live rows execution selects. Staged
         // trigger-order rows have no engine-surfaced raw list and keep their
         // own.
-        let frozen;
-        let current = match (self.is_cube_v1()
+        let frozen = (self.is_cube_v1()
             && !crate::flat_policy_v6::in_v9_scope_v1()
-            && !self.validate_trigger_order_next_origin_v1(current)?)
-        .then(|| super::flat_action_v3::frozen_prepared_current_v1(self, current))
-        .flatten()
-        {
-            Some(prepared) => {
-                frozen = prepared;
-                &frozen
-            }
-            None => current,
-        };
+            && !self.validate_trigger_order_next_origin_v1(live)?)
+        .then(|| super::flat_action_v3::frozen_prepared_current_v1(self, live))
+        .flatten();
+        let current = frozen.as_ref().unwrap_or(live);
         let extension = observation_extensions_v4(self, current.actor)
             .inspect_err(|_error| {
                 #[cfg(test)]
@@ -1166,6 +1169,10 @@ impl FastActorSessionV1 {
         if !self.validate_trigger_order_next_origin_v1(current)? {
             validate_origin_decision_against_reordered_candidates_v4(self, current, &extension)?;
         }
+        // The frozen preparation is only selected after proving B5 stored
+        // these live candidates. Human submission calls step with a live
+        // index, so bind the live rows after the same origin validation.
+        let current = if use_live_order { live } else { current };
         let actor: PlayerSeatV1 = current.actor.into();
         let mut actions_out: Vec<FlatActionCoreV1> = Vec::with_capacity(current.candidates.len());
         let mut unindexed_refs: Vec<FlatUnindexedActionRefV2> = Vec::new();

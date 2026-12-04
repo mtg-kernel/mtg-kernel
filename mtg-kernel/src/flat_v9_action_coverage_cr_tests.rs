@@ -2893,7 +2893,7 @@ fn flat_v9_cr_p_scarlett_knowledge_outlives_the_permission() {
 /// R1 with a decision-local library: after Boseiju destroys the Isle, the
 /// actor cracks Polluted Delta. Of the two eligible Islands, the second
 /// added to the library is already known to the actor.
-fn shelldock_fetch_tie_v1(actor: PlayerId) -> (RunV1, [ObjectId; 2]) {
+pub(super) fn shelldock_fetch_tie_v1(actor: PlayerId) -> (RunV1, [ObjectId; 2]) {
     let mut state = shelldock_v1(actor, IsleEndV1::Destroyed).state().clone();
     let delta = put(&mut state, actor, "Polluted Delta", Zone::Battlefield);
     let unknown = put(&mut state, actor, "Island", Zone::Library);
