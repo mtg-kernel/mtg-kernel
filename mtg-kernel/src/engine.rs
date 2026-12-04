@@ -3125,8 +3125,16 @@ fn validate_spell_copy_records_v1(state: &GameState) -> Result<(), (ObjectId, St
             CommittedEvent::SpellCopyCreatedV1 {
                 copy,
                 stack_item_id,
-                ..
+                origin,
             } => {
+                if usize::from(origin.parent_card_def) >= card_def::CARD_DEFS.len()
+                    && is_infoset_template_v1(state, *copy)
+                {
+                    return Err((
+                        source_of(*copy),
+                        "a spell copy record names no matching parent printing".into(),
+                    ));
+                }
                 if cast_so_far.is_some_and(|cast| cast >= *stack_item_id)
                     || created_so_far.is_some_and(|(_, created)| created >= *stack_item_id)
                 {
@@ -47369,6 +47377,38 @@ mod tests {
             );
             assert_restore_halts(&mut restored, template);
         }
+    }
+
+    #[test]
+    fn template_copy_creation_requires_a_parent_printing() {
+        let (mut altered, [_, second]) = bolt_with_two_ceased_sibling_copies();
+        let (created_at, second_id, mut origin) =
+            spell_copy_creation_v1(&altered, second).unwrap().unwrap();
+        let template = push_history_template(&mut altered, PlayerId::P0);
+        let stack_item_id = next_stack_item_id(&mut altered);
+        assert_eq!(stack_item_id.0, second_id.0 + 1);
+        origin.parent_card_def = u16::try_from(card_def::CARD_DEFS.len()).unwrap();
+
+        // The altered departures make the rule ask whether the spell named
+        // by the template could have removed the lower copy.
+        swap_copy_departures(&mut altered);
+        altered.engine.event_history.insert(
+            created_at + 1,
+            CommittedEvent::SpellCopyCreatedV1 {
+                copy: template,
+                stack_item_id,
+                origin,
+            },
+        );
+        let mut restored = serde_round_trip(&altered);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
+            (
+                template,
+                "a spell copy record names no matching parent printing".to_string()
+            )
+        );
+        assert_restore_halts(&mut restored, template);
     }
 
     #[test]
