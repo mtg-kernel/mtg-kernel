@@ -1076,7 +1076,9 @@ fn stage_oubliette(
             sacrificed.push(permanent);
         }
     }
-    super::sacrifice_all(state, player, &sacrificed);
+    // A crossing stops the sacrifice at its first move and stays latched
+    // for the dispatcher, which settles it.
+    let _crossed = super::sacrifice_all(state, player, &sacrificed);
     Ok(false)
 }
 
@@ -1147,7 +1149,7 @@ pub(super) fn finish(
             if bindings.is_empty() {
                 create_tokens(state, &continuation.ctx.clone(), ZOMBIE_TOKEN, 1);
             } else {
-                super::sacrifice_all(state, choice.player, &bindings);
+                let _crossed = super::sacrifice_all(state, choice.player, &bindings);
             }
             Ok(false)
         }
