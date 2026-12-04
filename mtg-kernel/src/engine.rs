@@ -52037,6 +52037,10 @@ mod t17_r13_x_cx1_tests;
 mod t17_r13_x_cx2_tests;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r13_m_cx3_tests.rs"]
+mod t17_r13_m_cx3_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r13_m_cx4_tests.rs"]
 mod t17_r13_m_cx4_tests;
 
