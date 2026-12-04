@@ -669,8 +669,13 @@ impl PreviewMeterV1 {
     }
 
     /// Carries the preview's steps to the live world. True when they
-    /// crossed: the caller settles at its own source and stops.
+    /// crossed: the caller settles at its own source and stops. An interval
+    /// that already crossed takes no further write: the carry only reports
+    /// the crossing (round 13, A-Da:A165).
     pub(crate) fn carry_to(&self, state: &mut GameState) -> bool {
+        if work_exceeded_v1(state) {
+            return true;
+        }
         let mut budget = state.engine.event_history.step_budget_v1();
         budget.steps = budget.steps.max(self.steps.get());
         state.engine.event_history.set_step_budget_v1(budget);
@@ -2074,6 +2079,47 @@ mod tests {
 
     fn opening_state() -> GameState {
         RlEpisodeSessionV1::reset(1, 7, 4096).game_state().clone()
+    }
+
+    /// A preview carried to an interval that already crossed writes nothing:
+    /// the live meter keeps its crossing count, and the caller stops.
+    #[test]
+    fn a_carry_to_a_crossed_interval_writes_nothing() {
+        let at = |steps: u64| {
+            let mut state = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 17);
+            state.engine.event_history.set_step_budget_v1(StepBudgetV1 {
+                steps,
+                ..StepBudgetV1::default()
+            });
+            state
+        };
+        let mut crossed = at(STEP_BOUND_V1 + 1);
+        let meter = PreviewMeterV1::carried(&crossed);
+        // The preview's own count runs past the live one.
+        meter.steps.set(STEP_BOUND_V1 + 9);
+        assert!(meter.carry_to(&mut crossed));
+        let budget = crossed.engine.event_history.step_budget_v1();
+        assert_eq!(budget.steps, STEP_BOUND_V1 + 1);
+        assert_eq!(budget.halt_source, None);
+
+        // Below the bound the carry raises the live count to the preview's.
+        let mut live = at(10);
+        let meter = PreviewMeterV1::carried(&live);
+        meter.steps.set(STEP_BOUND_V1 + 1);
+        assert!(meter.carry_to(&mut live));
+        assert_eq!(
+            live.engine.event_history.step_budget_v1().steps,
+            STEP_BOUND_V1 + 1
+        );
+        // An exact fit carries and reports no crossing.
+        let mut fit = at(10);
+        let meter = PreviewMeterV1::carried(&fit);
+        meter.steps.set(STEP_BOUND_V1);
+        assert!(!meter.carry_to(&mut fit));
+        assert_eq!(
+            fit.engine.event_history.step_budget_v1().steps,
+            STEP_BOUND_V1
+        );
     }
 
     /// Answers every engine decision with its first legal choice (pass when
