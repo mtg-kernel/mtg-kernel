@@ -116,6 +116,9 @@ pub(super) fn branches(state: &GameState, pending: &PendingCast) -> Vec<bool> {
                 state,
                 &[],
                 Some(*branch),
+                // A sacrifice-or-mana cost is no printed object cost, so this
+                // quote forms no compound cost and runs no preview.
+                &crate::step_bound_v1::PreviewMeterV1::detached(),
             )
             .is_some()
         })

@@ -251,7 +251,13 @@ pub(super) fn granted(p: &PendingCast) -> bool {
         )
     )
 }
-fn route_quote(state: &GameState, id: ObjectId, player: PlayerId, route: RouteV1) -> bool {
+fn route_quote(
+    state: &GameState,
+    id: ObjectId,
+    player: PlayerId,
+    route: RouteV1,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> bool {
     let grant = match route {
         RouteV1::Granted { installation } => Some(CostGrant::Sphinx(installation)),
         RouteV1::Breach
@@ -265,7 +271,7 @@ fn route_quote(state: &GameState, id: ObjectId, player: PlayerId, route: RouteV1
         RouteV1::Retrace => Some(CostGrant::Retrace),
         _ => None,
     };
-    is_castable_with_cost_grant(player, id, method(route), state, grant)
+    is_castable_with_cost_grant(player, id, method(route), state, grant, meter)
 }
 pub(super) fn has_printed_graveyard_method(d: &card_def::CardDef) -> bool {
     cfg!(feature = "eternal-fixtures")
@@ -283,9 +289,16 @@ fn has_competing_grant(d: &card_def::CardDef, routes: &[RouteV1]) -> bool {
         || (permissions == 1 && has_printed_graveyard_method(d))
 }
 
-pub(super) fn routes(state: &GameState, id: ObjectId, player: PlayerId) -> Vec<RouteV1> {
+/// The graveyard routes `player` may announce for `id`. Each route's quote
+/// charges `meter`; a crossing ends the roster (its caller settles).
+pub(super) fn routes(
+    state: &GameState,
+    id: ObjectId,
+    player: PlayerId,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> Vec<RouteV1> {
     let o = state.objects.get(id);
-    if o.zone != Zone::Graveyard || o.owner != player {
+    if o.zone != Zone::Graveyard || o.owner != player || meter.crossed() {
         return vec![];
     }
     let d = &card_def::CARD_DEFS[usize::from(o.card_def)];
@@ -340,7 +353,10 @@ pub(super) fn routes(state: &GameState, id: ObjectId, player: PlayerId) -> Vec<R
     if grants_are_absent(&routes) && routes.len() <= 1 {
         return vec![];
     }
-    routes.retain(|r| route_quote(state, id, player, *r));
+    routes.retain(|r| !meter.crossed() && route_quote(state, id, player, *r, meter));
+    if meter.crossed() {
+        return vec![];
+    }
     // An unaffordable new alternative must not replace an independently legal
     // printed/granted predecessor route or manufacture an empty choice stage.
     if !snapcaster && !beam && grants_are_absent(&routes) && !has_competing_grant(d, &routes) {
@@ -360,7 +376,12 @@ pub(super) fn seed(
     player: PlayerId,
 ) -> Result<Option<(ChoiceV1, RouteV1)>, BoundCrossedV1> {
     crossed_v1(state)?;
-    let routes = routes(state, id, player);
+    // The routes' quotes are this interval's previews: their charges are
+    // carried, and a crossing there is the announcement's crossing.
+    let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+    let routes = routes(state, id, player, &meter);
+    meter.carry_to(state);
+    crossed_v1(state)?;
     let Some(&first) = routes.first() else {
         return Ok(None);
     };

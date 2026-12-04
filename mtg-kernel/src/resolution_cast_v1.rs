@@ -1220,7 +1220,15 @@ mod tests {
         begin_cast_ex(&mut state, PlayerId::P0, druid, Some(CastMethodV4::Normal));
         let pending = state.engine.pending_cast.as_ref().unwrap();
         let def = &card_def::CARD_DEFS[state.objects.get(druid).card_def as usize];
-        assert_eq!(viable_pending_spell_forms(def, pending, &state), vec![1]);
+        assert_eq!(
+            viable_pending_spell_forms(
+                def,
+                pending,
+                &state,
+                &crate::step_bound_v1::PreviewMeterV1::detached()
+            ),
+            vec![1]
+        );
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -1247,7 +1255,15 @@ mod tests {
         let pending = state.engine.pending_cast.as_ref().unwrap();
         let def = &card_def::CARD_DEFS[state.objects.get(hydra).card_def as usize];
         assert_eq!(pending.x_value, Some(0));
-        assert_eq!(viable_pending_spell_forms(def, pending, &state), vec![0]);
+        assert_eq!(
+            viable_pending_spell_forms(
+                def,
+                pending,
+                &state,
+                &crate::step_bound_v1::PreviewMeterV1::detached()
+            ),
+            vec![0]
+        );
         assert!(
             pending_cast_quote_v1(def, pending, CastMethodV4::Normal, false, 1, &state).is_none()
         );
@@ -1361,7 +1377,15 @@ mod tests {
             let def = &card_def::CARD_DEFS[state.objects.get(room).card_def as usize];
             assert_eq!(pending.cast_mode, None);
             assert_eq!(pending.x_value, Some(0));
-            assert_eq!(payable_cast_modes(def, pending, &state), expected);
+            assert_eq!(
+                payable_cast_modes(
+                    def,
+                    pending,
+                    &state,
+                    &crate::step_bound_v1::PreviewMeterV1::detached()
+                ),
+                expected
+            );
             for (mode, method) in [
                 (CastMode::Normal, CastMethodV4::Normal),
                 (CastMode::Alternative, CastMethodV4::Alternative),

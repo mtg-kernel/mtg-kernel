@@ -7951,6 +7951,7 @@ fn viable_printed_spell_modes(
     controller: PlayerId,
     state: &GameState,
     (method, grant): (CastMethodV4, Option<sphinx_lore_cast_v1::CostGrant>),
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Vec<u8> {
     if def.target_spec == TargetSpec::KickerControlledCreatures {
         let has_target = !legal_targets_for_controller_from_source(
@@ -7975,6 +7976,7 @@ fn viable_printed_spell_modes(
             state,
             &[],
             grant,
+            meter,
         )
         .is_some();
         return if has_target || kicked_payable {
@@ -8051,6 +8053,7 @@ fn viable_printed_spell_modes(
                 state,
                 &[],
                 grant,
+                meter,
             )
             .is_some()
         });
@@ -8662,6 +8665,7 @@ pub(crate) fn x_target_is_payable(
         player,
         state,
         &[],
+        &crate::step_bound_v1::PreviewMeterV1::detached(),
     )
     .is_some()
 }
@@ -12735,6 +12739,7 @@ fn pending_quote_route(
 
 /// A target-dependent reducer must have an actual legal, payable completion.
 /// The ordinary full-cost fast path keeps every older offer unchanged.
+#[allow(clippy::too_many_arguments)]
 fn cast_target_prefix_is_payable(
     def: &card_def::CardDef,
     spell: ObjectId,
@@ -12743,7 +12748,11 @@ fn cast_target_prefix_is_payable(
     targets: &[Target],
     state: &GameState,
     (method, grant): (CastMethodV4, Option<sphinx_lore_cast_v1::CostGrant>),
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> bool {
+    if meter.crossed() {
+        return false;
+    }
     let source = targeting_source_for_object(state, spell);
     if !target_prefix_can_complete_for_controller_and_source(
         spec, targets, controller, source, state,
@@ -12764,10 +12773,15 @@ fn cast_target_prefix_is_payable(
         state,
         &[],
         grant,
+        meter,
     )
     .is_some()
     {
         return true;
+    }
+    // A crossing in the quote's preview ends the search.
+    if meter.crossed() {
+        return false;
     }
     completable_next_targets_for_controller_and_source(spec, targets, controller, source, state)
         .into_iter()
@@ -12782,6 +12796,7 @@ fn cast_target_prefix_is_payable(
                 &extended,
                 state,
                 (method, grant),
+                meter,
             )
         })
 }
@@ -13058,6 +13073,7 @@ fn ordinary_next_cast_targets(
                 &extended,
                 state,
                 pending_quote_route(pending, state),
+                &crate::step_bound_v1::PreviewMeterV1::detached(),
             )
         })
         .collect()
@@ -13133,12 +13149,24 @@ fn torch_first_target_payable_v1(
     player: PlayerId,
     state: &GameState,
     grant: Option<sphinx_lore_cast_v1::CostGrant>,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> bool {
-    let modes = viable_printed_spell_modes(def, id, player, state, (cast_method, grant));
+    let modes = viable_printed_spell_modes(def, id, player, state, (cast_method, grant), meter);
     let zone = state.objects.get(id).zone;
     modes.is_empty()
         || modes.into_iter().any(|mode| {
-            torch_mode_payable_v1(def, id, zone, cast_method, mode, player, state, grant)
+            !meter.crossed()
+                && torch_mode_payable_v1(
+                    def,
+                    id,
+                    zone,
+                    cast_method,
+                    mode,
+                    player,
+                    state,
+                    grant,
+                    meter,
+                )
         })
 }
 
@@ -13158,6 +13186,7 @@ fn torch_mode_payable_v1(
     player: PlayerId,
     state: &GameState,
     grant: Option<sphinx_lore_cast_v1::CostGrant>,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> bool {
     let Some(spec) = selected_spell_target_spec(def, mode, false) else {
         return true;
@@ -13199,6 +13228,7 @@ fn torch_mode_payable_v1(
             quote_state,
             &[],
             grant,
+            meter,
         )
         .is_some()
     };
@@ -13207,6 +13237,9 @@ fn torch_mode_payable_v1(
         .any(|&target| methods.iter().any(|&method| quote(state, method, target)))
     {
         return true;
+    }
+    if meter.crossed() {
+        return false;
     }
     // A hand cast without paying its mana cost (Omniscience) still pays the
     // tax, quoted as `hand_free_cast_quote_ok` quotes the free cast.
@@ -13527,10 +13560,13 @@ fn escape_restricted_to_first_form(
 /// Spell forms that remain both target-completable and payable after the
 /// source has moved to the stack. Printed modal spells share one cost, while
 /// an Omen card's creature and Omen forms each use their own types and cost.
+/// A form whose quote's preview crosses ends the walk: the list stops there
+/// and the caller, which carries `meter`, settles instead of reading it.
 fn viable_pending_spell_forms(
     def: &card_def::CardDef,
     pending: &PendingCast,
     state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Vec<u8> {
     if resolution_cast_v1::free_cast(state, pending.spell) {
         return (0..printed_spell_form_count(def))
@@ -13547,13 +13583,14 @@ fn viable_pending_spell_forms(
     if def.kicked_target_spec.is_some() && pending.kicked.is_some() {
         let kicked = pending.kicked == Some(true);
         let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
-        if pending_cast_quote_v1(
+        if pending_cast_quote_metered_v1(
             def,
             pending,
             method,
             kicked,
             kicker_min_x(def, kicked),
             state,
+            meter,
         )
         .is_none()
         {
@@ -13618,6 +13655,9 @@ fn viable_pending_spell_forms(
             std::iter::once((0, creature_method, def.types, def.keywords))
                 .chain(alternative.map(|(method, types)| (1, method, types, Keywords::NONE)))
         {
+            if meter.crossed() {
+                break;
+            }
             if form == 0
                 && !public_escape_form
                 && pending.origin_zone == Zone::Graveyard
@@ -13656,13 +13696,14 @@ fn viable_pending_spell_forms(
             ) && resolution_cast_v1::form_allowed(state, pending.spell, method)
                 && muldrotha_v1::form_allowed(state, pending, method)
                 && pending_cast_form_timing_ok(types, keywords, pending, state)
-                && pending_cast_quote_v1(
+                && pending_cast_quote_metered_v1(
                     def,
                     &selected,
                     method,
                     pending.kicked == Some(true),
                     0,
                     state,
+                    meter,
                 )
                 .is_some()
             {
@@ -13690,9 +13731,13 @@ fn viable_pending_spell_forms(
         pending.controller,
         state,
         pending_quote_route(pending, state),
+        meter,
     );
     if def.mode2.is_some() || def.mode3.is_some() || !def.additional_modes.is_empty() {
         modes.retain(|&mode| {
+            if meter.crossed() {
+                return false;
+            }
             let mut selected = pending.clone();
             selected.mode_chosen = Some(mode);
             let fixed_x_targets_ok =
@@ -13700,13 +13745,14 @@ fn viable_pending_spell_forms(
                     |spec| fixed_x_target_prefix_can_complete(def, &selected, spec, &[], state),
                 );
             fixed_x_targets_ok
-                && pending_cast_quote_v1(
+                && pending_cast_quote_metered_v1(
                     def,
                     &selected,
                     CastMethodV4::Normal,
                     pending.kicked == Some(true),
                     0,
                     state,
+                    meter,
                 )
                 .is_some()
         });
@@ -13720,23 +13766,26 @@ fn payable_pending_spell_modes(
     def: &card_def::CardDef,
     pending: &PendingCast,
     state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Vec<u8> {
-    let modes = viable_pending_spell_forms(def, pending, state);
+    let modes = viable_pending_spell_forms(def, pending, state, meter);
     #[cfg(feature = "eternal-fixtures")]
     if crate::eternal_pauper_pf1c_v1::torch_on_stack(state) {
         return modes
             .into_iter()
             .filter(|&mode| {
-                torch_mode_payable_v1(
-                    def,
-                    pending.spell,
-                    pending.origin_zone,
-                    pending.source_contract.cast_method,
-                    mode,
-                    pending.controller,
-                    state,
-                    sphinx_lore_cast_v1::CostGrant::selected(state, pending.spell),
-                )
+                !meter.crossed()
+                    && torch_mode_payable_v1(
+                        def,
+                        pending.spell,
+                        pending.origin_zone,
+                        pending.source_contract.cast_method,
+                        mode,
+                        pending.controller,
+                        state,
+                        sphinx_lore_cast_v1::CostGrant::selected(state, pending.spell),
+                        meter,
+                    )
             })
             .collect();
     }
@@ -13747,6 +13796,7 @@ fn payable_cast_modes(
     def: &card_def::CardDef,
     pending: &PendingCast,
     state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Vec<CastMode> {
     if crate::eternal_legacy_e8a_v1::graveyard_life_choice(
         def,
@@ -13770,6 +13820,7 @@ fn payable_cast_modes(
                     state,
                     &[],
                     Some(mode == CastMode::Alternative),
+                    meter,
                 )
                 .is_some()
             })
@@ -13777,26 +13828,30 @@ fn payable_cast_modes(
     }
     let mut modes = Vec::new();
     if pending_cast_form_timing_ok(def.types, def.keywords, pending, state)
-        && pending_cast_quote_v1(
+        && pending_cast_quote_metered_v1(
             def,
             pending,
             CastMethodV4::Normal,
             pending.kicked == Some(true),
             0,
             state,
+            meter,
         )
         .is_some()
     {
         modes.push(CastMode::Normal);
     }
-    if pending_cast_form_timing_ok(def.types, def.keywords, pending, state)
-        && pending_cast_quote_v1(
+    // A crossing in the Normal quote's preview ends the menu.
+    if !meter.crossed()
+        && pending_cast_form_timing_ok(def.types, def.keywords, pending, state)
+        && pending_cast_quote_metered_v1(
             def,
             pending,
             CastMethodV4::Alternative,
             pending.kicked == Some(true),
             0,
             state,
+            meter,
         )
         .is_some()
     {
@@ -13863,6 +13918,27 @@ fn pending_cast_quote_v1(
     x: u16,
     state: &GameState,
 ) -> Option<spell_costs_v1::SpellManaPaymentV1> {
+    pending_cast_quote_metered_v1(
+        def,
+        pending,
+        method,
+        kicked,
+        x,
+        state,
+        &crate::step_bound_v1::PreviewMeterV1::detached(),
+    )
+}
+
+/// [`pending_cast_quote_v1`] whose compound-cost preview charges `meter`.
+fn pending_cast_quote_metered_v1(
+    def: &card_def::CardDef,
+    pending: &PendingCast,
+    method: CastMethodV4,
+    kicked: bool,
+    x: u16,
+    state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> Option<spell_costs_v1::SpellManaPaymentV1> {
     // Form and target previews that quote the base form still owe any announced
     // escape payment (including selected graveyard cards) or sphinx-lore grant;
     // kicker validation passes `finalized_cast_method` directly.
@@ -13898,6 +13974,7 @@ fn pending_cast_quote_v1(
         pending.controller,
         state,
         &reserved_graveyard,
+        meter,
     )
 }
 
@@ -14077,6 +14154,7 @@ fn free_cast_projection_quote(
     pending: &PendingCast,
     kicked: bool,
     state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> bool {
     let mut projected = state.clone();
     projected.engine.pending_cast = Some(pending.clone());
@@ -14086,7 +14164,16 @@ fn free_cast_projection_quote(
         &projected,
     ))
     .max(kicker_min_x(def, kicked));
-    pending_cast_quote_v1(def, pending, CastMethodV4::Normal, kicked, x, &projected).is_some()
+    pending_cast_quote_metered_v1(
+        def,
+        pending,
+        CastMethodV4::Normal,
+        kicked,
+        x,
+        &projected,
+        meter,
+    )
+    .is_some()
 }
 
 /// Whether the hand card `id` can be cast without paying its mana cost
@@ -14096,6 +14183,7 @@ fn hand_free_cast_quote_ok(
     id: ObjectId,
     player: PlayerId,
     state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> bool {
     if !crate::eternal_cards_v1::e3::hand_free_permission_any_form(state, id, player) {
         return false;
@@ -14111,27 +14199,36 @@ fn hand_free_cast_quote_ok(
             &[],
             &projected,
             (CastMethodV4::Normal, None),
+            meter,
         );
     }
-    viable_printed_spell_modes(def, id, player, &projected, (CastMethodV4::Normal, None))
-        .into_iter()
-        .any(|mode| {
-            spell_costs_v1::selected_spell_quote_v1(
-                def,
-                id,
-                Zone::Hand,
-                CastMethodV4::Normal,
-                false,
-                mode,
-                0,
-                &[],
-                &[],
-                player,
-                &projected,
-                &[],
-            )
-            .is_some()
-        })
+    viable_printed_spell_modes(
+        def,
+        id,
+        player,
+        &projected,
+        (CastMethodV4::Normal, None),
+        meter,
+    )
+    .into_iter()
+    .any(|mode| {
+        spell_costs_v1::selected_spell_quote_v1(
+            def,
+            id,
+            Zone::Hand,
+            CastMethodV4::Normal,
+            false,
+            mode,
+            0,
+            &[],
+            &[],
+            player,
+            &projected,
+            &[],
+            meter,
+        )
+        .is_some()
+    })
 }
 
 /// Scoped quote adapter for the exact printed Divine successor. It returns
@@ -14454,6 +14551,7 @@ fn granted_graveyard_cast_method_v1(
     player: PlayerId,
     id: ObjectId,
     state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<CastMethodV4> {
     let live = state.objects.get(id);
     let def = &card_def::CARD_DEFS[live.card_def as usize];
@@ -14464,18 +14562,21 @@ fn granted_graveyard_cast_method_v1(
         && def.escape.is_none();
     if granted
         && crate::eternal_lurrus_v1::flashback_granted(state, id, live.zone_change_count)
-        && is_castable_now(player, id, CastMethodV4::Flashback, state)
+        && is_castable_now_metered(player, id, CastMethodV4::Flashback, state, meter)
     {
         return Some(CastMethodV4::Flashback);
     }
-    if graveyard_permission_zone_change_count(player, id, state).is_some()
-        && is_castable_now(player, id, CastMethodV4::Normal, state)
+    // A crossing in an earlier method's preview ends the walk.
+    if !meter.crossed()
+        && graveyard_permission_zone_change_count(player, id, state).is_some()
+        && is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter)
     {
         return Some(CastMethodV4::Normal);
     }
-    if granted
+    if !meter.crossed()
+        && granted
         && crate::eternal_lurrus_v1::escape_granted(state, id, live.zone_change_count)
-        && is_castable_now(player, id, CastMethodV4::Escape, state)
+        && is_castable_now_metered(player, id, CastMethodV4::Escape, state, meter)
     {
         return Some(CastMethodV4::Escape);
     }
@@ -14490,18 +14591,39 @@ fn is_castable_now(
     cast_method: CastMethodV4,
     state: &GameState,
 ) -> bool {
-    is_castable_with_cost_grant(player, id, cast_method, state, None)
+    is_castable_now_metered(
+        player,
+        id,
+        cast_method,
+        state,
+        &crate::step_bound_v1::PreviewMeterV1::detached(),
+    )
 }
 
+/// [`is_castable_now`] whose compound-cost previews charge `meter`.
+fn is_castable_now_metered(
+    player: PlayerId,
+    id: ObjectId,
+    cast_method: CastMethodV4,
+    state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> bool {
+    is_castable_with_cost_grant(player, id, cast_method, state, None, meter)
+}
+
+/// Every quote below charges `meter`. Once a preview crosses, each later
+/// check is false without work, so the predicate ends at its first crossing
+/// and its caller settles.
 fn is_castable_with_cost_grant(
     player: PlayerId,
     id: ObjectId,
     cast_method: CastMethodV4,
     state: &GameState,
     grant: Option<sphinx_lore_cast_v1::CostGrant>,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> bool {
     let def = &card_def::CARD_DEFS[state.objects.get(id).card_def as usize];
-    if !def.is_castable() {
+    if !def.is_castable() || meter.crossed() {
         return false;
     }
     // Archon of Emeria: "Each player can't cast more than one spell each
@@ -14532,35 +14654,43 @@ fn is_castable_with_cost_grant(
         return false;
     }
     let kicked_ok = || {
-        def.kicked_target_spec.is_some_and(|spec| {
-            target_prefix_can_complete_for_controller_and_source(
-                spec,
-                &[],
-                player,
-                targeting_source_for_object(state, id),
-                state,
-            ) && spell_costs_v1::selected_spell_quote_with_grant_v1(
-                def,
-                id,
-                state.objects.get(id).zone,
-                cast_method,
-                true,
-                0,
-                0,
-                &[],
-                &[],
-                player,
-                state,
-                &[],
-                grant,
-            )
-            .is_some()
-        })
+        !meter.crossed()
+            && def.kicked_target_spec.is_some_and(|spec| {
+                target_prefix_can_complete_for_controller_and_source(
+                    spec,
+                    &[],
+                    player,
+                    targeting_source_for_object(state, id),
+                    state,
+                ) && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                    def,
+                    id,
+                    state.objects.get(id).zone,
+                    cast_method,
+                    true,
+                    0,
+                    0,
+                    &[],
+                    &[],
+                    player,
+                    state,
+                    &[],
+                    grant,
+                    meter,
+                )
+                .is_some()
+            })
     };
-    let viable_modes = || viable_printed_spell_modes(def, id, player, state, (cast_method, grant));
+    let viable_modes = || {
+        if meter.crossed() {
+            return Vec::new();
+        }
+        viable_printed_spell_modes(def, id, player, state, (cast_method, grant), meter)
+    };
     let granted_flashback = cast_method == CastMethodV4::Flashback && grant.is_some();
     let escape_second_form_ok = || {
-        state.public_shroud_v1
+        !meter.crossed()
+            && state.public_shroud_v1
             && cast_method == CastMethodV4::Escape
             && escape_supports_second_form_v1(def)
             && crate::eternal_lurrus_v1::escape_granted(
@@ -14597,6 +14727,7 @@ fn is_castable_with_cost_grant(
                         state,
                         &[],
                         grant,
+                        meter,
                     )
                     .is_some()
             }
@@ -14605,6 +14736,7 @@ fn is_castable_with_cost_grant(
         && viable_modes().is_empty()
         && !((cast_method == CastMethodV4::Escape || granted_flashback) && kicked_ok())
         && !escape_second_form_ok()
+        || meter.crossed()
     {
         return false;
     }
@@ -14657,7 +14789,8 @@ fn is_castable_with_cost_grant(
     // targets are Torches it can't pay to target isn't offered.
     #[cfg(feature = "eternal-fixtures")]
     if crate::eternal_pauper_pf1c_v1::torch_on_stack(state)
-        && !torch_first_target_payable_v1(def, id, cast_method, player, state, grant)
+        && !torch_first_target_payable_v1(def, id, cast_method, player, state, grant, meter)
+        || meter.crossed()
     {
         return false;
     }
@@ -14685,22 +14818,24 @@ fn is_castable_with_cost_grant(
         modes.into_iter().any(|mode| {
             (0..=limit).any(|x| {
                 let payable = |kicked| {
-                    spell_costs_v1::selected_spell_quote_with_grant_v1(
-                        def,
-                        id,
-                        state.objects.get(id).zone,
-                        cast_method,
-                        kicked,
-                        mode,
-                        x,
-                        &[],
-                        &[],
-                        player,
-                        state,
-                        &[],
-                        grant,
-                    )
-                    .is_some()
+                    !meter.crossed()
+                        && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                            def,
+                            id,
+                            state.objects.get(id).zone,
+                            cast_method,
+                            kicked,
+                            mode,
+                            x,
+                            &[],
+                            &[],
+                            player,
+                            state,
+                            &[],
+                            grant,
+                            meter,
+                        )
+                        .is_some()
                 };
                 payable(false) || (granted_flashback && def.kicker_cost.is_some() && payable(true))
             })
@@ -14718,6 +14853,7 @@ fn is_castable_with_cost_grant(
                 &[],
                 state,
                 (cast_method, grant),
+                meter,
             )
         }
         CastMethodV4::Flashback => graveyard_payable() || (granted_flashback && kicked_ok()),
@@ -14743,6 +14879,7 @@ fn is_castable_with_cost_grant(
                         &[],
                         state,
                         (cast_method, grant),
+                        meter,
                     )
                 } else {
                     graveyard_payable()
@@ -14763,6 +14900,7 @@ fn is_castable_with_cost_grant(
                         &[],
                         state,
                         (cast_method, grant),
+                        meter,
                     )
                 } else {
                     viable_modes().into_iter().any(|mode| {
@@ -14780,13 +14918,15 @@ fn is_castable_with_cost_grant(
                             state,
                             &[],
                             grant,
+                            meter,
                         )
                         .is_some()
                     })
                 }
             };
             let alt_ok = || {
-                if crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_some() {
+                if crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_some() || meter.crossed()
+                {
                     return false;
                 }
                 spell_costs_v1::selected_spell_quote_with_grant_v1(
@@ -14803,6 +14943,7 @@ fn is_castable_with_cost_grant(
                     state,
                     &[],
                     grant,
+                    meter,
                 )
                 .is_some()
             };
@@ -14810,8 +14951,9 @@ fn is_castable_with_cost_grant(
             // Aluren's flash timing needs that waiver.
             let free_ok = || {
                 cfg!(feature = "eternal-fixtures")
+                    && !meter.crossed()
                     && state.objects.get(id).zone == Zone::Hand
-                    && hand_free_cast_quote_ok(def, id, player, state)
+                    && hand_free_cast_quote_ok(def, id, player, state, meter)
             };
             let aluren_timing = cfg!(feature = "eternal-fixtures")
                 && !main_timing_ok
@@ -14838,89 +14980,102 @@ fn is_castable_with_cost_grant(
                 && ((paid_or_free() && !viable_modes().is_empty())
                     || (main_timing_ok && kicked_ok()));
             let omen_ok = || {
-                supported_omen(def).is_some_and(|omen| {
-                    matches!(state.objects.get(id).zone, Zone::Hand | Zone::Exile)
-                        && cast_form_timing_ok(omen.types, Keywords::NONE, player, state)
-                        && target_prefix_can_complete_for_controller_and_source(
-                            omen.target_spec,
-                            &[],
-                            player,
-                            targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
-                            state,
-                        )
-                        && spell_costs_v1::selected_spell_quote_with_grant_v1(
-                            def,
-                            id,
-                            state.objects.get(id).zone,
-                            CastMethodV4::Omen,
-                            false,
-                            1,
-                            0,
-                            &[],
-                            &[],
-                            player,
-                            state,
-                            &[],
-                            grant,
-                        )
-                        .is_some()
-                })
+                !meter.crossed()
+                    && supported_omen(def).is_some_and(|omen| {
+                        matches!(state.objects.get(id).zone, Zone::Hand | Zone::Exile)
+                            && cast_form_timing_ok(omen.types, Keywords::NONE, player, state)
+                            && target_prefix_can_complete_for_controller_and_source(
+                                omen.target_spec,
+                                &[],
+                                player,
+                                targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
+                                state,
+                            )
+                            && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                                def,
+                                id,
+                                state.objects.get(id).zone,
+                                CastMethodV4::Omen,
+                                false,
+                                1,
+                                0,
+                                &[],
+                                &[],
+                                player,
+                                state,
+                                &[],
+                                grant,
+                                meter,
+                            )
+                            .is_some()
+                    })
             };
             let bestow_ok = || {
-                supported_bestow(def).is_some_and(|bestow| {
-                    let graveyard_bestow = cfg!(feature = "eternal-fixtures")
-                        && crate::eternal_cube_c8b_v1::graveyard_bestow_allowed(state, id, player);
-                    let eternal_permission_bestow = cfg!(feature = "eternal-fixtures")
-                        && (graveyard_permission_zone_change_count(player, id, state).is_some()
-                            || (state.objects.get(id).zone == Zone::Library
-                                && crate::eternal_e5a_v1::permissions::library_bestow_allowed(
-                                    state, player, id,
-                                )));
-                    (matches!(state.objects.get(id).zone, Zone::Hand | Zone::Exile)
-                        || graveyard_bestow
-                        || eternal_permission_bestow
-                        || muldrotha_v1::permissions(state, id, player)
-                            .iter()
-                            .any(|p| p.permanent_type == CardType::Enchantment))
-                        && bestow_collect_evidence_payable(def, player, Some(id), state)
-                        && cast_form_timing_ok(
-                            &[CardType::Enchantment],
-                            Keywords::NONE,
-                            player,
-                            state,
-                        )
-                        && target_prefix_can_complete_for_controller_and_source(
-                            bestow.target_spec,
-                            &[],
-                            player,
-                            targeting_source_for_spell_form(state, id, def, CastMethodV4::Bestow),
-                            state,
-                        )
-                        && spell_costs_v1::selected_spell_quote_with_grant_v1(
-                            def,
-                            id,
-                            state.objects.get(id).zone,
-                            CastMethodV4::Bestow,
-                            false,
-                            1,
-                            0,
-                            &[],
-                            &[],
-                            player,
-                            state,
-                            &[],
-                            grant,
-                        )
-                        .is_some()
-                })
+                !meter.crossed()
+                    && supported_bestow(def).is_some_and(|bestow| {
+                        let graveyard_bestow = cfg!(feature = "eternal-fixtures")
+                            && crate::eternal_cube_c8b_v1::graveyard_bestow_allowed(
+                                state, id, player,
+                            );
+                        let eternal_permission_bestow = cfg!(feature = "eternal-fixtures")
+                            && (graveyard_permission_zone_change_count(player, id, state)
+                                .is_some()
+                                || (state.objects.get(id).zone == Zone::Library
+                                    && crate::eternal_e5a_v1::permissions::library_bestow_allowed(
+                                        state, player, id,
+                                    )));
+                        (matches!(state.objects.get(id).zone, Zone::Hand | Zone::Exile)
+                            || graveyard_bestow
+                            || eternal_permission_bestow
+                            || muldrotha_v1::permissions(state, id, player)
+                                .iter()
+                                .any(|p| p.permanent_type == CardType::Enchantment))
+                            && bestow_collect_evidence_payable(def, player, Some(id), state)
+                            && cast_form_timing_ok(
+                                &[CardType::Enchantment],
+                                Keywords::NONE,
+                                player,
+                                state,
+                            )
+                            && target_prefix_can_complete_for_controller_and_source(
+                                bestow.target_spec,
+                                &[],
+                                player,
+                                targeting_source_for_spell_form(
+                                    state,
+                                    id,
+                                    def,
+                                    CastMethodV4::Bestow,
+                                ),
+                                state,
+                            )
+                            && spell_costs_v1::selected_spell_quote_with_grant_v1(
+                                def,
+                                id,
+                                state.objects.get(id).zone,
+                                CastMethodV4::Bestow,
+                                false,
+                                1,
+                                0,
+                                &[],
+                                &[],
+                                player,
+                                state,
+                                &[],
+                                grant,
+                                meter,
+                            )
+                            .is_some()
+                    })
             };
             // Ordinary exile permission allows either form. Adventure's own
             // exile permission allows only the permanent. Mosswood's own
             // graveyard permission allows its Adventure, and a general
             // graveyard or library permission can pay the ordinary spell's overload.
             let adventure_ok = || {
-                supported_adventure(def).is_some_and(|adventure| {
-                    (state.objects.get(id).zone == Zone::Hand
+                !meter.crossed()
+                    && supported_adventure(def).is_some_and(|adventure| {
+                        (state.objects.get(id).zone == Zone::Hand
                         || (state.objects.get(id).zone == Zone::Exile
                             && !state.objects.get(id).v4.on_adventure
                             && (active_permission_for(player, id, state).is_some()
@@ -14956,9 +15111,10 @@ fn is_castable_with_cost_grant(
                             state,
                             &[],
                             grant,
+                            meter,
                         )
                         .is_some()
-                })
+                    })
             };
             main_ok || omen_ok() || bestow_ok() || adventure_ok()
         }
@@ -14970,12 +15126,23 @@ fn is_castable_with_cost_grant(
     }
 }
 
-fn castable_spells(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+/// The castable spells of the priority menu, walked in its fixed order (hand,
+/// own graveyard, both graveyards' Adventures, library top, exile). Every
+/// castability quote charges `meter`; the first card whose check crosses
+/// ends the walk, and `Err` names it, so a partial list never becomes a menu.
+fn castable_spells_metered(
+    player: PlayerId,
+    state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> Result<Vec<ObjectId>, ObjectId> {
     let mut out = Vec::new();
     for &id in &state.players[player.index()].hand {
-        if is_castable_now(player, id, CastMethodV4::Normal, state)
-            || omniscience_cast_v1::offered_free(state, id, player)
-        {
+        let castable = is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter)
+            || omniscience_cast_v1::offered_free(state, id, player);
+        if meter.crossed() {
+            return Err(id);
+        }
+        if castable {
             out.push(id);
         }
     }
@@ -14997,20 +15164,23 @@ fn castable_spells(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
             });
     for &id in &state.players[player.index()].graveyard {
         let def = &card_def::CARD_DEFS[state.objects.get(id).card_def as usize];
-        let castable = match unambiguous_graveyard_cast_method(def) {
-            Some(method) => is_castable_now(player, id, method, state),
+        let method_castable = match unambiguous_graveyard_cast_method(def) {
+            Some(method) => is_castable_now_metered(player, id, method, state, meter),
             None => {
-                granted_graveyard_cast_method_v1(player, id, state).is_some()
+                granted_graveyard_cast_method_v1(player, id, state, meter).is_some()
                     || (greatwurm_cast_v1::allowed(state, id, player)
-                        && is_castable_now(player, id, CastMethodV4::Normal, state))
+                        && is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter))
                     || (cfg!(feature = "eternal-fixtures")
                         && crate::eternal_cube_c8b_v1::graveyard_bestow_allowed(state, id, player)
-                        && is_castable_now(player, id, CastMethodV4::Normal, state))
+                        && is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter))
             }
         };
-        if castable
+        if meter.crossed() {
+            return Err(id);
+        }
+        let castable = method_castable
             || muldrotha_v1::allowed(state, id, player)
-                && is_castable_now(player, id, CastMethodV4::Normal, state)
+                && is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter)
             || (has_sphinx_lore_grant
                 || cfg!(feature = "eternal-fixtures")
                     && (sphinx_lore_cast_v1::has_printed_graveyard_method(def)
@@ -15021,17 +15191,23 @@ fn castable_spells(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
                             id,
                             state.objects.get(id).zone_change_count,
                         )))
-                && !sphinx_lore_cast_v1::routes(state, id, player).is_empty()
-        {
+                && !sphinx_lore_cast_v1::routes(state, id, player, meter).is_empty();
+        if meter.crossed() {
+            return Err(id);
+        }
+        if castable {
             out.push(id);
         }
     }
     for owner in [PlayerId::P0, PlayerId::P1] {
         for &id in &state.players[owner.index()].graveyard {
-            if crate::standard_creatures_v1::graveyard_adventure_allowed(state, id, player)
-                && is_castable_now(player, id, CastMethodV4::Normal, state)
-                && !out.contains(&id)
-            {
+            let castable =
+                crate::standard_creatures_v1::graveyard_adventure_allowed(state, id, player)
+                    && is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter);
+            if meter.crossed() {
+                return Err(id);
+            }
+            if castable && !out.contains(&id) {
                 out.push(id);
             }
         }
@@ -15039,49 +15215,57 @@ fn castable_spells(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
     // Mystic Forge and Bolas's Citadel: the top card of the library.
     #[cfg(feature = "eternal-fixtures")]
     if let Some(&top) = state.players[player.index()].library.first() {
-        if crate::eternal_e5a_v1::permissions::library_top_cast(state, player, top).is_some()
-            && is_castable_now(player, top, CastMethodV4::Normal, state)
-        {
+        let castable = crate::eternal_e5a_v1::permissions::library_top_cast(state, player, top)
+            .is_some()
+            && is_castable_now_metered(player, top, CastMethodV4::Normal, state, meter);
+        if meter.crossed() {
+            return Err(top);
+        }
+        if castable {
             out.push(top);
         }
     }
     for &id in &state.exile {
-        if state.objects.get(id).owner == player && is_plotted_castable_now(player, id, state) {
-            out.push(id);
-            continue;
+        let castable = (state.objects.get(id).owner == player
+            && is_plotted_castable_now(player, id, state, meter))
+            // Adventure exile permission: the creature face of an Adventure
+            // card sitting in exile with `on_adventure` set is castable by its
+            // owner, no separate `PlayPermission` entry -- see that flag's doc.
+            || (tinybones_v72::adventure_allowed(state, id, player)
+                && is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter))
+            // Exile play permission (impulse draw): a permission only ever
+            // authorizes *either* `Cast` or `Play` (never both -- decided once,
+            // at grant time, from `CardDef::is_castable`/`is_playable_land`);
+            // the `Cast` half is
+            // offered here through the *ordinary* `is_castable_now` check
+            // (same timing/cost logic any hand card gets, per external review
+            // -- no separate "impulse-castable" legality system), the `Play`
+            // half through `land_drop_candidates` instead.
+            || (tinybones_v72::play_allowed(state, id, player)
+                && is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter))
+            || active_permission_for(player, id, state).is_some_and(|perm| {
+                perm.play_or_cast == PlayOrCast::Cast
+                    && is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter)
+            });
+        if meter.crossed() {
+            return Err(id);
         }
-        // Adventure exile permission: the creature face of an Adventure
-        // card sitting in exile with `on_adventure` set is castable by its
-        // owner, no separate `PlayPermission` entry -- see that flag's doc.
-        if tinybones_v72::adventure_allowed(state, id, player)
-            && is_castable_now(player, id, CastMethodV4::Normal, state)
-        {
+        if castable {
             out.push(id);
-            continue;
-        }
-        // Exile play permission (impulse draw): a permission only ever
-        // authorizes *either* `Cast` or `Play` (never both -- decided once,
-        // at grant time, from `CardDef::is_castable`/`is_playable_land`);
-        // the `Cast` half is
-        // offered here through the *ordinary* `is_castable_now` check
-        // (same timing/cost logic any hand card gets, per external review
-        // -- no separate "impulse-castable" legality system), the `Play`
-        // half through `land_drop_candidates` instead.
-        if tinybones_v72::play_allowed(state, id, player)
-            && is_castable_now(player, id, CastMethodV4::Normal, state)
-        {
-            out.push(id);
-            continue;
-        }
-        if let Some(perm) = active_permission_for(player, id, state) {
-            if perm.play_or_cast == PlayOrCast::Cast
-                && is_castable_now(player, id, CastMethodV4::Normal, state)
-            {
-                out.push(id);
-            }
         }
     }
-    out
+    Ok(out)
+}
+
+/// Tests: the castable spells on a detached meter (no driver call).
+#[cfg(test)]
+fn castable_spells(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+    castable_spells_metered(
+        player,
+        state,
+        &crate::step_bound_v1::PreviewMeterV1::detached(),
+    )
+    .expect("a detached castability preview starts at zero and does not cross")
 }
 
 /// The active `PlayPermission` (if any) letting `holder` play/cast `id`
@@ -15185,7 +15369,12 @@ fn sorcery_speed_timing_ok(player: PlayerId, state: &GameState) -> bool {
 /// sorcery speed, never the turn it was Plotted). `def.is_castable()` keeps
 /// this fail-closed if a future Plot-able card is added to the JSON pool
 /// before its `spell_effect` is implemented.
-fn is_plotted_castable_now(player: PlayerId, id: ObjectId, state: &GameState) -> bool {
+fn is_plotted_castable_now(
+    player: PlayerId,
+    id: ObjectId,
+    state: &GameState,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> bool {
     let obj = state.objects.get(id);
     let Some(plotted_turn) = obj.plotted_turn else {
         return false;
@@ -15195,10 +15384,11 @@ fn is_plotted_castable_now(player: PlayerId, id: ObjectId, state: &GameState) ->
         && def.plot_cost.is_some()
         && plotted_turn < state.turn_key_v1()
         && def.is_castable()
-        && !viable_printed_spell_modes(def, id, player, state, (CastMethodV4::Normal, None))
+        && !viable_printed_spell_modes(def, id, player, state, (CastMethodV4::Normal, None), meter)
             .is_empty()
         && sorcery_speed_timing_ok(player, state)
-        && viable_printed_spell_modes(def, id, player, state, (CastMethodV4::Normal, None))
+        && !meter.crossed()
+        && viable_printed_spell_modes(def, id, player, state, (CastMethodV4::Normal, None), meter)
             .into_iter()
             .any(|mode| {
                 spell_costs_v1::selected_spell_quote_v1(
@@ -15214,6 +15404,7 @@ fn is_plotted_castable_now(player: PlayerId, id: ObjectId, state: &GameState) ->
                     player,
                     state,
                     &[],
+                    meter,
                 )
                 .is_some()
             })
@@ -18499,9 +18690,27 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         // your library any time."
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_e5a_v1::permissions::look_at_library_tops(state);
+        // The castability quotes' previews are this interval's work: their
+        // charges are carried, and a crossing ends the interval at the card
+        // whose check crossed, before any part of the menu is issued.
+        let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+        let castable_spells = castable_spells_metered(state.priority_player, state, &meter);
+        let crossed = meter.carry_to(state);
+        let castable_spells = match castable_spells {
+            Ok(castable_spells) if !crossed => castable_spells,
+            Ok(_) => {
+                // Unreachable: the walk ends with `Err` at a crossing.
+                return crate::step_bound_v1::crossed_terminal_v1(state)
+                    .expect("a carried crossing settles");
+            }
+            Err(card) => {
+                return crate::step_bound_v1::crossed_terminal_at_v1(state, Some(card))
+                    .expect("a carried crossing settles");
+            }
+        };
         return Decision::CastSpellOrPass {
             player: state.priority_player,
-            castable_spells: castable_spells(state.priority_player, state),
+            castable_spells,
             mana_abilities: available_mana_abilities(state.priority_player, state),
             land_drops: land_drop_candidates(state.priority_player, state),
             activatable_abilities: available_activatable_abilities(state.priority_player, state),
@@ -19145,8 +19354,21 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             .expect("validated FinishCast retains its pending cast");
         let def = &card_def::CARD_DEFS[state.objects.get(staged.spell).card_def as usize];
         let cast_method = finalized_cast_method(staged, staged_method, def);
-        let payment =
-            spell_costs_v1::prepare_final_spell_payment_v1(state, staged, cast_method, &chosen);
+        // The discard projection and the payment preview are this answer's
+        // previews; a crossing there ends it at the spell, with the cast and
+        // the discard still staged.
+        let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+        let payment = spell_costs_v1::prepare_final_spell_payment_v1(
+            state,
+            staged,
+            cast_method,
+            &chosen,
+            &meter,
+        );
+        let spell = staged.spell;
+        if meter.carry_to(state) && stop_crossed_at_v1(state, spell) {
+            return;
+        }
         let pending = state
             .engine
             .pending_cast
@@ -20857,13 +21079,14 @@ pub(crate) fn validate_pending_cast_metered(
                     );
                 }
             }
-            if pending_cast_quote_v1(
+            if pending_cast_quote_metered_v1(
                 def,
                 pending,
                 method,
                 pending.kicked == Some(true),
                 x_value,
                 state,
+                meter,
             )
             .is_none()
             {
@@ -21128,8 +21351,16 @@ pub(crate) fn validate_pending_cast_metered(
             }
         } else if !tapped
             && pending.selected_x_v59().is_some_and(|x| {
-                pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
-                    .is_none()
+                pending_cast_quote_metered_v1(
+                    def,
+                    pending,
+                    method,
+                    pending.kicked == Some(true),
+                    x,
+                    state,
+                    meter,
+                )
+                .is_none()
             })
         {
             return Err("Escape tap selection has no payable completion".into());
@@ -21321,6 +21552,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
     // mandatory target assignment against the announcing spell's real
     // self-excluding stack state, and revert any impossible announcement
     // instead of exposing an empty targeting decision.
+    let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
     let targeting_can_complete = match pending.mode_chosen {
         Some(mode) => selected_spell_target_spec(def, mode, pending.kicked == Some(true))
             .is_some_and(|spec| {
@@ -21348,10 +21580,16 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                             &pending.targets_chosen,
                             state,
                             pending_quote_route(&pending, state),
+                            &meter,
                         ))
             }),
-        None => !viable_pending_spell_forms(def, &pending, state).is_empty(),
+        None => !viable_pending_spell_forms(def, &pending, state, &meter).is_empty(),
     };
+    // The gate's previews are this interval's work; a crossing there ends it
+    // at the spell before any abort or decision.
+    if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+        return crate::step_bound_v1::crossed_terminal_v1(state);
+    }
     if !targeting_can_complete {
         let cast_method = finalized_cast_method(&pending, staged_method, def);
         let pending = state.engine.pending_cast.take().unwrap();
@@ -21420,7 +21658,13 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
     // index (including index 1) silently; if both are viable, expose the
     // existing two-action schema-v4 decision unchanged.
     if has_spell_form_choice(def) && pending.mode_chosen.is_none() {
-        let viable_modes = payable_pending_spell_modes(def, &pending, state);
+        let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+        let viable_modes = payable_pending_spell_modes(def, &pending, state, &meter);
+        // A crossing in the menu's previews ends the interval at the spell:
+        // no partial menu, abort or automatic choice follows it.
+        if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+            return crate::step_bound_v1::crossed_terminal_v1(state);
+        }
         if viable_modes.is_empty() {
             // Defensive against a state mutation between the general gate
             // above and this mode stage (none exists in today's pipeline).
@@ -21492,7 +21736,11 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
     }
 
     if pending.cast_mode.is_none() {
-        let modes = payable_cast_modes(def, &pending, state);
+        let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+        let modes = payable_cast_modes(def, &pending, state, &meter);
+        if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+            return crate::step_bound_v1::crossed_terminal_v1(state);
+        }
         if modes.len() >= 2 {
             return Some(Decision::ChooseCastMode {
                 player: pending.controller,
@@ -21515,25 +21763,40 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         let kicked = pending.kicked == Some(true);
         let overload = pending.mode_chosen == Some(1)
             && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name);
+        let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
         let pay = if overload {
-            pending_cast_quote_v1(def, &pending, CastMethodV4::Omen, kicked, 0, state).is_some()
+            pending_cast_quote_metered_v1(
+                def,
+                &pending,
+                CastMethodV4::Omen,
+                kicked,
+                0,
+                state,
+                &meter,
+            )
+            .is_some()
         } else {
             let mut paying = pending.clone();
             paying.hand_free_cast_v1 = Some(HandFreeCastV1::PayManaCost);
-            free_cast_projection_quote(def, &paying, kicked, state)
+            free_cast_projection_quote(def, &paying, kicked, state, &meter)
         };
         let free = !overload
+            && !meter.crossed()
             && (CastXCost::of(def, kicked) != CastXCost::Mana
                 || crate::standard_cards_v1::minimum_x(def, &pending.targets_chosen, state) == 0)
-            && pending_cast_quote_v1(
+            && pending_cast_quote_metered_v1(
                 def,
                 &pending,
                 CastMethodV4::Normal,
                 kicked,
                 kicker_min_x(def, kicked),
                 state,
+                &meter,
             )
             .is_some();
+        if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+            return crate::step_bound_v1::crossed_terminal_v1(state);
+        }
         let choice = match (pay, free) {
             (true, true) => {
                 return Some(Decision::ChooseEffectOption {
@@ -21746,6 +22009,9 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                             pending.controller,
                             state,
                             &[],
+                            // Emerge's mana-and-sacrifice alternative cost is
+                            // no compound, so this quote runs no preview.
+                            &crate::step_bound_v1::PreviewMeterV1::detached(),
                         )
                         .is_some()
                     })
@@ -32199,7 +32465,20 @@ fn pending_cast_action_stage(
     state: &GameState,
     pending: &PendingCast,
 ) -> Result<PendingCastActionStage, String> {
-    validate_pending_cast(state, pending)?;
+    pending_cast_action_stage_metered(
+        state,
+        pending,
+        &crate::step_bound_v1::PreviewMeterV1::detached(),
+    )
+}
+
+/// [`pending_cast_action_stage`] whose validation preview charges `meter`.
+fn pending_cast_action_stage_metered(
+    state: &GameState,
+    pending: &PendingCast,
+    meter: &crate::step_bound_v1::PreviewMeterV1,
+) -> Result<PendingCastActionStage, String> {
+    validate_pending_cast_metered(state, pending, meter)?;
     if state.engine.pending_discard.is_some() {
         return Ok(PendingCastActionStage::Discard);
     }
@@ -32992,8 +33271,15 @@ pub(crate) fn step_without_linked_aura_v1(
         collect_and_queue_triggers(state);
         return Ok(());
     }
-    if let Some(pending) = state.engine.pending_cast.as_ref() {
-        let stage = pending_cast_action_stage(state, pending)?;
+    if let Some(pending) = state.engine.pending_cast.clone() {
+        // The gate's validation previews the compound payment on this
+        // answer's meter; a crossing there ends the answer at the spell.
+        let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+        let stage = pending_cast_action_stage_metered(state, &pending, &meter);
+        if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+            return Ok(());
+        }
+        let stage = stage?;
         if !action_matches_pending_cast_stage(&action, stage) {
             return Err(format!(
                 "action does not match pending cast stage {stage:?}"
@@ -33268,7 +33554,19 @@ pub(crate) fn step_without_linked_aura_v1(
         }
         Action::CastSpell(id) => {
             let p = state.priority_player;
-            if !castable_spells(p, state).contains(&id) {
+            // The answer's castability previews carry their charges; a
+            // crossing ends the answer at the card whose check crossed.
+            let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+            let castable = castable_spells_metered(p, state, &meter);
+            meter.carry_to(state);
+            let castable = match castable {
+                Ok(castable) => castable,
+                Err(card) => {
+                    stop_crossed_at_v1(state, card);
+                    return Ok(());
+                }
+            };
+            if !castable.contains(&id) {
                 return Err(format!("{id} is not castable by {p:?} right now"));
             }
             if muldrotha_v1::allowed(state, id, p)
@@ -33307,7 +33605,13 @@ pub(crate) fn step_without_linked_aura_v1(
             {
                 return Err("cast mode chosen before prior cast stages completed".to_string());
             }
-            let payable = payable_cast_modes(def, &pending, state);
+            // The answer's menu previews carry their charges; a crossing
+            // ends the answer at the spell.
+            let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+            let payable = payable_cast_modes(def, &pending, state, &meter);
+            if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+                return Ok(());
+            }
             if payable.len() < 2 || !payable.contains(&mode) {
                 return Err(
                     "a cast-mode action requires a currently offered payable mode".to_string(),
@@ -33355,7 +33659,13 @@ pub(crate) fn step_without_linked_aura_v1(
                 return Err("this cast's mode has already been chosen".to_string());
             }
             let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
-            let viable_modes = payable_pending_spell_modes(def, pending, state);
+            // The answer's menu previews carry their charges; a crossing
+            // ends the answer at the spell.
+            let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+            let viable_modes = payable_pending_spell_modes(def, pending, state, &meter);
+            if meter.carry_to(state) && stop_crossed_at_v1(state, pending.spell) {
+                return Ok(());
+            }
             if viable_modes.is_empty() || (viable_modes.len() == 1 && !state.engine.spellbench_neutral_v1.choices)
                 || !viable_modes.contains(&mode) {
                 return Err(format!("{mode} is not a legal spell mode for {p:?}'s cast"));
@@ -34031,6 +34341,9 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
                                 pending.controller,
                                 state,
                                 &[],
+                                // Emerge's mana-and-sacrifice alternative cost
+                                // is no compound: this quote runs no preview.
+                                &crate::step_bound_v1::PreviewMeterV1::detached(),
                             )
                             .is_some()
                         })
@@ -36945,18 +37258,25 @@ fn materialize_begin_cast_with_quote_v1(
     } else {
         None
     };
+    // The announcement's castability previews are this answer's work: their
+    // charges are carried, and a crossing ends the announcement at the spell.
+    let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
     let granted_method = (forced_cast_method.is_none()
         && origin_zone == Zone::Graveyard
         && graveyard_adventure.is_none()
         && unambiguous_graveyard_cast_method(def).is_none())
-    .then(|| granted_graveyard_cast_method_v1(player, spell_id, state))
+    .then(|| granted_graveyard_cast_method_v1(player, spell_id, state, &meter))
     .flatten();
     let graveyard_bestow = cfg!(feature = "eternal-fixtures")
         && forced_cast_method.is_none()
         && muldrotha_announcement.is_none()
         && origin_zone == Zone::Graveyard
+        && !meter.crossed()
         && crate::eternal_cube_c8b_v1::graveyard_bestow_allowed(state, spell_id, player)
-        && is_castable_now(player, spell_id, CastMethodV4::Normal, state);
+        && is_castable_now_metered(player, spell_id, CastMethodV4::Normal, state, &meter);
+    if meter.carry_to(state) && stop_crossed_at_v1(state, spell_id) {
+        return;
+    }
     let graveyard_permission = (forced_cast_method.is_none()
         && origin_zone == Zone::Graveyard
         && unambiguous_graveyard_cast_method(def).is_none()
@@ -37536,8 +37856,20 @@ fn finalize_cast(state: &mut GameState, discarded: Vec<ObjectId>) -> Result<(), 
         .ok_or("validated cast placeholder lost its cast method")?;
     let def = &card_def::CARD_DEFS[state.objects.get(staged.spell).card_def as usize];
     let cast_method = finalized_cast_method(staged, staged_method, def);
-    let payment =
-        spell_costs_v1::prepare_final_spell_payment_v1(state, staged, cast_method, &discarded);
+    // The preparation's previews are this interval's work; a crossing there
+    // ends the finalization at the spell with the cast still staged.
+    let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
+    let payment = spell_costs_v1::prepare_final_spell_payment_v1(
+        state,
+        staged,
+        cast_method,
+        &discarded,
+        &meter,
+    );
+    if meter.carry_to(state) {
+        stop_crossed_at_v1(state, staged.spell);
+        return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+    }
     let pending = state
         .engine
         .pending_cast

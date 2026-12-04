@@ -448,7 +448,14 @@ pub(super) fn begin(
             || graveyard_permission_zone_change_count(player, card, state).is_some()
             || greatwurm_cast_v1::allowed(state, card, player)
             || crate::standard_creatures_v1::graveyard_adventure_allowed(state, card, player)
-            || !sphinx_lore_cast_v1::routes(state, card, player).is_empty());
+            || !sphinx_lore_cast_v1::routes(
+                state,
+                card,
+                player,
+                // Muldrotha is not in the Cube pool (class B, row C3).
+                &crate::step_bound_v1::PreviewMeterV1::detached(),
+            )
+            .is_empty());
     let options = OptionsV1 {
         card: EffectObjectBinding {
             object: card,

@@ -732,7 +732,15 @@ fn adventure_and_omen_cards_pay_for_permanent_only_and_refuse_nonpermanent_form_
             choose_permission(&mut s, p, card, m, CardType::Creature);
             let pending = s.engine.pending_cast.as_ref().unwrap();
             let def = &card_def::CARD_DEFS[id(name) as usize];
-            assert_eq!(viable_pending_spell_forms(def, pending, &s), vec![0]);
+            assert_eq!(
+                viable_pending_spell_forms(
+                    def,
+                    pending,
+                    &s,
+                    &crate::step_bound_v1::PreviewMeterV1::detached()
+                ),
+                vec![0]
+            );
             assert!(pending_has_graveyard_creature_permission(pending, &s));
             assert!(!form_allowed(&s, pending, CastMethodV4::Omen));
             let before = s.clone();
@@ -821,7 +829,15 @@ fn creature_budget_cannot_choose_or_relabel_bestow_and_pays_normal_hydra_both_se
         choose_permission(&mut s, p, hydra, m, CardType::Creature);
         let pending = s.engine.pending_cast.as_ref().unwrap();
         let def = &card_def::CARD_DEFS[id("Nyxborn Hydra") as usize];
-        assert_eq!(viable_pending_spell_forms(def, pending, &s), vec![0]);
+        assert_eq!(
+            viable_pending_spell_forms(
+                def,
+                pending,
+                &s,
+                &crate::step_bound_v1::PreviewMeterV1::detached()
+            ),
+            vec![0]
+        );
         assert!(!form_allowed(&s, pending, CastMethodV4::Bestow));
         let before = s.clone();
         assert!(issue_and_step_for_test(&mut s, Action::ChooseSpellMode(1)).is_err());
