@@ -1,4 +1,4 @@
-//! The typed bound (E3 M1b design revision 15 §4.12): a received record's typed parse is
+//! The typed bound (E3 M1b design revision 16 §4.12): a received record's typed parse is
 //! sized before it allocates.
 //!
 //! One pass over a JSON trajectory record, with fixed-size state and no allocation, derives every
@@ -34,9 +34,9 @@ pub(super) const GENERIC_STRING_FACTOR_V1: u64 = 3;
 pub(super) const FIXED_BYTES_V1: u64 = 256 << 10;
 /// serde_json's scratch per byte of the longest token or nesting: its growth room for an
 /// escaped string, a long number or an ignored value's frames, plus the growth room for an
-/// error quoting one token (escaped for display, up to three bytes per byte). Each buffer
+/// error quoting one token (up to six bytes per raw byte, as in DEL becoming `\u{7f}`). Each buffer
 /// charges up to three times its length for the old and new allocations.
-pub(super) const SCRATCH_FACTOR_V1: u64 = 3 + 3 * 3;
+pub(super) const SCRATCH_FACTOR_V1: u64 = 3 + 3 * 6;
 /// serde_json's recursion limit. A container this deep is refused by every typed path, so one can
 /// only sit inside an ignored value, which allocates nothing but scratch.
 const TYPED_DEPTH_V1: usize = 128;
@@ -708,6 +708,8 @@ mod tests {
         let parsed: ExpandedTrajectoryV1 = serde_json::from_slice(&json).unwrap();
         assert_eq!(parsed.decisions.capacity(), 16);
         let moving_peak = decisions_heap_v1(&parsed) + (8 * size_of::<DecisionRecordV1>()) as u64;
+        // The escaped sampler needed this decoded string in serde_json's retained scratch.
+        let live_scratch = parsed.decisions[0].sampler_identity.as_ref().unwrap().len() as u64;
 
         let mut late_error = serde_json::to_value(&trajectory).unwrap();
         late_error["terminal"] = Value::Null;
@@ -724,11 +726,87 @@ mod tests {
                 "decisions charge {} below the moving allocation peak {moving_peak}",
                 scan.decisions_bytes
             );
-            assert!(
-                scan.typed_bytes
-                    >= moving_peak + SCRATCH_FACTOR_V1 * scan.longest_token + FIXED_BYTES_V1
-            );
+            assert!(scan.typed_bytes >= moving_peak + live_scratch + FIXED_BYTES_V1);
         }
+    }
+
+    #[test]
+    fn the_typed_bound_refuses_a_late_error_that_quotes_raw_del_bytes() {
+        use super::super::pooled_receiver_v1::TYPED_BOUND_FACTOR_V1;
+        use super::super::record_envelope_v1::RecordEnvelopeV1;
+        use std::fmt::{self, Write};
+
+        #[derive(Default)]
+        struct QuotedError {
+            text: String,
+            moving_peak: usize,
+        }
+
+        impl Write for QuotedError {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                let old = self.text.capacity();
+                self.text.push_str(text);
+                let new = self.text.capacity();
+                if new > old {
+                    self.moving_peak = self.moving_peak.max(old + new);
+                }
+                Ok(())
+            }
+        }
+
+        const DECODED_BYTES: usize = 192 << 10;
+        // Formatting this token grows the error buffer past 512 KiB.
+        const DEL_BYTES: usize = (512 << 10) / 6 + 1;
+        let mut trajectory = fixture_v1();
+        trajectory.decisions.truncate(1);
+        trajectory.decisions[0].tensor = TensorBitsV1::empty_v1();
+        trajectory.decisions[0].logits.clear();
+        let mut json = serde_json::to_vec(&trajectory).unwrap();
+        let field = b",\"terminal\":";
+        let terminal = json
+            .windows(field.len())
+            .rposition(|bytes| bytes == field)
+            .unwrap();
+        json.truncate(terminal + field.len());
+        // The escaped quote gives serde_json a live scratch buffer at the terminal error.
+        json.extend_from_slice(&[b'"', b'\\', b'"']);
+        json.extend(std::iter::repeat_n(0x7f, DEL_BYTES));
+        json.extend_from_slice(b"\"}");
+        assert!(json.len() <= DECODED_BYTES);
+        json.resize(DECODED_BYTES, b' ');
+
+        let raw = format!("\"{}", "\x7f".repeat(DEL_BYTES));
+        let mut quoted = QuotedError::default();
+        write!(
+            &mut quoted,
+            "invalid type: {}",
+            serde::de::Unexpected::Str(&raw)
+        )
+        .unwrap();
+        let late_error = serde_json::from_slice::<ExpandedTrajectoryV1>(&json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            late_error.starts_with(&quoted.text),
+            "the valid prefix reaches the terminal type error"
+        );
+        assert_eq!(quoted.text.matches(r"\u{7f}").count(), DEL_BYTES);
+        let decoded = json.len() as u64;
+        let moving_peak = decoded + (raw.len() + quoted.moving_peak) as u64;
+        let allowance = TYPED_BOUND_FACTOR_V1 * decoded;
+        assert!(
+            moving_peak > allowance,
+            "possible peak {moving_peak} fits {allowance}"
+        );
+
+        let sealed = RecordEnvelopeV1::Zstd1.seal_owned_v1(json).unwrap();
+        let error =
+            decode_within_bound_v1(&sealed, decoded, decoded, TYPED_BOUND_FACTOR_V1).unwrap_err();
+        assert!(
+            error.contains("above its typed bound"),
+            "the bound admitted the late type error with {} quoted DEL bytes; moving peak {moving_peak}, allowance {allowance}",
+            error.matches(r"\u{7f}").count()
+        );
     }
 
     #[test]
