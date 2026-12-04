@@ -538,7 +538,13 @@ fn driven_pest_infestation_order_checkpoint_is_the_drivers_operation() {
     let mut keys: Vec<&str> = pending.keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(keys, ["answers", "choice", "operation", "original"]);
-    assert!(pending["operation"].get("EffectBatch").is_none());
+    // The driver's own operation: Advance or Step, never an effect batch
+    // (or a state-based-action operation).
+    let operation = &pending["operation"];
+    assert!(
+        operation == "Advance" || operation.get("Step").is_some(),
+        "{operation}"
+    );
     let restored: GameState = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
     assert_eq!(

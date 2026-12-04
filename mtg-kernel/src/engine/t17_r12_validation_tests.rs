@@ -104,10 +104,12 @@ fn finishing_ready(state: &GameState) -> bool {
 /// `picks` in order. Before each answer after the cast starts, and at each
 /// cast decision, sweeps the call. Returns the preview crossings found, and
 /// those of the decision call that finishes the cast which left its pending
-/// cast in place. That call comes after the last cost pick: the compound
-/// block's payment preview runs only while picks remain, so its only
-/// previews are the pending cast validations (the drain's own and
-/// `finalize_cast`'s), and before the cast is taken nothing else charges.
+/// cast in place, with that call's exact count from the payment's own
+/// pieces. That call comes after the last cost pick: the compound block's
+/// payment preview runs only while picks remain, so its previews are the
+/// pending cast validations (the drain's own and `finalize_cast`'s) and the
+/// payment preparation (its quote and its projected commits); before the
+/// cast is taken nothing else charges.
 fn retrace_with_alternative_cost(
     state: &mut GameState,
     spell: ObjectId,
