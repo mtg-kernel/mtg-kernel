@@ -1,9 +1,9 @@
 //! FlatV9 action coverage, C/R addendum v3 (design
 //! `FLAT-V9-ACTION-COVERAGE-ADDENDUM-CR-v3.md`): fixtures reproducing the
 //! T13 diagnostic keys' shapes for families C, R1, R2, R3 and IR, and the
-//! face-down knowledge of B42. Each scenario plays real engine entries in a
-//! Cube engine-windows session for both seats (a test-built state only
-//! where a test says so) and records every visited decision's FlatV9
+//! face-down knowledge of B42. Each scenario plays real engine entries for both
+//! seats on a session from the production Cube reset (`RunV1::cube`, v3
+//! Part B; a test-built state only where a test says so) and records every visited decision's FlatV9
 //! outcome with the coverage harness. Before the fixes these tests pinned
 //! base's refusal of each family (`Action(CorruptCurrentBinding)` for C,
 //! `InvalidReference` for R1, R2 and R3, `InconsistentReference` for IR);
@@ -135,7 +135,7 @@ impl RouteV1 {
 /// with the keys' four candidates; the actor copies Kappa Cannoneer
 /// (`copy`) or declines.
 fn route_metamorph_v1(actor: PlayerId, route: RouteV1, copy: bool) -> RunV1 {
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     let kappa = c_candidates_v1(&mut state, actor);
     let from = match route {
         RouteV1::Flash | RouteV1::ThroughTheBreach => Zone::Hand,
@@ -168,7 +168,7 @@ fn route_metamorph_v1(actor: PlayerId, route: RouteV1, copy: bool) -> RunV1 {
         route.slug(),
         if copy { "copy" } else { "decline" }
     );
-    let mut run = RunV1::new(label_v1(&name, actor), actor, state);
+    let mut run = RunV1::cube(label_v1(&name, actor), actor, state);
     match route {
         RouteV1::RecurringNightmare | RouteV1::GoblinWelder => {
             run.take("activate", activate_v1(producer, None))
@@ -201,7 +201,7 @@ fn route_metamorph_v1(actor: PlayerId, route: RouteV1, copy: bool) -> RunV1 {
 /// The Metamorph's copy menu, the physical stage, is the actor's.
 fn show_and_tell_metamorph_v1(actor: PlayerId, shown: Option<&str>, copy: bool) -> RunV1 {
     let opponent = actor.opponent();
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     let kappa = c_candidates_v1(&mut state, actor);
     let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
     let spell = put(&mut state, actor, "Show and Tell", Zone::Hand);
@@ -215,7 +215,7 @@ fn show_and_tell_metamorph_v1(actor: PlayerId, shown: Option<&str>, copy: bool) 
             .replace(' ', "-")),
         if copy { "copy" } else { "decline" }
     );
-    let mut run = RunV1::new(label_v1(&name, actor), actor, state);
+    let mut run = RunV1::cube(label_v1(&name, actor), actor, state);
     run.take("cast Show and Tell", cast_v1(spell));
     let shown = shown.map(|card| {
         if card == "Llanowar Elves" {
@@ -246,7 +246,7 @@ fn show_and_tell_metamorph_v1(actor: PlayerId, shown: Option<&str>, copy: bool) 
 /// Tinker for the actor's Phyrexian Metamorph at library `depth` among
 /// eight Forests the actor does not know; Tinker sacrifices Black Lotus.
 fn tinker_metamorph_v1(actor: PlayerId, depth: usize, copy: bool) -> RunV1 {
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     let kappa = c_candidates_v1(&mut state, actor);
     let lotus = put(&mut state, actor, "Black Lotus", Zone::Battlefield);
     let spell = put(&mut state, actor, "Tinker", Zone::Hand);
@@ -259,7 +259,7 @@ fn tinker_metamorph_v1(actor: PlayerId, depth: usize, copy: bool) -> RunV1 {
         "cr-c-tinker-depth-{depth}-{}",
         if copy { "copy" } else { "decline" }
     );
-    let mut run = RunV1::new(label_v1(&name, actor), actor, state);
+    let mut run = RunV1::cube(label_v1(&name, actor), actor, state);
     run.take("cast Tinker", cast_v1(spell));
     drive_to_copy_menu_v1(&mut run, metamorph, |menu| {
         menu.iter().position(object_target_v1(lotus))
@@ -273,7 +273,7 @@ fn tinker_metamorph_v1(actor: PlayerId, depth: usize, copy: bool) -> RunV1 {
 /// its Phyrexian Metamorph, which enters from its public library position.
 fn oath_metamorph_v1(actor: PlayerId, copy: bool) -> RunV1 {
     let opponent = actor.opponent();
-    let mut state = ready_v1(opponent);
+    let mut state = cube_ready_v1(opponent);
     put(&mut state, actor, "Sol Ring", Zone::Battlefield);
     let kappa = put(&mut state, opponent, "Kappa Cannoneer", Zone::Battlefield);
     put(&mut state, opponent, "Manifold Key", Zone::Battlefield);
@@ -283,7 +283,7 @@ fn oath_metamorph_v1(actor: PlayerId, copy: bool) -> RunV1 {
     library.retain(|card| *card != metamorph);
     library.insert(2, metamorph);
     let name = format!("cr-c-oath-{}", if copy { "copy" } else { "decline" });
-    let mut run = RunV1::new(label_v1(&name, actor), actor, state);
+    let mut run = RunV1::cube(label_v1(&name, actor), actor, state);
     drive_to_copy_menu_v1(&mut run, metamorph, |menu| {
         // Oath's reveal: yes. Combat: no attack.
         boolean_v1(menu, true)
@@ -296,7 +296,7 @@ fn oath_metamorph_v1(actor: PlayerId, copy: bool) -> RunV1 {
 /// Servant and Mox Diamond on the actor's battlefield and four lands in its
 /// hand; the Metamorph copies `donor` and answers its option 1.
 fn reanimate_option_v1(actor: PlayerId, donor: &str) -> RunV1 {
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     let spell = put(&mut state, actor, "Reanimate", Zone::Hand);
     let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Graveyard);
     let painter = put(&mut state, actor, "Painter's Servant", Zone::Battlefield);
@@ -315,7 +315,7 @@ fn reanimate_option_v1(actor: PlayerId, donor: &str) -> RunV1 {
         "cr-c-reanimate-{}",
         donor.to_lowercase().replace(['\'', ' '], "-")
     );
-    let mut run = RunV1::new(label_v1(&name, actor), actor, state);
+    let mut run = RunV1::cube(label_v1(&name, actor), actor, state);
     run.take("cast Reanimate", cast_v1(spell));
     run.take("target the Metamorph", object_target_v1(metamorph));
     drive_to_copy_menu_v1(&mut run, metamorph, |_| None);
@@ -405,13 +405,13 @@ fn flat_v9_cr_c_show_and_tell_physical_stage_encodes_without_the_saved_answers()
         // The physical stage's state, then the same state without its saved
         // answers.
         let opponent = actor.opponent();
-        let mut state = ready_v1(actor);
+        let mut state = cube_ready_v1(actor);
         let _ = c_candidates_v1(&mut state, actor);
         let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
         let spell = put(&mut state, actor, "Show and Tell", Zone::Hand);
         let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Hand);
         add_mana_v1(&mut state, actor, &[(ManaColor::U, 3)]);
-        let mut run = RunV1::new(label_v1("cr-c-show-and-tell-answers", actor), actor, state);
+        let mut run = RunV1::cube(label_v1("cr-c-show-and-tell-answers", actor), actor, state);
         run.take("cast Show and Tell", cast_v1(spell));
         drive_to_copy_menu_v1(&mut run, metamorph, |menu| {
             menu.iter().position(object_target_v1(elves))
@@ -543,12 +543,12 @@ fn flat_v9_cr_c_altered_copy_menus_refuse() {
     use crate::policy_surface_v5::PolicyDecisionV5;
     use crate::surface::SurfaceDecision;
     for actor in SEATS {
-        let mut state = ready_v1(actor);
+        let mut state = cube_ready_v1(actor);
         let _ = c_candidates_v1(&mut state, actor);
         let spell = put(&mut state, actor, "Reanimate", Zone::Hand);
         let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Graveyard);
         add_mana_v1(&mut state, actor, &[(ManaColor::B, 1)]);
-        let mut run = RunV1::new(label_v1("cr-c-altered", actor), actor, state);
+        let mut run = RunV1::cube(label_v1("cr-c-altered", actor), actor, state);
         run.take("cast Reanimate", cast_v1(spell));
         run.take("target the Metamorph", object_target_v1(metamorph));
         drive_to_copy_menu_v1(&mut run, metamorph, |_| None);
@@ -648,7 +648,7 @@ enum IsleEndV1 {
 /// `end`.
 fn shelldock_v1(actor: PlayerId, end: IsleEndV1) -> RunV1 {
     let opponent = actor.opponent();
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     let isle = put(&mut state, actor, "Shelldock Isle", Zone::Hand);
     let boseiju = put(&mut state, opponent, "Boseiju, Who Endures", Zone::Hand);
     add_mana_v1(
@@ -661,7 +661,7 @@ fn shelldock_v1(actor: PlayerId, end: IsleEndV1) -> RunV1 {
         IsleEndV1::Destroyed => "cr-r1-shelldock-departed",
         IsleEndV1::DestroyedWithAbility => "cr-r1-shelldock-departed-with-ability",
     };
-    let mut setup = RunV1::new(label_v1(&format!("{name}-setup"), actor), actor, state);
+    let mut setup = RunV1::cube(label_v1(&format!("{name}-setup"), actor), actor, state);
     setup.take(
         "play Shelldock Isle",
         |row| matches!(row, ActionSemanticV1::PlayLand { source, .. } if source.arena_id == isle.0),
@@ -687,7 +687,7 @@ fn shelldock_v1(actor: PlayerId, end: IsleEndV1) -> RunV1 {
         add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
     }
     state.engine.event_log.clear();
-    let mut run = RunV1::new(label_v1(name, actor), actor, state);
+    let mut run = RunV1::cube(label_v1(name, actor), actor, state);
     match end {
         IsleEndV1::Stays => {
             run.take("pass", is_pass_v1);
@@ -823,7 +823,7 @@ fn flat_v9_cr_r1_resolved_links_are_kept() {
 /// linked to the departed Sculler through its linked-exile record.
 fn sculler_countered_v1(actor: PlayerId) -> RunV1 {
     let opponent = actor.opponent();
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     let sculler = put(&mut state, actor, "Tidehollow Sculler", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::W, 1), (ManaColor::B, 1)]);
     let exiled = put(&mut state, opponent, "Lightning Bolt", Zone::Hand);
@@ -834,7 +834,7 @@ fn sculler_countered_v1(actor: PlayerId) -> RunV1 {
         opponent,
         &[(ManaColor::R, 1), (ManaColor::U, 1), (ManaColor::C, 2)],
     );
-    let mut run = RunV1::new(label_v1("cr-r1-sculler-countered", actor), actor, state);
+    let mut run = RunV1::cube(label_v1("cr-r1-sculler-countered", actor), actor, state);
     run.take("cast Tidehollow Sculler", cast_v1(sculler));
     // The Sculler's trigger targets the opponent where the engine asks, then
     // the actor takes one of the opponent's two Lightning Bolts.
@@ -892,21 +892,18 @@ fn sculler_countered_v1(actor: PlayerId) -> RunV1 {
 // ---- R2 and R3: a face-down manifested creature (keys u1/j58/s0, u58/j70/s0) ------
 
 /// The opponent's Abhorrent Oculus manifests dread at the actor's upkeep. The
-/// opponent's library holds `card` on top of eight Forests, so it looks at
+/// opponent's library holds `card` on top of its Forests, so it looks at
 /// `card` and a Forest, manifests `card` face down as a 2/2 and puts the
 /// Forest into its graveyard: two runs with different `card`s differ only in
 /// the face-down card's identity. Returns the state at the actor's first main
 /// phase, and the manifested permanent.
 fn manifested_state_v1(actor: PlayerId, card: &str) -> (GameState, ObjectId) {
     let opponent = actor.opponent();
-    let mut state = ready_state_for(opponent);
-    put(&mut state, opponent, card, Zone::Library);
-    for seat in SEATS {
-        for _ in 0..8 {
-            put(&mut state, seat, "Forest", Zone::Library);
-        }
-    }
-    crate::flat_v9_history_v1::enable_v1(&mut state);
+    let mut state = cube_ready_v1(opponent);
+    let top = put(&mut state, opponent, card, Zone::Library);
+    let library = &mut state.players[opponent.index()].library;
+    library.retain(|object| *object != top);
+    library.insert(0, top);
     for _ in 0..6 {
         put(&mut state, opponent, "Island", Zone::Graveyard);
     }
@@ -993,7 +990,7 @@ fn firebolt_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
     let (mut state, manifested) = manifested_state_v1(actor, card);
     let firebolt = put(&mut state, actor, "Firebolt", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
-    let mut run = RunV1::new(
+    let mut run = RunV1::cube(
         manifest_label_v1("cr-r2-firebolt-manifest", card, actor),
         actor,
         state,
@@ -1012,7 +1009,7 @@ fn firebolt_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
 fn manifest_attacker_v1(actor: PlayerId, card: &str) -> RunV1 {
     let (mut state, manifested) = manifested_state_v1(actor, card);
     put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
-    let mut run = RunV1::new(
+    let mut run = RunV1::cube(
         manifest_label_v1("cr-r3-manifest-attacker", card, actor),
         actor,
         state,
@@ -1331,7 +1328,7 @@ fn flat_v9_cr_r3_partial_blocker_scan_holds_b21() {
         for _ in 0..2 {
             put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
         }
-        let mut session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
+        let mut session = cube_session_v1(state);
         let mut visits = Vec::new();
         let mut substeps: Vec<u32> = Vec::new();
         for _ in 0..128 {
@@ -1465,7 +1462,7 @@ fn face_down_record_v1(actor: PlayerId) -> RunV1 {
     let contract = crate::state::AbilitySourceContractV4::capture(&state, manifested);
     ability.v4.ability_source_contract = Some(contract);
     state.stack.push(ability);
-    let mut run = RunV1::new(label_v1("cr-r-face-down-record", actor), actor, state);
+    let mut run = RunV1::cube(label_v1("cr-r-face-down-record", actor), actor, state);
     run.settle(|_, _| None);
     run
 }
@@ -1663,7 +1660,7 @@ fn swift_crew_manifest_in_v1(
         add_mana_v1(&mut state, holder, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
         put(&mut state, holder, "Tishana's Tidebinder", Zone::Hand)
     });
-    let mut run = RunV1::new(manifest_label_v1(name, card, actor), actor, state);
+    let mut run = RunV1::cube(manifest_label_v1(name, card, actor), actor, state);
     let crew = crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX;
     run.pass_until("Swift Reconfiguration on offer", |menu| {
         menu.iter().any(cast_v1(swift))
@@ -1763,7 +1760,7 @@ fn cauldron_manifest_activation_v1(actor: PlayerId, card: &str) -> (RunV1, u64) 
         Zone::Battlefield,
     );
     let ballista = put(&mut state, opponent, "Walking Ballista", Zone::Graveyard);
-    let mut run = RunV1::new(
+    let mut run = RunV1::cube(
         manifest_label_v1("cr-r-cauldron-grant", card, actor),
         actor,
         state,
@@ -2028,7 +2025,7 @@ fn flash_image_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
     let flash = put(&mut state, opponent, "Flash", Zone::Hand);
     let image = put(&mut state, opponent, "Phantasmal Image", Zone::Hand);
     add_mana_v1(&mut state, opponent, &[(ManaColor::U, 2)]);
-    let mut run = RunV1::new(
+    let mut run = RunV1::cube(
         manifest_label_v1("cr-i-flash-image-manifest", card, actor),
         actor,
         state,
@@ -2073,7 +2070,7 @@ fn flash_metamorph_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
     let flash = put(&mut state, opponent, "Flash", Zone::Hand);
     let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Hand);
     add_mana_v1(&mut state, opponent, &[(ManaColor::U, 2)]);
-    let mut run = RunV1::new(
+    let mut run = RunV1::cube(
         manifest_label_v1("cr-c-flash-metamorph-manifest", card, actor),
         actor,
         state,
@@ -2227,7 +2224,7 @@ fn dack_emblem_v1(state: &mut GameState, actor: PlayerId) {
 /// `actor`'s state with Dack Fayden's emblem, from a real -6, at its first
 /// main phase.
 fn dack_emblem_state_v1(actor: PlayerId) -> GameState {
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     dack_emblem_v1(&mut state, actor);
     state
 }
@@ -2249,7 +2246,7 @@ fn dack_chain_lightning_v1(actor: PlayerId, target: &str, pay: bool) -> RunV1 {
         target.to_lowercase().replace(' ', "-"),
         if pay { "pay" } else { "decline" }
     );
-    let mut run = RunV1::new(label_v1(&name, actor), actor, state);
+    let mut run = RunV1::cube(label_v1(&name, actor), actor, state);
     run.take("cast Chain Lightning", cast_v1(bolt));
     run.take("target it", object_target_v1(victim));
     run.settle(|_, menu| {
@@ -2312,7 +2309,7 @@ fn dack_oculus_v1(actor: PlayerId, pay: bool) -> RunV1 {
     } else {
         "cr-ir-dack-oculus-decline"
     };
-    let mut run = RunV1::new(label_v1(name, actor), actor, state);
+    let mut run = RunV1::cube(label_v1(name, actor), actor, state);
     run.take("cast Chain Lightning", cast_v1(bolt));
     run.take(
         "target the manifested creature",
@@ -2368,7 +2365,7 @@ fn dack_payment_session_v1(actor: PlayerId) -> FastActorSessionV1 {
     let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
     let bolt = put(&mut state, actor, "Chain Lightning", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::R, 3)]);
-    let mut run = RunV1::new(label_v1("cr-ir-dack-payment", actor), actor, state);
+    let mut run = RunV1::cube(label_v1("cr-ir-dack-payment", actor), actor, state);
     run.take("cast Chain Lightning", cast_v1(bolt));
     run.take("target the Enforcer", object_target_v1(enforcer));
     run.pass_until("the copy payment", |menu| {
@@ -2445,12 +2442,12 @@ fn flat_v9_cr_ir_rewrite_requires_equal_targets_and_the_live_chooser() {
 /// every decision encodes unchanged (the B3 base matrix pins its tensors).
 fn chain_lightning_plain_v1(actor: PlayerId) -> RunV1 {
     let opponent = actor.opponent();
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
     let bolt = put(&mut state, actor, "Chain Lightning", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::R, 1)]);
     add_mana_v1(&mut state, opponent, &[(ManaColor::R, 2)]);
-    let mut run = RunV1::new(label_v1("cr-ir-chain-plain", actor), actor, state);
+    let mut run = RunV1::cube(label_v1("cr-ir-chain-plain", actor), actor, state);
     run.take("cast Chain Lightning", cast_v1(bolt));
     run.take("target the Enforcer", object_target_v1(enforcer));
     run.settle(|_, menu| {
@@ -2536,7 +2533,7 @@ fn outstanding_old_controller_v1(actor: PlayerId) -> RunV1 {
     // up to the copy payment.
     let bolt = put(&mut state, actor, "Chain Lightning", Zone::Hand);
     add_mana_v1(&mut state, actor, &[(ManaColor::R, 3)]);
-    let mut setup = RunV1::new(label_v1("cr-ir-outstanding-setup", actor), actor, state);
+    let mut setup = RunV1::cube(label_v1("cr-ir-outstanding-setup", actor), actor, state);
     setup.take("cast Chain Lightning", cast_v1(bolt));
     setup.take("target Mother of Runes", object_target_v1(mother));
     setup.pass_until("the copy payment", |menu| {
@@ -2557,7 +2554,7 @@ fn outstanding_old_controller_v1(actor: PlayerId) -> RunV1 {
         + 1000;
     ability.v4.stack_item_id = crate::ids::StackItemId(fresh);
     state.stack.insert(0, ability);
-    let mut run = RunV1::new(
+    let mut run = RunV1::cube(
         label_v1("cr-ir-outstanding-old-controller", actor),
         actor,
         state,
@@ -2616,7 +2613,7 @@ pub(super) fn staged_granted_manifest_source_v1(actor: PlayerId) -> FastActorSes
     let mut cast = state.clone();
     let bolt = put(&mut cast, opponent, "Lightning Bolt", Zone::Hand);
     add_mana_v1(&mut cast, opponent, &[(ManaColor::R, 1)]);
-    let mut setup = RunV1::new(
+    let mut setup = RunV1::cube(
         label_v1("p-staged-granted-manifest-source-setup", actor),
         actor,
         cast,
@@ -2657,7 +2654,7 @@ pub(super) fn staged_granted_manifest_source_v1(actor: PlayerId) -> FastActorSes
     assert_eq!(pending[9].controller, actor);
     assert!(state.objects.get(manifested).v4.face_down_v1.is_some());
     state.engine.event_log.clear();
-    let session = FastActorSessionV1::from_cube_v1_limited40_fixture_state(state);
+    let session = cube_session_v1(state);
     assert_eq!(
         player_of_v1(decision_v1(&session).acting_player),
         actor,
@@ -2751,10 +2748,10 @@ fn flat_v9_cr_p_grants_follow_each_seats_looker_bit() {
 /// its look, the opponent with no public trace of it.
 fn shelldock_taken_v1(actor: PlayerId) -> RunV1 {
     let opponent = actor.opponent();
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     let isle = put(&mut state, actor, "Shelldock Isle", Zone::Hand);
     let wasteland = put(&mut state, actor, "Wasteland", Zone::Battlefield);
-    let mut setup = RunV1::new(label_v1("cr-p-shelldock-taken-setup", actor), actor, state);
+    let mut setup = RunV1::cube(label_v1("cr-p-shelldock-taken-setup", actor), actor, state);
     setup.take(
         "play Shelldock Isle",
         |row| matches!(row, ActionSemanticV1::PlayLand { source, .. } if source.arena_id == isle.0),
@@ -2767,7 +2764,7 @@ fn shelldock_taken_v1(actor: PlayerId) -> RunV1 {
     // Test-built: the opponent takes the Isle.
     crate::standard_cards_v1::gain_control(&mut state, isle, opponent);
     state.engine.event_log.clear();
-    let mut run = RunV1::new(label_v1("cr-p-shelldock-taken", actor), actor, state);
+    let mut run = RunV1::cube(label_v1("cr-p-shelldock-taken", actor), actor, state);
     run.take("activate Wasteland", activate_v1(wasteland, None));
     run.take("destroy the Isle", object_target_v1(isle));
     run.settle(|_, _| None);
@@ -2805,14 +2802,14 @@ fn flat_v9_cr_p_retained_hideaway_knowledge() {
 /// B42: the actor's Memory Jar exiles both hands face down; each owner then
 /// looks at its own exiled cards, never the other's.
 fn memory_jar_v1(actor: PlayerId) -> RunV1 {
-    let mut state = ready_v1(actor);
+    let mut state = cube_ready_v1(actor);
     let jar = put(&mut state, actor, "Memory Jar", Zone::Battlefield);
     for seat in SEATS {
         for card in ["Island", "Lightning Bolt"] {
             put(&mut state, seat, card, Zone::Hand);
         }
     }
-    let mut run = RunV1::new(label_v1("cr-p-memory-jar", actor), actor, state);
+    let mut run = RunV1::cube(label_v1("cr-p-memory-jar", actor), actor, state);
     run.take("activate Memory Jar", activate_v1(jar, None));
     run.settle(|_, _| None);
     run.take("pass", is_pass_v1);
@@ -2853,11 +2850,11 @@ fn flat_v9_cr_p_memory_jar_owners_look_at_their_own_cards() {
 fn scarlett_v1(actor: PlayerId) -> RunV1 {
     let opponent = actor.opponent();
     let state = {
-        let mut state = ready_v1(opponent);
+        let mut state = cube_ready_v1(opponent);
         put(&mut state, actor, "Headliner Scarlett", Zone::Battlefield);
         state
     };
-    let mut run = RunV1::new(label_v1("cr-p-scarlett", actor), actor, state);
+    let mut run = RunV1::cube(label_v1("cr-p-scarlett", actor), actor, state);
     let mut turns = 0;
     let mut last = run.state().active_player;
     for _ in 0..160 {
@@ -2919,5 +2916,8 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
         memory_jar_v1(actor),
         scarlett_v1(actor),
     ]);
+    for run in &runs {
+        assert_eq!(run.session_kind, SESSION_CUBE_RESET_V1, "{}", run.label);
+    }
     runs
 }

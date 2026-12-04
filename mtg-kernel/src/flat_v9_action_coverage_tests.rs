@@ -233,6 +233,9 @@ struct VisitV1 {
 struct RunV1 {
     label: String,
     actor: PlayerId,
+    /// The session settings its record replays under
+    /// (`recorded_template_v1`).
+    session_kind: &'static str,
     session: FastActorSessionV1,
     visits: Vec<VisitV1>,
     /// B21 failures: (step, detail) of each admitted decision whose tensors a
@@ -254,9 +257,26 @@ impl RunV1 {
     }
 
     fn with_session(label: String, actor: PlayerId, session: FastActorSessionV1) -> Self {
+        Self::with_session_kind(label, actor, session, SESSION_FIXTURE_V1)
+    }
+
+    /// A run on a session from the production Cube reset carrying `state`,
+    /// which `cube_ready_v1` derived from that reset (`cube_session_v1`;
+    /// C/R addendum v3 Part B).
+    fn cube(label: String, actor: PlayerId, state: GameState) -> Self {
+        Self::with_session_kind(label, actor, cube_session_v1(state), SESSION_CUBE_RESET_V1)
+    }
+
+    fn with_session_kind(
+        label: String,
+        actor: PlayerId,
+        session: FastActorSessionV1,
+        session_kind: &'static str,
+    ) -> Self {
         Self {
             label,
             actor,
+            session_kind,
             session,
             visits: Vec::new(),
             invariance: Vec::new(),
@@ -712,11 +732,12 @@ fn run_record_v1(run: &RunV1) -> serde_json::Value {
             })
         })
         .collect();
-    // Every run plays a Cube session with engine windows
-    // (`RunV1::new`, `recorded_template_v1`).
+    // Every run plays a Cube session with engine windows: a fixture session
+    // (`RunV1::new`) or one from the production Cube reset (`RunV1::cube`);
+    // `recorded_template_v1` rebuilds each kind.
     serde_json::json!({
         "label": run.label,
-        "session": "cube-engine-windows-fixture",
+        "session": run.session_kind,
         "visits": visits,
         "visit_count": run.visits.len(),
         "end": {"status": "fixture", "refusal": null, "error": null},
@@ -959,6 +980,65 @@ fn ready_v1(actor: PlayerId) -> GameState {
     }
     crate::flat_v9_history_v1::enable_v1(&mut state);
     state
+}
+
+/// The session kind of a fixture session with engine windows (`RunV1::new`).
+const SESSION_FIXTURE_V1: &str = "cube-engine-windows-fixture";
+
+/// The session kind of a session from the production Cube reset
+/// (`RunV1::cube`, `cube_reset_v1`).
+const SESSION_CUBE_RESET_V1: &str = "cube-production-reset";
+
+/// The production Cube reset (`reset_cube_flat_action_v1`, which
+/// `expanded_deck_training_v1.rs` `episode_session_v1` uses for Cube
+/// episodes) with `active` starting: two 40-card Forest decks, dealt and
+/// shuffled with their opening hands and hand knowledge by object, engine
+/// windows for both seats and the Limited40 format, which sets the staged
+/// trigger order of a large group. The C/R addendum's fixture setting (v3
+/// Part B: "on a session from the production Cube reset").
+fn cube_reset_v1(active: PlayerId) -> FastActorSessionV1 {
+    let forest = crate::card_def::card_id_by_name("Forest").unwrap();
+    FastActorSessionV1::reset_cube_flat_action_v1(
+        11,
+        2029,
+        8192,
+        8192,
+        ["cube-reset-p0".to_string(), "cube-reset-p1".to_string()],
+        [vec![forest; 40], vec![forest; 40]],
+        active,
+        [crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1; 2],
+        Some(crate::sideboard::DeckFormatV1::Limited40V1),
+    )
+    .unwrap()
+}
+
+/// `actor`'s first main phase on the production Cube reset's state
+/// (`cube_reset_v1`): 33 Forests in each library and seven in each hand,
+/// known by object, never by name, with the FlatV9 history on. A fixture
+/// adds its cards to this state and plays it on `cube_session_v1`.
+fn cube_ready_v1(actor: PlayerId) -> GameState {
+    let session = cube_reset_v1(actor);
+    let mut state = session.game_state().clone();
+    assert!(!state.hand_knowledge_by_name_v2);
+    for seat in SEATS {
+        assert_eq!(state.players[seat.index()].hand.len(), 7);
+        assert_eq!(state.players[seat.index()].library.len(), 33);
+    }
+    state.step = Step::Main1;
+    state.active_player = actor;
+    state.priority_player = actor;
+    if state.flat_v9_history_v1.is_none() {
+        crate::flat_v9_history_v1::enable_v1(&mut state);
+    }
+    state
+}
+
+/// `state`, derived from `cube_ready_v1`, presented as a session from the
+/// production Cube reset: the reset's own session with its deck ids,
+/// limits, engine windows, Limited40 trigger order and Cube contract,
+/// carrying `state` (`rebuilt_with_state_v1`).
+fn cube_session_v1(state: GameState) -> FastActorSessionV1 {
+    cube_reset_v1(state.active_player).rebuilt_with_state_v1(state, &std::collections::BTreeMap::new())
 }
 
 fn add_mana_v1(state: &mut GameState, seat: PlayerId, mana: &[(ManaColor, u8)]) {
@@ -4220,6 +4300,7 @@ fn recorded_template_v1(kind: &str) -> Option<FastActorSessionV1> {
         "cube-limited40-fixture" => Some(FastActorSessionV1::from_cube_v1_limited40_fixture_state(
             ready_v1(PlayerId::P0),
         )),
+        SESSION_CUBE_RESET_V1 => Some(cube_reset_v1(PlayerId::P0)),
         crate::flat_policy_v6::recorder_v1::SESSION_T13_V1 => {
             let forest = crate::card_def::card_id_by_name("Forest").unwrap();
             let mut session = FastActorSessionV1::reset_cube_pauper_london_windows_deck_format_v1(
