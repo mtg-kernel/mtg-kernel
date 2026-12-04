@@ -771,7 +771,9 @@ pub(crate) fn drive(
             )
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            // A crossing stays latched in the state, as before `execute`
+            // returned it; the staging caller reads the latch and settles.
+            let _crossed = execute(other, &continuation.ctx, state);
             Ok(false)
         }
     }
