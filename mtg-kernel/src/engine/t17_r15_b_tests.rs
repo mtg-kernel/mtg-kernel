@@ -49,16 +49,24 @@ fn arm(state: &mut GameState, steps: u64) {
     late_writes_v1::take();
 }
 
-fn cast_brainstorm(state: &mut GameState) -> ObjectId {
-    let spell = put(state, P0, "Brainstorm", Zone::Hand);
-    state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] += 1;
+fn cast_untargeted_spell(state: &mut GameState, spell: ObjectId) {
     act(state, Action::CastSpell(spell));
+    // The driver validates the pending cast and pays for it before priority.
     let decision = advance_until_decision(state);
     assert!(
         matches!(decision, Decision::CastSpellOrPass { .. }),
         "{decision:?}"
     );
-    assert_eq!(state.stack.last().unwrap().source, spell);
+    assert!(state.engine.pending_cast.is_none());
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.kind, StackItemKind::Spell);
+    assert_eq!(item.source, spell);
+}
+
+fn cast_brainstorm(state: &mut GameState) -> ObjectId {
+    let spell = put(state, P0, "Brainstorm", Zone::Hand);
+    state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] += 1;
+    cast_untargeted_spell(state, spell);
     spell
 }
 
@@ -367,7 +375,7 @@ fn entry_recorders_refuse_before_inspecting_an_already_crossed_scene() {
 #[test]
 fn attachment_dispatch_rejects_a_crossed_interval_before_changing_links() {
     let mut origin = world();
-    let equipment = put(&mut origin, P0, "Bonesplitter", Zone::Battlefield);
+    let equipment = put(&mut origin, P0, "Hunter's Blowgun", Zone::Battlefield);
     let host = put(&mut origin, P0, "Llanowar Elves", Zone::Battlefield);
     put(&mut origin, P0, "Island", Zone::Library);
     cast_brainstorm(&mut origin);
@@ -391,6 +399,7 @@ fn attachment_dispatch_rejects_a_crossed_interval_before_changing_links() {
         fit.objects.get(equipment).v4.attached_to.unwrap().object,
         host
     );
+    assert_eq!(fit.objects.get(host).attachments.as_slice(), &[equipment]);
 
     let mut crossed = origin;
     arm(&mut crossed, STEP_BOUND_V1);
@@ -723,7 +732,7 @@ fn tersa_stops_before_the_next_discard_or_draw_frame() {
     let source = put(&mut state, P0, "Tersa Lightshatter", Zone::Hand);
     state.players[P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-    act(&mut state, Action::CastSpell(source));
+    cast_untargeted_spell(&mut state, source);
     assert_eq!(
         resolve_top_of_stack(&mut state),
         ResolutionProgress::Complete
@@ -732,7 +741,9 @@ fn tersa_stops_before_the_next_discard_or_draw_frame() {
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    assert_eq!(state.stack.last().unwrap().source, source);
+    let trigger = state.stack.last().unwrap();
+    assert_eq!(trigger.source, source);
+    assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
     assert_eq!(
         resolve_top_of_stack(&mut state),
         ResolutionProgress::Suspended
@@ -740,8 +751,8 @@ fn tersa_stops_before_the_next_discard_or_draw_frame() {
     for object in [first, second] {
         assert!(matches!(
             advance_until_decision(&mut state),
-            Decision::ChooseEffectTargets { legal_targets, .. }
-                if legal_targets.contains(&Target::Object(object))
+            Decision::ChooseEffectTargets { source: choice_source, legal_targets, .. }
+                if choice_source == source && legal_targets.contains(&Target::Object(object))
         ));
         step(
             &mut state,
@@ -1636,8 +1647,9 @@ mod eternal {
         put(&mut state, P0, "Swamp", Zone::Library);
 
         let cub = put(&mut state, P0, "Badgermole Cub", Zone::Hand);
+        let frantic = put(&mut state, P0, "Frantic Search", Zone::Hand);
         state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 2;
-        act(&mut state, Action::CastSpell(cub));
+        cast_untargeted_spell(&mut state, cub);
         assert_eq!(
             resolve_top_of_stack(&mut state),
             ResolutionProgress::Complete
@@ -1680,11 +1692,9 @@ mod eternal {
         assert_eq!(state.objects.get(woodland).zone, Zone::Battlefield);
         assert!(state.objects.get(woodland).tapped);
 
-        let frantic = put(&mut state, P0, "Frantic Search", Zone::Hand);
         state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         state.players[P0.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-        act(&mut state, Action::CastSpell(frantic));
-        assert_eq!(state.stack.last().unwrap().source, frantic);
+        cast_untargeted_spell(&mut state, frantic);
         assert_eq!(
             resolve_top_of_stack(&mut state),
             ResolutionProgress::Suspended
