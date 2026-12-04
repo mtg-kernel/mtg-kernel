@@ -6943,7 +6943,18 @@ fn ceased_prepare_cast_v1(
     {
         return Err("ceased Prepare copy lost its original cast publication".into());
     }
-    Ok(true)
+    // Prepare creates the copy in exile. A physical card can instead
+    // arrive there and get permission to cast in the same generation.
+    Ok(!state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .any(|(at, event)| {
+            (at as u64) < receipt.spell_cast_history_index
+                && matches!(event, CommittedEvent::ZoneChange {
+                    object: moved, from, to: Zone::Exile, ..
+                } if *moved == object && *from != Zone::Exile)
+        }))
 }
 
 /// The native offers recorded for the stack incarnation `stack_item_id`,
@@ -7157,6 +7168,9 @@ fn optional_cost_resume_matches_v1(
 }
 
 fn has_recorded_permanent_copy_layer(state: &GameState, host: ObjectLinkV4) -> bool {
+    if !crate::state::battlefield_incarnation_holds(state, host) {
+        return false;
+    }
     crate::standard_cards_v1::active_aegis_copy(state, host.object)
         || state.eternal_v1.as_ref().is_some_and(|eternal| {
             eternal.vintage.copies.iter().any(|copy| copy.host == host)
@@ -47395,7 +47409,9 @@ mod tests {
         use crate::flat_policy_v6::tests::action_coverage::{relabeled_state_v1, renumbering_v1};
 
         assert_restores(state);
-        let reverse: Vec<_> = (0..u32::try_from(state.objects.len()).unwrap()).rev().collect();
+        let reverse: Vec<_> = (0..u32::try_from(state.objects.len()).unwrap())
+            .rev()
+            .collect();
         for (seed, reverse_arena) in [(1, true), (1, false), (2, false), (3, false)] {
             let (objects, stack_items) = renumbering_v1(state, seed);
             let objects = if reverse_arena { &reverse } else { &objects };
@@ -47413,7 +47429,13 @@ mod tests {
         let (state, weather, _) = weather_with_two_live_storm_copies();
         for_each_renumbered_restore_v1(&state, |restored, objects| {
             resolve_the_stack(restored);
-            assert_eq!(restored.objects.get(ObjectId(objects[weather.0 as usize])).zone, Zone::Graveyard);
+            assert_eq!(
+                restored
+                    .objects
+                    .get(ObjectId(objects[weather.0 as usize]))
+                    .zone,
+                Zone::Graveyard
+            );
             assert_eq!(restored.players[0].life, 29);
             assert_eq!(restored.players[1].life, 14);
         });
@@ -47731,7 +47753,10 @@ mod tests {
         let (_, _, token) = fence_sage_and_token(&mut state);
         // The older history has the parent's cast marker but no receipt.
         // The resolved copy still has its own creation and entry records.
-        assert_eq!(strip_history_events(&mut state, &["PublishedCastIdentityV1"]), 2);
+        assert_eq!(
+            strip_history_events(&mut state, &["PublishedCastIdentityV1"]),
+            2
+        );
         assert_restores(&state);
         let (_, _, mut origin) = spell_copy_creation_v1(&state, token).unwrap().unwrap();
         origin.parent_card_def = u16::try_from(card_def::CARD_DEFS.len()).unwrap();
@@ -47778,9 +47803,83 @@ mod tests {
         let mut restored = serde_round_trip(&state);
         assert_eq!(
             validate_restored_cast_receipts_v1(&mut restored.clone()).unwrap_err(),
-            (counter, "a cast identity receipt names no matching printing".into())
+            (
+                counter,
+                "a cast identity receipt names no matching printing".into()
+            )
         );
         assert_restore_halts(&mut restored, counter);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn restore_refuses_a_missing_physical_spell_previously_moved_to_exile() {
+        let mut state = ready_game_in_main1(0);
+        state.eternal_v1.get_or_insert_with(Default::default);
+        let p = PlayerId::P0;
+        let recall = put_in_hand(&mut state, p, "Ancestral Recall");
+        event::propose_and_commit(&mut state, ProposedEvent::zone_change(recall, Zone::Exile));
+        let generation = state.objects.get(recall).zone_change_count;
+        assert_eq!(generation, 1);
+        state.engine.exile_play_permissions.push(PlayPermission {
+            without_mana_cost: FreeCastV1::default(),
+            any_mana_type: Default::default(),
+            object: recall,
+            holder: p,
+            zone_change_generation: generation,
+            play_or_cast: PlayOrCast::Cast,
+            expiry: PlayPermissionExpiry::EndOfTurn,
+        });
+        fence_pool(&mut state, p, &[ManaColor::U], 0);
+        step(&mut state, Action::CastSpell(recall)).unwrap();
+        step(&mut state, Action::ChooseTarget(Target::Player(p))).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_restores(&state);
+        assert_eq!(state.stack.pop().unwrap().source, recall);
+        state
+            .engine
+            .exile_play_permissions
+            .retain(|permission| permission.object != recall);
+        let mut restored = serde_round_trip(&state);
+        assert_restore_halts(&mut restored, recall);
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn restore_refuses_a_copy_layer_claim_on_a_departed_permanent() {
+        let mut state = ready_game_in_main1(0);
+        let (_, _, token) = fence_sage_and_token(&mut state);
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(token, Zone::Graveyard),
+        );
+        let source = state.objects.get_mut(token);
+        assert_eq!(source.zone, Zone::Graveyard);
+        let saved = crate::eternal_cube_c8b_v1::C8bSavedCopyV1 {
+            host: ObjectLinkV4 {
+                object: token,
+                zone_change_count: source.zone_change_count,
+            },
+            card_def: source.card_def,
+            name: source.name.clone(),
+            color_mask: source.v4.effective_color_mask,
+            subtype_ids: Vec::new(),
+            face_index: source.v4.face_index,
+        };
+        source.card_def = card_id_by_name("Llanowar Elves").unwrap();
+        state
+            .eternal_v1
+            .get_or_insert_with(Default::default)
+            .c8b
+            .permanent_copies
+            .push(saved);
+        let mut restored = serde_round_trip(&state);
+        let (object, error) = validate_restored_cast_receipts_v1(&mut restored).unwrap_err();
+        assert_eq!(object, token);
+        assert!(error.contains("exact parent ancestry"), "{error}");
     }
 
     #[test]
