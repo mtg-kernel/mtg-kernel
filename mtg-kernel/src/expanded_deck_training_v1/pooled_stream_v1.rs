@@ -361,6 +361,7 @@ pub(crate) fn configure_v1(
         transport.schema == TRANSPORT_SCHEMA_V1,
         "unknown pooled transport schema",
     )?;
+    transport.receiver.check_typed_workspace_v1()?;
     ensure(
         transport.journal_directory.is_absolute(),
         "the journal directory must be absolute",

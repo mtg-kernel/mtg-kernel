@@ -1,4 +1,4 @@
-//! M1b's gap, P7 and watchdog exits (M1b design revision 13 §4.10, §4.11, §6) on the
+//! M1b's gap, P7 and watchdog exits (M1b design revision 15 §4.10, §4.11, §6) on the
 //! receiver-level rig: P7's sender and receiver cases and its three watchdog-declared stalls,
 //! gap rollover under saturation, coverage, both sides of the claim, rollover priority, the two
 //! gap workers, the extra gap service and the registration cutoff. Live peers the test drives
@@ -15,7 +15,7 @@ use super::pooled_ingest_v1::{
 use super::pooled_journal_v1::read_journal_v1;
 use super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1};
 use super::pooled_test_support_v1::{
-    live_peer_v1, record_frame_v1, silent_peer_v1, LivePeerV1, RigV1,
+    live_peer_v1, live_peer_with_held_read_v1, record_frame_v1, silent_peer_v1, LivePeerV1, RigV1,
 };
 use super::*;
 use std::cell::RefCell;
@@ -431,8 +431,8 @@ fn p7_the_watchdog_declares_hello_header_and_body_stalls() {
 /// holding a job, and a gap worker that takes that job over held before its claim. First, the
 /// gap slot commits locally while its GRANT is unused, and the next gap's RTS is granted within
 /// one sweep and one service time. Then the partial-body ordering: the old gap's granted body
-/// stalls halfway when a local winner makes its slot durable; the sweep closes that session,
-/// and the new gap's RTS on another session is granted within one sweep and one service time.
+/// stalls halfway when a local winner makes its slot durable. The sweep closes that session.
+/// The new gap's RTS waits for the retired reader to relinquish its buffer and reserve.
 #[test]
 fn gap_rollover_under_saturation_grants_the_next_gap_and_closes_a_partial_gap_body() {
     let settings = ReceiverSettingsV1 {
@@ -448,22 +448,22 @@ fn gap_rollover_under_saturation_grants_the_next_gap_and_closes_a_partial_gap_bo
         ReceiverHooksV1::default(),
     );
     // Four sessions of one lease each: each slot's holder is a different session.
-    let peers: Vec<LivePeerV1> = (0..4)
-        .map(|index| live_peer_v1(&rig.receiver, &format!("rollover-{index}"), 1))
+    let peers: Vec<_> = (0..4)
+        .map(|index| live_peer_with_held_read_v1(&rig.receiver, &format!("rollover-{index}"), 1))
         .collect();
-    let refs: Vec<&LivePeerV1> = peers.iter().collect();
+    let refs: Vec<&LivePeerV1> = peers.iter().map(|(peer, _)| peer).collect();
     rig.open_v1(&refs);
-    let mut held: Vec<(KeyV1, &LivePeerV1)> = peers
+    let mut held: Vec<_> = peers
         .iter()
-        .map(|live| (live.next_lease_v1(WAIT_V1), live))
+        .map(|(live, reader)| (live.next_lease_v1(WAIT_V1), live, reader))
         .collect();
-    held.sort_by_key(|(key, _)| key.1);
-    let keys: Vec<KeyV1> = held.iter().map(|(key, _)| *key).collect();
+    held.sort_by_key(|(key, _, _)| key.1);
+    let keys: Vec<KeyV1> = held.iter().map(|(key, _, _)| *key).collect();
     assert_slots_v1(&keys, &[0, 1, 2, 3]);
-    let (zero, holder_zero) = held[0];
-    let (old, holder_old) = held[1];
-    let (next, x) = held[2];
-    let (last, y) = held[3];
+    let (zero, holder_zero, _) = held[0];
+    let (old, holder_old, _) = held[1];
+    let (next, x, reader) = held[2];
+    let (last, y, _) = held[3];
     let inbox_zero = InboxV1::new_v1(holder_zero);
     let inbox_old = InboxV1::new_v1(holder_old);
     let inbox_x = InboxV1::new_v1(x);
@@ -509,8 +509,9 @@ fn gap_rollover_under_saturation_grants_the_next_gap_and_closes_a_partial_gap_bo
         "the next gap's GRANT took {took:?}, above {bound:?}"
     );
     // The partial-body ordering.
+    reader.arm_v1(next_record.body.len());
     x.send_raw_v1(&half_frame_v1(&next_record));
-    settle_v1(baseline);
+    reader.wait_v1(WAIT_V1);
     assert!(
         x.peer.end_v1().is_none(),
         "the stalled body's session is still open"
@@ -524,11 +525,21 @@ fn gap_rollover_under_saturation_grants_the_next_gap_and_closes_a_partial_gap_bo
     assert!(took <= bound, "the close took {took:?}, above {bound:?}");
     let end = x.peer.end_v1().unwrap();
     assert!(end.contains("GRANT reserve"), "{end}");
+    // Hold past the earlier durability-relative deadline. The retired reader still owns
+    // the reserve even after enough sweeps to have granted an RTS with free capacity.
+    let held_for = bound.saturating_sub(durable_at.elapsed()) + SWEEP_V1;
     assert!(
-        inbox_y.wait_v1(WAIT_V1, grant_v1(2)).is_some(),
-        "the new gap's RTS on another session is granted"
+        inbox_y.wait_v1(held_for, grant_v1(2)).is_none(),
+        "the new gap's GRANT is withheld while the retired reader holds the buffer"
     );
-    let took = durable_at.elapsed();
+    let released_at = Instant::now();
+    reader.release_v1();
+    let bound = SWEEP_V1 + SLACK_V1;
+    assert!(
+        inbox_y.wait_v1(bound, grant_v1(2)).is_some(),
+        "the new gap's RTS is granted within {bound:?} of releasing the reader"
+    );
+    let took = released_at.elapsed();
     assert!(
         took <= bound,
         "the new gap's GRANT took {took:?}, above {bound:?}"

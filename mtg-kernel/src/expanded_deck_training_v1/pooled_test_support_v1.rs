@@ -18,7 +18,8 @@ use super::pooled_stream_v1::PooledConfigV1;
 use super::*;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// The relay's body limit in tests.
@@ -162,15 +163,83 @@ fn socket_pair_v1() -> (TcpStream, TcpStream) {
     (near, far)
 }
 
-/// The learner's end of a socket as a carrier stream, with an interrupt that shuts it down.
-fn learner_stream_v1(socket: TcpStream) -> (CarrierStreamV1, InterruptV1) {
+/// The learner's end of a socket as a carrier stream. Stalled-read fixtures also end the actor's
+/// writes, so a blocked read sees EOF on Windows. The interrupt does not keep the actor alive.
+fn learner_stream_v1(
+    socket: TcpStream,
+    actor_socket: Option<Weak<TcpStream>>,
+) -> (CarrierStreamV1, InterruptV1) {
     let reader = socket.try_clone().unwrap();
     let handle = socket.try_clone().unwrap();
     let stream = CarrierStreamV1::from_parts_v1(Box::new(reader), Box::new(socket));
     let interrupt: InterruptV1 = Box::new(move || {
+        if let Some(actor) = actor_socket.as_ref().and_then(Weak::upgrade) {
+            let _ = actor.shutdown(Shutdown::Write);
+        }
         let _ = handle.shutdown(Shutdown::Both);
     });
     (stream, interrupt)
+}
+
+/// Holds a learner read after it receives bytes into the requested buffer, which stays owned by
+/// the reader until `release_v1` or the test drops this handle.
+pub(super) struct ReadHoldV1 {
+    bytes: Arc<AtomicUsize>,
+    entered: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+struct HeldReaderV1 {
+    inner: Box<dyn Read + Send>,
+    bytes: Arc<AtomicUsize>,
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl Read for HeldReaderV1 {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer);
+        if matches!(read, Ok(n) if n > 0) && self.bytes.load(Ordering::Acquire) == buffer.len() {
+            self.bytes.store(0, Ordering::Release);
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+        }
+        read
+    }
+}
+
+impl ReadHoldV1 {
+    fn attach_v1(stream: &mut CarrierStreamV1) -> Self {
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let inner = std::mem::replace(&mut stream.reader, Box::new(std::io::empty()));
+        stream.reader = Box::new(HeldReaderV1 {
+            inner,
+            bytes: Arc::clone(&bytes),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        Self {
+            bytes,
+            entered,
+            release,
+        }
+    }
+
+    pub(super) fn arm_v1(&self, bytes: usize) {
+        self.bytes.store(bytes, Ordering::Release);
+    }
+
+    pub(super) fn wait_v1(&self, timeout: Duration) {
+        self.entered
+            .recv_timeout(timeout)
+            .expect("the reader holds the buffer");
+    }
+
+    pub(super) fn release_v1(&self) {
+        self.release.send(()).expect("the reader is held");
+    }
 }
 
 /// An actor in this process over a loopback socket.
@@ -261,7 +330,7 @@ pub(super) fn relayed_peer_v1(
             eprintln!("loopback actor {label}: {error}");
         }
     });
-    let (stream, interrupt) = learner_stream_v1(near);
+    let (stream, interrupt) = learner_stream_v1(near, None);
     let peer = receiver
         .open_session_v1(name, workers, stream, Some(interrupt))
         .unwrap();
@@ -277,17 +346,10 @@ pub(super) fn scripted_peer_v1(
     name: &str,
 ) -> (Arc<PeerSessionV1>, TcpStream, TcpStream) {
     let (near, far) = socket_pair_v1();
-    let build = own_build_v1().unwrap();
-    let hello = FrameHeaderV1::HelloA {
-        build: build.clone(),
-        platform: platform_v1(),
-        workers: 1,
-        admission: admission_v1(&build, "", ""),
-    };
     let mut script = far.try_clone().unwrap();
-    write_frame_v1(&mut script, &hello, &[]).unwrap();
+    write_frame_v1(&mut script, &actor_hello_v1(1), &[]).unwrap();
     script.flush().unwrap();
-    let (stream, interrupt) = learner_stream_v1(near);
+    let (stream, interrupt) = learner_stream_v1(near, None);
     let peer = receiver
         .open_session_v1(name, 1, stream, Some(interrupt))
         .unwrap();
@@ -349,15 +411,57 @@ pub(super) fn silent_peer_v1(
     name: &str,
 ) -> Result<Arc<PeerSessionV1>, String> {
     let (near, far) = socket_pair_v1();
-    let (stream, interrupt) = learner_stream_v1(near);
+    let far = Arc::new(far);
+    let (stream, interrupt) = learner_stream_v1(near, Some(Arc::downgrade(&far)));
     let opened = receiver.open_session_v1(name, 1, stream, Some(interrupt));
     drop(far);
     opened
 }
 
+/// A partial HELLO_A with its reader held and a notification for the watchdog's interruption.
+pub(super) struct HeldHelloV1 {
+    pub(super) hold: ReadHoldV1,
+    pub(super) interrupted: mpsc::Receiver<()>,
+    pub(super) opening: std::thread::JoinHandle<Result<Arc<PeerSessionV1>, String>>,
+}
+
+pub(super) fn held_hello_v1(receiver: &Arc<ReceiverV1>) -> HeldHelloV1 {
+    let (near, far) = socket_pair_v1();
+    let far = Arc::new(far);
+    let (mut stream, interrupt) = learner_stream_v1(near, Some(Arc::downgrade(&far)));
+    let hold = ReadHoldV1::attach_v1(&mut stream);
+    let hello = super::pooled_frames_v1::encode_frame_v1(&actor_hello_v1(1), &[]).unwrap();
+    hold.arm_v1(u32::from_le_bytes(hello[4..8].try_into().unwrap()) as usize);
+    (&*far).write_all(&hello[..hello.len() - 1]).unwrap();
+    let (notify, interrupted) = mpsc::channel();
+    let receiver = Arc::clone(receiver);
+    let opening = std::thread::spawn(move || {
+        let interrupt: InterruptV1 = Box::new(move || {
+            interrupt();
+            let _ = notify.send(());
+        });
+        let result = receiver.open_session_v1("held-hello", 1, stream, Some(interrupt));
+        drop(far);
+        result
+    });
+    HeldHelloV1 {
+        hold,
+        interrupted,
+        opening,
+    }
+}
+
 /// Opens a [`LivePeerV1`] named `name` with `workers` lease capacity.
 pub(super) fn live_peer_v1(receiver: &Arc<ReceiverV1>, name: &str, workers: u64) -> LivePeerV1 {
     try_live_peer_v1(receiver, name, workers).unwrap()
+}
+
+pub(super) fn live_peer_with_held_read_v1(
+    receiver: &Arc<ReceiverV1>,
+    name: &str,
+    workers: u64,
+) -> (LivePeerV1, ReadHoldV1) {
+    try_live_peer_with_v1(receiver, name, workers, ReadHoldV1::attach_v1).unwrap()
 }
 
 /// Opens a [`LivePeerV1`], or returns why the receiver did not admit its session.
@@ -366,18 +470,32 @@ pub(super) fn try_live_peer_v1(
     name: &str,
     workers: u64,
 ) -> Result<LivePeerV1, String> {
-    let (near, far) = socket_pair_v1();
+    try_live_peer_with_v1(receiver, name, workers, |_| ()).map(|(peer, ())| peer)
+}
+
+fn actor_hello_v1(workers: u64) -> FrameHeaderV1 {
     let build = own_build_v1().unwrap();
-    let hello = FrameHeaderV1::HelloA {
+    FrameHeaderV1::HelloA {
         build: build.clone(),
         platform: platform_v1(),
         workers,
         admission: admission_v1(&build, "", ""),
-    };
+    }
+}
+
+fn try_live_peer_with_v1<T>(
+    receiver: &Arc<ReceiverV1>,
+    name: &str,
+    workers: u64,
+    configure: impl FnOnce(&mut CarrierStreamV1) -> T,
+) -> Result<(LivePeerV1, T), String> {
+    let (near, far) = socket_pair_v1();
+    let far = Arc::new(far);
     let mut script = far.try_clone().unwrap();
-    write_frame_v1(&mut script, &hello, &[]).unwrap();
+    write_frame_v1(&mut script, &actor_hello_v1(workers), &[]).unwrap();
     script.flush().unwrap();
-    let (stream, interrupt) = learner_stream_v1(near);
+    let (mut stream, interrupt) = learner_stream_v1(near, Some(Arc::downgrade(&far)));
+    let configured = configure(&mut stream);
     let peer = receiver.open_session_v1(name, workers as usize, stream, Some(interrupt))?;
     let writer = Arc::new(Mutex::new(script));
     let behavior = Arc::new(Mutex::new(None));
@@ -386,9 +504,8 @@ pub(super) fn try_live_peer_v1(
     {
         let writer = Arc::clone(&writer);
         let behavior = Arc::clone(&behavior);
-        let mut reader = far;
         std::thread::spawn(move || loop {
-            let Ok(Some(frame)) = super::pooled_frames_v1::read_frame_v1(&mut reader, 0) else {
+            let Ok(Some(frame)) = super::pooled_frames_v1::read_frame_v1(&mut &*far, 0) else {
                 return;
             };
             match frame.header {
@@ -418,13 +535,14 @@ pub(super) fn try_live_peer_v1(
             }
         });
     }
-    Ok(LivePeerV1 {
+    let peer = LivePeerV1 {
         peer,
         writer,
         leases: Mutex::new(leases),
         replies: Mutex::new(replies),
         behavior,
-    })
+    };
+    Ok((peer, configured))
 }
 
 /// A RECORD frame for `key` carrying `canonical`, a slot's canonical bytes at attempt 0 with no

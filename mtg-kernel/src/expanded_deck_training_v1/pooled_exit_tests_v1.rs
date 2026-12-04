@@ -12,7 +12,8 @@ use super::pooled_ingest_v1::{
 use super::pooled_journal_v1::read_journal_v1;
 use super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1};
 use super::pooled_test_support_v1::{
-    live_peer_v1, record_frame_v1, scripted_peer_v1, try_live_peer_v1, LivePeerV1, RigV1,
+    held_hello_v1, live_peer_v1, pooled_test_config_v1, record_frame_v1, scripted_peer_v1,
+    silent_peer_v1, test_receiver_with_v1, try_live_peer_v1, LivePeerV1, RigV1,
 };
 use super::*;
 use std::collections::BTreeSet;
@@ -271,8 +272,8 @@ fn a_wrong_lease_second_body_on_an_answered_id_is_refused_with_no_second_credit(
 /// session's credit and is held in its inline verification while its session closes and a
 /// replacement opens. The closed session still holds its carve and its reader allowance: the
 /// budgets show both sessions' carves, and a third session is refused at the session limit.
-/// When the reader lets go, the old carve returns exactly once, no outcome is sent again, and
-/// no second credit.
+/// When the reader lets go, the old carve returns exactly once, the third session opens,
+/// and no outcome or credit is sent again for the second body.
 #[test]
 fn an_answered_ids_second_body_keeps_its_reservation_across_a_close_and_reopen() {
     let mut rig = RigV1::new_v1(
@@ -314,6 +315,7 @@ fn an_answered_ids_second_body_keeps_its_reservation_across_a_close_and_reopen()
     });
     let (wire_free, decoded_free, held) = rig.receiver.budgets_v1();
     assert_eq!(held, 1);
+    assert!(wire_free >= 2 * carve.0 && decoded_free >= 2 * carve.1);
     rig.receiver.set_hooks_v1(ReceiverHooksV1 {
         hold_inline_verification: true,
         ..ReceiverHooksV1::default()
@@ -371,13 +373,16 @@ fn an_answered_ids_second_body_keeps_its_reservation_across_a_close_and_reopen()
     // The reader lets go: it refuses the wrong-lease body, then exits.
     rig.receiver.set_hooks_v1(ReceiverHooksV1::default());
     eventually_v1("the closed session's last release", || {
-        live.peer.carve_returns_v1() == 1 && live.peer.reader_exited_v1()
+        live.peer.carve_returns_v1() == 1
+            && live.peer.reader_exited_v1()
+            && rig.receiver.budgets_v1() == (wire_free, decoded_free, 1)
     });
     assert_eq!(live.peer.credit_used_v1(), (0, 0));
+    let third = live_peer_v1(&rig.receiver, "b1-third", 1);
     assert_eq!(
         rig.receiver.budgets_v1(),
-        (wire_free, decoded_free, 1),
-        "the old carve returned, once, and the replacement's stays"
+        (wire_free - carve.0, decoded_free - carve.1, 2),
+        "the old allowance is reused by the third session"
     );
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(live.peer.carve_returns_v1(), 1, "exactly once");
@@ -402,7 +407,51 @@ fn an_answered_ids_second_body_keeps_its_reservation_across_a_close_and_reopen()
         .any(|r| r["slot"].as_u64() == Some(a.1) && r["durable"] == true));
     assert!(!rig.receiver.run_stop_v1().stopped_v1(), "no conflict");
     replacement.peer.close_v1(Duration::from_secs(5));
+    third.peer.close_v1(Duration::from_secs(5));
     rig.close_v1();
+}
+
+#[test]
+fn the_hello_reader_keeps_its_allowance_after_the_watchdog_closes_it() {
+    let root = crate::test_temp_dir_v1::TempTestDir::new_v1("pooled-hello-allowance");
+    let (config, _) = pooled_test_config_v1(&root, "hello-allowance");
+    let receiver = test_receiver_with_v1(
+        &config,
+        &root,
+        ReceiverSettingsV1 {
+            max_sessions: 2,
+            deadline_base_ms: 2_000,
+            ..ReceiverSettingsV1::default()
+        },
+        ReceiverHooksV1::default(),
+    );
+    let first = live_peer_v1(&receiver, "hello-first", 1);
+    let (wire_free, decoded_free, held) = receiver.budgets_v1();
+    assert_eq!(held, 1);
+    let wire_credit = receiver.settings.session_wire_credit_bytes;
+    let decoded_credit = receiver.settings.session_decoded_credit_bytes;
+    assert!(wire_free >= 2 * wire_credit && decoded_free >= 2 * decoded_credit);
+
+    let hello = held_hello_v1(&receiver);
+    hello.hold.wait_v1(WAIT_V1);
+    hello.interrupted.recv_timeout(WAIT_V1).unwrap();
+    assert_eq!(
+        receiver.budgets_v1(),
+        (wire_free - wire_credit, decoded_free - decoded_credit, 2)
+    );
+    let refused = silent_peer_v1(&receiver, "hello-third").err().unwrap();
+    assert!(refused.contains("reader allowance"), "{refused}");
+
+    hello.hold.release_v1();
+    assert!(hello.opening.join().unwrap().is_err());
+    assert_eq!(receiver.budgets_v1(), (wire_free, decoded_free, 1));
+    let third = live_peer_v1(&receiver, "hello-third", 1);
+    assert_eq!(
+        receiver.budgets_v1(),
+        (wire_free - wire_credit, decoded_free - decoded_credit, 2)
+    );
+    first.peer.close_v1(Duration::from_secs(5));
+    third.peer.close_v1(Duration::from_secs(5));
 }
 
 /// The reference's bytes for a slot with one tensor index array replaced by `zeros` zeros:

@@ -1,4 +1,4 @@
-//! Pooled collection (E3, design v5 §6-§8; M1b design revision 13 §4): the learner's side of
+//! Pooled collection (E3, design v5 §6-§8; M1b design revision 15 §4): the learner's side of
 //! remote play.
 //!
 //! - **S1 (§4.0).** Any ambiguous transport state closes the session. No frame of it is
@@ -49,6 +49,7 @@ use super::pooled_ingest_v1::{
     SubmissionV1,
 };
 use super::pooled_journal_v1::JournalV1;
+use super::pooled_typed_bound_v1::FIXED_BYTES_V1;
 use super::record_envelope_v1;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -64,8 +65,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The durable path's zstd window bound (§4.3): 1 MiB, above level 1's 512 KiB.
 const DECODE_WINDOW_LOG_V1: u32 = 20;
 
-/// F, the typed bound's factor (revision 14 §4.12): over the 112,080 archived pair-02 records the
-/// largest typed size per decoded byte is 4.73 (the smallest record's), so 8 leaves 69% above it.
+/// F, the typed bound's factor (revision 15 §4.12).
 pub(crate) const TYPED_BOUND_FACTOR_V1: u64 = 8;
 
 /// Ends a session's stream from another thread (§1).
@@ -78,7 +78,7 @@ pub(crate) struct ReceiverSettingsV1 {
     pub(crate) workers: usize,
     pub(crate) wire_budget_bytes: u64,
     pub(crate) decoded_budget_bytes: u64,
-    /// The largest record, which is also each gap reserve and each worker's working set.
+    /// The largest record, also the size of the wire and decoded GRANT reserves.
     pub(crate) record_bound_bytes: u64,
     pub(crate) session_wire_credit_bytes: u64,
     pub(crate) session_decoded_credit_bytes: u64,
@@ -121,6 +121,16 @@ impl Default for ReceiverSettingsV1 {
 }
 
 impl ReceiverSettingsV1 {
+    pub(super) fn check_typed_workspace_v1(&self) -> Result<(), String> {
+        let allowance = self
+            .record_bound_bytes
+            .saturating_mul(self.typed_bound_factor);
+        ensure(
+            allowance >= FIXED_BYTES_V1,
+            "the receiver's typed allowance cannot cover the record opening workspace",
+        )
+    }
+
     fn deadline_v1(&self, bytes: u64) -> Duration {
         Duration::from_millis(self.deadline_base_ms)
             + Duration::from_secs_f64(bytes as f64 / self.min_rate_bytes_per_second.max(1) as f64)
@@ -356,8 +366,7 @@ struct PeerStateV1 {
     /// The session's credits, carved from the budgets at HELLO, with its reader allowance, until
     /// its last release (revision 14 §4.9, B1).
     carved: Option<(u64, u64)>,
-    /// Whether the session's reader has exited, having let go of every body it read. A session
-    /// whose reader never started counts as exited.
+    /// Whether the reader, including the reads during HELLO, has finished and dropped its bytes.
     reader_exited: bool,
     /// How many times the session's carve has returned: once, at its last release.
     carve_returns: u32,
@@ -510,6 +519,7 @@ impl ReceiverV1 {
             settings.workers >= 1,
             "the receiver needs an ordinary worker",
         )?;
+        settings.check_typed_workspace_v1()?;
         let reserve = if hooks.no_gap_reserve {
             0
         } else {
@@ -600,14 +610,13 @@ impl ReceiverV1 {
         stream: CarrierStreamV1,
         interrupt: Option<InterruptV1>,
     ) -> Result<Arc<PeerSessionV1>, String> {
-        let (mut reader, mut writer, guard) = stream.into_parts_v1();
         let carve = (
             self.settings.session_wire_credit_bytes,
             self.settings.session_decoded_credit_bytes,
         );
         {
-            // B1: a reader allowance is held from here until the session's last release, so
-            // sessions that have closed but not yet let go count too.
+            // Reserve the reader allowance and credits atomically, before HELLO's buffers.
+            // A closing session counts until its reader and last charged body have let go.
             let mut state = lock(&self.state);
             if state.sessions_held >= self.settings.max_sessions {
                 return Err(format!(
@@ -628,13 +637,13 @@ impl ReceiverV1 {
             }
             state.sessions_held += 1;
         }
+        let (mut reader, mut writer, guard) = stream.into_parts_v1();
         let peer = Arc::new(PeerSessionV1 {
             name: name.into(),
             id: self.next_session.fetch_add(1, Ordering::Relaxed),
             holder: format!("peer-{name}"),
             state: Mutex::new(PeerStateV1 {
                 carved: Some(carve),
-                reader_exited: true,
                 io: Some(IoV1::Reading(Instant::now() + self.settings.deadline_v1(0))),
                 ..PeerStateV1::default()
             }),
@@ -645,16 +654,16 @@ impl ReceiverV1 {
             guard: Mutex::new(Some(guard)),
         });
         lock(&self.sessions).push(Arc::downgrade(&peer));
-        let hello = FrameHeaderV1::HelloL {
-            lineage: self.lineage.clone(),
-            epoch: self.epoch.clone(),
-            schema: FRAME_SCHEMA_V1.into(),
-            accepted_build: self.build.clone(),
-            credit_bytes: carve.0,
-            decoded_credit_bytes: carve.1,
-            actor_limit_bytes: self.settings.actor_limit_bytes,
-        };
-        let opened = (|| -> Result<usize, String> {
+        let opened = (|| -> Result<(), String> {
+            let hello = FrameHeaderV1::HelloL {
+                lineage: self.lineage.clone(),
+                epoch: self.epoch.clone(),
+                schema: FRAME_SCHEMA_V1.into(),
+                accepted_build: self.build.clone(),
+                credit_bytes: carve.0,
+                decoded_credit_bytes: carve.1,
+                actor_limit_bytes: self.settings.actor_limit_bytes,
+            };
             write_frame_v1(&mut writer, &hello, &[]).map_err(|e| e.to_string())?;
             writer.flush().map_err(err)?;
             let head = read_frame_head_v1(&mut reader, 0)
@@ -681,34 +690,30 @@ impl ReceiverV1 {
             )?;
             let actor_workers = usize::try_from(actor_workers).map_err(err)?;
             ensure(actor_workers >= 1, "an actor with no workers")?;
-            Ok(actor_workers)
-        })();
-        let actor_workers = match opened {
-            Ok(actor_workers) => actor_workers,
-            Err(error) => {
-                self.close_session_v1(&peer, &error);
-                return Err(format!("peer {name}: {error}"));
-            }
-        };
-        {
             let mut state = lock(&peer.state);
             if let Some(end) = &state.end {
-                return Err(format!("peer {name}: {end}"));
+                return Err(end.clone());
             }
             state.io = None;
             state.alive = true;
             state.workers = workers.max(1).min(actor_workers);
             state.actor_workers = actor_workers;
-            state.reader_exited = false;
+            Ok(())
+        })();
+        if let Err(error) = opened {
+            self.close_session_v1(&peer, &error);
+            drop(reader);
+            self.reader_finished_v1(&peer);
+            return Err(format!("peer {name}: {error}"));
         }
         let receiver = Arc::clone(self);
         let reading = Arc::clone(&peer);
         let spawned = std::thread::Builder::new()
             .name(format!("e3-peer-{name}"))
-            .spawn(move || receiver.read_loop_v1(&reading, &mut reader));
+            .spawn(move || receiver.read_loop_v1(&reading, reader));
         if let Err(error) = spawned {
-            lock(&peer.state).reader_exited = true;
             self.close_session_v1(&peer, "its reader did not start");
+            self.reader_finished_v1(&peer);
             return Err(format!("peer {name}: {error}"));
         }
         let receiver = Arc::clone(self);
@@ -783,11 +788,7 @@ impl ReceiverV1 {
         }
     }
 
-    fn read_loop_v1(
-        self: &Arc<Self>,
-        peer: &Arc<PeerSessionV1>,
-        reader: &mut Box<dyn Read + Send>,
-    ) {
+    fn read_loop_v1(self: &Arc<Self>, peer: &Arc<PeerSessionV1>, mut reader: Box<dyn Read + Send>) {
         let end = loop {
             // The next frame may be long in coming; once its first byte arrives, the rest of
             // its header and its body read under deadlines.
@@ -814,8 +815,13 @@ impl ReceiverV1 {
             lock(&peer.state).io = None;
         };
         self.close_session_v1(peer, &end);
-        // The reader has let go of every body it read: it was the last holder of each it judged
-        // inline, and of its partial frame. Its session's last release may be now (B1).
+        drop(reader);
+        self.reader_finished_v1(peer);
+    }
+
+    /// The reader has finished HELLO or the frame loop and released its own buffers. Queued
+    /// bodies charged to this session can still defer its last release (B1).
+    fn reader_finished_v1(&self, peer: &PeerSessionV1) {
         let carve = {
             let mut state = lock(&peer.state);
             state.reader_exited = true;
@@ -2320,8 +2326,8 @@ impl ReceiverV1 {
     /// The sweep (§4.9, §4.10), every 50 ms from the watchdog: a durable slot needs no memory,
     /// so waiting RTSs for one are granted at once and unused grants for one give their
     /// reservations back. An unused grant past its term, or a partial body holding the GRANT
-    /// reserve of a slot that has become durable, closes its session (S1). Then waiting RTSs
-    /// are granted, so one for a gap that moved without a release is granted within a sweep.
+    /// reserve of a slot that has become durable, closes its session (S1). Waiting RTSs are
+    /// granted when capacity is available. A retired reader returns its reserve after its read.
     fn sweep_v1(&self) {
         let durable_pending: Vec<PendingRtsV1> = {
             let mut state = lock(&self.state);

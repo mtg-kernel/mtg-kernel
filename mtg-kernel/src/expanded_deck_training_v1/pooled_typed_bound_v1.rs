@@ -1,4 +1,4 @@
-//! The typed bound (E3 M1b design revision 14 §4.12, B2): a received record's typed parse is
+//! The typed bound (E3 M1b design revision 15 §4.12): a received record's typed parse is
 //! sized before it allocates.
 //!
 //! One pass over a JSON trajectory record, with fixed-size state and no allocation, derives every
@@ -7,14 +7,13 @@
 //! late. A record whose typed size exceeds F times its decoded length is refused before the parse.
 //!
 //! - **The decisions**, a record's bulk, are sized by type: the decisions vector and each
-//!   decision's logits and tensor arrays, as serde builds them. A vector grown by doubling holds
-//!   at most twice its elements (four at least), and the one reallocation in flight at any moment
-//!   adds at most one vector's elements more.
+//!   decision's logits and tensor arrays, as serde builds them. The charge is the sum of their
+//!   capacity bounds and the largest old buffer that can coexist with its replacement.
 //! - **Everything else** (the header members, and any decision member of another shape) is sized
 //!   per token, with charges that cover the header types' largest sequence element, a box payload,
 //!   a map visitor's nodes and an enum's buffered content (`header_types_fit_the_charges`).
 //! - **serde_json's scratch** holds one escaped string, long number or ignored value's frames, and
-//!   an error may quote one token: at most six times the longest token or the nesting depth.
+//!   the error buffer can grow while that scratch is still live. Their charge includes growth.
 
 use super::{err, DecisionRecordV1, ExpandedTrajectoryV1};
 use std::mem::size_of;
@@ -23,23 +22,21 @@ use std::mem::size_of;
 pub(super) const CONTENT_BYTES_V1: u64 = 32;
 /// The largest element of any sequence in a record's header types.
 pub(super) const HEADER_ELEMENT_BYTES_V1: u64 = 64;
-/// Per element of a sequence outside the decisions' shapes: three elements' room (doubling growth
-/// and one reallocation) for a buffered value and for its target.
-pub(super) const GENERIC_ELEMENT_V1: u64 = 3 * (CONTENT_BYTES_V1 + HEADER_ELEMENT_BYTES_V1);
 /// Per object there: a box payload, or a map visitor's first nodes.
 pub(super) const GENERIC_OBJECT_V1: u64 = 2048;
-/// Per object member there: a buffered (key, value) pair with growth, or an entry's share of a
-/// map's nodes.
+/// Per object member there: four slots for a buffered (key, value) pair cover its initial capacity
+/// and later growth, or an entry's share of a map's nodes.
 pub(super) const GENERIC_MEMBER_V1: u64 = 256;
 /// Per string byte there: the value, and up to two copies a map visitor keeps of a key.
 pub(super) const GENERIC_STRING_FACTOR_V1: u64 = 3;
-/// Fixed: the zstd context that opens a sealed record (at most half of it, pinned by
-/// `header_types_fit_the_charges`), and the parse's small allocations.
+/// Reserved before opening: the zstd context (at most half, pinned by
+/// `header_types_fit_the_charges`) and small allocations during opening and parsing.
 pub(super) const FIXED_BYTES_V1: u64 = 256 << 10;
 /// serde_json's scratch per byte of the longest token or nesting: its growth room for an
-/// escaped string, a long number or an ignored value's frames, and an error quoting a token
-/// (escaped for display, up to three bytes per byte).
-pub(super) const SCRATCH_FACTOR_V1: u64 = 6;
+/// escaped string, a long number or an ignored value's frames, plus the growth room for an
+/// error quoting one token (escaped for display, up to three bytes per byte). Each buffer
+/// charges up to three times its length for the old and new allocations.
+pub(super) const SCRATCH_FACTOR_V1: u64 = 3 + 3 * 3;
 /// serde_json's recursion limit. A container this deep is refused by every typed path, so one can
 /// only sit inside an ignored value, which allocates nothing but scratch.
 const TYPED_DEPTH_V1: usize = 128;
@@ -73,7 +70,7 @@ const DECISIONS_POSITION_V1: u64 = 9;
 pub(super) struct TypedScanV1 {
     /// The record's typed size: the bound on its parse's live heap.
     pub(super) typed_bytes: u64,
-    /// The decisions' share of it (vectors and the sampler identities), for the tests.
+    /// The decisions' peak share (vectors, the largest overlapping buffer and sampler identities).
     pub(super) decisions_bytes: u64,
     /// The longest string or number token, in bytes.
     pub(super) longest_token: u64,
@@ -121,14 +118,18 @@ const EMPTY_FRAME_V1: FrameV1 = FrameV1 {
     member: ShapeV1::Generic,
 };
 
-/// A vector of `count` elements of `element` bytes built by doubling: its capacity is at most
-/// twice its elements, four at least. Returns that and its one-reallocation term.
+/// Bounds a Vec built by serde from `count` elements. A size hint can allocate up to `count`
+/// slots. When a push grows the vector, the old allocation has at most `count - 1` slots and
+/// the replacement has at most twice `count`, with four slots for a first allocation. Returns
+/// capacity bytes and the separate old allocation that can still be live during a move.
 fn vector_bytes_v1(count: u64, element: u64) -> (u64, u64) {
     if count == 0 {
         return (0, 0);
     }
-    let room = count.max(4).saturating_mul(element);
-    (room.saturating_mul(2), room)
+    (
+        count.saturating_mul(2).max(4).saturating_mul(element),
+        (count - 1).saturating_mul(element),
+    )
 }
 
 fn member_shape_v1(object: ShapeV1, key: &[u8]) -> ShapeV1 {
@@ -169,7 +170,8 @@ struct ScanV1 {
     depth: usize,
     total: u64,
     decisions: u64,
-    transient: u64,
+    /// An allocation is synchronous: at most one typed vector's old buffer overlaps at once.
+    largest_decision_move: u64,
     longest: u64,
     deepest: u64,
 }
@@ -212,6 +214,12 @@ impl ScanV1 {
         }
     }
 
+    fn charge_decision_vector_v1(&mut self, count: u64, element: u64) {
+        let (capacity, old) = vector_bytes_v1(count, element);
+        self.charge_v1(capacity, true);
+        self.largest_decision_move = self.largest_decision_move.max(old);
+    }
+
     fn open_v1(&mut self, array: bool) {
         let value = self.value_v1();
         self.depth += 1;
@@ -235,19 +243,15 @@ impl ScanV1 {
         if self.depth <= TYPED_DEPTH_V1 {
             let frame = self.stack[self.depth - 1];
             match (frame.shape, frame.array) {
-                (ShapeV1::Decisions, true) => {
-                    let (bytes, transient) =
-                        vector_bytes_v1(frame.count, size_of::<DecisionRecordV1>() as u64);
-                    self.charge_v1(bytes, true);
-                    self.transient = self.transient.max(transient);
-                }
+                (ShapeV1::Decisions, true) => self
+                    .charge_decision_vector_v1(frame.count, size_of::<DecisionRecordV1>() as u64),
                 (ShapeV1::Numbers(element), true) => {
-                    let (bytes, transient) = vector_bytes_v1(frame.count, element);
-                    self.charge_v1(bytes, true);
-                    self.transient = self.transient.max(transient);
+                    self.charge_decision_vector_v1(frame.count, element)
                 }
                 (ShapeV1::Generic, true) => {
-                    self.charge_v1(frame.count.saturating_mul(GENERIC_ELEMENT_V1), false)
+                    let (capacity, old) =
+                        vector_bytes_v1(frame.count, CONTENT_BYTES_V1 + HEADER_ELEMENT_BYTES_V1);
+                    self.charge_v1(capacity.saturating_add(old), false);
                 }
                 (ShapeV1::Generic, false) => self.charge_v1(
                     GENERIC_OBJECT_V1.saturating_add(frame.count.saturating_mul(GENERIC_MEMBER_V1)),
@@ -311,7 +315,7 @@ pub(super) fn scan_json_v1(bytes: &[u8]) -> TypedScanV1 {
         depth: 0,
         total: 0,
         decisions: 0,
-        transient: 0,
+        largest_decision_move: 0,
         longest: 0,
         deepest: 0,
     };
@@ -376,14 +380,15 @@ pub(super) fn scan_json_v1(bytes: &[u8]) -> TypedScanV1 {
     while scan.depth > 0 {
         scan.close_v1();
     }
-    let scratch = SCRATCH_FACTOR_V1 * (scan.longest.max(scan.deepest) + 64);
+    let scratch =
+        SCRATCH_FACTOR_V1.saturating_mul(scan.longest.max(scan.deepest).saturating_add(64));
     TypedScanV1 {
         typed_bytes: scan
             .total
-            .saturating_add(scan.transient)
+            .saturating_add(scan.largest_decision_move)
             .saturating_add(scratch)
             .saturating_add(FIXED_BYTES_V1),
-        decisions_bytes: scan.decisions,
+        decisions_bytes: scan.decisions.saturating_add(scan.largest_decision_move),
         longest_token: scan.longest,
         depth: scan.deepest,
     }
@@ -406,8 +411,19 @@ pub(super) fn decode_within_bound_v1(
     cap: u64,
     factor: u64,
 ) -> Result<ExpandedTrajectoryV1, String> {
+    super::ensure(
+        decoded_length <= cap,
+        "the decoded length exceeds the record bound",
+    )?;
     let sealed = super::record_envelope_v1::is_sealed_v1(canonical);
-    let record = super::record_envelope_v1::open_v1(canonical, cap)?;
+    let opened = if sealed { decoded_length } else { 0 };
+    // Reserve the fixed workspace and any output Vec before the zstd context can allocate.
+    check_typed_size_v1(
+        FIXED_BYTES_V1.saturating_add(opened),
+        decoded_length,
+        factor,
+    )?;
+    let record = super::record_envelope_v1::open_v1(canonical, decoded_length)?;
     super::ensure(
         !super::trajectory_container_v1::is_container_v1(&record),
         "the pooled backend decodes JSON records only",
@@ -416,7 +432,11 @@ pub(super) fn decode_within_bound_v1(
         record.len() as u64 == decoded_length,
         "the decoded length differs from the record's",
     )?;
-    let typed = typed_size_v1(&record, sealed);
+    check_typed_size_v1(typed_size_v1(&record, sealed), decoded_length, factor)?;
+    serde_json::from_slice(&record).map_err(err)
+}
+
+fn check_typed_size_v1(typed: u64, decoded_length: u64, factor: u64) -> Result<(), String> {
     let limit = factor.saturating_mul(decoded_length);
     if typed > limit {
         return Err(format!(
@@ -424,7 +444,7 @@ pub(super) fn decode_within_bound_v1(
              its decoded length of {decoded_length} bytes"
         ));
     }
-    serde_json::from_slice(&record).map_err(err)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -534,7 +554,7 @@ mod tests {
         let _ = TensorBitsV1::empty_v1();
     }
 
-    /// The header types' sizes fit the per-token charges (design revision 14 §4.12's table):
+    /// The header types' sizes fit the per-token charges (design revision 15 §4.12's table):
     /// every sequence element, every box payload, the origin visitor's four maps' first nodes and
     /// serde's buffered value.
     #[test]
@@ -607,7 +627,7 @@ mod tests {
             "the zstd context ({fresh} then {used} bytes) exceeds half the fixed charge"
         );
         // A buffered (key, value) pair, with its vector's growth room.
-        const _: () = assert!(3 * 2 * CONTENT_BYTES_V1 <= GENERIC_MEMBER_V1);
+        const _: () = assert!(4 * 2 * CONTENT_BYTES_V1 <= GENERIC_MEMBER_V1);
     }
 
     /// A real record's decisions heap is within the scan's decisions share, and the whole parse
@@ -673,6 +693,88 @@ mod tests {
         let scan = scan_json_v1(deep.as_bytes());
         assert_eq!(scan.depth, 10_001);
         assert!(scan.typed_bytes >= SCRATCH_FACTOR_V1 * 10_001);
+    }
+
+    #[test]
+    fn the_scan_charges_the_moving_decisions_vector_with_scratch_live() {
+        let mut trajectory = fixture_v1();
+        let mut decision = trajectory.decisions[0].clone();
+        decision.tensor = TensorBitsV1::empty_v1();
+        decision.logits.clear();
+        decision.sampler_identity = None;
+        trajectory.decisions = vec![decision; 9];
+        trajectory.decisions[0].sampler_identity = Some(format!("{}\u{1}", "a".repeat(2048)));
+        let json = serde_json::to_vec(&trajectory).unwrap();
+        let parsed: ExpandedTrajectoryV1 = serde_json::from_slice(&json).unwrap();
+        assert_eq!(parsed.decisions.capacity(), 16);
+        let moving_peak = decisions_heap_v1(&parsed) + (8 * size_of::<DecisionRecordV1>()) as u64;
+
+        let mut late_error = serde_json::to_value(&trajectory).unwrap();
+        late_error["terminal"] = Value::Null;
+        let late_error = serde_json::to_vec(&late_error).unwrap();
+        assert!(serde_json::from_slice::<ExpandedTrajectoryV1>(&late_error)
+            .unwrap_err()
+            .to_string()
+            .contains("null"));
+
+        for bytes in [&json, &late_error] {
+            let scan = scan_json_v1(bytes);
+            assert!(
+                scan.decisions_bytes >= moving_peak,
+                "decisions charge {} below the moving allocation peak {moving_peak}",
+                scan.decisions_bytes
+            );
+            assert!(
+                scan.typed_bytes
+                    >= moving_peak + SCRATCH_FACTOR_V1 * scan.longest_token + FIXED_BYTES_V1
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_sequence_charges_its_first_allocation() {
+        let empty = scan_json_v1(br#"{"episode":{"registered":[]}}"#);
+        let singleton = scan_json_v1(br#"{"episode":{"registered":[0]}}"#);
+        assert_eq!(
+            singleton.typed_bytes - empty.typed_bytes,
+            4 * (CONTENT_BYTES_V1 + HEADER_ELEMENT_BYTES_V1)
+        );
+    }
+
+    #[test]
+    fn an_insufficient_workspace_refuses_before_opening_the_envelope() {
+        let malformed_sealed = [0x28, 0xb5, 0x2f, 0xfd];
+        let error = decode_within_bound_v1(&malformed_sealed, 1024, 1 << 20, 8).unwrap_err();
+        assert!(error.contains("above its typed bound"), "{error}");
+    }
+
+    #[test]
+    fn receiver_startup_requires_room_for_the_fixed_workspace() {
+        use super::super::pooled_receiver_v1::{ReceiverHooksV1, ReceiverSettingsV1, ReceiverV1};
+        use super::super::pooled_test_support_v1::pooled_test_config_v1;
+        use std::sync::Arc;
+
+        let root = crate::test_temp_dir_v1::TempTestDir::new_v1("pooled-opening-workspace");
+        let (config, _) = pooled_test_config_v1(&root, "opening-workspace");
+        let factor = 8;
+        let open = |record_bound_bytes| {
+            ReceiverV1::new_v1(
+                ReceiverSettingsV1 {
+                    record_bound_bytes,
+                    typed_bound_factor: factor,
+                    ..ReceiverSettingsV1::default()
+                },
+                config.lineage.clone(),
+                Arc::clone(&config.journal),
+                root.join("commands"),
+                config.lease_term,
+                ReceiverHooksV1::default(),
+            )
+        };
+        let minimum = FIXED_BYTES_V1.div_ceil(factor);
+        let error = open(minimum - 1).err().expect("refuse before startup");
+        assert!(error.contains("opening workspace"), "{error}");
+        assert!(open(minimum).is_ok());
     }
 
     /// F's survey (revision 14 §4.12): archived records streamed in M1-0's member format
