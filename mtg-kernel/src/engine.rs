@@ -19502,9 +19502,22 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
         pending_discard.resume,
         DiscardResume::FinishActivation { .. }
     );
-    commit_discarded_cards_inner(state, &chosen, record_effect_discard);
+    let discard = |state: &mut GameState| {
+        commit_discarded_cards_inner(state, &chosen, record_effect_discard);
+    };
+    let discard_crossed = match pending_discard.resume {
+        DiscardResume::FinishActivation { source, .. }
+        | DiscardResume::FinishSpellResolution { source, .. } => {
+            step_bound_v1::with_processing_source_v1(state, source, discard);
+            stop_crossed_at_v1(state, source)
+        }
+        _ => {
+            discard(state);
+            step_bound_v1::crossed_v1(state).is_err()
+        }
+    };
     // The discard may be the crossing: nothing resumes after it.
-    if crate::step_bound_v1::crossed_v1(state).is_err() {
+    if discard_crossed {
         return;
     }
     if let Some(input) = kaito_discard {
@@ -19634,7 +19647,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             // 111.8/704.5d: paying `SacrificeSelf` here (a token's own
             // ability, e.g. the Blood Token's) can put a token into the
             // graveyard before the stack item is installed.
-            trigger::sba_fixed_point(state);
+            step_bound_v1::with_processing_source_v1(state, p.source, trigger::sba_fixed_point);
             if stop_crossed_at_v1(state, p.source) || state.engine.halted.is_some() {
                 return;
             }
@@ -19650,8 +19663,11 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             // "move to post-resolution zone" step `resolve_top_of_stack`
             // deferred until the resolution-effect discard it triggered
             // (Faithless Looting) actually landed.
-            event::propose_and_commit(state, ProposedEvent::zone_change(source, to_zone));
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
+            let departure = step_bound_v1::with_processing_source_v1(state, source, |state| {
+                event::try_propose_and_commit(state, ProposedEvent::zone_change(source, to_zone))
+            });
+            if let Err(crossed) = departure {
+                crossed.settle_at(state, source);
                 return;
             }
             collect_and_queue_triggers(state);
