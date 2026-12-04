@@ -38650,14 +38650,14 @@ fn finalize_owned_cast(
     // 601.2i/603.3: casting is complete the instant costs are paid --
     // triggered abilities that saw it happen (Guttersnipe) go on the stack
     // *before* anyone gets priority again, same as `play_land`'s land-drop
-    // trigger check.
+    // trigger check. A crossing in that checkpoint grants no priority.
     collect_and_queue_triggers(state);
     if cast_method == CastMethodV4::Madness {
         // This cast completes the resolving Madness offer, rather than an
         // action taken with priority. Match the declined/aborted offer's
         // resolution boundary before placing any cast-generated triggers.
         reset_priority(state);
-    } else {
+    } else if !crate::step_bound_v1::work_exceeded_v1(state) {
         state.engine.priority_passes = [false, false];
         state.priority_player = pending.controller;
     }

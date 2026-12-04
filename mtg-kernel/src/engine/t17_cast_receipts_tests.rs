@@ -122,3 +122,69 @@ fn assert_cast_receipt_boundary(
     );
     crossed
 }
+
+/// The cast's own trigger checkpoint charges its first SBA sweep, the
+/// cast's last charge. When that sweep crosses, the cast grants no
+/// priority: the other player's pass stays as it was.
+#[test]
+fn crossed_cast_trigger_checkpoint_grants_no_priority() {
+    use crate::step_bound_v1::{receipt_tests_v1::start_at, steps_since_decision_v1};
+    let bound = crate::step_bound_v1::STEP_BOUND_V1;
+    let mut state = world();
+    let bolt = put(&mut state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
+    state.players[1].mana_pool[ManaColor::R.pool_index()] = 1;
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass {
+            player: PlayerId::P0,
+            ..
+        }
+    ));
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass {
+            player: PlayerId::P1,
+            ..
+        }
+    ));
+    let passes = state.engine.priority_passes;
+    assert_ne!(passes, [false, false]);
+    begin_cast(&mut state, PlayerId::P1, bolt);
+    apply_choose_target(&mut state, Target::Player(PlayerId::P0)).unwrap();
+
+    let mut pilot = state.clone();
+    start_at(&mut pilot, 0);
+    finalize_cast(&mut pilot, Vec::new()).unwrap();
+    let cost = steps_since_decision_v1(&pilot);
+    assert!((1..=128).contains(&cost), "cast cost: {cost}");
+    let receipts = |state: &GameState| {
+        let history = &state.engine.event_history;
+        history
+            .range_v2(..history.len())
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // With the sweep at 65,536 the cast completes and grants priority.
+    let mut fit = state.clone();
+    start_at(&mut fit, bound - cost);
+    finalize_cast(&mut fit, Vec::new()).unwrap();
+    assert_eq!(steps_since_decision_v1(&fit), bound);
+    assert_eq!(receipts(&fit), receipts(&pilot));
+    assert_eq!(fit.engine.priority_passes, [false, false]);
+    assert_eq!(fit.priority_player, PlayerId::P1);
+
+    // At 65,537 the sweep crosses after every receipt of the cast.
+    let mut crossed = state.clone();
+    start_at(&mut crossed, bound + 1 - cost);
+    finalize_cast(&mut crossed, Vec::new()).unwrap();
+    assert_eq!(steps_since_decision_v1(&crossed), bound + 1);
+    assert_eq!(receipts(&crossed), receipts(&fit));
+    assert_eq!(crossed.stack, fit.stack);
+    assert_eq!(crossed.stack.last().unwrap().source, bolt);
+    assert_eq!(crossed.engine.pending_triggers, fit.engine.pending_triggers);
+    assert_eq!(crossed.engine.priority_passes, passes);
+    assert_eq!(crossed.priority_player, PlayerId::P1);
+}
