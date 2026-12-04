@@ -898,9 +898,9 @@ fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
     let lists = [
         [
             "Wrenn and Six",
-            "Highway Robbery",
             "Mountain",
             "Plains",
+            "Highway Robbery",
             "Forest",
             "Swamp",
         ]
@@ -908,11 +908,13 @@ fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
         .to_vec(),
         [id("Relic of Progenitus"), id("Island"), id("Island")].to_vec(),
     ];
-    let mut state = copy_game(&lists, &[p0, p1, p0, p0, p0]);
+    let mut state = copy_game(&lists, &[p0, p1, p0, p0]);
     let wrenn = hand_card(&state, p0, id("Wrenn and Six"));
-    let robbery = hand_card(&state, p0, id("Highway Robbery"));
     let land = hand_card(&state, p0, id("Mountain"));
     let relic = hand_card(&state, p1, id("Relic of Progenitus"));
+    // Highway Robbery goes to the graveyard without passing through a hand.
+    let robbery = state.players[0].library[0];
+    assert_eq!(state.objects.get(robbery).card_def, id("Highway Robbery"));
     propose_and_commit(
         &mut state,
         ProposedEvent::zone_change(robbery, Zone::Graveyard),
