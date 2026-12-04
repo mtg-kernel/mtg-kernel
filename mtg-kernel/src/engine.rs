@@ -51920,6 +51920,10 @@ mod t17_r12_validation_tests;
 #[path = "engine/t17_r12_shim_tests.rs"]
 mod t17_r12_shim_tests;
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/t17_r13_preview_tests.rs"]
+mod t17_r13_preview_tests;
+
 #[cfg(all(
     test,
     feature = "limited-fdn-fixtures",

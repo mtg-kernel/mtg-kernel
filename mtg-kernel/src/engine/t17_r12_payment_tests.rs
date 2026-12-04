@@ -463,14 +463,27 @@ fn to_compound_decision(state: &mut GameState, spell: ObjectId) -> Decision {
     panic!("the cast reached no compound payment decision");
 }
 
+/// The steps `work` charges on a carried meter from zero: a direct call of
+/// one preview on a copy of `state`, which pins a call's exact count.
+fn preview_steps(state: &GameState, work: impl FnOnce(&GameState, &PreviewMeterV1)) -> u64 {
+    let mut copy = state.clone();
+    start_at(&mut copy, 0);
+    let meter = PreviewMeterV1::carried(&copy);
+    work(&copy, &meter);
+    assert!(!meter.crossed());
+    meter.carry_to(&mut copy);
+    steps_since_decision_v1(&copy)
+}
+
 /// Sweeps every crossing inside a call whose charges are the previews' (the
-/// pilot appends nothing to the live history). At an exact fit the call
-/// returns what the pilot returned; at each crossing it stops at the spell
-/// with step 65,537, the pending cast unchanged and nothing charged or
-/// written after the crossing.
+/// pilot appends nothing to the live history). The call charges exactly
+/// `previews` steps. At an exact fit it returns what the pilot returned; at
+/// each crossing it stops at the spell with step 65,537, the pending cast
+/// unchanged and nothing charged or written after the crossing.
 fn preview_window<T: PartialEq + std::fmt::Debug>(
     state: &GameState,
     spell: ObjectId,
+    previews: u64,
     run: impl Fn(&mut GameState) -> T,
     stopped: impl Fn(&T) -> bool,
 ) {
@@ -481,6 +494,7 @@ fn preview_window<T: PartialEq + std::fmt::Debug>(
     let cost = steps_since_decision_v1(&pilot);
     // Before a0f6c0ea4 the previews' charges were discarded here.
     assert!(cost >= 1, "the previews carry their charges");
+    assert_eq!(cost, previews, "the call charges exactly its previews");
     assert_eq!(pilot.engine.event_history.len(), history);
     assert_eq!(pilot.engine.halted, None);
 
@@ -519,22 +533,36 @@ fn preview_window<T: PartialEq + std::fmt::Debug>(
 #[test]
 fn compound_cost_previews_carry_their_steps_and_stop_at_the_spell() {
     let (mut state, fireblast) = fireblast_retrace();
+    let def = &card_def::CARD_DEFS[state.objects.get(fireblast).card_def as usize];
     let halted = Some(bound_halt(fireblast));
     let mut order_offered = false;
     if let Decision::ChooseEffectOption { option_count, .. } =
         to_compound_decision(&mut state, fireblast)
     {
         assert_eq!(option_count, 2);
-        let pending = state.engine.pending_cast.as_ref().unwrap();
+        let pending = state.engine.pending_cast.clone().unwrap();
         assert_eq!(pending.cast_mode, Some(CastMode::Alternative));
         assert_eq!(pending.graveyard_cost_first_v1, None);
-        // The driver's order decision, then the order answer.
-        preview_window(&state, fireblast, drain_pending_cast_or_decide, |result| {
-            *result == halted
+        // Each order's quote: both pay, so both are offered.
+        let costs = compound_cast_cost_v1::Costs::pending(&state, &pending, def).unwrap();
+        let orders = preview_steps(&state, |state, meter| {
+            for first in [false, true] {
+                assert!(costs.can_finish(state, &pending, first, &[], meter));
+            }
         });
+        // With no order yet the validation previews nothing; the decision
+        // and the answer each quote both orders.
         preview_window(
             &state,
             fireblast,
+            orders,
+            drain_pending_cast_or_decide,
+            |result| *result == halted,
+        );
+        preview_window(
+            &state,
+            fireblast,
+            orders,
             |s| step(s, Action::ChooseEffectOption(0)),
             Result::is_ok,
         );
@@ -546,14 +574,44 @@ fn compound_cost_previews_carry_their_steps_and_stop_at_the_spell() {
     else {
         panic!("expected Fireblast's first cost target");
     };
-    let pick = candidates[0];
-    // The driver's cost-target decision, then the cost-target answer.
-    preview_window(&state, fireblast, drain_pending_cast_or_decide, |result| {
-        *result == halted
+    let pending = state.engine.pending_cast.clone().unwrap();
+    let first = pending.graveyard_cost_first_v1.expect("the order is set");
+    let costs = compound_cast_cost_v1::Costs::pending(&state, &pending, def).unwrap();
+    // The exact quote: the decision offers what the payment preview offers.
+    let validation = preview_steps(&state, |state, meter| {
+        assert_eq!(
+            validate_pending_cast_metered(state, &pending, meter),
+            Ok(())
+        );
     });
+    let next = preview_steps(&state, |state, meter| {
+        let Decision::ChooseCostTargets {
+            candidates: quoted, ..
+        } = costs.next(state, &pending, first, meter)
+        else {
+            panic!("the preview's cost-target decision");
+        };
+        assert_eq!(quoted, candidates);
+    });
+    let pick = candidates[0];
+    let answer = preview_steps(&state, |state, meter| {
+        assert!(costs.can_finish(state, &pending, first, &[pick], meter));
+    });
+    assert!(validation >= 1 && next >= 1 && answer >= 1);
+    // The driver's cost-target decision (the validation, then the next
+    // group's preview), then the answer (the stage gate's validation, its own
+    // validation and the pick's check).
     preview_window(
         &state,
         fireblast,
+        validation + next,
+        drain_pending_cast_or_decide,
+        |result| *result == halted,
+    );
+    preview_window(
+        &state,
+        fireblast,
+        validation + validation + answer,
         |s| step(s, Action::ChooseCostTarget(pick)),
         Result::is_ok,
     );
