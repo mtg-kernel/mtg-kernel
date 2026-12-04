@@ -9,7 +9,7 @@
 
 use crate::card_def::TargetSpec;
 use crate::engine::Decision;
-use crate::ids::ObjectId;
+use crate::ids::{ObjectId, PlayerId};
 use crate::rl::{CardStableRefV1, StackItemKindV2, TargetRefV1};
 use crate::state::GameState;
 use crate::state::Target;
@@ -145,8 +145,9 @@ pub(crate) fn stack_target_record_index_v1(
 
 /// Whether the decision-local library's search tie rule applies (design v8
 /// B20): inside the V9 scope, on a decision only FlatV9 admits that can carry
-/// a search, one with a life-payment Ward or a stack-item target.
-pub(crate) fn search_tie_rule_active_v1(state: &GameState) -> bool {
+/// a search, with a life-payment Ward, a stack-item target or a departed
+/// hideaway link that R1 drops.
+pub(crate) fn search_tie_rule_active_v1(state: &GameState, actor: PlayerId, cube: bool) -> bool {
     super::in_v9_scope_v1()
         && !super::rule_h_v1::search_tie_disabled_v1()
         && (super::additions_v1::life_ward_present_v1(state)
@@ -154,5 +155,6 @@ pub(crate) fn search_tie_rule_active_v1(state: &GameState) -> bool {
                 item.targets
                     .iter()
                     .any(|target| matches!(target, Target::StackItem(_)))
-            }))
+            })
+            || super::hideaway_v1::search_tie_v1(state, actor, cube))
 }

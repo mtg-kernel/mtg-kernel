@@ -799,7 +799,8 @@ class _AdmissionV12:
     """Ruling B-F: the first pending trigger's own target menu."""
     search_tie: bool = False
     """B20's search tie rule: a life-payment Ward or a stack-item target on
-    the stack (``stack_targets_v1.rs`` ``search_tie_rule_active_v1``)."""
+    the stack, or a decision-local library with a departed hideaway link
+    that R1 drops (``stack_targets_v1.rs`` ``search_tie_rule_active_v1``)."""
     inherited_rewrite: bool = False
     """(g) C/R addendum v3 B43 gave the inherited copy target its live
     controller on the raw observation."""
@@ -1870,7 +1871,12 @@ def _admission(raw: dict[str, Any], extension: dict[str, Any], actions: list[dic
         _validate_copy_entry_shape(copy_entry)
     stack_targets = bool(_stack_targets(raw)) or (
         isinstance(actions, list) and any(_is_stack_target_row(action) for action in actions))
-    search_tie = bool(_stack_targets(raw)) or extension.get("ward_life_payments") is not None
+    search_tie = (
+        bool(_stack_targets(raw))
+        or extension.get("ward_life_payments") is not None
+        or (bool(extension.get("departed_hideaway_links"))
+            and raw["extensions"].get("decision_local_library") is not None)
+    )
     return _AdmissionV12(marker=marker, copy_entry=copy_entry, legend=legend, legend_current=current or 0, stack_targets=stack_targets,
                          trigger_targets=legend is None and _first_trigger_target_menu(raw, actions),
                          search_tie=search_tie)

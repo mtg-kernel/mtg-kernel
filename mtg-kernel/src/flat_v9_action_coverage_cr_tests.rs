@@ -2886,6 +2886,206 @@ fn flat_v9_cr_p_scarlett_knowledge_outlives_the_permission() {
     }
 }
 
+/// R1 with a decision-local library: after Boseiju destroys the Isle, the
+/// actor cracks Polluted Delta. Of the two eligible Islands, the second
+/// added to the library is already known to the actor.
+fn shelldock_fetch_tie_v1(actor: PlayerId) -> (RunV1, [ObjectId; 2]) {
+    let mut state = shelldock_v1(actor, IsleEndV1::Destroyed).state().clone();
+    let delta = put(&mut state, actor, "Polluted Delta", Zone::Battlefield);
+    let unknown = put(&mut state, actor, "Island", Zone::Library);
+    let known = put(&mut state, actor, "Island", Zone::Library);
+    let position = state.players[actor.index()]
+        .library
+        .iter()
+        .position(|&card| card == known)
+        .unwrap();
+    state.reveal_library_position(actor, actor, position);
+    let mut run = RunV1::cube(label_v1("cr-r1-shelldock-fetch-tie", actor), actor, state);
+    run.pass_until("the Delta's activation", |menu| {
+        menu.iter().any(activate_v1(delta, None))
+    });
+    run.take("crack Polluted Delta", activate_v1(delta, None));
+    run.pass_until("the Delta's search", |menu| {
+        menu.iter().any(object_target_v1(unknown))
+    });
+    run.visit();
+    (run, [known, unknown])
+}
+
+/// The known Island leads the projected library, legal targets and
+/// executable menu. B21 detects an arena-id tie break even when both
+/// copies have the same card identity.
+#[test]
+fn flat_v9_cr_r1_departed_hideaway_search_tie() {
+    use crate::flat_policy_v6::rule_h_v1::switches::NO_SEARCH_TIE;
+    for actor in SEATS {
+        let (run, expected_order) = shelldock_fetch_tie_v1(actor);
+        assert_cr_admitted_v1(std::slice::from_ref(&run));
+        let visit = run.visits.last().unwrap();
+        assert_eq!(visit.seat, "actor", "{}", run.text());
+        assert_eq!(
+            visit.predecessor,
+            OutcomeV1::Refuses(FlatDecisionErrorV2::InvalidReference),
+            "{}",
+            run.text()
+        );
+        assert_eq!(hideaway_links_v1(visit), 1, "{}", run.text());
+        let observation = &visit.export.as_ref().unwrap()["observation"];
+        let library: Vec<u64> = observation["extensions"]["decision_local_library"]["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|card| card["stable"]["arena_id"].as_u64().unwrap())
+            .collect();
+        let choice = &observation["projection"]["engine_context"]["pending_effect"]["choice"];
+        let legal: Vec<u64> = choice["legal_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|target| target["object"]["arena_id"].as_u64().unwrap())
+            .collect();
+        let menu: Vec<u64> = run
+            .menu()
+            .iter()
+            .filter_map(|row| match row {
+                ActionSemanticV1::ChooseEffectTarget {
+                    target: TargetRefV1::Object { object },
+                    ..
+                } => Some(u64::from(object.arena_id)),
+                _ => None,
+            })
+            .collect();
+        let expected_order = expected_order.map(|id| u64::from(id.0));
+        assert_eq!(library, expected_order, "the known Island comes first");
+        assert_eq!(legal, expected_order, "{}", run.text());
+        assert_eq!(menu, expected_order, "{}", run.text());
+
+        let digest = |seed| {
+            let (objects, stack_items) = renumbering_v1(run.state(), seed);
+            imported_digest_v1(&relabeled_session_v1(&run.session, &objects, &stack_items))
+                .unwrap_or_else(|error| panic!("{} seed {seed}: {error}", run.label))
+        };
+        let base = digest(0);
+        for seed in 1..=32 {
+            assert_eq!(digest(seed), base, "{} seed {seed}", run.label);
+        }
+        NO_SEARCH_TIE.with(|switch| {
+            let previous = switch.replace(true);
+            let disabled = digest(0);
+            let detected = (1..=32).any(|seed| digest(seed) != disabled);
+            switch.set(previous);
+            assert!(detected, "B21 detects the disabled search tie rule");
+        });
+    }
+}
+
+/// Test-built control: after the Isle departs, it is shuffled into the
+/// library. A waiting hideaway trigger carries the same frozen source as
+/// the exile link. Guide of Souls gives the actor a second trigger, so
+/// neither has reached the stack yet.
+fn shelldock_waiting_trigger_v1(actor: PlayerId) -> RunV1 {
+    let mut state = shelldock_v1(actor, IsleEndV1::Destroyed).state().clone();
+    let contract = state
+        .exile
+        .iter()
+        .find_map(|&id| state.objects.get(id).v4.face_down_v1?.hidden_by_source)
+        .expect("the hideaway link carries its departed source");
+    propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(contract.source, Zone::Library),
+    );
+    state.shuffle_library(actor).unwrap();
+    let guide = put(&mut state, actor, "Guide of Souls", Zone::Battlefield);
+    let mystic = put(&mut state, actor, "Elvish Mystic", Zone::Hand);
+    state.engine.event_log.clear();
+    propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(mystic, Zone::Battlefield),
+    );
+    let triggers = crate::trigger::collect_and_process(&mut state);
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(triggers[0].source, guide);
+    assert_eq!(triggers[0].controller, actor);
+    state
+        .engine
+        .pending_triggers
+        .push(crate::trigger::PendingTrigger {
+            controller: actor,
+            source: contract.source,
+            effect: crate::eternal_cube_c2b_v1::shelldock_hideaway(),
+            is_madness_offer: false,
+            kicked: false,
+            target_spec: crate::card_def::TargetSpec::None,
+            targets: Vec::new(),
+            target_contracts: Vec::new(),
+            placement_ordered: false,
+            source_contract: Some(contract),
+            granted_by: None,
+            optional_additional_cost_paid: None,
+            paid_cost_refs: Vec::new(),
+        });
+    state.engine.pending_triggers.extend(triggers);
+    state.engine.event_log.clear();
+    let mut run = RunV1::cube(
+        label_v1("cr-r1-shelldock-waiting-trigger", actor),
+        actor,
+        state,
+    );
+    assert!(run.state().stack.is_empty());
+    assert_eq!(run.state().engine.pending_triggers.len(), 2);
+    assert!(crate::trigger::pending_trigger_frozen_source_v4(
+        run.state(),
+        &run.state().engine.pending_triggers[0],
+    ));
+    run.expect("order the two waiting triggers", |menu| {
+        menu.len() == 2
+            && menu
+                .iter()
+                .all(|row| matches!(row, ActionSemanticV1::OrderTriggers { .. }))
+    });
+    run
+}
+
+/// The V7 pending source counts as another reference to the Isle. It
+/// supplies its own trigger row but cannot resolve the exile relation.
+#[test]
+fn flat_v9_cr_r1_waiting_trigger_keeps_departed_link() {
+    let runs: Vec<_> = SEATS
+        .into_iter()
+        .map(shelldock_waiting_trigger_v1)
+        .collect();
+    assert_base_matrix_v1(&runs, None);
+    for run in &runs {
+        let [visit] = run.visits.as_slice() else {
+            panic!("one trigger-order decision\n{}", run.text());
+        };
+        assert_eq!(
+            (visit.seat, visit.step, visit.outcome),
+            (
+                "actor",
+                0,
+                OutcomeV1::Refuses(FlatDecisionErrorV2::InvalidReference)
+            ),
+            "{}",
+            run.text()
+        );
+        assert_eq!(hideaway_links_v1(visit), 0, "{}", run.text());
+        let observation = &visit.export.as_ref().unwrap()["observation"];
+        let relation = observation["projection"]["object_relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|relation| relation["relation_kind"] == "exiled_by")
+            .unwrap();
+        let history = observation["extensions"]["historical_public_sources"]
+            .as_array()
+            .unwrap();
+        assert!(history.iter().any(|row| {
+            row["context"]["kind"] == "pending_trigger" && row["source"] == relation["exiled_by"]
+        }));
+    }
+}
+
 // ---- The Python export ------------------------------------------------------------
 
 /// Every C/R run for the Python export (`flat_v9_coverage_cases_for_python`).
@@ -2895,6 +3095,8 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
         shelldock_v1(actor, IsleEndV1::Destroyed),
         shelldock_v1(actor, IsleEndV1::Stays),
         shelldock_v1(actor, IsleEndV1::DestroyedWithAbility),
+        shelldock_fetch_tie_v1(actor).0,
+        shelldock_waiting_trigger_v1(actor),
         sculler_countered_v1(actor),
         firebolt_manifest_v1(actor, "Forest"),
         manifest_attacker_v1(actor, "Forest"),

@@ -134,7 +134,9 @@ pub(crate) fn v9_preparation_reorders_v1(
         )
     ) || {
         let _scope = v9_scope_v1();
-        stack_targets_v1::search_tie_rule_active_v1(state)
+        origin
+            .actor(state)
+            .is_some_and(|actor| stack_targets_v1::search_tie_rule_active_v1(state, actor, true))
     }
 }
 
@@ -175,6 +177,27 @@ pub(crate) fn sanitize_observation_for_encode_v1(
     inherited_target_v1::rewrite_inherited_target_v1(observation);
     sanitize_observation_v1(observation);
     hideaway_v1::drop_departed_hideaway_links_v1(observation, &links);
+}
+
+/// The raw observation with the V7 history seen by the Python reference:
+/// the V6 stack and effect sources plus the actor's frozen pending sources.
+fn observation_json_with_v7_history_v1(
+    state: &GameState,
+    observation: &ObservationV6,
+) -> Result<serde_json::Value, FlatDecisionErrorV2> {
+    let actor = crate::kernel_native_search_opponent_v1::player_id_v1(observation.acting_player);
+    let historical = crate::policy_observation_v7::policy_observation_extensions_v7_from_v6(
+        state,
+        actor,
+        observation.extensions.clone(),
+    )
+    .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+    let mut value =
+        serde_json::to_value(observation).map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+    value["extensions"]["historical_public_sources"] =
+        serde_json::to_value(historical.historical_public_sources)
+            .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+    Ok(value)
 }
 
 /// Clears the public fields FlatV9 encodes in its own columns, so that the
@@ -401,11 +424,7 @@ pub(crate) fn extension_v1(
         },
         interposed_effect_choice: None,
         copy_entry_choice: None,
-        departed_hideaway_links: if in_v9_scope_v1() {
-            hideaway_v1::departed_hideaway_links_v1(state, observation)
-        } else {
-            Vec::new()
-        },
+        departed_hideaway_links: hideaway_v1::departed_hideaway_links_v1(state, observation),
     })
 }
 
@@ -740,6 +759,12 @@ impl crate::rl_session::FastActorSessionV1 {
         let _scope = v9_scope_v1();
         let observation = self.flat_policy_observation_raw_v4(expected)?;
         let extension = extension_v1(self.game_state(), &observation)?;
+        // Reuse the raw observation's R1 decision for the inner V4 action
+        // slice and its comparison of Cube and frozen extension rows.
+        let _search_tie = hideaway_v1::DepartedSearchTieScopeV1::new(
+            observation.extensions.decision_local_library.is_some()
+                && !extension.departed_hideaway_links.is_empty(),
+        );
         let mut columns = columns_v1(&observation, &extension)?;
         let mut v4 = {
             let _relaxed = relaxed_scope_v1();
@@ -793,26 +818,9 @@ impl crate::rl_session::FastActorSessionV1 {
             crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player),
         )?;
         observation.visible_projection_hash = 0;
-        let mut value = serde_json::to_value(&observation)
-            .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        let mut value = observation_json_with_v7_history_v1(self.game_state(), &observation)?;
         value["extensions"]["flat_v9"] = serde_json::to_value(&extension)
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
-        // Native scoring reads V7 history (`PendingTrigger` records included)
-        // at every decision, so the export carries it too (design v8 B6, A3
-        // rule 8). `Stack` and `PendingEffect` rows serialize as in V6.
-        let actor = crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player);
-        let historical = if self.is_cube_v1() {
-            crate::policy_observation_v7::policy_observation_extensions_v7_for_cube_v1(
-                self.game_state(),
-                actor,
-            )
-        } else {
-            crate::policy_observation_v7::policy_observation_extensions_v7(self.game_state(), actor)
-        }
-        .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
-        value["extensions"]["historical_public_sources"] =
-            serde_json::to_value(historical.historical_public_sources)
-                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
         // A London pregame decision's facts, as the FlatV7 reference reads
         // them.
         if let Some(view) =
@@ -854,15 +862,6 @@ impl crate::rl_session::FastActorSessionV1 {
             .pending_triggers
             .get(..*pending_count)
             .ok_or(FlatDecisionErrorV2::ObservationContract)?;
-        let historical = if self.is_cube_v1() {
-            crate::policy_observation_v7::policy_observation_extensions_v7_for_cube_v1(state, actor)
-        } else {
-            crate::policy_observation_v7::policy_observation_extensions_v7(state, actor)
-        }
-        .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
-        observation["extensions"]["historical_public_sources"] =
-            serde_json::to_value(historical.historical_public_sources)
-                .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
         let mut known_sources = Vec::new();
         for (position, trigger) in pending.iter().enumerate() {
             if trigger.controller != actor {

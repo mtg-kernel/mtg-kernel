@@ -7702,7 +7702,11 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
                     // decision only FlatV9 admits, a tied card the chooser
                     // already knows comes first, by known position, so no
                     // arena id orders a card the observation distinguishes.
-                    let tie_rule = crate::flat_policy_v6::search_tie_rule_active_v1(state);
+                    let tie_rule = crate::flat_policy_v6::search_tie_rule_active_v1(
+                        state,
+                        acting_player,
+                        text_mode == ObservationTextModeV2::CubeFlatV1,
+                    );
                     let knowledge = state.known_library_cards(acting_player, library_owner);
                     cards.sort_by_key(|card| {
                         (
