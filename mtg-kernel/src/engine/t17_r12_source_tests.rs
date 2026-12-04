@@ -364,17 +364,22 @@ fn suspended_ordered_batch() -> (GameState, ObjectId, [ObjectId; 2]) {
 }
 
 /// The order answer's replay crosses at its first receipt past the
-/// suspended world's history, in the live world and in a world restored
-/// from its bytes: both halts name the held source. Before 5b208a114 the
-/// restored replay lost the held source (a transient field of the retained
-/// original) and named the stack or zero.
+/// suspended world's history. In memory each halt names the held source,
+/// which the retained original keeps as transient evidence (r5 review
+/// finding 5). A world restored from the checkpoint's bytes is a legacy
+/// checkpoint without that evidence (R8): its halts name the source its own
+/// world shows, here none (the stack is empty and nothing is pending), and
+/// stop at the same receipts. The bytes carry no held source (round 13,
+/// review finding B2).
 #[test]
-fn ordered_graveyard_replay_crossing_names_the_held_source_in_memory_and_restored() {
+fn ordered_graveyard_replay_crossing_names_the_held_source_in_memory_and_the_legacy_source_restored(
+) {
     let (live, held, cards) = suspended_ordered_batch();
     assert_ne!(held, ObjectId(0));
     let bytes = serde_json::to_vec(&live).unwrap();
     let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(restored.state_hash(), live.state_hash());
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
     // Issue the order choice in the restored world's own runtime.
     assert!(matches!(advance_until_decision(&mut restored),
         Decision::ChooseEffectTargets { player, .. } if player == P0));
@@ -382,7 +387,7 @@ fn ordered_graveyard_replay_crossing_names_the_held_source_in_memory_and_restore
     let answer =
         |state: &mut GameState| step(state, Action::ChooseEffectTarget(Target::Object(cards[1])));
     let mut halts = Vec::new();
-    for origin in [&live, &restored] {
+    for (origin, source) in [(&live, held), (&restored, ObjectId(0))] {
         let fits = exact_fit(origin, answer);
         for card in cards {
             assert_eq!(fits.objects.get(card).zone, Zone::Graveyard);
@@ -391,8 +396,8 @@ fn ordered_graveyard_replay_crossing_names_the_held_source_in_memory_and_restore
 
         // The answer's replay rebuilds the batch's receipts in the chosen
         // order rather than appending past the suspended history, so every
-        // charge of the answer is made the crossing in turn: each names the
-        // held source, with nothing charged after it.
+        // charge of the answer is made the crossing in turn: each names this
+        // world's source, with nothing charged after it.
         let mut pilot = origin.clone();
         start_at(&mut pilot, 0);
         answer(&mut pilot).unwrap();
@@ -413,7 +418,7 @@ fn ordered_graveyard_replay_crossing_names_the_held_source_in_memory_and_restore
             );
             assert_eq!(
                 crossed.engine.halted,
-                halted_at(held),
+                halted_at(source),
                 "crossing {remaining}: {stopped:?}"
             );
             let events = crossed.engine.event_history.len();
@@ -421,19 +426,112 @@ fn ordered_graveyard_replay_crossing_names_the_held_source_in_memory_and_restore
                 advance_until_decision(&mut crossed),
                 Decision::Halted {
                     mechanic: UnsupportedMechanic::StepBoundExceeded,
-                    source: held,
+                    source,
                 }
             );
             assert_eq!(crossed.engine.event_history.len(), events);
-            origin_halts.push((
-                crossed.engine.halted,
-                events,
-                crossed.engine.event_history.last().cloned(),
-            ));
+            origin_halts.push((events, crossed.engine.event_history.last().cloned()));
         }
         halts.push(origin_halts);
     }
+    // The same crossings and receipts; only the named source differs.
     assert_eq!(halts[0], halts[1]);
+}
+
+/// Round 13, review finding B2: a suspended effect batch's checkpoint
+/// serializes exactly main's `PendingV1` fields (main denies unknown
+/// fields), with no held source, and a restore gives the same bytes and
+/// diagnostic hash.
+#[test]
+fn suspended_effect_batch_checkpoint_bytes_have_only_the_merge_base_fields() {
+    let (live, _held, _cards) = suspended_ordered_batch();
+    let bytes = serde_json::to_vec(&live).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let pending = value
+        .pointer("/engine/graveyard_order_v1/pending")
+        .and_then(serde_json::Value::as_object)
+        .expect("a suspended effect batch");
+    let mut keys: Vec<&str> = pending.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["answers", "choice", "operation", "original"]);
+    assert!(pending["operation"].get("EffectBatch").is_some());
+    let restored: GameState = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+    assert_eq!(
+        restored.diagnostic_state_hash(),
+        live.diagnostic_state_hash()
+    );
+}
+
+/// Round 13, review finding B2, the driver path: Pest Infestation destroys
+/// two of P1's artifacts in one batch inside its resolution, and P1 orders
+/// them. Driver play suspends the batch inside the driver's own operation,
+/// whose replay runs the resolution again, so the checkpoint is not an
+/// effect batch and its bytes have only main's fields.
+#[test]
+fn driven_pest_infestation_order_checkpoint_is_the_drivers_operation() {
+    let mut state = GameState::new_from_libraries_with_graveyard_order_v1(
+        &[],
+        &[],
+        crate::rl::card_name,
+        60_011,
+        P0,
+    );
+    state.step = Step::Main1;
+    let first = put(&mut state, P1, "Sol Ring", Zone::Battlefield);
+    let second = put(&mut state, P1, "Mox Ruby", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Pest Infestation", Zone::Hand);
+    state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
+    state.players[0].mana_pool[ManaColor::C.pool_index()] = 4;
+    issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+    let targets = [first, second];
+    let mut picked = 0;
+    let mut ordered = false;
+    for _ in 0..32 {
+        let decision = advance_until_decision(&mut state);
+        let action = match &decision {
+            Decision::ChooseTargets { legal_targets, .. } if picked < targets.len() => {
+                let target = Target::Object(targets[picked]);
+                assert!(legal_targets.contains(&target), "{decision:?}");
+                picked += 1;
+                Action::ChooseTarget(target)
+            }
+            Decision::ChooseTargets {
+                can_finish: true, ..
+            } => Action::FinishEffectSelection,
+            // Option 0 announces X equal to the number of targets.
+            Decision::ChooseEffectOption { source, .. } if *source == spell => {
+                Action::ChooseEffectOption(0)
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseEffectTargets { player, .. } if *player == P1 => {
+                ordered = true;
+                break;
+            }
+            _ => panic!("unexpected decision before the order: {decision:?}"),
+        };
+        step(&mut state, action).unwrap();
+    }
+    assert!(
+        ordered,
+        "Pest Infestation's batch must suspend for P1's order"
+    );
+    let bytes = serde_json::to_vec(&state).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let pending = value
+        .pointer("/engine/graveyard_order_v1/pending")
+        .and_then(serde_json::Value::as_object)
+        .expect("the order suspends a graveyard-order operation");
+    let mut keys: Vec<&str> = pending.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["answers", "choice", "operation", "original"]);
+    assert!(pending["operation"].get("EffectBatch").is_none());
+    let restored: GameState = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+    assert_eq!(
+        restored.diagnostic_state_hash(),
+        state.diagnostic_state_hash()
+    );
 }
 
 // ---- 906142cbf: a crossing in the attack tax stops the declaration ------------

@@ -93,17 +93,18 @@ enum OperationV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingV1 {
+    /// The world the operation started from. For an effect batch committed
+    /// inside a resolution, its transient scope (the step budget's staged
+    /// source and the departure scope) holds the source of that resolution,
+    /// which a crossing in the batch's replay names. That scope is evidence
+    /// like the issued offer: a clone copies it, and it is never serialized,
+    /// hashed or compared, so these bytes and hashes are main's. A world
+    /// restored from bytes is a legacy checkpoint without it (R8): its
+    /// replay names the source its own world shows.
     original: Box<GameState>,
     operation: OperationV1,
     answers: Vec<AnswerV1>,
     choice: ChoiceV1,
-    /// The source an effect batch's resolution held outside the stack when
-    /// it suspended, which a crossing in its replay names. On the live world
-    /// it is transient (the budget's staged source or the departure scope),
-    /// so a restored replay reads it here. Absent for other operations and
-    /// when nothing was held, so those bytes are unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    held_source: Option<crate::ids::ObjectId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,7 +226,6 @@ fn replay(
     original: &GameState,
     operation: &OperationV1,
     answers: &[AnswerV1],
-    held: Option<crate::ids::ObjectId>,
     meter: &mut crate::event_history_v1::StepBudgetV1,
 ) -> Result<(GameState, Option<Decision>), StopV1> {
     let budget = *meter;
@@ -267,12 +267,12 @@ fn replay(
         quoting: false,
         invalid: false,
     }));
-    // A suspended batch's recorded source comes first: a restored original
-    // has lost the transient one.
+    // Only an effect batch's replay runs outside the resolution that holds
+    // its source; the retained original's transient scope names it (none
+    // after a restore from bytes). A driver's operation replays the
+    // resolution itself.
     let held_source = match operation {
-        OperationV1::EffectBatch(_) => {
-            held.or_else(|| crate::step_bound_v1::batch_effect_source_v1(original))
-        }
+        OperationV1::EffectBatch(_) => crate::step_bound_v1::batch_effect_source_v1(original),
         _ => None,
     };
     let result: Result<_, StopV1> = match operation {
@@ -325,7 +325,6 @@ fn replay(
             operation: operation.clone(),
             answers: answers.to_vec(),
             choice,
-            held_source,
         }));
         return Ok((*snapshot, Some(decision)));
     }
@@ -361,7 +360,6 @@ fn validate_pending_replay(
         &pending.original,
         &pending.operation,
         &pending.answers,
-        pending.held_source,
         meter,
     ) {
         Ok(replayed) => replayed,
@@ -468,7 +466,7 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
         }
     } else {
         let mut meter = state.engine.event_history.step_budget_v1();
-        match replay(state, &OperationV1::Advance, &[], None, &mut meter) {
+        match replay(state, &OperationV1::Advance, &[], &mut meter) {
             Ok((next, decision)) => {
                 *state = next;
                 Ok(decision.expect("native advance returns a decision"))
@@ -518,13 +516,7 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
             choice: pending.choice.clone(),
             card,
         });
-        match replay(
-            &pending.original,
-            &pending.operation,
-            &answers,
-            pending.held_source,
-            &mut meter,
-        ) {
+        match replay(&pending.original, &pending.operation, &answers, &mut meter) {
             Ok(replayed) => replayed,
             // Only when validation kept an earlier terminal's precedence.
             Err(StopV1::Crossed(crossed)) => {
@@ -538,7 +530,7 @@ pub(crate) fn step(state: &mut GameState, action: Action) -> Result<(), String> 
         }
     } else {
         let mut meter = state.engine.event_history.step_budget_v1();
-        match replay(state, &OperationV1::Step(action), &[], None, &mut meter) {
+        match replay(state, &OperationV1::Step(action), &[], &mut meter) {
             Ok(replayed) => replayed,
             Err(StopV1::Crossed(crossed)) => {
                 crossed.settle(state);
@@ -568,7 +560,7 @@ fn direct(state: &mut GameState, operation: OperationV1) {
         return;
     }
     let mut meter = state.engine.event_history.step_budget_v1();
-    match replay(state, &operation, &[], None, &mut meter) {
+    match replay(state, &operation, &[], &mut meter) {
         Ok((next, _)) => *state = next,
         // Crossed before staging: settle on this world, copy nothing.
         Err(StopV1::Crossed(crossed)) => {
@@ -1389,7 +1381,6 @@ mod tests {
             &pending.original,
             &pending.operation,
             &answers,
-            pending.held_source,
             &mut Default::default(),
         )
         .unwrap();
