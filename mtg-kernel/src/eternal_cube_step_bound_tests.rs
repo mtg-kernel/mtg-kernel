@@ -33,7 +33,7 @@ use crate::state::{
     StackTargetContractV4, Target, Zone,
 };
 use crate::step_bound_v1::{
-    late_charges_v1,
+    late_charges_v1, late_writes_v1,
     receipt_tests_v1::{around_receipt, start_at},
     steps_since_decision_v1, RECONSTRUCTION_CROSSED_V1, STEP_BOUND_V1,
 };
@@ -802,6 +802,15 @@ fn fanatic_stops_before_clearing_replaced_entry_markers() {
 fn chandra_stops_before_burning_the_opponent() {
     let mut case = Case::activated("Chandra, Torch of Defiance", Zone::Battlefield);
     let land = put(&mut case.state, P0, "Mountain", Zone::Library);
+    // A stale paid-cast marker (Chandra is on the battlefield, not in exile
+    // or on the stack): the ability prunes the markers after its exile.
+    let stale = link(&case.state, case.source());
+    case.state
+        .eternal_v1
+        .get_or_insert_with(Default::default)
+        .c7a
+        .chandra_paid_casts
+        .push(stale);
     let life = case.state.players[1].life;
     let (fit, stopped) = case.boundary(
         EternalOpV1::C7aV1(C7aOpV1::ChandraExileCastOrBurnV1),
@@ -810,6 +819,24 @@ fn chandra_stops_before_burning_the_opponent() {
     assert_eq!(fit.state.players[1].life, life - 2);
     assert_eq!(stopped.state.players[1].life, life);
     assert!(stopped.held.choice.is_none());
+    assert!(fit
+        .state
+        .eternal_v1
+        .as_ref()
+        .unwrap()
+        .c7a
+        .chandra_paid_casts
+        .is_empty());
+    assert_eq!(
+        stopped
+            .state
+            .eternal_v1
+            .as_ref()
+            .unwrap()
+            .c7a
+            .chandra_paid_casts,
+        [stale]
+    );
 }
 
 #[test]
@@ -1108,11 +1135,14 @@ fn paid_pest_infestation_stops_during_the_two_target_batch() {
     assert!(state.engine.pending_cast.is_none());
     assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
     assert_eq!(state.stack.last().unwrap().v4.x_value, 2);
+    late_writes_v1::take();
     let (fit, _, stopped) = paid_boundary(
         state,
         spell,
         moved(first, Zone::Battlefield, Zone::Graveyard),
     );
+    // No run reaches the token setup after its batch crossed.
+    assert!(!late_writes_v1::take().contains(&"Pest Infestation token setup"));
     let token = crate::card_def::card_id_by_name("Pest Token").unwrap();
     let pests = |state: &GameState| {
         state

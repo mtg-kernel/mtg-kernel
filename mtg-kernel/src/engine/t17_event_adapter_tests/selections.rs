@@ -135,6 +135,50 @@ fn doomsday_stops_in_the_exile_batch_or_before_the_next_chosen_grave_card() {
             assert_eq!(crossed.objects.get(chosen[0]).zone, Zone::Graveyard);
         }
     }
+    // The batch's last card, or the one chosen graveyard card, is the
+    // crossing, and the pile is then the whole library: it is not put in
+    // its chosen order.
+    for in_batch in [false, true] {
+        let mut state = world();
+        let source = put(&mut state, P0, "Doomsday", Zone::Hand);
+        let kept = [
+            put(&mut state, P0, "Daze", Zone::Library),
+            put(&mut state, P0, "Gush", Zone::Library),
+            put(&mut state, P0, "Brainstorm", Zone::Library),
+            put(&mut state, P0, "Island", Zone::Library),
+        ];
+        let discarded = put(&mut state, P0, "Swamp", Zone::Library);
+        let fifth_zone = if in_batch {
+            Zone::Library
+        } else {
+            Zone::Graveyard
+        };
+        let fifth = put(&mut state, P0, "Island", fifth_zone);
+        let (pending, choice) = offer(&mut state, source, &[], EternalOpV1::DoomsdayPileV1);
+        let mut pile = kept.to_vec();
+        pile.push(fifth);
+        pile.reverse();
+        let selected: Vec<_> = pile.iter().copied().map(Target::Object).collect();
+        let (first, from, to) = if in_batch {
+            (discarded, Zone::Library, Zone::Exile)
+        } else {
+            (fifth, Zone::Graveyard, Zone::Library)
+        };
+        let (fits, crossed) = boundary(
+            &state,
+            source,
+            |s| e3::finish_selection(s, &mut pending.clone(), &choice, &selected),
+            moved(first, from, to),
+        );
+        assert_eq!(fits.players[0].library, pile);
+        let order = crossed.players[0]
+            .library
+            .iter()
+            .copied()
+            .filter(|card| kept.contains(card))
+            .collect::<Vec<_>>();
+        assert_eq!(order, kept);
+    }
 }
 
 #[test]
@@ -142,6 +186,9 @@ fn atraxa_stops_after_the_first_chosen_card_reaches_hand() {
     let mut state = world();
     let source = put(&mut state, P0, "Atraxa, Grand Unifier", Zone::Battlefield);
     let first = put(&mut state, P0, "Island", Zone::Library);
+    // A revealed card no pick can take, above the second pick: it goes to
+    // the bottom only after both picks reach the hand.
+    let bottom = put(&mut state, P0, "Island", Zone::Library);
     let second = put(&mut state, P0, "Wild Mongrel", Zone::Library);
     let (mut pending, choice) = offer(&mut state, source, &[], EternalOpV1::AtraxaRevealV1);
     assert!(
@@ -156,6 +203,9 @@ fn atraxa_stops_after_the_first_chosen_card_reaches_hand() {
     );
     assert_eq!(fits.objects.get(second).zone, Zone::Hand);
     assert_eq!(crossed.objects.get(second).zone, Zone::Library);
+    assert_eq!(fits.players[0].library.as_slice(), &[bottom]);
+    // No unpicked card goes to the bottom after the crossing.
+    assert_eq!(crossed.players[0].library.as_slice(), &[bottom, second]);
 }
 
 #[test]
@@ -229,6 +279,7 @@ fn minsc_sacrifice_and_reflexive_damage_stop_before_their_journals() {
     // The fixture starts after the planeswalker's entry trigger.
     state.engine.event_log.clear();
     let boo = put(&mut state, P0, "Boo Token", Zone::Battlefield);
+    let mongrel = put(&mut state, P0, "Wild Mongrel", Zone::Battlefield);
     let draw = put(&mut state, P0, "Island", Zone::Library);
     begin_activation(&mut state, P0, source, 1);
     finalize_activation(&mut state);
@@ -254,6 +305,22 @@ fn minsc_sacrifice_and_reflexive_damage_stop_before_their_journals() {
         paid.eternal_v1.as_ref().unwrap().e7b.queued_triggers.len(),
         1
     );
+    // A creature that is not a Hamster has no sacrifice journal: its
+    // reflexive trigger is queued right after the move.
+    let (fits, crossed) = boundary(
+        &state,
+        source,
+        |s| e3::finish_selection(s, &mut pending.clone(), &choice, &[Target::Object(mongrel)]),
+        moved(mongrel, Zone::Battlefield, Zone::Graveyard),
+    );
+    assert_eq!(
+        fits.eternal_v1.as_ref().unwrap().e7b.queued_triggers.len(),
+        1
+    );
+    assert!(crossed
+        .eternal_v1
+        .as_ref()
+        .is_none_or(|e| e.e7b.queued_triggers.is_empty()));
     start_at(&mut paid, 0);
     collect_and_queue_triggers(&mut paid);
     assert!(matches!(

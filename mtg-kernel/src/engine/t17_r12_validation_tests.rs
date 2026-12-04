@@ -32,15 +32,16 @@ fn world() -> GameState {
 }
 
 /// Sweeps every charge of `run` from `state` and returns how many of its
-/// crossings left the live history as it was (preview charges). At each
-/// crossing nothing is charged or written after it and the step count is
-/// 65,537; a preview crossing settles at `spell`.
+/// crossings left the live history as it was (preview charges), and how
+/// many of those also left the pending cast as it was. At each crossing
+/// nothing is charged or written after it and the step count is 65,537; a
+/// preview crossing settles at `spell`.
 fn sweep<T: std::fmt::Debug>(
     state: &GameState,
     spell: ObjectId,
     what: &str,
     run: impl Fn(&mut GameState) -> T,
-) -> usize {
+) -> (usize, usize) {
     let history = state.engine.event_history.len();
     let mut pilot = state.clone();
     start_at(&mut pilot, 0);
@@ -49,6 +50,7 @@ fn sweep<T: std::fmt::Debug>(
     assert!(cost <= 4096, "{what}: fixture cost {cost}");
     assert_eq!(pilot.engine.halted, None, "{what}: {piloted:?}");
     let mut previews = 0;
+    let mut staged = 0;
     for spare in 0..cost {
         let mut crossed = state.clone();
         start_at(&mut crossed, STEP_BOUND_V1 - spare);
@@ -77,22 +79,30 @@ fn sweep<T: std::fmt::Debug>(
                 Some((BOUND_HALT, spell)),
                 "{what}, preview crossing {spare}: {stopped:?}"
             );
+            if crossed.engine.pending_cast == state.engine.pending_cast {
+                staged += 1;
+            }
         }
     }
-    previews
+    (previews, staged)
 }
 
 /// Casts `spell` from the graveyard with retrace and its alternative cost,
 /// answering targets with `target`, the cast mode with the alternative cost,
 /// the payment order with its first option and each cost pick from
 /// `picks` in order. Before each answer after the cast starts, and at each
-/// cast decision, sweeps the call. Returns the preview crossings found.
+/// cast decision, sweeps the call. Returns the preview crossings found, and
+/// those of the decision call that finishes the cast which left its pending
+/// cast in place. That call comes after the last cost pick: the compound
+/// block's payment preview runs only while picks remain, so its only
+/// previews are the pending cast validations (the drain's own and
+/// `finalize_cast`'s), and before the cast is taken nothing else charges.
 fn retrace_with_alternative_cost(
     state: &mut GameState,
     spell: ObjectId,
     target: Option<Target>,
     picks: &[ObjectId],
-) -> usize {
+) -> (usize, usize) {
     let mut previews = 0;
     issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     let mut picked = 0;
@@ -101,17 +111,18 @@ fn retrace_with_alternative_cost(
         if state.engine.pending_cast.is_none() {
             assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
             assert!(picked <= picks.len());
-            return previews;
+            return (previews, 0);
         }
-        previews += sweep(state, spell, &format!("decision {round}"), |s| {
+        let (found, staged) = sweep(state, spell, &format!("decision {round}"), |s| {
             drain_pending_cast_or_decide(s)
         });
+        previews += found;
         let decision = advance_until_decision(state);
         // The driver finishes the cast once its last choice is answered.
         if state.engine.pending_cast.is_none() {
             assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
             assert!(picked <= picks.len());
-            return previews;
+            return (previews, staged);
         }
         let action = match &decision {
             Decision::ChooseTargets { legal_targets, .. } => {
@@ -140,7 +151,8 @@ fn retrace_with_alternative_cost(
         };
         previews += sweep(state, spell, &format!("answer {round} {action:?}"), |s| {
             step(s, action.clone())
-        });
+        })
+        .0;
         if let Err(error) = step(state, action.clone()) {
             panic!("answer {round} {action:?} to {decision:?}: {error}");
         }
@@ -157,9 +169,13 @@ fn gush_retrace_validation_previews_settle_at_gush() {
     ];
     let land = put(&mut state, P0, "Forest", Zone::Hand);
     let gush = put(&mut state, P0, "Gush", Zone::Graveyard);
-    let previews =
+    let (previews, finishing) =
         retrace_with_alternative_cost(&mut state, gush, None, &[land, islands[0], islands[1]]);
     assert!(previews >= 1, "no validation preview charged");
+    assert!(
+        finishing >= 1,
+        "the finishing decision's pending cast validation charged no preview"
+    );
 }
 
 #[test]
@@ -185,9 +201,13 @@ fn force_of_will_retrace_validation_previews_settle_at_force_of_will() {
     let blue = put(&mut state, P0, "Brainstorm", Zone::Hand);
     let land = put(&mut state, P0, "Forest", Zone::Hand);
     let force = put(&mut state, P0, "Force of Will", Zone::Graveyard);
-    let previews =
+    let (previews, finishing) =
         retrace_with_alternative_cost(&mut state, force, Some(Target::Object(bolt)), &[land, blue]);
     assert!(previews >= 1, "no validation preview charged");
+    assert!(
+        finishing >= 1,
+        "the finishing decision's pending cast validation charged no preview"
+    );
 }
 
 #[test]
@@ -210,11 +230,15 @@ fn daze_retrace_validation_previews_settle_at_daze() {
     let island = put(&mut state, P0, "Island", Zone::Battlefield);
     let land = put(&mut state, P0, "Forest", Zone::Hand);
     let daze = put(&mut state, P0, "Daze", Zone::Graveyard);
-    let previews = retrace_with_alternative_cost(
+    let (previews, finishing) = retrace_with_alternative_cost(
         &mut state,
         daze,
         Some(Target::Object(bolt)),
         &[land, island],
     );
     assert!(previews >= 1, "no validation preview charged");
+    assert!(
+        finishing >= 1,
+        "the finishing decision's pending cast validation charged no preview"
+    );
 }
