@@ -34,6 +34,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -670,7 +671,11 @@ fn opponent_creatures(state: &GameState, controller: PlayerId) -> Vec<EffectObje
 
 /// Sacrifices every still-live permanent in `chosen` that `player`
 /// controls, at once.
-fn sacrifice_all(state: &mut GameState, player: PlayerId, chosen: &[EffectObjectBinding]) {
+fn sacrifice_all(
+    state: &mut GameState,
+    player: PlayerId,
+    chosen: &[EffectObjectBinding],
+) -> ChargeV1 {
     let live = chosen
         .iter()
         .copied()
@@ -682,17 +687,22 @@ fn sacrifice_all(state: &mut GameState, player: PlayerId, chosen: &[EffectObject
             })
         })
         .collect::<Vec<_>>();
+    if live.is_empty() {
+        return Ok(());
+    }
     for binding in &live {
-        event::log_sacrifice(state, binding.object);
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portal sacrifice iteration");
+        event::log_sacrifice_owned(state, binding.object, None)?;
     }
-    if !live.is_empty() {
-        event::propose_and_commit_batch(
-            state,
-            live.iter()
-                .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
-                .collect(),
-        );
-    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portal sacrifice batch proposal");
+    event::try_propose_and_commit_batch(
+        state,
+        live.iter()
+            .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
+            .collect(),
+    )
 }
 
 /// Drives this module's choice-bearing leaves in the resumable interpreter.
@@ -717,7 +727,8 @@ pub(crate) fn drive(
             }
             let creatures = opponent_creatures(state, continuation.ctx.controller);
             if creatures.len() <= usize::from(PORTAL_SACRIFICES) {
-                sacrifice_all(state, opponent, &creatures);
+                sacrifice_all(state, opponent, &creatures)
+                    .map_err(BoundCrossedV1::into_native_v1)?;
                 return Ok(false);
             }
             let remaining = continuation.frames.clone();

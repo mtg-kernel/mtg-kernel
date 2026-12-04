@@ -39,7 +39,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, Target, Zone};
-use crate::step_bound_v1::StopV1;
+use crate::step_bound_v1::{BoundCrossedV1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -592,25 +592,29 @@ fn destroy(state: &mut GameState, object: ObjectId) {
 }
 
 /// Sacrifices each of `objects` still on the battlefield, as one batch.
-fn sacrifice_all(state: &mut GameState, objects: &[ObjectId]) {
+fn sacrifice_all(state: &mut GameState, objects: &[ObjectId]) -> ChargeV1 {
     let objects = objects
         .iter()
         .copied()
         .filter(|&object| state.objects.get(object).zone == Zone::Battlefield)
         .collect::<Vec<_>>();
     if objects.is_empty() {
-        return;
+        return Ok(());
     }
     for &object in &objects {
-        event::log_sacrifice(state, object);
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E7a sacrifice iteration");
+        event::log_sacrifice_owned(state, object, None)?;
     }
-    event::propose_and_commit_batch(
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E7a sacrifice batch proposal");
+    event::try_propose_and_commit_batch(
         state,
         objects
             .iter()
             .map(|&object| ProposedEvent::zone_change(object, Zone::Graveyard))
             .collect(),
-    );
+    )
 }
 
 /// The cards (not tokens or copies) in `player`'s graveyard, in order.
@@ -1298,7 +1302,10 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            sacrifice_all(state, &[depths.object]);
+            if let Err(crossed) = sacrifice_all(state, &[depths.object]) {
+                crossed.settle_at(state, ctx.source);
+                return;
+            }
             if state.objects.get(depths.object).zone != Zone::Battlefield {
                 crate::effect::execute(
                     &EffectOp::CreateToken {
@@ -1436,8 +1443,11 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             e7a_state(state).animated.retain(|(host, _)| *host != aura);
-            if link_live_in(state, creature, Zone::Battlefield) {
-                sacrifice_all(state, &[creature.object]);
+            if !link_live_in(state, creature, Zone::Battlefield) {
+                return;
+            }
+            if let Err(crossed) = sacrifice_all(state, &[creature.object]) {
+                crossed.settle_at(state, ctx.source);
             }
         }
         E7aOpV1::ReanimateV1 => {
@@ -1528,6 +1538,9 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7aOpV1::DiscardHandThenDrawV1 { count } => {
             discard_controller_hand(state, ctx.controller);
+            if crate::engine::stop_crossed_at_v1(state, ctx.source) {
+                return;
+            }
             if state.engine.halted.is_none() {
                 crate::eternal_cards_v1::owned_draws_v1::draw_uninterrupted(
                     state,
@@ -2120,7 +2133,8 @@ pub(crate) fn drive(
                 return Ok(false);
             }
             if candidates.len() == 1 {
-                sacrifice_all(state, &[candidates[0].object]);
+                sacrifice_all(state, &[candidates[0].object])
+                    .map_err(BoundCrossedV1::into_native_v1)?;
                 return Ok(false);
             }
             offer(
@@ -2151,7 +2165,7 @@ pub(crate) fn drive(
                 .sum::<i64>();
             if total < 12 {
                 // No set of creatures can pay; the Dreadnought is sacrificed.
-                sacrifice_all(state, &[dreadnought]);
+                sacrifice_all(state, &[dreadnought]).map_err(BoundCrossedV1::into_native_v1)?;
                 return Ok(false);
             }
             let max = u16::try_from(creatures.len()).unwrap_or(u16::MAX);
@@ -2308,7 +2322,8 @@ pub(crate) fn finish_selection(
         }
         E7aChoiceV1::ArchonSacrificeV1 => {
             if let Some(permanent) = bindings.first() {
-                sacrifice_all(state, &[permanent.object]);
+                sacrifice_all(state, &[permanent.object])
+                    .map_err(BoundCrossedV1::into_native_v1)?;
             }
             Ok(false)
         }
@@ -2322,11 +2337,12 @@ pub(crate) fn finish_selection(
                 .map(|&object| i64::from(crate::engine::effective_power(state, object).max(0)))
                 .sum::<i64>();
             if power >= 12 {
-                sacrifice_all(state, &chosen);
+                sacrifice_all(state, &chosen).map_err(BoundCrossedV1::into_native_v1)?;
             } else if link_live_in(state, *dreadnought, Zone::Battlefield) {
                 // Creatures with less total power can't pay; it is
                 // sacrificed.
-                sacrifice_all(state, &[dreadnought.object]);
+                sacrifice_all(state, &[dreadnought.object])
+                    .map_err(BoundCrossedV1::into_native_v1)?;
             }
             Ok(false)
         }

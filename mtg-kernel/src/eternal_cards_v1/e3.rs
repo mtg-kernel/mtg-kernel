@@ -865,7 +865,7 @@ fn try_finish_selection(
             Ok(false)
         }
         E3ChoiceKindV1::AnnihilatorV1 => {
-            sacrifice_all(state, choice.player, &bindings);
+            sacrifice_all(state, choice.player, &bindings)?;
             Ok(false)
         }
         E3ChoiceKindV1::ScryV1 { .. }
@@ -1372,7 +1372,7 @@ fn try_drive(
             }
             let permanents = controlled_permanents(state, defender);
             if permanents.len() <= usize::from(*count) {
-                sacrifice_all(state, defender, &permanents);
+                sacrifice_all(state, defender, &permanents)?;
                 return Ok(false);
             }
             offer(
@@ -3457,7 +3457,11 @@ fn controlled_permanents(state: &GameState, player: PlayerId) -> Vec<EffectObjec
 
 /// Sacrifices every still-live permanent in `chosen` that `player`
 /// controls, at once.
-fn sacrifice_all(state: &mut GameState, player: PlayerId, chosen: &[EffectObjectBinding]) {
+fn sacrifice_all(
+    state: &mut GameState,
+    player: PlayerId,
+    chosen: &[EffectObjectBinding],
+) -> ChargeV1 {
     let live = chosen
         .iter()
         .copied()
@@ -3465,17 +3469,22 @@ fn sacrifice_all(state: &mut GameState, player: PlayerId, chosen: &[EffectObject
             binding_live(state, *binding) && state.objects.get(binding.object).controller == player
         })
         .collect::<Vec<_>>();
+    if live.is_empty() {
+        return Ok(());
+    }
     for binding in &live {
-        event::log_sacrifice(state, binding.object);
+        #[cfg(test)]
+        step_bound_v1::late_writes_v1::note_if_crossed(state, "annihilator sacrifice iteration");
+        event::log_sacrifice_owned(state, binding.object, None)?;
     }
-    if !live.is_empty() {
-        event::propose_and_commit_batch(
-            state,
-            live.iter()
-                .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
-                .collect(),
-        );
-    }
+    #[cfg(test)]
+    step_bound_v1::late_writes_v1::note_if_crossed(state, "annihilator sacrifice batch proposal");
+    event::try_propose_and_commit_batch(
+        state,
+        live.iter()
+            .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
+            .collect(),
+    )
 }
 
 // ---- Atraxa, Grand Unifier ----------------------------------------------------------

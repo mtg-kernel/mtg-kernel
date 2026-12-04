@@ -892,9 +892,12 @@ pub(crate) fn begin(
     if instruction == InstructionV1::DragonEngine {
         let player = pending.ctx.controller;
         eternal_legacy_e7a_v1::discard_controller_hand(state, player);
+        crate::step_bound_v1::crossed_native_v1(state)?;
         if state.engine.halted.is_some() {
             return Err("Dragon Engine could not complete its discard".into());
         }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Dragon Engine dredge scan");
         let count = instruction.count(state, &pending.ctx);
         if !dredge::owned_draw_needs_stage(state, player, count) {
             draw_uninterrupted(state, player, count);

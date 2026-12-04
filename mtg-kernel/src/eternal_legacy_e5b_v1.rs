@@ -32,7 +32,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Step, Target, Zone,
 };
-use crate::step_bound_v1::{crossed_v1, ChargeV1};
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -2110,29 +2110,33 @@ fn stage_ajani_keep(
         .into_iter()
         .filter(|&object| !kept.iter().any(|binding| binding.object == object))
         .collect::<Vec<_>>();
-    sacrifice_all(state, &doomed);
+    sacrifice_all(state, &doomed).map_err(BoundCrossedV1::into_native_v1)?;
     Ok(false)
 }
 
-fn sacrifice_all(state: &mut GameState, objects: &[ObjectId]) {
+fn sacrifice_all(state: &mut GameState, objects: &[ObjectId]) -> ChargeV1 {
     let objects = objects
         .iter()
         .copied()
         .filter(|&object| state.objects.get(object).zone == Zone::Battlefield)
         .collect::<Vec<_>>();
     if objects.is_empty() {
-        return;
+        return Ok(());
     }
     for &object in &objects {
-        event::log_sacrifice(state, object);
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E5b sacrifice iteration");
+        event::log_sacrifice_owned(state, object, None)?;
     }
-    event::propose_and_commit_batch(
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E5b sacrifice batch proposal");
+    event::try_propose_and_commit_batch(
         state,
         objects
             .iter()
             .map(|&object| ProposedEvent::zone_change(object, Zone::Graveyard))
             .collect(),
-    );
+    )
 }
 
 /// A choice among `options`, as a frame pushed for the interpreter.
@@ -3023,7 +3027,7 @@ fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
                 })
                 .map(|token| token.object)
                 .collect::<Vec<_>>();
-            sacrifice_all(state, &doomed);
+            sacrifice_all(state, &doomed)?;
         }
         E5bOpV1::CreateSandWarriorV1 => crate::effect::execute(&sand_warrior(), ctx, state),
         E5bOpV1::HamletNameV1 { card_def } => {
