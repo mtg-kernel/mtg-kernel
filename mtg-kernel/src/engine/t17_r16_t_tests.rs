@@ -79,7 +79,7 @@ fn absorbing_metamorph_bombardment_loan_returns_the_stack_at_a_resumed_crossing(
     // Reanimate puts the Metamorph onto the battlefield as a copy of Absorbing Man.
     state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
     issue_and_step_for_test(&mut state, Action::CastSpell(reanimate)).unwrap();
-    drive(&mut state, |state, decision| match decision {
+    let entered = drive(&mut state, |state, decision| match decision {
         Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(metamorph))),
         Decision::ChooseEffectTargets { source, .. } if *source == metamorph => {
             Some(Action::ChooseEffectTarget(Target::Object(absorbing)))
@@ -93,7 +93,19 @@ fn absorbing_metamorph_bombardment_loan_returns_the_stack_at_a_resumed_crossing(
     );
 
     // The Metamorph sacrifices itself to its own Bombardment ability.
-    issue_and_step_for_test(&mut state, Action::ActivateAbility(metamorph, 0)).unwrap();
+    let Decision::CastSpellOrPass {
+        activatable_abilities,
+        ..
+    } = &entered
+    else {
+        panic!("expected priority after the entry: {entered:?}");
+    };
+    let index = activatable_abilities
+        .iter()
+        .find(|(source, _)| *source == metamorph)
+        .map(|(_, index)| *index)
+        .unwrap_or_else(|| panic!("the Metamorph copy offers no ability: {entered:?}"));
+    issue_and_step_for_test(&mut state, Action::ActivateAbility(metamorph, index)).unwrap();
     let waiting = drive(&mut state, |_, decision| match decision {
         Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Player(P1))),
         Decision::ChooseCostTargets { candidates, .. } if candidates.contains(&metamorph) => {
