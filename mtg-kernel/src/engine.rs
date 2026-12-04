@@ -18712,11 +18712,17 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                 }
                 // A resolution that crossed grants no priority: the next pass
                 // returns the terminal.
-                if resolve_top_of_stack(state) == ResolutionProgress::Complete
-                    && crate::step_bound_v1::crossed_v1(state).is_ok()
-                {
-                    collect_and_queue_triggers(state);
-                    reset_priority(state);
+                let source = top.source;
+                let progress = resolve_top_of_stack(state);
+                if !stop_crossed_at_v1(state, source) && progress == ResolutionProgress::Complete {
+                    step_bound_v1::with_processing_source_v1(
+                        state,
+                        source,
+                        collect_and_queue_triggers,
+                    );
+                    if !stop_crossed_at_v1(state, source) {
+                        reset_priority(state);
+                    }
                 }
             } else {
                 advance_step_native_v1(state);
@@ -19553,10 +19559,17 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
                 return;
             }
             // The ability's resolution is over only now (608.2).
+            let source = state
+                .stack
+                .iter()
+                .find(|item| item.v4.stack_item_id == stack_item_id)
+                .expect("validated discard retains the resolving ability")
+                .source;
             state
                 .stack
                 .retain(|item| item.v4.stack_item_id != stack_item_id);
-            collect_and_queue_triggers(state);
+            step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+            stop_crossed_at_v1(state, source);
         }
         DiscardResume::FinishCast { .. } => {
             let (pending, cast_method, payment) =
@@ -20180,7 +20193,16 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
                 }
                 state.engine.pending_triggers.extend(triggers);
             } else {
-                collect_and_queue_triggers(state);
+                step_bound_v1::with_processing_source_v1(
+                    state,
+                    item.source,
+                    collect_and_queue_triggers,
+                );
+                if let Some(terminal) =
+                    step_bound_v1::crossed_terminal_at_v1(state, Some(item.source))
+                {
+                    return Some(terminal);
+                }
             }
             reset_priority(state);
         }
@@ -23473,7 +23495,12 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
         // Placing triggers can collect more without returning to the advance
         // loop, so each placement pass counts against the driver call's step
         // budget (`step_bound_v1`).
-        if let Some(decision) = crate::step_bound_v1::pass(state) {
+        let terminal = if let Some(trigger) = state.engine.pending_triggers.first() {
+            step_bound_v1::with_processing_source_v1(state, trigger.source, step_bound_v1::pass)
+        } else {
+            step_bound_v1::pass(state)
+        };
+        if let Some(decision) = terminal {
             return Some(decision);
         }
         if state.engine.pending_triggers.is_empty() {
@@ -33481,26 +33508,33 @@ pub(crate) fn step_without_linked_aura_v1(
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_vintage_e7b_v1::dredge::validate_miracle_draw_step_wait(state)?;
     #[cfg(feature = "eternal-fixtures")]
-    if state.engine.pending_land_play.is_none()
-        && crate::eternal_legacy_e5b_v1::pending_decision(state).is_some()
-    {
+    let miracle_offer = state
+        .engine
+        .pending_land_play
+        .is_none()
+        .then(|| crate::eternal_legacy_e5b_v1::pending_decision(state))
+        .flatten();
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(Decision::ChooseEffectOption { source, .. }) = miracle_offer {
         let Action::ChooseEffectOption(option) = action else {
             return Err("only the active miracle reveal may be answered".into());
         };
         crate::eternal_legacy_e5b_v1::validate_miracle_offers(state)?;
-        crate::eternal_legacy_e5b_v1::answer_pending_decision(state, option)?;
-        // The answer's receipts may be the crossing: no resumed draw and no
-        // trigger collection follow it.
-        if crate::step_bound_v1::work_exceeded_v1(state) {
-            return Ok(());
-        }
-        // A turn-based draw of several cards resumes after the reveal.
-        crate::eternal_vintage_e7b_v1::dredge::resume_draw_step_after_miracle(state);
-        if crate::step_bound_v1::work_exceeded_v1(state) {
-            return Ok(());
-        }
-        collect_and_queue_triggers(state);
-        return Ok(());
+        return step_bound_v1::with_processing_source_v1(state, source, |state| {
+            let answer = crate::eternal_legacy_e5b_v1::answer_pending_decision(state, option);
+            if stop_crossed_at_v1(state, source) {
+                return Ok(());
+            }
+            answer?;
+            // A turn-based draw of several cards resumes after the reveal.
+            crate::eternal_vintage_e7b_v1::dredge::resume_draw_step_after_miracle(state);
+            if stop_crossed_at_v1(state, source) {
+                return Ok(());
+            }
+            collect_and_queue_triggers(state);
+            stop_crossed_at_v1(state, source);
+            Ok(())
+        });
     }
     if let Some(pending) = state.engine.pending_cast.clone() {
         // The gate's validation previews the compound payment on this
@@ -36300,7 +36334,14 @@ fn finish_pending_spell_copy_resolution(
     {
         return Err("the resolving spell did not leave the stack".to_string());
     }
-    collect_and_queue_triggers(state);
+    step_bound_v1::with_processing_source_v1(
+        state,
+        pending.resolving_source,
+        collect_and_queue_triggers,
+    );
+    if stop_crossed_at_v1(state, pending.resolving_source) {
+        return Ok(());
+    }
     reset_priority(state);
     Ok(())
 }
@@ -36650,12 +36691,16 @@ fn apply_declare_attackers(state: &mut GameState, attackers: Vec<ObjectId>) -> R
 
 /// Completes a validated declaration once every attacker's target is known.
 pub(crate) fn finish_declare_attackers(state: &mut GameState, attackers: Vec<ObjectId>) {
+    let source = attackers.first().copied().unwrap_or(ObjectId(0));
     commit_attack_declaration(state, attackers);
     // A crossed declaration collects nothing and grants no priority.
-    if crate::step_bound_v1::crossed_v1(state).is_err() {
+    if stop_crossed_at_v1(state, source) {
         return;
     }
-    collect_and_queue_triggers(state);
+    step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+    if stop_crossed_at_v1(state, source) {
+        return;
+    }
     reset_priority(state);
 }
 
@@ -36968,7 +37013,11 @@ fn apply_declare_blockers(
     // Smuggler's Copter's "whenever this Vehicle blocks".
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c4c_v1::note_blockers_declared(state);
-    collect_and_queue_triggers(state);
+    let source = blocks.first().map_or(ObjectId(0), |&(blocker, _)| blocker);
+    step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+    if stop_crossed_at_v1(state, source) {
+        return Ok(());
+    }
     reset_priority(state);
     Ok(())
 }
@@ -38688,13 +38737,16 @@ fn finalize_owned_cast(
     // triggered abilities that saw it happen (Guttersnipe) go on the stack
     // *before* anyone gets priority again, same as `play_land`'s land-drop
     // trigger check. A crossing in that checkpoint grants no priority.
-    collect_and_queue_triggers(state);
+    step_bound_v1::with_processing_source_v1(state, pending.spell, collect_and_queue_triggers);
+    if stop_crossed_at_v1(state, pending.spell) {
+        return Ok(());
+    }
     if cast_method == CastMethodV4::Madness {
         // This cast completes the resolving Madness offer, rather than an
         // action taken with priority. Match the declined/aborted offer's
         // resolution boundary before placing any cast-generated triggers.
         reset_priority(state);
-    } else if !crate::step_bound_v1::work_exceeded_v1(state) {
+    } else {
         state.engine.priority_passes = [false, false];
         state.priority_player = pending.controller;
     }

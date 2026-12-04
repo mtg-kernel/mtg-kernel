@@ -5302,6 +5302,10 @@ fn commit_with_entry_batch_and_source_color(
         }
         _ => None,
     };
+    let combat_source = match &event {
+        ProposedEvent::Damage(damage) if damage.is_combat => Some(damage.source),
+        _ => None,
+    };
     // A Damage endpoint is attributable to its indexed public object before
     // damage hooks can move it. Nominal zone markers and anonymous hidden
     // sources do not suffice. A face-down battlefield permanent still has a
@@ -5529,7 +5533,10 @@ fn commit_with_entry_batch_and_source_color(
     // below. Each step stops the tail at the first crossing (no further
     // observer, receipt, linked return or counter): the commit returns and
     // its caller stops at the same latch (`step_bound_v1`).
-    if state.engine.event_history.push(committed).is_err() {
+    if let Err(crossed) = state.engine.event_history.push(committed) {
+        if let Some(source) = combat_source {
+            crossed.settle_at(state, source);
+        }
         return;
     }
     if let Some(departure) = linked_exile_departure {
@@ -8503,7 +8510,7 @@ fn commit_batch_survivors_native(
     // CR 119.9: one source damaging several recipients simultaneously is
     // one life-gain event. Distinct sources remain distinct, in first-event
     // order, even when they share a controller.
-    let mut lifelink_gains: Vec<(ObjectId, PlayerId, i32)> = Vec::new();
+    let mut lifelink_gains: Vec<(ObjectId, PlayerId, i32, bool)> = Vec::new();
     for event in &survivors {
         let Some((player, amount)) = lifelink_gain_for(state, event) else {
             continue;
@@ -8511,9 +8518,9 @@ fn commit_batch_survivors_native(
         let ProposedEvent::Damage(damage) = event else {
             unreachable!("only damage causes lifelink");
         };
-        if let Some((_, _, total)) = lifelink_gains
+        if let Some((_, _, total, is_combat)) = lifelink_gains
             .iter_mut()
-            .find(|(source, controller, _)| *source == damage.source && *controller == player)
+            .find(|(source, controller, _, _)| *source == damage.source && *controller == player)
         {
             let Some(next) = total.checked_add(amount) else {
                 state.engine.halted = Some((
@@ -8523,8 +8530,9 @@ fn commit_batch_survivors_native(
                 return Ok(());
             };
             *total = next;
+            *is_combat |= damage.is_combat;
         } else {
-            lifelink_gains.push((damage.source, player, amount));
+            lifelink_gains.push((damage.source, player, amount, damage.is_combat));
         }
     }
     let source_colors = crate::controlled_creature_grants_v1::enabled().then(|| {
@@ -8779,9 +8787,17 @@ fn commit_batch_survivors_native(
     if let Some(batch) = arahbo_batch {
         batch.finish(state)?;
     }
-    for (_, player, amount) in lifelink_gains {
+    // A combat lifelink event has no source field in its committed receipt.
+    // Keep the source from its damage when settling. Other lifelink batches
+    // return their crossing to the resolving item.
+    for (source, player, amount, is_combat) in lifelink_gains {
         commit(state, ProposedEvent::life_gain(player, amount));
-        crossed_v1(state)?;
+        if let Err(crossed) = crossed_v1(state) {
+            if is_combat {
+                crossed.settle_at(state, source);
+            }
+            return Err(crossed);
+        }
     }
     if state.engine.halted.is_none() {
         if let Some(input) = token_input_index {

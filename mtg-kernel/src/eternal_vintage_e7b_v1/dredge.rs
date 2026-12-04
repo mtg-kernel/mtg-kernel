@@ -931,7 +931,7 @@ fn wait_for_miracle(state: &mut GameState, player: PlayerId, remaining: u32) -> 
         // That receipt may be the crossing: nothing more is written, and
         // the caller stops.
         if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
-            crossed.settle(state);
+            crossed.settle_at(state, drawn);
             return true;
         }
     }

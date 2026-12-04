@@ -187,4 +187,15 @@ fn crossed_cast_trigger_checkpoint_grants_no_priority() {
     assert_eq!(crossed.engine.pending_triggers, fit.engine.pending_triggers);
     assert_eq!(crossed.engine.priority_passes, passes);
     assert_eq!(crossed.priority_player, PlayerId::P1);
+    assert_eq!(
+        crossed.engine.halted,
+        Some((UnsupportedMechanic::StepBoundExceeded, bolt))
+    );
+    assert_eq!(
+        advance_until_decision(&mut crossed),
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            source: bolt,
+        }
+    );
 }
