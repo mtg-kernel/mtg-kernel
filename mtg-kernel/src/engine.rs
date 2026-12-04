@@ -6779,11 +6779,9 @@ fn printed_spell_offers_optional_cost_v1(def: &card_def::CardDef) -> bool {
 }
 
 /// A continuation that does not claim a spell departure is an ability's.
-/// Authenticate that from the source itself: a source on the stack, with a
-/// spell row, or whose printed spell program is this cost belongs to a spell
-/// resolution, so its continuation must name and finish that spell. Any
-/// other source must positively own the cost: one of its printed abilities
-/// ends in exactly this cost, for a player who could control that ability.
+/// A source on the stack, with a spell row, or with a spell program that
+/// offers an optional cost must name and finish that spell. Other sources
+/// follow the ability's ownership rule.
 fn validate_optional_cost_owner_v1(
     state: &GameState,
     source: ObjectId,
@@ -6819,11 +6817,9 @@ fn validate_optional_cost_owner_v1(
     Ok(())
 }
 
-/// Whether a printed ability of `source` ends in the cost `resume` continues,
-/// paid by one of the players that could control that ability. This includes
-/// the source's controller, its owner, or its controller when
-/// it last left the battlefield (a trigger keeps the controller its source
-/// had when it triggered, and a source that has left reverts to its owner).
+/// Check a staged ability cost against the source's current or copied form.
+/// An ability keeps the controller it had on the stack, so the payer may be
+/// the source's controller, owner, or controller when it left the battlefield.
 fn ability_owns_optional_cost_v1(
     state: &GameState,
     source: ObjectId,
@@ -6856,28 +6852,36 @@ fn ability_owns_optional_cost_v1(
             optional_cost_resume_matches_v1(state, source, payer, resume, instruction)
         })
     };
-    let trigger_matches = |printing| {
+    let triggered = |printing| {
         trigger::triggers_for(printing)
             .iter()
-            .any(|ability| cost_matches((ability.effect)()))
+            .map(|ability| (ability.effect)())
     };
-    if trigger_matches(object.card_def)
-        || card_def::CARD_DEFS
-            .get(usize::from(object.card_def))
-            .is_some_and(|def| {
-                def.activated_abilities
-                    .iter()
-                    .any(|ability| cost_matches((ability.effect)()))
-            })
-    {
+    let printing = card_def::CARD_DEFS.get(usize::from(object.card_def));
+    let activated = printing
+        .into_iter()
+        .flat_map(|def| def.activated_abilities.iter())
+        .map(|ability| (ability.effect)());
+    let mut current_costs = triggered(object.card_def)
+        .chain(activated)
+        .filter(|program| {
+            matches!(
+                final_printed_instruction_v1(program),
+                Some(EffectOp::MayPayCostThen { .. })
+            )
+        })
+        .peekable();
+
+    // Main accepts an offer when the source's current printing has no such
+    // ability. A precise rule tying the offer to the original trigger is
+    // a follow-up issue.
+    if (printing.is_some() && current_costs.peek().is_none()) || current_costs.any(cost_matches) {
         return true;
     }
-
-    // Main accepts this copy layout. The trigger keeps its effect when the
-    // source changes form. A precise rule tying the offer to the original
-    // trigger is a follow-up issue.
     let copied_trigger_matches = |generation| {
-        crate::standard_cards_v1::had_card_def_matching(state, source, generation, trigger_matches)
+        crate::standard_cards_v1::had_card_def_matching(state, source, generation, |printing| {
+            triggered(printing).any(cost_matches)
+        })
     };
     copied_trigger_matches(object.zone_change_count)
         || history
@@ -43560,13 +43564,10 @@ mod tests {
         }
     }
 
-    /// A claimless optional cost is an ability's, so its source must
-    /// positively own it: one of that source's printed abilities ends in
-    /// exactly this cost, for a player who could control the ability. Glint
-    /// Hawk's own trigger restores and answers; its cost cannot be
-    /// rewritten, given another payer, or moved to another source.
+    /// Glint Hawk's printed offer restores and answers. Changing the
+    /// offer's effect or payer is refused.
     #[test]
-    fn cast_receipt_restore_requires_an_ability_for_a_claimless_cost() {
+    fn cast_receipt_restore_checks_the_cost_and_payer_of_a_printed_ability() {
         let mut hawk_state = ready_game_in_main1(0);
         let hawk = put_in_hand(&mut hawk_state, PlayerId::P0, "Glint Hawk");
         let wellspring = put_on_battlefield(&mut hawk_state, PlayerId::P0, "Ichor Wellspring");
@@ -43600,29 +43601,19 @@ mod tests {
         assert_eq!(restored.objects.get(wellspring).zone, Zone::Hand);
         assert_eq!(restored.objects.get(hawk).zone, Zone::Battlefield);
 
-        type Rewrite = fn(&mut PendingOptionalCost, ObjectId);
-        let rewrites: [(&str, Rewrite); 3] = [
-            ("program", |pending, _| {
+        type Rewrite = fn(&mut PendingOptionalCost);
+        let rewrites: [(&str, Rewrite); 2] = [
+            ("program", |pending| {
                 pending.then = EffectOp::DrawCards {
                     player: PlayerRef::Controller,
                     count: 2,
                 }
             }),
-            ("payer", |pending, _| pending.player = PlayerId::P1),
-            ("source", |pending, other| pending.source = other),
+            ("payer", |pending| pending.player = PlayerId::P1),
         ];
         for (name, rewrite) in rewrites {
             let mut altered = hawk_state.clone();
-            rewrite(
-                altered.engine.pending_optional_cost.as_mut().unwrap(),
-                wellspring,
-            );
-            let source = altered
-                .engine
-                .pending_optional_cost
-                .as_ref()
-                .unwrap()
-                .source;
+            rewrite(altered.engine.pending_optional_cost.as_mut().unwrap());
             let mut altered = serde_round_trip(&altered);
             let refused = step(
                 &mut altered.clone(),
@@ -43633,19 +43624,55 @@ mod tests {
                 refused.contains("no ability of its source"),
                 "{name}: {refused}"
             );
-            assert_restore_halts(&mut altered, source);
+            assert_restore_halts(&mut altered, hawk);
         }
     }
 
-    /// Before Highway Robbery resolves no offer exists to contradict a
-    /// claim, so a claimless continuation could name any off-stack card. An
-    /// unrelated card (Lava Dart in hand) has no ability that offers the
-    /// cost, so it cannot carry Robbery's draw in any slot.
     #[test]
-    fn cast_receipt_restore_refuses_an_early_claimless_cost_from_an_unrelated_card() {
+    fn cast_receipt_restore_accepts_layout_without_a_printed_optional_cost_ability() {
+        let mut layout = ready_game_in_main1(0);
+        let source = put_on_battlefield(&mut layout, PlayerId::P0, "Llanowar Elves");
+        let artifact = put_on_battlefield(&mut layout, PlayerId::P0, "Ichor Wellspring");
+        assert!(layout.standard_v1.is_none());
+        layout.engine.pending_optional_cost = Some(PendingOptionalCost {
+            player: PlayerId::P0,
+            source,
+            discard: 0,
+            sacrifice_lands: 0,
+            return_permanent_filter: Some(PermanentFilterDef::Artifact),
+            discard_payable: false,
+            sacrifice_payable: false,
+            return_permanent_payable: true,
+            then: EffectOp::Sequence(Vec::new()),
+            otherwise: Some(EffectOp::Sacrifice {
+                object: ObjectRef::ThisSource,
+            }),
+            spell_resume: None,
+        });
+        let mut restored = serde_round_trip(&layout);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::ChooseOptionalCost {
+                player: PlayerId::P0,
+                return_permanent_payable: true,
+                ..
+            }
+        ));
+        step(
+            &mut restored,
+            Action::ChooseOptionalCost(OptionalCostChoice::ReturnPermanent),
+        )
+        .unwrap();
+        assert_eq!(restored.objects.get(artifact).zone, Zone::Hand);
+    }
+
+    /// Glint Hawk prints a different cost, so a claimless continuation
+    /// naming it cannot use Highway Robbery's draw.
+    #[test]
+    fn cast_receipt_restore_refuses_robbery_cost_on_glint_hawk() {
         let mut state = ready_game_in_main1(2);
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
-        let lava_dart = put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
+        let hawk = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
         put_in_hand(&mut state, PlayerId::P0, "Lightning Bolt");
         step(&mut state, Action::CastSpell(robbery)).unwrap();
         assert!(matches!(
@@ -43664,7 +43691,7 @@ mod tests {
             match slot {
                 0 => {
                     engine.pending_optional_cost = Some(PendingOptionalCost {
-                        source: lava_dart,
+                        source: hawk,
                         spell_resume: None,
                         ..pending.clone()
                     });
@@ -43674,7 +43701,7 @@ mod tests {
                         player: PlayerId::P0,
                         count: 1,
                         resume: DiscardResume::FinishOptionalCost {
-                            source: lava_dart,
+                            source: hawk,
                             controller: PlayerId::P0,
                             then: Box::new(pending.then.clone()),
                             spell_resume: None,
@@ -43684,7 +43711,7 @@ mod tests {
                 _ => {
                     engine.pending_optional_cost_sacrifice = Some(PendingOptionalCostSacrifice {
                         player: PlayerId::P0,
-                        source: lava_dart,
+                        source: hawk,
                         remaining: 1,
                         chosen: Vec::new(),
                         then: pending.then.clone(),
@@ -43694,7 +43721,7 @@ mod tests {
             }
             let mut altered = serde_round_trip(&altered);
             let hand = altered.players[0].hand.len();
-            assert_restore_halts(&mut altered, lava_dart);
+            assert_restore_halts(&mut altered, hawk);
             assert_eq!(
                 altered.players[0].hand.len(),
                 hand,
