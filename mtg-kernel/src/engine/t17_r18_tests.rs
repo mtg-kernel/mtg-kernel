@@ -155,7 +155,19 @@ fn bombardment_pass_after_activation_names_the_source() {
     let answer = Action::ActivateAbility(bombardment, index);
 
     let (_, expected) = answer_at(&state, 0, &answer);
-    assert!(!matches!(expected, Decision::Halted { .. }), "{expected:?}");
+    assert!(
+        matches!(
+            expected,
+            Decision::ChooseTargets {
+                player: P0,
+                spell,
+                remaining: 1,
+                can_finish: false,
+                ..
+            } if spell == bombardment
+        ),
+        "{expected:?}"
+    );
     let crossed = last_pass_names(&state, answer, &expected, bombardment);
     // The activation was pending when the driver's pass crossed.
     assert_eq!(
