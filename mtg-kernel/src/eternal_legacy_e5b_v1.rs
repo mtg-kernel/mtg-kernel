@@ -1734,23 +1734,32 @@ pub fn hamlet_name(state: &GameState, hamlet: ObjectId) -> Option<u16> {
 /// instead." One additional attempt per applicable Riddler, for the whole
 /// instruction before any individual draw replacement.
 pub(crate) fn riddler_extra_draws(state: &GameState, player: PlayerId, hand_len: usize) -> usize {
+    riddler_draw_sources(state, player, hand_len).count()
+}
+
+pub(crate) fn riddler_draw_sources(
+    state: &GameState,
+    player: PlayerId,
+    hand_len: usize,
+) -> impl Iterator<Item = ObjectId> + '_ {
     static RIDDLER: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
-    let Some(riddler) = *RIDDLER.get_or_init(|| card_id_by_name(QUANTUM_RIDDLER)) else {
-        return 0;
-    };
-    if hand_len > 1 {
-        return 0;
-    }
-    state.players[player.index()]
-        .battlefield
-        .iter()
-        .chain(state.players[player.opponent().index()].battlefield.iter())
-        .filter(|&&object| {
-            state.objects.get(object).card_def == riddler
-                && state.objects.get(object).controller == player
-                && active_named(state, object, QUANTUM_RIDDLER)
+    let riddler = *RIDDLER.get_or_init(|| card_id_by_name(QUANTUM_RIDDLER));
+    riddler
+        .filter(|_| hand_len <= 1)
+        .into_iter()
+        .flat_map(move |riddler| {
+            state.players[player.index()]
+                .battlefield
+                .iter()
+                .chain(state.players[player.opponent().index()].battlefield.iter())
+                .copied()
+                .filter(move |&object| {
+                    let live = state.objects.get(object);
+                    live.card_def == riddler
+                        && live.controller == player
+                        && active_named(state, object, QUANTUM_RIDDLER)
+                })
         })
-        .count()
 }
 
 /// Eldrazi Temple: "{T}: Add {C}{C}. Spend this mana only to cast colorless

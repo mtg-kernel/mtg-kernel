@@ -4055,20 +4055,30 @@ fn propose_event_without_linked_aura(
         ));
         return;
     }
-    if !individual_draw {
+    if cfg!(feature = "eternal-fixtures") && !individual_draw {
         if let ProposedEvent::Draw(draw) = &event {
             let player = draw.player;
-            let extra = draw_instruction_extra(state, player, 1);
-            if extra != 0 {
-                propose_and_commit_inner(state, event);
-                for _ in 0..extra {
-                    if !draw_instruction_continues(state, player) {
-                        break;
-                    }
-                    propose_and_commit_inner(state, ProposedEvent::draw(player));
+            // Freeze the sources before the first draw changes the hand size.
+            let sources: Vec<_> = crate::eternal_legacy_e5b_v1::riddler_draw_sources(
+                state,
+                player,
+                state.players[player.index()].hand.len(),
+            )
+            .take((u32::MAX - 1) as usize)
+            .collect();
+            propose_and_commit_inner(state, event);
+            for source in sources {
+                if !draw_instruction_continues(state, player) {
+                    break;
                 }
-                return;
+                crate::step_bound_v1::with_processing_source_v1(state, source, |state| {
+                    propose_and_commit_inner(state, ProposedEvent::draw(player));
+                });
+                if crate::engine::stop_crossed_at_v1(state, source) {
+                    return;
+                }
             }
+            return;
         }
     }
     propose_and_commit_inner(state, event);
@@ -4440,10 +4450,13 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
         if crate::eternal_cube_c6c_v1::prevents_draw(state, draw.player) {
             return;
         }
-        if let Some(owner) =
+        if let Some((source, owner)) =
             crate::eternal_sideboard_s1c_v1::statics::hullbreacher_replaces_draw(state, draw.player)
         {
-            crate::eternal_sideboard_s1c_v1::statics::create_treasure(state, owner);
+            crate::step_bound_v1::with_processing_source_v1(state, source, |state| {
+                crate::eternal_sideboard_s1c_v1::statics::create_treasure(state, owner);
+            });
+            crate::engine::stop_crossed_at_v1(state, source);
             return;
         }
     }

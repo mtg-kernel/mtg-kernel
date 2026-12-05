@@ -692,26 +692,29 @@ pub(crate) mod statics {
 
     /// Hullbreacher: "If an opponent would draw a card except the first one
     /// they draw in each of their draw steps, instead you create a Treasure
-    /// token." The Hullbreacher controller who gets the Treasure when
-    /// `drawer`'s draw is replaced.
+    /// token." Returns the replacing Hullbreacher and its controller.
     pub(crate) fn hullbreacher_replaces_draw(
         state: &GameState,
         drawer: PlayerId,
-    ) -> Option<PlayerId> {
+    ) -> Option<(ObjectId, PlayerId)> {
         if crate::eternal_cards_v1::is_first_draw_in_draw_step(state, drawer) {
             return None;
         }
-        hullbreacher_controller(state, drawer)
+        hullbreacher_source(state, drawer)
     }
 
     pub(crate) fn hullbreacher_controller(state: &GameState, drawer: PlayerId) -> Option<PlayerId> {
+        hullbreacher_source(state, drawer).map(|(_, controller)| controller)
+    }
+
+    fn hullbreacher_source(state: &GameState, drawer: PlayerId) -> Option<(ObjectId, PlayerId)> {
         let hullbreacher = card_id_by_name(HULLBREACHER)?;
         battlefield(state).find_map(|object| {
             let live = state.objects.get(object);
             (live.card_def == hullbreacher
                 && live.controller != drawer
                 && active_named(state, object, HULLBREACHER))
-            .then_some(live.controller)
+            .then_some((object, live.controller))
         })
     }
 

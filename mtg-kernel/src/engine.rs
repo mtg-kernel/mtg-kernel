@@ -29192,9 +29192,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 let dredge = cfg!(feature = "eternal-fixtures")
                     && crate::eternal_vintage_e7b_v1::dredge::defer_draw_step_draw(state, p);
                 if !dredge {
-                    event::propose_and_commit(state, ProposedEvent::draw(p));
-                }
-                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    let source = ObjectId(0);
+                    step_bound_v1::with_processing_source_v1(state, source, |state| {
+                        event::propose_and_commit(state, ProposedEvent::draw(p));
+                    });
+                    if stop_crossed_at_v1(state, source) {
+                        return;
+                    }
+                } else if step_bound_v1::work_exceeded_v1(state) {
                     return;
                 }
                 collect_and_queue_triggers(state);
