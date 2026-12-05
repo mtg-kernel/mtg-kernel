@@ -16250,7 +16250,7 @@ fn activate_mana_ability_for_with_checkpoint(
     cost_targets: &[ObjectId],
     checkpoint: bool,
 ) -> Result<(), String> {
-    crate::step_bound_v1::with_processing_source_v1(state, source, |state| {
+    crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
         activate_mana_ability_for_with_checkpoint_scoped(
             state,
             player,
@@ -17168,7 +17168,7 @@ fn can_turn_face_up(state: &GameState, player: PlayerId, id: ObjectId) -> bool {
 /// the receipt, the hooks and the trigger collection) that names no source
 /// of its own names the permanent, as plot names the plotted card.
 fn turn_face_up(state: &mut GameState, player: PlayerId, id: ObjectId) -> Result<(), String> {
-    crate::step_bound_v1::with_processing_source_v1(state, id, |state| {
+    crate::step_bound_v1::with_processing_object_v1(state, id, |state| {
         turn_face_up_scoped(state, player, id)
     })
 }
@@ -18718,7 +18718,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                 let source = top.source;
                 let progress = resolve_top_of_stack(state);
                 if !stop_crossed_at_v1(state, source) && progress == ResolutionProgress::Complete {
-                    step_bound_v1::with_processing_source_v1(
+                    step_bound_v1::with_processing_object_v1(
                         state,
                         source,
                         collect_and_queue_triggers,
@@ -19395,6 +19395,44 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return;
     }
+    if let DiscardResume::FinishCast {
+        source_contract, ..
+    } = &pending_discard.resume
+    {
+        let source = source_contract.source;
+        step_bound_v1::with_processing_object_v1(state, source, |state| {
+            apply_validated_discard(state, chosen, pending_discard);
+            stop_crossed_at_v1(state, source);
+        });
+        return;
+    }
+    let resolving_source = match &pending_discard.resume {
+        DiscardResume::FinishAbilityResolution { stack_item_id } => Some(
+            state
+                .stack
+                .iter()
+                .find(|item| item.v4.stack_item_id == *stack_item_id)
+                .expect("validated discard retains the resolving ability")
+                .source,
+        ),
+        DiscardResume::FinishOptionalCost { source, .. }
+        | DiscardResume::FinishSpellResolution { source, .. } => Some(*source),
+        _ => None,
+    };
+    if let Some(source) = resolving_source {
+        step_bound_v1::with_resolving_source_v1(state, source, |state| {
+            apply_validated_discard(state, chosen, pending_discard);
+        });
+    } else {
+        apply_validated_discard(state, chosen, pending_discard);
+    }
+}
+
+fn apply_validated_discard(
+    state: &mut GameState,
+    chosen: Vec<ObjectId>,
+    pending_discard: PendingDiscard,
+) {
     let cost_source = match &pending_discard.resume {
         DiscardResume::FinishCast {
             source_contract, ..
@@ -19519,7 +19557,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
         DiscardResume::FinishActivation { source, .. }
         | DiscardResume::FinishSpellResolution { source, .. }
         | DiscardResume::FinishResumedSpellDiscard { source } => {
-            step_bound_v1::with_processing_source_v1(state, source, discard);
+            step_bound_v1::with_processing_object_v1(state, source, discard);
             stop_crossed_at_v1(state, source)
         }
         _ => {
@@ -19559,7 +19597,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
         DiscardResume::TimeStopCleanupV1 => unreachable!("owned native end-turn discard"),
         DiscardResume::None => collect_and_queue_triggers(state),
         DiscardResume::FinishResumedSpellDiscard { source } => {
-            step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+            step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
             stop_crossed_at_v1(state, source);
         }
         DiscardResume::FinishAbilityResolution { stack_item_id } => {
@@ -19577,7 +19615,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             state
                 .stack
                 .retain(|item| item.v4.stack_item_id != stack_item_id);
-            step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+            step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
             stop_crossed_at_v1(state, source);
         }
         DiscardResume::FinishCast { .. } => {
@@ -19669,7 +19707,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             // 111.8/704.5d: paying `SacrificeSelf` here (a token's own
             // ability, e.g. the Blood Token's) can put a token into the
             // graveyard before the stack item is installed.
-            step_bound_v1::with_processing_source_v1(state, p.source, trigger::sba_fixed_point);
+            step_bound_v1::with_processing_object_v1(state, p.source, trigger::sba_fixed_point);
             if stop_crossed_at_v1(state, p.source) || state.engine.halted.is_some() {
                 return;
             }
@@ -19685,7 +19723,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             // "move to post-resolution zone" step `resolve_top_of_stack`
             // deferred until the resolution-effect discard it triggered
             // (Faithless Looting) actually landed.
-            let departure = step_bound_v1::with_processing_source_v1(state, source, |state| {
+            let departure = step_bound_v1::with_processing_object_v1(state, source, |state| {
                 event::try_propose_and_commit(state, ProposedEvent::zone_change(source, to_zone))
             });
             if let Err(crossed) = departure {
@@ -19694,7 +19732,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
             }
             // The checkpoint after the departure still belongs to the spell:
             // a crossing in its SBA sweep names the spell.
-            step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+            step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
             // A crossing there settles at the spell, and nothing follows this
             // arm.
             stop_crossed_at_v1(state, source);
@@ -19902,6 +19940,15 @@ fn drain_pending_effect_or_decide(state: &mut GameState) -> Option<Decision> {
 fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
     let pending = state.engine.pending_effect.as_ref().unwrap();
     let item = pending.resolving_item.clone();
+    step_bound_v1::with_resolving_source_v1(state, item.source, |state| {
+        resume_owned_pending_effect_in_scope(state, item)
+    })
+}
+
+fn resume_owned_pending_effect_in_scope(
+    state: &mut GameState,
+    item: StackItem,
+) -> Option<Decision> {
     let edict_owner = match effect::blasphemous_edict_v1::acquire(state, &item, false) {
         Ok(owner) => owner,
         Err(_) => {
@@ -20203,7 +20250,7 @@ fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
                 }
                 state.engine.pending_triggers.extend(triggers);
             } else {
-                step_bound_v1::with_processing_source_v1(
+                step_bound_v1::with_processing_object_v1(
                     state,
                     item.source,
                     collect_and_queue_triggers,
@@ -20293,16 +20340,23 @@ fn drain_pending_optional_cost_sacrifice_or_decide(state: &mut GameState) -> Opt
         .pending_optional_cost_sacrifice
         .take()
         .expect("checked Some above");
+    step_bound_v1::with_resolving_source_v1(state, pending.source, |state| {
+        finish_optional_cost_sacrifice(state, pending);
+    });
+    None
+}
+
+fn finish_optional_cost_sacrifice(state: &mut GameState, pending: PendingOptionalCostSacrifice) {
     commit_sacrifice(state, &pending.chosen);
     // The sacrifice or the unlocked effect may be the crossing: nothing runs
     // after it (the advance loop's next pass returns the terminal).
     if crate::step_bound_v1::crossed_v1(state).is_err() {
-        return None;
+        return;
     }
     let ctx = ExecCtx::no_targets(pending.source, pending.player);
     effect::execute(&pending.then, &ctx, state);
     if crate::step_bound_v1::crossed_v1(state).is_err() {
-        return None;
+        return;
     }
     // See `PendingOptionalCost::spell_resume`'s doc: only now is the spell
     // this optional cost belongs to actually fully resolved.
@@ -20310,7 +20364,7 @@ fn drain_pending_optional_cost_sacrifice_or_decide(state: &mut GameState) -> Opt
         event::propose_and_commit(state, ProposedEvent::zone_change(spell, to_zone));
     }
     if crate::step_bound_v1::crossed_v1(state).is_err() {
-        return None;
+        return;
     }
     // `DiscardResume::FinishOptionalCost` (the discard-branch sibling of
     // this function, same "run `then`, then finish the spell's move"
@@ -20327,7 +20381,6 @@ fn drain_pending_optional_cost_sacrifice_or_decide(state: &mut GameState) -> Opt
     // `Play Mountain`, but the kernel, having never even queued the
     // trigger, offers it immediately.
     collect_and_queue_triggers(state);
-    None
 }
 
 fn validate_single_cast_object_prefix(
@@ -23523,7 +23576,7 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
             .first()
             .map(|trigger| trigger.source);
         let terminal = if let Some(source) = source {
-            step_bound_v1::with_processing_source_v1(state, source, step_bound_v1::pass)
+            step_bound_v1::with_processing_object_v1(state, source, step_bound_v1::pass)
         } else {
             step_bound_v1::pass(state)
         };
@@ -24278,6 +24331,18 @@ pub(crate) fn validate_pending_trigger_identity(
 }
 
 fn push_trigger_onto_stack(state: &mut GameState, t: PendingTrigger) -> Result<(), String> {
+    let source = t.source;
+    step_bound_v1::with_processing_object_v1(state, source, |state| {
+        let result = push_trigger_onto_stack_in_scope(state, t);
+        stop_crossed_at_v1(state, source);
+        result
+    })
+}
+
+fn push_trigger_onto_stack_in_scope(
+    state: &mut GameState,
+    t: PendingTrigger,
+) -> Result<(), String> {
     let remaining_batch = state.engine.pending_triggers.len();
     validate_pending_trigger_for_stack(state, &t)?;
     let madness_source_contract = t
@@ -27096,6 +27161,10 @@ fn stop_crossed_resolution_v1(state: &mut GameState, item: &StackItem) -> bool {
 /// source wins), and the caller stops: `true` once the interval has crossed.
 /// A crossing already settled is left as it is.
 pub(crate) fn stop_crossed_at_v1(state: &mut GameState, source: ObjectId) -> bool {
+    stop_crossed_with_source_v1(state, Some(source))
+}
+
+fn stop_crossed_with_source_v1(state: &mut GameState, source: Option<ObjectId>) -> bool {
     match crate::step_bound_v1::crossed_v1(state) {
         Ok(()) => false,
         Err(crossed) => {
@@ -27106,7 +27175,10 @@ pub(crate) fn stop_crossed_at_v1(state: &mut GameState, source: ObjectId) -> boo
                 .halt_source
                 .is_none()
             {
-                crossed.settle_at(state, source);
+                match source {
+                    Some(source) => crossed.settle_at(state, source),
+                    None => crossed.settle(state),
+                };
             }
             true
         }
@@ -27317,6 +27389,15 @@ fn keep_spell_on_stack_until_resolved(state: &mut GameState, item: StackItem) {
 }
 
 fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
+    let source = state
+        .stack
+        .last()
+        .expect("resolve_top_of_stack called with an empty stack")
+        .source;
+    step_bound_v1::with_resolving_source_v1(state, source, resolve_top_of_stack_in_scope)
+}
+
+fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     if let Some(item) = state.stack.last().cloned().filter(|item| {
         item.kind == StackItemKind::Spell
             && time_stop_v1::definition(state.objects.get(item.source).card_def)
@@ -32466,7 +32547,7 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
             state.engine.monarch_source = Some(AbilitySourceContractV4::capture(state, source));
             #[cfg(feature = "eternal-fixtures")]
             if previous != Some(player) {
-                let crossed = step_bound_v1::with_processing_source_v1(state, source, |state| {
+                let crossed = step_bound_v1::with_processing_object_v1(state, source, |state| {
                     crate::eternal_cube_c7b_v1::note_became_monarch(state, player);
                     stop_crossed_at_v1(state, source)
                 });
@@ -33547,7 +33628,7 @@ pub(crate) fn step_without_linked_aura_v1(
             return Err("only the active miracle reveal may be answered".into());
         };
         crate::eternal_legacy_e5b_v1::validate_miracle_offers(state)?;
-        return step_bound_v1::with_processing_source_v1(state, source, |state| {
+        return step_bound_v1::with_processing_object_v1(state, source, |state| {
             let answer = crate::eternal_legacy_e5b_v1::answer_pending_decision(state, option);
             if stop_crossed_at_v1(state, source) {
                 return Ok(());
@@ -33765,7 +33846,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
-                step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+                step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
@@ -33781,7 +33862,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
-                step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+                step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
@@ -33813,7 +33894,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
-                step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+                step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
                 if stop_crossed_at_v1(state, source) {
                     return Ok(());
                 }
@@ -33838,7 +33919,7 @@ pub(crate) fn step_without_linked_aura_v1(
                 }
             };
             if mana_ability {
-                step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
+                step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
                 stop_crossed_at_v1(state, source);
             } else {
                 begin_activation(state, p, source, index);
@@ -33974,7 +34055,7 @@ pub(crate) fn step_without_linked_aura_v1(
                     .then(|| crate::eternal_cards_v1::e3::entry_choice_decision(state))
                     .flatten()
             {
-                step_bound_v1::with_processing_source_v1(state, source, |state| {
+                step_bound_v1::with_processing_object_v1(state, source, |state| {
                     let answer = crate::eternal_cards_v1::e3::answer_entry_choice(state, option_index);
                     if stop_crossed_at_v1(state, source) {
                         return Ok(());
@@ -35045,6 +35126,16 @@ fn apply_choose_optional_cost(
         .pending_optional_cost
         .take()
         .ok_or("no optional cost is pending")?;
+    step_bound_v1::with_resolving_source_v1(state, poc.source, |state| {
+        apply_owned_optional_cost_choice(state, poc, choice)
+    })
+}
+
+fn apply_owned_optional_cost_choice(
+    state: &mut GameState,
+    poc: PendingOptionalCost,
+    choice: OptionalCostChoice,
+) -> Result<(), String> {
     match choice {
         OptionalCostChoice::Decline => {
             // Glint Hawk's "sacrifice it unless..." consequence: `otherwise`
@@ -36363,7 +36454,7 @@ fn finish_pending_spell_copy_resolution(
     {
         return Err("the resolving spell did not leave the stack".to_string());
     }
-    step_bound_v1::with_processing_source_v1(
+    step_bound_v1::with_processing_object_v1(
         state,
         pending.resolving_source,
         collect_and_queue_triggers,
@@ -36397,6 +36488,15 @@ pub(crate) fn with_legacy_rollout_spell_copy_v1<T>(run: impl FnOnce() -> T) -> T
     })
 }
 
+fn with_validated_spell_copy_resolution_v1(
+    state: &mut GameState,
+    pending: &PendingSpellCopy,
+    answer: impl FnOnce(&mut GameState) -> Result<(), String>,
+) -> Result<(), String> {
+    validate_pending_spell_copy(state, pending)?;
+    step_bound_v1::with_resolving_source_v1(state, pending.resolving_source, answer)
+}
+
 fn apply_choose_spell_copy_payment(state: &mut GameState, pay: bool) -> Result<(), String> {
     let pending = state
         .engine
@@ -36406,45 +36506,46 @@ fn apply_choose_spell_copy_payment(state: &mut GameState, pay: bool) -> Result<(
     if pending.stage != SpellCopyStage::Payment {
         return Err("the pending spell-copy decision is not at its payment stage".to_string());
     }
-    validate_pending_spell_copy(state, &pending)?;
-    if !pay {
-        return finish_pending_spell_copy_resolution(state, &pending);
-    }
-    let Some(plan) = mana::can_pay(&CHAIN_COPY_COST, 0, pending.player, state) else {
-        // XMage asks first, then lets the real payment attempt fail without
-        // creating a copy. The resolution still finishes normally.
-        return finish_pending_spell_copy_resolution(state, &pending);
-    };
-    pay_plan(state, pending.player, &plan);
-    if crate::step_bound_v1::crossed_v1(state).is_err() {
-        return Ok(());
-    }
-    if LEGACY_ROLLOUT_SPELL_COPY_V1.with(std::cell::Cell::get) {
-        enter_spell_copy_retarget(state, &pending);
-        return Ok(());
-    }
-    let receipt = state
-        .engine
-        .event_history
-        .push(CommittedEvent::SpellCopyCostPaidV1 {
-            parent: pending.resolving_stack_item,
-            player: pending.player,
-        });
-    // A crossing payment receipt ends the answer: the copy stays at its
-    // payment stage, and the crossing settles with the resolving spell. The
-    // pending copy names that spell, so nothing (no stack scan, zone check
-    // or clone of the parent) runs between the crossing and its settlement.
-    if let Err(crossed) = receipt {
-        crossed.settle_at(state, pending.resolving_source);
-        return Ok(());
-    }
-    state
-        .engine
-        .pending_spell_copy
-        .as_mut()
-        .expect("pending was validated above")
-        .stage = SpellCopyStage::Copy;
-    Ok(())
+    with_validated_spell_copy_resolution_v1(state, &pending, |state| {
+        if !pay {
+            return finish_pending_spell_copy_resolution(state, &pending);
+        }
+        let Some(plan) = mana::can_pay(&CHAIN_COPY_COST, 0, pending.player, state) else {
+            // XMage asks first, then lets the real payment attempt fail without
+            // creating a copy. The resolution still finishes normally.
+            return finish_pending_spell_copy_resolution(state, &pending);
+        };
+        pay_plan(state, pending.player, &plan);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(());
+        }
+        if LEGACY_ROLLOUT_SPELL_COPY_V1.with(std::cell::Cell::get) {
+            enter_spell_copy_retarget(state, &pending);
+            return Ok(());
+        }
+        let receipt = state
+            .engine
+            .event_history
+            .push(CommittedEvent::SpellCopyCostPaidV1 {
+                parent: pending.resolving_stack_item,
+                player: pending.player,
+            });
+        // A crossing payment receipt ends the answer: the copy stays at its
+        // payment stage, and the crossing settles with the resolving spell. The
+        // pending copy names that spell, so nothing (no stack scan, zone check
+        // or clone of the parent) runs between the crossing and its settlement.
+        if let Err(crossed) = receipt {
+            crossed.settle_at(state, pending.resolving_source);
+            return Ok(());
+        }
+        state
+            .engine
+            .pending_spell_copy
+            .as_mut()
+            .expect("pending was validated above")
+            .stage = SpellCopyStage::Copy;
+        Ok(())
+    })
 }
 
 fn apply_choose_paid_spell_copy(state: &mut GameState, option: u16) -> Result<(), String> {
@@ -36454,14 +36555,15 @@ fn apply_choose_paid_spell_copy(state: &mut GameState, option: u16) -> Result<()
         .clone()
         .filter(|pending| pending.stage == SpellCopyStage::Copy)
         .ok_or("no paid spell-copy decision is pending")?;
-    validate_pending_spell_copy(state, &pending)?;
-    match option {
-        0 => return finish_pending_spell_copy_resolution(state, &pending),
-        1 => (),
-        _ => return Err("invalid paid spell-copy option".to_string()),
-    }
-    enter_spell_copy_retarget(state, &pending);
-    Ok(())
+    with_validated_spell_copy_resolution_v1(state, &pending, |state| {
+        match option {
+            0 => return finish_pending_spell_copy_resolution(state, &pending),
+            1 => (),
+            _ => return Err("invalid paid spell-copy option".to_string()),
+        }
+        enter_spell_copy_retarget(state, &pending);
+        Ok(())
+    })
 }
 
 fn enter_spell_copy_retarget(state: &mut GameState, pending: &PendingSpellCopy) {
@@ -36491,35 +36593,36 @@ fn apply_choose_spell_copy_retarget(
     if pending.stage != SpellCopyStage::Retarget {
         return Err("the pending spell-copy decision is not at its retarget stage".to_string());
     }
-    validate_pending_spell_copy(state, &pending)?;
-    if change_target {
-        state
-            .engine
-            .pending_spell_copy
-            .as_mut()
-            .expect("pending was validated above")
-            .stage = SpellCopyStage::Target;
-        return Ok(());
-    }
-    let copy_stack_item = pending
-        .copy_stack_item
-        .ok_or("the retarget-stage spell copy lacks a stack incarnation")?;
-    crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
-        state,
-        copy_stack_item,
-        None,
-    )?;
-    log_final_targeting_events(state, copy_stack_item)?;
-    // A crossing targeting marker ends the answer: the copy keeps its stage,
-    // and the crossing settles with the resolving spell, as the payment
-    // receipt's does. No publication, parent lookup or departure follows it.
-    if stop_crossed_at_v1(state, pending.resolving_source) {
-        return Ok(());
-    }
-    #[cfg(test)]
-    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "spell copy publication");
-    crate::fake_your_own_death_v50::spell_custody::publish_spell(state, copy_stack_item)?;
-    finish_pending_spell_copy_resolution(state, &pending)
+    with_validated_spell_copy_resolution_v1(state, &pending, |state| {
+        if change_target {
+            state
+                .engine
+                .pending_spell_copy
+                .as_mut()
+                .expect("pending was validated above")
+                .stage = SpellCopyStage::Target;
+            return Ok(());
+        }
+        let copy_stack_item = pending
+            .copy_stack_item
+            .ok_or("the retarget-stage spell copy lacks a stack incarnation")?;
+        crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
+            state,
+            copy_stack_item,
+            None,
+        )?;
+        log_final_targeting_events(state, copy_stack_item)?;
+        // A crossing targeting marker ends the answer: the copy keeps its stage,
+        // and the crossing settles with the resolving spell, as the payment
+        // receipt's does. No publication, parent lookup or departure follows it.
+        if stop_crossed_at_v1(state, pending.resolving_source) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "spell copy publication");
+        crate::fake_your_own_death_v50::spell_custody::publish_spell(state, copy_stack_item)?;
+        finish_pending_spell_copy_resolution(state, &pending)
+    })
 }
 
 fn apply_choose_spell_copy_target(state: &mut GameState, target: Target) -> Result<(), String> {
@@ -36531,48 +36634,51 @@ fn apply_choose_spell_copy_target(state: &mut GameState, target: Target) -> Resu
     if pending.stage != SpellCopyStage::Target {
         return Err("the pending spell-copy decision is not at its target stage".to_string());
     }
-    validate_pending_spell_copy(state, &pending)?;
-    let copy_source = pending
-        .copy_source
-        .ok_or("the target-stage spell copy does not exist")?;
-    if !legal_targets_for_controller_from_source(
-        TargetSpec::AnyTarget,
-        &[],
-        pending.player,
-        targeting_source_for_object(state, copy_source),
-        state,
-    )
-    .contains(&target)
-    {
-        return Err(format!("{target:?} is not a legal spell-copy target"));
-    }
-    let copy_stack_item = pending
-        .copy_stack_item
-        .ok_or("the target-stage spell copy lacks a stack incarnation")?;
-    let target_contract = StackTargetContractV4::capture(state, target);
-    crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
-        state,
-        copy_stack_item,
-        Some(target),
-    )?;
-    let copy = state
-        .stack
-        .iter_mut()
-        .find(|item| {
-            item.v4.stack_item_id == copy_stack_item && item.source == copy_source && item.is_copy
-        })
-        .ok_or("the target-stage spell copy is no longer on the stack")?;
-    copy.targets = vec![target];
-    copy.v4.target_contracts = vec![target_contract];
-    log_final_targeting_events(state, copy_stack_item)?;
-    // As for a kept target: a crossing marker ends the answer at its stage.
-    if stop_crossed_at_v1(state, pending.resolving_source) {
-        return Ok(());
-    }
-    #[cfg(test)]
-    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "spell copy publication");
-    crate::fake_your_own_death_v50::spell_custody::publish_spell(state, copy_stack_item)?;
-    finish_pending_spell_copy_resolution(state, &pending)
+    with_validated_spell_copy_resolution_v1(state, &pending, |state| {
+        let copy_source = pending
+            .copy_source
+            .ok_or("the target-stage spell copy does not exist")?;
+        if !legal_targets_for_controller_from_source(
+            TargetSpec::AnyTarget,
+            &[],
+            pending.player,
+            targeting_source_for_object(state, copy_source),
+            state,
+        )
+        .contains(&target)
+        {
+            return Err(format!("{target:?} is not a legal spell-copy target"));
+        }
+        let copy_stack_item = pending
+            .copy_stack_item
+            .ok_or("the target-stage spell copy lacks a stack incarnation")?;
+        let target_contract = StackTargetContractV4::capture(state, target);
+        crate::fake_your_own_death_v50::spell_custody::record_copy_target_input(
+            state,
+            copy_stack_item,
+            Some(target),
+        )?;
+        let copy = state
+            .stack
+            .iter_mut()
+            .find(|item| {
+                item.v4.stack_item_id == copy_stack_item
+                    && item.source == copy_source
+                    && item.is_copy
+            })
+            .ok_or("the target-stage spell copy is no longer on the stack")?;
+        copy.targets = vec![target];
+        copy.v4.target_contracts = vec![target_contract];
+        log_final_targeting_events(state, copy_stack_item)?;
+        // As for a kept target: a crossing marker ends the answer at its stage.
+        if stop_crossed_at_v1(state, pending.resolving_source) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "spell copy publication");
+        crate::fake_your_own_death_v50::spell_custody::publish_spell(state, copy_stack_item)?;
+        finish_pending_spell_copy_resolution(state, &pending)
+    })
 }
 
 /// `cast_it == true` no longer pre-verifies affordability -- it
@@ -36637,6 +36743,17 @@ fn validate_madness_decision_preflight(state: &GameState) -> Result<(ObjectId, P
 
 fn apply_choose_madness_cast(state: &mut GameState, cast_it: bool) -> Result<(), String> {
     let (card, owner) = validate_madness_decision_preflight(state)?;
+    step_bound_v1::with_resolving_source_v1(state, card, |state| {
+        finish_madness_offer(state, card, owner, cast_it)
+    })
+}
+
+fn finish_madness_offer(
+    state: &mut GameState,
+    card: ObjectId,
+    owner: PlayerId,
+    cast_it: bool,
+) -> Result<(), String> {
     // A static prohibition ends the attempted Madness cast before its
     // announcement. Keep the existing offer, then put the card in the graveyard.
     #[cfg(feature = "eternal-fixtures")]
@@ -36720,17 +36837,28 @@ fn apply_declare_attackers(state: &mut GameState, attackers: Vec<ObjectId>) -> R
 
 /// Completes a validated declaration once every attacker's target is known.
 pub(crate) fn finish_declare_attackers(state: &mut GameState, attackers: Vec<ObjectId>) {
-    let source = attackers.first().copied().unwrap_or(ObjectId(0));
+    let source = attackers.first().copied();
     commit_attack_declaration(state, attackers);
     // A crossed declaration collects nothing and grants no priority.
-    if stop_crossed_at_v1(state, source) {
+    if stop_crossed_with_source_v1(state, source) {
         return;
     }
-    step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
-    if stop_crossed_at_v1(state, source) {
+    if finish_declaration_checkpoint_crossed_v1(state, source) {
         return;
     }
     reset_priority(state);
+}
+
+fn finish_declaration_checkpoint_crossed_v1(
+    state: &mut GameState,
+    source: Option<ObjectId>,
+) -> bool {
+    if let Some(source) = source {
+        step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
+    } else {
+        collect_and_queue_triggers(state);
+    }
+    stop_crossed_with_source_v1(state, source)
 }
 
 // Commit the validated declaration before the ordinary trigger/SBA checkpoint.
@@ -36786,7 +36914,11 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
         // The tax payment crossed: the declaration stops there, settled at
         // the first attacker as the declaration's other stops are.
         Err(crossed) => {
-            crossed.settle_at(state, attackers.first().copied().unwrap_or(ObjectId(0)));
+            if let Some(&source) = attackers.first() {
+                crossed.settle_at(state, source);
+            } else {
+                crossed.settle(state);
+            }
             return;
         }
     }
@@ -37042,9 +37174,8 @@ fn apply_declare_blockers(
     // Smuggler's Copter's "whenever this Vehicle blocks".
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c4c_v1::note_blockers_declared(state);
-    let source = blocks.first().map_or(ObjectId(0), |&(blocker, _)| blocker);
-    step_bound_v1::with_processing_source_v1(state, source, collect_and_queue_triggers);
-    if stop_crossed_at_v1(state, source) {
+    let source = blocks.first().map(|&(blocker, _)| blocker);
+    if finish_declaration_checkpoint_crossed_v1(state, source) {
         return Ok(());
     }
     reset_priority(state);
@@ -37329,7 +37460,7 @@ fn play_land(
     let play = |state: &mut GameState| {
         try_play_land(state, player, id, chosen_color, owned_resolution_parent)
     };
-    match step_bound_v1::with_processing_source_v1(state, id, play) {
+    match step_bound_v1::with_processing_object_v1(state, id, play) {
         Ok(()) => Ok(()),
         Err(StopV1::Refused(reason)) => Err(reason),
         Err(StopV1::Crossed(crossed)) => {
@@ -37428,7 +37559,7 @@ fn try_play_land(
 /// move to exile and the trigger collection) that names no source of its
 /// own names the plotted card.
 fn plot_spell(state: &mut GameState, player: PlayerId, id: ObjectId) {
-    crate::step_bound_v1::with_processing_source_v1(state, id, |state| {
+    crate::step_bound_v1::with_processing_object_v1(state, id, |state| {
         plot_spell_scoped(state, player, id)
     });
 }
@@ -38240,6 +38371,21 @@ fn finalize_owned_cast(
     pending: PendingCast,
     cast_method: CastMethodV4,
     discarded: Vec<ObjectId>,
+    payment: spell_costs_v1::PreparedSpellPaymentV1,
+) -> Result<(), String> {
+    let source = pending.spell;
+    step_bound_v1::with_processing_object_v1(state, source, |state| {
+        let result = finalize_owned_cast_in_scope(state, pending, cast_method, discarded, payment);
+        stop_crossed_at_v1(state, source);
+        result
+    })
+}
+
+fn finalize_owned_cast_in_scope(
+    state: &mut GameState,
+    pending: PendingCast,
+    cast_method: CastMethodV4,
+    discarded: Vec<ObjectId>,
     mut payment: spell_costs_v1::PreparedSpellPaymentV1,
 ) -> Result<(), String> {
     let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
@@ -38766,7 +38912,7 @@ fn finalize_owned_cast(
     // triggered abilities that saw it happen (Guttersnipe) go on the stack
     // *before* anyone gets priority again, same as `play_land`'s land-drop
     // trigger check. A crossing in that checkpoint grants no priority.
-    step_bound_v1::with_processing_source_v1(state, pending.spell, collect_and_queue_triggers);
+    step_bound_v1::with_processing_object_v1(state, pending.spell, collect_and_queue_triggers);
     if stop_crossed_at_v1(state, pending.spell) {
         return Ok(());
     }
@@ -38919,7 +39065,7 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
                 .expect("an aborted public stack spell just returned to hand");
         }
     }
-    step_bound_v1::with_processing_source_v1(state, pending.spell, collect_and_queue_triggers);
+    step_bound_v1::with_processing_object_v1(state, pending.spell, collect_and_queue_triggers);
     if stop_crossed_at_v1(state, pending.spell) {
         return;
     }
@@ -39547,6 +39693,19 @@ fn freeze_activation_source(
 /// schema-v4 provenance additionally freezes every zone-changing payment
 /// object, including a sacrificed/exiled source.
 fn push_paid_activation(
+    state: &mut GameState,
+    pending: PendingActivation,
+    discarded: Vec<ObjectId>,
+    frozen: FrozenActivationSource,
+) {
+    let source = pending.source;
+    step_bound_v1::with_processing_object_v1(state, source, |state| {
+        push_paid_activation_in_scope(state, pending, discarded, frozen);
+        stop_crossed_at_v1(state, source);
+    });
+}
+
+fn push_paid_activation_in_scope(
     state: &mut GameState,
     pending: PendingActivation,
     discarded: Vec<ObjectId>,

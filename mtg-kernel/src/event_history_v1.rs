@@ -1231,10 +1231,19 @@ pub(crate) struct StepBudgetV1 {
     /// crossed the limit. History appends cannot establish an engine halt.
     pub(crate) halt_before_overrun:
         Option<(crate::engine::UnsupportedMechanic, crate::ids::ObjectId)>,
-    /// The source of the work being processed outside any stack item,
-    /// suspended effect or queued trigger (a mana ability's activation): a
-    /// crossing that names no source of its own names this one.
-    pub(crate) processing_source: Option<crate::ids::ObjectId>,
+    /// The source of an explicitly scoped operation, such as a mana ability.
+    pub(crate) processing_source: Option<ProcessingSourceV1>,
+    /// The source selected by an active resolution or resume. It stays valid
+    /// until that operation returns, including after removal of its stack row.
+    pub(crate) resolving_source: Option<crate::ids::ObjectId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessingSourceV1 {
+    Known(crate::ids::ObjectId),
+    /// Arena slot zero can hold a real card, but T17 reserves that value for
+    /// an unknown source. Its operation still takes precedence over an outer one.
+    Unknown,
 }
 
 fn event_kind_index_v2(event: &CommittedEvent) -> usize {

@@ -294,7 +294,7 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
     crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "legend departure batch");
     // The batch's departure observers need the held triggers before any
     // permanent moves. Graveyard-order replay retains this same pass.
-    crate::step_bound_v1::with_processing_source_v1(state, source, |state| {
+    crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
         event::propose_and_commit_batch(
             state,
             graveyard
@@ -343,7 +343,7 @@ pub(crate) fn drain_or_decide(state: &mut GameState) -> Result<Option<Decision>,
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return Ok(None);
     }
-    let triggers = crate::step_bound_v1::with_processing_source_v1(state, source, |state| {
+    let triggers = crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
         trigger::collect_and_process_with_waiting(state, pending.waiting_triggers)
     });
     if crate::engine::stop_crossed_at_v1(state, source) {

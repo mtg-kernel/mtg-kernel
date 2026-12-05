@@ -74,6 +74,7 @@
 //! draw can exhaust the T17 budget.
 
 use crate::engine::{Decision, UnsupportedMechanic};
+use crate::event_history_v1::{ProcessingSourceV1, StepBudgetV1};
 use crate::ids::ObjectId;
 use crate::state::GameState;
 
@@ -470,10 +471,16 @@ pub(crate) fn carry_replay_budget_v1(
 /// its charged work either way, with terminal precedence checked on the
 /// world where the work actually ran.
 pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState) -> bool {
+    let live_budget = state.engine.event_history.step_budget_v1();
     // A staged transaction may already have removed the resolving object
     // when its append crosses the bound. The live origin still names it.
     let overrun = if work_exceeded_v1(staged) {
-        let source = halt_source(staged).or_else(|| halt_source(state));
+        let source = halt_source(
+            Some(staged),
+            staged.engine.event_history.step_budget_v1(),
+            None,
+        )
+        .or_else(|| halt_source(Some(state), live_budget, None));
         record_overrun_at(staged, source)
     } else {
         record_overrun_v1(staged)
@@ -484,13 +491,11 @@ pub(crate) fn carry_staged_work_v1(state: &mut GameState, staged: &mut GameState
         std::mem::swap(state, staged);
         return true;
     }
-    // When only the work is transferred, keep the receiving effect's source.
-    let budget = crate::event_history_v1::StepBudgetV1 {
-        staged_effect_source: state
-            .engine
-            .event_history
-            .step_budget_v1()
-            .staged_effect_source,
+    // When only the work is transferred, keep the receiving world's scopes.
+    let budget = StepBudgetV1 {
+        staged_effect_source: live_budget.staged_effect_source,
+        processing_source: live_budget.processing_source,
+        resolving_source: live_budget.resolving_source,
         ..staged_budget
     };
     if overrun.is_some() {
@@ -532,12 +537,11 @@ pub(crate) fn try_staged_effect_v1(
 
 /// A batch may run inside a quote or while its caller holds the resolving item.
 pub(crate) fn batch_effect_source_v1(state: &GameState) -> Option<ObjectId> {
-    state
-        .engine
-        .event_history
-        .step_budget_v1()
+    let budget = state.engine.event_history.step_budget_v1();
+    budget
         .staged_effect_source
         .or_else(|| crate::eternal_premodern_p3d_v1::resolving_source(state))
+        .or(budget.resolving_source)
 }
 
 /// The terminal of an interval that crossed, settled on `state`: the bound
@@ -606,10 +610,7 @@ fn record_overrun_at(state: &mut GameState, active_source: Option<ObjectId>) -> 
             if crate::engine::check_game_over(state).is_some() {
                 return None;
             }
-            active_source
-                .or(budget.processing_source)
-                .or_else(|| halt_source(state))
-                .unwrap_or(ObjectId(0))
+            halt_source(Some(state), budget, active_source).unwrap_or(ObjectId(0))
         }
         None => {
             // At a state-aware boundary we can still observe a halt which
@@ -627,12 +628,33 @@ fn record_overrun_at(state: &mut GameState, active_source: Option<ObjectId>) -> 
     Some(source)
 }
 
-/// Runs `work` done for `source` outside any stack item, suspended effect
-/// or queued trigger (a mana ability's activation): a crossing inside it
-/// that names no source of its own names `source`, not the stack's top.
+/// Runs `work` for an object whose ID can identify it in a bound halt.
 pub(crate) fn with_processing_source_v1<T>(
     state: &mut GameState,
     source: ObjectId,
+    work: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    debug_assert_ne!(source, ObjectId(0));
+    with_processing_scope_v1(state, ProcessingSourceV1::Known(source), work)
+}
+
+/// Runs `work` for a real object, including an object allocated at slot zero.
+/// Whole checkpoints with no selected object run without this scope.
+pub(crate) fn with_processing_object_v1<T>(
+    state: &mut GameState,
+    object: ObjectId,
+    work: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    if object == ObjectId(0) {
+        with_processing_scope_v1(state, ProcessingSourceV1::Unknown, work)
+    } else {
+        with_processing_source_v1(state, object, work)
+    }
+}
+
+fn with_processing_scope_v1<T>(
+    state: &mut GameState,
+    source: ProcessingSourceV1,
     work: impl FnOnce(&mut GameState) -> T,
 ) -> T {
     let mut budget = state.engine.event_history.step_budget_v1();
@@ -641,6 +663,26 @@ pub(crate) fn with_processing_source_v1<T>(
     let result = work(state);
     let mut budget = state.engine.event_history.step_budget_v1();
     budget.processing_source = previous;
+    state.engine.event_history.set_step_budget_v1(budget);
+    result
+}
+
+/// Mark the item selected by a resolution or resume, even while its row is
+/// held off the stack. Settle a deferred crossing before restoring the caller.
+pub(crate) fn with_resolving_source_v1<T>(
+    state: &mut GameState,
+    source: ObjectId,
+    work: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    let mut budget = state.engine.event_history.step_budget_v1();
+    let previous = budget.resolving_source.replace(source);
+    state.engine.event_history.set_step_budget_v1(budget);
+    let result = work(state);
+    if let Err(crossed) = crossed_v1(state) {
+        crossed.settle(state);
+    }
+    let mut budget = state.engine.event_history.step_budget_v1();
+    budget.resolving_source = previous;
     state.engine.event_history.set_step_budget_v1(budget);
     result
 }
@@ -853,10 +895,7 @@ impl BoundCrossedV1 {
                 {
                     return None;
                 }
-                budget
-                    .staged_effect_source
-                    .or_else(|| halt_source(world))
-                    .unwrap_or(ObjectId(0))
+                halt_source(Some(world), *budget, None).unwrap_or(ObjectId(0))
             }
             None => return None,
         };
@@ -1223,11 +1262,8 @@ impl ReconstructionV1 {
             && meter.halt_before_overrun.is_none()
             && crate::engine::check_game_over(state).is_none()
         {
-            meter.halt_source = Some(
-                operation_source
-                    .or_else(|| replay.and_then(halt_source))
-                    .unwrap_or(ObjectId(0)),
-            );
+            meter.halt_source =
+                Some(halt_source(replay, meter, operation_source).unwrap_or(ObjectId(0)));
         }
         set_frame_meter_v1(state, meter);
         if crossed {
@@ -1522,29 +1558,27 @@ pub(crate) fn effect_frame(state: &mut GameState, source: ObjectId) -> ChargeV1 
     }
 }
 
-/// The held resolution owns its work even while a different item is on top
-/// of the public stack. Outside resolution, use the stack or waiting trigger.
-fn halt_source(state: &GameState) -> Option<ObjectId> {
-    state
-        .engine
-        .event_history
-        .step_budget_v1()
-        .staged_effect_source
+/// Use the work's explicit source or the context of the operation that ran.
+/// The meter may belong to a replay that has no staged world yet.
+fn halt_source(
+    world: Option<&GameState>,
+    budget: StepBudgetV1,
+    explicit_source: Option<ObjectId>,
+) -> Option<ObjectId> {
+    explicit_source
+        .or(budget.processing_source.map(|source| match source {
+            ProcessingSourceV1::Known(object) => object,
+            ProcessingSourceV1::Unknown => ObjectId(0),
+        }))
+        .or(budget.staged_effect_source)
         .or_else(|| {
-            state
+            world?
                 .engine
                 .pending_effect
                 .as_ref()
                 .map(|pending| pending.ctx.source)
         })
-        .or_else(|| state.stack.last().map(|item| item.source))
-        .or_else(|| {
-            state
-                .engine
-                .pending_triggers
-                .first()
-                .map(|trigger| trigger.source)
-        })
+        .or(budget.resolving_source)
 }
 
 /// Steps taken so far in the current driver call (zero at a boundary).
@@ -2343,21 +2377,20 @@ mod tests {
 
     /// A saved-state validation's reconstruction is work of the validated
     /// world's interval: it starts from the frame's meter, reports back on
-    /// every outcome, and a crossing inside it settles with the item it was
-    /// processing; every later reconstruction under the frame refuses at once.
+    /// every outcome. A crossing outside resolution ignores unrelated stack
+    /// items, and every later reconstruction under the frame refuses at once.
     #[test]
-    fn a_reconstruction_charges_its_frame_and_settles_with_its_own_source() {
+    fn a_reconstruction_charges_its_frame_and_ignores_an_unrelated_item() {
         use crate::state::{StackItem, StackItemKind};
         let mut live = opening_state();
         live.engine.event_history.take_step_budget_v1();
         for _ in 0..3 {
             live.engine.event_history.note_step_v1().defer_crossing_v1();
         }
-        let rebuilt_source = ObjectId(41);
         let mut saved = opening_state();
         saved.stack.push(StackItem {
             kind: StackItemKind::TriggeredAbility,
-            source: rebuilt_source,
+            source: ObjectId(41),
             controller: crate::ids::PlayerId::P0,
             targets: Vec::new(),
             is_copy: false,
@@ -2391,7 +2424,7 @@ mod tests {
         let mut below = live.clone();
         assert!(with_bound_v1(10, || run(&mut below, 4)).is_ok());
         assert_eq!(steps_since_decision_v1(&below), 7);
-        // Crossing inside the first: the meter stops there, with its source.
+        // The first replay crosses before processing a stack item.
         let mut crossed = live.clone();
         let result = with_bound_v1(5, || run(&mut crossed, 4));
         assert!(matches!(result, Err(StopV1::Crossed(_))), "{result:?}");
@@ -2403,7 +2436,7 @@ mod tests {
             decision,
             Decision::Halted {
                 mechanic: UnsupportedMechanic::StepBoundExceeded,
-                source: rebuilt_source,
+                source: ObjectId(0),
             }
         );
         // Without a frame a reconstruction keeps its own budget.

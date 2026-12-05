@@ -167,8 +167,7 @@ fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
             }),
         })
         .defer_crossing_v1();
-    // Disposal has removed the spell from the staged stack. Settle the
-    // journal's charge while the original stack still identifies its source.
+    // Disposal's source scope still names the spell when the journal crosses.
     if crate::step_bound_v1::carry_staged_work_v1(state, &mut prepared) {
         return Ok(());
     }
@@ -235,7 +234,16 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
             &saved.original.enclosing,
             &expected_operation,
             |replay| {
-                apply(replay, &saved.operation)?;
+                match &saved.operation {
+                    OperationV1::Dispose { item } => {
+                        crate::step_bound_v1::with_processing_object_v1(
+                            replay,
+                            item.source,
+                            |replay| apply(replay, &saved.operation),
+                        )?;
+                    }
+                    _ => apply(replay, &saved.operation)?,
+                }
                 if crossed(replay) {
                     return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
                 }
@@ -381,12 +389,14 @@ pub(crate) fn validate_enclosing_input(
 }
 
 pub(crate) fn begin(state: &mut GameState, item: &StackItem) -> Result<(), String> {
-    run(
-        state,
-        OperationV1::Dispose {
-            item: Box::new(item.clone()),
-        },
-    )
+    crate::step_bound_v1::with_resolving_source_v1(state, item.source, |state| {
+        run(
+            state,
+            OperationV1::Dispose {
+                item: Box::new(item.clone()),
+            },
+        )
+    })
 }
 
 /// Called before ordinary pending-trigger placement. Pre-cleanup SBA choices

@@ -4071,7 +4071,7 @@ fn propose_event_without_linked_aura(
                 if !draw_instruction_continues(state, player) {
                     break;
                 }
-                crate::step_bound_v1::with_processing_source_v1(state, source, |state| {
+                crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
                     propose_and_commit_inner(state, ProposedEvent::draw(player));
                 });
                 if crate::engine::stop_crossed_at_v1(state, source) {
@@ -4453,7 +4453,7 @@ fn propose_and_commit_inner(state: &mut GameState, event: ProposedEvent) {
         if let Some((source, owner)) =
             crate::eternal_sideboard_s1c_v1::statics::hullbreacher_replaces_draw(state, draw.player)
         {
-            crate::step_bound_v1::with_processing_source_v1(state, source, |state| {
+            crate::step_bound_v1::with_processing_object_v1(state, source, |state| {
                 crate::eternal_sideboard_s1c_v1::statics::create_treasure(state, owner);
             });
             crate::engine::stop_crossed_at_v1(state, source);

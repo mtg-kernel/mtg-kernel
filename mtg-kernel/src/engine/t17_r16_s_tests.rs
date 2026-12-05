@@ -306,8 +306,12 @@ fn trigger_placement_pass_names_the_waiting_titania() {
 
     let mut fit = state.clone();
     start_at(&mut fit, STEP_BOUND_V1 - 2);
-    assert_eq!(advance_until_decision_in_driver_v1(&mut fit), halt(titania));
-    assert_halt(&fit, titania);
+    // Placement fits. The next pass has no trigger left to process.
+    assert_eq!(
+        advance_until_decision_in_driver_v1(&mut fit),
+        halt(ObjectId(0))
+    );
+    assert_halt(&fit, ObjectId(0));
     assert_eq!(fit.stack.last().unwrap().source, titania);
     assert!(fit.engine.pending_triggers.is_empty());
 
