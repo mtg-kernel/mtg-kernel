@@ -43371,6 +43371,64 @@ mod tests {
     }
 
     #[test]
+    fn cast_receipt_restore_refuses_optional_cost_payer_outside_the_game() {
+        let mut state = ready_game_in_main1(2);
+        let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
+        put_in_hand(&mut state, PlayerId::P0, "Lava Dart");
+        step(&mut state, Action::CastSpell(robbery)).unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut state),
+            Decision::ChooseOptionalCost {
+                discard_payable: true,
+                ..
+            }
+        ));
+        validate_restored_cast_receipts_v1(&mut serde_resolving_spell(&state, robbery)).unwrap();
+
+        // Keep the cast from its owner's hand and the offer in agreement so
+        // the restore reaches the test of who can pay the optional cost.
+        let absent = PlayerId(2);
+        let source = state.objects.get_mut(robbery);
+        source.owner = absent;
+        source.controller = absent;
+        let row = state.stack.last_mut().unwrap();
+        row.controller = absent;
+        let contract = row.v4.source_contract.as_mut().unwrap();
+        contract.owner = absent;
+        contract.controller = absent;
+        let row = row.clone();
+        state.engine.pending_optional_cost.as_mut().unwrap().player = absent;
+        let history = &mut state.engine.event_history;
+        for at in 0..history.len() {
+            match &mut history[at] {
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == robbery => {
+                    receipt.owner = absent;
+                    receipt.controller = absent;
+                }
+                CommittedEvent::SpellCast { spell, controller } if *spell == robbery => {
+                    *controller = absent;
+                }
+                CommittedEvent::SpellResolutionOptionalCostOfferedV1 {
+                    stack_item_id,
+                    item,
+                } if *stack_item_id == row.v4.stack_item_id => {
+                    **item = row.clone();
+                }
+                _ => {}
+            }
+        }
+
+        let mut restored = serde_resolving_spell(&state, robbery);
+        assert_eq!(
+            validate_restored_cast_receipts_v1(&mut restored),
+            Err((
+                robbery,
+                "resolving spell continuation changed its printed payment or effect".into()
+            ))
+        );
+    }
+
+    #[test]
     fn cast_receipt_restore_round_trips_native_optional_and_discard_costs() {
         let mut state = ready_game_in_main1(2);
         let robbery = put_in_hand(&mut state, PlayerId::P0, "Highway Robbery");
@@ -46929,6 +46987,61 @@ mod tests {
         let mut restored = serde_round_trip(state);
         let decision = advance_until_decision(&mut restored);
         assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");
+    }
+
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn cast_receipt_restore_refuses_ceased_copy_printing_outside_the_table() {
+        use crate::infoset_v1::export::template_object_v1;
+        use crate::source_type_hexproof_v1::copy_projection;
+
+        let mut state = empty_game();
+        let bolt = card_id_by_name("Lightning Bolt").unwrap();
+        let outside = u16::try_from(card_def::CARD_DEFS.len()).unwrap();
+        let copy_id = ObjectId(0);
+        let parent_id = ObjectId(1);
+        let origin = SpellCopyOriginV4 {
+            parent: parent_id,
+            parent_card_def: outside,
+            parent_owner: PlayerId::P0,
+            parent_controller: PlayerId::P0,
+            parent_stack_zone_change_count: 1,
+            parent_was_copy: false,
+            source_types_v1: copy_projection(bolt, CastMethodV4::Normal),
+        };
+        assert!(!origin.source_types_v1.is_empty());
+        let mut copy = template_object_v1(PlayerId::P0, bolt, Zone::Stack, 0);
+        copy.card_def = outside;
+        copy.spell_copy_origin = Some(origin);
+        assert_eq!(state.objects.push(copy), copy_id);
+        let mut parent = template_object_v1(PlayerId::P0, bolt, Zone::Stack, 1);
+        parent.card_def = outside;
+        assert_eq!(state.objects.push(parent), parent_id);
+
+        for with_creation in [false, true] {
+            if with_creation {
+                state
+                    .engine
+                    .event_history
+                    .push(CommittedEvent::SpellCopyCreatedV1 {
+                        copy: copy_id,
+                        stack_item_id: StackItemId(1),
+                        origin,
+                    });
+            }
+            let mut restored = serde_round_trip(&state);
+            assert_eq!(
+                validate_restored_cast_receipts_v1(&mut restored),
+                Err((
+                    copy_id,
+                    "spell copy ancestry names a printing outside the card table".into()
+                )),
+                "creation recorded: {with_creation}"
+            );
+        }
     }
 
     /// A ceased copy's parent controller is the one its creation recorded,
