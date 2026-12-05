@@ -11,17 +11,24 @@ const P1: PlayerId = PlayerId::P1;
 
 fn resumed_discard(name: &str, count: u32) -> (GameState, ObjectId, Vec<ObjectId>) {
     let island = card_def::card_id_by_name("Island").unwrap();
-    let mut state =
-        GameState::new_from_libraries(&[island; 16], &[island; 16], crate::rl::card_name, 17);
+    let mut state = GameState::new_from_libraries(&[], &[island; 16], crate::rl::card_name, 17);
+    state.turn = 8;
     state.step = Step::Main1;
-    assert_eq!(state.turn, 1);
-    assert_eq!(state.players[0].draws_this_turn, 0);
 
+    // With an empty library, each draw offers a choice between Jace and
+    // Hullbreacher. Both replacements can be answered without a miracle pause.
+    let jace = put(
+        &mut state,
+        P0,
+        "Jace, Wielder of Mysteries",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, jace, 4);
+    put(&mut state, P1, "Hullbreacher", Zone::Battlefield);
     let spell = put(&mut state, P0, name, Zone::Hand);
     let mountain = put(&mut state, P0, "Mountain", Zone::Hand);
     let swamp = put(&mut state, P0, "Swamp", Zone::Hand);
-    let fanatic = put(&mut state, P0, "Metamorphosis Fanatic", Zone::Library);
-    state.players[0].library.rotate_right(1);
+    put(&mut state, P0, "Island", Zone::Hand);
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     if name == "Traumatic Critique" {
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
@@ -29,7 +36,7 @@ fn resumed_discard(name: &str, count: u32) -> (GameState, ObjectId, Vec<ObjectId
     }
     issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
     if name == "Traumatic Critique" {
-        // Pay X = 1 and target the opponent. The damage leaf precedes the draw.
+        // Pay X = 1 and target the opponent. The damage leaf precedes the draws.
         for _ in 0..2 {
             let decision = advance_until_decision(&mut state);
             let action = match decision {
@@ -45,19 +52,17 @@ fn resumed_discard(name: &str, count: u32) -> (GameState, ObjectId, Vec<ObjectId
     for _ in 0..2 {
         issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
-    assert_eq!(
-        advance_until_decision(&mut state),
-        Decision::ChooseEffectOption {
-            player: P0,
-            source: fanatic,
-            option_count: 2,
-        }
-    );
-    assert!(state.engine.pending_effect.is_some());
-    if name == "Traumatic Critique" {
-        assert_eq!(state.players[1].life, crate::state::STARTING_LIFE - 1);
+    for _ in 0..2 {
+        let decision = advance_until_decision(&mut state);
+        assert!(matches!(
+            decision,
+            Decision::ChooseEffectTargets {
+                player: P0, source, can_finish: true, legal_targets, ..
+            } if source == spell && legal_targets == [Target::Object(jace)]
+        ));
+        assert_eq!(state.stack.last().map(|item| item.source), Some(spell));
+        step(&mut state, Action::FinishEffectSelection).unwrap();
     }
-    step(&mut state, Action::ChooseEffectOption(0)).unwrap();
 
     let selected = [mountain, swamp][..count as usize].to_vec();
     let decision = advance_until_decision(&mut state);
@@ -68,8 +73,23 @@ fn resumed_discard(name: &str, count: u32) -> (GameState, ObjectId, Vec<ObjectId
     ));
     assert!(state.engine.pending_effect.is_none());
     assert!(state.engine.pending_triggers.is_empty());
+    assert!(!crate::eternal_vintage_e7b_v1::dredge::deferring_captures(
+        &state
+    ));
     assert!(state.stack.is_empty());
     assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
+    assert_eq!(state.players[0].draws_this_turn, 0);
+    assert_eq!(
+        state.players[1]
+            .battlefield
+            .iter()
+            .filter(|&&object| state.objects.get(object).v4.is_token)
+            .count(),
+        2,
+    );
+    if name == "Traumatic Critique" {
+        assert_eq!(state.players[1].life, crate::state::STARTING_LIFE - 1);
+    }
     (state, spell, selected)
 }
 
