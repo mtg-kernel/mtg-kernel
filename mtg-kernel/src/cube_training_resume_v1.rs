@@ -117,9 +117,9 @@ impl ResumeAuthorization {
         // Lead ruling 3: the entry names the resuming host, which must be the host
         // this process records in its timing sidecar. A shakedown entry names none.
         let named = entry.resume.host.as_deref();
-        if (records == RecordsManifest::M5
+        if records == RecordsManifest::M5
             && (named.is_none_or(|host| host.trim().is_empty())
-                || named != config.runtime_host.as_deref()))
+                || named != config.runtime_host.as_deref())
         {
             return Err(invalid("resume entry does not name this process's host"));
         }

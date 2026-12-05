@@ -3293,7 +3293,7 @@ fn m5_l3_four_scratch_kill_points_recover_the_committed_update() {
 
         let mut resume = m5_store_config(&root, 2);
         resume.resume = Some(m5_manifest_resume(
-            &temp.join(format!("{point}.md")),
+            &temp.join(&format!("{point}.md")),
             "m5-train/b1",
             resume_batch,
             M5_TEST_HOST,
