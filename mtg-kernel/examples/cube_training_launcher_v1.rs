@@ -517,8 +517,9 @@ fn verify_run(config: &RunConfig, entry: &Value) -> ResultBox<RunConfig> {
     Ok(saved)
 }
 
-/// A5: the predecessor opens with the plan its verified run.json records, keeping
-/// only this process's runtime fields (paths, intent, evidence files, host).
+/// A5 (M5 only): the predecessor opens with the plan its verified run.json
+/// records, keeping only this process's runtime fields (paths, intent, evidence
+/// files, host). D8 keeps its own predecessor rule unchanged.
 fn predecessor_plan(previous: RunConfig, saved: RunConfig) -> RunConfig {
     RunConfig {
         open_intent: previous.open_intent,
@@ -690,7 +691,9 @@ fn execute(
                 previous.tripwire_files = Some(evidence.files());
             }
             let saved = verify_run(&previous, builder_entry)?;
-            let previous = predecessor_plan(previous, saved);
+            previous.update_range = saved.update_range;
+            previous.workers = saved.workers;
+            previous.host = saved.host;
             previous.preflight_open()?;
             let builder = TrainingDriver::open(previous, data.rows.clone(), init)?;
             TrainingDriver::start_pick_phase(&builder, config)?
@@ -755,7 +758,9 @@ fn execute(
                 previous.tripwire_files = Some(evidence.files());
             }
             let saved = verify_run(&previous, builder_entry)?;
-            let previous = predecessor_plan(previous, saved);
+            previous.update_range = saved.update_range;
+            previous.workers = saved.workers;
+            previous.host = saved.host;
             previous.preflight_open()?;
             let builder = TrainingDriver::open_from_initial_checkpoint(
                 previous,

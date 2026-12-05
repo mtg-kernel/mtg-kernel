@@ -1469,11 +1469,17 @@ fn m5_smoke_weights_never_seed_an_m5_restart_lineage() {
         json!({}),
         spec["initial_state_sha256"].as_str().unwrap(),
     );
+    let note = write_pin(
+        &root.0,
+        "RESTART-NOTE-2.md",
+        b"Restart lineage 2.\n\nResearch lead, fixture restart\n",
+    );
     append_entry(
         &mut manifest,
         6,
         "restart",
         json!({"lineage":2,"signature_line":"Research lead, fixture restart",
+            "note_path":"RESTART-NOTE-2.md","note_sha256":note["sha256"],
             "initial_state_sha256":state,"initial_checkpoint_sha256":checkpoint_pin["sha256"]}),
     );
     restart["manifest"] = write_pin(&root.0, "M5-MANIFEST-restart.md", manifest.as_bytes());
@@ -1503,9 +1509,29 @@ fn execute_with(
 }
 
 #[test]
-fn k1_rebuilds_the_builder_plan_from_its_verified_run_json() {
-    // A5: b1's run.json records a plan the inputs would not rebuild, as M5's Q8
-    // marks are. K1 opens b1 with the verified recorded plan.
+fn predecessor_plan_takes_the_verified_recorded_plan() {
+    // A5 (M5): the predecessor's plan comes from its verified run.json; only
+    // runtime fields come from this process.
+    let mut previous = RunConfig::shakedown("rebuilt", "b1", Segment::BuilderOnly);
+    previous.open_intent = OpenIntent::ReadCompletedBuilder;
+    previous.runtime_host = Some("this-host".into());
+    let mut saved = RunConfig::shakedown("ignored", "b1", Segment::BuilderOnly);
+    saved.update_range = [0, 1];
+    saved.marks.dose_reads = vec![1];
+    saved.workers = 7;
+    let plan = predecessor_plan(previous, saved);
+    assert_eq!(plan.root, PathBuf::from("rebuilt"));
+    assert_eq!(plan.open_intent, OpenIntent::ReadCompletedBuilder);
+    assert_eq!(plan.runtime_host.as_deref(), Some("this-host"));
+    assert_eq!(plan.update_range, [0, 1]);
+    assert_eq!(plan.marks.dose_reads, vec![1]);
+    assert_eq!(plan.workers, 7);
+    assert!(plan.resume.is_none());
+}
+
+#[test]
+fn d8_k1_still_refuses_a_builder_plan_the_inputs_do_not_rebuild() {
+    // Ruling 5: A5 is M5-only, so D8 keeps PR1's refusal byte for byte.
     let root = Scratch::new();
     let (mut args, mut spec, _) = fixture(&root.0);
     let plan = |config: &mut RunConfig| {
@@ -1522,14 +1548,14 @@ fn k1_rebuilds_the_builder_plan_from_its_verified_run_json() {
     args.prepare = true;
     args.run = "k1".into();
     spec["manifest_prefix_sha256"] = spec["manifest"]["sha256"].clone();
-    let pick = run_with_updates(&args, &spec, 2).unwrap();
-    assert_eq!(pick[0]["status"], "prepared");
-    let record: Value =
-        serde_json::from_slice(&fs::read(root.0.join("k1/run.json")).unwrap()).unwrap();
-    assert_eq!(
-        record["boundary"]["builder_final_state_sha256"],
-        builder_end["checkpoint_state_sha256"]
+    let error = run_with_updates(&args, &spec, 2).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("resume changed a run pin, plan or tripwire mode"),
+        "{error}"
     );
+    assert!(!root.0.join("k1/run.json").exists());
 }
 
 #[test]
@@ -1585,4 +1611,76 @@ fn restart_pick_phase_uses_the_restarted_builders_length() {
     let pick_end = run_with_updates(&args, &spec, 2).unwrap().pop().unwrap();
     assert_eq!(pick_end["status"], "complete");
     assert_eq!(pick_end["checkpoint"], 2);
+}
+
+#[test]
+fn m5_restart_and_sign_off_lines_must_match_their_signed_note() {
+    // Ruling 4: D0's restart rule, before any restart lineage opens.
+    let root = Scratch::new();
+    let (_, spec) = m5_fixture(&root.0);
+    let state = spec["initial_state_sha256"].as_str().unwrap().to_owned();
+    let note = write_pin(
+        &root.0,
+        "RESTART-NOTE.md",
+        b"Restart lineage 2.\n\nResearch lead, fixture restart\n",
+    );
+    let restart_with = |fields: Value| {
+        let mut entry = json!({"lineage":2,"signature_line":"Research lead, fixture restart",
+            "note_path":"RESTART-NOTE.md","note_sha256":note["sha256"],"initial_state_sha256":state});
+        for (key, value) in fields.as_object().unwrap() {
+            entry[key] = value.clone();
+        }
+        let mut manifest = m5_manifest(&spec, json!({}), &state);
+        append_entry(&mut manifest, 6, "restart", entry);
+        let mut restart = spec.clone();
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "M5-MANIFEST-note-{}.md",
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        restart["manifest"] = write_pin(&root.0, &name, manifest.as_bytes());
+        restart["manifest_prefix_sha256"] = restart["manifest"]["sha256"].clone();
+        restart
+    };
+    let config_error = |restart: &Value| {
+        let inputs: m5::M5Inputs = serde_json::from_value(restart.clone()).unwrap();
+        let admitted = m5::admit(&inputs).unwrap();
+        let args = m5_args(&root.0, "m5-prepare", "b2");
+        m5::config(&args, &inputs, &admitted, "b2", OpenIntent::PrepareFresh)
+            .err()
+            .map(|error| error.to_string())
+    };
+    // The signed note matches: lineage 2 is admitted.
+    assert_eq!(config_error(&restart_with(json!({}))), None);
+    // The note's hash does not match its entry.
+    let error = config_error(&restart_with(json!({"note_sha256":"0".repeat(64)}))).unwrap();
+    assert!(error.contains("signed note's sha256 differs"), "{error}");
+    // The line is not in the note, or lacks the lead's signature.
+    let error = config_error(&restart_with(
+        json!({"signature_line":"Research lead, another restart"}),
+    ))
+    .unwrap();
+    assert!(error.contains("does not appear"), "{error}");
+    let error = config_error(&restart_with(json!({"signature_line":"fixture restart"}))).unwrap();
+    assert!(error.contains("signature line"), "{error}");
+    // A flagged Q8 record needs a signed sign-off line too.
+    let mut flagged = spec.clone();
+    let manifest = m5_manifest(&spec, json!({}), &state).replace(
+        r#""requires_spread_sign_off":false"#,
+        r#""requires_spread_sign_off":true"#,
+    );
+    flagged["manifest"] = write_pin(&root.0, "M5-MANIFEST-flagged.md", manifest.as_bytes());
+    flagged["manifest_prefix_sha256"] = flagged["manifest"]["sha256"].clone();
+    let inputs: m5::M5Inputs = serde_json::from_value(flagged).unwrap();
+    let admitted = m5::admit(&inputs).unwrap();
+    let error = m5::config(
+        &m5_args(&root.0, "m5-prepare", "b1"),
+        &inputs,
+        &admitted,
+        "b1",
+        OpenIntent::PrepareFresh,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("lead_authorization"), "{error}");
 }

@@ -20,10 +20,17 @@
 //! - `m5_pilot` (Gate 3): `role: "p1"`, `pin` (the seven-field `PilotPin`) and
 //!   `config_sha256`.
 //! - `m5_sizing` (Gate 4): `q8` (`deck_signal_summary.Q8Sizing.to_record()`),
-//!   `initial_state_sha256` of lineage 1, and `lead_authorization` when the record
-//!   needs sign-off.
-//! - `restart` (D11.5 item 4): `lineage`, `signature_line`, `initial_state_sha256`,
-//!   and optionally `initial_checkpoint_sha256` and the lineage's own `q8`.
+//!   `initial_state_sha256` of lineage 1, and, when the record needs sign-off,
+//!   `lead_authorization` with `note_path` and `note_sha256`.
+//! - `restart` (D11.5 item 4): `lineage`, `signature_line`, `note_path`,
+//!   `note_sha256`, `initial_state_sha256`, and optionally
+//!   `initial_checkpoint_sha256` and the lineage's own `q8`.
+//!
+//! As D0 requires of restart entries, a signature or sign-off line authorizes
+//! only if it begins "Research lead," and appears verbatim in the note at
+//! `note_path` (relative to the manifest's directory), whose sha256 is
+//! `note_sha256`. A planned host move uses a restart lineage; a resume entry
+//! naming a replacement host only recovers an unrecorded exit.
 //! - `training_run`: `run_id` `m5-train/<run>`, `tripwire` and `run.json` in `files`.
 //! - `resume`: as D0's, plus `host` (ruling 3).
 
@@ -42,6 +49,7 @@ use mtg_kernel::cube_training_driver_v1::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 /// Ruling 1: this executable's role in the build record.
@@ -92,6 +100,8 @@ pub(super) struct Admitted {
     launcher_sha256: String,
     profile: String,
     pinned_host: String,
+    /// Signed notes are named relative to the manifest's directory.
+    manifest_dir: PathBuf,
 }
 
 fn lower_hex(text: &str, len: usize) -> bool {
@@ -115,10 +125,28 @@ fn unique<'a>(
     Ok(first)
 }
 
-fn signed_by_lead(value: &Value) -> bool {
-    value
+/// D0's restart rule: `entry[line_field]` begins "Research lead," and appears
+/// verbatim in the note at `note_path`, whose sha256 equals `note_sha256`.
+fn check_lead_signature(entry: &Value, line_field: &str, manifest_dir: &Path) -> ResultBox<()> {
+    let line = entry[line_field]
         .as_str()
-        .is_some_and(|line| line.starts_with(LEAD_SIGNATURE))
+        .filter(|line| line.starts_with(LEAD_SIGNATURE))
+        .ok_or_else(|| format!("{line_field} lacks the research lead's signature line"))?;
+    let note = entry["note_path"]
+        .as_str()
+        .filter(|note| !note.is_empty())
+        .ok_or_else(|| format!("{line_field} names no signed note"))?;
+    let pin = entry["note_sha256"]
+        .as_str()
+        .ok_or_else(|| format!("{line_field} has no signed note sha256"))?;
+    let bytes = fs::read(manifest_dir.join(note))?;
+    if sha256_hex(&bytes) != pin {
+        return Err("the signed note's sha256 differs from its entry".into());
+    }
+    if !std::str::from_utf8(&bytes)?.contains(line) {
+        return Err("the signature line does not appear in its signed note".into());
+    }
+    Ok(())
 }
 
 pub(super) fn training_entry<'a>(entries: &'a [Value], run: &str) -> ResultBox<Option<&'a Value>> {
@@ -196,6 +224,12 @@ pub(super) fn admit(inputs: &M5Inputs) -> ResultBox<Admitted> {
         launcher_sha256,
         profile: build.profile,
         pinned_host,
+        manifest_dir: inputs
+            .manifest
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default(),
     })
 }
 
@@ -254,11 +288,10 @@ fn lineage_plan(
     // D11.4 cases B2 and C: a flagged record needs the lead's launch authorization.
     let q8 = |entry: &Value| -> ResultBox<M5Sizing> {
         let record = &entry["q8"];
-        if (record["requires_spread_sign_off"] == true
-            || record["requires_halt_authorization"] == true)
-            && !signed_by_lead(&entry["lead_authorization"])
+        if record["requires_spread_sign_off"] == true
+            || record["requires_halt_authorization"] == true
         {
-            return Err("the Q8 record needs the research lead's launch authorization".into());
+            check_lead_signature(entry, "lead_authorization", &admitted.manifest_dir)?;
         }
         Ok(M5Sizing::from_q8_record(record)?)
     };
@@ -271,9 +304,7 @@ fn lineage_plan(
     // D11.5 item 4: a restart lineage starts only under the lead's restart entry.
     let restart = unique(&admitted.entries, "restart", |e| e["lineage"] == lineage)?
         .ok_or_else(|| format!("restart lineage {lineage} has no restart entry"))?;
-    if !signed_by_lead(&restart["signature_line"]) {
-        return Err("the restart entry lacks the research lead's signature line".into());
-    }
+    check_lead_signature(restart, "signature_line", &admitted.manifest_dir)?;
     let plan = if restart.get("q8").is_some() {
         q8(restart)?
     } else {
