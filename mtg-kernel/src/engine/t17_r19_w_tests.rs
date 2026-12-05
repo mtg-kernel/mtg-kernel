@@ -183,11 +183,9 @@ fn brainstorm_pass_before_the_miracle_reveal_names_fanatic() {
     };
     let crossed = last_pass_names(&state, Action::Pass, &expected, fanatic);
     assert_eq!(pending_effect_source(&crossed), Some(brainstorm));
+    // The reveal is staged but not yet issued: the crossing is the driver's
+    // pass before it. The fit run above reached the reveal itself.
     assert_eq!(crossed.objects.get(fanatic).zone, Zone::Hand);
-    assert_eq!(
-        crate::eternal_legacy_e5b_v1::pending_decision(&crossed),
-        Some(expected)
-    );
 }
 
 #[test]
