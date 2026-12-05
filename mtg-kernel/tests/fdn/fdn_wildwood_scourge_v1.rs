@@ -107,10 +107,11 @@ fn counters(state: &mut GameState, placing: PlayerId, recipient: ObjectId, count
     // Existing typed counter producer, not an invented printed ability.
     let mut ctx = ExecCtx::no_targets(recipient, placing);
     ctx.targets = vec![Target::Object(recipient)];
-    ctx.target_contracts = vec![mtg_kernel::state::StackTargetContractV4::capture(
+    ctx.target_contracts = vec![mtg_kernel::state::StackTargetContractV4::try_capture(
         state,
         Target::Object(recipient),
-    )];
+    )
+    .unwrap()];
     let binding = mtg_kernel::effect::EffectObjectBinding {
         object: recipient,
         expected_zone: Zone::Battlefield,

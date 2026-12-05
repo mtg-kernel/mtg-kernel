@@ -330,7 +330,10 @@ pub(crate) fn copy_snapshot_assignment_is_legal(
             {
                 return Ok(false);
             }
-        } else if contracts[i] != StackTargetContractV4::capture(state, targets[i]) || !now {
+        } else if StackTargetContractV4::try_capture(state, targets[i]).as_ref()
+            != Some(&contracts[i])
+            || !now
+        {
             return Ok(false);
         }
     }
@@ -406,7 +409,8 @@ pub(crate) fn copy_snapshot_prefix_can_complete(
         let legal = copy_snapshot_legal_targets(state, spell, controller, &[])?;
         for (i, target) in prefix.iter().enumerate() {
             if (*target != spell.targets[i] || contracts[i] != originals[i])
-                && (contracts[i] != StackTargetContractV4::capture(state, *target)
+                && (StackTargetContractV4::try_capture(state, *target).as_ref()
+                    != Some(&contracts[i])
                     || !legal.contains(target))
             {
                 return Ok(false);
@@ -414,8 +418,11 @@ pub(crate) fn copy_snapshot_prefix_can_complete(
         }
         let mut pool = legal
             .into_iter()
-            .map(|t| StackTargetContractV4::capture(state, t))
-            .collect::<Vec<_>>();
+            .map(|t| {
+                StackTargetContractV4::try_capture(state, t)
+                    .ok_or_else(|| "a legal copy target records no source".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         pool.retain(|c| {
             !contracts
                 .iter()
@@ -443,7 +450,9 @@ pub(crate) fn copy_snapshot_prefix_can_complete(
         return Ok(true);
     }
     for target in copy_snapshot_replacement_targets(state, spell, controller, prefix)? {
-        let binding = StackTargetContractV4::capture(state, target);
+        let Some(binding) = StackTargetContractV4::try_capture(state, target) else {
+            continue;
+        };
         if target == spell.targets[i] && binding == spell.v4.target_contracts[i] {
             continue;
         }
@@ -573,6 +582,7 @@ fn materialize_validated_copy_snapshot(
     copy.v4.optional_additional_cost_paid = None;
     // Additional costs are not paid again; their choices and X are copied.
     let id = copy.v4.stack_item_id;
+    record_spell_copy_creation_v1(state, source, id);
     // The object and source contract exist now; stack membership does not
     // exist until the insertion below. The targeting logger then checks the
     // complete stack contract, including that unique membership.

@@ -146,7 +146,7 @@ fn cast_down_uses_the_nonlegendary_filter_and_shared_destroy_path() {
     assert!(!legal.contains(&Target::Object(land)));
 
     let target = Target::Object(victim);
-    let target_contract = StackTargetContractV4::capture(&state, target);
+    let target_contract = StackTargetContractV4::try_capture(&state, target).unwrap();
     let mut ctx = ExecCtx::no_targets(cast_down, PlayerId::P0);
     ctx.targets = vec![target];
     ctx.target_contracts = vec![target_contract];

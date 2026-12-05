@@ -929,7 +929,7 @@ fn forged_marks_on_a_later_trigger_group_are_refused() {
         |state: &mut GameState| state.engine.pending_triggers[1].placement_ordered = true,
         |state: &mut GameState| {
             let target = Target::Object(state.engine.pending_triggers[1].source);
-            let contract = StackTargetContractV4::capture(state, target);
+            let contract = StackTargetContractV4::try_capture(state, target).unwrap();
             let trigger = &mut state.engine.pending_triggers[1];
             trigger.targets.push(target);
             trigger.target_contracts.push(contract);

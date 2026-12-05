@@ -122,6 +122,7 @@ fn put_spell_on_stack(state: &mut GameState, controller: PlayerId, name: &str) -
             ..StackStateV4::spell(CastMethodV4::Normal)
         },
     });
+    crate::publish_fixture_cast(state);
     object
 }
 
